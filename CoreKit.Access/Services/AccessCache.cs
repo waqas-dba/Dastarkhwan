@@ -220,7 +220,7 @@ internal sealed class AccessCache : IAccessCache, IDisposable
                 {
                     // Re-check under the gate in case a racing caller just populated it.
                     if (TryGet(scope, userId, out var hit)) return hit;
-                    var resolved = await resolver(CancellationToken.None);
+                    var resolved = await resolver(ct);
                     if (resolved.IsMember) Set(scope, userId, resolved, token);
                     return resolved;
                 }

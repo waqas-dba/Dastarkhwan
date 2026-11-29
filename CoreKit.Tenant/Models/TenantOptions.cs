@@ -6,12 +6,10 @@ public sealed class TenantOptions
 
     /// <summary>
     /// When true, tenant lifecycle and membership changes also write a durable outbox message in the same
-    /// transaction. Leave it false (the default) unless an external consumer reads those messages: the
-    /// in-process Integration handlers do not use the outbox, so with nothing consuming the rows they would
-    /// only accumulate. The per-tenant event sequence and the concurrency stamp that serialize concurrent
-    /// membership changes (last-owner protection) are updated either way.
+    /// transaction. Defaults to true so the outbox publisher has rows to deliver; set false only in tests or
+    /// deployments that explicitly do not use durable tenant event processing.
     /// </summary>
-    public bool PersistOutboxMessages { get; set; }
+    public bool PersistOutboxMessages { get; set; } = true;
 
     /// <summary>Slugs nobody may take, because they usually mean something to the platform.</summary>
     public static readonly IReadOnlyList<string> DefaultReservedSlugs = new[]
@@ -57,6 +55,7 @@ public sealed class TenantResolutionOptions
     public IReadOnlyList<string> ExcludedPathPrefixes { get; set; } = new[]
     {
         "/identity",
+        "/tenants",
         "/tenants/me",
         "/health",
         "/favicon.ico",

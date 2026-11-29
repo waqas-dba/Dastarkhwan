@@ -1,10 +1,12 @@
 namespace CoreKit.Access.Services;
 
+using CoreKit.Access.Contracts;
+
 internal static class AccessPlatformInvariants
 {
-    public const string AdministratorRoleName = "Administrator";
+    public const string AdministratorRoleName = PlatformInvariants.AdministratorRoleName;
 
-    public const string AdministratorsLockKey = "access.platform.administrators";
+    public const string AdministratorsLockKey = PlatformInvariants.AdministratorsLockKey;
 
     public static string AssignmentLockKey(AccessScope scope, Guid userId)
         => scope.Type == AccessScope.PlatformType

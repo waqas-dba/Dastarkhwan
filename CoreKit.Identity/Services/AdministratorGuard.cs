@@ -1,4 +1,5 @@
-﻿using CoreKit.Identity.Contracts;
+﻿using CoreKit.Access.Contracts;
+using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -8,7 +9,7 @@ namespace CoreKit.Identity.Services;
 public sealed class AdministratorGuard : IAdministratorGuard
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
-    private const string LockKey = "identity.platform.administrator-guard";
+    private const string LockKey = PlatformInvariants.AdministratorsLockKey;
 
     private readonly IPlatformAdministratorProvider _provider;
     private readonly IdentityDbContext _db;

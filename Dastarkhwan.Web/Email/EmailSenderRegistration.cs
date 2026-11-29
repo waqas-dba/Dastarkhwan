@@ -78,8 +78,9 @@ public static class EmailSenderRegistration
             throw new InvalidOperationException(
                 "Email:SendGrid requires ApiKey and FromEmail to be configured.");
         }
-        // Register HttpClient if not already registered
-        var httpClient = sp.GetService<HttpClient>() ?? new HttpClient();
+        // Use IHttpClientFactory instead of raw HttpClient to avoid socket exhaustion.
+        var factory = sp.GetRequiredService<IHttpClientFactory>();
+        var httpClient = factory.CreateClient(nameof(SendGridEmailSender));
         return new SendGridEmailSender(
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<SendGridEmailSender>>(),
             sp.GetRequiredService<IOptions<EmailOptions>>(),
@@ -96,7 +97,8 @@ public static class EmailSenderRegistration
             throw new InvalidOperationException(
                 "Email:Mailgun requires Domain, ApiKey, and FromEmail to be configured.");
         }
-        var httpClient = sp.GetService<HttpClient>() ?? new HttpClient();
+        var factory = sp.GetRequiredService<IHttpClientFactory>();
+        var httpClient = factory.CreateClient(nameof(MailgunEmailSender));
         return new MailgunEmailSender(
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<MailgunEmailSender>>(),
             sp.GetRequiredService<IOptions<EmailOptions>>(),

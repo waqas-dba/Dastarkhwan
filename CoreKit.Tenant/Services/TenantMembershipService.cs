@@ -20,6 +20,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
     private readonly TimeProvider _time;
     private readonly ITenantMembershipCache _membershipCache;
     private readonly ITenantOutbox _outbox;
+    private readonly IOwnerUserValidator? _ownerUserValidator;
 
     public TenantMembershipService(
         ITenantRepository tenants,
@@ -33,7 +34,8 @@ public sealed class TenantMembershipService : ITenantMembershipService
         ITenantPermissionChecker permissions,
         TimeProvider time,
         ITenantMembershipCache membershipCache,
-        ITenantOutbox outbox)
+        ITenantOutbox outbox,
+        IOwnerUserValidator? ownerUserValidator = null)
     {
         _tenants = tenants;
         _members = members;
@@ -47,6 +49,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         _time = time;
         _membershipCache = membershipCache;
         _outbox = outbox;
+        _ownerUserValidator = ownerUserValidator;
     }
 
     public async Task<TenantResult<IReadOnlyList<TenantMemberDto>>> ListMembersAsync(Guid tenantId, CancellationToken ct = default)
@@ -83,6 +86,9 @@ public sealed class TenantMembershipService : ITenantMembershipService
         }
         if (request.UserId == Guid.Empty)
             return TenantErrors.Validation("A user id is required.");
+        if (request.IsOwner && _ownerUserValidator is not null
+            && !await _ownerUserValidator.ValidateOwnerUserAsync(request.UserId, ct))
+            return TenantErrors.Validation("The user does not exist or is not active.");
         var tenant = await _tenants.FindForUpdateAsync(tenantId, ct);
         if (tenant is null)
             return TenantErrors.NotFound("Tenant");

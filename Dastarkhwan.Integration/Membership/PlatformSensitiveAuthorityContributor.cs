@@ -12,7 +12,9 @@ public sealed class PlatformSensitiveAuthorityContributor : IAuthorityPolicyCont
         yield return IdentityAccessPermissionNames.UsersUpdate;
         yield return IdentityAccessPermissionNames.UsersDelete;
         yield return TenantPermissionNames.Create;
+        yield return TenantPermissionNames.Update;
         yield return TenantPermissionNames.ManageStatus;
         yield return TenantPermissionNames.Delete;
+        yield return TenantPermissionNames.Platform;
     }
 }

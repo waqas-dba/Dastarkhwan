@@ -8,5 +8,22 @@ public sealed class JwtOptions
     public string Issuer { get; set; } = string.Empty;
     public string Audience { get; set; } = string.Empty;
     public int AccessTokenMinutes { get; set; } = 15;
+
+    /// <summary>Sliding lifetime of each refresh token.</summary>
     public int RefreshTokenDays { get; set; } = 14;
+
+    /// <summary>
+    /// Absolute cap on a session (refresh-token family) measured from the original login, so a session that is
+    /// used regularly still ends eventually. 0 disables the cap.
+    /// </summary>
+    public int RefreshTokenAbsoluteDays { get; set; } = 90;
+
+    /// <summary>
+    /// How long after a rotation the previous token may be presented again without being treated as theft
+    /// (two tabs, a retried request). The late caller gets a normal 401 and the family stays alive.
+    /// </summary>
+    public int RefreshReuseGraceSeconds { get; set; } = 10;
+
+    /// <summary>How long a user's security version is cached for JWT validation (0 = look up every request).</summary>
+    public int SecurityVersionCacheSeconds { get; set; } = 30;
 }

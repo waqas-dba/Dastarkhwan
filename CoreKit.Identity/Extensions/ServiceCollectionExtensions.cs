@@ -84,6 +84,9 @@ public static class ServiceCollectionExtensions
                 "Identity:Jwt:Issuer and Identity:Jwt:Audience must be set.")
             .Validate(o => o.AccessTokenMinutes is >= 1 and <= 120, "Identity:Jwt:AccessTokenMinutes must be 1 to 120.")
             .Validate(o => o.RefreshTokenDays is >= 1 and <= 365, "Identity:Jwt:RefreshTokenDays must be 1 to 365.")
+            .Validate(o => o.RefreshTokenAbsoluteDays >= 0, "Identity:Jwt:RefreshTokenAbsoluteDays must be 0 or greater.")
+            .Validate(o => o.RefreshReuseGraceSeconds >= 0, "Identity:Jwt:RefreshReuseGraceSeconds must be 0 or greater.")
+            .Validate(o => o.SecurityVersionCacheSeconds >= 0, "Identity:Jwt:SecurityVersionCacheSeconds must be 0 or greater.")
             .ValidateOnStart(); // a missing secret stops the app at startup, not on the first login
 
         static bool IsPlaceholderSigningKey(string key)
@@ -152,6 +155,12 @@ public static class ServiceCollectionExtensions
         services.TryAddScoped<ILoginRiskGate, LoginRiskGate>();
         services.AddHttpContextAccessor();
         services.AddMemoryCache();
+
+        // Offloads email sends (password reset, resend verification) so response time does not reveal
+        // whether an account exists. Best-effort and in-process; use the identity outbox for durable delivery.
+        services.AddSingleton<IdentityBackgroundWorkQueue>();
+        services.AddSingleton<IIdentityBackgroundWork>(sp => sp.GetRequiredService<IdentityBackgroundWorkQueue>());
+        services.AddHostedService(sp => sp.GetRequiredService<IdentityBackgroundWorkQueue>());
 
         // Persistence: the only code that touches the DbContext.
         services.AddScoped<IUserRepository, UserRepository>();
@@ -231,9 +240,10 @@ public static class ServiceCollectionExtensions
                         }
 
                         var cache = context.HttpContext.RequestServices.GetRequiredService<IMemoryCache>();
-                        var cacheKey = $"secver:{userId}";
+                        var cacheKey = SecurityVersionCacheKeys.For(userId);
+                        var cacheSeconds = jwtOptions.Value.SecurityVersionCacheSeconds;
 
-                        if (!cache.TryGetValue<int>(cacheKey, out var currentSecVer))
+                        if (cacheSeconds <= 0 || !cache.TryGetValue<int>(cacheKey, out var currentSecVer))
                         {
                             var userRepository = context.HttpContext.RequestServices.GetRequiredService<IUserRepository>();
                             var user = await userRepository.FindByIdAsync(userId, context.HttpContext.RequestAborted);
@@ -245,7 +255,8 @@ public static class ServiceCollectionExtensions
                             }
 
                             currentSecVer = user.SecurityVersion;
-                            cache.Set(cacheKey, currentSecVer, TimeSpan.FromSeconds(30));
+                            if (cacheSeconds > 0)
+                                cache.Set(cacheKey, currentSecVer, TimeSpan.FromSeconds(cacheSeconds));
                         }
 
                         if (currentSecVer != tokenSecVer)

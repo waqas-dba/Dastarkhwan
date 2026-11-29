@@ -112,6 +112,7 @@ public sealed class RefreshTokenRepository : IRefreshTokenRepository
         int expectedSecurityVersion,
         DateTime now,
         string reason,
+        TimeSpan reuseGrace,
         RefreshToken newToken,
         CancellationToken ct = default)
     {
@@ -144,7 +145,26 @@ public sealed class RefreshTokenRepository : IRefreshTokenRepository
 
             if (oldTokenRevoked == 0)
             {
-                // Old token already revoked = replay detected. Revoke the whole family.
+                // Someone else already revoked it. If that was a rotation a moment ago it is a benign race
+                // (double submit, two tabs): refuse this call but leave the session alone.
+                var previous = await _db.RefreshTokens
+                    .AsNoTracking()
+                    .Where(t => t.Id == oldTokenId)
+                    .Select(t => new { t.RevokedAt, t.RevokedReason })
+                    .FirstOrDefaultAsync(ct);
+
+                var grace = reuseGrace > TimeSpan.Zero ? reuseGrace : TimeSpan.Zero;
+
+                if (grace > TimeSpan.Zero
+                    && previous is { RevokedAt: { } revokedAt }
+                    && previous.RevokedReason == RefreshTokenRevokedReasons.Rotated
+                    && now - revokedAt <= grace)
+                {
+                    await transaction.RollbackAsync(ct);
+                    return RotationResult.ConcurrentRotation;
+                }
+
+                // Beyond the grace window (or no rotation reason on record) this is theft: revoke the family.
                 await _db.RefreshTokens
                     .Where(t => t.FamilyId == familyId && t.RevokedAt == null)
                     .ExecuteUpdateAsync(s => s
@@ -154,7 +174,6 @@ public sealed class RefreshTokenRepository : IRefreshTokenRepository
                 return RotationResult.ReplayDetected;
             }
 
-            // Issue new token with same family ID
             _db.RefreshTokens.Add(newToken);
             await _db.SaveChangesAsync(ct);
 

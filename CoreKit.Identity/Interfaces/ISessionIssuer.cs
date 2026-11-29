@@ -26,8 +26,10 @@ public interface ISessionIssuer
     /// <param name="user">The authenticated user entity.</param>
     /// <param name="expectedSecurityVersion">The version observed when the refresh token was read.</param>
     /// <param name="familyId">The family ID of the token being refreshed. All tokens in a rotation chain share the same family ID.</param>
+    /// <param name="familyStartedAt">When the session (family) began. Defaults to now, which starts a fresh absolute cap.</param>
     Task<IdentityResult<LoginResponse>> IssueForRefreshAsync(
-        User user, int expectedSecurityVersion, Guid familyId, CancellationToken ct = default);
+        User user, int expectedSecurityVersion, Guid familyId,
+        DateTime? familyStartedAt = null, CancellationToken ct = default);
 
     /// <summary>
     /// Atomically rotates a refresh token: revokes the old token and issues a new one in a single
@@ -38,6 +40,8 @@ public interface ISessionIssuer
     /// <param name="expectedSecurityVersion">The version observed when the refresh token was read.</param>
     /// <param name="oldTokenId">The ID of the token being rotated (consumed).</param>
     /// <param name="familyId">The family ID of the token being refreshed. All tokens in a rotation chain share the same family ID.</param>
+    /// <param name="familyStartedAt">When the session (family) began. Defaults to now, which starts a fresh absolute cap.</param>
     Task<IdentityResult<LoginResponse>> RotateAsync(
-        User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId, CancellationToken ct = default);
+        User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId,
+        DateTime? familyStartedAt = null, CancellationToken ct = default);
 }

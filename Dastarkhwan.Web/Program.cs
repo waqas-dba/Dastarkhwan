@@ -24,6 +24,7 @@ using Dastarkhwan.Integration.Endpoints;
 using Dastarkhwan.Web.Configuration;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.ErrorHandling;
+using CoreKit.Access.Rls;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -99,6 +100,10 @@ builder.Services.AddHostedService<IdentityTokenRetentionService>();
 builder.Services.AddIdentityOutboxRetention();
 builder.Services.AddTenant(builder.Configuration);
 builder.Services.AddAccess(builder.Configuration);
+builder.Services.AddAccessRls(builder.Configuration, b => b
+    .On<AccessDbContext>()
+    .On<IdentityDbContext>()
+    .On<TenantDbContext>());
 
 builder.Services.AddScoped<IPlatformAdministratorProvider>(sp =>
 {
@@ -217,6 +222,7 @@ app.UsePlatformExceptionHandler();
 app.UseCors("Default");
 app.UseIdentity();
 app.UseTenant();
+app.UseRls();
 
 app.MapIdentity();
 app.MapTenants();

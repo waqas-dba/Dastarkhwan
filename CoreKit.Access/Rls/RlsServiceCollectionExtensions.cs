@@ -1,0 +1,61 @@
+using Microsoft.AspNetCore.Builder;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace CoreKit.Access.Rls;
+
+public sealed class RlsOptions
+{
+    public const string SectionName = "Access:Rls";
+
+    /// <summary>
+    /// Off by default. Turn on only after your RLS policies exist and every background worker that touches
+    /// protected tables runs inside <see cref="RlsContext.EnterSystem"/>; otherwise workers see no rows.
+    /// </summary>
+    public bool Enabled { get; set; }
+}
+
+public sealed class RlsBuilder
+{
+    private readonly IServiceCollection _services;
+    private readonly bool _enabled;
+    private readonly RlsConnectionInterceptor _connection;
+    private readonly RlsCommandInterceptor _command;
+    private readonly RlsTransactionInterceptor _transaction;
+
+    internal RlsBuilder(IServiceCollection services, bool enabled, RlsContext context)
+    {
+        _services = services;
+        _enabled = enabled;
+        _connection = new RlsConnectionInterceptor(context);
+        _command = new RlsCommandInterceptor(context);
+        _transaction = new RlsTransactionInterceptor();
+    }
+
+    /// <summary>Attaches the RLS interceptors to a DbContext (requires EF Core 9+ ConfigureDbContext).</summary>
+    public RlsBuilder On<TContext>() where TContext : DbContext
+    {
+        if (_enabled)
+            _services.ConfigureDbContext<TContext>(o => o.AddInterceptors(_connection, _command, _transaction));
+        return this;
+    }
+}
+
+public static class RlsServiceCollectionExtensions
+{
+    public static IServiceCollection AddAccessRls(
+        this IServiceCollection services, IConfiguration configuration, Action<RlsBuilder>? configure = null)
+    {
+        var options = configuration.GetSection(RlsOptions.SectionName).Get<RlsOptions>() ?? new RlsOptions();
+        var context = new RlsContext();
+        if (options.Enabled)
+            services.AddSingleton(context);
+        configure?.Invoke(new RlsBuilder(services, options.Enabled, context));
+        return services;
+    }
+
+    /// <summary>Place after UseAuthentication and UseTenant. No-op when RLS is disabled.</summary>
+    public static IApplicationBuilder UseRls(this IApplicationBuilder app)
+        => app.ApplicationServices.GetService<RlsContext>() is null ? app : app.UseMiddleware<RlsMiddleware>();
+}

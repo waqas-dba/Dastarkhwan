@@ -5,6 +5,7 @@ using CoreKit.Identity.Normalization;
 using CoreKit.Identity.Security;
 using CoreKit.Identity.Settings;
 using CoreKit.Identity.Validation;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -18,7 +19,8 @@ public sealed class PasswordResetService : IPasswordResetService
     private readonly IUserLockoutRepository _lockouts;
     private readonly IPasswordHasher _hasher;
     private readonly PasswordResetTokenProtector _protector;
-    private readonly IIdentityEmailSender _sender;
+    private readonly IIdentityBackgroundWork _work;
+    private readonly IMemoryCache _cache;
     private readonly IdentityPasswordResetOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<PasswordResetService> _logger;
@@ -28,7 +30,8 @@ public sealed class PasswordResetService : IPasswordResetService
         IUserLockoutRepository lockouts,
         IPasswordHasher hasher,
         PasswordResetTokenProtector protector,
-        IIdentityEmailSender sender,
+        IIdentityBackgroundWork work,
+        IMemoryCache cache,
         IOptions<IdentityPasswordResetOptions> options,
         TimeProvider time,
         ILogger<PasswordResetService> logger)
@@ -37,7 +40,8 @@ public sealed class PasswordResetService : IPasswordResetService
         _lockouts = lockouts;
         _hasher = hasher;
         _protector = protector;
-        _sender = sender;
+        _work = work;
+        _cache = cache;
         _options = options.Value;
         _time = time;
         _logger = logger;
@@ -46,32 +50,35 @@ public sealed class PasswordResetService : IPasswordResetService
     public async Task<Common.IdentityResult> RequestAsync(ForgotPasswordRequest request, CancellationToken ct = default)
     {
         var email = request.Email?.Trim();
-
-        // Every path returns success: the caller learns nothing about which emails have accounts.
         if (string.IsNullOrWhiteSpace(email) || email.Length > EmailValidator.MaxLength)
             return Common.IdentityResult.Success();
 
         var user = await _users.FindByNormalizedEmailAsync(IdentityNormalizer.NormalizeEmail(email), ct);
-
         if (user is null || !user.IsActive)
         {
             _logger.LogInformation("Password reset requested for an unknown or inactive account.");
             return Common.IdentityResult.Success();
         }
 
-        var expiresAt = Now().AddMinutes(_options.TokenMinutes);
-        var token = _protector.Create(user, expiresAt);
+        if (_options.RequestCooldownSeconds > 0)
+        {
+            var cooldownKey = $"identity:pwreset:cooldown:{user.Id:N}";
+            if (_cache.TryGetValue(cooldownKey, out _))
+            {
+                _logger.LogInformation("Password reset for user {UserId} suppressed by cooldown.", user.Id);
+                return Common.IdentityResult.Success();
+            }
 
-        try
-        {
-            await _sender.SendPasswordResetAsync(
-                new PasswordResetMessage(user.Id, user.Email, user.DisplayName, token, expiresAt), ct);
+            _cache.Set(cooldownKey, true, TimeSpan.FromSeconds(_options.RequestCooldownSeconds));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // A mail-provider outage must not become an error that reveals the account exists.
-            _logger.LogError(ex, "Sending the password reset email for user {UserId} failed.", user.Id);
-        }
+
+        var expiresAt = Now().AddMinutes(_options.TokenMinutes);
+        var message = new PasswordResetMessage(
+            user.Id, user.Email, user.DisplayName, _protector.Create(user, expiresAt), expiresAt);
+
+        // The send happens off the request path so response time does not reveal whether the account exists.
+        _work.TryEnqueue(async (sp, token) =>
+            await sp.GetRequiredService<IIdentityEmailSender>().SendPasswordResetAsync(message, token));
 
         return Common.IdentityResult.Success();
     }
@@ -79,31 +86,23 @@ public sealed class PasswordResetService : IPasswordResetService
     public async Task<Common.IdentityResult> ResetAsync(ResetPasswordRequest request, CancellationToken ct = default)
     {
         var rawToken = request.Token?.Trim();
-
-        // One message for every token failure, so the response never says which part was wrong.
         if (string.IsNullOrEmpty(rawToken) || rawToken.Length > MaxTokenLength ||
             !_protector.TryReadUserId(rawToken, out var userId))
             return IdentityErrors.InvalidResetToken;
 
         var user = await _users.FindByIdAsync(userId, ct);
         var now = Now();
-
         if (user is null || !user.IsActive || !_protector.IsValid(rawToken, user, now))
             return IdentityErrors.InvalidResetToken;
 
         var newPassword = request.NewPassword ?? string.Empty;
-
         var policyError = PasswordPolicy.Validate(newPassword, user.Email);
-
         if (policyError is not null)
             return IdentityErrors.Validation(policyError);
 
         if (_hasher.Verify(user.PasswordHash, newPassword) != PasswordCheckResult.Failed)
             return IdentityErrors.Validation("The new password must be different from the current one.");
 
-        // One atomic, version-guarded transition: the new password, the security-version bump and the
-        // revocation of every session commit together. Of two concurrent resets with the same token
-        // only one can match the expected hash and version; the other finds the token no longer valid.
         var changed = await _users.TryChangePasswordAsync(
             user.Id,
             user.PasswordHash,
@@ -120,9 +119,10 @@ public sealed class PasswordResetService : IPasswordResetService
             return IdentityErrors.InvalidResetToken;
         }
 
+        _cache.Remove(SecurityVersionCacheKeys.For(user.Id));
+
         try
         {
-            // Best effort: the password is already changed, and a lockout expires by itself.
             await _lockouts.ClearLockoutAsync(user.Id, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -131,7 +131,6 @@ public sealed class PasswordResetService : IPasswordResetService
         }
 
         _logger.LogInformation("Password reset completed for user {UserId}.", user.Id);
-
         return Common.IdentityResult.Success();
     }
 

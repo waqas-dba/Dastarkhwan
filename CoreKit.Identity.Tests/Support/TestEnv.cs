@@ -227,11 +227,13 @@ internal sealed class FakeSessionIssuer : ISessionIssuer
         => Task.FromResult(IdentityResult.Success(Build(user)));
 
     public Task<IdentityResult<LoginResponse>> IssueForRefreshAsync(
-        User user, int expectedSecurityVersion, Guid familyId, CancellationToken ct = default)
+        User user, int expectedSecurityVersion, Guid familyId,
+        DateTime? familyStartedAt = null, CancellationToken ct = default)
         => Task.FromResult(IdentityResult.Success(Build(user)));
 
     public Task<IdentityResult<LoginResponse>> RotateAsync(
-        User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId, CancellationToken ct = default)
+        User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId,
+        DateTime? familyStartedAt = null, CancellationToken ct = default)
         => Task.FromResult(IdentityResult.Success(Build(user)));
 
     private static LoginResponse Build(User user) => new()

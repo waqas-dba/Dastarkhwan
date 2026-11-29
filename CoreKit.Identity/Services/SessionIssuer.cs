@@ -4,6 +4,8 @@ using CoreKit.Identity.Common;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
+using CoreKit.Identity.Settings;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Identity.Services;
 
@@ -13,30 +15,38 @@ public sealed class SessionIssuer : ISessionIssuer
     private readonly IRefreshTokenRepository _refreshTokenRepository;
     private readonly TimeProvider _time;
     private readonly IEnumerable<IAccessTokenClaimsContributor> _claimsContributors;
+    private readonly JwtOptions _jwt;
 
     public SessionIssuer(
         ITokenService tokens,
         IRefreshTokenRepository refreshTokenRepository,
         TimeProvider time,
-        IEnumerable<IAccessTokenClaimsContributor> claimsContributors)
+        IEnumerable<IAccessTokenClaimsContributor> claimsContributors,
+        IOptions<JwtOptions> jwt)
     {
         _tokens = tokens;
         _refreshTokenRepository = refreshTokenRepository;
         _time = time;
         _claimsContributors = claimsContributors;
+        _jwt = jwt.Value;
     }
 
     public Task<IdentityResult<LoginResponse>> IssueForLoginAsync(
         User user, int expectedSecurityVersion, CancellationToken ct = default)
-        => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: true, IdentityErrors.InvalidCredentials, familyId: null, oldTokenId: null, ct);
+        => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: true, IdentityErrors.InvalidCredentials,
+            familyId: null, oldTokenId: null, familyStartedAt: null, ct);
 
     public Task<IdentityResult<LoginResponse>> IssueForRefreshAsync(
-        User user, int expectedSecurityVersion, Guid familyId, CancellationToken ct = default)
-        => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: false, IdentityErrors.InvalidRefreshToken, familyId, oldTokenId: null, ct);
+        User user, int expectedSecurityVersion, Guid familyId,
+        DateTime? familyStartedAt = null, CancellationToken ct = default)
+        => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: false, IdentityErrors.InvalidRefreshToken,
+            familyId, oldTokenId: null, familyStartedAt, ct);
 
     public Task<IdentityResult<LoginResponse>> RotateAsync(
-        User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId, CancellationToken ct = default)
-        => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: false, IdentityErrors.InvalidRefreshToken, familyId, oldTokenId, ct);
+        User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId,
+        DateTime? familyStartedAt = null, CancellationToken ct = default)
+        => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: false, IdentityErrors.InvalidRefreshToken,
+            familyId, oldTokenId, familyStartedAt, ct);
 
     private async Task<IdentityResult<LoginResponse>> IssueCoreAsync(
         User user,
@@ -45,6 +55,7 @@ public sealed class SessionIssuer : ISessionIssuer
         Common.IdentityError failure,
         Guid? familyId,
         Guid? oldTokenId,
+        DateTime? familyStartedAt,
         CancellationToken ct)
     {
         // Collect extra claims from all registered contributors.
@@ -62,10 +73,33 @@ public sealed class SessionIssuer : ISessionIssuer
         var refreshToken = _tokens.CreateRefreshToken();
         var now = _time.GetUtcNow().UtcDateTime;
 
-        // Generate a new family ID for initial login; preserve the family ID for token rotation.
+        // Preserve the family ID for rotation; generate one for initial login.
         var tokenFamilyId = familyId ?? Guid.NewGuid();
+        var startedAt = familyStartedAt ?? now;
 
-        // Atomic rotation when oldTokenId is provided; guarded issuance for fresh login.
+        // Sliding expiry, but never beyond the absolute session cap measured from the original login.
+        var expiresAt = refreshToken.ExpiresAt;
+        if (_jwt.RefreshTokenAbsoluteDays > 0)
+        {
+            var cap = startedAt.AddDays(_jwt.RefreshTokenAbsoluteDays);
+            if (expiresAt > cap)
+                expiresAt = cap;
+        }
+
+        if (expiresAt <= now)
+            return failure;
+
+        var newToken = new RefreshToken
+        {
+            Id = Guid.NewGuid(),
+            UserId = user.Id,
+            TokenHash = refreshToken.TokenHash,
+            CreatedAt = now,
+            ExpiresAt = expiresAt,
+            FamilyId = tokenFamilyId,
+            FamilyStartedAt = startedAt
+        };
+
         GuardedIssuanceResult issuance;
         RotationResult? rotation = null;
 
@@ -78,52 +112,26 @@ public sealed class SessionIssuer : ISessionIssuer
                 expectedSecurityVersion,
                 now,
                 RefreshTokenRevokedReasons.Rotated,
-                new RefreshToken
-                {
-                    Id = Guid.NewGuid(),
-                    UserId = user.Id,
-                    TokenHash = refreshToken.TokenHash,
-                    CreatedAt = now,
-                    ExpiresAt = refreshToken.ExpiresAt,
-                    FamilyId = tokenFamilyId
-                },
+                TimeSpan.FromSeconds(Math.Max(_jwt.RefreshReuseGraceSeconds, 0)),
+                newToken,
                 ct);
 
-            // Convert rotation result to issuance result for unified handling
             issuance = rotation switch
             {
                 RotationResult.Rotated => GuardedIssuanceResult.Issued,
-                RotationResult.UserUnavailable => GuardedIssuanceResult.UserUnavailable,
-                RotationResult.ReplayDetected => GuardedIssuanceResult.UserUnavailable, // Treat replay as guard failure
                 RotationResult.InsertFailed => GuardedIssuanceResult.InsertFailed,
                 _ => GuardedIssuanceResult.UserUnavailable
             };
         }
         else
         {
-            // The only refresh-token insertion route: the guarded transactional insert re-checks the
-            // user row under a lock held until commit, so no session can be created from stale
-            // credential state. On refusal no token row exists and no response is produced.
             issuance = await _refreshTokenRepository.TryIssueGuardedAsync(
-                user.Id,
-                expectedSecurityVersion,
-                requireUnlocked,
-                now,
-                new RefreshToken
-                {
-                    Id = Guid.NewGuid(),
-                    UserId = user.Id,
-                    TokenHash = refreshToken.TokenHash,
-                    CreatedAt = now,
-                    ExpiresAt = refreshToken.ExpiresAt,
-                    FamilyId = tokenFamilyId
-                },
-                ct);
+                user.Id, expectedSecurityVersion, requireUnlocked, now, newToken, ct);
         }
 
         if (issuance != GuardedIssuanceResult.Issued)
         {
-            if (rotation == RotationResult.ReplayDetected)
+            if (rotation is RotationResult.ReplayDetected or RotationResult.ConcurrentRotation)
                 return IdentityErrors.InvalidRefreshToken;
             return failure;
         }
@@ -133,7 +141,7 @@ public sealed class SessionIssuer : ISessionIssuer
             AccessToken = accessToken.Token,
             AccessTokenExpiresAt = accessToken.ExpiresAt,
             RefreshToken = refreshToken.RawToken,
-            RefreshTokenExpiresAt = refreshToken.ExpiresAt,
+            RefreshTokenExpiresAt = expiresAt,
             User = IdentityMapper.ToDto(user)
         });
     }

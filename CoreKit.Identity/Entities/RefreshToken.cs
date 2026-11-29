@@ -27,6 +27,9 @@ public sealed class RefreshToken
     /// <summary>Reason for revocation. Null while the token is active.</summary>
     public string? RevokedReason { get; set; }
 
+    /// <summary>When the session (family) began. Null on rows created before this column existed.</summary>
+    public DateTime? FamilyStartedAt { get; set; }
+
     public User User { get; set; } = null!;
 
     /// <summary>True while the token has neither been revoked nor expired.</summary>

@@ -232,7 +232,7 @@ public sealed class AuthService : IAuthService
         // - User became inactive or security version changed (credential change, deactivation)
         // - Old token was already revoked (replay detected)
         // - Database constraint violation on new token insert
-        var issuance = await _sessions.RotateAsync(token.User, token.User.SecurityVersion, token.Id, token.FamilyId, ct);
+        var issuance = await _sessions.RotateAsync(token.User, token.User.SecurityVersion, token.Id, token.FamilyId, ct: ct);
 
         if (issuance.IsFailure)
         {

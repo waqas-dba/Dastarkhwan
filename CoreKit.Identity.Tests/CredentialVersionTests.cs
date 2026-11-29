@@ -3,6 +3,7 @@ using CoreKit.Identity.Common;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Repositories;
 using CoreKit.Identity.Security;
+using CoreKit.Identity.Services;
 using CoreKit.Identity.Settings;
 using CoreKit.Identity.Tests.Support;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -127,7 +128,8 @@ public sealed class CredentialVersionTests : IDisposable
             new FakeTokenService(),
             new RefreshTokenRepository(db),
             _env.Time,
-            Enumerable.Empty<IAccessTokenClaimsContributor>());
+            Enumerable.Empty<IAccessTokenClaimsContributor>(),
+            Options.Create(new JwtOptions()));
 
     /// <summary>
     /// A login service whose session issuer really stores refresh tokens. Refresh tests need this
@@ -159,6 +161,7 @@ public sealed class CredentialVersionTests : IDisposable
             new EmailVerificationTokenRepository(db),
             new FakeCurrentUserService(),
             new NullIdentityEmailSender(NullLogger<NullIdentityEmailSender>.Instance),
+            new FakeIdentityBackgroundWork(),
             Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = false }),
             _env.Time,
             NullLogger<EmailVerificationService>.Instance);
@@ -832,5 +835,10 @@ public sealed class CredentialVersionTests : IDisposable
 
         var token = Assert.Single(await ReadTokensAsync());
         Assert.Null(token.RevokedAt);
+    }
+
+    private sealed class FakeIdentityBackgroundWork : IIdentityBackgroundWork
+    {
+        public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work) => true;
     }
 }

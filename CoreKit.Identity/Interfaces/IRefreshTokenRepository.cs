@@ -46,6 +46,12 @@ public interface IRefreshTokenRepository
     /// The guard re-checks the user row (active, security version) while holding a row lock until commit.
     /// Returns the result of the rotation attempt.
     /// </summary>
+    /// <param name="reuseGrace">
+    /// How long after a rotation the previous token may be presented again without being treated as theft
+    /// (two tabs, a retried request). Within the grace window a late caller gets
+    /// <see cref="RotationResult.ConcurrentRotation"/> and the family stays alive; beyond it the family is
+    /// revoked as <see cref="RotationResult.ReplayDetected"/>.
+    /// </param>
     Task<RotationResult> TryRotateAsync(
         Guid userId,
         Guid oldTokenId,
@@ -53,6 +59,7 @@ public interface IRefreshTokenRepository
         int expectedSecurityVersion,
         DateTime now,
         string reason,
+        TimeSpan reuseGrace,
         RefreshToken newToken,
         CancellationToken ct = default);
 }
@@ -71,6 +78,9 @@ public enum RotationResult
 
     /// <summary>The old token was already revoked (replay detected). No rotation performed.</summary>
     ReplayDetected,
+
+    /// <summary>The token was rotated moments ago by a concurrent request. Reject this call, keep the family.</summary>
+    ConcurrentRotation,
 
     /// <summary>The token insert failed; the transaction was rolled back and nothing was stored.</summary>
     InsertFailed

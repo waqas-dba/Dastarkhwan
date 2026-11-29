@@ -115,6 +115,9 @@ public sealed class IntegrationRegistrationTests
 
         public Task SetPlatformUserRolesAsync(Guid userId, IReadOnlyCollection<Guid> roleIds, CancellationToken ct = default)
             => Task.CompletedTask;
+
+        public Task InvalidateUserAccessAsync(AccessScope scope, Guid userId, CancellationToken ct = default)
+            => Task.CompletedTask;
     }
 
     private sealed class FakeCurrentTenant : ICurrentTenant

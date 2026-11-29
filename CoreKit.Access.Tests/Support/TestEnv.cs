@@ -112,7 +112,7 @@ internal sealed class TestEnv : IDisposable
         Guard, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Options.Create(Config), Time);
 
     public AccessAssignmentService CreateAssignmentService() => new(
-        Guard, Membership, Roles, Assignments, Audit, UnitOfWork, Cache, Options.Create(Config), Time);
+        Guard, Access, Membership, Roles, Assignments, Audit, UnitOfWork, Cache, Options.Create(Config), Time);
 
     public AccessMaintenance CreateMaintenance() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time, TenantMembershipReader);
 

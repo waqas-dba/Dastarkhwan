@@ -19,23 +19,26 @@ public sealed class ClaimsAccessScopeContext : IAccessScopeContext
             if (user?.Identity?.IsAuthenticated != true)
                 return null;
 
-            // Check for platform admin claim (added by PlatformAdminClaimsContributor during token issuance).
-            // Platform administrators have platform scope regardless of tenant membership.
+            // 1. TENANT-FIRST: Respect the tenant explicitly resolved and validated
+            // by the TenantResolutionMiddleware. If the middleware verified membership
+            // and set the tenant in HttpContext.Items, we operate in the tenant scope.
+            var items = _accessor.HttpContext?.Items;
+            if (items is not null &&
+                items.TryGetValue(AccessScopeContextItemKeys.TenantId, out var value) &&
+                value is Guid id && id != Guid.Empty)
+            {
+                return AccessScope.ForTenant(id);
+            }
+
+            // 2. PLATFORM FALLBACK: If no tenant was resolved by the middleware
+            // (either no tenant claim, or path was excluded like /tenants/*),
+            // and the user is a platform admin, they operate in the platform plane.
             if (user.HasClaim("platform_admin", "true"))
             {
                 return AccessScope.ForPlatform(AccessScope.PlatformId);
             }
 
-            // Fall back to tenant scope from HttpContext.Items (set by TenantResolutionMiddleware).
-            var items = _accessor.HttpContext?.Items;
-            if (items is null || !items.TryGetValue(AccessScopeContextItemKeys.TenantId, out var value))
-                return null;
-
-            return value switch
-            {
-                Guid id when id != Guid.Empty => AccessScope.ForTenant(id),
-                _ => null
-            };
+            return null;
         }
     }
 }

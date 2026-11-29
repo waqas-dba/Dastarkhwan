@@ -6,10 +6,6 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Access.Services;
 
-/// <summary>
-/// Manages platform membership records. Membership exists independently of role assignments:
-/// a platform member with no assignments holds no permissions.
-/// </summary>
 internal sealed class PlatformMembershipService : IPlatformMembershipService
 {
     private readonly AccessDbContext _db;
@@ -45,22 +41,16 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
     {
         if (userId == Guid.Empty)
             return PlatformMemberResult.Fail(AccessErrorKind.Validation, "validation.failed", "A user id is required.");
-
         var guardResult = await _guard.RequirePlatformScopePermissionAsync(AccessPermissionNames.PlatformMembersManage, ct);
         if (guardResult.IsFailure)
             return PlatformMemberResult.Fail(guardResult.Error!.Kind, guardResult.Error!.Code, guardResult.Error!.Message);
-
         var existing = await _db.PlatformMembers
             .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, ct);
-
         var now = _time.GetUtcNow().UtcDateTime;
-
         if (existing is not null)
         {
             if (existing.RevokedAt is null)
-                return PlatformMemberResult.Ok(); // already an active member
-
-            // Reactivate with a new generation so old assignments stay inactive.
+                return PlatformMemberResult.Ok();
             existing.RevokedAt = null;
             existing.MembershipGeneration++;
             existing.JoinedAt = now;
@@ -77,16 +67,12 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
                 RevokedAt = null
             });
         }
-
         _audit.Record(AccessScope.ForPlatform(AccessScope.PlatformId),
             AccessAuditActions.MemberAdded, $"user: {userId}");
-
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
         {
             if (saveError.Kind == AccessErrorKind.Conflict)
             {
-                // Concurrent AddMember for the same user: another request inserted first.
-                // Reread the persisted state and succeed if the member is now active.
                 var raced = await _db.PlatformMembers
                     .AsNoTracking()
                     .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, ct);
@@ -98,7 +84,6 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
             }
             return PlatformMemberResult.Fail(saveError.Kind, saveError.Code, saveError.Message);
         }
-
         _cache.InvalidateUser(AccessScope.ForPlatform(AccessScope.PlatformId), userId);
         return PlatformMemberResult.Ok();
     }
@@ -107,32 +92,46 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
     {
         if (userId == Guid.Empty)
             return PlatformMemberResult.Fail(AccessErrorKind.Validation, "validation.failed", "A user id is required.");
-
         var guardResult = await _guard.RequirePlatformScopePermissionAsync(AccessPermissionNames.PlatformMembersManage, ct);
         if (guardResult.IsFailure)
             return PlatformMemberResult.Fail(guardResult.Error!.Kind, guardResult.Error!.Code, guardResult.Error!.Message);
 
-        var existing = await _db.PlatformMembers
-            .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, ct);
+        var nothingToRevoke = false;
+        var lastAdministrator = false;
+        var outcome = await _unitOfWork.SaveWithAdvisoryLockAsync(
+            AccessPlatformInvariants.AdministratorsLockKey,
+            async innerCt =>
+            {
+                nothingToRevoke = false;
+                lastAdministrator = false;
+                var existing = await _db.PlatformMembers
+                    .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, innerCt);
+                if (existing is not null)
+                    await _db.Entry(existing).ReloadAsync(innerCt);
+                if (existing is null || existing.RevokedAt is not null)
+                {
+                    nothingToRevoke = true;
+                    return;
+                }
+                if (await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                {
+                    lastAdministrator = true;
+                    return;
+                }
+                existing.RevokedAt = _time.GetUtcNow().UtcDateTime;
+                existing.MembershipGeneration++;
+                _audit.Record(AccessScope.ForPlatform(AccessScope.PlatformId),
+                    AccessAuditActions.MemberRevoked, $"user: {userId}");
+            },
+            ct);
 
-        if (existing is null || existing.RevokedAt is not null)
-            return PlatformMemberResult.Ok(); // already not a member
-
-        var admins = await _assignments.ListUserIdsWithRoleAsync(
-            AccessScope.ForPlatform(AccessScope.PlatformId), AccessValidation.NormalizeName("Administrator"), null, ct);
-        if (admins.Count == 1 && admins[0] == userId)
+        if (lastAdministrator)
             return PlatformMemberResult.Fail(
                 AccessErrorKind.Conflict, "conflict", "The last platform administrator cannot be revoked.");
-
-        existing.RevokedAt = _time.GetUtcNow().UtcDateTime;
-        existing.MembershipGeneration++;
-
-        _audit.Record(AccessScope.ForPlatform(AccessScope.PlatformId),
-            AccessAuditActions.MemberRevoked, $"user: {userId}");
-
-        if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
+        if (nothingToRevoke)
+            return PlatformMemberResult.Ok();
+        if (outcome.ToError() is { } saveError)
             return PlatformMemberResult.Fail(saveError.Kind, saveError.Code, saveError.Message);
-
         _cache.InvalidateUser(AccessScope.ForPlatform(AccessScope.PlatformId), userId);
         return PlatformMemberResult.Ok();
     }
@@ -141,7 +140,6 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
     {
         if (userId == Guid.Empty)
             return false;
-
         return await _db.PlatformMembers
             .AnyAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId && m.RevokedAt == null, ct);
     }

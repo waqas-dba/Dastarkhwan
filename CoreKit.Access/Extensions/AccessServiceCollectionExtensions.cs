@@ -79,6 +79,8 @@ b.Add("tenants.members.manage", "Manage tenant members");
         // C1: fail fast if the catalog is malformed.
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IHostedService, AccessCatalogStartupCheck>());
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IHostedService, PlatformAdministratorRoleSyncService>());
 
         // Persistence
         services.AddScoped<IAccessUnitOfWork, AccessUnitOfWork>();

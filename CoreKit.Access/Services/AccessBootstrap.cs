@@ -1,13 +1,9 @@
 namespace CoreKit.Access.Services;
 
-/// <summary>
-/// Trusted one-time platform provisioning. Bootstraps the initial platform administrator and records a
-/// System audit actor whose source identifies the trusted deployment origin. Not exposed to ordinary
-/// application callers and not registered in the general DI container; a trusted deployment path
-/// composes and invokes it directly.
-/// </summary>
 public sealed class AccessBootstrap : IAccessBootstrap
 {
+    private const string AdministratorDescription = "Platform administrator (holds every declared permission)";
+
     private readonly AccessDbContext _db;
     private readonly IAccessRoleRepository _roles;
     private readonly IAccessAssignmentRepository _assignments;
@@ -37,34 +33,42 @@ public sealed class AccessBootstrap : IAccessBootstrap
         _time = time;
     }
 
+    public async Task SyncPlatformAdministratorRoleAsync(CancellationToken ct = default)
+    {
+        await EnsurePlatformRoleAsync(
+            AccessPlatformInvariants.AdministratorRoleName,
+            AdministratorDescription,
+            _catalog.Names.ToArray(),
+            ct);
+    }
+
     public async Task BootstrapInitialPlatformAdminAsync(Guid userId, CancellationToken ct = default)
     {
         if (userId == Guid.Empty)
             throw new InvalidOperationException("A user id is required to bootstrap a platform administrator.");
 
         var scope = AccessScope.ForPlatform(AccessScope.PlatformId);
-
-        // The platform administrator must hold every declared permission (access.*, tenants.*,
-        // identity.users.*, ...). Otherwise nobody can ever grant those permissions (escalation guard).
         var adminRoleId = await EnsurePlatformRoleAsync(
-            "Administrator",
-            "Platform administrator (holds every declared permission)",
+            AccessPlatformInvariants.AdministratorRoleName,
+            AdministratorDescription,
             _catalog.Names.ToArray(),
             ct);
+        var adminRoleName = AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName);
 
         var outcome = await _unitOfWork.SaveWithAdvisoryLockAsync(
-            "access.platform.bootstrap", async innerCt =>
+            AccessPlatformInvariants.AdministratorsLockKey,
+            async innerCt =>
             {
-                // Re-check inside the lock: another instance may have bootstrapped already.
-                var hasOtherAdmin = await _db.Assignments
-                    .AnyAsync(a => a.RoleId == adminRoleId && a.UserId != userId, innerCt);
-                var alreadyAdmin = await _db.Assignments
-                    .AnyAsync(a => a.RoleId == adminRoleId && a.UserId == userId, innerCt);
-                if (alreadyAdmin || hasOtherAdmin) return;
+                var activeAdministrators = await _assignments.ListUserIdsWithRoleAsync(scope, adminRoleName, null, innerCt);
+                if (activeAdministrators.Count > 0)
+                    return;
 
+                var now = _time.GetUtcNow().UtcDateTime;
                 var member = await _db.PlatformMembers
                     .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, innerCt);
-                var now = _time.GetUtcNow().UtcDateTime;
+                if (member is not null)
+                    await _db.Entry(member).ReloadAsync(innerCt);
+
                 if (member is null)
                 {
                     var generation = await NextGenerationAsync(innerCt);
@@ -85,38 +89,42 @@ public sealed class AccessBootstrap : IAccessBootstrap
                     member.JoinedAt = now;
                 }
 
-                _assignments.Add(new AccessAssignment
+                var existing = await _db.Assignments
+                    .FirstOrDefaultAsync(a => a.RoleId == adminRoleId && a.UserId == userId, innerCt);
+                if (existing is not null)
                 {
-                    RoleId = adminRoleId,
-                    UserId = userId,
-                    ScopeType = scope.Type,
-                    ScopeId = scope.Id,
-                    MembershipGeneration = member.MembershipGeneration,
-                    AssignedAt = now
-                });
+                    existing.MembershipGeneration = member.MembershipGeneration;
+                    existing.AssignedAt = now;
+                }
+                else
+                {
+                    _assignments.Add(new AccessAssignment
+                    {
+                        RoleId = adminRoleId,
+                        UserId = userId,
+                        ScopeType = scope.Type,
+                        ScopeId = scope.Id,
+                        MembershipGeneration = member.MembershipGeneration,
+                        AssignedAt = now
+                    });
+                }
+
                 _audit.RecordSystem(scope, "platform.admin.bootstrap", "deployment.bootstrap", $"user: {userId}");
-            }, ct);
+            },
+            ct);
 
         EnsureSaved(outcome, "platform admin bootstrap");
         _cache.InvalidateUser(scope, userId);
     }
 
-    /// <summary>
-    /// Finds or creates a platform-scope role with this name and sets its permissions to exactly the
-    /// given set (adds missing, removes extra). Trusted system provisioning, used to keep the
-    /// Administrator role in step with the catalog during bootstrap. Returns the role id.
-    /// </summary>
     public async Task<Guid> EnsurePlatformRoleAsync(
         string name, string? description, IReadOnlyCollection<string> permissions, CancellationToken ct = default)
     {
         var scope = AccessScope.ForPlatform(AccessScope.PlatformId);
         var normalized = AccessValidation.NormalizeName(name);
-
         var existingId = (await _roles.ListAsync(scope, ct))
             .FirstOrDefault(r => r.NormalizedName == normalized)?.Id;
-
         AccessRole role;
-
         if (existingId is { } id)
         {
             role = await _roles.FindForUpdateAsync(scope, id, ct)
@@ -143,54 +151,41 @@ public sealed class AccessBootstrap : IAccessBootstrap
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Select(p => p.Trim().ToLowerInvariant())
             .ToHashSet(StringComparer.Ordinal);
-
         foreach (var link in role.Permissions.Where(p => !wanted.Contains(p.Permission)).ToList())
             role.Permissions.Remove(link);
-
         var current = role.Permissions.Select(p => p.Permission).ToHashSet(StringComparer.Ordinal);
-
         foreach (var permission in wanted.Where(p => !current.Contains(p)))
             role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
 
         var outcome = await _unitOfWork.SaveAsync(ct);
         if (outcome == SaveOutcome.ConstraintViolation)
         {
-            // Another instance won the race; re-fetch the existing role.
             var existing = await _roles.ListAsync(scope, ct);
             var existingRole = existing.FirstOrDefault(r => r.NormalizedName == normalized);
             if (existingRole is { } r)
             {
-                // Sync permissions to match what we intended (idempotent).
-                var wantedSet = wanted.ToHashSet(StringComparer.Ordinal);
-                foreach (var link in r.Permissions.Where(p => !wantedSet.Contains(p.Permission)).ToList())
+                foreach (var link in r.Permissions.Where(p => !wanted.Contains(p.Permission)).ToList())
                     r.Permissions.Remove(link);
                 var currentSet = r.Permissions.Select(p => p.Permission).ToHashSet(StringComparer.Ordinal);
-                foreach (var permission in wantedSet.Where(p => !currentSet.Contains(p)))
+                foreach (var permission in wanted.Where(p => !currentSet.Contains(p)))
                     r.Permissions.Add(new AccessRolePermission { RoleId = r.Id, Permission = permission });
-
-                var saveOutcome2 = await _unitOfWork.SaveAsync(ct);
-                if (saveOutcome2 != SaveOutcome.Saved)
+                var retryOutcome = await _unitOfWork.SaveAsync(ct);
+                if (retryOutcome != SaveOutcome.Saved)
                     throw new InvalidOperationException(
-                        $"Access platform role ensure re-sync was not persisted: the unit of work reported {saveOutcome2}.");
-
+                        $"Access platform role ensure re-sync was not persisted: the unit of work reported {retryOutcome}.");
                 _cache.InvalidateScope(scope);
                 return r.Id;
             }
             throw new InvalidOperationException(
                 "Access platform role ensure hit a constraint violation but the role does not exist.");
         }
-
         if (outcome != SaveOutcome.Saved)
             throw new InvalidOperationException(
                 $"Access platform role ensure was not persisted: the unit of work reported {outcome}.");
-
         _cache.InvalidateScope(scope);
-
         return role.Id;
     }
 
-    /// <summary>Throws unless the unit of work reports that the change was durably saved, so a failed save
-    /// is never mistaken for a successful no-op.</summary>
     private static void EnsureSaved(SaveOutcome outcome, string operation)
     {
         if (outcome != SaveOutcome.Saved)

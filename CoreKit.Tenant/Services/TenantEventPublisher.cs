@@ -7,10 +7,6 @@ public interface ITenantEventPublisher
     Task PublishAsync<TEvent>(TEvent tenantEvent, CancellationToken ct = default) where TEvent : ITenantEvent;
 }
 
-/// <summary>
-/// Delivers Tenant's events to their handlers. The three facts other modules care about are also announced
-/// as small integration events (ids only), so other modules can react without referencing Tenant internals.
-/// </summary>
 public sealed class TenantEventPublisher : ITenantEventPublisher
 {
     private readonly IServiceProvider _services;
@@ -33,14 +29,18 @@ public sealed class TenantEventPublisher : ITenantEventPublisher
             case TenantCreatedEvent created:
                 await DispatchAsync(new TenantCreated(created.TenantId, created.OccurredAt), created.TenantId, ct);
                 break;
-
             case TenantDeletedEvent deleted:
                 await DispatchAsync(new TenantDeleted(deleted.TenantId, deleted.OccurredAt), deleted.TenantId, ct);
                 break;
-
             case TenantMemberRemovedEvent removed:
                 await DispatchAsync(
                     new TenantMemberRemoved(removed.TenantId, removed.UserId, removed.OccurredAt), removed.TenantId, ct);
+                break;
+            case TenantMemberOwnershipChangedEvent ownership:
+                await DispatchAsync(
+                    new TenantMemberOwnershipChanged(
+                        ownership.TenantId, ownership.UserId, ownership.IsOwner, ownership.OccurredAt),
+                    ownership.TenantId, ct);
                 break;
         }
     }
@@ -60,7 +60,6 @@ public sealed class TenantEventPublisher : ITenantEventPublisher
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // The change is already saved. One broken subscriber must not undo it or block the others.
             _logger.LogError(ex, "A handler failed for {EventType} of tenant {TenantId}.", eventName, tenantId);
         }
     }

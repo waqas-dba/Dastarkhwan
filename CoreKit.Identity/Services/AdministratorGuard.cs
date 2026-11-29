@@ -7,18 +7,15 @@ namespace CoreKit.Identity.Services;
 
 public sealed class AdministratorGuard : IAdministratorGuard
 {
+    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+    private const string LockKey = "identity.platform.administrator-guard";
+
     private readonly IPlatformAdministratorProvider _provider;
     private readonly IdentityDbContext _db;
-    // In-process mutex serializing last-administrator checks so concurrent requests
-    // cannot both decide it is safe to deactivate the last active administrator.
-    // Cross-instance serialization is provided by the database-level advisory lock
-    // used by the Access unit of work; on non-PostgreSQL providers this guard is
-    // single-instance only, backed by the SecurityVersion check in TryDeactivateAsync.
-    private static readonly SemaphoreSlim s_adminCheckLock = new(1, 1);
 
     public AdministratorGuard(IPlatformAdministratorProvider provider,
-                              IUserRepository userRepository,
-                              IdentityDbContext db)
+        IUserRepository userRepository,
+        IdentityDbContext db)
     {
         _provider = provider;
         _db = db;
@@ -26,48 +23,40 @@ public sealed class AdministratorGuard : IAdministratorGuard
 
     public async Task<bool> IsLastActiveAdministratorAsync(Guid userId, CancellationToken ct = default)
     {
-        await s_adminCheckLock.WaitAsync(ct);
+        var ownsTransaction = _db.Database.CurrentTransaction is null;
+        IDbContextTransaction? transaction = null;
+        if (ownsTransaction)
+            transaction = await _db.Database.BeginTransactionAsync(ct);
         try
         {
-            return await CheckAsync(userId, ct);
+            if (_db.Database.ProviderName == NpgsqlProviderName)
+            {
+                await _db.Database.ExecuteSqlInterpolatedAsync(
+                    $"SELECT pg_advisory_xact_lock(hashtextextended({LockKey}, 0))", ct);
+            }
+            var result = await CheckAsync(userId, ct);
+            if (transaction is not null)
+                await transaction.CommitAsync(ct);
+            return result;
         }
         finally
         {
-            s_adminCheckLock.Release();
+            if (transaction is not null)
+                await transaction.DisposeAsync();
         }
     }
 
     private async Task<bool> CheckAsync(Guid userId, CancellationToken ct)
     {
-        var ownsTransaction = _db.Database.CurrentTransaction is null;
-        IDbContextTransaction? transaction = null;
-
-        if (ownsTransaction)
-            transaction = await _db.Database.BeginTransactionAsync(ct);
-
-        try
-        {
-            var adminUserIds = await _provider.GetPlatformAdministratorUserIdsAsync(ct);
-            if (adminUserIds.Count == 0)
-                return false;
-
-            var activeAdminIds = await _db.Users
-                .Where(u => adminUserIds.Contains(u.Id) && u.IsActive)
-                .Select(u => u.Id)
-                .ToListAsync(ct);
-
-            if (activeAdminIds.Count != 1)
-                return false;
-
-            return activeAdminIds[0] == userId;
-        }
-        finally
-        {
-            if (transaction is not null)
-            {
-                await transaction.CommitAsync(ct);
-                await transaction.DisposeAsync();
-            }
-        }
+        var adminUserIds = await _provider.GetPlatformAdministratorUserIdsAsync(ct);
+        if (adminUserIds.Count == 0)
+            return false;
+        var activeAdminIds = await _db.Users
+            .Where(u => adminUserIds.Contains(u.Id) && u.IsActive)
+            .Select(u => u.Id)
+            .ToListAsync(ct);
+        if (activeAdminIds.Count != 1)
+            return false;
+        return activeAdminIds[0] == userId;
     }
 }

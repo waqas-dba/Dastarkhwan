@@ -1,0 +1,24 @@
+using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Persistence;
+
+namespace CoreKit.Tenant.Services;
+
+public sealed class TenantMembershipQuery : ITenantMembershipQuery
+{
+    private readonly ITenantMemberRepository _members;
+    public TenantMembershipQuery(ITenantMemberRepository members) => _members = members;
+
+    public async Task<IReadOnlyList<TenantMemberSummary>> ListForUserAsync(
+        Guid userId, CancellationToken ct = default)
+    {
+        var rows = await _members.ListForUserIncludingRemovedAsync(userId, ct);
+        return rows.Select(m => new TenantMemberSummary(
+            m.TenantId, m.UserId, m.IsOwner, m.RemovedAt == null, m.MembershipGeneration)).ToList();
+    }
+
+    public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)
+        => _members.CountOwnersAsync(tenantId, ct);
+
+    public Task<Guid?> FindPreferredActiveTenantIdAsync(Guid userId, CancellationToken ct = default)
+        => _members.FindPreferredTenantIdAsync(userId, ct);
+}

@@ -50,7 +50,7 @@ internal sealed class TestEnv : IDisposable
         Audit = new AccessAuditRecorder(AuditRepo, User, Time);
         // Use test authority policy if provided, otherwise default to false (no fresh authority required)
         var authPolicy = authorityPolicy ?? new TestAuthorityPolicy();
-        Access = new AccessService(Membership, Assignments, Roles, Cache, Catalog, ScopeContext, User, authPolicy);
+        Access = new AccessService(Membership, Assignments, Roles, Cache, Catalog, ScopeContext, User, authPolicy, UnitOfWork, Options.Create(Config));
         Guard = new AccessGuard(ScopeContext, User, Access, authPolicy);
         TenantMembershipReader = new FakeTenantMembershipReader();
     }

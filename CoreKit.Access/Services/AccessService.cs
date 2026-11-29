@@ -19,6 +19,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
     private readonly IAccessScopeContext _scopeContext;
     private readonly IAccessCurrentUser _actor;
     private readonly IAuthorityPolicy _authorityPolicy;
+    private readonly IAccessUnitOfWork _unitOfWork;
+    private readonly IOptions<AccessOptions> _options;
     private readonly IAccessBackgroundContext? _background;
 
     public AccessService(
@@ -30,6 +32,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         IAccessScopeContext scopeContext,
         IAccessCurrentUser actor,
         IAuthorityPolicy authorityPolicy,
+        IAccessUnitOfWork unitOfWork,
+        IOptions<AccessOptions> options,
         IAccessBackgroundContext? background = null)
     {
         _membership = membership;
@@ -40,6 +44,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         _scopeContext = scopeContext;
         _actor = actor;
         _authorityPolicy = authorityPolicy;
+        _unitOfWork = unitOfWork;
+        _options = options;
         _background = background;
     }
 
@@ -47,6 +53,13 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
     {
         if (userId == Guid.Empty || !scope.IsValid)
             return EffectiveAccess.None;
+
+        var since = DateTime.UtcNow.AddSeconds(-_options.Value.CacheSeconds);
+        var latest = await _unitOfWork.LatestInvalidationSinceAsync(
+            scope.Type, scope.Id, userId, since, ct);
+        if (latest is not null)
+            _cache.InvalidateUser(scope, userId);
+
         return Narrow(await _cache.GetOrResolveAsync(scope, userId, innerCt => ResolveAsync(userId, scope, innerCt), ct));
     }
 

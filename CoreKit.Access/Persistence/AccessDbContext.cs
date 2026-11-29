@@ -16,6 +16,7 @@ public sealed class AccessDbContext : DbContext
 
     public DbSet<AccessAssignment> Assignments => Set<AccessAssignment>();
 
+    public DbSet<AccessCacheInvalidation> CacheInvalidations => Set<AccessCacheInvalidation>();
     public DbSet<AccessAuditEntry> AuditEntries => Set<AccessAuditEntry>();
 
     public DbSet<AccessPlatformMember> PlatformMembers => Set<AccessPlatformMember>();

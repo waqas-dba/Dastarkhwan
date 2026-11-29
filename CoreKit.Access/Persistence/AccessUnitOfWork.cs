@@ -23,6 +23,9 @@ public interface IAccessUnitOfWork
     /// </summary>
     Task<SaveOutcome> SaveWithAdvisoryLockAsync(
         string lockKey, Func<CancellationToken, Task> work, CancellationToken ct = default);
+
+    Task<DateTime?> LatestInvalidationSinceAsync(
+        string scopeType, Guid scopeId, Guid? userId, DateTime sinceUtc, CancellationToken ct = default);
 }
 
 public sealed class AccessUnitOfWork : IAccessUnitOfWork
@@ -94,6 +97,18 @@ public sealed class AccessUnitOfWork : IAccessUnitOfWork
                 return SaveOutcome.ConstraintViolation;
             }
         });
+    }
+
+    public async Task<DateTime?> LatestInvalidationSinceAsync(
+        string scopeType, Guid scopeId, Guid? userId, DateTime sinceUtc, CancellationToken ct = default)
+    {
+        var query = _db.CacheInvalidations.AsNoTracking()
+            .Where(x => x.ScopeType == scopeType && x.ScopeId == scopeId && x.OccurredAt > sinceUtc);
+        if (userId is { } uid)
+            query = query.Where(x => x.UserId == null || x.UserId == uid);
+        else
+            query = query.Where(x => x.UserId == null);
+        return await query.MaxAsync(x => (DateTime?)x.OccurredAt, ct);
     }
 }
 

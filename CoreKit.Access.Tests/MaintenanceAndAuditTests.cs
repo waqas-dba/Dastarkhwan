@@ -233,6 +233,10 @@ internal sealed class FailingUnitOfWork : IAccessUnitOfWork
     public Task<SaveOutcome> SaveWithAdvisoryLockAsync(
         string lockKey, Func<CancellationToken, Task> work, CancellationToken ct = default)
         => Task.FromResult(_outcome);
+
+    public Task<DateTime?> LatestInvalidationSinceAsync(
+        string scopeType, Guid scopeId, Guid? userId, DateTime sinceUtc, CancellationToken ct = default)
+        => Task.FromResult<DateTime?>(null);
 }
 
 

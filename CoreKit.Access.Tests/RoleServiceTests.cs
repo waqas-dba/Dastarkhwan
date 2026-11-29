@@ -835,6 +835,10 @@ internal sealed class CompetingWriterUnitOfWork : IAccessUnitOfWork
         string lockKey, Func<CancellationToken, Task> work, CancellationToken ct = default)
         => _inner!.SaveWithAdvisoryLockAsync(lockKey, work, ct);
 
+    public Task<DateTime?> LatestInvalidationSinceAsync(
+        string scopeType, Guid scopeId, Guid? userId, DateTime sinceUtc, CancellationToken ct = default)
+        => Task.FromResult<DateTime?>(null);
+
     private void AssertAuditEntryWasStaged()
     {
         Assert.Contains(

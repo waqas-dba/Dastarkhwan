@@ -108,6 +108,30 @@ namespace CoreKit.Access.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Access.Entities.AccessCacheInvalidation", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("OccurredAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("ScopeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ScopeType")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid?>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("CacheInvalidations", "access");
+                });
+
             modelBuilder.Entity("CoreKit.Access.Entities.AccessPlatformMember", b =>
                 {
                     b.Property<Guid>("PlatformId")

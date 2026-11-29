@@ -1,4 +1,5 @@
-﻿using CoreKit.Tenant.Resolution;
+﻿using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Resolution;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
@@ -145,7 +146,7 @@ public sealed class TenantResolutionMiddlewareTests : IDisposable
             },
             Options.Create(new TenantOptions()),
             NullLogger<TenantResolutionMiddleware>.Instance);
-        var membership = new TenantMembershipReader(_env.Members, _env.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(_env.Config));
+        var membership = new TenantMembershipReader(_env.Members, _env.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(_env.Config), Enumerable.Empty<IPlatformAdminMembershipResolver>());
 
         var options = Options.Create(_env.Config);
         var strategies = new ITenantResolutionStrategy[]
@@ -214,7 +215,7 @@ public sealed class TenantResolutionMiddlewareTests : IDisposable
             _ => Task.CompletedTask,
             Options.Create(new TenantOptions()),
             NullLogger<TenantResolutionMiddleware>.Instance);
-        var membership = new TenantMembershipReader(other.Members, other.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(other.Config));
+        var membership = new TenantMembershipReader(other.Members, other.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(other.Config), Enumerable.Empty<IPlatformAdminMembershipResolver>());
         var options = Options.Create(other.Config);
 
         await middleware.InvokeAsync(

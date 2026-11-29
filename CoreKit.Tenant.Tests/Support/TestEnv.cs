@@ -44,7 +44,7 @@ public sealed class TestEnv : IDisposable
         UnitOfWork = new TenantUnitOfWork(Db, NullLogger<TenantUnitOfWork>.Instance);
         Audit = new TenantAuditRecorder(AuditEntries, Actor, Time);
         InfoProvider = new TenantInfoProvider(Tenants, _cache, Options.Create(Config));
-        MembershipReader = new TenantMembershipReader(Members, Tenants, _cache, Options.Create(Config));
+        MembershipReader = new TenantMembershipReader(Members, Tenants, _cache, Options.Create(Config), Enumerable.Empty<IPlatformAdminMembershipResolver>());
 
         var handlers = new ServiceCollection();
         Record<TenantCreatedEvent>(handlers);

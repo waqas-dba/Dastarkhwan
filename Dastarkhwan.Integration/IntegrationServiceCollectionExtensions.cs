@@ -55,6 +55,10 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
         services.AddScoped<IPlatformAdministratorProvider, AccessPlatformAdministratorProvider>();
 
+        // Platform-admin membership fallback for the Tenant module.
+        services.TryAddEnumerable(
+            ServiceDescriptor.Scoped<IPlatformAdminMembershipResolver, AccessPlatformAdminMembershipResolver>());
+
         return services;
     }
 

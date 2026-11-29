@@ -94,9 +94,19 @@ public static class ServiceCollectionExtensions
             if (string.IsNullOrWhiteSpace(key))
                 return true;
 
-            var normalized = key.Trim().ToLowerInvariant();
+            var trimmed = key.Trim();
+
+            // Reject unexpanded environment-variable placeholders such as "${JWT_SIGNING_KEY}" or "%(KEY)s".
+            // These indicate a misconfigured deployment where the secret was never injected.
+            if (trimmed.StartsWith("${", StringComparison.Ordinal) ||
+                trimmed.StartsWith("%(", StringComparison.Ordinal) ||
+                trimmed.StartsWith("%{", StringComparison.Ordinal))
+                return true;
+
+            var normalized = trimmed.ToLowerInvariant();
             var placeholders = new[]
             {
+                // All previous known weak/placeholder patterns
                 "your-super-secret-signing-key-at-least-32-chars-long",
                 "your-secret-key-here",
                 "secret",
@@ -111,11 +121,16 @@ public static class ServiceCollectionExtensions
                 "insecure",
                 "weak",
                 "example",
-                "sample"
+                "sample",
+                // Patterns introduced by this project's own appsettings history
+                "dev-only",
+                "dev-signing-key",
+                "audit-signing-key",
+                "1234567890"
             };
 
             return placeholders.Any(p => normalized.Contains(p, StringComparison.OrdinalIgnoreCase))
-                || normalized.Length < 32; // Additional safety: keys shorter than 32 chars are likely placeholders
+                || normalized.Length < 32; // Keys shorter than 32 chars are always rejected
         }
 
         services.AddOptions<IdentityRateLimitOptions>()

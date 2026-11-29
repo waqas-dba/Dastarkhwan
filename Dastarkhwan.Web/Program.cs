@@ -21,7 +21,7 @@ using Dastarkhwan.Integration;
 using Dastarkhwan.Integration.Identity;
 using Dastarkhwan.Integration.Membership;
 using Dastarkhwan.Integration.Endpoints;
-using Dastarkhwan.Web.Configuration;
+using Dastarkhwan.Web.Middleware;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.ErrorHandling;
 using CoreKit.Access.Rls;
@@ -184,7 +184,10 @@ else
 }
 
 var seedOptions = builder.Configuration.GetSection("Identity:Seed").Get<IdentitySeedOptions>();
-if (seedOptions != null && !string.IsNullOrWhiteSpace(seedOptions.AdminEmail))
+// Security: seeding only runs when explicitly opted-in (Enabled = true).
+// NEVER enable in Production appsettings; gate via env-var Identity__Seed__Enabled=true
+// only during the initial deployment ceremony, then remove it.
+if (seedOptions is { Enabled: true } && !string.IsNullOrWhiteSpace(seedOptions.AdminEmail))
 {
     using var scope = app.Services.CreateScope();
     await scope.ServiceProvider.SeedIdentityAsync();
@@ -217,11 +220,17 @@ app.MapGet("/health/ready", async (
 
 app.UseForwardedHeaders();
 app.UseHsts();
+// Security headers on every response — applied before CORS to avoid header ordering issues.
+app.UseSecurityHeaders();
+// CORS must come BEFORE UseHttpsRedirection so OPTIONS preflights get CORS headers, not 307 redirects.
+app.UseCors("Default");
 app.UseHttpsRedirection();
 app.UsePlatformExceptionHandler();
-app.UseCors("Default");
+// UseIdentity = UseAuthentication + UseAuthorization (rate-limiter moved to explicit call below).
 app.UseIdentity();
+// UseRateLimiter must run AFTER UseTenant so ICurrentTenant is populated for per-tenant rate-limit policies.
 app.UseTenant();
+app.UseRateLimiter();
 app.UseRls();
 
 app.MapIdentity();

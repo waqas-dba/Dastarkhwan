@@ -375,7 +375,7 @@ public sealed class AccessBackgroundContextTests : IDisposable
         bool? allowed = null;
         AccessScope? scopeSeen = null;
 
-        var status = await Executor.RunAsSystemAsync("system.job", AccessScope.ForTenant(tenant), async (sp, ct) =>
+        var status = await Executor.RunAsSystemAsync("system.job", "test.AccessBackgroundContextTests", AccessScope.ForTenant(tenant), async (sp, ct) =>
         {
             userSeen = sp.GetRequiredService<IAccessCurrentUser>().UserId;
             authenticated = sp.GetRequiredService<IAccessCurrentUser>().IsAuthenticated;
@@ -401,11 +401,11 @@ public sealed class AccessBackgroundContextTests : IDisposable
         }
 
         Assert.Equal(AccessBackgroundRunStatus.ContextInvalid,
-            await Executor.RunAsSystemAsync("", null, Work));
+            await Executor.RunAsSystemAsync("", "test", null, Work));
         Assert.Equal(AccessBackgroundRunStatus.ContextInvalid,
-            await Executor.RunAsSystemAsync("system.job", AccessScope.ForTenant(Guid.Empty), Work));
+            await Executor.RunAsSystemAsync("system.job", "test", AccessScope.ForTenant(Guid.Empty), Work));
         Assert.Equal(AccessBackgroundRunStatus.ContextInvalid,
-            await Executor.RunAsSystemAsync("system.job", AccessScope.ForPlatform(AccessScope.PlatformId), Work));
+            await Executor.RunAsSystemAsync("system.job", "test", AccessScope.ForPlatform(AccessScope.PlatformId), Work));
         Assert.False(ran);
     }
 

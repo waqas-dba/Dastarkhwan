@@ -85,7 +85,13 @@ public sealed class AccessDbContext : DbContext
 
         modelBuilder.Entity<AccessAuditEntry>(b =>
         {
-            b.ToTable("ACCESS_AuditEntries");
+            // HasCheckConstraint moved inside ToTable() delegate to remove the EF Core 10 obsolescence warning.
+            b.ToTable("ACCESS_AuditEntries", t => t.HasCheckConstraint(
+                "CK_ACCESS_AuditEntries_Actor",
+                $@"(""ActorType"" = 'User' AND ""ActorUserId"" IS NOT NULL AND CAST(""ActorUserId"" AS VARCHAR(36)) <> '00000000-0000-0000-0000-000000000000' AND ""ActorSource"" IS NULL)
+    OR (""ActorType"" = 'System' AND ""ActorUserId"" IS NULL AND ""ActorSource"" IS NOT NULL AND length(trim(""ActorSource"", chr(9)||chr(10)||chr(13)||' ')) > 0)
+    OR (""ActorType"" = 'Unknown' AND ""ActorUserId"" IS NULL AND ""ActorSource"" IS NULL)
+    OR (""ActorType"" = 'Delegated' AND ""ActorUserId"" IS NOT NULL AND ""ActorSource"" IS NOT NULL AND length(trim(""ActorSource"", chr(9)||chr(10)||chr(13)||' ')) > 0)"));
             b.HasKey(x => x.Id);
             b.Property(x => x.Id).ValueGeneratedNever();
             b.Property(x => x.ScopeType).IsRequired().HasMaxLength(AccessScope.MaxTypeLength);
@@ -94,16 +100,6 @@ public sealed class AccessDbContext : DbContext
             b.Property(x => x.ActorSource).HasMaxLength(200);
             b.Property(x => x.Details).HasMaxLength(2000);
             b.HasIndex(x => new { x.ScopeType, x.ScopeId, x.OccurredAt });
-
-            // Persistence-level enforcement of the permitted actor combinations. Mirrors
-            // AccessAuditEntry.ValidateActor so the database is the final backstop even when
-            // entity metadata is written outside the audit recorder.
-            b.HasCheckConstraint(
-                "CK_ACCESS_AuditEntries_Actor",
-                $@"(""ActorType"" = 'User' AND ""ActorUserId"" IS NOT NULL AND CAST(""ActorUserId"" AS VARCHAR(36)) <> '00000000-0000-0000-0000-000000000000' AND ""ActorSource"" IS NULL)
-    OR (""ActorType"" = 'System' AND ""ActorUserId"" IS NULL AND ""ActorSource"" IS NOT NULL AND length(trim(""ActorSource"", chr(9)||chr(10)||chr(13)||' ')) > 0)
-    OR (""ActorType"" = 'Unknown' AND ""ActorUserId"" IS NULL AND ""ActorSource"" IS NULL)
-    OR (""ActorType"" = 'Delegated' AND ""ActorUserId"" IS NOT NULL AND ""ActorSource"" IS NOT NULL AND length(trim(""ActorSource"", chr(9)||chr(10)||chr(13)||' ')) > 0)");
         });
     }
 }

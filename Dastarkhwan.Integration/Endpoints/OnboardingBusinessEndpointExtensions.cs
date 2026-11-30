@@ -1,0 +1,47 @@
+using Dastarkhwan.Integration.Onboarding;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+
+namespace Dastarkhwan.Integration.Endpoints;
+
+/// <summary>Request to create a business during self-service onboarding.</summary>
+public sealed class CreateOnboardingBusinessRequest
+{
+    public string Name { get; set; } = string.Empty;
+    public string? Slug { get; set; }
+}
+
+public static class OnboardingBusinessEndpointExtensions
+{
+    public static IEndpointRouteBuilder MapOnboardingBusiness(
+        this IEndpointRouteBuilder app, string prefix = "/onboarding")
+    {
+        prefix = CoreKit.Access.Common.EndpointRoutes.NormalizePrefix(prefix);
+        var onboarding = app.MapGroup(prefix).WithTags("Onboarding");
+
+        onboarding.MapPost("/business", async (
+            CreateOnboardingBusinessRequest request,
+            IOnboardingBusinessService service,
+            CancellationToken ct) =>
+        {
+            var result = await service.CreateBusinessAsync(request.Name, request.Slug, ct);
+
+            return result.IsSuccess
+                ? Results.Created($"/onboarding/business/{result.TenantId}", new
+                {
+                    tenantId = result.TenantId,
+                    slug = result.Slug,
+                    name = result.Name
+                })
+                : Results.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Business creation failed",
+                    detail: result.Error);
+        })
+        .RequireAuthorization()
+        .RequireVerifiedEmail();
+
+        return app;
+    }
+}

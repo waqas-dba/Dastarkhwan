@@ -237,6 +237,7 @@ app.MapIdentity();
 app.MapIdentityRegistration();
 app.MapTenants();
 app.MapOnboarding();
+app.MapOnboardingBusiness();
 app.MapAccess();
 
 if (app.Environment.IsDevelopment())

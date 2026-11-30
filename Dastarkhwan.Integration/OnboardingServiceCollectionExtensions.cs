@@ -10,6 +10,7 @@ public static class OnboardingServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         services.TryAddScoped<IOnboardingStatusService, OnboardingStatusService>();
+        services.TryAddScoped<IOnboardingBusinessService, OnboardingBusinessService>();
         return services;
     }
 }

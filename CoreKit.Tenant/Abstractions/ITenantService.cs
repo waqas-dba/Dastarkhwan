@@ -13,6 +13,14 @@ public interface ITenantService
     /// <summary>Platform only.</summary>
     Task<TenantResult<TenantDto>> CreateAsync(CreateTenantRequest request, CancellationToken ct = default);
 
+    /// <summary>
+    /// Creates a tenant for self-service onboarding. The caller becomes the owner.
+    /// No platform permission required: this is a trusted internal path used by
+    /// <c>POST /onboarding/business</c> after email verification.
+    /// </summary>
+    Task<TenantResult<TenantDto>> CreateTenantForOnboardingAsync(
+        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default);
+
     /// <summary>A tenant may rename itself. Changing the slug is platform only.</summary>
     Task<TenantResult<TenantDto>> UpdateAsync(Guid id, UpdateTenantRequest request, CancellationToken ct = default);
 

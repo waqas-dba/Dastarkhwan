@@ -194,6 +194,84 @@ public sealed class TenantService : ITenantService
         return TenantResult.Success(TenantMapper.ToDto(tenant));
     }
 
+    public async Task<TenantResult<TenantDto>> CreateTenantForOnboardingAsync(
+        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default)
+    {
+        // No platform permission check: this is a trusted onboarding path.
+
+        var nameError = TenantValidation.ValidateName(request.Name, out var name);
+
+        if (nameError is not null)
+            return nameError;
+
+        if (ownerUserId == Guid.Empty)
+            return TenantErrors.Validation("The owner user id is not valid.");
+
+        string slug;
+
+        if (string.IsNullOrWhiteSpace(request.Slug))
+        {
+            var generated = await GenerateUniqueSlugAsync(name!, ct);
+
+            if (generated is null)
+                return TenantErrors.Conflict("A free slug could not be generated. Please choose one.");
+
+            slug = generated;
+        }
+        else
+        {
+            slug = TenantSlug.Normalize(request.Slug);
+
+            var slugError = TenantSlug.Validate(slug, _options.GetReservedSlugs());
+
+            if (slugError is not null)
+                return TenantErrors.Validation(slugError);
+
+            if (await _tenants.SlugExistsAsync(slug, null, ct))
+                return TenantErrors.Conflict("A tenant with this slug already exists.");
+        }
+
+        var now = Now();
+
+        var tenant = new TenantEntity
+        {
+            Id = Guid.NewGuid(),
+            Name = name!,
+            Slug = slug,
+            Status = TenantStatus.Active,
+            CreatedAt = now,
+            StatusChangedAt = now,
+            ConcurrencyStamp = Guid.NewGuid()
+        };
+
+        _tenants.Add(tenant);
+        _audit.Record(tenant.Id, TenantAuditActions.Created, $"slug: {slug}; status: {tenant.Status}");
+
+        _outbox.StageLifecycleEvent(
+            tenant, TenantOutboxEventTypes.TenantCreated, null, tenant.Status.ToString(), now);
+
+        var owner = new TenantMember
+        {
+            TenantId = tenant.Id,
+            UserId = ownerUserId,
+            IsOwner = true,
+            IsDefault = !await _members.HasDefaultAsync(ownerUserId, ct),
+            JoinedAt = now
+        };
+
+        _members.Add(owner);
+        _audit.Record(tenant.Id, TenantAuditActions.MemberAdded, $"user: {ownerUserId}; owner");
+        _outbox.StageMembershipEvent(tenant, TenantOutboxEventTypes.MemberAdded, owner, now);
+
+        if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
+            return saveError;
+
+        await _events.PublishAsync(new TenantCreatedEvent(tenant.Id, tenant.Slug, tenant.Name, tenant.Status, now), ct);
+        await _events.PublishAsync(new TenantMemberAddedEvent(tenant.Id, owner.UserId, true, now), ct);
+
+        return TenantResult.Success(TenantMapper.ToDto(tenant));
+    }
+
     public async Task<TenantResult<TenantDto>> UpdateAsync(Guid id, UpdateTenantRequest request, CancellationToken ct = default)
     {
         if (await _guard.EnsureCanAccessAsync(id, ct) is { } denied)

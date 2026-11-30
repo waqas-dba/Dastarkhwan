@@ -84,6 +84,7 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 
 builder.Services.AddHttpClient();
 builder.Services.AddIdentity(builder.Configuration);
+builder.Services.AddIdentityRegistration(builder.Configuration);
 
 builder.Services.AddProblemDetails();
 
@@ -110,6 +111,7 @@ builder.Services.AddScoped<IPlatformAdministratorProvider>(sp =>
 });
 
 builder.Services.AddDastarkhwanIntegration();
+builder.Services.AddDastarkhwanOnboarding();
 builder.Services.AddTenantRateLimiting(builder.Configuration);
 builder.Services.AddAccessRateLimiting();
 builder.Services.AddEmailSender();
@@ -232,7 +234,9 @@ app.UseRateLimiter();
 app.UseRls();
 
 app.MapIdentity();
+app.MapIdentityRegistration();
 app.MapTenants();
+app.MapOnboarding();
 app.MapAccess();
 
 if (app.Environment.IsDevelopment())

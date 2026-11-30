@@ -1,0 +1,69 @@
+using CoreKit.Identity.Interfaces;
+using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Entities;
+
+namespace Dastarkhwan.Integration.Onboarding;
+
+public interface IOnboardingStatusService
+{
+    /// <summary>Null when the caller is not an authenticated, active user.</summary>
+    Task<OnboardingStatus?> GetAsync(CancellationToken ct = default);
+}
+
+/// <summary>
+/// Reads the caller's state from the database through public Identity and Tenant contracts,
+/// never from JWT claims, so a stale token cannot skip a stage.
+/// </summary>
+public sealed class OnboardingStatusService : IOnboardingStatusService
+{
+    private readonly IAuthService _auth;
+    private readonly ITenantMembershipQuery _memberships;
+    private readonly ITenantInfoProvider _tenants;
+
+    public OnboardingStatusService(
+        IAuthService auth, ITenantMembershipQuery memberships, ITenantInfoProvider tenants)
+    {
+        _auth = auth;
+        _memberships = memberships;
+        _tenants = tenants;
+    }
+
+    public async Task<OnboardingStatus?> GetAsync(CancellationToken ct = default)
+    {
+        var current = await _auth.GetCurrentUserAsync(ct);
+        if (current.IsFailure)
+            return null;
+
+        var user = current.Value;
+        if (!user.IsActive)
+            return null;
+
+        if (!user.EmailConfirmed)
+            return new OnboardingStatus(
+                OnboardingStages.VerifyEmail, false, null, Array.Empty<OnboardingTenant>());
+
+        var tenants = new List<OnboardingTenant>();
+        foreach (var membership in await _memberships.ListForUserAsync(user.Id, ct))
+        {
+            if (!membership.IsActive)
+                continue;
+
+            var info = await _tenants.GetByIdAsync(membership.TenantId, ct);
+            if (info is null || info.Status == TenantStatus.Archived)
+                continue;
+
+            tenants.Add(new OnboardingTenant(
+                info.Id, info.Slug, info.Name, info.Status.ToString(), membership.IsOwner));
+        }
+
+        var preferred = tenants.Count == 0
+            ? null
+            : await _memberships.FindPreferredActiveTenantIdAsync(user.Id, ct);
+
+        return new OnboardingStatus(
+            tenants.Count == 0 ? OnboardingStages.CreateBusiness : OnboardingStages.Ready,
+            true,
+            preferred,
+            tenants);
+    }
+}

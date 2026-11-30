@@ -88,6 +88,7 @@ public static class TenantServiceCollectionExtensions
         services.AddScoped<ITenantService, TenantService>();
         services.AddScoped<ITenantSettingsService, TenantSettingsService>();
         services.AddScoped<ITenantMembershipService, TenantMembershipService>();
+        services.AddScoped<ITenantMembershipQuery, TenantMembershipQuery>();
         services.AddScoped<ITenantAuditLog, TenantAuditLog>();
         services.AddScoped<TenantMembershipReader>();
         services.AddScoped<ITenantMembershipReader>(sp => sp.GetRequiredService<TenantMembershipReader>());

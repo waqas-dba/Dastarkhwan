@@ -35,9 +35,12 @@ public static class OnboardingBusinessEndpointExtensions
                     name = result.Name
                 })
                 : Results.Problem(
-                    statusCode: StatusCodes.Status400BadRequest,
+                    statusCode: result.StatusCode ?? StatusCodes.Status400BadRequest,
                     title: "Business creation failed",
-                    detail: result.Error);
+                    detail: result.Error,
+                    extensions: result.ErrorCode is not null
+                        ? new Dictionary<string, object?> { ["errorCode"] = result.ErrorCode }
+                        : null);
         })
         .RequireAuthorization()
         .RequireVerifiedEmail();

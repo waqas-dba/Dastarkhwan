@@ -65,12 +65,8 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         var wanted = (request.RoleIds ?? new List<Guid>()).Where(id => id != Guid.Empty).Distinct().ToList();
         if (wanted.Count > _options.MaxRolesPerUser)
             return AccessErrors.Conflict($"A person can hold at most {_options.MaxRolesPerUser} roles.");
-        var wantedRoles = await _roles.FindManyAsync(scope, wanted, ct);
-        if (wantedRoles.Count != wanted.Count)
-            return AccessErrors.NotFound("One or more roles");
 
         var adminName = AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName);
-        var keepsAdministratorRole = wantedRoles.Any(r => r.NormalizedName == adminName);
         AccessError? earlyError = null;
         IReadOnlyList<AccessRoleDto>? earlyResult = null;
         var lockKey = AccessPlatformInvariants.AssignmentLockKey(scope, userId);
@@ -84,6 +80,13 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
                 earlyError = AccessErrors.Validation("The user is no longer a member of this scope.");
                 return;
             }
+            var wantedRoles = await _roles.FindManyAsync(scope, wanted, innerCt);
+            if (wantedRoles.Count != wanted.Count)
+            {
+                earlyError = AccessErrors.NotFound("One or more roles");
+                return;
+            }
+            var keepsAdministratorRole = wantedRoles.Any(r => r.NormalizedName == adminName);
             var generation = liveMember.MembershipGeneration;
             var freshAccess = await _access.GetFreshAccessAsync(actorId, scope, innerCt);
             if (scope.Type == AccessScope.PlatformType
@@ -150,6 +153,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
             _audit.Record(scope, AccessAuditActions.RolesAssigned,
                 $"user: {userId}; roles: {string.Join(", ", wantedRoles.Select(r => r.Name).Order(StringComparer.Ordinal))}; " +
                 $"added: {NamesOf(addedIds)}; removed: {NamesOf(removedIds)}");
+            _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
         }, ct);
 
         if (earlyError is not null) return earlyError;

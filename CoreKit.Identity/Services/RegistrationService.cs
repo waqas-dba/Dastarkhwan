@@ -61,7 +61,12 @@ public sealed class RegistrationService : IRegistrationService
         if (nameError is not null)
             return nameError;
 
-        // Hash before the duplicate check so "already registered" and "new account" cost the same time.
+        // Timing-equalized account-existence check.
+        // The expensive password hash (PBKDF2, ~210k iterations) is computed for BOTH the
+        // "already registered" and "new account" paths before the duplicate lookup, so the two
+        // outcomes cost the same and response time cannot be used to enumerate accounts.
+        // Do NOT move the duplicate check above the hash: that would let existing emails short-circuit
+        // before the hash and respond measurably faster, creating an enumeration oracle.
         var passwordHash = _hasher.Hash(request.Password);
 
         var normalizedEmail = IdentityNormalizer.NormalizeEmail(email);

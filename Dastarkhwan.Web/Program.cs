@@ -21,10 +21,10 @@ using Dastarkhwan.Integration;
 using Dastarkhwan.Integration.Identity;
 using Dastarkhwan.Integration.Membership;
 using Dastarkhwan.Integration.Endpoints;
+using Dastarkhwan.Web.Configuration;
 using Dastarkhwan.Web.Middleware;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.ErrorHandling;
-using CoreKit.Access.Rls;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -99,21 +99,12 @@ builder.Services.AddHostedService<IdentityTokenRetentionService>();
 builder.Services.AddIdentityOutboxRetention();
 builder.Services.AddTenant(builder.Configuration);
 builder.Services.AddAccess(builder.Configuration);
-builder.Services.AddAccessRls(builder.Configuration, b => b
-    .On<AccessDbContext>()
-    .On<IdentityDbContext>()
-    .On<TenantDbContext>());
-
-builder.Services.AddScoped<IPlatformAdministratorProvider>(sp =>
-{
-    var access = sp.GetRequiredService<IAccessService>();
-    return new AccessPlatformAdministratorProvider(access);
-});
 
 builder.Services.AddDastarkhwanIntegration();
 builder.Services.AddDastarkhwanOnboarding();
 builder.Services.AddTenantRateLimiting(builder.Configuration);
 builder.Services.AddAccessRateLimiting();
+builder.Services.AddHostedService<ForwardedHeadersStartupCheck>();
 builder.Services.AddEmailSender();
 
 if (builder.Environment.IsDevelopment())
@@ -132,20 +123,9 @@ builder.Services.AddAccessPermissions(p =>
         "sales.create", "sales.refund", "products.view", "products.manage",
         AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
     p.AddRoleTemplate("Cashier", "Rings up sales", "sales.create", "products.view");
-    p.Add("identity.users.read", "View users");
-    p.Add("identity.users.create", "Create users");
-    p.Add("identity.users.update", "Edit users");
-    p.Add("identity.users.delete", "Delete users");
 });
 
 var app = builder.Build();
-
-if (!app.Environment.IsDevelopment() && knownProxies.Length == 0)
-{
-    app.Logger.LogWarning(
-        "ForwardedHeaders:KnownProxies is empty. Behind a reverse proxy every client will share the proxy's IP address, " +
-        "which collapses per-IP rate limiting into a single bucket.");
-}
 
 if (app.Environment.IsDevelopment())
 {
@@ -231,7 +211,6 @@ app.UseIdentity();
 // UseRateLimiter must run AFTER UseTenant so ICurrentTenant is populated for per-tenant rate-limit policies.
 app.UseTenant();
 app.UseRateLimiter();
-app.UseRls();
 
 app.MapIdentity();
 app.MapIdentityRegistration();

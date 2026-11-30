@@ -43,8 +43,13 @@ internal sealed class AccessRoleService : IAccessRoleService
         if (call.IsFailure)
             return call.Error!;
 
-        return AccessResult.Success<IReadOnlyList<AccessPermissionDto>>(
-            _catalog.Permissions.Select(p => new AccessPermissionDto { Name = p.Name, Description = p.Description }).ToList());
+        var isTenantScope = call.Value.Scope.Type == AccessScope.TenantType;
+        var permissions = _catalog.Permissions
+            .Where(p => !isTenantScope || !AccessScopePolicy.IsPlatformOnly(p.Name))
+            .Select(p => new AccessPermissionDto { Name = p.Name, Description = p.Description })
+            .ToList();
+
+        return AccessResult.Success<IReadOnlyList<AccessPermissionDto>>(permissions);
     }
 
     public async Task<AccessResult<IReadOnlyList<AccessRoleDto>>> ListAsync(CancellationToken ct = default)
@@ -195,6 +200,7 @@ internal sealed class AccessRoleService : IAccessRoleService
 
         _audit.Record(scope, AccessAuditActions.RoleUpdated, $"role: {role.Name}; " + string.Join("; ", changes));
 
+        _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, null);
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
             return saveError;
 
@@ -250,6 +256,7 @@ internal sealed class AccessRoleService : IAccessRoleService
             AccessAuditActions.RolePermissionsChanged,
             $"role: {role.Name}; added: {string.Join(", ", added)}; removed: {string.Join(", ", removed)}");
 
+        _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, null);
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
             return saveError;
 

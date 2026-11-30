@@ -1,6 +1,7 @@
 using CoreKit.Access.Abstractions;
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Extensions;
+using CoreKit.Identity.Constants;
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Outbox;
 using CoreKit.Tenant.Abstractions;
@@ -28,6 +29,8 @@ public static class IntegrationServiceCollectionExtensions
         {
             foreach (var permission in TenantPermissionNames.All)
                 p.Add(permission.Name, permission.Description);
+            foreach (var permission in IdentityAccessPermissionNames.All)
+                p.Add(permission.Name, permission.Description);
         });
 
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorityPolicyContributor, PlatformSensitiveAuthorityContributor>());
@@ -42,22 +45,12 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccessTokenClaimsContributor, PlatformAdminClaimsContributor>());
 
         services.TryAddScoped<ITenantCurrentUser>(sp =>
-        {
-            var accessCurrentUser = sp.GetService<IAccessCurrentUser>();
-            return accessCurrentUser is not null ? new TenantCurrentUserBridge(accessCurrentUser) : null!;
-        });
+            new TenantCurrentUserBridge(sp.GetRequiredService<IAccessCurrentUser>()));
         services.TryAddScoped<ITenantPermissionChecker>(sp =>
-        {
-            var permissionChecker = sp.GetService<IPermissionChecker>();
-            return permissionChecker is not null ? new TenantPermissionCheckerBridge(permissionChecker) : null!;
-        });
+            new TenantPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
         services.AddScoped<IPlatformAdministratorProvider, AccessPlatformAdministratorProvider>();
-
-        // Platform-admin membership fallback for the Tenant module.
-        services.TryAddEnumerable(
-            ServiceDescriptor.Scoped<IPlatformAdminMembershipResolver, AccessPlatformAdminMembershipResolver>());
 
         return services;
     }

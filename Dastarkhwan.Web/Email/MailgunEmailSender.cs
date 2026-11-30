@@ -49,7 +49,7 @@ public sealed class MailgunEmailSender : IIdentityEmailSender
             ["html"] = body
         };
 
-        var request = new HttpRequestMessage(HttpMethod.Post, $"https://api.mailgun.net/v3/{_options.Domain}/messages")
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"https://api.mailgun.net/v3/{Uri.EscapeDataString(_options.Domain)}/messages")
         {
             Headers =
             {
@@ -61,7 +61,7 @@ public sealed class MailgunEmailSender : IIdentityEmailSender
 
         try
         {
-            var response = await _httpClient.SendAsync(request, ct);
+            using var response = await _httpClient.SendAsync(request, ct);
             if (!response.IsSuccessStatusCode)
             {
                 var error = await response.Content.ReadAsStringAsync(ct);

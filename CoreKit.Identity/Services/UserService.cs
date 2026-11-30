@@ -6,6 +6,8 @@ using CoreKit.Identity.Persistence;
 using CoreKit.Identity.Security;
 using CoreKit.Identity.Validation;
 using CoreKit.Identity.Contracts;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace CoreKit.Identity.Services;
 
@@ -25,6 +27,7 @@ public sealed class UserService : IUserService
     private readonly TimeProvider _time;
     private readonly CoreKit.Identity.Contracts.IUserDeletionGuard _deletionGuard;
     private readonly IIdentityEventPublisher _eventPublisher;
+    private readonly IMemoryCache? _cache;
 
     public UserService(
         IUserRepository userRepository,
@@ -35,7 +38,8 @@ public sealed class UserService : IUserService
         ICurrentUserService currentUser,
         TimeProvider time,
         CoreKit.Identity.Contracts.IUserDeletionGuard deletionGuard,
-        IIdentityEventPublisher eventPublisher)
+        IIdentityEventPublisher eventPublisher,
+        IMemoryCache? cache = null)
     {
         _userRepository = userRepository;
         _db = db;
@@ -46,6 +50,7 @@ public sealed class UserService : IUserService
         _time = time;
         _deletionGuard = deletionGuard;
         _eventPublisher = eventPublisher;
+        _cache = cache;
     }
 
     public async Task<IdentityResult<PagedResult<UserDto>>> ListAsync(UserListQuery query, CancellationToken ct = default)
@@ -160,11 +165,11 @@ public sealed class UserService : IUserService
         if (request.Email is not null)
             return IdentityErrors.Validation("The email address cannot be changed after account creation.");
 
-        var now = Now();
-
+        string? cleanedMobile = null;
+        string? normalizedMobile = null;
         if (request.Mobile is { } mobile && mobile != user.Mobile)
         {
-            var normalizedMobile = MobileValidator.Normalize(mobile);
+            normalizedMobile = MobileValidator.Normalize(mobile);
 
             if (normalizedMobile is null)
                 return IdentityErrors.Validation("A valid mobile number is required.");
@@ -172,72 +177,23 @@ public sealed class UserService : IUserService
             if (await _userRepository.MobileExistsAsync(normalizedMobile, id, ct))
                 return IdentityErrors.Conflict("A user with this mobile number already exists.");
 
-            user.Mobile = mobile.Trim();
-            user.NormalizedMobile = normalizedMobile;
+            cleanedMobile = mobile.Trim();
         }
 
-        if (request.DisplayName is not null)
+        string? cleanedDisplayName = null;
+        var hasDisplayNameChange = request.DisplayName is not null;
+        if (hasDisplayNameChange)
         {
-            var nameError = DisplayNameValidator.Validate(request.DisplayName, out var displayName);
+            var nameError = DisplayNameValidator.Validate(request.DisplayName, out cleanedDisplayName);
 
             if (nameError is not null)
                 return nameError;
-
-            user.DisplayName = displayName;
         }
 
-        if (request.IsActive is { } isActive && isActive != user.IsActive)
-        {
-            if (actorId == id)
-                return IdentityErrors.Forbidden("You cannot deactivate your own account.");
+        if (request.IsActive is { } targetActive && targetActive != user.IsActive && actorId == id)
+            return IdentityErrors.Forbidden("You cannot deactivate your own account.");
 
-            // Deactivation requires atomic check-and-act within a transaction to prevent
-            // race conditions with the last-admin guard.
-            await using var transaction = await _db.Database.BeginTransactionAsync(ct);
-
-            if (await _administratorGuard.IsLastActiveAdministratorAsync(id, ct))
-                return IdentityErrors.Conflict("The last active administrator cannot be deactivated.");
-
-            if (!isActive)
-            {
-                // If password change is also requested, do both atomically in a single transaction.
-                // Otherwise, use the existing deactivation-only path.
-                if (request.Password is not null)
-                {
-                    var passwordError = PasswordPolicy.Validate(request.Password, user.Email);
-                    if (passwordError is not null)
-                        return IdentityErrors.Validation(passwordError);
-
-                    var combined = await _userRepository.TryDeactivateAndChangePasswordAsync(
-                        id,
-                        user.SecurityVersion,
-                        user.PasswordHash,
-                        _hasher.Hash(request.Password),
-                        now,
-                        ct);
-
-                    if (combined != CredentialUpdateResult.Updated)
-                        return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
-
-                    // Both operations succeeded; skip the separate password change below.
-                    request.Password = null;
-                }
-                else
-                {
-                    var deactivated = await _userRepository.TryDeactivateAsync(id, user.SecurityVersion, now, ct);
-
-                    if (deactivated != CredentialUpdateResult.Updated)
-                        return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
-                }
-            }
-            else
-            {
-                user.IsActive = true;
-            }
-
-            await transaction.CommitAsync(ct);
-        }
-
+        string? newPasswordHash = null;
         if (request.Password is not null)
         {
             var passwordError = PasswordPolicy.Validate(request.Password, user.Email);
@@ -245,24 +201,101 @@ public sealed class UserService : IUserService
             if (passwordError is not null)
                 return IdentityErrors.Validation(passwordError);
 
-            var reset = await _userRepository.TryChangePasswordAsync(
-                id,
-                user.PasswordHash,
-                user.SecurityVersion,
-                _hasher.Hash(request.Password),
-                now,
-                bumpSecurityVersion: true,
-                revokeSessions: true,
-                ct);
-
-            if (reset != CredentialUpdateResult.Updated)
-                return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+            newPasswordHash = _hasher.Hash(request.Password);
         }
 
-        user.UpdatedAt = now;
+        var now = Now();
+        var deactivating = request.IsActive == false && user.IsActive;
+        var reactivating = request.IsActive == true && !user.IsActive;
+        var hasScalarChanges = cleanedMobile is not null || hasDisplayNameChange || reactivating;
 
-        if (!await _userRepository.UpdateAsync(user, ct))
-            return IdentityErrors.Conflict("A user with this email or mobile number already exists.");
+        CoreKit.Identity.Common.IdentityError? txError = null;
+        await ExecuteInTransactionAsync(async innerCt =>
+        {
+            txError = null;
+
+            if (deactivating && await _administratorGuard.IsLastActiveAdministratorAsync(id, innerCt))
+            {
+                txError = IdentityErrors.Conflict("The last active administrator cannot be deactivated.");
+                return false;
+            }
+
+            if (hasScalarChanges)
+            {
+                if (cleanedMobile is not null)
+                {
+                    user.Mobile = cleanedMobile;
+                    user.NormalizedMobile = normalizedMobile!;
+                }
+
+                if (hasDisplayNameChange)
+                    user.DisplayName = cleanedDisplayName;
+
+                if (reactivating)
+                    user.IsActive = true;
+
+                user.UpdatedAt = now;
+
+                if (!await _userRepository.UpdateAsync(user, innerCt))
+                {
+                    txError = IdentityErrors.Conflict("A user with this email or mobile number already exists.");
+                    return false;
+                }
+            }
+
+            if (deactivating && newPasswordHash is not null)
+            {
+                var combined = await _userRepository.TryDeactivateAndChangePasswordAsync(
+                    id,
+                    user.SecurityVersion,
+                    user.PasswordHash,
+                    newPasswordHash,
+                    now,
+                    innerCt);
+
+                if (combined != CredentialUpdateResult.Updated)
+                {
+                    txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+                    return false;
+                }
+            }
+            else if (deactivating)
+            {
+                var deactivated = await _userRepository.TryDeactivateAsync(id, user.SecurityVersion, now, innerCt);
+
+                if (deactivated != CredentialUpdateResult.Updated)
+                {
+                    txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+                    return false;
+                }
+            }
+            else if (newPasswordHash is not null)
+            {
+                var reset = await _userRepository.TryChangePasswordAsync(
+                    id,
+                    user.PasswordHash,
+                    user.SecurityVersion,
+                    newPasswordHash,
+                    now,
+                    bumpSecurityVersion: true,
+                    revokeSessions: true,
+                    innerCt);
+
+                if (reset != CredentialUpdateResult.Updated)
+                {
+                    txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+                    return false;
+                }
+            }
+
+            return true;
+        }, ct);
+
+        if (txError is not null)
+            return txError;
+
+        if (deactivating || newPasswordHash is not null)
+            _cache?.Remove(SecurityVersionCacheKeys.For(id));
 
         return await LoadDtoAsync(id, ct);
     }
@@ -280,23 +313,56 @@ public sealed class UserService : IUserService
         if (user is null)
             return IdentityErrors.NotFound("User");
 
-        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        CoreKit.Identity.Common.IdentityError? txError = null;
+        await ExecuteInTransactionAsync(async innerCt =>
+        {
+            txError = null;
 
-        if (await _administratorGuard.IsLastActiveAdministratorAsync(id, ct))
-            return IdentityErrors.Conflict("The last active administrator cannot be deleted.");
+            if (await _administratorGuard.IsLastActiveAdministratorAsync(id, innerCt))
+            {
+                txError = IdentityErrors.Conflict("The last active administrator cannot be deleted.");
+                return false;
+            }
 
-        if (!await _deletionGuard.CanDeleteUserAsync(id, ct))
-            return IdentityErrors.Conflict("Cannot delete a user who is an owner of an active tenant. Transfer ownership first.");
+            if (!await _deletionGuard.CanDeleteUserAsync(id, innerCt))
+            {
+                txError = IdentityErrors.Conflict("Cannot delete a user who is an owner of an active tenant. Transfer ownership first.");
+                return false;
+            }
 
-        _userRepository.StageDelete(user);
+            _userRepository.StageDelete(user);
 
-        var now = Now();
-        await _eventPublisher.PublishAsync(new IdentityUserDeleted(id, now), ct);
+            var now = Now();
+            await _eventPublisher.PublishAsync(new IdentityUserDeleted(id, now), innerCt);
 
-        await _db.SaveChangesAsync(ct);
-        await transaction.CommitAsync(ct);
+            await _db.SaveChangesAsync(innerCt);
+            return true;
+        }, ct);
 
+        if (txError is not null)
+            return txError;
+
+        _cache?.Remove(SecurityVersionCacheKeys.For(id));
         return Common.IdentityResult.Success();
+    }
+
+    private async Task ExecuteInTransactionAsync(Func<CancellationToken, Task<bool>> work, CancellationToken ct)
+    {
+        if (_db.Database.CurrentTransaction is not null)
+        {
+            await work(ct);
+            return;
+        }
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+            if (await work(ct))
+                await transaction.CommitAsync(ct);
+            else
+                await transaction.RollbackAsync(ct);
+        });
     }
 
     private DateTime Now() => _time.GetUtcNow().UtcDateTime;

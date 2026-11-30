@@ -1,10 +1,13 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Models;
+using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration.Onboarding;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Dastarkhwan.Integration.Onboarding;
@@ -17,6 +20,8 @@ public sealed class OnboardingBusinessResult
     public string? Slug { get; init; }
     public string? Name { get; init; }
     public string? Error { get; init; }
+    public string? ErrorCode { get; init; }
+    public int? StatusCode { get; init; }
 }
 
 /// <summary>Service for creating a tenant on behalf of a self-registering user.</summary>
@@ -33,24 +38,29 @@ public interface IOnboardingBusinessService
 
 public sealed class OnboardingBusinessService : IOnboardingBusinessService
 {
+    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+
     private readonly ITenantService _tenantService;
     private readonly ITenantMembershipService _membershipService;
     private readonly IAccessMaintenance _maintenance;
     private readonly IAuthService _auth;
     private readonly ILogger<OnboardingBusinessService> _logger;
+    private readonly TenantDbContext? _tenantDb;
 
     public OnboardingBusinessService(
         ITenantService tenantService,
         ITenantMembershipService membershipService,
         IAccessMaintenance maintenance,
         IAuthService auth,
-        ILogger<OnboardingBusinessService> logger)
+        ILogger<OnboardingBusinessService> logger,
+        TenantDbContext? tenantDb = null)
     {
         _tenantService = tenantService;
         _membershipService = membershipService;
         _maintenance = maintenance;
         _auth = auth;
         _logger = logger;
+        _tenantDb = tenantDb;
     }
 
     public async Task<OnboardingBusinessResult> CreateBusinessAsync(
@@ -60,7 +70,13 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         if (current.IsFailure)
         {
             _logger.LogWarning("Business creation attempted by unauthenticated user.");
-            return new OnboardingBusinessResult { IsSuccess = false, Error = "not_authenticated" };
+            return new OnboardingBusinessResult
+            {
+                IsSuccess = false,
+                Error = "You are not signed in.",
+                ErrorCode = "auth.not_authenticated",
+                StatusCode = 401
+            };
         }
 
         var user = current.Value;
@@ -68,17 +84,54 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         if (!user.IsActive)
         {
             _logger.LogWarning("Business creation attempted by inactive user {UserId}.", user.Id);
-            return new OnboardingBusinessResult { IsSuccess = false, Error = "account_inactive" };
+            return new OnboardingBusinessResult
+            {
+                IsSuccess = false,
+                Error = "Your account is inactive.",
+                ErrorCode = "account_inactive",
+                StatusCode = 403
+            };
         }
 
         if (!user.EmailConfirmed)
         {
             _logger.LogWarning("Business creation attempted by unverified user {UserId}.", user.Id);
-            return new OnboardingBusinessResult { IsSuccess = false, Error = "email_not_confirmed" };
+            return new OnboardingBusinessResult
+            {
+                IsSuccess = false,
+                Error = "Please confirm your email address first.",
+                ErrorCode = "auth.email_not_confirmed",
+                StatusCode = 403
+            };
         }
 
+        if (_tenantDb is not null && _tenantDb.Database.ProviderName == NpgsqlProviderName && _tenantDb.Database.CurrentTransaction is null)
+        {
+            var strategy = _tenantDb.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _tenantDb.Database.BeginTransactionAsync(ct);
+                var lockKey = $"onboarding.business:{user.Id:N}";
+                await _tenantDb.Database.ExecuteSqlInterpolatedAsync(
+                    $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+
+                var res = await CreateOrReturnExistingAsync(user.Id, name, slug, ct);
+                if (res.IsSuccess)
+                    await tx.CommitAsync(ct);
+                else
+                    await tx.RollbackAsync(ct);
+                return res;
+            });
+        }
+
+        return await CreateOrReturnExistingAsync(user.Id, name, slug, ct);
+    }
+
+    private async Task<OnboardingBusinessResult> CreateOrReturnExistingAsync(
+        Guid userId, string name, string? slug, CancellationToken ct)
+    {
         // Idempotent: if the caller already owns an active tenant, return it instead of creating a duplicate.
-        var memberships = await _membershipService.ListForUserAsync(user.Id, ct);
+        var memberships = await _membershipService.ListForUserAsync(userId, ct);
         if (memberships.IsSuccess)
         {
             var existingOwnerTenant = memberships.Value
@@ -86,7 +139,7 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             if (existingOwnerTenant is not null)
             {
                 _logger.LogInformation(
-                    "User {UserId} already owns tenant {TenantId} ({Slug}); returning existing.", user.Id,
+                    "User {UserId} already owns tenant {TenantId} ({Slug}); returning existing.", userId,
                     existingOwnerTenant.TenantId, existingOwnerTenant.Slug);
                 return new OnboardingBusinessResult
                 {
@@ -104,31 +157,33 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                 Name = name,
                 Slug = slug,
                 ActivateImmediately = true,
-                OwnerUserId = user.Id
+                OwnerUserId = userId
             },
-            user.Id,
+            userId,
             ct);
 
         if (createResult.IsFailure)
         {
+            var err = createResult.Error!;
             _logger.LogWarning(
-                "Business creation failed for user {UserId}: {Error}", user.Id,
-                createResult.Error?.Message);
+                "Business creation failed for user {UserId}: {Error}", userId, err.Message);
             return new OnboardingBusinessResult
             {
                 IsSuccess = false,
-                Error = createResult.Error?.Message ?? "tenant_creation_failed"
+                Error = err.Message,
+                ErrorCode = err.Code,
+                StatusCode = MapStatusCode(err.Kind)
             };
         }
 
         var tenantId = createResult.Value.Id;
 
-        // Provision default Access roles (Owner, Manager, Cashier) for the tenant scope.
+        // Ensure default Access roles (Owner, Manager, Cashier) exist for the tenant scope.
         await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenantId), ct);
 
         _logger.LogInformation(
             "User {UserId} created business {TenantId} ({Slug}) with name '{Name}'.",
-            user.Id, tenantId, createResult.Value.Slug, createResult.Value.Name);
+            userId, tenantId, createResult.Value.Slug, createResult.Value.Name);
 
         return new OnboardingBusinessResult
         {
@@ -138,4 +193,14 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             Name = createResult.Value.Name
         };
     }
+
+    private static int MapStatusCode(TenantErrorKind kind) => kind switch
+    {
+        TenantErrorKind.Validation => 400,
+        TenantErrorKind.Unauthorized => 401,
+        TenantErrorKind.Forbidden => 403,
+        TenantErrorKind.NotFound => 404,
+        TenantErrorKind.Conflict => 409,
+        _ => 500
+    };
 }

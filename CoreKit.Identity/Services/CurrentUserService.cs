@@ -18,13 +18,18 @@ public sealed class CurrentUserService : ICurrentUserService
     {
         get
         {
+            if (!IsAuthenticated)
+                return null;
+
             var value = Principal?.FindFirst("sub")?.Value
                         ?? Principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
-            return Guid.TryParse(value, out var id) ? id : null;
+            return Guid.TryParse(value, out var id) && id != Guid.Empty ? id : null;
         }
     }
 
     public string? Email
-        => Principal?.FindFirst("email")?.Value ?? Principal?.FindFirst(ClaimTypes.Email)?.Value;
+        => IsAuthenticated
+            ? Principal?.FindFirst("email")?.Value ?? Principal?.FindFirst(ClaimTypes.Email)?.Value
+            : null;
 }

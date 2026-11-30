@@ -29,8 +29,6 @@ public sealed class UserDeletionGuard : IUserDeletionGuard
                 continue;
             if (membership.Tenant.Status == TenantStatus.Archived)
                 continue;
-            if (membership.Tenant.Status != TenantStatus.Active)
-                continue;
             if (await _memberRepository.CountOwnersAsync(membership.TenantId, ct) <= 1)
                 return false;
         }

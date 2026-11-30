@@ -237,6 +237,10 @@ internal sealed class FailingUnitOfWork : IAccessUnitOfWork
     public Task<DateTime?> LatestInvalidationSinceAsync(
         string scopeType, Guid scopeId, Guid? userId, DateTime sinceUtc, CancellationToken ct = default)
         => Task.FromResult<DateTime?>(null);
+
+    public void StageCacheInvalidation(string scopeType, Guid scopeId, Guid? userId)
+    {
+    }
 }
 
 

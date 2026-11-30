@@ -4,6 +4,7 @@ using CoreKit.Identity.Models;
 using CoreKit.Identity.Normalization;
 using CoreKit.Identity.Security;
 using CoreKit.Identity.Settings;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -29,6 +30,7 @@ public sealed class AuthService : IAuthService
     private readonly TimeProvider _time;
     private readonly ILoginRiskGate _risk;
     private readonly ILogger<AuthService> _logger;
+    private readonly IMemoryCache? _cache;
 
     public AuthService(
         IUserRepository userRepository,
@@ -41,7 +43,8 @@ public sealed class AuthService : IAuthService
         IOptions<IdentityLockoutOptions> lockoutOptions,
         TimeProvider time,
         ILoginRiskGate risk,
-        ILogger<AuthService> logger)
+        ILogger<AuthService> logger,
+        IMemoryCache? cache = null)
     {
         _userRepository = userRepository;
         _refreshTokenRepository = refreshTokenRepository;
@@ -54,6 +57,7 @@ public sealed class AuthService : IAuthService
         _time = time;
         _risk = risk;
         _logger = logger;
+        _cache = cache;
     }
 
     public async Task<IdentityResult<LoginResponse>> LoginAsync(LoginRequest request, CancellationToken ct = default)
@@ -322,6 +326,7 @@ public sealed class AuthService : IAuthService
             return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
         }
 
+        _cache?.Remove(SecurityVersionCacheKeys.For(userId));
         return Common.IdentityResult.Success();
     }
 

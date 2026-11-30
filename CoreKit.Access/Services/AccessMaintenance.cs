@@ -43,15 +43,21 @@ internal sealed class AccessMaintenance : IAccessMaintenance
             return;
         await _assignments.RemoveUserAsync(scope, userId, ct);
         _audit.Record(scope, AccessAuditActions.UserRemoved, $"user: {userId}");
+        _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
         EnsureSaved(await _unitOfWork.SaveAsync(ct), "user removal");
         _cache.InvalidateUser(scope, userId);
     }
 
-    public Task InvalidateUserAccessAsync(AccessScope scope, Guid userId, CancellationToken ct = default)
+    public async Task InvalidateUserAccessAsync(AccessScope scope, Guid userId, CancellationToken ct = default)
     {
         if (scope.IsValid && userId != Guid.Empty)
+        {
+            // The change that triggered this lives in another module's transaction, so the invalidation
+            // record is committed on its own here; other nodes still observe it via LatestInvalidationSinceAsync.
+            _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
+            EnsureSaved(await _unitOfWork.SaveAsync(ct), "user cache invalidation");
             _cache.InvalidateUser(scope, userId);
-        return Task.CompletedTask;
+        }
     }
 
     public async Task RemoveScopeAsync(AccessScope scope, CancellationToken ct = default)
@@ -61,6 +67,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         await _assignments.RemoveScopeAsync(scope, ct);
         await _roles.RemoveScopeAsync(scope, ct);
         _audit.Record(scope, AccessAuditActions.ScopeRemoved);
+        _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, null);
         EnsureSaved(await _unitOfWork.SaveAsync(ct), "scope removal");
         _cache.InvalidateScope(scope);
     }
@@ -140,7 +147,20 @@ internal sealed class AccessMaintenance : IAccessMaintenance
             });
         }
         _audit.Record(AccessScope.ForPlatform(AccessScope.PlatformId), AccessAuditActions.MemberAdded, $"user: {userId}");
-        EnsureSaved(await _unitOfWork.SaveAsync(ct), "platform member add");
+        _unitOfWork.StageCacheInvalidation(AccessScope.PlatformType, AccessScope.PlatformId, userId);
+        var outcome = await _unitOfWork.SaveAsync(ct);
+        if (outcome == SaveOutcome.ConstraintViolation)
+        {
+            var raced = await _db.PlatformMembers
+                .AsNoTracking()
+                .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, ct);
+            if (raced is not null && raced.RevokedAt is null)
+            {
+                _cache.InvalidateUser(AccessScope.ForPlatform(AccessScope.PlatformId), userId);
+                return;
+            }
+        }
+        EnsureSaved(outcome, "platform member add");
         _cache.InvalidateUser(AccessScope.ForPlatform(AccessScope.PlatformId), userId);
     }
 
@@ -166,6 +186,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                 existing.RevokedAt = _time.GetUtcNow().UtcDateTime;
                 existing.MembershipGeneration++;
                 _audit.Record(platformScope, AccessAuditActions.MemberRevoked, $"user: {userId}");
+                _unitOfWork.StageCacheInvalidation(platformScope.Type, platformScope.Id, userId);
             },
             ct);
         if (refusal is not null)
@@ -224,6 +245,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                     scope,
                     AccessAuditActions.RolesAssigned,
                     $"user: {userId}; roles: {string.Join(", ", wantedRoles.Select(r => r.Name).Order(StringComparer.Ordinal))}");
+                _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
             },
             ct);
         if (refusal is not null)
@@ -265,6 +287,10 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                     platformMember.MembershipGeneration++;
                     _audit.Record(platformScope, AccessAuditActions.MemberRevoked, $"user: {userId}; account-deleted");
                 }
+                foreach (var scope in scopes)
+                    _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
+                if (revokePlatform)
+                    _unitOfWork.StageCacheInvalidation(platformScope.Type, platformScope.Id, userId);
             },
             ct);
         if (refusal is not null)

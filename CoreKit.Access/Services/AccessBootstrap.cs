@@ -110,6 +110,7 @@ public sealed class AccessBootstrap : IAccessBootstrap
                 }
 
                 _audit.RecordSystem(scope, "platform.admin.bootstrap", "deployment.bootstrap", $"user: {userId}");
+                _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
             },
             ct);
 
@@ -157,6 +158,7 @@ public sealed class AccessBootstrap : IAccessBootstrap
         foreach (var permission in wanted.Where(p => !current.Contains(p)))
             role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
 
+        _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, null);
         var outcome = await _unitOfWork.SaveAsync(ct);
         if (outcome == SaveOutcome.ConstraintViolation)
         {

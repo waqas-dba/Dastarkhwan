@@ -263,9 +263,9 @@ public static class ServiceCollectionExtensions
                             var userRepository = context.HttpContext.RequestServices.GetRequiredService<IUserRepository>();
                             var user = await userRepository.FindByIdAsync(userId, context.HttpContext.RequestAborted);
 
-                            if (user is null)
+                            if (user is null || !user.IsActive)
                             {
-                                context.Fail("User not found.");
+                                context.Fail("User not found or inactive.");
                                 return;
                             }
 
@@ -296,7 +296,8 @@ public static class ServiceCollectionExtensions
                     return RateLimitPartition.GetNoLimiter("identity-unlimited");
 
                 // Behind a reverse proxy this is the proxy's address unless forwarded headers are configured.
-                var client = (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown") + ":" + httpContext.Request.Path.Value;
+                var normalizedPath = (httpContext.Request.Path.Value ?? string.Empty).TrimEnd('/').ToLowerInvariant();
+                var client = (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown") + ":" + normalizedPath;
 
                 return RateLimitPartition.GetFixedWindowLimiter(client, _ => new FixedWindowRateLimiterOptions
                 {

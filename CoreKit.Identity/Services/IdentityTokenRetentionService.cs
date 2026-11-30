@@ -42,15 +42,36 @@ public sealed class IdentityTokenRetentionService : BackgroundService
 
     private async Task PurgeAsync(CancellationToken ct)
     {
+        const int batchSize = 1000;
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
         var cutoff = _time.GetUtcNow().UtcDateTime - Grace;
 
-        var refresh = await db.RefreshTokens.Where(t => t.ExpiresAt < cutoff).ExecuteDeleteAsync(ct);
-        var verify = await db.EmailVerificationTokens.Where(t => t.ExpiresAt < cutoff).ExecuteDeleteAsync(ct);
+        var totalRefresh = 0;
+        int deleted;
+        do
+        {
+            deleted = await db.RefreshTokens
+                .Where(t => t.ExpiresAt < cutoff)
+                .OrderBy(t => t.ExpiresAt)
+                .Take(batchSize)
+                .ExecuteDeleteAsync(ct);
+            totalRefresh += deleted;
+        } while (deleted == batchSize);
 
-        if (refresh > 0 || verify > 0)
+        var totalVerify = 0;
+        do
+        {
+            deleted = await db.EmailVerificationTokens
+                .Where(t => t.ExpiresAt < cutoff)
+                .OrderBy(t => t.ExpiresAt)
+                .Take(batchSize)
+                .ExecuteDeleteAsync(ct);
+            totalVerify += deleted;
+        } while (deleted == batchSize);
+
+        if (totalRefresh > 0 || totalVerify > 0)
             _logger.LogInformation(
-                "Identity token retention removed {Refresh} refresh and {Verify} verification token(s).", refresh, verify);
+                "Identity token retention removed {Refresh} refresh and {Verify} verification token(s).", totalRefresh, totalVerify);
     }
 }

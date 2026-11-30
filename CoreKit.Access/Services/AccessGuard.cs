@@ -52,5 +52,5 @@ internal sealed class AccessGuard
     }
 
     public static bool Holds(EffectiveAccess actor, IEnumerable<string> permissions)
-        => actor.IsOwner || permissions.All(actor.Permissions.Contains);
+        => permissions.All(actor.Has);
 }

@@ -89,8 +89,9 @@ public static class TenantServiceCollectionExtensions
         services.AddScoped<ITenantSettingsService, TenantSettingsService>();
         services.AddScoped<ITenantMembershipService, TenantMembershipService>();
         services.AddScoped<ITenantAuditLog, TenantAuditLog>();
-        services.AddScoped<ITenantMembershipReader, TenantMembershipReader>();
-        services.AddScoped<ITenantMembershipCache>(sp => (ITenantMembershipCache)sp.GetRequiredService<ITenantMembershipReader>());
+        services.AddScoped<TenantMembershipReader>();
+        services.AddScoped<ITenantMembershipReader>(sp => sp.GetRequiredService<TenantMembershipReader>());
+        services.AddScoped<ITenantMembershipCache>(sp => sp.GetRequiredService<TenantMembershipReader>());
 
         // Resolution strategies. Other modules add theirs the same way.
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantResolutionStrategy, ClaimTenantResolutionStrategy>());

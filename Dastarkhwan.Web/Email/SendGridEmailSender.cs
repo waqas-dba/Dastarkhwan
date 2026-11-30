@@ -58,7 +58,7 @@ public sealed class SendGridEmailSender : IIdentityEmailSender
             }
         };
 
-        var request = new HttpRequestMessage(HttpMethod.Post, "https://api.sendgrid.com/v3/mail/send")
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.sendgrid.com/v3/mail/send")
         {
             Headers =
             {
@@ -69,7 +69,7 @@ public sealed class SendGridEmailSender : IIdentityEmailSender
 
         try
         {
-            var response = await _httpClient.SendAsync(request, ct);
+            using var response = await _httpClient.SendAsync(request, ct);
             if (!response.IsSuccessStatusCode)
             {
                 var error = await response.Content.ReadAsStringAsync(ct);

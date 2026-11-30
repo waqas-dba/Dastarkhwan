@@ -11,11 +11,16 @@ public sealed class IdentityOutboxPublisher : IIdentityEventPublisher
 {
     private readonly IdentityDbContext _db;
     private readonly ILogger<IdentityOutboxPublisher> _logger;
+    private readonly TimeProvider _time;
 
-    public IdentityOutboxPublisher(IdentityDbContext db, ILogger<IdentityOutboxPublisher> logger)
+    public IdentityOutboxPublisher(
+        IdentityDbContext db,
+        ILogger<IdentityOutboxPublisher> logger,
+        TimeProvider? time = null)
     {
         _db = db;
         _logger = logger;
+        _time = time ?? TimeProvider.System;
     }
 
     public async Task PublishAsync<TEvent>(TEvent integrationEvent, CancellationToken ct = default)
@@ -24,6 +29,7 @@ public sealed class IdentityOutboxPublisher : IIdentityEventPublisher
         var eventType = typeof(TEvent).Name;
         var payloadJson = JsonSerializer.Serialize(integrationEvent);
         var occurredAt = integrationEvent.OccurredAt;
+        var now = _time.GetUtcNow().UtcDateTime;
 
         var message = new IdentityOutboxMessage
         {
@@ -33,8 +39,8 @@ public sealed class IdentityOutboxPublisher : IIdentityEventPublisher
             SubjectUserId = GetSubjectUserId(integrationEvent),
             PayloadJson = payloadJson,
             OccurredAt = occurredAt,
-            CreatedAt = DateTime.UtcNow,
-            NextAttemptAt = DateTime.UtcNow,
+            CreatedAt = now,
+            NextAttemptAt = now,
         };
 
         _db.OutboxMessages.Add(message);

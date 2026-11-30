@@ -175,7 +175,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
             return saveError;
         _membershipCache.Invalidate(tenantId, userId);
-        await _events.PublishAsync(new TenantMemberRemovedEvent(tenantId, userId, Now()), ct);
+        await _events.PublishAsync(new TenantMemberRemovedEvent(tenantId, userId, removedAt), ct);
         return TenantResult.Success();
     }
 

@@ -118,8 +118,16 @@ public static class EmailSenderRegistration
         });
     }
 
-    private static bool IsPlaceholderValue(string? v) =>
-        !string.IsNullOrWhiteSpace(v) &&
-        (v.Contains("your-", StringComparison.OrdinalIgnoreCase) ||
-         v.Contains("example", StringComparison.OrdinalIgnoreCase));
+    private static bool IsPlaceholderValue(string? v)
+    {
+        if (string.IsNullOrWhiteSpace(v))
+            return false;
+
+        var trimmed = v.Trim();
+        return trimmed.StartsWith("${", StringComparison.Ordinal)
+            || trimmed.StartsWith("%(", StringComparison.Ordinal)
+            || trimmed.StartsWith("%{", StringComparison.Ordinal)
+            || trimmed.Contains("your-", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("example", StringComparison.OrdinalIgnoreCase);
+    }
 }

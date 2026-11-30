@@ -42,7 +42,7 @@ public sealed class TenantResolutionMiddleware
         var path = context.Request.Path.Value ?? string.Empty;
         _logger.LogDebug("TenantResolutionMiddleware invoked for path: {Path}", path);
         
-        if (_options.ExcludedPathPrefixes.Any(prefix => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+        if (_options.ExcludedPathPrefixes.Any(prefix => IsExcludedPath(path, prefix)))
         {
             _logger.LogDebug("Path {Path} is excluded from tenant resolution", path);
             await _next(context);
@@ -177,6 +177,16 @@ public sealed class TenantResolutionMiddleware
         TenantErrorKind.Conflict => (StatusCodes.Status409Conflict, "Conflict"),
         _ => (StatusCodes.Status500InternalServerError, "Internal server error")
     };
+
+    private static bool IsExcludedPath(string path, string prefix)
+    {
+        var normalized = prefix.TrimEnd('/');
+        if (normalized.Length == 0)
+            return path.Length == 0 || path == "/";
+
+        return path.Equals(normalized, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(normalized + "/", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static Guid? GetUserId(ClaimsPrincipal user)
     {

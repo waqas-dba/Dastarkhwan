@@ -146,7 +146,7 @@ public sealed class TenantResolutionMiddlewareTests : IDisposable
             },
             Options.Create(new TenantOptions()),
             NullLogger<TenantResolutionMiddleware>.Instance);
-        var membership = new TenantMembershipReader(_env.Members, _env.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(_env.Config), Enumerable.Empty<IPlatformAdminMembershipResolver>());
+        var membership = new TenantMembershipReader(_env.Members, _env.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(_env.Config));
 
         var options = Options.Create(_env.Config);
         var strategies = new ITenantResolutionStrategy[]
@@ -215,7 +215,7 @@ public sealed class TenantResolutionMiddlewareTests : IDisposable
             _ => Task.CompletedTask,
             Options.Create(new TenantOptions()),
             NullLogger<TenantResolutionMiddleware>.Instance);
-        var membership = new TenantMembershipReader(other.Members, other.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(other.Config), Enumerable.Empty<IPlatformAdminMembershipResolver>());
+        var membership = new TenantMembershipReader(other.Members, other.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(other.Config));
         var options = Options.Create(other.Config);
 
         await middleware.InvokeAsync(

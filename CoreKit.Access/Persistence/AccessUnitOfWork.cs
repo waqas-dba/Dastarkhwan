@@ -26,17 +26,29 @@ public interface IAccessUnitOfWork
 
     Task<DateTime?> LatestInvalidationSinceAsync(
         string scopeType, Guid scopeId, Guid? userId, DateTime sinceUtc, CancellationToken ct = default);
+
+    /// <summary>
+    /// Stages a cross-instance cache invalidation so the next <see cref="SaveAsync"/> or
+    /// <see cref="SaveWithAdvisoryLockAsync"/> commits it in the same transaction as the role, assignment,
+    /// or membership change that caused it. Other nodes observe the record through
+    /// <see cref="LatestInvalidationSinceAsync"/> and drop their now-stale in-memory entry, so an
+    /// authorization change propagates across instances without waiting for the cache TTL.
+    /// A null <paramref name="userId"/> records a scope-wide invalidation (a role definition changed).
+    /// </summary>
+    void StageCacheInvalidation(string scopeType, Guid scopeId, Guid? userId);
 }
 
 public sealed class AccessUnitOfWork : IAccessUnitOfWork
 {
     private readonly AccessDbContext _db;
     private readonly ILogger<AccessUnitOfWork> _logger;
+    private readonly TimeProvider _time;
 
-    public AccessUnitOfWork(AccessDbContext db, ILogger<AccessUnitOfWork> logger)
+    public AccessUnitOfWork(AccessDbContext db, ILogger<AccessUnitOfWork> logger, TimeProvider? time = null)
     {
         _db = db;
         _logger = logger;
+        _time = time ?? TimeProvider.System;
     }
 
     private static bool IsConflictSqlState(DbUpdateException ex)
@@ -109,6 +121,18 @@ public sealed class AccessUnitOfWork : IAccessUnitOfWork
         else
             query = query.Where(x => x.UserId == null);
         return await query.MaxAsync(x => (DateTime?)x.OccurredAt, ct);
+    }
+
+    public void StageCacheInvalidation(string scopeType, Guid scopeId, Guid? userId)
+    {
+        _db.CacheInvalidations.Add(new AccessCacheInvalidation
+        {
+            Id = Guid.NewGuid(),
+            ScopeType = scopeType,
+            ScopeId = scopeId,
+            UserId = userId,
+            OccurredAt = _time.GetUtcNow().UtcDateTime
+        });
     }
 }
 

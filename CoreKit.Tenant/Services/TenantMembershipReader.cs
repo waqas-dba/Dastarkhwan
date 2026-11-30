@@ -18,20 +18,17 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
     private readonly ITenantRepository _tenants;
     private readonly IMemoryCache _cache;
     private readonly TimeSpan _ttl;
-    private readonly IPlatformAdminMembershipResolver? _platformResolver;
 
     public TenantMembershipReader(
         ITenantMemberRepository members,
         ITenantRepository tenants,
         IMemoryCache cache,
-        IOptions<TenantOptions> options,
-        IEnumerable<IPlatformAdminMembershipResolver> platformResolvers)
+        IOptions<TenantOptions> options)
     {
         _members = members;
         _tenants = tenants;
         _cache = cache;
         _ttl = TimeSpan.FromSeconds(Math.Max(options.Value.MembershipCacheSeconds, 0));
-        _platformResolver = platformResolvers.FirstOrDefault();
     }
 
     public async Task<TenantMemberInfo?> FindAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
@@ -44,22 +41,17 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
         if (_ttl > TimeSpan.Zero && _cache.TryGetValue(key, out TenantMemberInfo? cached))
             return cached;
 
-        // 1. Check explicit DB membership
+        // Tenant access requires an explicit membership row. Platform administrators are not given
+        // implicit membership here: any broader access must be granted through an explicit assignment,
+        // so a service-layer caller cannot resolve a tenant the user never joined.
         var member = await _members.FindAsync(tenantId, userId, ct);
         if (member is not null)
         {
-            var info = new TenantMemberInfo(member.IsOwner, member.MembershipGeneration);
-            if (_ttl > TimeSpan.Zero)
-                _cache.Set(key, info, _ttl);
-            return info;
-        }
+            var tenant = await _tenants.FindByIdAsync(tenantId, ct);
+            if (tenant is { Status: TenantStatus.Suspended or TenantStatus.Archived })
+                return null;
 
-        // 2. FALLBACK: Implicitly grant membership to platform administrators.
-        // This keeps the TenantResolutionMiddleware strict while giving platform
-        // admins access to any tenant through the data resolution layer.
-        if (_platformResolver is not null && await _platformResolver.IsPlatformAdminAsync(userId, ct))
-        {
-            var info = new TenantMemberInfo(IsOwner: false, MembershipGeneration: 1);
+            var info = new TenantMemberInfo(member.IsOwner, member.MembershipGeneration);
             if (_ttl > TimeSpan.Zero)
                 _cache.Set(key, info, _ttl);
             return info;

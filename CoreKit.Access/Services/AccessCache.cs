@@ -38,6 +38,11 @@ public interface IAccessCache
         CancellationToken ct = default);
 }
 
+internal interface IAccessCacheTimestampReader
+{
+    DateTime? GetCachedAtUtc(AccessScope scope, Guid userId);
+}
+
 /// <summary>
 /// Remembers resolved permissions for a short time. A per-scope generation and a per-user generation are part of every
 /// key, so changing a role can forget a whole scope, and changing one person's roles can forget just them,
@@ -45,13 +50,16 @@ public interface IAccessCache
 /// unexpectedly, and is bounded by capacity; when exhausted, the epoch advances and all previous entries become
 /// unreachable.
 /// </summary>
-internal sealed class AccessCache : IAccessCache, IDisposable
+internal sealed class AccessCache : IAccessCache, IAccessCacheTimestampReader, IDisposable
 {
     private const int DefaultMaxGenerationEntries = 100_000;
+
+    private sealed record CachedEntry(EffectiveAccess Access, DateTime CachedAtUtc);
 
     private readonly ReaderWriterLockSlim _gate = new();
     private readonly IMemoryCache _cache;
     private readonly TimeSpan _ttl;
+    private readonly TimeProvider _time;
     private readonly int _maxGenerationEntries;
 
     // Generation metadata lives outside IMemoryCache so it never expires unexpectedly.
@@ -63,24 +71,40 @@ internal sealed class AccessCache : IAccessCache, IDisposable
     // Per-key async gate that deduplicates concurrent resolutions.
     private readonly ConcurrentDictionary<string, Lazy<Task<EffectiveAccess>>> _inflight = new();
 
-    public AccessCache(IMemoryCache cache, IOptions<AccessOptions> options)
-        : this(cache, options, DefaultMaxGenerationEntries)
+    public AccessCache(IMemoryCache cache, IOptions<AccessOptions> options, TimeProvider? time = null)
+        : this(cache, options, DefaultMaxGenerationEntries, time)
     {
     }
 
     /// <summary>Internal test seam to inject a small generation metadata capacity.</summary>
-    internal AccessCache(IMemoryCache cache, IOptions<AccessOptions> options, int maxGenerationEntries)
+    internal AccessCache(IMemoryCache cache, IOptions<AccessOptions> options, int maxGenerationEntries, TimeProvider? time = null)
     {
         _cache = cache;
         _ttl = TimeSpan.FromSeconds(Math.Max(options.Value.CacheSeconds, 0));
+        _time = time ?? TimeProvider.System;
         _maxGenerationEntries = maxGenerationEntries;
     }
 
     public bool TryGet(AccessScope scope, Guid userId, out EffectiveAccess access)
     {
+        if (TryGetEntry(scope, userId, out var entry))
+        {
+            access = entry.Access;
+            return true;
+        }
+
+        access = EffectiveAccess.None;
+        return false;
+    }
+
+    public DateTime? GetCachedAtUtc(AccessScope scope, Guid userId)
+        => TryGetEntry(scope, userId, out var entry) ? entry.CachedAtUtc : null;
+
+    private bool TryGetEntry(AccessScope scope, Guid userId, out CachedEntry entry)
+    {
         if (_ttl <= TimeSpan.Zero)
         {
-            access = EffectiveAccess.None;
+            entry = default!;
             return false;
         }
 
@@ -90,9 +114,9 @@ internal sealed class AccessCache : IAccessCache, IDisposable
             var token = GetCurrentToken(scope, userId);
             var key = MakeKey(scope, userId, token);
 
-            if (_cache.TryGetValue(key, out EffectiveAccess? cached) && cached is not null)
+            if (_cache.TryGetValue(key, out CachedEntry? cached) && cached is not null)
             {
-                access = cached;
+                entry = cached;
                 return true;
             }
         }
@@ -101,7 +125,7 @@ internal sealed class AccessCache : IAccessCache, IDisposable
             _gate.ExitReadLock();
         }
 
-        access = EffectiveAccess.None;
+        entry = default!;
         return false;
     }
 
@@ -125,6 +149,9 @@ internal sealed class AccessCache : IAccessCache, IDisposable
     }
 
     public void Set(AccessScope scope, Guid userId, EffectiveAccess access, AccessCacheToken token)
+        => SetAt(scope, userId, access, token, _time.GetUtcNow().UtcDateTime);
+
+    private void SetAt(AccessScope scope, Guid userId, EffectiveAccess access, AccessCacheToken token, DateTime resolvedAtUtc)
     {
         if (_ttl <= TimeSpan.Zero)
             return;
@@ -136,7 +163,7 @@ internal sealed class AccessCache : IAccessCache, IDisposable
             if (GetCurrentToken(scope, userId) != token)
                 return;
 
-            _cache.Set(MakeKey(scope, userId, token), access, _ttl);
+            _cache.Set(MakeKey(scope, userId, token), new CachedEntry(access, resolvedAtUtc), _ttl);
         }
         finally
         {
@@ -208,6 +235,8 @@ internal sealed class AccessCache : IAccessCache, IDisposable
         Func<CancellationToken, Task<EffectiveAccess>> resolver,
         CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+
         if (TryGet(scope, userId, out var cached)) return cached;
 
         var token = Begin(scope, userId);
@@ -220,8 +249,12 @@ internal sealed class AccessCache : IAccessCache, IDisposable
                 {
                     // Re-check under the gate in case a racing caller just populated it.
                     if (TryGet(scope, userId, out var hit)) return hit;
-                    var resolved = await resolver(ct);
-                    if (resolved.IsMember) Set(scope, userId, resolved, token);
+                    // Capture timestamp before reading DB so any concurrent invalidation compares strictly newer.
+                    var startedAtUtc = _time.GetUtcNow().UtcDateTime;
+                    // Do not bind the shared inflight work to the first caller's CancellationToken so one
+                    // aborted request cannot cancel other concurrent waiters sharing this Lazy task.
+                    var resolved = await resolver(CancellationToken.None);
+                    if (resolved.IsMember) SetAt(scope, userId, resolved, token, startedAtUtc);
                     return resolved;
                 }
                 finally

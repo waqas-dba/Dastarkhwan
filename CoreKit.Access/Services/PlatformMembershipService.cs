@@ -69,6 +69,7 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         }
         _audit.Record(AccessScope.ForPlatform(AccessScope.PlatformId),
             AccessAuditActions.MemberAdded, $"user: {userId}");
+        _unitOfWork.StageCacheInvalidation(AccessScope.PlatformType, AccessScope.PlatformId, userId);
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
         {
             if (saveError.Kind == AccessErrorKind.Conflict)
@@ -122,6 +123,8 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
                 existing.MembershipGeneration++;
                 _audit.Record(AccessScope.ForPlatform(AccessScope.PlatformId),
                     AccessAuditActions.MemberRevoked, $"user: {userId}");
+                _unitOfWork.StageCacheInvalidation(
+                    AccessScope.PlatformType, AccessScope.PlatformId, userId);
             },
             ct);
 

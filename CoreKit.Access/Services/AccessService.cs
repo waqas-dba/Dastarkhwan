@@ -22,6 +22,7 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
     private readonly IAccessUnitOfWork _unitOfWork;
     private readonly IOptions<AccessOptions> _options;
     private readonly IAccessBackgroundContext? _background;
+    private readonly TimeProvider _time;
 
     public AccessService(
         IAccessMembership membership,
@@ -34,7 +35,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         IAuthorityPolicy authorityPolicy,
         IAccessUnitOfWork unitOfWork,
         IOptions<AccessOptions> options,
-        IAccessBackgroundContext? background = null)
+        IAccessBackgroundContext? background = null,
+        TimeProvider? time = null)
     {
         _membership = membership;
         _assignments = assignments;
@@ -47,6 +49,7 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         _unitOfWork = unitOfWork;
         _options = options;
         _background = background;
+        _time = time ?? TimeProvider.System;
     }
 
     public async Task<EffectiveAccess> GetAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default)
@@ -54,11 +57,31 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         if (userId == Guid.Empty || !scope.IsValid)
             return EffectiveAccess.None;
 
-        var since = DateTime.UtcNow.AddSeconds(-_options.Value.CacheSeconds);
-        var latest = await _unitOfWork.LatestInvalidationSinceAsync(
-            scope.Type, scope.Id, userId, since, ct);
-        if (latest is not null)
-            _cache.InvalidateUser(scope, userId);
+        var cacheSeconds = _options.Value.CacheSeconds;
+        if (cacheSeconds > 0)
+        {
+            if (_cache is IAccessCacheTimestampReader timestampReader)
+            {
+                // Only check cross-instance invalidations when this node holds a warm cache entry,
+                // and compare against when that entry was resolved so an invalidation does not
+                // thrash the cache for the entire TTL window.
+                if (timestampReader.GetCachedAtUtc(scope, userId) is { } cachedAtUtc)
+                {
+                    var latest = await _unitOfWork.LatestInvalidationSinceAsync(
+                        scope.Type, scope.Id, userId, cachedAtUtc, ct);
+                    if (latest is not null)
+                        _cache.InvalidateUser(scope, userId);
+                }
+            }
+            else
+            {
+                var since = _time.GetUtcNow().UtcDateTime.AddSeconds(-cacheSeconds);
+                var latest = await _unitOfWork.LatestInvalidationSinceAsync(
+                    scope.Type, scope.Id, userId, since, ct);
+                if (latest is not null)
+                    _cache.InvalidateUser(scope, userId);
+            }
+        }
 
         return Narrow(await _cache.GetOrResolveAsync(scope, userId, innerCt => ResolveAsync(userId, scope, innerCt), ct));
     }

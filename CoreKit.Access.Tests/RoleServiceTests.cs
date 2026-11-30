@@ -839,6 +839,9 @@ internal sealed class CompetingWriterUnitOfWork : IAccessUnitOfWork
         string scopeType, Guid scopeId, Guid? userId, DateTime sinceUtc, CancellationToken ct = default)
         => Task.FromResult<DateTime?>(null);
 
+    public void StageCacheInvalidation(string scopeType, Guid scopeId, Guid? userId)
+        => _inner!.StageCacheInvalidation(scopeType, scopeId, userId);
+
     private void AssertAuditEntryWasStaged()
     {
         Assert.Contains(

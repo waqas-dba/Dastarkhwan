@@ -28,7 +28,16 @@ public sealed class TenantAuditRecorder : ITenantAuditRecorder
             TenantId = tenantId,
             Action = action,
             ActorUserId = _actor.UserId,
-            Details = details is { Length: > MaxDetailsLength } ? details[..MaxDetailsLength] : details,
+            Details = Clean(details),
             OccurredAt = _time.GetUtcNow().UtcDateTime
         });
+
+    private static string? Clean(string? details)
+    {
+        if (details is null)
+            return null;
+
+        var cleaned = new string(details.Select(c => char.IsControl(c) ? ' ' : c).ToArray());
+        return cleaned.Length > MaxDetailsLength ? cleaned[..MaxDetailsLength] : cleaned;
+    }
 }

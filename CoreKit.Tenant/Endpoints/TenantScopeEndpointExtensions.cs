@@ -73,10 +73,6 @@ internal static class TenantRouteScope
         if (http.User.Identity?.IsAuthenticated != true || actor.UserId is not { } userId || userId == Guid.Empty)
             return TenantErrors.NotAuthenticated;
 
-        // Platform administrators act in platform scope; EnsureCanAccessAsync lets them through.
-        if (skipForPlatformAdmin && await actor.IsPlatformAdminAsync(ct))
-            return null;
-
         var tenantSetter = services.GetRequiredService<ITenantContextSetter>();
         var current = services.GetRequiredService<ICurrentTenant>();
         if (current.IsResolved && current.Id != tenantId)
@@ -85,24 +81,29 @@ internal static class TenantRouteScope
         // One generic message for "no such shop" and "not your shop" so shop ids cannot be probed.
         var notAMember = TenantErrors.Forbidden("You are not a member of this tenant.");
 
+        // Always verify the tenant exists (to prevent probing shop ids).
         var info = await services.GetRequiredService<ITenantInfoProvider>().GetByIdAsync(tenantId, ct);
         if (info is null)
             return notAMember;
 
-        if (info.Status != TenantStatus.Active)
+        // Platform administrators bypass membership checks but still need the tenant context set
+        // so downstream permission filters (RequireAccessPermission) evaluate against the route's
+        // tenant scope, not the JWT claim scope.
+        if (!(skipForPlatformAdmin && await actor.IsPlatformAdminAsync(ct)))
         {
-            // The cached membership reader hides suspended/archived shops, so ask the repository to
-            // tell a real member (who deserves the status message) from an outsider.
-            var membership = await services.GetRequiredService<ITenantMemberRepository>().FindAsync(tenantId, userId, ct);
-            return membership is null ? notAMember : TenantErrors.ForStatus(info.Status);
+            // Non-platform-admins must be active members of an active shop.
+            if (info.Status != TenantStatus.Active)
+            {
+                var membership = await services.GetRequiredService<ITenantMemberRepository>().FindAsync(tenantId, userId, ct);
+                return membership is null ? notAMember : TenantErrors.ForStatus(info.Status);
+            }
+
+            var member = await services.GetRequiredService<ITenantMembershipReader>().FindAsync(tenantId, userId, ct);
+            if (member is null)
+                return notAMember;
         }
 
-        var member = await services.GetRequiredService<ITenantMembershipReader>().FindAsync(tenantId, userId, ct);
-        if (member is null)
-            return notAMember;
-
-        // Same two writes the resolution middleware makes: the shop for ICurrentTenant, and the key
-        // that ClaimsAccessScopeContext reads to choose the permission scope.
+        // Set the tenant context for ALL users (including platform admins).
         tenantSetter.Set(tenantId);
         http.Items[TenantContextItemKeys.TenantId] = tenantId;
         return null;

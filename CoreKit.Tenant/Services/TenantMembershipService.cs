@@ -86,7 +86,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         }
         if (request.UserId == Guid.Empty)
             return TenantErrors.Validation("A user id is required.");
-        if (request.IsOwner && _ownerUserValidator is not null
+        if (_ownerUserValidator is not null
             && !await _ownerUserValidator.ValidateOwnerUserAsync(request.UserId, ct))
             return TenantErrors.Validation("The user does not exist or is not active.");
         var tenant = await _tenants.FindForUpdateAsync(tenantId, ct);

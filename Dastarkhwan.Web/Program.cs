@@ -4,6 +4,7 @@ using CoreKit.Identity.Interfaces;
 using CoreKit.Access.Endpoints;
 using CoreKit.Access.Extensions;
 using CoreKit.Access.Persistence;
+using CoreKit.Access.Rls;
 using CoreKit.Identity.Constants;
 using CoreKit.Identity.Endpoints;
 using CoreKit.Identity.Extensions;
@@ -29,6 +30,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Collections.Concurrent;
@@ -100,6 +102,13 @@ builder.Services.AddIdentityOutboxRetention();
 builder.Services.AddTenant(builder.Configuration);
 builder.Services.AddAccess(builder.Configuration);
 
+// FIX H1: Row-level security is now wired, but it only does anything when Access:Rls:Enabled is true
+// (default false, so nothing changes until you decide to turn it on).
+builder.Services.AddAccessRls(builder.Configuration, rls => rls
+    .On<IdentityDbContext>()
+    .On<TenantDbContext>()
+    .On<AccessDbContext>());
+
 builder.Services.AddDastarkhwanIntegration();
 builder.Services.AddDastarkhwanOnboarding();
 builder.Services.AddTenantRateLimiting(builder.Configuration);
@@ -163,6 +172,14 @@ else
     }
 }
 
+// FIX (low): an empty origin list blocks every browser in production, and nothing said so.
+if (!app.Environment.IsDevelopment() && allowedOrigins.Length == 0)
+{
+    var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Dastarkhwan.Startup");
+    startupLogger.LogWarning(
+        "Cors:AllowedOrigins is empty. Browsers will be blocked by CORS. Ignore this only if the API is used by non-browser clients.");
+}
+
 var seedOptions = builder.Configuration.GetSection("Identity:Seed").Get<IdentitySeedOptions>();
 // Security: seeding only runs when explicitly opted-in (Enabled = true).
 // NEVER enable in Production appsettings; gate via env-var Identity__Seed__Enabled=true
@@ -186,15 +203,30 @@ await app.Services.ReconcileTenantRolesAsync();
 
 app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
 
+// FIX (low): unauthenticated and previously made three database round-trips on every call.
+// The answer is now cached for a few seconds, so a flood of requests costs one check per window.
 app.MapGet("/health/ready", async (
+    IMemoryCache cache,
     IdentityDbContext identity,
     TenantDbContext tenant,
-    AccessDbContext access,
-    CancellationToken ct) =>
+    AccessDbContext access) =>
 {
-    var reachable = await identity.Database.CanConnectAsync(ct)
-        && await tenant.Database.CanConnectAsync(ct)
-        && await access.Database.CanConnectAsync(ct);
+    var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
+    {
+        entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(5);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try
+        {
+            return await identity.Database.CanConnectAsync(timeout.Token)
+                   && await tenant.Database.CanConnectAsync(timeout.Token)
+                   && await access.Database.CanConnectAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    });
+
     return reachable ? Results.Ok(new { status = "ready" }) : Results.StatusCode(503);
 });
 
@@ -208,9 +240,12 @@ app.UseHttpsRedirection();
 app.UsePlatformExceptionHandler();
 // UseIdentity = UseAuthentication + UseAuthorization (rate-limiter moved to explicit call below).
 app.UseIdentity();
-// UseRateLimiter must run AFTER UseTenant so ICurrentTenant is populated for per-tenant rate-limit policies.
-app.UseTenant();
+// FIX M1: throttle BEFORE tenant resolution so a flood of requests is turned away before any
+// tenant or membership lookup runs. (The rate-limit policies no longer depend on ICurrentTenant.)
 app.UseRateLimiter();
+app.UseTenant();
+// FIX H1: a no-op unless Access:Rls:Enabled is true. Must run after UseTenant so it sees the shop.
+app.UseRls();
 
 app.MapIdentity();
 app.MapIdentityRegistration();

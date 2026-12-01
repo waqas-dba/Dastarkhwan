@@ -70,11 +70,20 @@ public sealed class RegistrationService : IRegistrationService
         var passwordHash = _hasher.Hash(request.Password);
 
         var normalizedEmail = IdentityNormalizer.NormalizeEmail(email);
-        if (await _users.EmailExistsAsync(normalizedEmail, ct: ct)
-            || await _users.MobileExistsAsync(normalizedMobile, ct: ct))
+        if (await _users.EmailExistsAsync(normalizedEmail, ct: ct))
         {
-            _logger.LogInformation("Registration ignored: email or mobile already in use.");
+            // Never reveal that an e-mail address is registered.
+            _logger.LogInformation("Registration ignored: email already in use.");
             return Common.IdentityResult.Success();
+        }
+
+        if (await _users.MobileExistsAsync(normalizedMobile, ct: ct))
+        {
+            _logger.LogInformation("Registration refused: mobile already in use.");
+            return _options.RevealMobileConflict
+                ? IdentityErrors.Conflict(
+                    "This mobile number is already registered. Sign in, or reset your password if you have forgotten it.")
+                : Common.IdentityResult.Success();
         }
 
         var user = new User

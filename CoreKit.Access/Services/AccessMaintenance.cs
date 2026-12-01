@@ -1,5 +1,6 @@
 ﻿using CoreKit.Access.Persistence;
 using CoreKit.Tenant.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Access.Services;
 
@@ -14,6 +15,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
     private readonly AccessCatalog _catalog;
     private readonly TimeProvider _time;
     private readonly ITenantMembershipReader _tenants;
+    private readonly AccessOptions _accessOptions;
 
     public AccessMaintenance(
         AccessDbContext db,
@@ -24,7 +26,8 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         IAccessCache cache,
         AccessCatalog catalog,
         TimeProvider time,
-        ITenantMembershipReader tenants)
+        ITenantMembershipReader tenants,
+        IOptions<AccessOptions> options)
     {
         _db = db;
         _roles = roles;
@@ -35,6 +38,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         _catalog = catalog;
         _time = time;
         _tenants = tenants;
+        _accessOptions = options.Value;
     }
 
     public async Task RemoveUserAsync(AccessScope scope, Guid userId, CancellationToken ct = default)
@@ -76,24 +80,33 @@ internal sealed class AccessMaintenance : IAccessMaintenance
     {
         if (!scope.IsValid || _catalog.RoleTemplates.Count == 0)
             return;
-        var existingCount = await _roles.CountAsync(scope, ct);
-        if (existingCount > 0)
-            return;
         var templates = _catalog.RoleTemplates
             .Where(t => string.Equals(t.ScopeType, scope.Type, StringComparison.Ordinal))
             .ToList();
         if (templates.Count == 0)
             return;
+
+        var existing = await _roles.ListAsync(scope, ct);
+        if (existing.Count > 0 && !_accessOptions.AddMissingTemplateRolesToExistingScopes)
+            return;
+
+        var existingNames = existing.Select(r => r.NormalizedName).ToHashSet(StringComparer.Ordinal);
         var now = _time.GetUtcNow().UtcDateTime;
+        var created = 0;
+
         foreach (var template in templates)
         {
+            var normalized = AccessValidation.NormalizeName(template.Name);
+            if (existingNames.Contains(normalized))
+                continue;
+
             var role = new AccessRole
             {
                 Id = Guid.NewGuid(),
                 ScopeType = scope.Type,
                 ScopeId = scope.Id,
                 Name = template.Name,
-                NormalizedName = AccessValidation.NormalizeName(template.Name),
+                NormalizedName = normalized,
                 Description = template.Description,
                 CreatedAt = now,
                 ConcurrencyStamp = Guid.NewGuid()
@@ -101,22 +114,26 @@ internal sealed class AccessMaintenance : IAccessMaintenance
             foreach (var permission in template.Permissions)
                 role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
             _roles.Add(role);
+            created++;
         }
-        _audit.Record(scope, AccessAuditActions.ScopeProvisioned, $"roles: {templates.Count}");
+
+        if (created == 0)
+            return;
+
+        _audit.Record(scope, AccessAuditActions.ScopeProvisioned, $"roles: {created}");
         var outcome = await _unitOfWork.SaveAsync(ct);
         if (outcome == SaveOutcome.ConstraintViolation)
         {
-            var after = await _roles.CountAsync(scope, ct);
-            if (after > 0) return;
+            var after = await _roles.ListAsync(scope, ct);
+            var afterNames = after.Select(r => r.NormalizedName).ToHashSet(StringComparer.Ordinal);
+            if (templates.All(t => afterNames.Contains(AccessValidation.NormalizeName(t.Name))))
+                return;
             throw new InvalidOperationException(
-                "Access scope provisioning hit a constraint violation but no roles exist.");
+                "Access scope provisioning hit a constraint violation but the template roles are still missing.");
         }
         if (outcome != SaveOutcome.Saved)
             throw new InvalidOperationException(
                 $"Access scope provisioning was not persisted: the unit of work reported {outcome}.");
-        var afterCount = await _roles.CountAsync(scope, ct);
-        if (afterCount == 0)
-            throw new InvalidOperationException("Access scope provisioning persisted no roles.");
     }
 
     public async Task AddPlatformMemberAsync(Guid userId, CancellationToken ct = default)

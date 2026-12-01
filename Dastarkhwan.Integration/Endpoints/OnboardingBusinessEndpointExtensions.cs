@@ -27,14 +27,18 @@ public static class OnboardingBusinessEndpointExtensions
         {
             var result = await service.CreateBusinessAsync(request.Name, request.Slug, ct);
 
-            return result.IsSuccess
-                ? Results.Created($"/onboarding/business/{result.TenantId}", new
-                {
-                    tenantId = result.TenantId,
-                    slug = result.Slug,
-                    name = result.Name
-                })
-                : Results.Problem(
+            if (result.IsSuccess)
+            {
+                var payload = new { tenantId = result.TenantId, slug = result.Slug, name = result.Name };
+
+                // 200 when the person already had a shop, 201 only when one was really created.
+                // The Location now points at a route that exists (the owner can read it since the H2 fix).
+                return result.AlreadyExisted
+                    ? Results.Ok(payload)
+                    : Results.Created($"/tenants/{result.TenantId}", payload);
+            }
+
+            return Results.Problem(
                     statusCode: result.StatusCode ?? StatusCodes.Status400BadRequest,
                     title: "Business creation failed",
                     detail: result.Error,

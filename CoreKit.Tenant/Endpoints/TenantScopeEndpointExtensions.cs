@@ -1,0 +1,110 @@
+using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Common;
+using CoreKit.Tenant.Entities;
+using CoreKit.Tenant.Persistence;
+using CoreKit.Tenant.Resolution;
+using CoreKit.Tenant.Settings;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+namespace CoreKit.Tenant.Endpoints;
+
+/// <summary>
+/// Endpoint filters that put a request into the scope of one shop when the shop is named by the
+/// route (for example /tenants/{tenantId}/settings) or by the access token (for /tenants/current).
+///
+/// Why this exists: /tenants is in Tenant:Resolution:ExcludedPathPrefixes, so the resolution
+/// middleware never runs there. Without a filter like this, no shop scope is set on those routes,
+/// the permission check falls back to "platform" scope, and a shop owner is rejected.
+///
+/// Put the filter BEFORE RequireAccess / RequireAccessPermission on the same endpoint or group:
+///     .ScopeToRouteTenant("tenantId").RequireAccessPermission(...)
+/// </summary>
+public static class TenantScopeEndpointExtensions
+{
+    /// <summary>
+    /// Scopes the request to the shop whose id is in the named route value. Platform administrators
+    /// are left in platform scope (they do not need to be a member of the shop). Everyone else must be
+    /// an active member of an active shop, otherwise the request is rejected with 403.
+    /// </summary>
+    public static TBuilder ScopeToRouteTenant<TBuilder>(this TBuilder builder, string routeKey = "tenantId")
+        where TBuilder : IEndpointConventionBuilder
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(routeKey);
+        return builder.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            if (!Guid.TryParse(http.Request.RouteValues[routeKey]?.ToString(), out var tenantId) || tenantId == Guid.Empty)
+                return TenantErrors.Validation($"The route value '{routeKey}' must be a valid shop id.").ToHttpResult();
+
+            var error = await TenantRouteScope.ApplyAsync(http, tenantId, skipForPlatformAdmin: true, http.RequestAborted);
+            return error is null ? await next(context) : error.ToHttpResult();
+        });
+    }
+
+    /// <summary>
+    /// Scopes the request to the shop named by the tenant claim in the access token (the user's
+    /// current shop). Used by /tenants/current.
+    /// </summary>
+    public static TBuilder ScopeToClaimTenant<TBuilder>(this TBuilder builder)
+        where TBuilder : IEndpointConventionBuilder
+        => builder.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            var claimType = http.RequestServices.GetRequiredService<IOptions<TenantOptions>>().Value.Resolution.ClaimType;
+            if (!Guid.TryParse(http.User.FindFirst(claimType)?.Value, out var tenantId) || tenantId == Guid.Empty)
+                return TenantErrors.TenantRequired.ToHttpResult();
+
+            var error = await TenantRouteScope.ApplyAsync(http, tenantId, skipForPlatformAdmin: false, http.RequestAborted);
+            return error is null ? await next(context) : error.ToHttpResult();
+        });
+}
+
+internal static class TenantRouteScope
+{
+    public static async Task<TenantError?> ApplyAsync(
+        HttpContext http, Guid tenantId, bool skipForPlatformAdmin, CancellationToken ct)
+    {
+        var services = http.RequestServices;
+        var actor = services.GetRequiredService<ITenantActor>();
+
+        if (http.User.Identity?.IsAuthenticated != true || actor.UserId is not { } userId || userId == Guid.Empty)
+            return TenantErrors.NotAuthenticated;
+
+        // Platform administrators act in platform scope; EnsureCanAccessAsync lets them through.
+        if (skipForPlatformAdmin && await actor.IsPlatformAdminAsync(ct))
+            return null;
+
+        var tenantSetter = services.GetRequiredService<ITenantContextSetter>();
+        var current = services.GetRequiredService<ICurrentTenant>();
+        if (current.IsResolved && current.Id != tenantId)
+            return TenantErrors.Mismatch;
+
+        // One generic message for "no such shop" and "not your shop" so shop ids cannot be probed.
+        var notAMember = TenantErrors.Forbidden("You are not a member of this tenant.");
+
+        var info = await services.GetRequiredService<ITenantInfoProvider>().GetByIdAsync(tenantId, ct);
+        if (info is null)
+            return notAMember;
+
+        if (info.Status != TenantStatus.Active)
+        {
+            // The cached membership reader hides suspended/archived shops, so ask the repository to
+            // tell a real member (who deserves the status message) from an outsider.
+            var membership = await services.GetRequiredService<ITenantMemberRepository>().FindAsync(tenantId, userId, ct);
+            return membership is null ? notAMember : TenantErrors.ForStatus(info.Status);
+        }
+
+        var member = await services.GetRequiredService<ITenantMembershipReader>().FindAsync(tenantId, userId, ct);
+        if (member is null)
+            return notAMember;
+
+        // Same two writes the resolution middleware makes: the shop for ICurrentTenant, and the key
+        // that ClaimsAccessScopeContext reads to choose the permission scope.
+        tenantSetter.Set(tenantId);
+        http.Items[TenantContextItemKeys.TenantId] = tenantId;
+        return null;
+    }
+}

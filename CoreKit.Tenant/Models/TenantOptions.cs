@@ -56,7 +56,6 @@ public sealed class TenantResolutionOptions
     {
         "/identity",
         "/tenants",
-        "/tenants/me",
         "/health",
         "/favicon.ico",
         "/.well-known"

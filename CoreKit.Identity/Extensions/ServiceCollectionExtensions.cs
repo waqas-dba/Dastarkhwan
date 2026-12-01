@@ -129,8 +129,13 @@ public static class ServiceCollectionExtensions
                 "1234567890"
             };
 
-            return placeholders.Any(p => normalized.Contains(p, StringComparison.OrdinalIgnoreCase))
-                || normalized.Length < 32; // Keys shorter than 32 chars are always rejected
+            // Short words ("weak", "default", "secret", ...) only count when they ARE the whole key.
+            // Matching them anywhere rejected perfectly good random keys that happened to contain such a word.
+            // Long phrases still count when they appear anywhere in the key.
+            return placeholders.Any(p => normalized == p
+                             || (p.Length >= 12 && normalized.Contains(p, StringComparison.OrdinalIgnoreCase)))
+                || normalized.Length < 32
+                || normalized.Distinct().Count() < 10; // catches "aaaa...", "changemechangeme..." style keys
         }
 
         services.AddOptions<IdentityRateLimitOptions>()

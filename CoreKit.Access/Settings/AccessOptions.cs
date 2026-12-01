@@ -13,4 +13,11 @@ public sealed class AccessOptions
     public string UserIdClaimType { get; set; } = "sub";
 
     public bool SyncAdministratorRoleOnStartup { get; set; } = true;
+
+    /// <summary>
+    /// When true, existing scopes also get any template role they are missing (for example a newly added
+    /// template role, or one removed on purpose and recreated by accident). When false, new scopes get
+    /// template roles but existing scopes are never touched. Defaults to true.
+    /// </summary>
+    public bool AddMissingTemplateRolesToExistingScopes { get; set; } = true;
 }

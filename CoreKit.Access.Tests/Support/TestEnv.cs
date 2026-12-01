@@ -114,7 +114,7 @@ internal sealed class TestEnv : IDisposable
     public AccessAssignmentService CreateAssignmentService() => new(
         Guard, Access, Membership, Roles, Assignments, Audit, UnitOfWork, Cache, Options.Create(Config), Time);
 
-    public AccessMaintenance CreateMaintenance() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time, TenantMembershipReader);
+    public AccessMaintenance CreateMaintenance() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time, TenantMembershipReader, Options.Create(Config));
 
     /// <summary>Builds the trusted bootstrap service directly (it is not registered in the general DI container).</summary>
     public AccessBootstrap CreateBootstrap() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time);

@@ -25,6 +25,12 @@ public static class IntegrationServiceCollectionExtensions
         services.RemoveAll<IIdentityOutboxTransport>();
         services.AddScoped<IIdentityOutboxTransport, IdentityOutboxTransport>();
 
+        // FIX H3: the tenant outbox now has a real transport, a publisher loop and a retention job.
+        services.RemoveAll<ITenantOutboxTransport>();
+        services.AddScoped<ITenantOutboxTransport, TenantOutboxTransport>();
+        services.AddTenantOutboxPublisher();
+        services.AddTenantOutboxRetention();
+
         services.AddAccessPermissions(p =>
         {
             foreach (var permission in TenantPermissionNames.All)
@@ -49,6 +55,7 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddScoped<ITenantPermissionChecker>(sp =>
             new TenantPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
+        services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
         services.AddScoped<IPlatformAdministratorProvider, AccessPlatformAdministratorProvider>();
 

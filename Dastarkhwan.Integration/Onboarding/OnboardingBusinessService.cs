@@ -16,6 +16,7 @@ namespace Dastarkhwan.Integration.Onboarding;
 public sealed class OnboardingBusinessResult
 {
     public bool IsSuccess { get; init; }
+    public bool AlreadyExisted { get; init; }
     public Guid? TenantId { get; init; }
     public string? Slug { get; init; }
     public string? Name { get; init; }
@@ -124,7 +125,13 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             });
         }
 
-        return await CreateOrReturnExistingAsync(user.Id, name, slug, ct);
+        var result = await CreateOrReturnExistingAsync(user.Id, name, slug, ct);
+
+        // The tenant transaction has committed by now. Idempotent: does nothing if the roles already exist.
+        if (result.IsSuccess && result.TenantId is { } createdTenantId)
+            await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(createdTenantId), ct);
+
+        return result;
     }
 
     private async Task<OnboardingBusinessResult> CreateOrReturnExistingAsync(
@@ -144,6 +151,7 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                 return new OnboardingBusinessResult
                 {
                     IsSuccess = true,
+                    AlreadyExisted = true,
                     TenantId = existingOwnerTenant.TenantId,
                     Slug = existingOwnerTenant.Slug,
                     Name = existingOwnerTenant.Name

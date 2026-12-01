@@ -1,4 +1,5 @@
 using CoreKit.Access.Abstractions;
+using CoreKit.Access.Abstractions;
 using CoreKit.Access.Constants;
 using CoreKit.Access.Entities;
 using CoreKit.Access.Persistence;
@@ -16,6 +17,7 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
     private readonly TimeProvider _time;
     private readonly AccessGuard _guard;
     private readonly IAccessAssignmentRepository _assignments;
+    private readonly IAccessUserDirectory? _users;
 
     public PlatformMembershipService(
         AccessDbContext db,
@@ -25,7 +27,8 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         IAccessCache cache,
         TimeProvider time,
         AccessGuard guard,
-        IAccessAssignmentRepository assignments)
+        IAccessAssignmentRepository assignments,
+        IAccessUserDirectory? users = null)
     {
         _db = db;
         _unitOfWork = unitOfWork;
@@ -35,6 +38,7 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         _time = time;
         _guard = guard;
         _assignments = assignments;
+        _users = users;
     }
 
     public async Task<PlatformMemberResult> AddMemberAsync(Guid userId, CancellationToken ct = default)
@@ -44,6 +48,10 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         var guardResult = await _guard.RequirePlatformScopePermissionAsync(AccessPermissionNames.PlatformMembersManage, ct);
         if (guardResult.IsFailure)
             return PlatformMemberResult.Fail(guardResult.Error!.Kind, guardResult.Error!.Code, guardResult.Error!.Message);
+
+        if (_users is not null && !await _users.IsActiveUserAsync(userId, ct))
+            return PlatformMemberResult.Fail(AccessErrorKind.Validation, "validation.failed", "The user does not exist or is not active.");
+
         var existing = await _db.PlatformMembers
             .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, ct);
         var now = _time.GetUtcNow().UtcDateTime;

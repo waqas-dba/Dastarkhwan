@@ -1,6 +1,5 @@
 ﻿using CoreKit.Access.Abstractions;
 using CoreKit.Access.Services;
-using CoreKit.Tenant.Abstractions;
 
 namespace CoreKit.Access.Services;
 
@@ -23,6 +22,7 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
     private readonly IOptions<AccessOptions> _options;
     private readonly IAccessBackgroundContext? _background;
     private readonly TimeProvider _time;
+    private readonly Dictionary<(AccessScope Scope, Guid UserId), (AccessCacheToken Token, EffectiveAccess Access)> _requestMemo = new();
 
     public AccessService(
         IAccessMembership membership,
@@ -58,8 +58,13 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
             return EffectiveAccess.None;
 
         var cacheSeconds = _options.Value.CacheSeconds;
+        var memoKey = (scope, userId);
         if (cacheSeconds > 0)
         {
+            var tokenBefore = _cache.Begin(scope, userId);
+            if (_requestMemo.TryGetValue(memoKey, out var memo) && memo.Token == tokenBefore)
+                return Narrow(memo.Access);
+
             if (_cache is IAccessCacheTimestampReader timestampReader)
             {
                 // Only check cross-instance invalidations when this node holds a warm cache entry,
@@ -83,7 +88,11 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
             }
         }
 
-        return Narrow(await _cache.GetOrResolveAsync(scope, userId, innerCt => ResolveAsync(userId, scope, innerCt), ct));
+        var access = await _cache.GetOrResolveAsync(scope, userId, innerCt => ResolveAsync(userId, scope, innerCt), ct);
+        if (cacheSeconds > 0 && access.IsMember)
+            _requestMemo[memoKey] = (_cache.Begin(scope, userId), access);
+
+        return Narrow(access);
     }
 
     private EffectiveAccess Narrow(EffectiveAccess access)

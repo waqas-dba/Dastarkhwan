@@ -223,6 +223,9 @@ public sealed class IntegrationRegistrationTests
         public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)
             => Task.FromResult(0);
 
+        public Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult(false);
+
         public Task<bool> HasDefaultAsync(Guid userId, CancellationToken ct = default)
             => Task.FromResult(false);
 

@@ -7,6 +7,7 @@ namespace CoreKit.Identity.Settings;
 public static class IdentityRateLimiting
 {
     public const string AuthPolicy = "identity-auth";
+    public const string AdminWritePolicy = "identity-admin-write";
 }
 
 public sealed class IdentityRateLimitOptions

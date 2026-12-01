@@ -101,5 +101,13 @@ public sealed class AccessDbContext : DbContext
             b.Property(x => x.Details).HasMaxLength(2000);
             b.HasIndex(x => new { x.ScopeType, x.ScopeId, x.OccurredAt });
         });
+
+        modelBuilder.Entity<AccessCacheInvalidation>(b =>
+        {
+            b.ToTable("CacheInvalidations");
+            b.HasKey(x => x.Id);
+            b.Property(x => x.Id).ValueGeneratedNever();
+            b.Property(x => x.ScopeType).IsRequired();
+        });
     }
 }

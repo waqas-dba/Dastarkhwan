@@ -32,6 +32,20 @@ public interface IAccessMembership
 }
 
 /// <summary>
+/// Pluggable membership provider for a specific scope type (e.g. "platform", "tenant", "store").
+/// CoreKit.Access implements "platform" itself; host or integration layers register providers
+/// for application-specific scope types without Access depending on those modules.
+/// </summary>
+public interface IScopeMembershipProvider
+{
+    string ScopeType { get; }
+
+    Task<AccessMember?> FindAsync(Guid scopeId, Guid userId, CancellationToken ct = default);
+
+    Task<IReadOnlyList<AccessScope>> ListScopesForUserAsync(Guid userId, CancellationToken ct = default);
+}
+
+/// <summary>
 /// The one question every module asks before doing something sensitive: may the signed-in user do this
 /// here? Fail closed: no permission, no tenant, or no user all mean false.
 /// </summary>

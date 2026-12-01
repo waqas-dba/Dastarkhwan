@@ -25,6 +25,8 @@ public interface ITenantMemberRepository
 
     Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default);
 
+    Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default);
+
     Task<bool> HasDefaultAsync(Guid userId, CancellationToken ct = default);
 
     /// <summary>The user's default tenant, else their oldest one. Archived tenants are skipped.</summary>
@@ -78,6 +80,11 @@ public sealed class TenantMemberRepository : ITenantMemberRepository
 
     public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)
         => _db.Members.CountAsync(m => m.TenantId == tenantId && m.IsOwner, ct);
+
+    public Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default)
+        => _db.Members.AsNoTracking()
+            .Where(m => m.UserId == userId && m.IsOwner && m.Tenant.Status != TenantStatus.Archived)
+            .AnyAsync(m => _db.Members.Count(o => o.TenantId == m.TenantId && o.IsOwner) <= 1, ct);
 
     public Task<bool> HasDefaultAsync(Guid userId, CancellationToken ct = default)
         => _db.Members.AnyAsync(m => m.UserId == userId && m.IsDefault, ct);

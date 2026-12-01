@@ -14,6 +14,12 @@ public sealed class RlsOptions
     /// protected tables runs inside <see cref="RlsContext.EnterSystem"/>; otherwise workers see no rows.
     /// </summary>
     public bool Enabled { get; set; }
+
+    /// <summary>
+    /// Platform permission checked when confirming the platform_admin JWT claim against the database.
+    /// Defaults to Access's own platform-members-manage permission so Access has no dependency on Tenant.
+    /// </summary>
+    public string PlatformAdminPermission { get; set; } = AccessPermissionNames.PlatformMembersManage;
 }
 
 public sealed class RlsBuilder
@@ -47,6 +53,7 @@ public static class RlsServiceCollectionExtensions
     public static IServiceCollection AddAccessRls(
         this IServiceCollection services, IConfiguration configuration, Action<RlsBuilder>? configure = null)
     {
+        services.Configure<RlsOptions>(configuration.GetSection(RlsOptions.SectionName));
         var options = configuration.GetSection(RlsOptions.SectionName).Get<RlsOptions>() ?? new RlsOptions();
         var context = new RlsContext();
         if (options.Enabled)

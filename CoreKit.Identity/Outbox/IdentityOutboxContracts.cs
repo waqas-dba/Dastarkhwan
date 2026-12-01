@@ -15,6 +15,13 @@ public sealed class IdentityOutboxOptions
     public TimeSpan MaxBackoff { get; set; } = TimeSpan.FromMinutes(15);
 
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// When true, application startup fails if no real <see cref="IIdentityOutboxTransport"/> is registered.
+    /// Set true in integrated deployments that rely on outbox delivery (e.g. cross-module deletion cleanup);
+    /// leave false for standalone Identity hosts with no downstream outbox consumers.
+    /// </summary>
+    public bool RequireConfiguredTransport { get; set; } = false;
 }
 
 public sealed record IdentityOutboxEnvelope(

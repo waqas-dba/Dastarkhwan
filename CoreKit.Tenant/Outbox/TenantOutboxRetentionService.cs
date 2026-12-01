@@ -61,20 +61,35 @@ public sealed class TenantOutboxRetentionService : BackgroundService
         var deliveredCutoff = now - _options.DeliveredRetention;
         var deadCutoff = now - _options.DeadLetteredRetention;
 
-        var d = await db.OutboxMessages
-            .Where(m => m.Status == CoreKit.Tenant.Entities.TenantOutboxStatus.Delivered
-                     && m.DeliveredAt != null && m.DeliveredAt < deliveredCutoff)
-            .OrderBy(m => m.DeliveredAt).Take(_options.BatchSize)
-            .ExecuteDeleteAsync(ct);
+        var totalDelivered = 0;
+        int deleted;
+        do
+        {
+            deleted = await db.OutboxMessages
+                .Where(m => m.Status == CoreKit.Tenant.Entities.TenantOutboxStatus.Delivered
+                         && m.DeliveredAt != null && m.DeliveredAt < deliveredCutoff)
+                .OrderBy(m => m.DeliveredAt)
+                .Take(_options.BatchSize)
+                .ExecuteDeleteAsync(ct);
+            totalDelivered += deleted;
+        } while (deleted == _options.BatchSize);
 
-        var x = await db.OutboxMessages
-            .Where(m => m.Status == CoreKit.Tenant.Entities.TenantOutboxStatus.DeadLettered
-                     && m.DeadLetteredAt != null && m.DeadLetteredAt < deadCutoff)
-            .OrderBy(m => m.DeadLetteredAt).Take(_options.BatchSize)
-            .ExecuteDeleteAsync(ct);
+        var totalDead = 0;
+        do
+        {
+            deleted = await db.OutboxMessages
+                .Where(m => m.Status == CoreKit.Tenant.Entities.TenantOutboxStatus.DeadLettered
+                         && m.DeadLetteredAt != null && m.DeadLetteredAt < deadCutoff)
+                .OrderBy(m => m.DeadLetteredAt)
+                .Take(_options.BatchSize)
+                .ExecuteDeleteAsync(ct);
+            totalDead += deleted;
+        } while (deleted == _options.BatchSize);
 
-        if (d > 0 || x > 0)
-            _logger.LogInformation("Tenant outbox retention removed {D} delivered and {X} dead-lettered row(s).", d, x);
+        if (totalDelivered > 0 || totalDead > 0)
+            _logger.LogInformation(
+                "Tenant outbox retention removed {D} delivered and {X} dead-lettered row(s).",
+                totalDelivered, totalDead);
     }
 }
 

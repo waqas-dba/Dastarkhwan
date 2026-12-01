@@ -1,4 +1,4 @@
-using CoreKit.Identity.Interfaces;
+using CoreKit.Identity.Contracts;
 using CoreKit.Tenant.Abstractions;
 
 namespace Dastarkhwan.Integration.Membership;
@@ -8,19 +8,13 @@ namespace Dastarkhwan.Integration.Membership;
 /// </summary>
 public sealed class IdentityOwnerUserValidator : IOwnerUserValidator
 {
-    private readonly IUserRepository _userRepository;
+    private readonly IUserStatusReader _users;
 
-    public IdentityOwnerUserValidator(IUserRepository userRepository)
+    public IdentityOwnerUserValidator(IUserStatusReader users)
     {
-        _userRepository = userRepository;
+        _users = users;
     }
 
-    public async Task<bool> ValidateOwnerUserAsync(Guid userId, CancellationToken ct = default)
-    {
-        if (userId == Guid.Empty)
-            return false;
-
-        var user = await _userRepository.FindByIdAsync(userId, ct);
-        return user is not null && user.IsActive;
-    }
+    public Task<bool> ValidateOwnerUserAsync(Guid userId, CancellationToken ct = default)
+        => _users.IsActiveUserAsync(userId, ct);
 }

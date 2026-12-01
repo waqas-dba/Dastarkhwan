@@ -19,7 +19,7 @@ public static class TenantResultExtensions
             detail: error.Message,
             statusCode: statusCode,
             title: title,
-            type: $"https://dastarkhwan.platform/errors/{error.Code}",
+            type: $"urn:corekit:tenant:error:{error.Code}",
             instance: "/",
             extensions: new Dictionary<string, object?>
             {

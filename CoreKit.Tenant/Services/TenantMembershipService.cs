@@ -163,6 +163,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         var wasDefault = member.IsDefault;
         var removedAt = _time.GetUtcNow().UtcDateTime;
         member.RemovedAt = removedAt;
+        member.IsDefault = false;
         member.MembershipGeneration++;
         if (wasDefault)
         {
@@ -256,7 +257,14 @@ public sealed class TenantMembershipService : ITenantMembershipService
         {
             _members.Remove(membership);
         }
-        await _unitOfWork.SaveAsync(ct);
+        var outcome = await _unitOfWork.SaveAsync(ct);
+        if (outcome != SaveOutcome.Saved)
+            throw new InvalidOperationException(
+                $"Failed to remove tenant memberships for deleted user {userId}: {outcome}.");
+        foreach (var membership in memberships)
+        {
+            _membershipCache.Invalidate(membership.TenantId, userId);
+        }
         return memberships.Count;
     }
 

@@ -1,15 +1,14 @@
-﻿using CoreKit.Access.Contracts;
-using CoreKit.Identity.Contracts;
+﻿using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Persistence;
+using CoreKit.Identity.Repositories;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 
 namespace CoreKit.Identity.Services;
 
 public sealed class AdministratorGuard : IAdministratorGuard
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
-    private const string LockKey = PlatformInvariants.AdministratorsLockKey;
+    private const string LockKey = IdentityConcurrencyInvariants.AdministratorsLockKey;
 
     private readonly IPlatformAdministratorProvider _provider;
     private readonly IdentityDbContext _db;
@@ -22,30 +21,19 @@ public sealed class AdministratorGuard : IAdministratorGuard
         _db = db;
     }
 
-    public async Task<bool> IsLastActiveAdministratorAsync(Guid userId, CancellationToken ct = default)
-    {
-        var ownsTransaction = _db.Database.CurrentTransaction is null;
-        IDbContextTransaction? transaction = null;
-        if (ownsTransaction)
-            transaction = await _db.Database.BeginTransactionAsync(ct);
-        try
+    public Task<bool> IsLastActiveAdministratorAsync(Guid userId, CancellationToken ct = default)
+        => IdentityDbExecution.RunInTransactionAsync(_db, async (tx, innerCt) =>
         {
             if (_db.Database.ProviderName == NpgsqlProviderName)
             {
                 await _db.Database.ExecuteSqlInterpolatedAsync(
-                    $"SELECT pg_advisory_xact_lock(hashtextextended({LockKey}, 0))", ct);
+                    $"SELECT pg_advisory_xact_lock(hashtextextended({LockKey}, 0))", innerCt);
             }
-            var result = await CheckAsync(userId, ct);
-            if (transaction is not null)
-                await transaction.CommitAsync(ct);
+
+            var result = await CheckAsync(userId, innerCt);
+            await tx.CommitAsync(innerCt);
             return result;
-        }
-        finally
-        {
-            if (transaction is not null)
-                await transaction.DisposeAsync();
-        }
-    }
+        }, ct);
 
     private async Task<bool> CheckAsync(Guid userId, CancellationToken ct)
     {

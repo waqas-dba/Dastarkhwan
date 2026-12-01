@@ -138,14 +138,13 @@ internal sealed class AccessBackgroundGrantIssuer : IAccessBackgroundGrantIssuer
             return AccessErrors.NotAuthenticated;
 
         var scope = _scopeContext.Current;
-        if (scope is { } present && !present.IsValid)
-            return AccessErrors.Denied;
+        if (scope is not { IsValid: true } validScope)
+            return scope is null ? AccessErrors.ScopeRequired : AccessErrors.Denied;
 
-        var checkScope = scope ?? AccessScope.ForPlatform(AccessScope.PlatformId);
-        var access = await _access.GetFreshAccessAsync(userId, checkScope, ct);
+        var access = await _access.GetFreshAccessAsync(userId, validScope, ct);
         if (!access.Has(requiredPermission)) return AccessErrors.Denied;
 
-        var tenantId = checkScope.Type == AccessScope.TenantType ? checkScope.Id : (Guid?)null;
+        var tenantId = validScope.Type == AccessScope.TenantType ? validScope.Id : (Guid?)null;
         var now = _time.GetUtcNow().UtcDateTime;
         var grantId = Guid.NewGuid();
 

@@ -62,24 +62,35 @@ public sealed class IdentityOutboxRetentionService : BackgroundService
         var deliveredCutoff = now - _options.DeliveredRetention;
         var deadCutoff = now - _options.DeadLetteredRetention;
 
-        var deletedDelivered = await db.OutboxMessages
-            .Where(m => m.Status == Entities.IdentityOutboxStatus.Delivered
-                     && m.DeliveredAt != null && m.DeliveredAt < deliveredCutoff)
-            .OrderBy(m => m.DeliveredAt)
-            .Take(_options.BatchSize)
-            .ExecuteDeleteAsync(ct);
+        var totalDelivered = 0;
+        int deleted;
+        do
+        {
+            deleted = await db.OutboxMessages
+                .Where(m => m.Status == Entities.IdentityOutboxStatus.Delivered
+                         && m.DeliveredAt != null && m.DeliveredAt < deliveredCutoff)
+                .OrderBy(m => m.DeliveredAt)
+                .Take(_options.BatchSize)
+                .ExecuteDeleteAsync(ct);
+            totalDelivered += deleted;
+        } while (deleted == _options.BatchSize);
 
-        var deletedDead = await db.OutboxMessages
-            .Where(m => m.Status == Entities.IdentityOutboxStatus.DeadLettered
-                     && m.DeadLetteredAt != null && m.DeadLetteredAt < deadCutoff)
-            .OrderBy(m => m.DeadLetteredAt)
-            .Take(_options.BatchSize)
-            .ExecuteDeleteAsync(ct);
+        var totalDead = 0;
+        do
+        {
+            deleted = await db.OutboxMessages
+                .Where(m => m.Status == Entities.IdentityOutboxStatus.DeadLettered
+                         && m.DeadLetteredAt != null && m.DeadLetteredAt < deadCutoff)
+                .OrderBy(m => m.DeadLetteredAt)
+                .Take(_options.BatchSize)
+                .ExecuteDeleteAsync(ct);
+            totalDead += deleted;
+        } while (deleted == _options.BatchSize);
 
-        if (deletedDelivered > 0 || deletedDead > 0)
+        if (totalDelivered > 0 || totalDead > 0)
             _logger.LogInformation(
                 "Identity outbox retention removed {Delivered} delivered and {Dead} dead-lettered row(s).",
-                deletedDelivered, deletedDead);
+                totalDelivered, totalDead);
     }
 }
 

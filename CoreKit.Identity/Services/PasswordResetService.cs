@@ -60,16 +60,11 @@ public sealed class PasswordResetService : IPasswordResetService
             return Common.IdentityResult.Success();
         }
 
-        if (_options.RequestCooldownSeconds > 0)
+        var cooldownKey = $"identity:pwreset:cooldown:{user.Id:N}";
+        if (_options.RequestCooldownSeconds > 0 && _cache.TryGetValue(cooldownKey, out _))
         {
-            var cooldownKey = $"identity:pwreset:cooldown:{user.Id:N}";
-            if (_cache.TryGetValue(cooldownKey, out _))
-            {
-                _logger.LogInformation("Password reset for user {UserId} suppressed by cooldown.", user.Id);
-                return Common.IdentityResult.Success();
-            }
-
-            _cache.Set(cooldownKey, true, TimeSpan.FromSeconds(_options.RequestCooldownSeconds));
+            _logger.LogInformation("Password reset for user {UserId} suppressed by cooldown.", user.Id);
+            return Common.IdentityResult.Success();
         }
 
         var expiresAt = Now().AddMinutes(_options.TokenMinutes);
@@ -77,8 +72,17 @@ public sealed class PasswordResetService : IPasswordResetService
             user.Id, user.Email, user.DisplayName, _protector.Create(user, expiresAt), expiresAt);
 
         // The send happens off the request path so response time does not reveal whether the account exists.
-        _work.TryEnqueue(async (sp, token) =>
+        var queued = _work.TryEnqueue(async (sp, token) =>
             await sp.GetRequiredService<IIdentityEmailSender>().SendPasswordResetAsync(message, token));
+
+        if (!queued)
+        {
+            _logger.LogWarning("Password reset email for user {UserId} could not be queued (queue full).", user.Id);
+            return Common.IdentityResult.Success();
+        }
+
+        if (_options.RequestCooldownSeconds > 0)
+            _cache.Set(cooldownKey, true, TimeSpan.FromSeconds(_options.RequestCooldownSeconds));
 
         return Common.IdentityResult.Success();
     }

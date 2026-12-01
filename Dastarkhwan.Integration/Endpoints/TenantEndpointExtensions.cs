@@ -31,12 +31,13 @@ public static class TenantEndpointExtensions
         var tenants = app.MapGroup(prefix).WithTags("Tenants");
 
         MapTenantRoutes(tenants, prefix);
-        MapSettingRoutes(tenants.MapGroup("/{tenantId:guid}/settings"));
-        MapMemberRoutes(tenants.MapGroup("/{tenantId:guid}/members"));
+        MapSettingRoutes(tenants.MapGroup("/{tenantId:guid}/settings").ScopeToRouteTenant("tenantId"));
+        MapMemberRoutes(tenants.MapGroup("/{tenantId:guid}/members").ScopeToRouteTenant("tenantId"));
 
         tenants.MapGet("/{tenantId:guid}/audit", async (
                 Guid tenantId, int? page, int? pageSize, ITenantAuditLog s, CancellationToken ct) =>
             (await s.ListAsync(tenantId, new TenantAuditQuery { Page = page ?? 1, PageSize = pageSize ?? 50 }, ct)).ToHttpResult())
+            .ScopeToRouteTenant("tenantId")
             .RequireAccessPermission(TenantPermissionNames.AuditRead);
 
         return app;
@@ -50,7 +51,11 @@ public static class TenantEndpointExtensions
 
             limiter.AddPolicy(TenantWritePolicy, httpContext =>
             {
-                var tenantId = httpContext.RequestServices.GetService<ICurrentTenant>()?.Id?.ToString("N") ?? "none";
+                var routeTenant = httpContext.Request.RouteValues["tenantId"]?.ToString()
+                    ?? httpContext.Request.RouteValues["id"]?.ToString();
+                var tenantId = Guid.TryParse(routeTenant, out var parsedRoute) && parsedRoute != Guid.Empty
+                    ? parsedRoute.ToString("N")
+                    : httpContext.User?.FindFirst("tenant_id")?.Value ?? "none";
                 var userId = httpContext.User?.FindFirst("sub")?.Value ?? "anon";
                 return RateLimitPartition.GetFixedWindowLimiter(
                     $"tenant:{tenantId}:user:{userId}",
@@ -83,6 +88,7 @@ public static class TenantEndpointExtensions
         tenants.MapGet("/current", async (ITenantService s, CancellationToken ct) =>
                 (await s.GetCurrentAsync(ct)).ToHttpResult())
             .RequireAuthorization()
+            .ScopeToClaimTenant()
             .RequireTenant();
 
         // The signed-in user's own tenants, and which one is their default.
@@ -108,6 +114,7 @@ public static class TenantEndpointExtensions
 
         tenants.MapGet("/{id:guid}", async (Guid id, ITenantService s, CancellationToken ct) =>
                 (await s.GetAsync(id, ct)).ToHttpResult())
+            .ScopeToRouteTenant("id")
             .RequireAccessPermission(TenantPermissionNames.Read);
 
         tenants.MapPost("/", async (CreateTenantRequest r, ITenantService s, CancellationToken ct) =>
@@ -122,6 +129,7 @@ public static class TenantEndpointExtensions
 
         tenants.MapPut("/{id:guid}", async (Guid id, UpdateTenantRequest r, ITenantService s, CancellationToken ct) =>
                 (await s.UpdateAsync(id, r, ct)).ToHttpResult())
+            .ScopeToRouteTenant("id")
             .RequireAccessPermission(TenantPermissionNames.Update)
             .RequireRateLimiting(TenantWritePolicy);
 

@@ -120,38 +120,124 @@ public sealed class TenantService : ITenantService
                 return TenantErrors.Validation("The specified owner user does not exist or is not active.");
         }
 
-        string slug;
+        return await CreateTenantCoreAsync(
+            request,
+            request.OwnerUserId,
+            request.ActivateImmediately ? TenantStatus.Active : TenantStatus.Pending,
+            publishEvents: true,
+            ct);
+    }
 
+    public Task<TenantResult<TenantDto>> CreateTenantForOnboardingAsync(
+        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default)
+    {
+        // No platform permission check: this is a trusted onboarding path.
+        return CreateTenantCoreAsync(request, ownerUserId, TenantStatus.Active, publishEvents: true, ct);
+    }
+
+    public async Task<TenantResult<OnboardingTenantOutcome>> EnsureOnboardingTenantAsync(
+        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default)
+    {
+        if (ownerUserId == Guid.Empty)
+            return TenantErrors.Validation("The owner user id is not valid.");
+
+        TenantCreatedEvent? pendingCreated = null;
+        TenantMemberAddedEvent? pendingMember = null;
+
+        var lockKey = $"onboarding.business:{ownerUserId:N}";
+        var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(lockKey, async innerCt =>
+        {
+            var existing = (await _members.ListForUserAsync(ownerUserId, innerCt))
+                .FirstOrDefault(m => m.IsOwner && m.Tenant.Status == TenantStatus.Active);
+            if (existing is not null)
+            {
+                return (TenantResult.Success(new OnboardingTenantOutcome(
+                    TenantMapper.ToDto(existing.Tenant), AlreadyExisted: true)), true);
+            }
+
+            var created = await CreateTenantCoreInternalAsync(
+                request, ownerUserId, TenantStatus.Active, innerCt);
+            if (created.Result.IsFailure)
+                return (TenantResult.Failure<OnboardingTenantOutcome>(created.Result.Error!), false);
+
+            pendingCreated = created.CreatedEvent;
+            pendingMember = created.MemberEvent;
+            return (TenantResult.Success(new OnboardingTenantOutcome(created.Result.Value, AlreadyExisted: false)), true);
+        }, ct);
+
+        if (result.IsSuccess && !result.Value.AlreadyExisted)
+        {
+            if (pendingCreated is not null)
+                await _events.PublishAsync(pendingCreated, ct);
+            if (pendingMember is not null)
+                await _events.PublishAsync(pendingMember, ct);
+        }
+
+        return result;
+    }
+
+    private async Task<TenantResult<TenantDto>> CreateTenantCoreAsync(
+        CreateTenantRequest request,
+        Guid? ownerUserId,
+        TenantStatus initialStatus,
+        bool publishEvents,
+        CancellationToken ct)
+    {
+        var (result, createdEvent, memberEvent) = await CreateTenantCoreInternalAsync(
+            request, ownerUserId, initialStatus, ct);
+
+        if (result.IsFailure)
+            return result;
+
+        if (publishEvents)
+        {
+            if (createdEvent is not null)
+                await _events.PublishAsync(createdEvent, ct);
+            if (memberEvent is not null)
+                await _events.PublishAsync(memberEvent, ct);
+        }
+
+        return result;
+    }
+
+    private async Task<(TenantResult<TenantDto> Result, TenantCreatedEvent? CreatedEvent, TenantMemberAddedEvent? MemberEvent)> CreateTenantCoreInternalAsync(
+        CreateTenantRequest request,
+        Guid? ownerUserId,
+        TenantStatus initialStatus,
+        CancellationToken ct)
+    {
+        var nameError = TenantValidation.ValidateName(request.Name, out var name);
+        if (nameError is not null)
+            return (nameError, null, null);
+
+        if (ownerUserId == Guid.Empty)
+            return (TenantErrors.Validation("The owner user id is not valid."), null, null);
+
+        string slug;
         if (string.IsNullOrWhiteSpace(request.Slug))
         {
             var generated = await GenerateUniqueSlugAsync(name!, ct);
-
             if (generated is null)
-                return TenantErrors.Conflict("A free slug could not be generated. Please choose one.");
-
+                return (TenantErrors.Conflict("A free slug could not be generated. Please choose one."), null, null);
             slug = generated;
         }
         else
         {
             slug = TenantSlug.Normalize(request.Slug);
-
             var slugError = TenantSlug.Validate(slug, _options.GetReservedSlugs());
-
             if (slugError is not null)
-                return TenantErrors.Validation(slugError);
-
+                return (TenantErrors.Validation(slugError), null, null);
             if (await _tenants.SlugExistsAsync(slug, null, ct))
-                return TenantErrors.Conflict("A tenant with this slug already exists.");
+                return (TenantErrors.Conflict("A tenant with this slug already exists."), null, null);
         }
 
         var now = Now();
-
         var tenant = new TenantEntity
         {
             Id = Guid.NewGuid(),
             Name = name!,
             Slug = slug,
-            Status = request.ActivateImmediately ? TenantStatus.Active : TenantStatus.Pending,
+            Status = initialStatus,
             CreatedAt = now,
             StatusChangedAt = now,
             ConcurrencyStamp = Guid.NewGuid()
@@ -159,15 +245,11 @@ public sealed class TenantService : ITenantService
 
         _tenants.Add(tenant);
         _audit.Record(tenant.Id, TenantAuditActions.Created, $"slug: {slug}; status: {tenant.Status}");
-
-        // The tenant row and its first two events are one transaction. Without the creation event a tenant's
-        // initial state would never reach an external consumer.
         _outbox.StageLifecycleEvent(
             tenant, TenantOutboxEventTypes.TenantCreated, null, tenant.Status.ToString(), now);
 
         TenantMember? owner = null;
-
-        if (request.OwnerUserId is { } ownerId)
+        if (ownerUserId is { } ownerId)
         {
             owner = new TenantMember
             {
@@ -184,92 +266,14 @@ public sealed class TenantService : ITenantService
         }
 
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
-            return saveError;
+            return (saveError, null, null);
 
-        await _events.PublishAsync(new TenantCreatedEvent(tenant.Id, tenant.Slug, tenant.Name, tenant.Status, now), ct);
+        var createdEvent = new TenantCreatedEvent(tenant.Id, tenant.Slug, tenant.Name, tenant.Status, now);
+        var memberEvent = owner is not null
+            ? new TenantMemberAddedEvent(tenant.Id, owner.UserId, true, now)
+            : null;
 
-        if (owner is not null)
-            await _events.PublishAsync(new TenantMemberAddedEvent(tenant.Id, owner.UserId, true, now), ct);
-
-        return TenantResult.Success(TenantMapper.ToDto(tenant));
-    }
-
-    public async Task<TenantResult<TenantDto>> CreateTenantForOnboardingAsync(
-        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default)
-    {
-        // No platform permission check: this is a trusted onboarding path.
-
-        var nameError = TenantValidation.ValidateName(request.Name, out var name);
-
-        if (nameError is not null)
-            return nameError;
-
-        if (ownerUserId == Guid.Empty)
-            return TenantErrors.Validation("The owner user id is not valid.");
-
-        string slug;
-
-        if (string.IsNullOrWhiteSpace(request.Slug))
-        {
-            var generated = await GenerateUniqueSlugAsync(name!, ct);
-
-            if (generated is null)
-                return TenantErrors.Conflict("A free slug could not be generated. Please choose one.");
-
-            slug = generated;
-        }
-        else
-        {
-            slug = TenantSlug.Normalize(request.Slug);
-
-            var slugError = TenantSlug.Validate(slug, _options.GetReservedSlugs());
-
-            if (slugError is not null)
-                return TenantErrors.Validation(slugError);
-
-            if (await _tenants.SlugExistsAsync(slug, null, ct))
-                return TenantErrors.Conflict("A tenant with this slug already exists.");
-        }
-
-        var now = Now();
-
-        var tenant = new TenantEntity
-        {
-            Id = Guid.NewGuid(),
-            Name = name!,
-            Slug = slug,
-            Status = TenantStatus.Active,
-            CreatedAt = now,
-            StatusChangedAt = now,
-            ConcurrencyStamp = Guid.NewGuid()
-        };
-
-        _tenants.Add(tenant);
-        _audit.Record(tenant.Id, TenantAuditActions.Created, $"slug: {slug}; status: {tenant.Status}");
-
-        _outbox.StageLifecycleEvent(
-            tenant, TenantOutboxEventTypes.TenantCreated, null, tenant.Status.ToString(), now);
-
-        var owner = new TenantMember
-        {
-            TenantId = tenant.Id,
-            UserId = ownerUserId,
-            IsOwner = true,
-            IsDefault = !await _members.HasDefaultAsync(ownerUserId, ct),
-            JoinedAt = now
-        };
-
-        _members.Add(owner);
-        _audit.Record(tenant.Id, TenantAuditActions.MemberAdded, $"user: {ownerUserId}; owner");
-        _outbox.StageMembershipEvent(tenant, TenantOutboxEventTypes.MemberAdded, owner, now);
-
-        if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
-            return saveError;
-
-        await _events.PublishAsync(new TenantCreatedEvent(tenant.Id, tenant.Slug, tenant.Name, tenant.Status, now), ct);
-        await _events.PublishAsync(new TenantMemberAddedEvent(tenant.Id, owner.UserId, true, now), ct);
-
-        return TenantResult.Success(TenantMapper.ToDto(tenant));
+        return (TenantResult.Success(TenantMapper.ToDto(tenant)), createdEvent, memberEvent);
     }
 
     public async Task<TenantResult<TenantDto>> UpdateAsync(Guid id, UpdateTenantRequest request, CancellationToken ct = default)

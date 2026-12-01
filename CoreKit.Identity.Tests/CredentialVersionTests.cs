@@ -1,5 +1,5 @@
-using CoreKit.Access.Contracts;
 using CoreKit.Identity.Common;
+using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Repositories;
 using CoreKit.Identity.Security;
@@ -128,7 +128,7 @@ public sealed class CredentialVersionTests : IDisposable
             new FakeTokenService(),
             new RefreshTokenRepository(db),
             _env.Time,
-            Enumerable.Empty<IAccessTokenClaimsContributor>(),
+            Enumerable.Empty<ITokenClaimsContributor>(),
             Options.Create(new JwtOptions()));
 
     /// <summary>

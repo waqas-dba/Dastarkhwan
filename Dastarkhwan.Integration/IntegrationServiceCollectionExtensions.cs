@@ -7,7 +7,6 @@ using CoreKit.Identity.Outbox;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Outbox;
-using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration.Authorization;
 using Dastarkhwan.Integration.Identity;
 using Dastarkhwan.Integration.Membership;
@@ -24,6 +23,7 @@ public static class IntegrationServiceCollectionExtensions
 
         services.RemoveAll<IIdentityOutboxTransport>();
         services.AddScoped<IIdentityOutboxTransport, IdentityOutboxTransport>();
+        services.Configure<IdentityOutboxOptions>(o => o.RequireConfiguredTransport = true);
 
         // FIX H3: the tenant outbox now has a real transport, a publisher loop and a retention job.
         services.RemoveAll<ITenantOutboxTransport>();
@@ -37,8 +37,16 @@ public static class IntegrationServiceCollectionExtensions
                 p.Add(permission.Name, permission.Description);
             foreach (var permission in IdentityAccessPermissionNames.All)
                 p.Add(permission.Name, permission.Description);
+
+            p.AddRoleTemplate("Owner", "Tenant owner with full tenant management access",
+                TenantPermissionNames.Read,
+                TenantPermissionNames.SettingsRead,
+                TenantPermissionNames.SettingsUpdate,
+                TenantPermissionNames.MembersRead,
+                TenantPermissionNames.MembersManage);
         });
 
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, TenantScopeMembershipProvider>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorityPolicyContributor, PlatformSensitiveAuthorityContributor>());
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToAccessMaintenance>());
@@ -49,6 +57,7 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToAccessCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccessTokenClaimsContributor, TenantClaimsContributor>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccessTokenClaimsContributor, PlatformAdminClaimsContributor>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITokenClaimsContributor, AccessTokenClaimsContributorAdapter>());
 
         services.TryAddScoped<ITenantCurrentUser>(sp =>
             new TenantCurrentUserBridge(sp.GetRequiredService<IAccessCurrentUser>()));
@@ -57,6 +66,7 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
+        services.AddScoped<IIdentityAdminAuthorizer, PermissionBasedIdentityAdminAuthorizer>();
         services.AddScoped<IPlatformAdministratorProvider, AccessPlatformAdministratorProvider>();
 
         return services;

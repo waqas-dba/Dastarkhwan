@@ -33,7 +33,7 @@ public sealed class ClaimsAccessScopeContext : IAccessScopeContext
             // 2. PLATFORM FALLBACK: If no tenant was resolved by the middleware
             // (either no tenant claim, or path was excluded like /tenants/*),
             // and the user is a platform admin, they operate in the platform plane.
-            if (user.HasClaim("platform_admin", "true"))
+            if (user.HasClaim(CoreKitClaimTypes.PlatformAdmin, "true"))
             {
                 return AccessScope.ForPlatform(AccessScope.PlatformId);
             }

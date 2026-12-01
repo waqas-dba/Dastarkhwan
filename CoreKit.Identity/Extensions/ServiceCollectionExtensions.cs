@@ -205,6 +205,12 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IAuthService, AuthService>();
         services.AddScoped<IPasswordResetService, PasswordResetService>();
         services.AddScoped<IUserService, UserService>();
+        services.TryAddScoped<IUserStatusReader, UserStatusReader>();
+
+        // Standalone fail-closed / neutral defaults (Integration overrides these when composed).
+        services.TryAddScoped<IPlatformAdministratorProvider, EmptyPlatformAdministratorProvider>();
+        services.TryAddScoped<IUserDeletionGuard, AllowUserDeletionGuard>();
+        services.TryAddScoped<IIdentityAdminAuthorizer, DenyAllIdentityAdminAuthorizer>();
 
         services.TryAddSingleton<IIdentityEmailSender, NullIdentityEmailSender>();
 
@@ -311,6 +317,26 @@ public static class ServiceCollectionExtensions
                     QueueLimit = 0
                 });
             });
+
+            limiter.AddPolicy(IdentityRateLimiting.AdminWritePolicy, httpContext =>
+            {
+                var settings = httpContext.RequestServices.GetRequiredService<IOptions<IdentityRateLimitOptions>>().Value;
+
+                if (!settings.Enabled)
+                    return RateLimitPartition.GetNoLimiter("identity-admin-unlimited");
+
+                var userId = httpContext.User?.FindFirst("sub")?.Value;
+                var key = !string.IsNullOrEmpty(userId)
+                    ? $"user:{userId}"
+                    : $"ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown"}";
+
+                return RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = settings.PermitLimit,
+                    Window = TimeSpan.FromSeconds(settings.WindowSeconds),
+                    QueueLimit = 0
+                });
+            });
         });
 
         return services;
@@ -322,4 +348,22 @@ internal sealed class NullIdentityEventPublisher : IIdentityEventPublisher
     public Task PublishAsync<TEvent>(TEvent integrationEvent, CancellationToken ct = default)
         where TEvent : IIdentityIntegrationEvent
         => Task.CompletedTask;
+}
+
+internal sealed class EmptyPlatformAdministratorProvider : IPlatformAdministratorProvider
+{
+    public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
+}
+
+internal sealed class AllowUserDeletionGuard : IUserDeletionGuard
+{
+    public Task<bool> CanDeleteUserAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult(true);
+}
+
+internal sealed class DenyAllIdentityAdminAuthorizer : IIdentityAdminAuthorizer
+{
+    public Task<bool> IsAllowedAsync(IdentityAdminOperation operation, CancellationToken ct = default)
+        => Task.FromResult(false);
 }

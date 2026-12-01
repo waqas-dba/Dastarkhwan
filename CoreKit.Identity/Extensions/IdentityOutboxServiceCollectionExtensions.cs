@@ -1,11 +1,11 @@
-using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Contracts;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Identity.Extensions;
 
@@ -28,26 +28,62 @@ public static class IdentityOutboxServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Default transport: drops every envelope. A host that wants durable delivery (for example the
-    /// Integration module's account-deletion handler) must replace this with a real implementation.
+    /// Default transport for standalone hosts without downstream consumers: logs and drops envelopes
+    /// when <see cref="IdentityOutboxOptions.RequireConfiguredTransport"/> is false, or fails with RetryLater when true.
     /// </summary>
     private sealed class NullIdentityOutboxTransport : IIdentityOutboxTransport
     {
+        private readonly IOptions<IdentityOutboxOptions> _options;
+        private readonly ILogger<NullIdentityOutboxTransport> _logger;
+
+        public NullIdentityOutboxTransport(
+            IOptions<IdentityOutboxOptions> options,
+            ILogger<NullIdentityOutboxTransport> logger)
+        {
+            _options = options;
+            _logger = logger;
+        }
+
         public Task<IdentityOutboxDeliveryResult> DeliverAsync(
             IdentityOutboxEnvelope envelope, CancellationToken ct = default)
-            => Task.FromResult(IdentityOutboxDeliveryResult.RetryLater("No transport configured"));
+        {
+            if (_options.Value.RequireConfiguredTransport)
+                return Task.FromResult(IdentityOutboxDeliveryResult.RetryLater("No transport configured"));
+
+            _logger.LogWarning(
+                "No IIdentityOutboxTransport configured; dropping standalone identity event {EventId} ({EventType}).",
+                envelope.EventId, envelope.EventType);
+            return Task.FromResult(IdentityOutboxDeliveryResult.Accepted());
+        }
     }
 
     private sealed class IdentityOutboxTransportGuard : IHostedService
     {
         private readonly IServiceProvider _services;
-        public IdentityOutboxTransportGuard(IServiceProvider services) => _services = services;
+        private readonly IOptions<IdentityOutboxOptions> _options;
+        private readonly ILogger<IdentityOutboxTransportGuard> _logger;
+
+        public IdentityOutboxTransportGuard(
+            IServiceProvider services,
+            IOptions<IdentityOutboxOptions> options,
+            ILogger<IdentityOutboxTransportGuard> logger)
+        {
+            _services = services;
+            _options = options;
+            _logger = logger;
+        }
+
         public Task StartAsync(CancellationToken ct)
         {
             using var scope = _services.CreateScope();
             var transport = scope.ServiceProvider.GetRequiredService<IIdentityOutboxTransport>();
-            if (transport.GetType().Name.Contains("Null", StringComparison.Ordinal))
-                throw new InvalidOperationException("Identity outbox transport is not configured (NullIdentityOutboxTransport).");
+            if (transport is NullIdentityOutboxTransport)
+            {
+                if (_options.Value.RequireConfiguredTransport)
+                    throw new InvalidOperationException("Identity outbox transport is not configured (NullIdentityOutboxTransport).");
+
+                _logger.LogInformation("Identity outbox running without a downstream transport (standalone mode).");
+            }
             return Task.CompletedTask;
         }
         public Task StopAsync(CancellationToken ct) => Task.CompletedTask;

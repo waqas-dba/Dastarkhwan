@@ -284,6 +284,10 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
             => _byId = tenants.ToDictionary(t => t.Id);
         public Task<TenantInfo?> GetByIdAsync(Guid tenantId, CancellationToken ct = default)
             => Task.FromResult(_byId.TryGetValue(tenantId, out var tenant) ? tenant : null);
+        public Task<IReadOnlyDictionary<Guid, TenantInfo>> GetByIdsAsync(
+            IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyDictionary<Guid, TenantInfo>>(
+                ids.Where(_byId.ContainsKey).Distinct().ToDictionary(id => id, id => _byId[id]));
         public Task<TenantInfo?> GetBySlugAsync(string slug, CancellationToken ct = default)
             => Task.FromResult<TenantInfo?>(null);
     }

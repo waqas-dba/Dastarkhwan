@@ -2,12 +2,7 @@ using CoreKit.Access.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
-using CoreKit.Tenant.Constants;
-using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Models;
-using CoreKit.Tenant.Persistence;
-using Dastarkhwan.Integration.Onboarding;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Dastarkhwan.Integration.Onboarding;
@@ -39,29 +34,21 @@ public interface IOnboardingBusinessService
 
 public sealed class OnboardingBusinessService : IOnboardingBusinessService
 {
-    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
-
     private readonly ITenantService _tenantService;
-    private readonly ITenantMembershipService _membershipService;
     private readonly IAccessMaintenance _maintenance;
     private readonly IAuthService _auth;
     private readonly ILogger<OnboardingBusinessService> _logger;
-    private readonly TenantDbContext? _tenantDb;
 
     public OnboardingBusinessService(
         ITenantService tenantService,
-        ITenantMembershipService membershipService,
         IAccessMaintenance maintenance,
         IAuthService auth,
-        ILogger<OnboardingBusinessService> logger,
-        TenantDbContext? tenantDb = null)
+        ILogger<OnboardingBusinessService> logger)
     {
         _tenantService = tenantService;
-        _membershipService = membershipService;
         _maintenance = maintenance;
         _auth = auth;
         _logger = logger;
-        _tenantDb = tenantDb;
     }
 
     public async Task<OnboardingBusinessResult> CreateBusinessAsync(
@@ -106,75 +93,22 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             };
         }
 
-        if (_tenantDb is not null && _tenantDb.Database.ProviderName == NpgsqlProviderName && _tenantDb.Database.CurrentTransaction is null)
-        {
-            var strategy = _tenantDb.Database.CreateExecutionStrategy();
-            return await strategy.ExecuteAsync(async () =>
-            {
-                await using var tx = await _tenantDb.Database.BeginTransactionAsync(ct);
-                var lockKey = $"onboarding.business:{user.Id:N}";
-                await _tenantDb.Database.ExecuteSqlInterpolatedAsync(
-                    $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
-
-                var res = await CreateOrReturnExistingAsync(user.Id, name, slug, ct);
-                if (res.IsSuccess)
-                    await tx.CommitAsync(ct);
-                else
-                    await tx.RollbackAsync(ct);
-                return res;
-            });
-        }
-
-        var result = await CreateOrReturnExistingAsync(user.Id, name, slug, ct);
-
-        // The tenant transaction has committed by now. Idempotent: does nothing if the roles already exist.
-        if (result.IsSuccess && result.TenantId is { } createdTenantId)
-            await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(createdTenantId), ct);
-
-        return result;
-    }
-
-    private async Task<OnboardingBusinessResult> CreateOrReturnExistingAsync(
-        Guid userId, string name, string? slug, CancellationToken ct)
-    {
-        // Idempotent: if the caller already owns an active tenant, return it instead of creating a duplicate.
-        var memberships = await _membershipService.ListForUserAsync(userId, ct);
-        if (memberships.IsSuccess)
-        {
-            var existingOwnerTenant = memberships.Value
-                .FirstOrDefault(m => m.IsOwner && m.Status == TenantStatus.Active);
-            if (existingOwnerTenant is not null)
-            {
-                _logger.LogInformation(
-                    "User {UserId} already owns tenant {TenantId} ({Slug}); returning existing.", userId,
-                    existingOwnerTenant.TenantId, existingOwnerTenant.Slug);
-                return new OnboardingBusinessResult
-                {
-                    IsSuccess = true,
-                    AlreadyExisted = true,
-                    TenantId = existingOwnerTenant.TenantId,
-                    Slug = existingOwnerTenant.Slug,
-                    Name = existingOwnerTenant.Name
-                };
-            }
-        }
-
-        var createResult = await _tenantService.CreateTenantForOnboardingAsync(
+        var ensured = await _tenantService.EnsureOnboardingTenantAsync(
             new CreateTenantRequest
             {
                 Name = name,
                 Slug = slug,
                 ActivateImmediately = true,
-                OwnerUserId = userId
+                OwnerUserId = user.Id
             },
-            userId,
+            user.Id,
             ct);
 
-        if (createResult.IsFailure)
+        if (ensured.IsFailure)
         {
-            var err = createResult.Error!;
+            var err = ensured.Error!;
             _logger.LogWarning(
-                "Business creation failed for user {UserId}: {Error}", userId, err.Message);
+                "Business creation failed for user {UserId}: {Error}", user.Id, err.Message);
             return new OnboardingBusinessResult
             {
                 IsSuccess = false,
@@ -184,21 +118,32 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             };
         }
 
-        var tenantId = createResult.Value.Id;
+        var outcome = ensured.Value;
+        var tenant = outcome.Tenant;
 
-        // Ensure default Access roles (Owner, Manager, Cashier) exist for the tenant scope.
-        await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenantId), ct);
+        // Tenant transaction has committed by now; idempotent ProvisionScopeAsync ensures default roles exist.
+        await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenant.Id), ct);
 
-        _logger.LogInformation(
-            "User {UserId} created business {TenantId} ({Slug}) with name '{Name}'.",
-            userId, tenantId, createResult.Value.Slug, createResult.Value.Name);
+        if (outcome.AlreadyExisted)
+        {
+            _logger.LogInformation(
+                "User {UserId} already owns tenant {TenantId} ({Slug}); returning existing.",
+                user.Id, tenant.Id, tenant.Slug);
+        }
+        else
+        {
+            _logger.LogInformation(
+                "User {UserId} created business {TenantId} ({Slug}) with name '{Name}'.",
+                user.Id, tenant.Id, tenant.Slug, tenant.Name);
+        }
 
         return new OnboardingBusinessResult
         {
             IsSuccess = true,
-            TenantId = tenantId,
-            Slug = createResult.Value.Slug,
-            Name = createResult.Value.Name
+            AlreadyExisted = outcome.AlreadyExisted,
+            TenantId = tenant.Id,
+            Slug = tenant.Slug,
+            Name = tenant.Name
         };
     }
 

@@ -24,7 +24,7 @@ public sealed class PlatformAdminClaimsContributor : IAccessTokenClaimsContribut
         var platformAdmins = await _platformAdminProvider.GetPlatformAdministratorUserIdsAsync(ct);
 
         return platformAdmins.Contains(userId)
-            ? new[] { new Claim("platform_admin", "true") }
+            ? new[] { new Claim(CoreKitClaimTypes.PlatformAdmin, "true") }
             : Array.Empty<Claim>();
     }
 }

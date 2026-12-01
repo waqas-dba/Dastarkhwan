@@ -21,4 +21,9 @@ public sealed class TenantMembershipQuery : ITenantMembershipQuery
 
     public Task<Guid?> FindPreferredActiveTenantIdAsync(Guid userId, CancellationToken ct = default)
         => _members.FindPreferredTenantIdAsync(userId, ct);
+
+    public Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default)
+        => userId == Guid.Empty
+            ? Task.FromResult(false)
+            : _members.IsSoleOwnerOfAnyActiveTenantAsync(userId, ct);
 }

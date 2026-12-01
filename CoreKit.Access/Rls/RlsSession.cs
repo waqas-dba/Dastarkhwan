@@ -32,23 +32,23 @@ internal static class RlsSession
         if (c is not null && Table.TryGetValue(c, out var a)) a.Has = false;
     }
 
-    public static async Task SyncAsync(DbConnection? c, RlsState desired, CancellationToken ct)
+    public static async Task SyncAsync(DbConnection? c, RlsState desired, CancellationToken ct, DbTransaction? transaction = null)
     {
         if (c is null || !IsNpgsql(c) || c.State != ConnectionState.Open) return;
         var applied = Table.GetOrCreateValue(c);
         if (applied.Has && applied.State.Equals(desired)) return;
-        await using var cmd = Build(c, desired);
+        await using var cmd = Build(c, desired, transaction);
         await cmd.ExecuteNonQueryAsync(ct);
         applied.State = desired;
         applied.Has = true;
     }
 
-    public static void Sync(DbConnection? c, RlsState desired)
+    public static void Sync(DbConnection? c, RlsState desired, DbTransaction? transaction = null)
     {
         if (c is null || !IsNpgsql(c) || c.State != ConnectionState.Open) return;
         var applied = Table.GetOrCreateValue(c);
         if (applied.Has && applied.State.Equals(desired)) return;
-        using var cmd = Build(c, desired);
+        using var cmd = Build(c, desired, transaction);
         cmd.ExecuteNonQuery();
         applied.State = desired;
         applied.Has = true;
@@ -90,9 +90,10 @@ internal static class RlsSession
         }
     }
 
-    private static DbCommand Build(DbConnection c, RlsState state)
+    private static DbCommand Build(DbConnection c, RlsState state, DbTransaction? transaction = null)
     {
         var cmd = c.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = Sql;
         Add(cmd, "u", state.UserId?.ToString("D") ?? string.Empty);
         Add(cmd, "t", state.TenantId?.ToString("D") ?? string.Empty);

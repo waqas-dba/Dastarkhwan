@@ -36,6 +36,38 @@ public sealed class TenantInfoProvider : ITenantInfoProvider, ITenantInfoCache
         return Remember(await _tenants.FindByIdAsync(id, ct));
     }
 
+    public async Task<IReadOnlyDictionary<Guid, TenantInfo>> GetByIdsAsync(
+        IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+    {
+        var result = new Dictionary<Guid, TenantInfo>();
+        if (ids.Count == 0)
+            return result;
+
+        var missing = new List<Guid>();
+        foreach (var id in ids.Distinct())
+        {
+            if (id == Guid.Empty)
+                continue;
+
+            if (_cache.TryGetValue(IdKey(id), out TenantInfo? cached) && cached is not null)
+                result[id] = cached;
+            else
+                missing.Add(id);
+        }
+
+        if (missing.Count > 0)
+        {
+            var tenants = await _tenants.FindByIdsAsync(missing, ct);
+            foreach (var tenant in tenants)
+            {
+                if (Remember(tenant) is { } info)
+                    result[info.Id] = info;
+            }
+        }
+
+        return result;
+    }
+
     public async Task<TenantInfo?> GetBySlugAsync(string slug, CancellationToken ct = default)
     {
         var normalized = TenantSlug.Normalize(slug);

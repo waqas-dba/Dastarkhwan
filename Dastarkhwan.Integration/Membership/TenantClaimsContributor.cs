@@ -1,6 +1,6 @@
 using CoreKit.Access.Contracts;
+using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
-using CoreKit.Tenant.Persistence;
 using System.Security.Claims;
 
 namespace Dastarkhwan.Integration.Membership;
@@ -11,9 +11,9 @@ namespace Dastarkhwan.Integration.Membership;
 /// </summary>
 public sealed class TenantClaimsContributor : IAccessTokenClaimsContributor
 {
-    private readonly ITenantMemberRepository _members;
+    private readonly ITenantMembershipQuery _members;
 
-    public TenantClaimsContributor(ITenantMemberRepository members) => _members = members;
+    public TenantClaimsContributor(ITenantMembershipQuery members) => _members = members;
 
     public async Task<IReadOnlyCollection<Claim>> GetClaimsAsync(
         Guid userId,
@@ -21,7 +21,7 @@ public sealed class TenantClaimsContributor : IAccessTokenClaimsContributor
         IEnumerable<string> permissions,
         CancellationToken ct = default)
     {
-        var tenantId = await _members.FindPreferredTenantIdAsync(userId, ct);
+        var tenantId = await _members.FindPreferredActiveTenantIdAsync(userId, ct);
 
         return tenantId is { } id
             ? new[] { new Claim(TenantClaimTypes.TenantId, id.ToString()) }

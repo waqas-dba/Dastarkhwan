@@ -131,7 +131,7 @@ public sealed class EmailVerificationService : IEmailVerificationService
 
         var rawToken = OpaqueToken.Generate(32);
         var expiresAt = now.AddHours(_options.TokenHours);
-        await _tokenRepository.ReplaceOpenTokensAsync(new EmailVerificationToken
+        var tokenEntity = new EmailVerificationToken
         {
             Id = Guid.NewGuid(),
             UserId = userId,
@@ -139,10 +139,21 @@ public sealed class EmailVerificationService : IEmailVerificationService
             NormalizedEmail = user.NormalizedEmail,
             CreatedAt = now,
             ExpiresAt = expiresAt
-        }, now, ct);
+        };
+        await _tokenRepository.ReplaceOpenTokensAsync(tokenEntity, now, ct);
 
-        await _sender.SendEmailVerificationAsync(
-            new EmailVerificationMessage(user.Id, user.Email, user.DisplayName, rawToken, expiresAt), ct);
+        try
+        {
+            await _sender.SendEmailVerificationAsync(
+                new EmailVerificationMessage(user.Id, user.Email, user.DisplayName, rawToken, expiresAt), ct);
+        }
+        catch
+        {
+            // Do not let an unsent token lock the user behind the resend cooldown window.
+            try { await _tokenRepository.DeleteIfUnusedAsync(tokenEntity.Id, CancellationToken.None); }
+            catch { /* Best-effort cleanup; original send exception must propagate. */ }
+            throw;
+        }
 
         return Common.IdentityResult.Success();
     }

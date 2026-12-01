@@ -21,6 +21,13 @@ public interface ITenantService
     Task<TenantResult<TenantDto>> CreateTenantForOnboardingAsync(
         CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default);
 
+    /// <summary>
+    /// Idempotent self-service onboarding helper: acquires a per-user advisory lock (on PostgreSQL)
+    /// and returns an existing active owned tenant if one already exists, otherwise creates one.
+    /// </summary>
+    Task<TenantResult<OnboardingTenantOutcome>> EnsureOnboardingTenantAsync(
+        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default);
+
     /// <summary>A tenant may rename itself. Changing the slug is platform only.</summary>
     Task<TenantResult<TenantDto>> UpdateAsync(Guid id, UpdateTenantRequest request, CancellationToken ct = default);
 

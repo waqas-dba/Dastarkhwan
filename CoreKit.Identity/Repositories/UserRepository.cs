@@ -158,7 +158,7 @@ public sealed class UserRepository : IUserRepository
         return LoginCompletion.VersionConflict;
     }
 
-    public async Task<CredentialUpdateResult> TryChangePasswordAsync(
+    public Task<CredentialUpdateResult> TryChangePasswordAsync(
         Guid userId,
         string expectedCurrentHash,
         int expectedSecurityVersion,
@@ -167,145 +167,133 @@ public sealed class UserRepository : IUserRepository
         bool bumpSecurityVersion,
         bool revokeSessions,
         CancellationToken ct = default)
-    {
-        // One transaction: the conditional password update, the optional security-version bump
-        // and the optional refresh-token revocation all commit together or not at all. The
-        // expected-hash and expected-version predicates run inside the UPDATE against the
-        // current row, so two concurrent credential updates cannot silently overwrite each
-        // other: only the request whose expectations still hold wins.
-        await using var transaction = await BeginScopedAsync(ct);
+        => IdentityDbExecution.RunInTransactionAsync(_db, async (transaction, innerCt) =>
+        {
+            var affected = await _db.Users
+                .Where(u => u.Id == userId
+                    && u.PasswordHash == expectedCurrentHash
+                    && u.SecurityVersion == expectedSecurityVersion)
+                .ExecuteUpdateAsync(s =>
+                {
+                    s.SetProperty(u => u.PasswordHash, newHash)
+                     .SetProperty(u => u.UpdatedAt, (DateTime?)now);
 
-        var affected = await _db.Users
-            .Where(u => u.Id == userId
-                && u.PasswordHash == expectedCurrentHash
-                && u.SecurityVersion == expectedSecurityVersion)
-            .ExecuteUpdateAsync(s =>
+                    if (bumpSecurityVersion)
+                        s.SetProperty(u => u.SecurityVersion, u => u.SecurityVersion + 1);
+                }, innerCt);
+
+            if (affected == 0)
             {
-                s.SetProperty(u => u.PasswordHash, newHash)
-                 .SetProperty(u => u.UpdatedAt, (DateTime?)now);
+                await transaction.RollbackAsync(innerCt);
 
-                if (bumpSecurityVersion)
-                    s.SetProperty(u => u.SecurityVersion, u => u.SecurityVersion + 1);
-            }, ct);
+                var current = await _db.Users
+                    .AsNoTracking()
+                    .Where(u => u.Id == userId)
+                    .Select(u => new { u.PasswordHash, u.SecurityVersion })
+                    .FirstOrDefaultAsync(innerCt);
 
-        if (affected == 0)
-        {
-            await transaction.RollbackAsync(ct);
+                if (current is null)
+                    return CredentialUpdateResult.UserMissing;
+                return current.PasswordHash == expectedCurrentHash
+                    ? CredentialUpdateResult.VersionConflict
+                    : CredentialUpdateResult.HashConflict;
+            }
 
-            var current = await _db.Users
-                .AsNoTracking()
-                .Where(u => u.Id == userId)
-                .Select(u => new { u.PasswordHash, u.SecurityVersion })
-                .FirstOrDefaultAsync(ct);
+            if (revokeSessions)
+                await RefreshTokenRevocation.RevokeAllForUserAsync(_db, userId, RefreshTokenRevokedReasons.PasswordChanged, now, innerCt);
 
-            if (current is null)
-                return CredentialUpdateResult.UserMissing;
-            return current.PasswordHash == expectedCurrentHash
-                ? CredentialUpdateResult.VersionConflict
-                : CredentialUpdateResult.HashConflict;
-        }
+            await transaction.CommitAsync(innerCt);
 
-        if (revokeSessions)
-            await RefreshTokenRevocation.RevokeAllForUserAsync(_db, userId, RefreshTokenRevokedReasons.PasswordChanged, now, ct);
+            return CredentialUpdateResult.Updated;
+        }, ct);
 
-        await transaction.CommitAsync(ct);
-
-        return CredentialUpdateResult.Updated;
-    }
-
-    public async Task<CredentialUpdateResult> TryDeactivateAsync(
+    public Task<CredentialUpdateResult> TryDeactivateAsync(
         Guid userId, int expectedSecurityVersion, DateTime now, CancellationToken ct = default)
-    {
-        // Same shape as TryChangePasswordAsync: the deactivation, the security-version bump and
-        // the refresh-token revocation are one transaction. The expected-version predicate makes
-        // the update conditional, so a concurrent security-sensitive update wins or loses
-        // deterministically instead of being silently overwritten.
-        await using var transaction = await BeginScopedAsync(ct);
-
-        var affected = await _db.Users
-            .Where(u => u.Id == userId
-                && u.IsActive
-                && u.SecurityVersion == expectedSecurityVersion)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(u => u.IsActive, false)
-                .SetProperty(u => u.SecurityVersion, u => u.SecurityVersion + 1)
-                .SetProperty(u => u.UpdatedAt, (DateTime?)now),
-                ct);
-
-        if (affected == 0)
+        => IdentityDbExecution.RunInTransactionAsync(_db, async (transaction, innerCt) =>
         {
-            await transaction.RollbackAsync(ct);
+            var affected = await _db.Users
+                .Where(u => u.Id == userId
+                    && u.IsActive
+                    && u.SecurityVersion == expectedSecurityVersion)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(u => u.IsActive, false)
+                    .SetProperty(u => u.SecurityVersion, u => u.SecurityVersion + 1)
+                    .SetProperty(u => u.UpdatedAt, (DateTime?)now),
+                    innerCt);
 
-            var exists = await _db.Users
-                .AsNoTracking()
-                .AnyAsync(u => u.Id == userId, ct);
+            if (affected == 0)
+            {
+                await transaction.RollbackAsync(innerCt);
 
-            return exists ? CredentialUpdateResult.VersionConflict : CredentialUpdateResult.UserMissing;
-        }
+                var exists = await _db.Users
+                    .AsNoTracking()
+                    .AnyAsync(u => u.Id == userId, innerCt);
 
-        await RefreshTokenRevocation.RevokeAllForUserAsync(_db, userId, RefreshTokenRevokedReasons.UserDeactivated, now, ct);
+                return exists ? CredentialUpdateResult.VersionConflict : CredentialUpdateResult.UserMissing;
+            }
 
-        await transaction.CommitAsync(ct);
+            await RefreshTokenRevocation.RevokeAllForUserAsync(_db, userId, RefreshTokenRevokedReasons.UserDeactivated, now, innerCt);
 
-        return CredentialUpdateResult.Updated;
-    }
+            await transaction.CommitAsync(innerCt);
+
+            return CredentialUpdateResult.Updated;
+        }, ct);
 
     /// <summary>
     /// Atomically deactivates a user AND changes their password in a single transaction.
     /// Returns CredentialUpdateResult indicating success or the type of conflict.
     /// </summary>
-    public async Task<CredentialUpdateResult> TryDeactivateAndChangePasswordAsync(
+    public Task<CredentialUpdateResult> TryDeactivateAndChangePasswordAsync(
         Guid userId,
         int expectedSecurityVersion,
         string expectedCurrentHash,
         string newHash,
         DateTime now,
         CancellationToken ct = default)
-    {
-        await using var transaction = await BeginScopedAsync(ct);
-
-        // Single UPDATE with conditional predicates for both version and password hash.
-        // If either predicate fails, affected == 0 and we rollback.
-        var affected = await _db.Users
-            .Where(u => u.Id == userId
-                && u.IsActive
-                && u.SecurityVersion == expectedSecurityVersion
-                && u.PasswordHash == expectedCurrentHash)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(u => u.IsActive, false)
-                .SetProperty(u => u.PasswordHash, newHash)
-                .SetProperty(u => u.SecurityVersion, u => u.SecurityVersion + 1)
-                .SetProperty(u => u.UpdatedAt, (DateTime?)now),
-                ct);
-
-        if (affected == 0)
+        => IdentityDbExecution.RunInTransactionAsync(_db, async (transaction, innerCt) =>
         {
-            await transaction.RollbackAsync(ct);
+            // Single UPDATE with conditional predicates for both version and password hash.
+            // If either predicate fails, affected == 0 and we rollback.
+            var affected = await _db.Users
+                .Where(u => u.Id == userId
+                    && u.IsActive
+                    && u.SecurityVersion == expectedSecurityVersion
+                    && u.PasswordHash == expectedCurrentHash)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(u => u.IsActive, false)
+                    .SetProperty(u => u.PasswordHash, newHash)
+                    .SetProperty(u => u.SecurityVersion, u => u.SecurityVersion + 1)
+                    .SetProperty(u => u.UpdatedAt, (DateTime?)now),
+                    innerCt);
 
-            var current = await _db.Users
-                .AsNoTracking()
-                .Where(u => u.Id == userId)
-                .Select(u => new { u.IsActive, u.PasswordHash, u.SecurityVersion })
-                .FirstOrDefaultAsync(ct);
+            if (affected == 0)
+            {
+                await transaction.RollbackAsync(innerCt);
 
-            if (current is null)
-                return CredentialUpdateResult.UserMissing;
+                var current = await _db.Users
+                    .AsNoTracking()
+                    .Where(u => u.Id == userId)
+                    .Select(u => new { u.IsActive, u.PasswordHash, u.SecurityVersion })
+                    .FirstOrDefaultAsync(innerCt);
 
-            if (!current.IsActive)
-                return CredentialUpdateResult.VersionConflict; // Already deactivated (treated as version conflict)
+                if (current is null)
+                    return CredentialUpdateResult.UserMissing;
 
-            if (current.SecurityVersion != expectedSecurityVersion)
-                return CredentialUpdateResult.VersionConflict;
+                if (!current.IsActive)
+                    return CredentialUpdateResult.VersionConflict; // Already deactivated (treated as version conflict)
 
-            return CredentialUpdateResult.HashConflict;
-        }
+                if (current.SecurityVersion != expectedSecurityVersion)
+                    return CredentialUpdateResult.VersionConflict;
 
-        await RefreshTokenRevocation.RevokeAllForUserAsync(_db, userId, RefreshTokenRevokedReasons.AdminPasswordChange, now, ct);
+                return CredentialUpdateResult.HashConflict;
+            }
 
-        await transaction.CommitAsync(ct);
+            await RefreshTokenRevocation.RevokeAllForUserAsync(_db, userId, RefreshTokenRevokedReasons.AdminPasswordChange, now, innerCt);
 
-        return CredentialUpdateResult.Updated;
-    }
+            await transaction.CommitAsync(innerCt);
+
+            return CredentialUpdateResult.Updated;
+        }, ct);
 
     public async Task<bool> TryRehashPasswordAsync(
         Guid userId, string expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now,
@@ -335,19 +323,6 @@ public sealed class UserRepository : IUserRepository
     public void StageDelete(User user)
     {
         _db.Users.Remove(user); // role links and refresh tokens are removed by the database (cascade)
-    }
-
-    /// <summary>
-    /// Two requests can both pass an "email is free" or "mobile is free" check. The unique index
-    /// then rejects the second one, and this turns that database error into a plain false.
-    /// </summary>
-    // Joins the caller's ambient transaction instead of trying to open a nested one
-    // (EF throws "The connection is already in a transaction" otherwise).
-    private async Task<Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction> BeginScopedAsync(CancellationToken ct)
-    {
-        if (_db.Database.CurrentTransaction is { } ambient)
-            return new JoinedTransaction(ambient);
-        return await _db.Database.BeginTransactionAsync(ct);
     }
 
     private async Task<bool> TrySaveAsync(User user, CancellationToken ct)

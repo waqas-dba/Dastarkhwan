@@ -158,5 +158,11 @@ public sealed class TenantOutboxTests : IDisposable
             _beforeSave();
             return _inner.SaveAsync(ct);
         }
+
+        public Task<T> ExecuteWithAdvisoryLockAsync<T>(
+            string lockKey,
+            Func<CancellationToken, Task<(T Result, bool Commit)>> work,
+            CancellationToken ct = default)
+            => _inner.ExecuteWithAdvisoryLockAsync(lockKey, work, ct);
     }
 }

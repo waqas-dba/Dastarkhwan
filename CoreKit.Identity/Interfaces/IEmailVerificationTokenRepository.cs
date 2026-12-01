@@ -12,6 +12,9 @@ public interface IEmailVerificationTokenRepository
     /// <summary>Closes the user's unused tokens and stores the new one, in one transaction.</summary>
     Task ReplaceOpenTokensAsync(EmailVerificationToken newToken, DateTime now, CancellationToken ct = default);
 
+    /// <summary>Deletes a token if it has not been consumed (e.g., when email dispatch fails).</summary>
+    Task DeleteIfUnusedAsync(Guid tokenId, CancellationToken ct = default);
+
     /// <summary>
     /// Marks the token used and the user's email confirmed, in one transaction. The confirmation
     /// is bound to the token's normalized email: the user row is only updated when its current

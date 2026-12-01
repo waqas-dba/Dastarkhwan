@@ -1,5 +1,5 @@
 using CoreKit.Access.Contracts;
-using CoreKit.Tenant.Persistence;
+using CoreKit.Tenant.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -12,50 +12,37 @@ namespace Dastarkhwan.Integration;
 /// </summary>
 public static class TenantRoleReconciliation
 {
-    private const int PageSize = 100;
-
     /// <summary>
     /// Provisions default roles for every tenant that has none. Provisioning is idempotent (a scope that
     /// already has roles is skipped), so running this on every start is safe. One failing tenant is logged and
-    /// does not stop the others. The cost is one lookup per tenant, which suits the MVP; revisit it when the
-    /// tenant count makes startup slow.
+    /// does not stop the others.
     /// </summary>
     public static async Task ReconcileTenantRolesAsync(this IServiceProvider services, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(services);
 
         using var scope = services.CreateScope();
-        var tenants = scope.ServiceProvider.GetRequiredService<ITenantRepository>();
+        var tenantLookup = scope.ServiceProvider.GetRequiredService<ITenantSlugLookup>();
         var maintenance = scope.ServiceProvider.GetRequiredService<IAccessMaintenance>();
         var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>()
             .CreateLogger("Dastarkhwan.Integration.TenantRoleReconciliation");
 
+        var tenantIds = await tenantLookup.ListAllTenantIdsAsync(ct);
         var checkedCount = 0;
         var failedCount = 0;
-        var page = 1;
 
-        while (true)
+        foreach (var tenantId in tenantIds)
         {
-            var (items, total) = await tenants.ListAsync(search: null, status: null, page, PageSize, ct);
-
-            foreach (var tenant in items)
+            try
             {
-                try
-                {
-                    await maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenant.Id), ct);
-                    checkedCount++;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    failedCount++;
-                    logger.LogError(ex, "Provisioning default roles failed for tenant {TenantId}.", tenant.Id);
-                }
+                await maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenantId), ct);
+                checkedCount++;
             }
-
-            if (items.Count == 0 || (long)page * PageSize >= total)
-                break;
-
-            page++;
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                failedCount++;
+                logger.LogError(ex, "Provisioning default roles failed for tenant {TenantId}.", tenantId);
+            }
         }
 
         logger.LogInformation(

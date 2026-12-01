@@ -15,7 +15,7 @@ public sealed class RlsCommandInterceptor : DbCommandInterceptor
     public override InterceptionResult<DbDataReader> ReaderExecuting(
         DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
     {
-        RlsSession.Sync(command.Connection, _context.Current);
+        RlsSession.Sync(command.Connection, _context.Current, command.Transaction);
         return result;
     }
 
@@ -23,14 +23,14 @@ public sealed class RlsCommandInterceptor : DbCommandInterceptor
         DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
         CancellationToken cancellationToken = default)
     {
-        await RlsSession.SyncAsync(command.Connection, _context.Current, cancellationToken);
+        await RlsSession.SyncAsync(command.Connection, _context.Current, cancellationToken, command.Transaction);
         return result;
     }
 
     public override InterceptionResult<int> NonQueryExecuting(
         DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
     {
-        RlsSession.Sync(command.Connection, _context.Current);
+        RlsSession.Sync(command.Connection, _context.Current, command.Transaction);
         return result;
     }
 
@@ -38,14 +38,14 @@ public sealed class RlsCommandInterceptor : DbCommandInterceptor
         DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
         CancellationToken cancellationToken = default)
     {
-        await RlsSession.SyncAsync(command.Connection, _context.Current, cancellationToken);
+        await RlsSession.SyncAsync(command.Connection, _context.Current, cancellationToken, command.Transaction);
         return result;
     }
 
     public override InterceptionResult<object> ScalarExecuting(
         DbCommand command, CommandEventData eventData, InterceptionResult<object> result)
     {
-        RlsSession.Sync(command.Connection, _context.Current);
+        RlsSession.Sync(command.Connection, _context.Current, command.Transaction);
         return result;
     }
 
@@ -53,7 +53,7 @@ public sealed class RlsCommandInterceptor : DbCommandInterceptor
         DbCommand command, CommandEventData eventData, InterceptionResult<object> result,
         CancellationToken cancellationToken = default)
     {
-        await RlsSession.SyncAsync(command.Connection, _context.Current, cancellationToken);
+        await RlsSession.SyncAsync(command.Connection, _context.Current, cancellationToken, command.Transaction);
         return result;
     }
 }

@@ -163,9 +163,11 @@ public sealed class AccessBootstrap : IAccessBootstrap
         if (outcome == SaveOutcome.ConstraintViolation)
         {
             var existing = await _roles.ListAsync(scope, ct);
-            var existingRole = existing.FirstOrDefault(r => r.NormalizedName == normalized);
-            if (existingRole is { } r)
+            var existingIdMatch = existing.FirstOrDefault(r => r.NormalizedName == normalized)?.Id;
+            if (existingIdMatch is { } existingRoleId &&
+                await _roles.FindForUpdateAsync(scope, existingRoleId, ct) is { } r)
             {
+                r.Description = description;
                 foreach (var link in r.Permissions.Where(p => !wanted.Contains(p.Permission)).ToList())
                     r.Permissions.Remove(link);
                 var currentSet = r.Permissions.Select(p => p.Permission).ToHashSet(StringComparer.Ordinal);

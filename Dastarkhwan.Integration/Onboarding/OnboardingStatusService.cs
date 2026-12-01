@@ -42,14 +42,17 @@ public sealed class OnboardingStatusService : IOnboardingStatusService
             return new OnboardingStatus(
                 OnboardingStages.VerifyEmail, false, null, Array.Empty<OnboardingTenant>());
 
-        var tenants = new List<OnboardingTenant>();
-        foreach (var membership in await _memberships.ListForUserAsync(user.Id, ct))
-        {
-            if (!membership.IsActive)
-                continue;
+        var activeMemberships = (await _memberships.ListForUserAsync(user.Id, ct))
+            .Where(m => m.IsActive)
+            .ToList();
 
-            var info = await _tenants.GetByIdAsync(membership.TenantId, ct);
-            if (info is null || info.Status == TenantStatus.Archived)
+        var tenantIds = activeMemberships.Select(m => m.TenantId).Distinct().ToList();
+        var infos = await _tenants.GetByIdsAsync(tenantIds, ct);
+
+        var tenants = new List<OnboardingTenant>();
+        foreach (var membership in activeMemberships)
+        {
+            if (!infos.TryGetValue(membership.TenantId, out var info) || info.Status == TenantStatus.Archived)
                 continue;
 
             tenants.Add(new OnboardingTenant(

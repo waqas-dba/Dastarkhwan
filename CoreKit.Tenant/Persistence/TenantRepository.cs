@@ -5,6 +5,9 @@ public interface ITenantRepository
     /// <summary>Read-only.</summary>
     Task<TenantEntity?> FindByIdAsync(Guid id, CancellationToken ct = default);
 
+    /// <summary>Read-only batch lookup.</summary>
+    Task<IReadOnlyList<TenantEntity>> FindByIdsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct = default);
+
     /// <summary>Read-only. The slug must already be normalized.</summary>
     Task<TenantEntity?> FindBySlugAsync(string slug, CancellationToken ct = default);
 
@@ -29,6 +32,17 @@ public sealed class TenantRepository : ITenantRepository
 
     public Task<TenantEntity?> FindByIdAsync(Guid id, CancellationToken ct = default)
         => _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id, ct);
+
+    public async Task<IReadOnlyList<TenantEntity>> FindByIdsAsync(
+        IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+    {
+        if (ids.Count == 0)
+            return Array.Empty<TenantEntity>();
+
+        return await _db.Tenants.AsNoTracking()
+            .Where(t => ids.Contains(t.Id))
+            .ToListAsync(ct);
+    }
 
     public Task<TenantEntity?> FindBySlugAsync(string slug, CancellationToken ct = default)
         => _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.Slug == slug, ct);

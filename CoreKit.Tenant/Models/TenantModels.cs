@@ -148,6 +148,8 @@ public sealed class TenantAuditEntryDto
     public DateTime OccurredAt { get; set; }
 }
 
+public sealed record OnboardingTenantOutcome(TenantDto Tenant, bool AlreadyExisted);
+
 public sealed class TenantAuditQuery
 {
     public int Page { get; set; } = 1;

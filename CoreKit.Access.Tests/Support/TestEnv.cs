@@ -1,6 +1,5 @@
 ﻿using CoreKit.Access.Contracts;
 using CoreKit.Access.Services;
-using CoreKit.Tenant.Abstractions;
 using Microsoft.Extensions.Caching.Memory;
 
 namespace CoreKit.Access.Tests.Support;
@@ -52,7 +51,7 @@ internal sealed class TestEnv : IDisposable
         var authPolicy = authorityPolicy ?? new TestAuthorityPolicy();
         Access = new AccessService(Membership, Assignments, Roles, Cache, Catalog, ScopeContext, User, authPolicy, UnitOfWork, Options.Create(Config));
         Guard = new AccessGuard(ScopeContext, User, Access, authPolicy);
-        TenantMembershipReader = new FakeTenantMembershipReader();
+        ScopeProviders = new IScopeMembershipProvider[] { new FakeTenantScopeMembershipProvider() };
     }
 
     public static void DefaultCatalog(AccessCatalogBuilder b)
@@ -102,7 +101,7 @@ internal sealed class TestEnv : IDisposable
 
     public AccessGuard Guard { get; }
 
-    public ITenantMembershipReader TenantMembershipReader { get; }
+    public IReadOnlyList<IScopeMembershipProvider> ScopeProviders { get; }
 
     public DateTime UtcNow => Time.GetUtcNow().UtcDateTime;
 
@@ -114,7 +113,7 @@ internal sealed class TestEnv : IDisposable
     public AccessAssignmentService CreateAssignmentService() => new(
         Guard, Access, Membership, Roles, Assignments, Audit, UnitOfWork, Cache, Options.Create(Config), Time);
 
-    public AccessMaintenance CreateMaintenance() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time, TenantMembershipReader, Options.Create(Config));
+    public AccessMaintenance CreateMaintenance() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time, ScopeProviders, Options.Create(Config));
 
     /// <summary>Builds the trusted bootstrap service directly (it is not registered in the general DI container).</summary>
     public AccessBootstrap CreateBootstrap() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time);
@@ -205,12 +204,13 @@ internal sealed class TestEnv : IDisposable
     }
 }
 
-internal sealed class FakeTenantMembershipReader : ITenantMembershipReader
+internal sealed class FakeTenantScopeMembershipProvider : IScopeMembershipProvider
 {
-    public Task<TenantMemberInfo?> FindAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
-        => Task.FromResult<TenantMemberInfo?>(null);
+    public string ScopeType => AccessScope.TenantType;
 
-    public Task<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>> ListForUserIncludingRemovedAsync(
-        Guid userId, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>>(new List<(Guid TenantId, bool IsOwner, long MembershipGeneration)>());
+    public Task<AccessMember?> FindAsync(Guid scopeId, Guid userId, CancellationToken ct = default)
+        => Task.FromResult<AccessMember?>(null);
+
+    public Task<IReadOnlyList<AccessScope>> ListScopesForUserAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<AccessScope>>(Array.Empty<AccessScope>());
 }

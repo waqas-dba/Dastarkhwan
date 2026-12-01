@@ -883,6 +883,12 @@ public sealed class TenantMembershipServiceTests : IDisposable
                 await _beforeSave(ct);
             return await _inner.SaveAsync(ct);
         }
+
+        public Task<T> ExecuteWithAdvisoryLockAsync<T>(
+            string lockKey,
+            Func<CancellationToken, Task<(T Result, bool Commit)>> work,
+            CancellationToken ct = default)
+            => _inner.ExecuteWithAdvisoryLockAsync(lockKey, work, ct);
     }
 
     [Fact]

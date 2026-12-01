@@ -158,7 +158,7 @@ public sealed class TenantResolutionMiddleware
             detail: error.Message,
             statusCode: statusCode,
             title: title,
-            type: $"https://dastarkhwan.platform/errors/{error.Code}",
+            type: $"urn:corekit:tenant:error:{error.Code}",
             extensions: new Dictionary<string, object?>
             {
                 ["errorCode"] = error.Code,

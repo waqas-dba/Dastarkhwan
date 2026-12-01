@@ -8,6 +8,12 @@ public interface ITenantMembershipQuery
     Task<IReadOnlyList<TenantMemberSummary>> ListForUserAsync(Guid userId, CancellationToken ct = default);
     Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default);
     Task<Guid?> FindPreferredActiveTenantIdAsync(Guid userId, CancellationToken ct = default);
+
+    /// <summary>
+    /// True when the user is the sole owner of at least one non-archived tenant.
+    /// Evaluated in a single query without N+1 round-trips.
+    /// </summary>
+    Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default);
 }
 
 public interface ITenantSlugLookup

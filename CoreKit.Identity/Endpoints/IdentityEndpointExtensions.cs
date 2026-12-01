@@ -104,13 +104,15 @@ public static class IdentityEndpointExtensions
             return result.IsSuccess
                 ? Results.Created($"{basePath}/{result.Value.Id}", result.Value)
                 : result.ToHttpResult();
-        });
+        }).RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
 
         users.MapPut("/{id:guid}", async (Guid id, UpdateUserRequest r, IUserService s, CancellationToken ct) =>
-                (await s.UpdateAsync(id, r, ct)).ToHttpResult());
+                (await s.UpdateAsync(id, r, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
 
         users.MapDelete("/{id:guid}", async (Guid id, IUserService s, CancellationToken ct) =>
-                (await s.DeleteAsync(id, ct)).ToHttpResult());
+                (await s.DeleteAsync(id, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
     }
 
     /// <summary>

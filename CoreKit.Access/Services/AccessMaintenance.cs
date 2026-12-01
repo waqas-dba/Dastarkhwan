@@ -1,5 +1,4 @@
 ﻿using CoreKit.Access.Persistence;
-using CoreKit.Tenant.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace CoreKit.Access.Services;
@@ -14,7 +13,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
     private readonly IAccessCache _cache;
     private readonly AccessCatalog _catalog;
     private readonly TimeProvider _time;
-    private readonly ITenantMembershipReader _tenants;
+    private readonly IReadOnlyList<IScopeMembershipProvider> _scopeProviders;
     private readonly AccessOptions _accessOptions;
 
     public AccessMaintenance(
@@ -26,7 +25,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         IAccessCache cache,
         AccessCatalog catalog,
         TimeProvider time,
-        ITenantMembershipReader tenants,
+        IEnumerable<IScopeMembershipProvider> scopeProviders,
         IOptions<AccessOptions> options)
     {
         _db = db;
@@ -37,7 +36,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         _cache = cache;
         _catalog = catalog;
         _time = time;
-        _tenants = tenants;
+        _scopeProviders = scopeProviders.ToList();
         _accessOptions = options.Value;
     }
 
@@ -276,17 +275,25 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         if (userId == Guid.Empty)
             return;
         var platformScope = AccessScope.ForPlatform(AccessScope.PlatformId);
-        var memberships = await _tenants.ListForUserIncludingRemovedAsync(userId, ct);
-        var scopes = (await _assignments.ListScopesForUserAsync(userId, ct)).ToHashSet();
-        foreach (var (tenantId, _, _) in memberships)
-            scopes.Add(AccessScope.ForTenant(tenantId));
-        scopes.Remove(platformScope);
+        var scopes = new HashSet<AccessScope>();
+        foreach (var provider in _scopeProviders)
+        {
+            if (string.Equals(provider.ScopeType, AccessScope.PlatformType, StringComparison.Ordinal))
+                continue;
+            foreach (var discovered in await provider.ListScopesForUserAsync(userId, ct))
+                scopes.Add(discovered);
+        }
+
         string? refusal = null;
         var outcome = await _unitOfWork.SaveWithAdvisoryLockAsync(
             AccessPlatformInvariants.AdministratorsLockKey,
             async innerCt =>
             {
                 refusal = null;
+                foreach (var assigned in await _assignments.ListScopesForUserAsync(userId, innerCt))
+                    scopes.Add(assigned);
+                scopes.Remove(platformScope);
+
                 var platformMember = await LoadPlatformMemberAsync(userId, innerCt);
                 var revokePlatform = platformMember is not null && platformMember.RevokedAt is null;
                 if (revokePlatform

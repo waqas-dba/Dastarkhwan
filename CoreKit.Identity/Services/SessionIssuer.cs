@@ -1,6 +1,6 @@
 ﻿using System.Security.Claims;
-using CoreKit.Access.Contracts;
 using CoreKit.Identity.Common;
+using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
@@ -14,14 +14,14 @@ public sealed class SessionIssuer : ISessionIssuer
     private readonly ITokenService _tokens;
     private readonly IRefreshTokenRepository _refreshTokenRepository;
     private readonly TimeProvider _time;
-    private readonly IEnumerable<IAccessTokenClaimsContributor> _claimsContributors;
+    private readonly IEnumerable<ITokenClaimsContributor> _claimsContributors;
     private readonly JwtOptions _jwt;
 
     public SessionIssuer(
         ITokenService tokens,
         IRefreshTokenRepository refreshTokenRepository,
         TimeProvider time,
-        IEnumerable<IAccessTokenClaimsContributor> claimsContributors,
+        IEnumerable<ITokenClaimsContributor> claimsContributors,
         IOptions<JwtOptions> jwt)
     {
         _tokens = tokens;
@@ -60,12 +60,10 @@ public sealed class SessionIssuer : ISessionIssuer
     {
         // Collect extra claims from all registered contributors.
         var extraClaims = new List<Claim>();
-        var roles = Array.Empty<string>();
-        var permissions = Array.Empty<string>();
 
         foreach (var contributor in _claimsContributors)
         {
-            var claims = await contributor.GetClaimsAsync(user.Id, roles, permissions, ct);
+            var claims = await contributor.GetClaimsAsync(user.Id, ct);
             extraClaims.AddRange(claims);
         }
 

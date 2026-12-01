@@ -1,0 +1,81 @@
+using CoreKit.Access.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace CoreKit.Access.Services;
+
+/// <summary>
+/// Periodically purges expired cross-instance cache-invalidation markers so the CacheInvalidations
+/// table remains small and LatestInvalidationSinceAsync stays fast.
+/// </summary>
+internal sealed class AccessCacheInvalidationRetentionService : BackgroundService
+{
+    private static readonly TimeSpan ScanInterval = TimeSpan.FromHours(1);
+    private static readonly TimeSpan MinRetention = TimeSpan.FromMinutes(10);
+    private const int BatchSize = 1000;
+
+    private readonly IServiceScopeFactory _scopes;
+    private readonly IOptions<AccessOptions> _options;
+    private readonly TimeProvider _time;
+    private readonly ILogger<AccessCacheInvalidationRetentionService> _logger;
+
+    public AccessCacheInvalidationRetentionService(
+        IServiceScopeFactory scopes,
+        IOptions<AccessOptions> options,
+        TimeProvider time,
+        ILogger<AccessCacheInvalidationRetentionService> logger)
+    {
+        _scopes = scopes;
+        _options = options;
+        _time = time;
+        _logger = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(ScanInterval, _time, stoppingToken);
+                await PurgeAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Access cache invalidation retention pass failed.");
+            }
+        }
+    }
+
+    private async Task PurgeAsync(CancellationToken ct)
+    {
+        var ttl = TimeSpan.FromSeconds(Math.Max(_options.Value.CacheSeconds, 0) * 2L);
+        var retention = ttl > MinRetention ? ttl : MinRetention;
+        var cutoff = _time.GetUtcNow().UtcDateTime - retention;
+
+        await using var scope = _scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AccessDbContext>();
+
+        var totalDeleted = 0;
+        int deleted;
+        do
+        {
+            deleted = await db.CacheInvalidations
+                .Where(x => x.OccurredAt < cutoff)
+                .OrderBy(x => x.OccurredAt)
+                .Take(BatchSize)
+                .ExecuteDeleteAsync(ct);
+            totalDeleted += deleted;
+        } while (deleted == BatchSize);
+
+        if (totalDeleted > 0)
+            _logger.LogInformation("Access cache invalidation retention removed {Count} expired row(s).", totalDeleted);
+    }
+}

@@ -59,18 +59,6 @@ public static class AccessServiceCollectionExtensions
         // Every permission and role template declared through AddAccessPermissions.
         services.TryAddSingleton(sp => AccessCatalog.Build(sp.GetServices<AccessCatalogContribution>()));
 
-        // Built-in role template for tenant owners: every new tenant gets an Owner role with tenant management permissions.
-        services.AddSingleton(new AccessCatalogContribution(b =>
-        {
-b.Add("tenants.read", "View tenants");
-b.Add("tenants.settings.read", "View tenant settings");
-b.Add("tenants.settings.update", "Update tenant settings");
-b.Add("tenants.members.read", "View tenant members");
-b.Add("tenants.members.manage", "Manage tenant members");
-            b.AddRoleTemplate("Owner", "Tenant owner with full tenant management access",
-                "tenants.read", "tenants.settings.read", "tenants.settings.update", "tenants.members.read", "tenants.members.manage");
-        }));
-
         // R8: composable authority policy.
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IAuthorityPolicyContributor, BuiltInAuthorityPolicyContributor>());
@@ -81,12 +69,18 @@ b.Add("tenants.members.manage", "Manage tenant members");
             ServiceDescriptor.Singleton<IHostedService, AccessCatalogStartupCheck>());
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IHostedService, PlatformAdministratorRoleSyncService>());
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IHostedService, AccessCacheInvalidationRetentionService>());
 
         // Persistence
         services.AddScoped<IAccessUnitOfWork, AccessUnitOfWork>();
         services.AddScoped<IAccessRoleRepository, AccessRoleRepository>();
         services.AddScoped<IAccessAssignmentRepository, AccessAssignmentRepository>();
         services.AddScoped<IAccessAuditRepository, AccessAuditRepository>();
+
+        // Scope membership providers (Access owns Platform; host/integration layers add domain scopes).
+        services.TryAddEnumerable(
+            ServiceDescriptor.Scoped<IScopeMembershipProvider, PlatformScopeMembershipProvider>());
 
         // Services
         services.AddSingleton<IAccessCache, AccessCache>();

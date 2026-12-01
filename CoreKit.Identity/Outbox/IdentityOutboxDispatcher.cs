@@ -49,26 +49,22 @@ public sealed class IdentityOutboxDispatcher
 
         if (candidateIds.Count == 0) return 0;
 
-        var claimed = new List<Guid>(candidateIds.Count);
-        foreach (var id in candidateIds)
-        {
-            var rows = await _db.OutboxMessages
-                .Where(m => m.EventId == id
-                    && m.Status == IdentityOutboxStatus.Pending
-                    && (m.LeaseExpiresAt == null || m.LeaseExpiresAt <= now))
-                .ExecuteUpdateAsync(s => s
-                    .SetProperty(m => m.LeaseOwner, _leaseOwner)
-                    .SetProperty(m => m.LeaseExpiresAt, (DateTime?)leaseUntil)
-                    .SetProperty(m => m.AttemptCount, m => m.AttemptCount + 1)
-                    .SetProperty(m => m.LastAttemptAt, (DateTime?)now), ct);
+        var claimedRows = await _db.OutboxMessages
+            .Where(m => candidateIds.Contains(m.EventId)
+                && m.Status == IdentityOutboxStatus.Pending
+                && (m.LeaseExpiresAt == null || m.LeaseExpiresAt <= now))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(m => m.LeaseOwner, _leaseOwner)
+                .SetProperty(m => m.LeaseExpiresAt, (DateTime?)leaseUntil)
+                .SetProperty(m => m.AttemptCount, m => m.AttemptCount + 1)
+                .SetProperty(m => m.LastAttemptAt, (DateTime?)now), ct);
 
-            if (rows == 1) claimed.Add(id);
-        }
-
-        if (claimed.Count == 0) return 0;
+        if (claimedRows == 0) return 0;
 
         var messages = await _db.OutboxMessages.AsNoTracking()
-            .Where(m => claimed.Contains(m.EventId))
+            .Where(m => candidateIds.Contains(m.EventId)
+                && m.LeaseOwner == _leaseOwner
+                && m.Status == IdentityOutboxStatus.Pending)
             .OrderBy(m => m.CreatedAt)
             .ToListAsync(ct);
 
@@ -77,31 +73,10 @@ public sealed class IdentityOutboxDispatcher
         {
             ct.ThrowIfCancellationRequested();
 
-            if (!await RenewLeaseAsync(message.EventId, ct))
-                continue;
-
             if (await DeliverOneAsync(message, ct)) delivered++;
         }
 
         return delivered;
-    }
-
-    private async Task<bool> RenewLeaseAsync(Guid eventId, CancellationToken ct)
-    {
-        var leaseUntil = Now() + _options.LeaseDuration;
-        var rows = await _db.OutboxMessages
-            .Where(m => m.EventId == eventId
-                && m.LeaseOwner == _leaseOwner
-                && m.Status == IdentityOutboxStatus.Pending)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(m => m.LeaseExpiresAt, (DateTime?)leaseUntil), ct);
-
-        if (rows == 1) return true;
-
-        _logger.LogWarning(
-            "Identity outbox event {EventId} is no longer leased to this dispatcher; skipping delivery.",
-            eventId);
-        return false;
     }
 
     private async Task<bool> DeliverOneAsync(IdentityOutboxMessage message, CancellationToken ct)

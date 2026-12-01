@@ -1,4 +1,5 @@
 using CoreKit.Access.Persistence;
+using CoreKit.Access.Rls;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -21,17 +22,20 @@ internal sealed class AccessCacheInvalidationRetentionService : BackgroundServic
     private readonly IOptions<AccessOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<AccessCacheInvalidationRetentionService> _logger;
+    private readonly RlsContext? _rls;
 
     public AccessCacheInvalidationRetentionService(
         IServiceScopeFactory scopes,
         IOptions<AccessOptions> options,
         TimeProvider time,
-        ILogger<AccessCacheInvalidationRetentionService> logger)
+        ILogger<AccessCacheInvalidationRetentionService> logger,
+        RlsContext? rls = null)
     {
         _scopes = scopes;
         _options = options;
         _time = time;
         _logger = logger;
+        _rls = rls;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -60,6 +64,7 @@ internal sealed class AccessCacheInvalidationRetentionService : BackgroundServic
         var retention = ttl > MinRetention ? ttl : MinRetention;
         var cutoff = _time.GetUtcNow().UtcDateTime - retention;
 
+        using var _ = _rls?.EnterSystem();
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AccessDbContext>();
 

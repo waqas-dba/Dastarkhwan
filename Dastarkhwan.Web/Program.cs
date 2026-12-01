@@ -1,6 +1,5 @@
 using CoreKit.Access.Constants;
 using CoreKit.Access.Contracts;
-using CoreKit.Identity.Interfaces;
 using CoreKit.Access.Endpoints;
 using CoreKit.Access.Extensions;
 using CoreKit.Access.Persistence;
@@ -9,7 +8,9 @@ using CoreKit.Identity.Constants;
 using CoreKit.Identity.Endpoints;
 using CoreKit.Identity.Extensions;
 using CoreKit.Identity.Contracts;
+using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Normalization;
+using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Persistence;
 using CoreKit.Identity.Seeding;
 using CoreKit.Identity.Services;
@@ -17,23 +18,15 @@ using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Endpoints;
 using CoreKit.Tenant.Extensions;
 using CoreKit.Tenant.Persistence;
-using CoreKit.Identity.Outbox;
 using Dastarkhwan.Integration;
-using Dastarkhwan.Integration.Identity;
-using Dastarkhwan.Integration.Membership;
 using Dastarkhwan.Integration.Endpoints;
 using Dastarkhwan.Web.Configuration;
 using Dastarkhwan.Web.Middleware;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.ErrorHandling;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
-using System.Collections.Concurrent;
 using System.Net;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -89,12 +82,6 @@ builder.Services.AddIdentity(builder.Configuration);
 builder.Services.AddIdentityRegistration(builder.Configuration);
 
 builder.Services.AddProblemDetails();
-
-builder.Services.AddScoped<IIdentityAdminAuthorizer>(sp =>
-{
-    var permissionChecker = sp.GetRequiredService<CoreKit.Access.Contracts.IPermissionChecker>();
-    return new PermissionBasedIdentityAdminAuthorizer(permissionChecker);
-});
 
 builder.Services.AddIdentitySeeding(builder.Configuration);
 builder.Services.AddHostedService<IdentityTokenRetentionService>();
@@ -203,31 +190,42 @@ await app.Services.ReconcileTenantRolesAsync();
 
 app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
 
-// FIX (low): unauthenticated and previously made three database round-trips on every call.
-// The answer is now cached for a few seconds, so a flood of requests costs one check per window.
+// FIX (low): unauthenticated and previously made three sequential database round-trips on every call.
+// The answer is cached briefly (5s when healthy, 1s when unhealthy) and all probes run concurrently,
+// failing closed to 503 on any database or timeout error instead of throwing 500.
 app.MapGet("/health/ready", async (
     IMemoryCache cache,
     IdentityDbContext identity,
     TenantDbContext tenant,
-    AccessDbContext access) =>
+    AccessDbContext access,
+    HttpContext httpContext) =>
 {
     var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
     {
-        entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(5);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
         try
         {
-            return await identity.Database.CanConnectAsync(timeout.Token)
-                   && await tenant.Database.CanConnectAsync(timeout.Token)
-                   && await access.Database.CanConnectAsync(timeout.Token);
+            var results = await Task.WhenAll(
+                identity.Database.CanConnectAsync(timeout.Token),
+                tenant.Database.CanConnectAsync(timeout.Token),
+                access.Database.CanConnectAsync(timeout.Token));
+            var ok = results.All(static r => r);
+            entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
+            return ok;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (httpContext.RequestAborted.IsCancellationRequested)
         {
+            throw;
+        }
+        catch
+        {
+            entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(1);
             return false;
         }
     });
 
-    return reachable ? Results.Ok(new { status = "ready" }) : Results.StatusCode(503);
+    return reachable ? Results.Ok(new { status = "ready" }) : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 });
 
 app.UseForwardedHeaders();

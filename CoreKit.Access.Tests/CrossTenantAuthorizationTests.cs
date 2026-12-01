@@ -340,6 +340,7 @@ public sealed class CrossTenantAuthorizationMembershipRemovalTests : IDisposable
 
         // Remove user from membership
         _env.Membership.Remove(tenantA, userA);
+        _env.Cache.InvalidateUser(tenantA, userA);
 
         // Verify user has no access after removal (fresh lookup)
         var accessAfter = await _env.Access.GetAccessAsync(userA, tenantA);
@@ -368,6 +369,7 @@ public sealed class CrossTenantAuthorizationMembershipRemovalTests : IDisposable
 
         // Remove user from membership (simulating mid-session membership revocation)
         _env.Membership.Remove(tenantA, userA);
+        _env.Cache.InvalidateUser(tenantA, userA);
 
         // Even with cached permissions, fresh authorization should fail
         // (AccessGuard.RequireAsync uses fresh authority for sensitive operations)
@@ -456,7 +458,7 @@ public sealed class CrossTenantAuthorizationPlatformSeparationTests : IDisposabl
         var tenantA = AccessScope.ForTenant(Guid.NewGuid());
         var ownerA = _env.AddMember(isOwner: true, scope: tenantA);
         var tenantAUser = _env.AddMember(scope: tenantA);
-        var roleA = _env.AddRole("Tenant Admin", new[] { AccessPermissionNames.RolesManage }, scope: tenantA);
+        var roleA = _env.AddRole("Tenant Admin", new[] { AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage }, scope: tenantA);
 
         // Assign platform user to tenant membership
         _env.Membership.Set(tenantA, platformUser);
@@ -507,8 +509,9 @@ public sealed class CrossTenantAuthorizationCacheCoherenceTests : IDisposable
         var initialAccess = await _env.Access.GetAccessAsync(userA, tenantA);
         Assert.True(initialAccess.IsMember);
 
-        // Remove membership
+        // Remove membership and notify Access cache
         _env.Membership.Remove(tenantA, userA);
+        _env.Cache.InvalidateUser(tenantA, userA);
 
         // Fresh lookup should reflect removal
         var revokedAccess = await _env.Access.GetAccessAsync(userA, tenantA);

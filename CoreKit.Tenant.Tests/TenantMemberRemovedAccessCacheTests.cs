@@ -34,6 +34,7 @@ public sealed class TenantMemberRemovedAccessCacheTests : IDisposable
         _tenantConnection.Open();
         _accessConnection = new SqliteConnection("DataSource=:memory:;Foreign Keys=True");
         _accessConnection.Open();
+        _accessConnection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
 
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -58,8 +59,15 @@ public sealed class TenantMemberRemovedAccessCacheTests : IDisposable
         // Override the permission checker for tests to grant all permissions to the test user
         services.AddScoped<ITenantPermissionChecker>(sp => new FakeTenantPermissionChecker(
             TenantPermissionNames.All.Select(p => p.Name).ToArray()));
+        services.AddScoped<CoreKit.Identity.Contracts.IUserStatusReader>(_ => new ActiveUserStatusReader());
 
         _provider = services.BuildServiceProvider(validateScopes: true);
+    }
+
+    private sealed class ActiveUserStatusReader : CoreKit.Identity.Contracts.IUserStatusReader
+    {
+        public Task<bool> IsActiveUserAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult(true);
     }
 
     public void Dispose()

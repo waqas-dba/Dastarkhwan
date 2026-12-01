@@ -40,6 +40,8 @@ public interface IAccessUnitOfWork
 
 public sealed class AccessUnitOfWork : IAccessUnitOfWork
 {
+    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+
     private readonly AccessDbContext _db;
     private readonly ILogger<AccessUnitOfWork> _logger;
     private readonly TimeProvider _time;
@@ -52,8 +54,11 @@ public sealed class AccessUnitOfWork : IAccessUnitOfWork
     }
 
     private static bool IsConflictSqlState(DbUpdateException ex)
-        => ex.InnerException is Npgsql.PostgresException { SqlState: { } s }
-           && (s.StartsWith("23", StringComparison.Ordinal) || s == "40001" || s == "40P01");
+        => (ex.InnerException is Npgsql.PostgresException { SqlState: { } s }
+            && (s.StartsWith("23", StringComparison.Ordinal) || s == "40001" || s == "40P01"))
+           || (ex.InnerException is { } inner
+               && inner.GetType().Name == "SqliteException"
+               && inner.GetType().GetProperty("SqliteErrorCode")?.GetValue(inner) is 19);
 
     public async Task<SaveOutcome> SaveAsync(CancellationToken ct = default)
     {
@@ -88,9 +93,12 @@ public sealed class AccessUnitOfWork : IAccessUnitOfWork
             await using var tx = await _db.Database.BeginTransactionAsync(ct);
             try
             {
-                // hashtextextended returns bigint -> matches pg_advisory_xact_lock(bigint)
-                await _db.Database.ExecuteSqlInterpolatedAsync(
-                    $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+                if (_db.Database.ProviderName == NpgsqlProviderName)
+                {
+                    // hashtextextended returns bigint -> matches pg_advisory_xact_lock(bigint)
+                    await _db.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+                }
                 await work(ct);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);

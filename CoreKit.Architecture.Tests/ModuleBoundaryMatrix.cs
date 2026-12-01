@@ -23,10 +23,21 @@ internal static class ModuleBoundaryMatrix
     public static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> CompiledAssemblyAllowlist =
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal)
         {
-            ["CoreKit.Identity"] = Array.Empty<string>(),
-            ["CoreKit.Access"] = Array.Empty<string>(),
-            ["CoreKit.Tenant"] = Array.Empty<string>(),
-            ["Dastarkhwan.Integration"] = new[] { "CoreKit.Identity", "CoreKit.Access", "CoreKit.Tenant" },
+            ["CoreKit.Identity.Contracts"] = Array.Empty<string>(),
+            ["CoreKit.Access.Contracts"] = Array.Empty<string>(),
+            ["CoreKit.Tenant.Contracts"] = Array.Empty<string>(),
+            ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts" },
+            ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
+            ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts" },
+            ["Dastarkhwan.Integration"] = new[]
+            {
+                "CoreKit.Identity",
+                "CoreKit.Access",
+                "CoreKit.Tenant",
+                "CoreKit.Identity.Contracts",
+                "CoreKit.Access.Contracts",
+                "CoreKit.Tenant.Contracts",
+            },
         };
 
     /// <summary>
@@ -36,21 +47,30 @@ internal static class ModuleBoundaryMatrix
     public static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> ProjectReferenceAllowlist =
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal)
         {
-            ["CoreKit.Access/CoreKit.Access.csproj"] = Array.Empty<string>(),
-            ["CoreKit.Identity/CoreKit.Identity.csproj"] = Array.Empty<string>(),
-            ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" },
+            ["CoreKit.Identity/CoreKit.Identity.csproj"] = new[] { "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj" },
+            ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = new[] { "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj" },
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = new[]
             {
                 "CoreKit.Identity/CoreKit.Identity.csproj",
                 "CoreKit.Access/CoreKit.Access.csproj",
                 "CoreKit.Tenant/CoreKit.Tenant.csproj",
+                "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
             },
-            ["CoreKit.SampleHost/CoreKit.SampleHost.csproj"] = new[]
+            ["Dastarkhwan.Web/Dastarkhwan.Web.csproj"] = new[]
             {
                 "CoreKit.Access/CoreKit.Access.csproj",
                 "CoreKit.Identity/CoreKit.Identity.csproj",
                 "CoreKit.Tenant/CoreKit.Tenant.csproj",
                 "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
+                "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
             },
         };
 
@@ -66,7 +86,16 @@ internal static class ModuleBoundaryMatrix
 
     /// <summary>All production module names (evaluated assembly names).</summary>
     public static readonly IReadOnlyList<string> ProductionModules =
-        new[] { "CoreKit.Identity", "CoreKit.Access", "CoreKit.Tenant", "Dastarkhwan.Integration" };
+        new[]
+        {
+            "CoreKit.Identity.Contracts",
+            "CoreKit.Identity",
+            "CoreKit.Access.Contracts",
+            "CoreKit.Access",
+            "CoreKit.Tenant.Contracts",
+            "CoreKit.Tenant",
+            "Dastarkhwan.Integration",
+        };
 
     /// <summary>All production module project paths, solution-relative forward-slash.</summary>
     /// <remarks>Sourced from SolutionInventory (canonical classification) to prevent drift.</remarks>

@@ -210,66 +210,9 @@ public sealed class UserService : IUserService
         var hasScalarChanges = cleanedMobile is not null || hasDisplayNameChange || reactivating;
 
         CoreKit.Identity.Common.IdentityError? txError = null;
-        await ExecuteInTransactionAsync(async innerCt =>
+        if (!hasScalarChanges && !deactivating)
         {
-            txError = null;
-
-            if (deactivating && await _administratorGuard.IsLastActiveAdministratorAsync(id, innerCt))
-            {
-                txError = IdentityErrors.Conflict("The last active administrator cannot be deactivated.");
-                return false;
-            }
-
-            if (hasScalarChanges)
-            {
-                if (cleanedMobile is not null)
-                {
-                    user.Mobile = cleanedMobile;
-                    user.NormalizedMobile = normalizedMobile!;
-                }
-
-                if (hasDisplayNameChange)
-                    user.DisplayName = cleanedDisplayName;
-
-                if (reactivating)
-                    user.IsActive = true;
-
-                user.UpdatedAt = now;
-
-                if (!await _userRepository.UpdateAsync(user, innerCt))
-                {
-                    txError = IdentityErrors.Conflict("A user with this email or mobile number already exists.");
-                    return false;
-                }
-            }
-
-            if (deactivating && newPasswordHash is not null)
-            {
-                var combined = await _userRepository.TryDeactivateAndChangePasswordAsync(
-                    id,
-                    user.SecurityVersion,
-                    user.PasswordHash,
-                    newPasswordHash,
-                    now,
-                    innerCt);
-
-                if (combined != CredentialUpdateResult.Updated)
-                {
-                    txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
-                    return false;
-                }
-            }
-            else if (deactivating)
-            {
-                var deactivated = await _userRepository.TryDeactivateAsync(id, user.SecurityVersion, now, innerCt);
-
-                if (deactivated != CredentialUpdateResult.Updated)
-                {
-                    txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
-                    return false;
-                }
-            }
-            else if (newPasswordHash is not null)
+            if (newPasswordHash is not null)
             {
                 var reset = await _userRepository.TryChangePasswordAsync(
                     id,
@@ -279,17 +222,95 @@ public sealed class UserService : IUserService
                     now,
                     bumpSecurityVersion: true,
                     revokeSessions: true,
-                    innerCt);
+                    ct);
 
                 if (reset != CredentialUpdateResult.Updated)
+                    return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+            }
+        }
+        else
+        {
+            await ExecuteInTransactionAsync(async innerCt =>
+            {
+                txError = null;
+
+                if (deactivating && await _administratorGuard.IsLastActiveAdministratorAsync(id, innerCt))
                 {
-                    txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+                    txError = IdentityErrors.Conflict("The last active administrator cannot be deactivated.");
                     return false;
                 }
-            }
 
-            return true;
-        }, ct);
+                if (hasScalarChanges)
+                {
+                    if (cleanedMobile is not null)
+                    {
+                        user.Mobile = cleanedMobile;
+                        user.NormalizedMobile = normalizedMobile!;
+                    }
+
+                    if (hasDisplayNameChange)
+                        user.DisplayName = cleanedDisplayName;
+
+                    if (reactivating)
+                        user.IsActive = true;
+
+                    user.UpdatedAt = now;
+
+                    if (!await _userRepository.UpdateAsync(user, innerCt))
+                    {
+                        txError = IdentityErrors.Conflict("A user with this email or mobile number already exists.");
+                        return false;
+                    }
+                }
+
+                if (deactivating && newPasswordHash is not null)
+                {
+                    var combined = await _userRepository.TryDeactivateAndChangePasswordAsync(
+                        id,
+                        user.SecurityVersion,
+                        user.PasswordHash,
+                        newPasswordHash,
+                        now,
+                        innerCt);
+
+                    if (combined != CredentialUpdateResult.Updated)
+                    {
+                        txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+                        return false;
+                    }
+                }
+                else if (deactivating)
+                {
+                    var deactivated = await _userRepository.TryDeactivateAsync(id, user.SecurityVersion, now, innerCt);
+
+                    if (deactivated != CredentialUpdateResult.Updated)
+                    {
+                        txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+                        return false;
+                    }
+                }
+                else if (newPasswordHash is not null)
+                {
+                    var reset = await _userRepository.TryChangePasswordAsync(
+                        id,
+                        user.PasswordHash,
+                        user.SecurityVersion,
+                        newPasswordHash,
+                        now,
+                        bumpSecurityVersion: true,
+                        revokeSessions: true,
+                        innerCt);
+
+                    if (reset != CredentialUpdateResult.Updated)
+                    {
+                        txError = IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+                        return false;
+                    }
+                }
+
+                return true;
+            }, ct);
+        }
 
         if (txError is not null)
             return txError;

@@ -112,7 +112,7 @@ public sealed class AccessMaintenanceTests : IDisposable
 
         Assert.Equal(2, _env.Read(db => db.Roles.Count()));
 
-        using var env = new TestEnv();
+        using var env = new TestEnv(new AccessOptions { AddMissingTemplateRolesToExistingScopes = false });
         env.AddRole("My own role");
         await env.CreateMaintenance().ProvisionScopeAsync(env.Scope);
 
@@ -213,11 +213,28 @@ public sealed class AccessMaintenanceTests : IDisposable
         var svc = env.CreateMaintenance();
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => svc.ProvisionScopeAsync(env.Scope));
         Assert.Contains("scope provisioning", ex.Message);
-        Assert.Contains("ConstraintViolation", ex.Message);
+        Assert.Contains("constraint violation", ex.Message, StringComparison.OrdinalIgnoreCase);
 
         Assert.Empty(env.Read(db => db.Roles.ToList()));
         var auditActions = env.Read(db => db.AuditEntries.ToList()).Select(a => a.Action).ToList();
         Assert.DoesNotContain(AccessAuditActions.ScopeProvisioned, auditActions);
+    }
+
+    [Fact]
+    public async Task ProvisionMissingScopes_ProvisionsMissingScopes_AndBackfillsMissingTemplates()
+    {
+        var fullyProvisioned = _env.Scope;
+        var partialScope = AccessScope.ForTenant(Guid.NewGuid());
+        var emptyScope = AccessScope.ForTenant(Guid.NewGuid());
+
+        await Svc.ProvisionScopeAsync(fullyProvisioned);
+        _env.AddRole("Cashier", new[] { "products.view", "sales.create" }, partialScope);
+
+        await Svc.ProvisionMissingScopesAsync(new[] { fullyProvisioned, partialScope, emptyScope, emptyScope });
+
+        Assert.Equal(2, _env.Read(db => db.Roles.Count(r => r.ScopeId == fullyProvisioned.Id)));
+        Assert.Equal(2, _env.Read(db => db.Roles.Count(r => r.ScopeId == partialScope.Id)));
+        Assert.Equal(2, _env.Read(db => db.Roles.Count(r => r.ScopeId == emptyScope.Id)));
     }
 }
 

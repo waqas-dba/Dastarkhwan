@@ -7,7 +7,10 @@ namespace CoreKit.Access.Tests.Support;
 /// <summary>Default authority policy for tests: only fresh authority for manage permissions.</summary>
 internal sealed class TestAuthorityPolicy : IAuthorityPolicy
 {
-    public bool RequiresFreshAuthority(string permission) => false;
+    public bool RequiresFreshAuthority(string permission) => permission is
+        AccessPermissionNames.RolesManage or
+        AccessPermissionNames.AssignmentsManage or
+        AccessPermissionNames.PlatformMembersManage;
 }
 
 /// <summary>
@@ -27,6 +30,7 @@ internal sealed class TestEnv : IDisposable
 
         _connection = new SqliteConnection("DataSource=:memory:;Foreign Keys=True");
         _connection.Open();
+        _connection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
 
         _dbOptions = new DbContextOptionsBuilder<AccessDbContext>().UseSqlite(_connection).Options;
 

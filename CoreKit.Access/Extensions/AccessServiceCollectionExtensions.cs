@@ -27,6 +27,7 @@ public static class AccessServiceCollectionExtensions
             .Validate(o => o.MaxRolesPerScope >= 1, "Access:MaxRolesPerScope must be at least 1.")
             .Validate(o => o.MaxRolesPerUser >= 1, "Access:MaxRolesPerUser must be at least 1.")
             .Validate(o => o.CacheSeconds >= 0, "Access:CacheSeconds cannot be negative.")
+            .Validate(o => o.CrossInstanceInvalidationCheckSeconds >= 0, "Access:CrossInstanceInvalidationCheckSeconds cannot be negative.")
             .Validate(o => !string.IsNullOrWhiteSpace(o.UserIdClaimType), "Access:UserIdClaimType must be set.");
 
         services.AddOptions<AccessDatabaseOptions>()

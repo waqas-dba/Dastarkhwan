@@ -26,21 +26,21 @@ These are responsibilities, not a requirement to create every project immediatel
 | Market configuration | Country/currency/address/tax/payment settings and adapters | Duplicated core business logic |
 | Notifications | Workflow message delivery/preferences when justified | Owning the triggering transaction |
 
-**SharedKernel:** No active `CoreKit.SharedKernel` project, source files or project references are present in the committed repository. SharedKernel is not part of the approved architecture. Cross-module contracts remain owned by their respective modules. Do not introduce or populate SharedKernel.
+**SharedKernel:** No active `CoreKit.SharedKernel` project, source files or project references are present in the committed repository. SharedKernel is not part of the approved architecture. Cross-module contracts remain owned by their respective `*.Contracts` assemblies. Do not introduce or populate SharedKernel.
 
 A capability may remain inside a well-defined module until splitting provides real value. Do not create all planned modules up front.
 
 ## 3. Dependency rules
-1. **No CoreKit module references another CoreKit module.** `CoreKit.Identity`, `CoreKit.Access` and `CoreKit.Tenant` are independently reusable class libraries with zero direct CoreKit project references.
-2. **Cross modules only through documented public contracts or documented events.** `Dastarkhwan.Integration` references and coordinates the three modules through their public contracts; it is the only assembly that composes them.
+1. **No CoreKit module references another CoreKit module (or another module's `*.Contracts`).** `CoreKit.Identity`, `CoreKit.Access`, and `CoreKit.Tenant` are independently reusable class libraries; each references only its own `*.Contracts` assembly (`CoreKit.Identity.Contracts`, `CoreKit.Access.Contracts`, `CoreKit.Tenant.Contracts`).
+2. **Cross modules only through `*.Contracts` composed in `Dastarkhwan.Integration`.** `Dastarkhwan.Integration` references `CoreKit.Identity`, `CoreKit.Access`, `CoreKit.Tenant`, and all three `*.Contracts` assemblies, coordinating them via public contracts and integration events.
 3. Never access another module's private `DbContext`, tables, repositories, or internal classes.
 4. Avoid circular dependencies; redesign around stable contracts or orchestration when necessary.
-5. Keep shared contracts small, stable, and genuinely shared, owned in module-owned `Abstractions` namespaces. Do not turn any shared-contract location into a dumping ground. Do not introduce SharedKernel.
+5. Keep cross-module contracts small, stable, and genuinely shared in module-owned `*.Contracts` assemblies (`CoreKit.*.Contracts`), and keep single-module internal ports in each module's `Abstractions` namespace. Do not turn any contracts assembly into a dumping ground, and do not introduce SharedKernel.
 6. Keep endpoints thin and provider SDKs behind adapters.
 7. Do not add event sourcing, distributed messaging, or microservices without a concrete need.
 8. The module that owns a business rule owns its implementation and persistence.
-9. Tenant membership changes reach Access through direct Tenant-to-Access queries via `ITenantMembershipReader` (`CoreKit.Tenant.Contracts`, D-020); Tenant also stages membership changes in its outbox for external side effects only. Access does not maintain a membership projection.
-10. Access resolves tenant membership through `ITenantMembershipReader` (live Tenant data) and fails closed when Tenant is unavailable or the tenant is not found. There is no Access-owned membership projection as the authoritative source (D-019 outbox/projection superseded by D-020).
+9. Access resolves scope membership dynamically through `IScopeMembershipProvider` (`CoreKit.Access.Contracts`): Access owns `PlatformScopeMembershipProvider`, while `Dastarkhwan.Integration` supplies `TenantScopeMembershipProvider` backed by `ITenantMembershipReader` (`CoreKit.Tenant.Contracts`, D-020). Tenant also stages membership and lifecycle changes in its outbox (`TenantOutboxPublisherService` → `TenantOutboxTransport`) to trigger external side effects and Access maintenance/cache invalidation (`TenantCreatedToAccessProvision`, `TenantMemberRemovedToAccessMaintenance`, `TenantMemberOwnershipChangedToAccessMaintenance`, `TenantDeletedToAccessCleanup`).
+10. Access resolves tenant membership live through `ITenantMembershipReader` via `TenantScopeMembershipProvider` and fails closed (`null`) for unknown scope types, unavailable providers, or missing/inactive tenants. There is no Access-owned membership projection (D-019 outbox/projection superseded by D-020/D-021).
 
 ## 4. Identity and Access boundary
 - Identity authenticates a person/service and manages credentials, account state, sessions/tokens, lockout, and recovery.
@@ -52,54 +52,48 @@ A capability may remain inside a well-defined module until splitting provides re
 
 ## 5. Tenant and data isolation
 - Tenant represents the SaaS account boundary; Store represents a merchant business. They are separate concepts.
-- Tenant must not depend directly on Identity or its private implementation. Tenant uses Access public contracts for authorization.
+- Tenant must not depend directly on Identity or its private implementation. Tenant uses Access public contracts via `Dastarkhwan.Integration` bridges (`ITenantCurrentUser`, `ITenantPermissionChecker`) for authorization.
 - The initial strategy is one shared PostgreSQL database. Tenant-owned rows carry explicit `TenantId` ownership, or an explicitly documented ownership path where direct `TenantId` is not appropriate.
 - Apply EF Core global query filters as a default safety boundary, but **never treat filters as the only security control**. Enforce tenant scope in application services and authorization, and test cross-tenant denial.
 - Tenant context must be derived/validated from trusted server-side context and authenticated membership. A client-supplied header such as `X-Tenant-ID` is not authorization by itself.
 - Fail closed when tenant context is absent, invalid, inactive, or inconsistent with user membership.
 - Scope reads, writes, exports, reports, background jobs, webhooks, and platform/admin actions according to an explicit authorization policy.
 - Add tenant-safe unique constraints and indexes where required by the actual data model. Avoid assuming every table is tenant-owned.
-## 6. Tenant–Access integration (D-020 direct queries — implemented direction)
 
-**Approved direction:** D-020 (2026-11-22) — Access queries Tenant membership directly through the `ITenantMembershipReader` contract in `CoreKit.Tenant.Contracts`, rather than maintaining a durable Access-owned membership projection. Tenant publishes membership changes through its outbox for external side effects only (emails, webhooks, accounting); Access does not maintain a separate projection cache. Access fails closed when Tenant is unavailable or the tenant is not found.
+## 6. Tenant–Access integration (D-020 direct queries via `IScopeMembershipProvider`)
 
-D-019's Option B outbox/projection architecture (durable Tenant outbox → Access membership-event consumer → Access-owned `AccessMembershipProjection` as authoritative membership source) is **superseded by D-020** and is NOT implemented. The projection subsystem (~6,000 lines: event consumer, snapshot installer, freshness recorder, heartbeat, quarantine, stream cursors, processed events) was judged disproportionate complexity for a single-instance SaaS and is not part of the current target architecture.
+**Implemented architecture:** Access queries scope membership dynamically via `IScopeMembershipProvider` (`CoreKit.Access.Contracts`), keeping `CoreKit.Access` decoupled from `CoreKit.Tenant` and `CoreKit.Tenant.Contracts`. In `Dastarkhwan.Integration`, `TenantScopeMembershipProvider` bridges `IScopeMembershipProvider` (`ScopeType = "tenant"`) to `ITenantMembershipReader` (`CoreKit.Tenant.Contracts`). Tenant stages membership and lifecycle events in its outbox, which `Dastarkhwan.Integration` dispatches to update Access (default role provisioning, user removal/cache invalidation, owner promotion/demotion cache invalidation, and tenant deletion cleanup). Access maintains no projection cache and fails closed when a provider is absent or the tenant is missing/inactive.
 
-- **Dependency direction:** `Dastarkhwan.Integration` → `CoreKit.Identity`, `CoreKit.Access`, `CoreKit.Tenant`. No CoreKit module references another CoreKit module.
-- `CoreKit.Tenant.csproj` references only `CoreKit.Tenant.Contracts` (no Identity, no Access) — D-015/D-019 direct-dependency requirement met at project-reference level.
-- `CoreKit.Access` references `CoreKit.Tenant.Contracts` (`ITenantMembershipReader`) and `CoreKit.Access.Contracts`; Access is a consumer of Tenant's public contract, not of Tenant's implementation.
-- `CoreKit.Identity` references `CoreKit.Identity.Contracts` and `CoreKit.Access.Contracts`.
-- **All three `*.Contracts` assemblies exist and are referenced:** `CoreKit.Identity.Contracts`, `CoreKit.Access.Contracts`, `CoreKit.Tenant.Contracts`. `CoreKit.Access.Contracts` is NOT removed (contrary to the D-021 statement); it exposes `IAccessService`, `IPermissionChecker`, `IAccessMembership`, and related contracts consumed by Identity, Access, and Integration.
-- Tenant membership changes reach Access through `ITenantMembershipReader` (live read) and, for external side effects, through the Tenant outbox staged in the same transaction as the membership change. There is no Access-owned membership projection, no membership-event consumer, and no projection freshness/heartbeat/quarantine machinery.
-- Access cache invalidation on member removal exists (`TenantMemberRemovedToAccessMaintenance` → `IAccessMaintenance.RemoveUserAsync` → `_cache.InvalidateUser`). **Owner promotion/demotion does NOT invalidate the Access cache** — a demoted tenant owner retains cached owner permissions until the cache TTL expires. This is a documented cache-invalidation gap (see `current-state.md`, risk register).
-- `ITenantMembershipReader` lives in `CoreKit.Tenant.Contracts` (module-owned, not SharedKernel). D-018's No SharedKernel principle remains in force; contracts live in module-owned `Contracts` assemblies.
-- Access must not reference Tenant's private services, repositories, `DbContext` or tables. Tenant must not reference Identity private internals.
-- Platform scope is distinct from tenant scope and needs an explicit authorization design.
-- Tenant owner does NOT automatically become Access owner. `AccessMember(false)` is always returned for tenant scope; platform administration is granted via the "Administrator" role in Access's PlatformMembers table.
-- Tenant permission enforcement across individual protected operations remains implementation work (S4.4).
+D-019's Option B outbox/projection runtime machinery (event consumer, snapshot installer, freshness recorder, heartbeat, quarantine, stream cursors, processed events) is superseded by D-020/D-021 and removed from runtime code.
 
-**Implementation status clarification (source baseline `fc4a089...`, 2026-11-28):**
-`CoreKit.Identity`, `CoreKit.Access` and `CoreKit.Tenant` are independently reusable modules. `Dastarkhwan.Integration` references the three modules plus all three `*.Contracts` assemblies and provides their composition.
+- **Module project references:**
+  - `CoreKit.Identity` → `CoreKit.Identity.Contracts` only.
+  - `CoreKit.Access` → `CoreKit.Access.Contracts` only.
+  - `CoreKit.Tenant` → `CoreKit.Tenant.Contracts` only.
+  - `Dastarkhwan.Integration` → `CoreKit.Identity`, `CoreKit.Access`, `CoreKit.Tenant`, plus all three `*.Contracts` assemblies.
+  - `Dastarkhwan.Web` → composition host (`CoreKit.SampleHost` removed).
+- **All three `*.Contracts` assemblies are active cross-module boundaries:** `CoreKit.Identity.Contracts`, `CoreKit.Access.Contracts` (exposing `IAccessService`, `IPermissionChecker`, `IAccessMaintenance`, `IAccessBootstrap`, `IScopeMembershipProvider`, `IAuthorityPolicyContributor`, `IAccessTokenClaimsContributor`, `IAccessUserDirectory`, `AccessScopePolicy`, `CoreKitClaimTypes`, etc.), and `CoreKit.Tenant.Contracts` (`ITenantMembershipReader`, `ITenantMembershipQuery`, `ICurrentTenant`). Note that while D-021 originally proposed removing `CoreKit.Access.Contracts`, the implemented modular boundary preserves all three `*.Contracts` assemblies so modules remain strictly isolated from one another.
+- **Membership, owner semantics, and cache invalidation:**
+  - `TenantScopeMembershipProvider` returns `AccessMember(IsOwner: false, MembershipGeneration)` for valid active tenants/members; a Tenant owner does **not** implicitly become an Access full-permission owner (`IsOwner` is always `false`). Instead, `Dastarkhwan.Integration` registers an `"Owner"` role template (provisioned by `TenantCreatedToAccessProvision`), and `TenantMemberOwnershipChangedToAccessMaintenance` invalidates the user's Access cache whenever ownership changes.
+  - `TenantMemberRemovedToAccessMaintenance` invokes `IAccessMaintenance.RemoveUserAsync` to remove user role assignments and invalidate cache both locally (`_cache.InvalidateUser`) and cross-instance (`AccessCacheInvalidations`).
+  - Access cache lookups (`AccessService`) throttle cross-instance DB invalidation polling via `AccessOptions.CrossInstanceInvalidationCheckSeconds` (default `5s`) per cached entry so warm hits avoid per-request PostgreSQL polling while boundedly picking up cross-node revocations.
+- **Concurrency and invariant locking:**
+  - Last-platform-administrator invariants are serialized on PostgreSQL under `AccessPlatformInvariants.AdministratorsLockKey` in `PlatformMembershipService.RevokeMemberAsync`, `AccessAssignmentService` (via `AccessUnitOfWork.SaveWithAdvisoryLockAsync`), and `AdministratorGuard.IsLastActiveAdministratorAsync` (when Identity deactivates or deletes a user).
+  - Tenant last-owner invariants in `TenantMembershipService.RemoveMemberAsync` and `SetOwnerAsync` are serialized on PostgreSQL under `tenant.ownership:{tenantId:N}` via `TenantUnitOfWork.ExecuteWithAdvisoryLockAsync`.
+- **Platform vs tenant scope resolution (`ClaimsAccessScopeContext` & `TenantResolutionMiddleware`):**
+  - `TenantResolutionMiddleware` exempts `/identity`, `/access`, `/tenants`, `/onboarding`, `/health` (and `/dev` in Development) via `Tenant:Resolution:ExcludedPathPrefixes`.
+  - When `HttpContext.Items[TenantId]` is populated, `ClaimsAccessScopeContext` resolves `AccessScope.ForTenant(id)`. When no tenant item is set and the authenticated user holds `CoreKitClaimTypes.PlatformAdmin = "true"`, it falls back to `AccessScope.ForPlatform(AccessScope.PlatformId)`.
+- **Retained migration history:** Historical Access projection migrations (`20261115151925_AddAccessMembershipProjection`, `20261116043029_AddAccessMembershipStreamAndFreshness`) remain in `CoreKit.Access/Migrations/`; runtime projection code does not exist.
 
-`TenantActor` (`CoreKit.Tenant/Abstractions/TenantActor.cs`) consumes Tenant-owned `ITenantCurrentUser` and `ITenantPermissionChecker`. No `ICurrentUser` or `.Permissions` reference remains in `CoreKit.Tenant`.
-
-`Dastarkhwan.Integration/IntegrationServiceCollectionExtensions.cs` registers integration adapters (`TenantCreatedToAccessProvision`, `TenantMemberRemovedToAccessMaintenance`, `TenantDeletedToAccessCleanup`, `IdentityUserDeletedToTenantCleanup`, `IdentityUserDeletedToAccessCleanup`, `TenantClaimsContributor`, `PlatformAdminClaimsContributor`, `IPlatformAdministratorProvider`, `ITenantCurrentUser`/`ITenantPermissionChecker` bridges). It does NOT register `TenantAccessMembership`/`IAccessMembershipAdapter`; that registration was removed.
-
-Tenant owner-to-Access owner mapping must be explicitly validated because Access owner semantics may grant broad permissions. Tenant ownership does NOT imply Access ownership.
-
-Platform authorization and per-operation Tenant permission enforcement remain separate implementation concerns.
-
-The Access migration `20261116043029_AddAccessMembershipStreamAndFreshness` (projection-substream schema) remains committed but is not part of the implemented direction; its database application and runtime behavior are not established by source inspection alone. `CoreKit.Access` still references `CoreKit.Access.Contracts` and `CoreKit.Tenant.Contracts`.
-
-Preserve the modular monolith architecture and existing approved module ownership boundaries.
 ## 7. Integration layer (`Dastarkhwan.Integration`)
 
-- References `CoreKit.Identity`, `CoreKit.Access` and `CoreKit.Tenant` plus all three `*.Contracts` assemblies; coordinates them through their public contracts.
-- Registers integration adapters: `TenantCreatedToAccessProvision` (provision default tenant roles in Access), `TenantMemberRemovedToAccessMaintenance` (invalidate Access cache on member removal), `TenantDeletedToAccessCleanup`, `IdentityUserDeletedToTenantCleanup`, `IdentityUserDeletedToAccessCleanup`, `TenantClaimsContributor`, `PlatformAdminClaimsContributor`, `IPlatformAdministratorProvider`, `ITenantCurrentUser`/`ITenantPermissionChecker` bridges.
-- Does NOT register `ITenantProjectionGateway` (no host-side adapter references both modules) and does NOT host an Access membership-event consumer — the D-019 outbox/projection integration is superseded by D-020 direct queries.
-- `ITenantOutboxTransport` (Tenant-owned port) is implemented by `IdentityOutboxTransport` for Identity account-deletion outbox delivery; Tenant membership outbox events are staged for external side effects, not consumed by Access for authorization.
-- Registers Tenant permission definitions in the Access catalog without Tenant referencing Access.
-- Composes module services into the application host without owning module business rules. The future web-related host is a separate application project. SampleHost is not required and is not part of the approved architecture, including during transition.
+- References `CoreKit.Identity`, `CoreKit.Access`, and `CoreKit.Tenant` plus all three `*.Contracts` assemblies; coordinates them solely through public contracts and integration events.
+- Registers scope and authority providers: `TenantScopeMembershipProvider` (`IScopeMembershipProvider`), `PlatformSensitiveAuthorityContributor` (`IAuthorityPolicyContributor`).
+- Registers event handlers and claims/user bridges: `TenantCreatedToAccessProvision`, `TenantMemberRemovedToAccessMaintenance`, `TenantMemberOwnershipChangedToAccessMaintenance`, `TenantDeletedToAccessCleanup`, `IdentityUserDeletedToTenantCleanup`, `IdentityUserDeletedToAccessCleanup`, `TenantClaimsContributor`, `PlatformAdminClaimsContributor`, `AccessTokenClaimsContributorAdapter`, `IdentityOwnerUserValidator`, `IdentityAccessUserDirectory`, `UserDeletionGuard`, `PermissionBasedIdentityAdminAuthorizer`, `AccessPlatformAdministratorProvider`, and `ITenantCurrentUser`/`ITenantPermissionChecker` bridges.
+- Registers outbox transports and hosted loops: `IdentityOutboxTransport` (`IIdentityOutboxTransport`) and `TenantOutboxTransport` (`ITenantOutboxTransport`) plus `AddTenantOutboxPublisher()` and `AddTenantOutboxRetention()`.
+- Registers onboarding (`AddDastarkhwanOnboarding()`), tenant/onboarding HTTP endpoints (`MapTenants`, `MapOnboarding`, `MapOnboardingBusiness`), and startup role reconciliation (`ReconcileTenantRolesAsync`, bulk-checking existing scopes via `IAccessMaintenance.ProvisionMissingScopesAsync`).
+- Does NOT register `ITenantProjectionGateway` or host an Access membership-event consumer (superseded by D-020/D-021).
+- Single composition host is `Dastarkhwan.Web` (`Program.cs`): runs `UseRateLimiter()` after `UseIdentity()` and before `UseTenant()`, wires `AddAccessRls` across all three `DbContext`s (`Access:Rls:Enabled`), schedules retention workers (`IdentityTokenRetentionService`, `IdentityOutboxRetentionService`, and `AccessCacheInvalidationRetentionService` using `RlsContext.EnterSystem()`), and exposes `/health/live` plus cached concurrent `/health/ready` (`503` fail-closed). `CoreKit.SampleHost` is removed.
 - No SharedKernel. No cross-module adopter/plugin implementation pattern.
 
 ## 8. SaaS and standalone composition
@@ -130,16 +124,16 @@ Pakistan is the initial market. Future UK support should use market settings/ada
 - Each module owns its schema and persistence mapping.
 - Use database constraints and short transactions for important invariants.
 - Do not hold a transaction open during slow external network calls.
-- Each unit of work (`AccessUnitOfWork`, `TenantUnitOfWork`) performs exactly one `SaveChangesAsync` call. EF Core wraps that single call in its own implicit transaction, so no explicit transaction is needed for the common single-save path. If a future change adds a second `SaveChanges` or a raw query between saves, an explicit `BeginTransactionAsync` must wrap them; otherwise the two saves are not atomic.
+- Each unit of work (`AccessUnitOfWork`, `TenantUnitOfWork`) performs a single `SaveChangesAsync` on normal saves and opens explicit transactions (`SaveWithAdvisoryLockAsync` / `ExecuteWithAdvisoryLockAsync`) when advisory locks or multi-step invariants require serialization on PostgreSQL.
 - Use explicit orchestration and idempotency for cross-module workflows and callbacks.
-- Add outbox/retry infrastructure only when justified.
+- Add outbox/retry infrastructure only when justified; batch claim outbox dispatches cleanly rather than issuing per-row update round-trips.
 - Plan migrations and backward compatibility before destructive schema changes. Review migration contents before applying them.
 - Do not execute or apply migrations without explicit user authorization.
 
 ## 12. API and application design
-Conceptual request path: `HTTP endpoint → authentication → authorization/context resolution → application use case → owning module/persistence → response`.
+Conceptual request path: `HTTP endpoint → authentication → rate limiting → authorization/context resolution → application use case → owning module/persistence → response`.
 
-Use validation at boundaries, clear error contracts, bounded pagination, projections, async I/O, safe logging, and parameterized queries. Add layers only where they serve a real responsibility. Validate client-controlled prices, discounts, IDs, ownership, and state transitions on the server.
+Use validation at boundaries, clear error contracts, bounded pagination, projections, async I/O, safe logging (never logging raw PII emails or secrets), and parameterized queries. Add layers only where they serve a real responsibility. Validate client-controlled prices, discounts, IDs, ownership, and state transitions on the server.
 
 ## 13. Security and operational controls
 - Authorize every protected server operation and verify resource ownership.
@@ -148,10 +142,10 @@ Use validation at boundaries, clear error contracts, bounded pagination, project
 - Keep secrets out of source control and logs; use least privilege and secure configuration.
 - Add audit records for security-sensitive actions where appropriate, without logging credentials or tokens.
 - Use safe errors; do not leak stack traces or internal details to clients.
-- Use rate limits for abuse-prone endpoints and understand cache invalidation/scope.
+- Use rate limits partitioned by authenticated identity (or client IP when anonymous) for abuse-prone endpoints, and understand cache invalidation/scope.
 
 ## 14. Performance
-Use async I/O, projections, bounded pagination, indexes based on real query patterns, and avoid N+1 queries/unbounded loads. Measure before caching or architectural changes. Cache keys/results must be user-, tenant-, and store-safe with clear invalidation. Use background processing for suitable long tasks, with retries and idempotency.
+Use async I/O, projections, bounded pagination, bulk/chunked lookups instead of N+1 queries/loops, and indexes based on real query patterns. Measure before caching or architectural changes. Cache keys/results must be user-, tenant-, and store-safe with bounded cross-node invalidation polling and clear invalidation triggers. Use background processing for suitable long tasks, with retries and idempotency.
 
 ## 15. Decisions and evidence
 Accepted decisions and open questions are in `decisions.md`. Current implementation status is in `current-state.md`. Roadmap milestones are not evidence of implementation. Verify the latest repository commit before each task and update architecture only when a decision or verified structure changes.

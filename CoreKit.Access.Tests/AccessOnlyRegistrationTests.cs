@@ -18,6 +18,7 @@ public sealed class AccessOnlyRegistrationTests : IDisposable
     {
         _connection = new SqliteConnection("DataSource=:memory:;Foreign Keys=True");
         _connection.Open();
+        _connection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Access:MaxRolesPerScope"] = "1",

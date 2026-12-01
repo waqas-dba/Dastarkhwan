@@ -135,6 +135,51 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                 $"Access scope provisioning was not persisted: the unit of work reported {outcome}.");
     }
 
+    public async Task ProvisionMissingScopesAsync(IReadOnlyCollection<AccessScope> scopes, CancellationToken ct = default)
+    {
+        if (scopes.Count == 0 || _catalog.RoleTemplates.Count == 0)
+            return;
+
+        foreach (var group in scopes.Where(s => s.IsValid).Distinct().GroupBy(s => s.Type, StringComparer.Ordinal))
+        {
+            var templateNames = _catalog.RoleTemplates
+                .Where(t => string.Equals(t.ScopeType, group.Key, StringComparison.Ordinal))
+                .Select(t => AccessValidation.NormalizeName(t.Name))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (templateNames.Count == 0)
+                continue;
+
+            foreach (var chunk in group.Chunk(500))
+            {
+                var scopeIds = chunk.Select(s => s.Id).ToList();
+                var existing = await _db.Roles.AsNoTracking()
+                    .Where(r => r.ScopeType == group.Key && scopeIds.Contains(r.ScopeId))
+                    .Select(r => new { r.ScopeId, r.NormalizedName })
+                    .ToListAsync(ct);
+
+                var byScope = existing
+                    .GroupBy(x => x.ScopeId)
+                    .ToDictionary(g => g.Key, g => g.Select(x => x.NormalizedName).ToHashSet(StringComparer.Ordinal));
+
+                foreach (var scope in chunk)
+                {
+                    if (!byScope.TryGetValue(scope.Id, out var existingNames))
+                    {
+                        await ProvisionScopeAsync(scope, ct);
+                        continue;
+                    }
+
+                    if (_accessOptions.AddMissingTemplateRolesToExistingScopes
+                        && templateNames.Any(name => !existingNames.Contains(name)))
+                    {
+                        await ProvisionScopeAsync(scope, ct);
+                    }
+                }
+            }
+        }
+    }
+
     public async Task AddPlatformMemberAsync(Guid userId, CancellationToken ct = default)
     {
         if (userId == Guid.Empty)

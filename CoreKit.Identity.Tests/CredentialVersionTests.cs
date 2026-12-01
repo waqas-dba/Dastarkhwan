@@ -56,19 +56,26 @@ public sealed class CredentialVersionTests : IDisposable
             NullLogger<AuthService>.Instance);
     }
 
-    private UserService CreateAdminService(IUserRepository? userRepository = null)
+    private UserService CreateAdminService(Func<IdentityDbContext, IUserRepository>? repositoryFactory = null)
     {
         var db = _env.NewContext();
+        var repo = repositoryFactory?.Invoke(db) ?? new UserRepository(db);
         return new(
-            userRepository ?? new UserRepository(db),
+            repo,
             db,
             _env.Authorizer,
-            _env.AdministratorGuard,
+            new AdministratorGuard(new NoOpPlatformAdminProvider(), repo, db),
             _env.Hasher,
             OwnerCurrentUser(),
             _env.Time,
             _env.UserDeletionGuard,
             _env.EventPublisher);
+    }
+
+    private sealed class NoOpPlatformAdminProvider : IPlatformAdministratorProvider
+    {
+        public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
     }
 
     private FakeCurrentUserService OwnerCurrentUser()
@@ -352,15 +359,13 @@ public sealed class CredentialVersionTests : IDisposable
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var gatedRepo = new GatedUserRepository(
-            new UserRepository(_env.NewContext()),
+        var first = CreateAdminService(db => new GatedUserRepository(
+            new UserRepository(db),
             beforeCredentialUpdate: async () =>
             {
                 gate.SetResult();
                 await release.Task;
-            });
-
-        var first = CreateAdminService(gatedRepo).UpdateAsync(
+            })).UpdateAsync(
             _env.StaffUserId, new UpdateUserRequest { Password = "FirstResetPass123!" });
         await gate.Task;
 
@@ -400,15 +405,13 @@ public sealed class CredentialVersionTests : IDisposable
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var gatedRepo = new GatedUserRepository(
-            new UserRepository(_env.NewContext()),
-            beforeDeactivate: async () =>
+        var loser = CreateAdminService(db => new GatedUserRepository(
+            new UserRepository(db),
+            afterFindForUpdate: async () =>
             {
                 gate.SetResult();
                 await release.Task;
-            });
-
-        var loser = CreateAdminService(gatedRepo).UpdateAsync(
+            })).UpdateAsync(
             _env.StaffUserId, new UpdateUserRequest { IsActive = false });
         await gate.Task;
 
@@ -525,9 +528,9 @@ public sealed class CredentialVersionTests : IDisposable
             CreateRealSessionIssuer(db),
             async () => { await Task.Yield(); });
         var auth = new AuthService(
-            new UserRepository(db),
+            gatedRepo,
             new RefreshTokenRepository(db),
-            _env.Hasher,
+            stubHasher,
             new FakeTokenService(),
             gatedSessions,
             new FakeCurrentUserService(),
@@ -649,10 +652,10 @@ public sealed class CredentialVersionTests : IDisposable
                 IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
         }
 
-        // 5th failed attempt locks the account and returns AccountLocked
+        // 5th failed attempt locks the account, returning generic InvalidCredentials to prevent account enumeration
         ResultAssert.Fails(
             await loginService.LoginAsync(new LoginRequest { Email = StaffEmail, Password = "wrong-password" }, CancellationToken.None),
-            IdentityErrorKind.Forbidden, "auth.account_locked");
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
 
         var locked = await ReadUserAsync();
         Assert.Equal(5, locked.AccessFailedCount);

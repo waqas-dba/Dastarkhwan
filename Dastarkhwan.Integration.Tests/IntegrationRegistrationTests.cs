@@ -26,8 +26,10 @@ public sealed class IntegrationRegistrationTests
         services.AddScoped<ITenantActor, FakeTenantActor>();
         // Internal services required by integration handlers
         services.AddScoped<ITenantMembershipService, FakeTenantMembershipService>();
+        services.AddScoped<ITenantMembershipQuery, FakeTenantMembershipQuery>();
         services.AddScoped<ITenantMemberRepository, FakeTenantMemberRepository>();
         services.AddScoped<IUserRepository, FakeUserRepository>();
+        services.AddScoped<IUserStatusReader, FakeUserStatusReader>();
         // Required for AccessPlatformAdministratorProvider
         services.AddScoped<IAccessService, FakeAccessService>();
         services.AddSingleton<IPlatformAdministratorProvider, FakePlatformAdministratorProvider>();
@@ -321,5 +323,26 @@ public sealed class IntegrationRegistrationTests
     {
         public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<Guid>>(new List<Guid>());
+    }
+
+    private sealed class FakeUserStatusReader : IUserStatusReader
+    {
+        public Task<bool> IsActiveUserAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult(false);
+    }
+
+    private sealed class FakeTenantMembershipQuery : ITenantMembershipQuery
+    {
+        public Task<IReadOnlyList<TenantMemberSummary>> ListForUserAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<TenantMemberSummary>>(Array.Empty<TenantMemberSummary>());
+
+        public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)
+            => Task.FromResult(0);
+
+        public Task<Guid?> FindPreferredActiveTenantIdAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult<Guid?>(null);
+
+        public Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult(false);
     }
 }

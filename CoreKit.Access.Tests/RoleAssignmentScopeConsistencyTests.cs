@@ -20,14 +20,16 @@ namespace CoreKit.Access.Tests;
 /// </summary>
 public class RoleAssignmentScopeConsistencyTests : IDisposable
 {
-    private readonly string _dbPath;
+    private readonly SqliteConnection _connection;
     private readonly AccessDbContext _db;
 
     public RoleAssignmentScopeConsistencyTests()
     {
-        _dbPath = Path.Combine(Path.GetTempPath(), $"RoleAssignmentScopeConsistency_{Guid.NewGuid():N}.db");
+        _connection = new SqliteConnection("DataSource=:memory:;Foreign Keys=True");
+        _connection.Open();
+        _connection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
         var options = new DbContextOptionsBuilder<AccessDbContext>()
-            .UseSqlite($"DataSource={_dbPath};Foreign Keys=True")
+            .UseSqlite(_connection)
             .Options;
         _db = new AccessDbContext(options);
         _db.Database.EnsureCreated();
@@ -36,7 +38,7 @@ public class RoleAssignmentScopeConsistencyTests : IDisposable
     public void Dispose()
     {
         _db.Dispose();
-        try { File.Delete(_dbPath); } catch { }
+        _connection.Dispose();
     }
 
     [Fact]

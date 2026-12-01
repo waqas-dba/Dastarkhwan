@@ -139,42 +139,57 @@ public sealed class TenantMembershipService : ITenantMembershipService
             return denied;
         if (!await _permissions.HasFreshPermissionAsync(TenantPermissionNames.MembersManage, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.MembersManage);
-        var trackedTenant = await _tenants.FindForUpdateAsync(tenantId, ct);
-        if (trackedTenant is null)
-            return TenantErrors.NotFound("Tenant");
-        if (trackedTenant.Status == TenantStatus.Archived)
-            return TenantErrors.ArchivedReadOnly;
-        var member = await _members.FindForUpdateAsync(tenantId, userId, ct);
-        if (member is null)
-            return TenantErrors.NotFound("Member");
-        if (member.IsOwner)
-        {
-            if (_actor.UserId is null || _actor.UserId == Guid.Empty)
-                return TenantErrors.Forbidden("An identified actor is required to remove an owner.");
-            if (!await _platform.IsGrantedAsync(ct))
+
+        DateTime removedAt = default;
+        var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
+            $"tenant.ownership:{tenantId:N}",
+            async innerCt =>
             {
-                var caller = await _members.FindAsync(tenantId, _actor.UserId.Value, ct);
-                if (caller is null || !caller.IsOwner)
-                    return TenantErrors.Forbidden("Only a tenant owner or platform administrator can remove an owner.");
-            }
-        }
-        if (member.IsOwner && await _members.CountOwnersAsync(tenantId, ct) <= 1)
-            return TenantErrors.Conflict("The last owner of a tenant cannot be removed.");
-        var wasDefault = member.IsDefault;
-        var removedAt = _time.GetUtcNow().UtcDateTime;
-        member.RemovedAt = removedAt;
-        member.IsDefault = false;
-        member.MembershipGeneration++;
-        if (wasDefault)
-        {
-            var next = (await _members.ListForUserForUpdateAsync(userId, ct)).FirstOrDefault(m => m.TenantId != tenantId);
-            if (next is not null)
-                next.IsDefault = true;
-        }
-        _audit.Record(tenantId, TenantAuditActions.MemberRemoved, $"user: {userId}");
-        _outbox.StageMembershipEvent(trackedTenant, TenantOutboxEventTypes.MemberRemoved, member, removedAt);
-        if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
-            return saveError;
+                var trackedTenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
+                if (trackedTenant is null)
+                    return (TenantResult.Failure(TenantErrors.NotFound("Tenant")), false);
+                if (trackedTenant.Status == TenantStatus.Archived)
+                    return (TenantResult.Failure(TenantErrors.ArchivedReadOnly), false);
+                var member = await _members.FindForUpdateAsync(tenantId, userId, innerCt);
+                if (member is null)
+                    return (TenantResult.Failure(TenantErrors.NotFound("Member")), false);
+                if (member.IsOwner)
+                {
+                    if (_actor.UserId is null || _actor.UserId == Guid.Empty)
+                        return (TenantResult.Failure(TenantErrors.Forbidden("An identified actor is required to remove an owner.")), false);
+                    if (!await _platform.IsGrantedAsync(innerCt))
+                    {
+                        var caller = await _members.FindAsync(tenantId, _actor.UserId.Value, innerCt);
+                        if (caller is null || !caller.IsOwner)
+                            return (TenantResult.Failure(TenantErrors.Forbidden("Only a tenant owner or platform administrator can remove an owner.")), false);
+                    }
+                    if (await _members.CountOwnersAsync(tenantId, innerCt) <= 1)
+                        return (TenantResult.Failure(TenantErrors.Conflict("The last owner of a tenant cannot be removed.")), false);
+                }
+
+                var wasDefault = member.IsDefault;
+                removedAt = _time.GetUtcNow().UtcDateTime;
+                member.RemovedAt = removedAt;
+                member.IsDefault = false;
+                member.MembershipGeneration++;
+                if (wasDefault)
+                {
+                    var next = (await _members.ListForUserForUpdateAsync(userId, innerCt))
+                        .FirstOrDefault(m => m.TenantId != tenantId);
+                    if (next is not null)
+                        next.IsDefault = true;
+                }
+                _audit.Record(tenantId, TenantAuditActions.MemberRemoved, $"user: {userId}");
+                _outbox.StageMembershipEvent(trackedTenant, TenantOutboxEventTypes.MemberRemoved, member, removedAt);
+                if ((await _unitOfWork.SaveAsync(innerCt)).ToError() is { } saveError)
+                    return (TenantResult.Failure(saveError), false);
+                return (TenantResult.Success(), true);
+            },
+            ct);
+
+        if (result.IsFailure)
+            return result;
+
         _membershipCache.Invalidate(tenantId, userId);
         await _events.PublishAsync(new TenantMemberRemovedEvent(tenantId, userId, removedAt), ct);
         return TenantResult.Success();
@@ -187,37 +202,54 @@ public sealed class TenantMembershipService : ITenantMembershipService
             return denied;
         if (!await _permissions.HasFreshPermissionAsync(TenantPermissionNames.MembersManage, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.MembersManage);
-        var trackedTenant = await _tenants.FindForUpdateAsync(tenantId, ct);
-        if (trackedTenant is null)
-            return TenantErrors.NotFound("Tenant");
-        if (trackedTenant.Status == TenantStatus.Archived)
-            return TenantErrors.ArchivedReadOnly;
-        var member = await _members.FindForUpdateAsync(tenantId, userId, ct);
-        if (member is null)
-            return TenantErrors.NotFound("Member");
-        if (member.IsOwner == request.IsOwner)
-            return TenantResult.Success(TenantMapper.ToDto(member));
-        if (_actor.UserId is null || _actor.UserId == Guid.Empty)
-            return TenantErrors.Forbidden("An identified actor is required to change ownership.");
-        if (request.IsOwner && _actor.UserId == userId)
-            return TenantErrors.Forbidden("You cannot promote yourself to owner.");
-        if (!await _platform.IsGrantedAsync(ct))
-        {
-            var caller = await _members.FindAsync(tenantId, _actor.UserId.Value, ct);
-            if (caller is null || !caller.IsOwner)
-                return TenantErrors.Forbidden("Only a tenant owner or platform administrator can change ownership.");
-        }
-        if (!request.IsOwner && await _members.CountOwnersAsync(tenantId, ct) <= 1)
-            return TenantErrors.Conflict("The last owner of a tenant cannot lose ownership.");
-        member.IsOwner = request.IsOwner;
-        var now = Now();
-        _audit.Record(tenantId, TenantAuditActions.OwnerChanged, $"user: {userId}; owner: {request.IsOwner}");
-        _outbox.StageMembershipEvent(trackedTenant, TenantOutboxEventTypes.MemberOwnershipChanged, member, now);
-        if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
-            return saveError;
+
+        var changed = false;
+        DateTime now = default;
+        var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
+            $"tenant.ownership:{tenantId:N}",
+            async innerCt =>
+            {
+                changed = false;
+                var trackedTenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
+                if (trackedTenant is null)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.NotFound("Tenant")), false);
+                if (trackedTenant.Status == TenantStatus.Archived)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.ArchivedReadOnly), false);
+                var member = await _members.FindForUpdateAsync(tenantId, userId, innerCt);
+                if (member is null)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.NotFound("Member")), false);
+                if (member.IsOwner == request.IsOwner)
+                    return (TenantResult.Success(TenantMapper.ToDto(member)), false);
+                if (_actor.UserId is null || _actor.UserId == Guid.Empty)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.Forbidden("An identified actor is required to change ownership.")), false);
+                if (request.IsOwner && _actor.UserId == userId)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.Forbidden("You cannot promote yourself to owner.")), false);
+                if (!await _platform.IsGrantedAsync(innerCt))
+                {
+                    var caller = await _members.FindAsync(tenantId, _actor.UserId.Value, innerCt);
+                    if (caller is null || !caller.IsOwner)
+                        return (TenantResult.Failure<TenantMemberDto>(TenantErrors.Forbidden("Only a tenant owner or platform administrator can change ownership.")), false);
+                }
+                if (!request.IsOwner && await _members.CountOwnersAsync(tenantId, innerCt) <= 1)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.Conflict("The last owner of a tenant cannot lose ownership.")), false);
+
+                member.IsOwner = request.IsOwner;
+                now = Now();
+                _audit.Record(tenantId, TenantAuditActions.OwnerChanged, $"user: {userId}; owner: {request.IsOwner}");
+                _outbox.StageMembershipEvent(trackedTenant, TenantOutboxEventTypes.MemberOwnershipChanged, member, now);
+                if ((await _unitOfWork.SaveAsync(innerCt)).ToError() is { } saveError)
+                    return (TenantResult.Failure<TenantMemberDto>(saveError), false);
+                changed = true;
+                return (TenantResult.Success(TenantMapper.ToDto(member)), true);
+            },
+            ct);
+
+        if (result.IsFailure || !changed)
+            return result;
+
         _membershipCache.Invalidate(tenantId, userId);
-        await _events.PublishAsync(new TenantMemberOwnershipChangedEvent(tenantId, userId, member.IsOwner, now), ct);
-        return TenantResult.Success(TenantMapper.ToDto(member));
+        await _events.PublishAsync(new TenantMemberOwnershipChangedEvent(tenantId, userId, result.Value.IsOwner, now), ct);
+        return result;
     }
 
     public async Task<TenantResult<IReadOnlyList<TenantMembershipDto>>> ListForUserAsync(Guid userId, CancellationToken ct = default)

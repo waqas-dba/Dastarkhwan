@@ -41,6 +41,7 @@ public interface IAccessCache
 internal interface IAccessCacheTimestampReader
 {
     DateTime? GetCachedAtUtc(AccessScope scope, Guid userId);
+    bool TryClaimCrossInstanceCheck(AccessScope scope, Guid userId, DateTime nowUtc, TimeSpan minInterval, out DateTime cachedAtUtc);
 }
 
 /// <summary>
@@ -54,7 +55,35 @@ internal sealed class AccessCache : IAccessCache, IAccessCacheTimestampReader, I
 {
     private const int DefaultMaxGenerationEntries = 100_000;
 
-    private sealed record CachedEntry(EffectiveAccess Access, DateTime CachedAtUtc);
+    private sealed class CachedEntry
+    {
+        public EffectiveAccess Access { get; }
+        public DateTime CachedAtUtc { get; }
+        private long _lastCheckUtcTicks;
+
+        public CachedEntry(EffectiveAccess access, DateTime cachedAtUtc)
+        {
+            Access = access;
+            CachedAtUtc = cachedAtUtc;
+            _lastCheckUtcTicks = cachedAtUtc.Ticks;
+        }
+
+        public bool TryClaimCheck(DateTime nowUtc, TimeSpan minInterval)
+        {
+            if (minInterval <= TimeSpan.Zero)
+                return true;
+
+            var nowTicks = nowUtc.Ticks;
+            while (true)
+            {
+                var lastTicks = Volatile.Read(ref _lastCheckUtcTicks);
+                if (nowTicks - lastTicks < minInterval.Ticks)
+                    return false;
+                if (Interlocked.CompareExchange(ref _lastCheckUtcTicks, nowTicks, lastTicks) == lastTicks)
+                    return true;
+            }
+        }
+    }
 
     private readonly ReaderWriterLockSlim _gate = new();
     private readonly IMemoryCache _cache;
@@ -99,6 +128,19 @@ internal sealed class AccessCache : IAccessCache, IAccessCacheTimestampReader, I
 
     public DateTime? GetCachedAtUtc(AccessScope scope, Guid userId)
         => TryGetEntry(scope, userId, out var entry) ? entry.CachedAtUtc : null;
+
+    public bool TryClaimCrossInstanceCheck(
+        AccessScope scope, Guid userId, DateTime nowUtc, TimeSpan minInterval, out DateTime cachedAtUtc)
+    {
+        if (TryGetEntry(scope, userId, out var entry))
+        {
+            cachedAtUtc = entry.CachedAtUtc;
+            return entry.TryClaimCheck(nowUtc, minInterval);
+        }
+
+        cachedAtUtc = default;
+        return false;
+    }
 
     private bool TryGetEntry(AccessScope scope, Guid userId, out CachedEntry entry)
     {

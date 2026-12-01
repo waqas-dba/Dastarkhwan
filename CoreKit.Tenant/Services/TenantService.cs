@@ -128,13 +128,6 @@ public sealed class TenantService : ITenantService
             ct);
     }
 
-    public Task<TenantResult<TenantDto>> CreateTenantForOnboardingAsync(
-        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default)
-    {
-        // No platform permission check: this is a trusted onboarding path.
-        return CreateTenantCoreAsync(request, ownerUserId, TenantStatus.Active, publishEvents: true, ct);
-    }
-
     public async Task<TenantResult<OnboardingTenantOutcome>> EnsureOnboardingTenantAsync(
         CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default)
     {

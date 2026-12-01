@@ -253,6 +253,7 @@ public sealed class TenantServiceUpdateTests : IDisposable
     {
         var own = _env.AddTenant("Own", "own");
         var other = _env.AddTenant("Other", "other");
+        _env.Actor.IsPlatformAdmin = false;
         using var _ = _env.CurrentTenant.Change(own.Id);
 
         ResultAssert.Fails(
@@ -579,6 +580,7 @@ public sealed class TenantServiceReadTests : IDisposable
     {
         var own = _env.AddTenant("Own", "own");
         var other = _env.AddTenant("Other", "other");
+        _env.Actor.IsPlatformAdmin = false;
         using var _ = _env.CurrentTenant.Change(own.Id);
 
         ResultAssert.Ok(await Svc.GetAsync(own.Id));

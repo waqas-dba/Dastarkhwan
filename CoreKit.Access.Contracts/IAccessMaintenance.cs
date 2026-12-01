@@ -6,6 +6,11 @@ public interface IAccessMaintenance
     Task RemoveUserFromAllScopesAsync(Guid userId, CancellationToken ct = default);
     Task RemoveScopeAsync(AccessScope scope, CancellationToken ct = default);
     Task ProvisionScopeAsync(AccessScope scope, CancellationToken ct = default);
+    async Task ProvisionMissingScopesAsync(IReadOnlyCollection<AccessScope> scopes, CancellationToken ct = default)
+    {
+        foreach (var scope in scopes)
+            await ProvisionScopeAsync(scope, ct);
+    }
     Task AddPlatformMemberAsync(Guid userId, CancellationToken ct = default);
     Task RemovePlatformMemberAsync(Guid userId, CancellationToken ct = default);
     Task SetPlatformUserRolesAsync(

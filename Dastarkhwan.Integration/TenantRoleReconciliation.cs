@@ -28,24 +28,40 @@ public static class TenantRoleReconciliation
             .CreateLogger("Dastarkhwan.Integration.TenantRoleReconciliation");
 
         var tenantIds = await tenantLookup.ListAllTenantIdsAsync(ct);
-        var checkedCount = 0;
-        var failedCount = 0;
-
-        foreach (var tenantId in tenantIds)
+        if (tenantIds.Count == 0)
         {
-            try
-            {
-                await maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenantId), ct);
-                checkedCount++;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                failedCount++;
-                logger.LogError(ex, "Provisioning default roles failed for tenant {TenantId}.", tenantId);
-            }
+            logger.LogInformation("Tenant role reconciliation finished: 0 tenant(s) checked.");
+            return;
         }
 
-        logger.LogInformation(
-            "Tenant role reconciliation finished: {Checked} tenant(s) checked, {Failed} failed.", checkedCount, failedCount);
+        var scopes = tenantIds.Select(AccessScope.ForTenant).ToList();
+        try
+        {
+            await maintenance.ProvisionMissingScopesAsync(scopes, ct);
+            logger.LogInformation("Tenant role reconciliation finished: {Checked} tenant(s) checked.", scopes.Count);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Fall back to per-tenant provisioning so one bad tenant cannot mask healthy tenants.
+            logger.LogWarning(ex, "Bulk tenant role reconciliation failed; falling back to per-tenant pass.");
+            var checkedCount = 0;
+            var failedCount = 0;
+            foreach (var tenantScope in scopes)
+            {
+                try
+                {
+                    await maintenance.ProvisionScopeAsync(tenantScope, ct);
+                    checkedCount++;
+                }
+                catch (Exception innerEx) when (innerEx is not OperationCanceledException)
+                {
+                    failedCount++;
+                    logger.LogError(innerEx, "Provisioning default roles failed for tenant {TenantId}.", tenantScope.Id);
+                }
+            }
+
+            logger.LogInformation(
+                "Tenant role reconciliation finished: {Checked} tenant(s) checked, {Failed} failed.", checkedCount, failedCount);
+        }
     }
 }

@@ -51,14 +51,17 @@ public static class TenantEndpointExtensions
 
             limiter.AddPolicy(TenantWritePolicy, httpContext =>
             {
-                var routeTenant = httpContext.Request.RouteValues["tenantId"]?.ToString()
-                    ?? httpContext.Request.RouteValues["id"]?.ToString();
-                var tenantId = Guid.TryParse(routeTenant, out var parsedRoute) && parsedRoute != Guid.Empty
-                    ? parsedRoute.ToString("N")
-                    : httpContext.User?.FindFirst("tenant_id")?.Value ?? "none";
-                var userId = httpContext.User?.FindFirst("sub")?.Value ?? "anon";
+                // Partition by authenticated user id (or IP when anonymous) rather than untrusted
+                // route parameters, preventing attackers from bypassing limits or exhausting limiter
+                // partitions by sending arbitrary GUIDs in the URL.
+                var userId = httpContext.User?.FindFirst("sub")?.Value
+                    ?? httpContext.User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
+                var partitionKey = !string.IsNullOrEmpty(userId) && Guid.TryParse(userId, out _)
+                    ? $"tenant-write:user:{userId}"
+                    : $"tenant-write:ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown"}";
+
                 return RateLimitPartition.GetFixedWindowLimiter(
-                    $"tenant:{tenantId}:user:{userId}",
+                    partitionKey,
                     _ => new FixedWindowRateLimiterOptions
                     {
                         PermitLimit = 20,

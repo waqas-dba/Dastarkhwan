@@ -663,5 +663,43 @@ public sealed class AccessCacheConcurrencyTests
         Assert.True(cache.TryGet(Scope, user, out var found));
         Assert.True(found.Has("fresh"));
     }
+
+    [Fact]
+    public void TryClaimCrossInstanceCheck_ThrottlesWarmChecksByInterval()
+    {
+        var time = new ManualCacheTime { UtcNow = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero) };
+        var cache = new AccessCache(
+            new MemoryCache(new MemoryCacheOptions()),
+            Options.Create(new AccessOptions { CacheSeconds = 30, CrossInstanceInvalidationCheckSeconds = 5 }),
+            time: time);
+        var user = Guid.NewGuid();
+        var interval = TimeSpan.FromSeconds(5);
+
+        // Cold entry: nothing to check.
+        Assert.False(cache.TryClaimCrossInstanceCheck(Scope, user, time.UtcNow.UtcDateTime, interval, out _));
+
+        // Populate warm entry.
+        var token = cache.Begin(Scope, user);
+        cache.Set(Scope, user, Access("a.b"), token);
+
+        // Within interval: throttled.
+        time.UtcNow = time.UtcNow.AddSeconds(4);
+        Assert.False(cache.TryClaimCrossInstanceCheck(Scope, user, time.UtcNow.UtcDateTime, interval, out _));
+
+        // At interval boundary: one caller claims the check.
+        time.UtcNow = time.UtcNow.AddSeconds(1);
+        Assert.True(cache.TryClaimCrossInstanceCheck(Scope, user, time.UtcNow.UtcDateTime, interval, out var cachedAtUtc));
+        Assert.Equal(new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc), cachedAtUtc);
+
+        // Immediately afterwards: throttled again until another interval passes.
+        Assert.False(cache.TryClaimCrossInstanceCheck(Scope, user, time.UtcNow.UtcDateTime, interval, out _));
+    }
+
+    private sealed class ManualCacheTime : TimeProvider
+    {
+        public DateTimeOffset UtcNow { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
 }
 

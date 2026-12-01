@@ -14,14 +14,6 @@ public interface ITenantService
     Task<TenantResult<TenantDto>> CreateAsync(CreateTenantRequest request, CancellationToken ct = default);
 
     /// <summary>
-    /// Creates a tenant for self-service onboarding. The caller becomes the owner.
-    /// No platform permission required: this is a trusted internal path used by
-    /// <c>POST /onboarding/business</c> after email verification.
-    /// </summary>
-    Task<TenantResult<TenantDto>> CreateTenantForOnboardingAsync(
-        CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default);
-
-    /// <summary>
     /// Idempotent self-service onboarding helper: acquires a per-user advisory lock (on PostgreSQL)
     /// and returns an existing active owned tenant if one already exists, otherwise creates one.
     /// </summary>

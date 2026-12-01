@@ -25,21 +25,15 @@ public sealed class MailgunEmailSender : IIdentityEmailSender
         _httpClient = httpClient;
     }
 
-    public async Task SendEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
-    {
-        var subject = "Verify your email address";
-        var body = BuildVerificationBody(message);
-        await SendAsync(message.Email, subject, body, ct);
-    }
+    public Task SendEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
+        => SendAsync(message.UserId, message.Email, "Verify your email address",
+            EmailTemplateBuilder.BuildVerificationBody(_baseUrl, message), ct);
 
-    public async Task SendPasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
-    {
-        var subject = "Reset your password";
-        var body = BuildResetBody(message);
-        await SendAsync(message.Email, subject, body, ct);
-    }
+    public Task SendPasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
+        => SendAsync(message.UserId, message.Email, "Reset your password",
+            EmailTemplateBuilder.BuildResetBody(_baseUrl, message), ct);
 
-    private async Task SendAsync(string toEmail, string subject, string body, CancellationToken ct)
+    private async Task SendAsync(Guid userId, string toEmail, string subject, string body, CancellationToken ct)
     {
         var formData = new Dictionary<string, string>
         {
@@ -67,44 +61,12 @@ public sealed class MailgunEmailSender : IIdentityEmailSender
                 var error = await response.Content.ReadAsStringAsync(ct);
                 throw new HttpRequestException($"Mailgun API error: {response.StatusCode} - {error}");
             }
-            _logger.LogInformation("Email sent to {Email} via Mailgun: {Subject}", toEmail, subject);
+            _logger.LogInformation("Email sent to user {UserId} via Mailgun: {Subject}", userId, subject);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send email to {Email} via Mailgun", toEmail);
+            _logger.LogError(ex, "Failed to send email to user {UserId} via Mailgun: {Subject}", userId, subject);
             throw;
         }
-    }
-
-    private string BuildVerificationBody(EmailVerificationMessage message)
-    {
-        var verifyUrl = $"{_baseUrl}/verify-email?token={Uri.EscapeDataString(message.Token)}";
-        return $@"
-            <html>
-            <body>
-                <h2>Verify your email address</h2>
-                <p>Hello {System.Net.WebUtility.HtmlEncode(message.DisplayName ?? message.Email)},</p>
-                <p>Please click the link below to verify your email address:</p>
-                <p><a href='{verifyUrl}'>Verify Email</a></p>
-                <p>This link expires at {message.ExpiresAt:u} UTC.</p>
-                <p>If you didn't create an account, you can ignore this email.</p>
-            </body>
-            </html>";
-    }
-
-    private string BuildResetBody(PasswordResetMessage message)
-    {
-        var resetUrl = $"{_baseUrl}/reset-password?token={Uri.EscapeDataString(message.Token)}";
-        return $@"
-            <html>
-            <body>
-                <h2>Reset your password</h2>
-                <p>Hello {System.Net.WebUtility.HtmlEncode(message.DisplayName ?? message.Email)},</p>
-                <p>You requested a password reset. Click the link below to set a new password:</p>
-                <p><a href='{resetUrl}'>Reset Password</a></p>
-                <p>This link expires at {message.ExpiresAt:u} UTC.</p>
-                <p>If you didn't request this, you can ignore this email.</p>
-            </body>
-            </html>";
     }
 }

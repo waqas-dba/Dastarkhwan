@@ -45,8 +45,11 @@ public sealed class TenantUnitOfWork : ITenantUnitOfWork
     }
 
     private static bool IsConflictSqlState(DbUpdateException ex)
-        => ex.InnerException is Npgsql.PostgresException { SqlState: { } s }
-           && (s.StartsWith("23", StringComparison.Ordinal) || s == "40001" || s == "40P01");
+        => (ex.InnerException is Npgsql.PostgresException { SqlState: { } s }
+            && (s.StartsWith("23", StringComparison.Ordinal) || s == "40001" || s == "40P01"))
+           || (ex.InnerException is { } inner
+               && inner.GetType().Name == "SqliteException"
+               && inner.GetType().GetProperty("SqliteErrorCode")?.GetValue(inner) is 19);
 
     public async Task<SaveOutcome> SaveAsync(CancellationToken ct = default)
     {

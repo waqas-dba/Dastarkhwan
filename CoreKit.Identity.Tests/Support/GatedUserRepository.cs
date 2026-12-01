@@ -15,19 +15,22 @@ internal sealed class GatedUserRepository : IUserRepository
     private readonly Func<Task>? _beforePasswordRehash;
     private readonly Func<Task>? _beforeCredentialUpdate;
     private readonly Func<Task>? _beforeDeactivate;
+    private readonly Func<Task>? _afterFindForUpdate;
 
     public GatedUserRepository(
         IUserRepository inner,
         Func<Task>? beforeSuccessTransition = null,
         Func<Task>? beforePasswordRehash = null,
         Func<Task>? beforeCredentialUpdate = null,
-        Func<Task>? beforeDeactivate = null)
+        Func<Task>? beforeDeactivate = null,
+        Func<Task>? afterFindForUpdate = null)
     {
         _inner = inner;
         _beforeSuccessTransition = beforeSuccessTransition;
         _beforePasswordRehash = beforePasswordRehash;
         _beforeCredentialUpdate = beforeCredentialUpdate;
         _beforeDeactivate = beforeDeactivate;
+        _afterFindForUpdate = afterFindForUpdate;
     }
 
     public async Task<LoginCompletion> TryCompleteSuccessfulLoginAsync(
@@ -83,8 +86,13 @@ internal sealed class GatedUserRepository : IUserRepository
     public Task<User?> FindByNormalizedEmailAsync(string normalizedEmail, CancellationToken ct = default)
         => _inner.FindByNormalizedEmailAsync(normalizedEmail, ct);
 
-    public Task<User?> FindForUpdateAsync(Guid id, CancellationToken ct = default)
-        => _inner.FindForUpdateAsync(id, ct);
+    public async Task<User?> FindForUpdateAsync(Guid id, CancellationToken ct = default)
+    {
+        var user = await _inner.FindForUpdateAsync(id, ct);
+        if (_afterFindForUpdate is not null)
+            await _afterFindForUpdate();
+        return user;
+    }
 
     public Task<Guid?> FindUnconfirmedActiveIdByEmailAsync(string normalizedEmail, CancellationToken ct = default)
         => _inner.FindUnconfirmedActiveIdByEmailAsync(normalizedEmail, ct);

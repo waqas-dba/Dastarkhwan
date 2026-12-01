@@ -68,9 +68,11 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
             if (_cache is IAccessCacheTimestampReader timestampReader)
             {
                 // Only check cross-instance invalidations when this node holds a warm cache entry,
-                // and compare against when that entry was resolved so an invalidation does not
-                // thrash the cache for the entire TTL window.
-                if (timestampReader.GetCachedAtUtc(scope, userId) is { } cachedAtUtc)
+                // throttled by CrossInstanceInvalidationCheckSeconds so warm cache hits avoid hitting
+                // PostgreSQL on every request.
+                var minInterval = TimeSpan.FromSeconds(Math.Max(_options.Value.CrossInstanceInvalidationCheckSeconds, 0));
+                if (timestampReader.TryClaimCrossInstanceCheck(
+                        scope, userId, _time.GetUtcNow().UtcDateTime, minInterval, out var cachedAtUtc))
                 {
                     var latest = await _unitOfWork.LatestInvalidationSinceAsync(
                         scope.Type, scope.Id, userId, cachedAtUtc, ct);

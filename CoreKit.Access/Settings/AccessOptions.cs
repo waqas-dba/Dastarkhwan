@@ -10,6 +10,12 @@ public sealed class AccessOptions
 
     public int CacheSeconds { get; set; } = 30;
 
+    /// <summary>
+    /// Minimum interval between cross-instance invalidation checks for a warm cached entry.
+    /// 0 checks on every call; positive values avoid hitting the database on every request.
+    /// </summary>
+    public int CrossInstanceInvalidationCheckSeconds { get; set; } = 5;
+
     public string UserIdClaimType { get; set; } = "sub";
 
     public bool SyncAdministratorRoleOnStartup { get; set; } = true;

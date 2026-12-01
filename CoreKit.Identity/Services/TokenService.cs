@@ -5,8 +5,6 @@ using CoreKit.Identity.Security;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
-using JwtRegNames = System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames;
-using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
 
@@ -23,7 +21,7 @@ public sealed class TokenService : ITokenService
     private readonly JwtOptions _options;
     private readonly TimeProvider _time;
     private readonly SigningCredentials _signingCredentials;
-    private readonly JwtSecurityTokenHandler _handler = new();
+    private readonly JsonWebTokenHandler _handler = new();
 
     public TokenService(IOptions<JwtOptions> options, TimeProvider time)
     {
@@ -41,14 +39,14 @@ public sealed class TokenService : ITokenService
 
         var claims = new List<Claim>
         {
-            new Claim(JwtRegNames.Sub, user.Id.ToString()),
-            new Claim(JwtRegNames.Jti, Guid.NewGuid().ToString()),
-            new Claim(JwtRegNames.Email, user.Email),
-            new Claim(JwtRegNames.Iss, _options.Issuer),
-            new Claim(JwtRegNames.Aud, _options.Audience),
-            new Claim(JwtRegNames.Iat, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
-            new Claim(JwtRegNames.Nbf, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
-            new Claim(JwtRegNames.Exp, new DateTimeOffset(expires).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
+            new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
+            new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
+            new Claim(JwtRegisteredClaimNames.Email, user.Email),
+            new Claim(JwtRegisteredClaimNames.Iss, _options.Issuer),
+            new Claim(JwtRegisteredClaimNames.Aud, _options.Audience),
+            new Claim(JwtRegisteredClaimNames.Iat, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
+            new Claim(JwtRegisteredClaimNames.Nbf, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
+            new Claim(JwtRegisteredClaimNames.Exp, new DateTimeOffset(expires).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
             new Claim(IdentityClaimTypes.SecurityVersion, user.SecurityVersion.ToString(), ClaimValueTypes.Integer32)
         };
 
@@ -64,13 +62,14 @@ public sealed class TokenService : ITokenService
         {
             Subject = new ClaimsIdentity(claims),
             Expires = expires,
+            NotBefore = now,
+            IssuedAt = now,
             SigningCredentials = _signingCredentials,
             Issuer = _options.Issuer,
             Audience = _options.Audience
         };
 
-        var token = _handler.CreateToken(tokenDescriptor);
-        var tokenString = _handler.WriteToken(token);
+        var tokenString = _handler.CreateToken(tokenDescriptor);
 
         return new AccessTokenResult(tokenString, expires);
     }

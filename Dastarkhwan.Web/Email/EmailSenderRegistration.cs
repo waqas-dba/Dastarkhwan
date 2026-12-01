@@ -131,3 +131,41 @@ public static class EmailSenderRegistration
             || trimmed.Contains("example", StringComparison.OrdinalIgnoreCase);
     }
 }
+
+/// <summary>Shared HTML email body builder for verification and password-reset messages.</summary>
+internal static class EmailTemplateBuilder
+{
+    public static string BuildVerificationBody(string baseUrl, EmailVerificationMessage message)
+    {
+        var verifyUrl = $"{baseUrl}/verify-email?token={Uri.EscapeDataString(message.Token)}";
+        var name = System.Net.WebUtility.HtmlEncode(message.DisplayName ?? message.Email);
+        return $@"
+            <html>
+            <body>
+                <h2>Verify your email address</h2>
+                <p>Hello {name},</p>
+                <p>Please click the link below to verify your email address:</p>
+                <p><a href='{verifyUrl}'>Verify Email</a></p>
+                <p>This link expires at {message.ExpiresAt:u} UTC.</p>
+                <p>If you didn't create an account, you can ignore this email.</p>
+            </body>
+            </html>";
+    }
+
+    public static string BuildResetBody(string baseUrl, PasswordResetMessage message)
+    {
+        var resetUrl = $"{baseUrl}/reset-password?token={Uri.EscapeDataString(message.Token)}";
+        var name = System.Net.WebUtility.HtmlEncode(message.DisplayName ?? message.Email);
+        return $@"
+            <html>
+            <body>
+                <h2>Reset your password</h2>
+                <p>Hello {name},</p>
+                <p>You requested a password reset. Click the link below to set a new password:</p>
+                <p><a href='{resetUrl}'>Reset Password</a></p>
+                <p>This link expires at {message.ExpiresAt:u} UTC.</p>
+                <p>If you didn't request this, you can ignore this email.</p>
+            </body>
+            </html>";
+    }
+}

@@ -22,7 +22,11 @@ public sealed class ClaimsAccessScopeContextTests
     public void Current_ReturnsTenantScope_WhenItemIsValidGuid()
     {
         var tenantId = Guid.NewGuid();
-        var http = new DefaultHttpContext();
+        var http = new DefaultHttpContext
+        {
+            User = new System.Security.Claims.ClaimsPrincipal(
+                new System.Security.Claims.ClaimsIdentity(new[] { new System.Security.Claims.Claim("sub", Guid.NewGuid().ToString()) }, "test"))
+        };
         http.Items[AccessScopeContextItemKeys.TenantId] = tenantId;
 
         var scope = Create(http).Current;

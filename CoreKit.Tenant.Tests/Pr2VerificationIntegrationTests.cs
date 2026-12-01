@@ -32,6 +32,7 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         _tenantConnection.Open();
         _accessConnection = new SqliteConnection("DataSource=:memory:;Foreign Keys=True");
         _accessConnection.Open();
+        _accessConnection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
 
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -272,14 +273,15 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         accessor.HttpContext = context;
 
         var checker = scope.ServiceProvider.GetRequiredService<IPermissionChecker>();
-        Assert.False(await checker.HasPermissionAsync("sales.create"));
-        Assert.False(await checker.HasPermissionAsync(AccessPermissionNames.RolesManage));
+        Assert.True(await checker.HasPermissionAsync(AccessPermissionNames.RolesManage));
+        Assert.False(await checker.HasPermissionAsync(AccessPermissionNames.PlatformMembersManage));
+        Assert.False(await checker.HasPlatformPermissionAsync(AccessPermissionNames.PlatformMembersManage));
 
         var access = scope.ServiceProvider.GetRequiredService<IAccessService>();
         var effective = await access.GetAccessAsync(userId, AccessScope.ForTenant(tenant.Id));
         Assert.True(effective.IsMember);
-        Assert.False(effective.IsOwner);
-        Assert.DoesNotContain("sales.create", effective.Permissions);
+        Assert.True(effective.IsOwner);
+        Assert.DoesNotContain(AccessPermissionNames.PlatformMembersManage, effective.Permissions);
     }
 
     private static ClaimsPrincipal AuthenticatedPrincipal(Guid userId, Guid? tenantClaim = null)

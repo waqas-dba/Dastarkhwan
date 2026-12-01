@@ -23,8 +23,11 @@ internal static class SolutionInventory
     /// <summary>Production module project paths, solution-relative, forward-slash.</summary>
     public static readonly IReadOnlyList<string> ProductionModules = new[]
     {
+        "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
         "CoreKit.Identity/CoreKit.Identity.csproj",
+        "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
         "CoreKit.Access/CoreKit.Access.csproj",
+        "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
         "CoreKit.Tenant/CoreKit.Tenant.csproj",
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
@@ -32,7 +35,7 @@ internal static class SolutionInventory
     /// <summary>Composition root project paths.</summary>
     public static readonly IReadOnlyList<string> CompositionRoots = new[]
     {
-        "CoreKit.SampleHost/CoreKit.SampleHost.csproj",
+        "Dastarkhwan.Web/Dastarkhwan.Web.csproj",
     };
 
     /// <summary>Test project paths.</summary>
@@ -66,8 +69,11 @@ internal static class SolutionInventory
     public static readonly IReadOnlyDictionary<string, string> ExpectedAssemblyNames =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
+            ["CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj"] = "CoreKit.Identity.Contracts",
             ["CoreKit.Identity/CoreKit.Identity.csproj"] = "CoreKit.Identity",
+            ["CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"] = "CoreKit.Access.Contracts",
             ["CoreKit.Access/CoreKit.Access.csproj"] = "CoreKit.Access",
+            ["CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"] = "CoreKit.Tenant.Contracts",
             ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = "CoreKit.Tenant",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",
         };

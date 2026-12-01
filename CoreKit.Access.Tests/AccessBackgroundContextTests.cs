@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace CoreKit.Access.Tests;
 
@@ -28,6 +29,7 @@ public sealed class AccessBackgroundContextTests : IDisposable
     public AccessBackgroundContextTests()
     {
         _connection.Open();
+        _connection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
         _provider = BuildServices().BuildServiceProvider();
 
         using var scope = _provider.CreateScope();
@@ -47,7 +49,9 @@ public sealed class AccessBackgroundContextTests : IDisposable
         services.AddSingleton<TimeProvider>(_time);
         services.AddAccess(new ConfigurationBuilder().Build(), o => o.UseSqlite(_connection));
         services.AddAccessPermissions(p => p.Add(Permission, "Test permission").Add(OtherPermission, "Other permission"));
-        services.AddSingleton<IAccessMembershipAdapter>(_members);
+        services.RemoveAll<IScopeMembershipProvider>();
+        services.AddSingleton<IScopeMembershipProvider>(new StubScopeMembershipProvider(_members, AccessScope.TenantType));
+        services.AddSingleton<IScopeMembershipProvider>(new StubScopeMembershipProvider(_members, AccessScope.PlatformType));
         services.AddAccessBackgroundContext();
         // A deterministic key ring for tests: each provider gets its own, so a token never crosses providers.
         services.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
@@ -86,7 +90,13 @@ public sealed class AccessBackgroundContextTests : IDisposable
     {
         var accessor = _provider.GetRequiredService<IHttpContextAccessor>();
         var context = new DefaultHttpContext();
-        context.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", user.ToString()) }, "test"));
+        context.User = new ClaimsPrincipal(new ClaimsIdentity(
+            new[]
+            {
+                new Claim("sub", user.ToString()),
+                new Claim(CoreKitClaimTypes.PlatformAdmin, "true")
+            },
+            "test"));
         accessor.HttpContext = context;
 
         try
@@ -501,7 +511,18 @@ public sealed class AccessBackgroundContextTests : IDisposable
     /// A membership stub the tests control. Tenant membership is decided by an explicit allow list, so a test
     /// can revoke a person between issuing a grant and running the job.
     /// </summary>
-    private sealed class StubMembership : IAccessMembershipAdapter
+    private sealed class StubScopeMembershipProvider(StubMembership inner, string scopeType) : IScopeMembershipProvider
+    {
+        public string ScopeType => scopeType;
+
+        public Task<AccessMember?> FindAsync(Guid scopeId, Guid userId, CancellationToken ct = default)
+            => inner.FindAsync(new AccessScope(scopeType, scopeId), userId, ct);
+
+        public Task<IReadOnlyList<AccessScope>> ListScopesForUserAsync(Guid userId, CancellationToken ct = default)
+            => inner.ListScopesForUserAsync(scopeType, userId, ct);
+    }
+
+    private sealed class StubMembership
     {
         private readonly ConcurrentDictionary<(Guid Tenant, Guid User), bool> _members = new();
         private readonly ConcurrentDictionary<(Guid Platform, Guid User), bool> _platformMembers = new();
@@ -528,11 +549,25 @@ public sealed class AccessBackgroundContextTests : IDisposable
             return Task.FromResult<AccessMember?>(allowed ? new AccessMember(true, 1) : null);
         }
 
-        public Task<long> GetLastEventSequenceAsync(Guid tenantId, CancellationToken ct = default)
-            => Task.FromResult(0L);
+        public Task<IReadOnlyList<AccessScope>> ListScopesForUserAsync(string scopeType, Guid userId, CancellationToken ct = default)
+        {
+            if (scopeType == AccessScope.PlatformType)
+            {
+                var scopes = _platformMembers.Keys
+                    .Where(k => k.User == userId)
+                    .Select(k => new AccessScope(AccessScope.PlatformType, k.Platform))
+                    .ToList();
+                return Task.FromResult<IReadOnlyList<AccessScope>>(scopes);
+            }
 
-        public Task<long> GetLastAppliedSequenceAsync(Guid tenantId, CancellationToken ct = default)
-            => Task.FromResult(0L);
+            IReadOnlyList<AccessScope> tenantScopes = _members.Keys
+                .Where(k => k.User == userId)
+                .Select(k => AccessScope.ForTenant(k.Tenant))
+                .Concat(_everyone.Keys.Select(AccessScope.ForTenant))
+                .Distinct()
+                .ToList();
+            return Task.FromResult(tenantScopes);
+        }
     }
 
     private sealed class ManualTime : TimeProvider

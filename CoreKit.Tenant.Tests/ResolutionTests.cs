@@ -283,7 +283,7 @@ public sealed class TenantResolutionMiddlewareTests : IDisposable
         Assert.Equal(403, run.Context.Response.StatusCode);
         Assert.Contains(code, run.Body);
         Assert.False(_env.CurrentTenant.IsResolved);
-        Assert.Equal("application/json", run.Context.Response.ContentType);
+        Assert.Equal("application/problem+json", run.Context.Response.ContentType);
     }
 
     [Fact]

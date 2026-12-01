@@ -179,6 +179,7 @@ public sealed class RequireAccessFilterTests
         services.AddScoped<IAccessScopeContext>(_ => env.ScopeContext);
         services.AddScoped<IAccessCurrentUser>(_ => env.User);
         services.AddScoped<IAccessService>(_ => env.Access);
+        services.AddSingleton<IAuthorityPolicy, TestAuthorityPolicy>();
 
         return services.BuildServiceProvider(validateScopes: true);
     }

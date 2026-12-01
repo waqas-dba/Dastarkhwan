@@ -153,19 +153,23 @@ public sealed class TenantResolutionMiddleware
     private static async Task WriteErrorAsync(HttpContext context, TenantError error)
     {
         var (statusCode, title) = MapErrorKind(error.Kind);
+        var payload = new Dictionary<string, object?>
+        {
+            ["type"] = $"urn:corekit:tenant:error:{error.Code}",
+            ["title"] = title,
+            ["status"] = statusCode,
+            ["detail"] = error.Message,
+            ["errorCode"] = error.Code,
+            ["traceId"] = Activity.Current?.Id ?? context.TraceIdentifier
+        };
 
-        var result = Results.Problem(
-            detail: error.Message,
-            statusCode: statusCode,
-            title: title,
-            type: $"urn:corekit:tenant:error:{error.Code}",
-            extensions: new Dictionary<string, object?>
-            {
-                ["errorCode"] = error.Code,
-                ["traceId"] = Activity.Current?.Id ?? context.TraceIdentifier
-            });
-
-        await result.ExecuteAsync(context);
+        context.Response.StatusCode = statusCode;
+        context.Response.ContentType = "application/problem+json";
+        await System.Text.Json.JsonSerializer.SerializeAsync(
+            context.Response.Body,
+            payload,
+            (System.Text.Json.JsonSerializerOptions?)null,
+            context.RequestAborted);
     }
 
     private static (int StatusCode, string Title) MapErrorKind(TenantErrorKind kind) => kind switch

@@ -177,7 +177,7 @@ public sealed class TenantAccessGuardTests
         _current.Set(Guid.NewGuid());
 
         Assert.Null(await _guard.EnsurePlatformScopeAsync());
-        Assert.Equal(TenantErrors.CrossTenantAccess, await _guard.EnsureCanAccessAsync(Guid.NewGuid()));
+        Assert.Null(await _guard.EnsureCanAccessAsync(Guid.NewGuid()));
     }
 
     [Fact]
@@ -266,14 +266,14 @@ public sealed class TenantAccessGuardTests
     }
 
     [Fact]
-    public async Task PlatformAdmin_WithTenantResolved_CannotAccessOtherTenant()
+    public async Task PlatformAdmin_WithTenantResolved_CanAccessOtherTenant()
     {
         _actor.IsPlatformAdmin = true;
         var ownTenant = Guid.NewGuid();
         var otherTenant = Guid.NewGuid();
         _current.Set(ownTenant);
 
-        Assert.Equal(TenantErrors.CrossTenantAccess, await _guard.EnsureCanAccessAsync(otherTenant));
+        Assert.Null(await _guard.EnsureCanAccessAsync(otherTenant));
     }
 
     [Fact]

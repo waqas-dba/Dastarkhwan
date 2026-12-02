@@ -1,5 +1,6 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Tenant.Abstractions;
+using Dastarkhwan.Integration.Membership;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -80,6 +81,11 @@ public static class TenantRoleReconciliation
                         tenantScope, member.UserId, "Owner", current?.IsOwner == true, ct);
                     ownersChecked++;
                 }
+
+                // Two-directional: demoted members who still hold the Owner role lose it here,
+                // even if their ownership-changed event was never delivered.
+                await OwnerRoleRevocation.RevokeStaleOwnerRolesAsync(
+                    maintenance, membershipReader, tenantId, memberships, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

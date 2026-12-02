@@ -52,5 +52,16 @@ public sealed class User
     /// <summary>The last TOTP time step consumed by platform MFA. Prevents replay, including concurrent requests.</summary>
     public long? PlatformTotpLastUsedStep { get; set; }
 
+    /// <summary>
+    /// Consecutive failed platform TOTP codes. Deliberately separate from
+    /// <see cref="AccessFailedCount"/>: a successful password login (which resets the password
+    /// counter) must not launder TOTP guesses, so this counter is only reset by a successful
+    /// TOTP verification or by lockout expiry handling in the platform auth service.
+    /// </summary>
+    public int PlatformTotpFailedCount { get; set; }
+
+    /// <summary>Platform TOTP lockout end time. When set and in the future, platform MFA verification is refused.</summary>
+    public DateTime? PlatformTotpLockoutEnd { get; set; }
+
     public ICollection<RefreshToken> RefreshTokens { get; set; } = new List<RefreshToken>();
 }

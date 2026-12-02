@@ -45,6 +45,25 @@ public sealed class SecurityHeadersMiddleware
         context.Response.Headers["Cross-Origin-Opener-Policy"] = "same-origin";
         context.Response.Headers["Cross-Origin-Resource-Policy"] = "same-origin";
 
+        // This host serves a JSON API only (no HTML), so a deny-all policy is correct:
+        // nothing may load or embed resources, and pages cannot be framed.
+        context.Response.Headers["Content-Security-Policy"] =
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+        // Token- and credential-bearing responses must never be stored by a browser or an
+        // intermediary. Set via OnStarting so error responses carry the headers too.
+        if (context.Request.Path.StartsWithSegments("/identity/auth") ||
+            context.Request.Path.StartsWithSegments("/platform/auth"))
+        {
+            context.Response.OnStarting(static state =>
+            {
+                var response = ((HttpContext)state).Response;
+                response.Headers["Cache-Control"] = "no-store";
+                response.Headers["Pragma"] = "no-cache";
+                return Task.CompletedTask;
+            }, context);
+        }
+
         return _next(context);
     }
 }

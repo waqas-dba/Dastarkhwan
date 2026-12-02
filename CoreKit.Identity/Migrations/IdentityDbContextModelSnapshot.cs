@@ -228,8 +228,16 @@ namespace CoreKit.Identity.Migrations
                         .HasColumnType("boolean")
                         .HasDefaultValue(false);
 
+                    b.Property<int>("PlatformTotpFailedCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.Property<long?>("PlatformTotpLastUsedStep")
                         .HasColumnType("bigint");
+
+                    b.Property<DateTime?>("PlatformTotpLockoutEnd")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("PlatformTotpSecret")
                         .HasMaxLength(512)

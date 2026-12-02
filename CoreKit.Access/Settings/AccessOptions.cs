@@ -21,9 +21,12 @@ public sealed class AccessOptions
     public bool SyncAdministratorRoleOnStartup { get; set; } = true;
 
     /// <summary>
-    /// When true, existing scopes also get any template role they are missing (for example a newly added
-    /// template role, or one removed on purpose and recreated by accident). When false, new scopes get
-    /// template roles but existing scopes are never touched. Defaults to true.
+    /// When true, existing scopes also get any template ROLE they are missing (for example a newly
+    /// added template role, or one removed on purpose and recreated by accident). When false, new
+    /// scopes get template roles but existing scopes are never touched. Defaults to true.
+    /// This option governs missing roles only: provisioning is provision-once for permissions, so
+    /// an existing role's permission set is never backfilled — permissions a tenant removed from a
+    /// template role on purpose stay removed (review R6).
     /// </summary>
     public bool AddMissingTemplateRolesToExistingScopes { get; set; } = true;
 }

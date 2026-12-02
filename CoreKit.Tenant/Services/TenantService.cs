@@ -141,9 +141,14 @@ public sealed class TenantService : ITenantService
         var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(lockKey, async innerCt =>
         {
             var existing = (await _members.ListForUserAsync(ownerUserId, innerCt))
-                .FirstOrDefault(m => m.IsOwner && m.Tenant.Status == TenantStatus.Active);
+                .FirstOrDefault(m => m.IsOwner && m.Tenant.Status != TenantStatus.Archived);
             if (existing is not null)
             {
+                if (existing.Tenant.Status != TenantStatus.Active)
+                {
+                    return (TenantResult.Failure<OnboardingTenantOutcome>(TenantErrors.ForStatus(existing.Tenant.Status)), false);
+                }
+
                 return (TenantResult.Success(new OnboardingTenantOutcome(
                     TenantMapper.ToDto(existing.Tenant), AlreadyExisted: true)), true);
             }

@@ -23,6 +23,8 @@ public static class TenantRoleReconciliation
 
         using var scope = services.CreateScope();
         var tenantLookup = scope.ServiceProvider.GetRequiredService<ITenantSlugLookup>();
+        var membershipQuery = scope.ServiceProvider.GetRequiredService<ITenantMembershipQuery>();
+        var membershipReader = scope.ServiceProvider.GetRequiredService<ITenantMembershipReader>();
         var maintenance = scope.ServiceProvider.GetRequiredService<IAccessMaintenance>();
         var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>()
             .CreateLogger("Dastarkhwan.Integration.TenantRoleReconciliation");
@@ -38,7 +40,6 @@ public static class TenantRoleReconciliation
         try
         {
             await maintenance.ProvisionMissingScopesAsync(scopes, ct);
-            logger.LogInformation("Tenant role reconciliation finished: {Checked} tenant(s) checked.", scopes.Count);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -63,5 +64,32 @@ public static class TenantRoleReconciliation
             logger.LogInformation(
                 "Tenant role reconciliation finished: {Checked} tenant(s) checked, {Failed} failed.", checkedCount, failedCount);
         }
+
+        var ownersChecked = 0;
+        var ownerFailures = 0;
+        foreach (var tenantId in tenantIds)
+        {
+            try
+            {
+                var tenantScope = AccessScope.ForTenant(tenantId);
+                var memberships = await membershipQuery.ListForTenantAsync(tenantId, ct);
+                foreach (var member in memberships.Where(candidate => candidate.IsActive && candidate.IsOwner))
+                {
+                    var current = await membershipReader.FindFreshAsync(tenantId, member.UserId, ct);
+                    await maintenance.SetSystemRoleAsync(
+                        tenantScope, member.UserId, "Owner", current?.IsOwner == true, ct);
+                    ownersChecked++;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                ownerFailures++;
+                logger.LogError(ex, "Owner role reconciliation failed for tenant {TenantId}.", tenantId);
+            }
+        }
+
+        logger.LogInformation(
+            "Tenant owner-role reconciliation finished: {Checked} owner(s) checked, {Failed} tenant(s) failed.",
+            ownersChecked, ownerFailures);
     }
 }

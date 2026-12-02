@@ -87,6 +87,9 @@ public sealed class IntegrationRegistrationTests
         public Task<TenantMemberInfo?> FindAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
             => Task.FromResult<TenantMemberInfo?>(null);
 
+        public Task<TenantMemberInfo?> FindFreshAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+            => Task.FromResult<TenantMemberInfo?>(null);
+
         public Task<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>> ListForUserIncludingRemovedAsync(
             Guid userId, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>>(new List<(Guid TenantId, bool IsOwner, long MembershipGeneration)>());
@@ -107,6 +110,10 @@ public sealed class IntegrationRegistrationTests
             => Task.CompletedTask;
 
         public Task ProvisionScopeAsync(AccessScope scope, CancellationToken ct = default)
+            => Task.CompletedTask;
+
+        public Task SetSystemRoleAsync(
+            AccessScope scope, Guid userId, string roleName, bool shouldHaveRole, CancellationToken ct = default)
             => Task.CompletedTask;
 
         public Task AddPlatformMemberAsync(Guid userId, CancellationToken ct = default)
@@ -334,6 +341,9 @@ public sealed class IntegrationRegistrationTests
     private sealed class FakeTenantMembershipQuery : ITenantMembershipQuery
     {
         public Task<IReadOnlyList<TenantMemberSummary>> ListForUserAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<TenantMemberSummary>>(Array.Empty<TenantMemberSummary>());
+
+        public Task<IReadOnlyList<TenantMemberSummary>> ListForTenantAsync(Guid tenantId, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<TenantMemberSummary>>(Array.Empty<TenantMemberSummary>());
 
         public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)

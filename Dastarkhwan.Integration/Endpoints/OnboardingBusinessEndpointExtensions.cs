@@ -1,6 +1,7 @@
 using Dastarkhwan.Integration.Onboarding;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 
 namespace Dastarkhwan.Integration.Endpoints;
@@ -47,7 +48,8 @@ public static class OnboardingBusinessEndpointExtensions
                         : null);
         })
         .RequireAuthorization()
-        .RequireVerifiedEmail();
+        .RequireVerifiedEmail()
+        .RequireRateLimiting(TenantEndpointExtensions.TenantWritePolicy);
 
         return app;
     }

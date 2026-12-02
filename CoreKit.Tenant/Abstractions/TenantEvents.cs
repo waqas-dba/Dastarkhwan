@@ -27,6 +27,12 @@ public sealed record TenantDeleted(Guid TenantId, DateTime OccurredAt) : ITenant
 
 public sealed record TenantMemberRemoved(Guid TenantId, Guid UserId, DateTime OccurredAt) : ITenantIntegrationEvent;
 
+public sealed record TenantMemberAdded(Guid TenantId, Guid UserId, bool IsOwner, DateTime OccurredAt)
+    : ITenantIntegrationEvent;
+
+public sealed record TenantStatusChanged(Guid TenantId, string Status, DateTime OccurredAt)
+    : ITenantIntegrationEvent;
+
 public sealed record TenantMemberOwnershipChanged(
     Guid TenantId, Guid UserId, bool IsOwner, DateTime OccurredAt) : ITenantIntegrationEvent;
 

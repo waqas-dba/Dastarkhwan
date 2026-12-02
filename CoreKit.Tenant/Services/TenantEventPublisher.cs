@@ -36,6 +36,16 @@ public sealed class TenantEventPublisher : ITenantEventPublisher
                 await DispatchAsync(
                     new TenantMemberRemoved(removed.TenantId, removed.UserId, removed.OccurredAt), removed.TenantId, ct);
                 break;
+            case TenantMemberAddedEvent added:
+                await DispatchAsync(
+                    new TenantMemberAdded(added.TenantId, added.UserId, added.IsOwner, added.OccurredAt),
+                    added.TenantId, ct);
+                break;
+            case TenantStatusChangedEvent statusChanged:
+                await DispatchAsync(
+                    new TenantStatusChanged(statusChanged.TenantId, statusChanged.To.ToString(), statusChanged.OccurredAt),
+                    statusChanged.TenantId, ct);
+                break;
             case TenantMemberOwnershipChangedEvent ownership:
                 await DispatchAsync(
                     new TenantMemberOwnershipChanged(

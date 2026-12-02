@@ -89,15 +89,33 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         if (existing.Count > 0 && !_accessOptions.AddMissingTemplateRolesToExistingScopes)
             return;
 
-        var existingNames = existing.Select(r => r.NormalizedName).ToHashSet(StringComparer.Ordinal);
+        var existingByName = existing.ToDictionary(r => r.NormalizedName, StringComparer.Ordinal);
         var now = _time.GetUtcNow().UtcDateTime;
         var created = 0;
+        var permissionsAdded = 0;
 
         foreach (var template in templates)
         {
             var normalized = AccessValidation.NormalizeName(template.Name);
-            if (existingNames.Contains(normalized))
+            if (existingByName.TryGetValue(normalized, out var existingRole))
+            {
+                var missing = template.Permissions
+                    .Except(existingRole.Permissions.Select(permission => permission.Permission), StringComparer.Ordinal)
+                    .ToList();
+                if (missing.Count == 0)
+                    continue;
+
+                var tracked = await _roles.FindForUpdateAsync(scope, existingRole.Id, ct);
+                if (tracked is null)
+                    throw new InvalidOperationException($"Template role '{template.Name}' disappeared during reconciliation.");
+
+                foreach (var permission in missing)
+                    tracked.Permissions.Add(new AccessRolePermission { RoleId = tracked.Id, Permission = permission });
+                tracked.UpdatedAt = now;
+                tracked.ConcurrencyStamp = Guid.NewGuid();
+                permissionsAdded += missing.Count;
                 continue;
+            }
 
             var role = new AccessRole
             {
@@ -113,13 +131,15 @@ internal sealed class AccessMaintenance : IAccessMaintenance
             foreach (var permission in template.Permissions)
                 role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
             _roles.Add(role);
+            existingByName.Add(normalized, role);
             created++;
         }
 
-        if (created == 0)
+        if (created == 0 && permissionsAdded == 0)
             return;
 
-        _audit.Record(scope, AccessAuditActions.ScopeProvisioned, $"roles: {created}");
+        _audit.RecordSystem(scope, AccessAuditActions.ScopeProvisioned, "role-template-reconciliation",
+            $"roles added: {created}; permissions added: {permissionsAdded}");
         var outcome = await _unitOfWork.SaveAsync(ct);
         if (outcome == SaveOutcome.ConstraintViolation)
         {
@@ -178,6 +198,78 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                 }
             }
         }
+    }
+
+    public async Task SetSystemRoleAsync(
+        AccessScope scope, Guid userId, string roleName, bool shouldHaveRole, CancellationToken ct = default)
+    {
+        if (!scope.IsValid || userId == Guid.Empty || string.IsNullOrWhiteSpace(roleName))
+            return;
+
+        var normalizedName = AccessValidation.NormalizeName(roleName);
+        var role = (await _roles.ListAsync(scope, ct))
+            .FirstOrDefault(candidate => candidate.NormalizedName == normalizedName);
+        if (role is null)
+        {
+            if (shouldHaveRole)
+                throw new InvalidOperationException($"System role '{roleName}' is not provisioned in scope '{scope}'.");
+            return;
+        }
+
+        AccessMember? member = null;
+        if (shouldHaveRole)
+        {
+            var provider = _scopeProviders.FirstOrDefault(candidate =>
+                string.Equals(candidate.ScopeType, scope.Type, StringComparison.Ordinal));
+            if (provider is null)
+                throw new InvalidOperationException($"No membership provider is registered for scope '{scope.Type}'.");
+
+            member = await provider.FindAsync(scope.Id, userId, ct);
+            if (member is null)
+                return;
+        }
+
+        var grant = shouldHaveRole;
+        var current = await _assignments.ListForUserForUpdateAsync(scope, userId, ct);
+        var assignment = current.FirstOrDefault(candidate => candidate.RoleId == role.Id);
+
+        if (grant && assignment is not null && assignment.MembershipGeneration == member!.MembershipGeneration)
+            return;
+        if (!grant && assignment is null)
+            return;
+
+        if (grant)
+        {
+            if (assignment is not null)
+            {
+                assignment.MembershipGeneration = member!.MembershipGeneration;
+                assignment.AssignedAt = _time.GetUtcNow().UtcDateTime;
+                assignment.AssignedBy = null;
+            }
+            else
+            {
+                _assignments.Add(new AccessAssignment
+                {
+                    RoleId = role.Id,
+                    UserId = userId,
+                    ScopeType = scope.Type,
+                    ScopeId = scope.Id,
+                    MembershipGeneration = member!.MembershipGeneration,
+                    AssignedAt = _time.GetUtcNow().UtcDateTime
+                });
+            }
+        }
+        else if (assignment is not null)
+            _assignments.Remove(assignment);
+
+        _audit.RecordSystem(
+            scope,
+            grant ? AccessAuditActions.RolesAssigned : AccessAuditActions.RolesRevoked,
+            "tenant-membership-sync",
+            $"user: {userId}; role: {role.Name}; assigned: {grant}");
+        _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
+        EnsureSaved(await _unitOfWork.SaveAsync(ct), "system role assignment");
+        _cache.InvalidateUser(scope, userId);
     }
 
     public async Task AddPlatformMemberAsync(Guid userId, CancellationToken ct = default)

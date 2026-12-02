@@ -24,10 +24,10 @@ public sealed class TenantOptions
     public int MaxSettingsPerTenant { get; set; } = 200;
 
     /// <summary>How long a tenant's id, slug and status are remembered. 0 turns the cache off.</summary>
-    public int InfoCacheSeconds { get; set; } = 30;
+    public int InfoCacheSeconds { get; set; } = 0;
 
     /// <summary>How long a user's tenant membership is remembered. 0 turns the cache off.</summary>
-    public int MembershipCacheSeconds { get; set; } = 30;
+    public int MembershipCacheSeconds { get; set; } = 0;
 
     public TenantResolutionOptions Resolution { get; set; } = new();
 
@@ -57,6 +57,7 @@ public sealed class TenantResolutionOptions
         "/identity",
         "/tenants",
         "/onboarding",
+        "/platform",
         "/health",
         "/favicon.ico",
         "/.well-known"

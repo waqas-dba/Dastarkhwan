@@ -52,18 +52,22 @@ public static class IntegrationServiceCollectionExtensions
 
             p.AddRoleTemplate("Owner", "Tenant owner with full tenant management access",
                 TenantPermissionNames.Read,
+                TenantPermissionNames.Update,
                 TenantPermissionNames.SettingsRead,
                 TenantPermissionNames.SettingsUpdate,
                 TenantPermissionNames.MembersRead,
-                TenantPermissionNames.MembersManage);
+                TenantPermissionNames.MembersManage,
+                TenantPermissionNames.AuditRead);
         });
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, TenantScopeMembershipProvider>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorityPolicyContributor, PlatformSensitiveAuthorityContributor>());
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToAccessMaintenance>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberAdded>, TenantMemberAddedToAccessMaintenance>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberOwnershipChanged>, TenantMemberOwnershipChangedToAccessMaintenance>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantCreated>, TenantCreatedToAccessProvision>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantStatusChanged>, TenantActivatedToAccessMaintenance>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantDeleted>, TenantDeletedToAccessCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToTenantCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToAccessCleanup>());

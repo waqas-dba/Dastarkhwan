@@ -48,10 +48,28 @@ public sealed class AccessCatalogBuilder
             throw new ArgumentException(
                 $"The scope type '{scopeType}' is too long (max {AccessScope.MaxTypeLength} characters).",
                 nameof(scopeType));
-        _templates.Add(new AccessRoleTemplate(
-            name.Trim(), description,
-            permissions.Select(p => p.Trim().ToLowerInvariant()).Distinct().ToList(),
-            scopeType.Trim()));
+        var normalizedName = name.Trim().ToUpperInvariant();
+        var normalizedScope = scopeType.Trim();
+        var normalizedPermissions = permissions.Select(p => p.Trim().ToLowerInvariant()).Distinct().ToList();
+        var existingIndex = _templates.FindIndex(template =>
+            string.Equals(template.Name.Trim().ToUpperInvariant(), normalizedName, StringComparison.Ordinal)
+            && string.Equals(template.ScopeType, normalizedScope, StringComparison.Ordinal));
+
+        if (existingIndex >= 0)
+        {
+            var existing = _templates[existingIndex];
+            _templates[existingIndex] = existing with
+            {
+                Description = existing.Description ?? description,
+                Permissions = existing.Permissions.Concat(normalizedPermissions)
+                    .Distinct(StringComparer.Ordinal).ToList()
+            };
+        }
+        else
+        {
+            _templates.Add(new AccessRoleTemplate(
+                name.Trim(), description, normalizedPermissions, normalizedScope));
+        }
         return this;
     }
 }

@@ -522,6 +522,9 @@ internal sealed class NullMembershipReader : ITenantMembershipReader
     public Task<TenantMemberInfo?> FindAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
         => Task.FromResult<TenantMemberInfo?>(null);
 
+    public Task<TenantMemberInfo?> FindFreshAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+        => Task.FromResult<TenantMemberInfo?>(null);
+
     public Task<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>> ListForUserIncludingRemovedAsync(
         Guid userId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>>(new List<(Guid TenantId, bool IsOwner, long MembershipGeneration)>());

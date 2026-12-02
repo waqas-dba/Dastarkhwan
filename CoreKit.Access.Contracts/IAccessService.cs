@@ -8,9 +8,7 @@ public sealed record EffectiveAccess(
     public static EffectiveAccess None { get; } =
         new(false, false, new HashSet<string>(StringComparer.Ordinal), Array.Empty<string>());
 
-    public bool Has(string permission) => IsMember &&
-        (Permissions.Contains(permission)
-         || (IsOwner && (OwnerPermissions?.Contains(permission) ?? !AccessScopePolicy.IsPlatformOnly(permission))));
+    public bool Has(string permission) => IsMember && Permissions.Contains(permission);
 }
 
 /// <summary>Role DTO returned by Access queries.</summary>

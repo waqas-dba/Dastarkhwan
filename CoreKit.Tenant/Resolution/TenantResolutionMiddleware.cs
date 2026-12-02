@@ -128,7 +128,7 @@ public sealed class TenantResolutionMiddleware
                 await WriteErrorAsync(context, TenantErrors.Forbidden("Invalid user identity."));
                 return;
             }
-            var member = await membershipReader.FindAsync(tenant.Id, userId.Value, ct);
+            var member = await membershipReader.FindFreshAsync(tenant.Id, userId.Value, ct);
             if (member is null)
             {
                 _logger.LogWarning("User {UserId} is not a member of tenant {TenantId}", userId, tenant.Id);

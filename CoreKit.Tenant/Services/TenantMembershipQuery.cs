@@ -16,6 +16,17 @@ public sealed class TenantMembershipQuery : ITenantMembershipQuery
             m.TenantId, m.UserId, m.IsOwner, m.RemovedAt == null, m.MembershipGeneration)).ToList();
     }
 
+    public async Task<IReadOnlyList<TenantMemberSummary>> ListForTenantAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        if (tenantId == Guid.Empty)
+            return Array.Empty<TenantMemberSummary>();
+
+        var rows = await _members.ListAsync(tenantId, ct);
+        return rows.Select(m => new TenantMemberSummary(
+            m.TenantId, m.UserId, m.IsOwner, m.RemovedAt == null, m.MembershipGeneration)).ToList();
+    }
+
     public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)
         => _members.CountOwnersAsync(tenantId, ct);
 

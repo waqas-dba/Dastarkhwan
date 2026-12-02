@@ -11,6 +11,8 @@ internal sealed class PlatformTotpAuthenticator
 {
     private const string Base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     private const string KeyPurpose = "Dastarkhwan.PlatformMfa.v1:";
+    private const int NonceSize = 12;
+    private const int TagSize = 16;
     private readonly byte[] _encryptionKey;
     private readonly TimeProvider _time;
 
@@ -24,12 +26,12 @@ internal sealed class PlatformTotpAuthenticator
 
     public string ProtectSecret(string secret)
     {
-        var nonce = RandomNumberGenerator.GetBytes(12);
+        var nonce = RandomNumberGenerator.GetBytes(NonceSize);
         var clear = Encoding.UTF8.GetBytes(secret);
         var cipher = new byte[clear.Length];
-        var tag = new byte[16];
+        var tag = new byte[TagSize];
 
-        using var aes = new AesGcm(_encryptionKey, tag.Length);
+        using var aes = new AesGcm(_encryptionKey, TagSize);
         aes.Encrypt(nonce, clear, cipher, tag);
         return Convert.ToBase64String(nonce.Concat(tag).Concat(cipher).ToArray());
     }
@@ -37,10 +39,17 @@ internal sealed class PlatformTotpAuthenticator
     public string UnprotectSecret(string protectedSecret)
     {
         var bytes = Convert.FromBase64String(protectedSecret);
-        var clear = new byte[bytes.Length - 28];
+        if (bytes.Length < NonceSize + TagSize + 1)
+            throw new FormatException("Stored platform TOTP secret envelope is too short.");
 
-        using var aes = new AesGcm(_encryptionKey, 16);
-        aes.Decrypt(bytes.AsSpan(0, 12), bytes.AsSpan(28), bytes.AsSpan(12, 16), clear);
+        var clear = new byte[bytes.Length - NonceSize - TagSize];
+
+        using var aes = new AesGcm(_encryptionKey, TagSize);
+        aes.Decrypt(
+            bytes.AsSpan(0, NonceSize),
+            bytes.AsSpan(NonceSize + TagSize),
+            bytes.AsSpan(NonceSize, TagSize),
+            clear);
         return Encoding.UTF8.GetString(clear);
     }
 

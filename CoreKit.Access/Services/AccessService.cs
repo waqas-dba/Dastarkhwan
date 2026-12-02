@@ -122,13 +122,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
             .SelectMany(r => r.Permissions.Select(p => p.Permission))
             .ToHashSet(StringComparer.Ordinal);
         permissions.RemoveWhere(permission => !_catalog.IsAllowedInScope(permission, scope));
-        var ownerPermissions = scope.Type == AccessScope.TenantType
-            ? _catalog.TenantPermissions
-            : new HashSet<string>(StringComparer.Ordinal);
-        if (member.IsOwner)
-            permissions.UnionWith(ownerPermissions);
         return new EffectiveAccess(
-            true, member.IsOwner, permissions, roles.Select(r => r.Name).Order(StringComparer.Ordinal).ToList(), ownerPermissions);
+            true, member.IsOwner, permissions, roles.Select(r => r.Name).Order(StringComparer.Ordinal).ToList());
     }
 
     public async Task<bool> HasPermissionAsync(

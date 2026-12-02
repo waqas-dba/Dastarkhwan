@@ -33,6 +33,7 @@ using System.Net;
 using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Configuration.AddEnvironmentVariableExpansion();
 
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
 builder.Services.AddCors(options =>
@@ -132,6 +133,10 @@ builder.Services.AddAccessPermissions(p =>
         "sales.create", "sales.refund", "products.view", "products.manage",
         AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
     p.AddRoleTemplate("Cashier", "Rings up sales", "sales.create", "products.view");
+    p.AddRoleTemplate(
+        "Owner", "Tenant owner with full tenant management and business access",
+        "sales.create", "sales.refund", "products.view", "products.manage",
+        AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
 });
 
 var app = builder.Build();

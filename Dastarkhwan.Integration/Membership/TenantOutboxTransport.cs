@@ -53,6 +53,15 @@ public sealed class TenantOutboxTransport : ITenantOutboxTransport
                     if (p is null) return Unreadable(envelope);
                     return await RunAsync(new TenantMemberRemoved(p.TenantId, p.UserId, p.OccurredAt), envelope, ct);
                 }
+                case TenantOutboxEventTypes.MemberAdded:
+                case TenantOutboxEventTypes.MemberReactivated:
+                {
+                    var p = Read<TenantMembershipEventPayload>(envelope);
+                    if (p is null) return Unreadable(envelope);
+                    return p.IsActive
+                        ? await RunAsync(new TenantMemberAdded(p.TenantId, p.UserId, p.IsOwner, p.OccurredAt), envelope, ct)
+                        : await RunAsync(new TenantMemberRemoved(p.TenantId, p.UserId, p.OccurredAt), envelope, ct);
+                }
                 case TenantOutboxEventTypes.MemberOwnershipChanged:
                 {
                     var p = Read<TenantMembershipEventPayload>(envelope);
@@ -60,12 +69,13 @@ public sealed class TenantOutboxTransport : ITenantOutboxTransport
                     return await RunAsync(
                         new TenantMemberOwnershipChanged(p.TenantId, p.UserId, p.IsOwner, p.OccurredAt), envelope, ct);
                 }
-
-                // Nothing downstream reacts to these yet. Accept them so they do not pile up.
-                case TenantOutboxEventTypes.MemberAdded:
-                case TenantOutboxEventTypes.MemberReactivated:
                 case TenantOutboxEventTypes.TenantStatusChanged:
-                    return TenantOutboxDeliveryResult.Accepted();
+                {
+                    var p = Read<TenantLifecycleEventPayload>(envelope);
+                    if (p is null || string.IsNullOrWhiteSpace(p.Status))
+                        return Unreadable(envelope);
+                    return await RunAsync(new TenantStatusChanged(p.TenantId, p.Status, p.OccurredAt), envelope, ct);
+                }
 
                 default:
                     // An unknown type must not dead-letter (that would block every later event of the

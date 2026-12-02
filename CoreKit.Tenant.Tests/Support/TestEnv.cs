@@ -190,6 +190,9 @@ public sealed class FakeTenantMembershipReader : ITenantMembershipReader
     public Task<TenantMemberInfo?> FindAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
         => Task.FromResult(Members.TryGetValue((tenantId, userId), out var info) ? info : null);
 
+    public Task<TenantMemberInfo?> FindFreshAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+        => Task.FromResult(Members.TryGetValue((tenantId, userId), out var info) ? info : null);
+
     public Task<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>> ListForUserIncludingRemovedAsync(
         Guid userId, CancellationToken ct = default)
     {

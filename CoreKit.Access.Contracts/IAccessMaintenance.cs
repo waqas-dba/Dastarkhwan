@@ -6,6 +6,8 @@ public interface IAccessMaintenance
     Task RemoveUserFromAllScopesAsync(Guid userId, CancellationToken ct = default);
     Task RemoveScopeAsync(AccessScope scope, CancellationToken ct = default);
     Task ProvisionScopeAsync(AccessScope scope, CancellationToken ct = default);
+    Task SetSystemRoleAsync(
+        AccessScope scope, Guid userId, string roleName, bool shouldHaveRole, CancellationToken ct = default);
     async Task ProvisionMissingScopesAsync(IReadOnlyCollection<AccessScope> scopes, CancellationToken ct = default)
     {
         foreach (var scope in scopes)

@@ -41,23 +41,28 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
         if (_ttl > TimeSpan.Zero && _cache.TryGetValue(key, out TenantMemberInfo? cached))
             return cached;
 
-        // Tenant access requires an explicit membership row. Platform administrators are not given
-        // implicit membership here: any broader access must be granted through an explicit assignment,
-        // so a service-layer caller cannot resolve a tenant the user never joined.
+        var info = await FindFreshAsync(tenantId, userId, ct);
+        if (info is not null && _ttl > TimeSpan.Zero)
+            _cache.Set(key, info, _ttl);
+        return info;
+    }
+
+    public async Task<TenantMemberInfo?> FindFreshAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+    {
+        if (tenantId == Guid.Empty || userId == Guid.Empty)
+            return null;
+
+        // Authorization must be based on current membership and an active tenant. Platform
+        // administrators are never implicit tenant members.
         var member = await _members.FindAsync(tenantId, userId, ct);
-        if (member is not null)
-        {
-            var tenant = await _tenants.FindByIdAsync(tenantId, ct);
-            if (tenant is { Status: TenantStatus.Suspended or TenantStatus.Archived })
-                return null;
+        if (member is null)
+            return null;
 
-            var info = new TenantMemberInfo(member.IsOwner, member.MembershipGeneration);
-            if (_ttl > TimeSpan.Zero)
-                _cache.Set(key, info, _ttl);
-            return info;
-        }
+        var tenant = await _tenants.FindByIdAsync(tenantId, ct);
+        if (tenant is not { Status: TenantStatus.Active })
+            return null;
 
-        return null;
+        return new TenantMemberInfo(member.IsOwner, member.MembershipGeneration);
     }
 
     public void Invalidate(Guid tenantId, Guid userId)

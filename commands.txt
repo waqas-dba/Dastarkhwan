@@ -27,7 +27,7 @@ Reference for the approved/standardized development workflow (see `ai-tasks.md`,
 Replace `YOUR_DEV_PASSWORD` and other placeholders only in a secure local session/configuration. Prefer user-secrets or secure environment configuration over source-controlled files.
 
 ```powershell
-$env:ConnectionStrings__Default = "Host=<DEV_HOST>;Port=5432;Database=<DEV_DB>;Username=<DEV_USER>;Password=YOUR_DEV_PASSWORD"
+$env:ConnectionStrings__Default = "Host=<DEV_HOST>;Port=5432;Database=<DEV_DB>;Username=<DEV_USER>;Password=$env:DB_PASSWORD"
 ```
 
 Verify presence only (never print values):

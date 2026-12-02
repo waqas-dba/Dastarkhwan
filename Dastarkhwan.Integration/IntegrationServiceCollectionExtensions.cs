@@ -51,6 +51,8 @@ public static class IntegrationServiceCollectionExtensions
                 p.Add(permission.Name, permission.Description, AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
 
             p.AddRoleTemplate("Owner", "Tenant owner with full tenant management access",
+                CoreKit.Access.Constants.AccessPermissionNames.RolesManage,
+                CoreKit.Access.Constants.AccessPermissionNames.AuditRead,
                 TenantPermissionNames.Read,
                 TenantPermissionNames.Update,
                 TenantPermissionNames.SettingsRead,

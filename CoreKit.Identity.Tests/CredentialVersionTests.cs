@@ -670,13 +670,70 @@ public sealed class CredentialVersionTests : IDisposable
     }
 
     [Fact]
-    public async Task Refresh_WithRevokedToken_RevokesEverySessionOfTheUser()
+    public async Task Refresh_RotatedTokenResubmittedWithinGrace_FailsButFamilySurvives()
     {
         await SeedActiveRefreshTokenAsync("raw-token-1");
 
         ResultAssert.Ok(await CreateLoginServiceWithRealSessions().RefreshAsync(
             new RefreshTokenRequest { RefreshToken = "raw-token-1" }));
 
+        // Same token again, immediately: a benign double-submit / retry within
+        // RefreshReuseGraceSeconds. This call fails, but the rotated successor must stay alive.
+        ResultAssert.Fails(
+            await CreateLoginServiceWithRealSessions().RefreshAsync(new RefreshTokenRequest { RefreshToken = "raw-token-1" }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+
+        var tokens = await ReadTokensAsync();
+        Assert.Equal(2, tokens.Count);
+        Assert.Single(tokens, t => t.RevokedAt == null);
+    }
+
+    [Fact]
+    public async Task Refresh_RotatedTokenResubmittedAfterGrace_RevokesEverySessionOfTheUser()
+    {
+        await SeedActiveRefreshTokenAsync("raw-token-1");
+
+        ResultAssert.Ok(await CreateLoginServiceWithRealSessions().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = "raw-token-1" }));
+
+        // JwtOptions.RefreshReuseGraceSeconds defaults to 10s; past it, reuse is replay.
+        _env.Time.Advance(TimeSpan.FromSeconds(11));
+
+        ResultAssert.Fails(
+            await CreateLoginServiceWithRealSessions().RefreshAsync(new RefreshTokenRequest { RefreshToken = "raw-token-1" }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+
+        var tokens = await ReadTokensAsync();
+        Assert.Equal(2, tokens.Count);
+        Assert.All(tokens, t => Assert.NotNull(t.RevokedAt));
+    }
+
+    [Fact]
+    public async Task Refresh_LogoutRevokedToken_RevokesTheWholeFamily()
+    {
+        var familyId = Guid.NewGuid();
+        var now = _env.Time.GetUtcNow().UtcDateTime;
+        using (var seed = _env.NewContext())
+        {
+            seed.RefreshTokens.AddRange(
+                new RefreshToken
+                {
+                    Id = Guid.NewGuid(), UserId = _env.StaffUserId,
+                    TokenHash = new FakeTokenService().HashRefreshToken("raw-token-1"),
+                    CreatedAt = now, ExpiresAt = now.AddDays(7), FamilyId = familyId,
+                    RevokedAt = now, RevokedReason = RefreshTokenRevokedReasons.Logout
+                },
+                new RefreshToken
+                {
+                    Id = Guid.NewGuid(), UserId = _env.StaffUserId,
+                    TokenHash = new FakeTokenService().HashRefreshToken("raw-token-2"),
+                    CreatedAt = now, ExpiresAt = now.AddDays(7), FamilyId = familyId
+                });
+            await seed.SaveChangesAsync();
+        }
+
+        // A non-Rotated revocation is never within the rotation grace: presenting the token
+        // is replay and the still-active family member is revoked too.
         ResultAssert.Fails(
             await CreateLoginServiceWithRealSessions().RefreshAsync(new RefreshTokenRequest { RefreshToken = "raw-token-1" }),
             IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");

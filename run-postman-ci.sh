@@ -11,7 +11,7 @@ COLLECTION="Dastarkhwan.postman_collection.json"
 ENVIRONMENT="Dastarkhwan.postman_environment.json"
 BASE_URL="${BASE_URL:-https://localhost:53584}"
 EMAIL="${ADMIN_EMAIL:-admin@example.com}"
-PASSWORD="${ADMIN_PASSWORD:-a-long-test-password}"
+PASSWORD="${POSTMAN_ADMIN_PASSWORD:-}"
 
 echo "============================================"
 echo "  Dastarkhwan Postman CI Tests"
@@ -42,7 +42,7 @@ newman run "$COLLECTION" \
     --environment "$ENVIRONMENT" \
     --global-var "baseUrl=$BASE_URL" \
     --global-var "email=$EMAIL" \
-    --global-var "adminPassword=$PASSWORD" \
+    --global-var "adminPassword=${DB_PASSWORD}" \
     --insecure \
     --reporters cli,junit \
     --reporter-junit-export newman-results.xml \

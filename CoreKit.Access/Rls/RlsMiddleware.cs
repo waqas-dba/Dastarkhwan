@@ -1,4 +1,3 @@
-using CoreKit.Access.Abstractions;
 using CoreKit.Access.Constants;
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Settings;
@@ -37,11 +36,7 @@ public sealed class RlsMiddleware
                 isAdmin = await permissions.HasPlatformPermissionAsync(permission, http.RequestAborted);
         }
 
-        var tenantId = http.Items.TryGetValue(AccessScopeContextItemKeys.TenantId, out var t) && t is Guid g
-            ? g
-            : (Guid?)null;
-
-        using (rls.Enter(userId, tenantId, isAdmin))
+        using (rls.EnterRequest(http, userId, isAdmin))
         {
             await _next(http);
         }

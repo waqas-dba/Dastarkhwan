@@ -90,7 +90,7 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         var currentTenant = scope.ServiceProvider.GetRequiredService<ICurrentTenant>();
         Assert.True(currentTenant.IsResolved);
         Assert.Equal(tenant.Id, currentTenant.Id);
-        Assert.False(context.Items.ContainsKey(AccessScopeContextItemKeys.TenantId));
+        Assert.Equal(tenant.Id, context.Items[AccessScopeContextItemKeys.TenantId]);
     }
 
     [Fact]
@@ -105,7 +105,7 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
             user: null);
 
         Assert.True(nextCalled);
-        Assert.False(context.Items.ContainsKey(AccessScopeContextItemKeys.TenantId));
+        Assert.Equal(tenant.Id, context.Items[AccessScopeContextItemKeys.TenantId]);
 
         var accessor = scope.ServiceProvider.GetRequiredService<IHttpContextAccessor>();
         accessor.HttpContext = context;

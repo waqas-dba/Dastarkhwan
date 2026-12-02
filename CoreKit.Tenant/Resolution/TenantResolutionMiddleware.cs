@@ -144,7 +144,10 @@ public sealed class TenantResolutionMiddleware
             return;
         }
 
+        // Publish tenant scope for RLS on anonymous tenant-facing requests. Access permission scope
+        // remains unavailable because ClaimsAccessScopeContext requires an authenticated user.
         setter.Set(tenant.Id);
+        context.Items[TenantContextItemKeys.TenantId] = tenant.Id;
         _logger.LogDebug("Tenant {TenantId} set for anonymous request", tenant.Id);
 
         await _next(context);

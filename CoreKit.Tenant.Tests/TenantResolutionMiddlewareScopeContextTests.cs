@@ -73,7 +73,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
 
         Assert.True(nextCalled);
         Assert.Equal(tenantId, setter.TenantId);
-        Assert.False(context.Items.ContainsKey(AccessScopeContextItemKeys.TenantId));
+        Assert.Equal(tenantId, context.Items[AccessScopeContextItemKeys.TenantId]);
     }
 
     [Fact]
@@ -94,7 +94,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         await middleware.InvokeAsync(context, membership, strategies, provider, setter);
 
         Assert.Equal(tenantId, setter.TenantId);
-        Assert.False(context.Items.ContainsKey(AccessScopeContextItemKeys.TenantId));
+        Assert.Equal(tenantId, context.Items[AccessScopeContextItemKeys.TenantId]);
 
         using var connection = new SqliteConnection("DataSource=:memory:;Foreign Keys=True");
         connection.Open();

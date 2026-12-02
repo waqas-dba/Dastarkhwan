@@ -1,10 +1,51 @@
+using CoreKit.Access.Abstractions;
+using Microsoft.AspNetCore.Http;
+
 namespace CoreKit.Access.Rls;
 
 public sealed class RlsContext
 {
     private static readonly AsyncLocal<RlsState> _state = new();
+    private static readonly AsyncLocal<HttpContext?> _request = new();
 
-    public RlsState Current => _state.Value;
+    /// <summary>
+    /// Returns the current policy state. During an HTTP request, tenant scope is read from the live
+    /// request items so endpoint filters that resolve a route tenant before database access are seen
+    /// even though the RLS middleware began earlier in the pipeline.
+    /// </summary>
+    public RlsState Current
+    {
+        get
+        {
+            var state = _state.Value;
+            var request = _request.Value;
+            if (state.IsSystem || request is null)
+                return state;
+
+            var tenantId = request.Items.TryGetValue(AccessScopeContextItemKeys.TenantId, out var value)
+                && value is Guid id && id != Guid.Empty
+                    ? id
+                    : (Guid?)null;
+
+            return state with { TenantId = tenantId };
+        }
+    }
+
+    /// <summary>Enters request policy scope while keeping tenant scope live until request completion.</summary>
+    public IDisposable EnterRequest(HttpContext request, Guid? userId, bool isPlatformAdmin)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var previousState = _state.Value;
+        var previousRequest = _request.Value;
+        _state.Value = new RlsState(userId, null, isPlatformAdmin, false);
+        _request.Value = request;
+        return new Scope(() =>
+        {
+            _state.Value = previousState;
+            _request.Value = previousRequest;
+        });
+    }
 
     public IDisposable Enter(
         Guid? userId, Guid? tenantId, bool isPlatformAdmin, bool isSystem = false)

@@ -10,7 +10,7 @@
 param(
     [string]$BaseUrl = "https://localhost:53584",
     [string]$Email = "admin@example.com",
-    [string]$Password = "a-long-test-password"
+    [string]${REDACTED_SET_VIA_ENVIRONMENT} = $env:POSTMAN_ADMIN_PASSWORD
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,7 +56,7 @@ $newmanArgs = @(
     "--environment", $environment,
     "--global-var", "baseUrl=$BaseUrl",
     "--global-var", "email=$Email",
-    "--global-var", "adminPassword=$Password",
+    "--global-var", "adminPassword=$env:DB_PASSWORD",
     "--insecure",
     "--reporters", "cli,junit",
     "--reporter-junit-export", "newman-results.xml",

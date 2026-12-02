@@ -11,32 +11,98 @@ internal sealed class PlatformTotpAuthenticator
 {
     private const string Base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     private const string KeyPurpose = "Dastarkhwan.PlatformMfa.v1:";
+
+    /// <summary>
+    /// Envelope prefix for secrets protected with the dedicated key
+    /// (<see cref="PlatformTotpOptions.EncryptionKey"/>). Values without a prefix are the
+    /// legacy format, protected with the JWT-derived key, and stay readable so existing
+    /// enrollments are never broken by enabling the dedicated key.
+    /// </summary>
+    private const string DedicatedKeyPrefix = "v2.";
     private const int NonceSize = 12;
     private const int TagSize = 16;
-    private readonly byte[] _encryptionKey;
+    private readonly byte[] _legacyKey;
+    private readonly byte[]? _dedicatedKey;
     private readonly TimeProvider _time;
 
-    public PlatformTotpAuthenticator(IOptions<JwtOptions> jwt, TimeProvider time)
+    public PlatformTotpAuthenticator(IOptions<JwtOptions> jwt, TimeProvider time, IOptions<PlatformTotpOptions>? totpOptions = null)
     {
-        _encryptionKey = SHA256.HashData(Encoding.UTF8.GetBytes(KeyPurpose + jwt.Value.SigningKey));
+        _legacyKey = SHA256.HashData(Encoding.UTF8.GetBytes(KeyPurpose + jwt.Value.SigningKey));
+        _dedicatedKey = DecodeDedicatedKey(totpOptions?.Value.EncryptionKey);
         _time = time;
+    }
+
+    private static byte[]? DecodeDedicatedKey(string? configured)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+            return null;
+
+        byte[] key;
+        try
+        {
+            key = Convert.FromBase64String(configured);
+        }
+        catch (FormatException)
+        {
+            // Value-free error: never echo key material into an exception or log.
+            throw new InvalidOperationException(
+                "Identity:PlatformTotp:EncryptionKey must be a base64-encoded 32-byte key.");
+        }
+
+        if (key.Length != 32)
+            throw new InvalidOperationException(
+                "Identity:PlatformTotp:EncryptionKey must be a base64-encoded 32-byte key.");
+
+        return key;
     }
 
     public string CreateSecret() => Base32Encode(RandomNumberGenerator.GetBytes(20));
 
     public string ProtectSecret(string secret)
+        => _dedicatedKey is not null
+            ? DedicatedKeyPrefix + Encrypt(_dedicatedKey, secret)
+            : Encrypt(_legacyKey, secret);
+
+    public string UnprotectSecret(string protectedSecret)
+    {
+        if (protectedSecret.StartsWith(DedicatedKeyPrefix, StringComparison.Ordinal))
+        {
+            if (_dedicatedKey is null)
+                throw new InvalidOperationException(
+                    "A platform TOTP secret protected with the dedicated key was found, but Identity:PlatformTotp:EncryptionKey is not configured.");
+
+            return Decrypt(_dedicatedKey, protectedSecret[DedicatedKeyPrefix.Length..]);
+        }
+
+        return Decrypt(_legacyKey, protectedSecret);
+    }
+
+    /// <summary>
+    /// Re-protects a legacy-format secret with the dedicated key, for the opportunistic
+    /// upgrade on successful verification. Returns null when there is nothing to upgrade
+    /// (no dedicated key configured, or the value is already in the dedicated format).
+    /// </summary>
+    public string? UpgradeProtection(string protectedSecret)
+    {
+        if (_dedicatedKey is null || protectedSecret.StartsWith(DedicatedKeyPrefix, StringComparison.Ordinal))
+            return null;
+
+        return ProtectSecret(UnprotectSecret(protectedSecret));
+    }
+
+    private static string Encrypt(byte[] key, string secret)
     {
         var nonce = RandomNumberGenerator.GetBytes(NonceSize);
         var clear = Encoding.UTF8.GetBytes(secret);
         var cipher = new byte[clear.Length];
         var tag = new byte[TagSize];
 
-        using var aes = new AesGcm(_encryptionKey, TagSize);
+        using var aes = new AesGcm(key, TagSize);
         aes.Encrypt(nonce, clear, cipher, tag);
         return Convert.ToBase64String(nonce.Concat(tag).Concat(cipher).ToArray());
     }
 
-    public string UnprotectSecret(string protectedSecret)
+    private static string Decrypt(byte[] key, string protectedSecret)
     {
         var bytes = Convert.FromBase64String(protectedSecret);
         if (bytes.Length < NonceSize + TagSize + 1)
@@ -44,7 +110,7 @@ internal sealed class PlatformTotpAuthenticator
 
         var clear = new byte[bytes.Length - NonceSize - TagSize];
 
-        using var aes = new AesGcm(_encryptionKey, TagSize);
+        using var aes = new AesGcm(key, TagSize);
         aes.Decrypt(
             bytes.AsSpan(0, NonceSize),
             bytes.AsSpan(NonceSize + TagSize),

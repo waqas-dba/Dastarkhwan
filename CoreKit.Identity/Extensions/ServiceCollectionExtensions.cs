@@ -151,6 +151,20 @@ public static class ServiceCollectionExtensions
             .Validate(o => o.TokenHours is >= 1 and <= 168 && o.ResendCooldownSeconds >= 0,
                 "Identity:EmailVerification values are out of range.");
 
+        services.AddOptions<PlatformTotpOptions>()
+            .Bind(configuration.GetSection(PlatformTotpOptions.SectionName))
+            .Validate(o => o.FailedAttemptThreshold is >= 1 and <= 100 && o.LockoutMinutes is >= 1 and <= 1440,
+                "Identity:PlatformTotp:FailedAttemptThreshold must be 1 to 100 and Identity:PlatformTotp:LockoutMinutes must be 1 to 1440.")
+            .Validate(o => string.IsNullOrWhiteSpace(o.EncryptionKey) || IsValidTotpEncryptionKey(o.EncryptionKey),
+                "Identity:PlatformTotp:EncryptionKey must be a base64-encoded 32-byte key when set.")
+            .ValidateOnStart();
+
+        static bool IsValidTotpEncryptionKey(string value)
+        {
+            try { return Convert.FromBase64String(value).Length == 32; }
+            catch (FormatException) { return false; }
+        }
+
         services.AddOptions<IdentityLockoutOptions>()
             .Bind(configuration.GetSection(IdentityLockoutOptions.SectionName))
             .Validate(o => o.Threshold is >= 1 and <= 100 && o.DurationMinutes is >= 1 and <= 1440,
@@ -323,20 +337,28 @@ public static class ServiceCollectionExtensions
                 var cache = context.HttpContext.RequestServices.GetRequiredService<IMemoryCache>();
                 var cacheKey = SecurityVersionCacheKeys.For(userId);
                 var cacheSeconds = jwt.SecurityVersionCacheSeconds;
-                if (cacheSeconds <= 0 || !cache.TryGetValue<int>(cacheKey, out var currentSecVer))
+                // Cache the (SecurityVersion, IsActive) pair and check BOTH on every validation:
+                // caching the version alone let a deactivated user whose version had not changed
+                // keep authenticating until the cache entry expired.
+                if (cacheSeconds <= 0 || !cache.TryGetValue<(int SecurityVersion, bool IsActive)>(cacheKey, out var cached))
                 {
                     var userRepository = context.HttpContext.RequestServices.GetRequiredService<IUserRepository>();
                     var user = await userRepository.FindByIdAsync(userId, context.HttpContext.RequestAborted);
-                    if (user is null || !user.IsActive)
+                    if (user is null)
                     {
                         context.Fail("User not found or inactive.");
                         return;
                     }
-                    currentSecVer = user.SecurityVersion;
+                    cached = (user.SecurityVersion, user.IsActive);
                     if (cacheSeconds > 0)
-                        cache.Set(cacheKey, currentSecVer, TimeSpan.FromSeconds(cacheSeconds));
+                        cache.Set(cacheKey, cached, TimeSpan.FromSeconds(cacheSeconds));
                 }
-                if (currentSecVer != tokenSecVer)
+                if (!cached.IsActive)
+                {
+                    context.Fail("User not found or inactive.");
+                    return;
+                }
+                if (cached.SecurityVersion != tokenSecVer)
                     context.Fail("Token SecurityVersion does not match current user SecurityVersion.");
             }
         };

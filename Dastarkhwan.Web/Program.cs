@@ -128,15 +128,38 @@ builder.Services.AddAccessPermissions(p =>
     p.Add("sales.refund", "Refund a sale", AccessPermissionScope.TenantOnly);
     p.Add("products.view", "See products", AccessPermissionScope.Both, platformAdministratorGrant: true);
     p.Add("products.manage", "Create and edit products", AccessPermissionScope.TenantOnly);
+    // Operational permissions for the future Orders/Kitchen/Billing modules. They are registered
+    // now (TenantOnly) so tenant owners can tailor roles ahead of those modules; no endpoint
+    // enforces them yet.
+    p.Add("orders.view", "See orders", AccessPermissionScope.TenantOnly);
+    p.Add("orders.create", "Create orders", AccessPermissionScope.TenantOnly);
+    p.Add("orders.update", "Change orders", AccessPermissionScope.TenantOnly);
+    p.Add("kitchen.view", "See the kitchen queue", AccessPermissionScope.TenantOnly);
+    p.Add("kitchen.update", "Update kitchen item status", AccessPermissionScope.TenantOnly);
+    p.Add("tables.view", "See tables", AccessPermissionScope.TenantOnly);
+    p.Add("tables.manage", "Create and edit tables", AccessPermissionScope.TenantOnly);
+    p.Add("billing.view", "See bills and invoices", AccessPermissionScope.TenantOnly);
+    p.Add("discounts.approve", "Approve discounts above the standard limit", AccessPermissionScope.TenantOnly);
+    p.Add("payments.confirm", "Confirm a payment was received", AccessPermissionScope.TenantOnly);
     p.AddRoleTemplate(
         "Manager", "Runs the shop day to day",
         "sales.create", "sales.refund", "products.view", "products.manage",
+        "orders.view", "tables.manage", "discounts.approve",
+        "tenants.members.read", "tenants.settings.read",
         AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
-    p.AddRoleTemplate("Cashier", "Rings up sales", "sales.create", "products.view");
+    p.AddRoleTemplate("Cashier", "Rings up sales", "sales.create", "products.view", "billing.view", "payments.confirm");
+    p.AddRoleTemplate(
+        "Waiter", "Serves tables and takes orders",
+        "orders.view", "orders.create", "orders.update", "tables.view", "products.view");
+    p.AddRoleTemplate(
+        "Kitchen", "Works the kitchen queue",
+        "kitchen.view", "kitchen.update", "orders.view", "products.view");
     p.AddRoleTemplate(
         "Owner", "Tenant owner with full tenant management and business access",
         "sales.create", "sales.refund", "products.view", "products.manage",
-        AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
+        AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage,
+        AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage,
+        AccessPermissionNames.AuditRead);
 });
 
 var app = builder.Build();
@@ -292,22 +315,56 @@ app.UseTenant();
 // FIX H1: a no-op unless Access:Rls:Enabled is true. Must run after UseTenant so it sees the shop.
 app.UseRls();
 
-var platformHost = builder.Configuration["Platform:Host"]?.Trim();
-if (string.IsNullOrWhiteSpace(platformHost))
+// Platform host gating (decisions.md D-024): platform administration answers only on
+// dedicated hosts. Configuration is deliberately flexible about HOW the hosts are named,
+// but production stays fail-closed — no configured host, no platform routes:
+//   Platform:Hosts  — array, e.g. ["admin.example.com", "admin.internal:8443"]
+//   Platform:Host   — legacy single value; comma/semicolon-separated values also work
+//                     (env: Platform__Host=admin.example.com or Platform__Hosts__0=...)
+// Development convenience: with nothing configured, Development defaults to "localhost"
+// (any port, so launchSettings 5000/5001 both work). A host value without a port matches
+// any port; include a port to pin one. Host restriction is defence-in-depth only — every
+// platform route still requires the PlatformBearer scheme, a platform-admin permission
+// check against the database, and (for login) password + TOTP.
+var platformHosts = ResolvePlatformHosts(builder.Configuration, app.Environment);
+if (platformHosts.Count == 0)
 {
-    app.Logger.LogWarning("Platform routes are disabled because Platform:Host is not configured.");
+    app.Logger.LogWarning(
+        "Platform routes are DISABLED: no platform host is configured. " +
+        "Set Platform__Host=<admin-host> (or Platform__Hosts__0=<admin-host>) for this deployment to enable /platform/*.");
 }
 else
 {
+    app.Logger.LogInformation("Platform routes enabled on host(s): {PlatformHosts}", string.Join(", ", platformHosts));
     var platform = app.MapGroup("/platform")
         .WithTags("Platform")
-        .RequireHost(platformHost)
+        .RequireHost(platformHosts.ToArray())
         .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = "PlatformBearer" })
         .RequireRateLimiting("platform.write");
     platform.MapPlatformAccess("/access", "/platform/access");
     platform.MapPlatformTenants("/tenants", "/platform/tenants");
     platform.MapGroup("/users").UsePlatformScope().MapPlatformIdentityUsers("", "/platform/users");
     platform.MapPlatformAuth("/auth");
+}
+
+static IReadOnlyList<string> ResolvePlatformHosts(IConfiguration configuration, IHostEnvironment environment)
+{
+    var hosts = new List<string>();
+    void Add(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        foreach (var part in raw.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            if (!hosts.Contains(part, StringComparer.OrdinalIgnoreCase))
+                hosts.Add(part);
+    }
+
+    foreach (var host in configuration.GetSection("Platform:Hosts").Get<string[]>() ?? Array.Empty<string>())
+        Add(host);
+    Add(configuration["Platform:Host"]);
+
+    if (hosts.Count == 0 && environment.IsDevelopment())
+        hosts.Add("localhost");
+    return hosts;
 }
 
 app.MapIdentity();

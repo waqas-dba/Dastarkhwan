@@ -18,13 +18,13 @@
 param(
     [string]$ProjectPath = "Dastarkhwan.Web",
     [string]$AdminEmail = "admin@example.com",
-    [string]$AdminPassword = "a-long-test-password",
+    [string]$AdminPassword = $env:SEED_ADMIN_PASSWORD,
     [string]$AdminMobile = "+923000000000",
     [string]$AdminDisplayName = "Platform Administrator",
-    [string]$JwtSigningKey = "K3WFXWfpftOu9gxRZYVX774n7qPR44pQ+ERsnmvFV3M=",
+    [string]$JwtSigningKey = $env:JWT_SIGNING_KEY,
     [string]$JwtIssuer = "Dastarkhwan",
     [string]$JwtAudience = "Dastarkhwan",
-    [string]$DbConnectionString = "Host=127.0.0.1;Database=dastarkhwan_db;Username=dastarkhwan;Password=dastarkhwan_dev_only",
+    [string]$DbConnectionString = "Host=127.0.0.1;Database=dastarkhwan_db;Username=dastarkhwan;Password=$env:DB_PASSWORD",
     [string]$BaseUrl = "https://localhost:53584"
 )
 

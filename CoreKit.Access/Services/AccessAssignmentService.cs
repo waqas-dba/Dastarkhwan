@@ -67,6 +67,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
             return AccessErrors.Conflict($"A person can hold at most {_options.MaxRolesPerUser} roles.");
 
         var adminName = AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName);
+        var ownerName = AccessValidation.NormalizeName(AccessPlatformInvariants.TenantOwnerRoleName);
         AccessError? earlyError = null;
         IReadOnlyList<AccessRoleDto>? earlyResult = null;
         var lockKey = AccessPlatformInvariants.AssignmentLockKey(scope, userId);
@@ -87,6 +88,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
                 return;
             }
             var keepsAdministratorRole = wantedRoles.Any(r => r.NormalizedName == adminName);
+            var keepsOwnerRole = wantedRoles.Any(r => r.NormalizedName == ownerName);
             var generation = liveMember.MembershipGeneration;
             var freshAccess = await _access.GetFreshAccessAsync(actorId, scope, innerCt);
             if (scope.Type == AccessScope.PlatformType
@@ -94,6 +96,15 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
                 && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
             {
                 earlyError = AccessErrors.Conflict("The last platform administrator cannot lose the Administrator role.");
+                return;
+            }
+            // Tenant counterpart of the sole-administrator guard above, checked inside the same
+            // per-user advisory lock so two concurrent strippings cannot both pass.
+            if (scope.Type == AccessScope.TenantType
+                && !keepsOwnerRole
+                && await AccessPlatformInvariants.IsSoleTenantOwnerAsync(_assignments, scope, userId, innerCt))
+            {
+                earlyError = AccessErrors.Conflict("The last owner cannot lose the Owner role.");
                 return;
             }
             var current = await _assignments.ListForUserForUpdateAsync(scope, userId, innerCt);

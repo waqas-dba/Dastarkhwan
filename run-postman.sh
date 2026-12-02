@@ -12,7 +12,7 @@
 #   --environment   Path to environment file (optional)
 #   --base-url      Base URL override (default: from collection)
 #   --email         Admin email (default: admin@example.com)
-#   --password      Admin password (default: a-long-test-password)
+#   --password      Admin password (default: set via environment variable)
 #   --reporters     Newman reporters (default: cli,htmlextra)
 #   --output-dir    Output directory for reports (default: ./newman-reports)
 #   --iteration-data CSV/JSON file for data-driven tests
@@ -24,7 +24,7 @@ COLLECTION="Dastarkhwan.postman_collection.json"
 ENVIRONMENT=""
 BASE_URL="https://localhost:53584"
 EMAIL="admin@example.com"
-PASSWORD="a-long-test-password"
+PASSWORD="${POSTMAN_ADMIN_PASSWORD:-}"
 REPORTERS="cli,htmlextra"
 OUTPUT_DIR="./newman-reports"
 ITERATION_DATA=""
@@ -74,7 +74,7 @@ echo ""
 NEWMAN_CMD=("newman" "run" "$COLLECTION")
 NEWMAN_CMD+=("--global-var" "baseUrl=$BASE_URL")
 NEWMAN_CMD+=("--global-var" "email=$EMAIL")
-NEWMAN_CMD+=("--global-var" "adminPassword=$PASSWORD")
+NEWMAN_CMD+=("--global-var" "adminPassword=${DB_PASSWORD}")
 NEWMAN_CMD+=("--reporters" "$REPORTERS")
 NEWMAN_CMD+=("--reporter-htmlextra-export" "$OUTPUT_DIR/report.html")
 NEWMAN_CMD+=("--reporter-cli-show-all-iteration" "true")

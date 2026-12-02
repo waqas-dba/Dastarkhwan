@@ -5,6 +5,9 @@ internal sealed class AccessRoleService : IAccessRoleService
     private static readonly string ProtectedPlatformRoleNormalizedName =
         AccessValidation.NormalizeName("Administrator");
 
+    private static readonly string ProtectedTenantRoleNormalizedName =
+        AccessValidation.NormalizeName("Owner");
+
     private readonly AccessGuard _guard;
     private readonly IAccessRoleRepository _roles;
     private readonly IAccessAssignmentRepository _assignments;
@@ -168,7 +171,7 @@ internal sealed class AccessRoleService : IAccessRoleService
         if (newName is not null
             && IsProtectedRole(scope, role)
             && AccessValidation.NormalizeName(newName) != role.NormalizedName)
-            return AccessErrors.Conflict("The built-in Administrator role cannot be renamed.");
+            return AccessErrors.Conflict($"The built-in {role.Name} role cannot be renamed.");
 
         var changes = new List<string>();
         if (newName is not null && newName != role.Name)
@@ -229,7 +232,7 @@ internal sealed class AccessRoleService : IAccessRoleService
             return AccessErrors.SaveConflict;
 
         if (IsProtectedRole(scope, role))
-            return AccessErrors.Conflict("The built-in Administrator role is managed by the system; its permissions cannot be changed.");
+            return AccessErrors.Conflict($"The built-in {role.Name} role is managed by the system; its permissions cannot be changed.");
 
         var current = role.Permissions.Select(p => p.Permission).ToList();
         if (!AccessGuard.Holds(access, current.Concat(wanted)))
@@ -278,7 +281,7 @@ internal sealed class AccessRoleService : IAccessRoleService
             return AccessErrors.Escalation;
 
         if (IsProtectedRole(scope, role))
-            return AccessErrors.Conflict("The built-in Administrator role cannot be deleted.");
+            return AccessErrors.Conflict($"The built-in {role.Name} role cannot be deleted.");
 
         var memberCount = await _assignments.CountForRoleAsync(id, ct);
         if (memberCount > 0)
@@ -293,9 +296,13 @@ internal sealed class AccessRoleService : IAccessRoleService
         return AccessResult.Success();
     }
 
+    // System roles are protected by normalized name within their own scope type: the platform
+    // "Administrator" role in non-tenant scopes and the tenant "Owner" role in tenant scopes.
+    // A role that merely shares the name in the other scope type is an ordinary custom role.
     private static bool IsProtectedRole(AccessScope scope, AccessRole role)
-        => scope.Type != AccessScope.TenantType
-            && string.Equals(role.NormalizedName, ProtectedPlatformRoleNormalizedName, StringComparison.Ordinal);
+        => scope.Type == AccessScope.TenantType
+            ? string.Equals(role.NormalizedName, ProtectedTenantRoleNormalizedName, StringComparison.Ordinal)
+            : string.Equals(role.NormalizedName, ProtectedPlatformRoleNormalizedName, StringComparison.Ordinal);
 
     private DateTime Now() => _time.GetUtcNow().UtcDateTime;
 }

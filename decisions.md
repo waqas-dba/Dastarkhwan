@@ -161,6 +161,22 @@ Use this log for decisions affecting product behavior, security, data, compatibi
 **Consequences:** Product, security, data, compatibility, migration, and operational trade-offs.  
 **Review trigger:** Evidence that would justify reconsideration.
 
+## D-023 — Template roles are provision-once; tenant Owner is a protected, role-managing system role
+**Status:** Accepted; implementation under review
+**Date:** 2026-12-02
+**Decision:** Access template provisioning creates a role from its template only when the role does not exist in the scope. For an existing role, provisioning adds no permissions (provision-once); `AccessOptions.AddMissingTemplateRolesToExistingScopes` governs only whether missing template *roles* are created in existing scopes. The tenant `Owner` role is a protected system role in tenant scope (like `Administrator` in platform scope): it cannot be renamed, re-permissioned, or deleted, its last holder cannot lose it via role assignment, and its template grants `access.roles.manage` + `access.audit.read` so the tenant owner can create and tailor custom roles for their business. Owner reconciliation (startup and tenant activation) is two-directional: it grants Owner to current owners and revokes it from members a fresh Tenant read confirms are not owners.
+**Context:** Deep Review #2 findings R1, R3, R6, R7: provisioning silently resurrected template permissions a tenant had deliberately removed, which is incompatible with owner-customizable roles; the tenant Owner role was unprotected while the platform Administrator role was; demotion in Tenant was never healed in Access.
+**Consequences:** Existing tenants do not automatically receive new template permissions on upgrade (the new Owner permissions need the one-time grant described in `docs/CORE-FINALIZATION.md` §1.8); new scopes get the full current templates. Roles remain per-tenant scope (= per business); a true per-store scope is a future Store-module step.
+**Review trigger:** The Store module introducing a store/branch scope, or evidence that provision-once blocks a needed template security fix (which would then ship as an explicit migration, not backfill).
+
+## D-024 — Platform host configuration: multiple hosts, Development localhost default, production stays fail-closed
+**Status:** Accepted; implementation under review
+**Date:** 2026-12-02
+**Decision:** D-022's isolated platform host is unchanged for production, but its configuration is no longer a single string that silently disables the whole platform surface when empty. The host resolves its platform hosts from `Platform:Hosts` (array) plus the legacy `Platform:Host` (comma/semicolon-separated values allowed), de-duplicated. A host value without a port matches any port. When no host is configured: in Development the platform defaults to `localhost` (any port) so `/platform/*` works on the standard launch profiles without configuration; in all other environments the routes are not mapped and the startup warning states exactly which setting enables them. When hosts are in effect, startup logs them. Host restriction remains defence-in-depth — `PlatformBearer`, database-backed platform permission checks, and password + TOTP are the actual controls.
+**Context:** Running the application locally produced only "Platform routes are disabled because Platform:Host is not configured" — the platform administration surface (including first-admin MFA enrollment) was unreachable in Development without discovering the exact host:port string, and D-022's own review trigger anticipated "deployment requirements that need multiple admin hosts" (e.g. an external admin host plus an internal one).
+**Consequences:** Existing deployments that set `Platform:Host` behave identically. Deployments that relied on an empty value to disable platform routes in Development now get localhost-only platform routes in Development (never in Production); set `Platform:Hosts` explicitly to control this. Production remains fail-closed when unconfigured.
+**Review trigger:** A deployment needing per-host platform route subsets, or a move to a separately deployed platform host process.
+
 ## D-022 — Isolated platform host, audience and MFA
 **Status:** Accepted; implementation under review
 **Date:** 2026-12-02

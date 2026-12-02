@@ -200,18 +200,11 @@ public sealed class AuthService : IAuthService
 
         var now = Now();
 
-        if (token.RevokedAt is not null)
-        {
-            // A token that was already used or revoked has come back. Whoever holds it may have copied it,
-            // so every session in its family is closed.
-            _logger.LogWarning(
-                "A revoked refresh token was presented for user {UserId}. Revoking the token's family.",
-                token.UserId);
-
-            await _refreshTokenRepository.RevokeAllInFamilyAsync(
-                token.FamilyId, RefreshTokenRevokedReasons.ReplayDetected, now, ct);
-            return IdentityErrors.InvalidRefreshToken;
-        }
+        // A revoked token is NOT adjudicated here. Rotation (TryRotateAsync) is the single place
+        // that decides what a revoked token means, because only it sees the revoked reason and
+        // timestamp atomically: a token revoked as Rotated within RefreshReuseGraceSeconds is a
+        // benign concurrent rotation (family stays alive); anything else is replay and revokes
+        // the family there. A blanket check here would make that grace unreachable.
 
         if (token.ExpiresAt <= now)
             return IdentityErrors.InvalidRefreshToken;

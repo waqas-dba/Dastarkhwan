@@ -222,6 +222,7 @@ public static class ServiceCollectionExtensions
         services.AddIdentityOutbox(configuration);
 
         services.AddScoped<IEmailVerificationService, EmailVerificationService>();
+        services.AddSingleton<PlatformTotpAuthenticator>();
         services.AddScoped<IPlatformAuthService, PlatformAuthService>();
 
         services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)

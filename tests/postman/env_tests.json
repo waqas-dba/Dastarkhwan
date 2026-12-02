@@ -4,20 +4,20 @@
   "values": [
     { "key": "baseUrl",                "value": "http://localhost:5000",           "type": "default", "enabled": true },
     { "key": "adminEmail",             "value": "admin@dastarkhwan.local",         "type": "default", "enabled": true },
-    { "key": "adminPassword",          "value": "AdminPass123!",                   "type": "default", "enabled": true },
+    { "key": "adminPassword",          "value": "",                   "type": "default", "enabled": true },
     { "key": "adminMobile",            "value": "+923000000000",                   "type": "default", "enabled": true },
     { "key": "adminAccessToken",       "value": "",                                "type": "secret",  "enabled": true },
     { "key": "adminRefreshToken",      "value": "",                                "type": "secret",  "enabled": true },
     { "key": "adminUserId",            "value": "",                                "type": "default", "enabled": true },
 
     { "key": "userAEmail",             "value": "",                                "type": "default", "enabled": true },
-    { "key": "userAPassword",          "value": "UserAPass123!",                   "type": "default", "enabled": true },
+    { "key": "userAPassword",          "value": "",                   "type": "default", "enabled": true },
     { "key": "userAAccessToken",       "value": "",                                "type": "secret",  "enabled": true },
     { "key": "userARefreshToken",      "value": "",                                "type": "secret",  "enabled": true },
     { "key": "userAUserId",            "value": "",                                "type": "default", "enabled": true },
 
     { "key": "userBEmail",             "value": "",                                "type": "default", "enabled": true },
-    { "key": "userBPassword",          "value": "UserBPass123!",                   "type": "default", "enabled": true },
+    { "key": "userBPassword",          "value": "",                   "type": "default", "enabled": true },
     { "key": "userBAccessToken",       "value": "",                                "type": "secret",  "enabled": true },
     { "key": "userBUserId",            "value": "",                                "type": "default", "enabled": true },
 

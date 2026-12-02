@@ -6,13 +6,13 @@
 # Options:
 #   --project-path     Path to Dastarkhwan.Web project (default: Dastarkhwan.Web)
 #   --admin-email      Admin email (default: admin@example.com)
-#   --admin-password   Admin password (default: a-long-test-password)
+#   --admin-password   Admin password (default: set via environment variable)
 #   --admin-mobile     Admin mobile (default: +923000000000)
 #   --admin-name       Admin display name (default: Platform Administrator)
-#   --jwt-key          JWT signing key (default: from user-secrets)
-#   --jwt-issuer       JWT issuer (default: Dastarkhwan)
-#   --jwt-audience     JWT audience (default: Dastarkhwan)
-#   --db-conn          Database connection string (default: Host=127.0.0.1;Database=dastarkhwan_db;Username=dastarkhwan;Password=dastarkhwan_dev_only)
+#   --jwt-key          JWT signing key (default: set via environment variable)
+#   --jwt-issuer       JWT issuer (default: set via environment variable)
+#   --jwt-audience     JWT audience (default: set via environment variable)
+#   --db-conn          Database connection string (default: set via environment variable)
 #   --base-url         Base URL (default: https://localhost:53584)
 #   --skip-build       Skip dotnet build
 #   --skip-migrate     Skip migrations
@@ -22,13 +22,13 @@ set -euo pipefail
 
 PROJECT_PATH="Dastarkhwan.Web"
 ADMIN_EMAIL="admin@example.com"
-ADMIN_PASSWORD="a-long-test-password"
+ADMIN_PASSWORD="${SEED_ADMIN_PASSWORD:-}"
 ADMIN_MOBILE="+923000000000"
 ADMIN_DISPLAY_NAME="Platform Administrator"
-JWT_SIGNING_KEY="K3WFXWfpftOu9gxRZYVX774n7qPR44pQ+ERsnmvFV3M="
+JWT_SIGNING_KEY="${JWT_SIGNING_KEY:-}"
 JWT_ISSUER="Dastarkhwan"
 JWT_AUDIENCE="Dastarkhwan"
-DB_CONNECTION_STRING="Host=127.0.0.1;Database=dastarkhwan_db;Username=dastarkhwan;Password=dastarkhwan_dev_only"
+DB_CONNECTION_STRING="Host=127.0.0.1;Database=dastarkhwan_db;Username=dastarkhwan;Password=${DB_PASSWORD}"
 BASE_URL="https://localhost:53584"
 SKIP_BUILD=false
 SKIP_MIGRATE=false

@@ -16,7 +16,7 @@
     -Environment    Path to Postman environment file (optional)
     -BaseUrl        Base URL override (default: https://localhost:53584)
     -Email          Admin email (default: admin@example.com)
-    -Password       Admin password (default: a-long-test-password)
+    -Password       Admin password (default: set via environment variable)
     -Reporters      Newman reporters (default: cli,htmlextra)
     -OutputDir      Output directory for reports (default: ./newman-reports)
     -IterationData  CSV/JSON file for data-driven tests
@@ -27,7 +27,7 @@ param(
     [string]$Environment = "",
     [string]$BaseUrl = "https://localhost:53584",
     [string]$Email = "admin@example.com",
-    [string]$Password = "a-long-test-password",
+    [string]${REDACTED_SET_VIA_ENVIRONMENT} = $env:POSTMAN_ADMIN_PASSWORD,
     [string]$Reporters = "cli,htmlextra",
     [string]$OutputDir = "./newman-reports",
     [string]$IterationData = ""
@@ -66,7 +66,7 @@ $newmanArgs = @(
     "run", $Collection,
     "--global-var", "baseUrl=$BaseUrl",
     "--global-var", "email=$Email",
-    "--global-var", "adminPassword=$Password",
+    "--global-var", "adminPassword=$env:DB_PASSWORD",
     "--reporters", $Reporters,
     "--reporter-htmlextra-export", "$OutputDir/report.html",
     "--reporter-cli-show-all-iteration", "true",

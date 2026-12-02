@@ -34,5 +34,9 @@ public sealed class TenantActivatedToAccessMaintenance : ITenantIntegrationEvent
             await _maintenance.SetSystemRoleAsync(
                 scope, member.UserId, "Owner", current?.IsOwner == true, ct);
         }
+
+        // Two-directional: a member demoted before this activation must not keep the Owner role.
+        await OwnerRoleRevocation.RevokeStaleOwnerRolesAsync(
+            _maintenance, _members, integrationEvent.TenantId, tenantMembers, ct);
     }
 }

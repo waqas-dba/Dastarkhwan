@@ -200,7 +200,7 @@ internal sealed class TestEnv : IDisposable
 /// <summary>Minimal fake ITokenService for tests.</summary>
 internal sealed class FakeTokenService : ITokenService
 {
-    public AccessTokenResult CreateAccessToken(User user, IEnumerable<Claim>? extraClaims = null)
+    public AccessTokenResult CreateAccessToken(User user, IEnumerable<Claim>? extraClaims = null, string? audience = null, int? lifetimeMinutes = null)
         => new("fake-access-token", DateTime.UtcNow.AddMinutes(5));
 
     public GeneratedRefreshToken CreateRefreshToken()

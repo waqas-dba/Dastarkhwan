@@ -4,6 +4,13 @@ using System.Linq;
 
 namespace CoreKit.Access.Contracts;
 
+public enum AccessPermissionScope
+{
+    TenantOnly = 1,
+    PlatformOnly = 2,
+    Both = 3
+}
+
 /// <summary>
 /// Permissions that only make sense at platform scope. A tenant role (or a tenant owner's
 /// implicit "everything") must never carry them.

@@ -2,7 +2,7 @@ namespace CoreKit.Access.Services;
 
 public sealed class AccessBootstrap : IAccessBootstrap
 {
-    private const string AdministratorDescription = "Platform administrator (holds every declared permission)";
+    private const string AdministratorDescription = "Platform administrator (platform administration and approved support access)";
 
     private readonly AccessDbContext _db;
     private readonly IAccessRoleRepository _roles;
@@ -38,9 +38,12 @@ public sealed class AccessBootstrap : IAccessBootstrap
         await EnsurePlatformRoleAsync(
             AccessPlatformInvariants.AdministratorRoleName,
             AdministratorDescription,
-            _catalog.Names.ToArray(),
+            _catalog.PlatformAdministratorPermissions.ToArray(),
             ct);
     }
+
+    public async Task<bool> IsInitialPlatformAdminBootstrapAvailableAsync(CancellationToken ct = default)
+        => !await _db.PlatformMembers.AnyAsync(ct);
 
     public async Task BootstrapInitialPlatformAdminAsync(Guid userId, CancellationToken ct = default)
     {
@@ -51,7 +54,7 @@ public sealed class AccessBootstrap : IAccessBootstrap
         var adminRoleId = await EnsurePlatformRoleAsync(
             AccessPlatformInvariants.AdministratorRoleName,
             AdministratorDescription,
-            _catalog.Names.ToArray(),
+            _catalog.PlatformAdministratorPermissions.ToArray(),
             ct);
         var adminRoleName = AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName);
 

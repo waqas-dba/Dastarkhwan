@@ -43,9 +43,7 @@ internal sealed class AccessRoleService : IAccessRoleService
         if (call.IsFailure)
             return call.Error!;
 
-        var isTenantScope = call.Value.Scope.Type == AccessScope.TenantType;
-        var permissions = _catalog.Permissions
-            .Where(p => !isTenantScope || !AccessScopePolicy.IsPlatformOnly(p.Name))
+        var permissions = _catalog.ForScope(call.Value.Scope)
             .Select(p => new AccessPermissionDto { Name = p.Name, Description = p.Description })
             .ToList();
 

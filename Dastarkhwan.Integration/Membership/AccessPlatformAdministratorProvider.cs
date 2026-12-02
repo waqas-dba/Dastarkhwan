@@ -1,12 +1,16 @@
+using CoreKit.Access.Abstractions;
 using CoreKit.Access.Contracts;
 using CoreKit.Identity.Contracts;
 
 namespace Dastarkhwan.Integration.Membership;
 
-public sealed class AccessPlatformAdministratorProvider : IPlatformAdministratorProvider
+public sealed class AccessPlatformAdministratorProvider : IPlatformAdministratorProvider, IPlatformMemberProvider
 {
     private readonly IAccessService _access;
-    public AccessPlatformAdministratorProvider(IAccessService access) => _access = access;
+    private readonly IPlatformMembershipService _members;
+    public AccessPlatformAdministratorProvider(IAccessService access, IPlatformMembershipService members) { _access = access; _members = members; }
+
+    public Task<bool> IsPlatformMemberAsync(Guid userId, CancellationToken ct = default) => _members.IsMemberAsync(userId, ct);
 
     public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
     {

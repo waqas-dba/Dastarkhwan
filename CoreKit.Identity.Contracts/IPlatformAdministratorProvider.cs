@@ -8,3 +8,9 @@ public interface IPlatformAdministratorProvider
 {
     Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default);
 }
+
+/// <summary>Checks active platform membership without coupling Identity to Access persistence.</summary>
+public interface IPlatformMemberProvider
+{
+    Task<bool> IsPlatformMemberAsync(Guid userId, CancellationToken ct = default);
+}

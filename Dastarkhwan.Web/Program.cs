@@ -25,9 +25,12 @@ using Dastarkhwan.Web.Middleware;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.ErrorHandling;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using System.Net;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -100,6 +103,16 @@ builder.Services.AddDastarkhwanIntegration();
 builder.Services.AddDastarkhwanOnboarding();
 builder.Services.AddTenantRateLimiting(builder.Configuration);
 builder.Services.AddAccessRateLimiting();
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("platform.auth", context => RateLimitPartition.GetFixedWindowLimiter(
+        $"platform-auth:{context.Connection.RemoteIpAddress?.ToString() ?? "unknown"}", _ => new FixedWindowRateLimiterOptions
+        { PermitLimit = 8, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+    options.AddPolicy("platform.write", context => RateLimitPartition.GetFixedWindowLimiter(
+        $"platform-write:{context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown"}", _ => new FixedWindowRateLimiterOptions
+        { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+});
 builder.Services.AddHostedService<ForwardedHeadersStartupCheck>();
 builder.Services.AddEmailSender();
 
@@ -110,10 +123,10 @@ if (builder.Environment.IsDevelopment())
 
 builder.Services.AddAccessPermissions(p =>
 {
-    p.Add("sales.create", "Ring up a sale");
-    p.Add("sales.refund", "Refund a sale");
-    p.Add("products.view", "See products");
-    p.Add("products.manage", "Create and edit products");
+    p.Add("sales.create", "Ring up a sale", AccessPermissionScope.TenantOnly);
+    p.Add("sales.refund", "Refund a sale", AccessPermissionScope.TenantOnly);
+    p.Add("products.view", "See products", AccessPermissionScope.Both, platformAdministratorGrant: true);
+    p.Add("products.manage", "Create and edit products", AccessPermissionScope.TenantOnly);
     p.AddRoleTemplate(
         "Manager", "Runs the shop day to day",
         "sales.create", "sales.refund", "products.view", "products.manage",
@@ -174,15 +187,16 @@ var seedOptions = builder.Configuration.GetSection("Identity:Seed").Get<Identity
 if (seedOptions is { Enabled: true } && !string.IsNullOrWhiteSpace(seedOptions.AdminEmail))
 {
     using var scope = app.Services.CreateScope();
-    await scope.ServiceProvider.SeedIdentityAsync();
-
-    var userRepo = scope.ServiceProvider.GetRequiredService<IUserRepository>();
-    var seededUser = await userRepo.FindByNormalizedEmailAsync(
-        IdentityNormalizer.NormalizeEmail(seedOptions.AdminEmail));
-    if (seededUser is not null)
+    var bootstrap = scope.ServiceProvider.GetRequiredService<IAccessBootstrap>();
+    if (await bootstrap.IsInitialPlatformAdminBootstrapAvailableAsync())
     {
-        var bootstrap = scope.ServiceProvider.GetRequiredService<IAccessBootstrap>();
-        await bootstrap.BootstrapInitialPlatformAdminAsync(seededUser.Id);
+        await scope.ServiceProvider.SeedIdentityAsync();
+
+        var userRepo = scope.ServiceProvider.GetRequiredService<IUserRepository>();
+        var seededUser = await userRepo.FindByNormalizedEmailAsync(
+            IdentityNormalizer.NormalizeEmail(seedOptions.AdminEmail));
+        if (seededUser is not null)
+            await bootstrap.BootstrapInitialPlatformAdminAsync(seededUser.Id);
     }
 }
 
@@ -236,14 +250,60 @@ app.UseSecurityHeaders();
 app.UseCors("Default");
 app.UseHttpsRedirection();
 app.UsePlatformExceptionHandler();
-// UseIdentity = UseAuthentication + UseAuthorization (rate-limiter moved to explicit call below).
-app.UseIdentity();
+// Authenticate first, log platform traffic, then authorize each route. Rate limiting stays explicit below.
+app.UseAuthentication();
+app.Use(async (context, next) =>
+{
+    if (!context.Request.Path.StartsWithSegments("/platform"))
+    {
+        await next();
+        return;
+    }
+    var started = System.Diagnostics.Stopwatch.GetTimestamp();
+    var platformAuth = await context.AuthenticateAsync("PlatformBearer");
+    if (platformAuth.Succeeded && platformAuth.Principal is not null)
+        context.User = platformAuth.Principal;
+    try { await next(); }
+    finally
+    {
+        var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Platform.SecurityAudit");
+        var actor = context.User.FindFirst("sub")?.Value ?? "anonymous";
+        var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        var sensitive = HttpMethods.IsPost(context.Request.Method) || HttpMethods.IsPut(context.Request.Method) ||
+            HttpMethods.IsPatch(context.Request.Method) || HttpMethods.IsDelete(context.Request.Method);
+        if (sensitive || context.Response.StatusCode >= 400)
+            logger.LogWarning("Platform request audit: actor={Actor} method={Method} path={Path} status={StatusCode} elapsedMs={ElapsedMs}",
+                actor, context.Request.Method, context.Request.Path, context.Response.StatusCode, elapsed);
+        else
+            logger.LogInformation("Platform request audit: actor={Actor} method={Method} path={Path} status={StatusCode} elapsedMs={ElapsedMs}",
+                actor, context.Request.Method, context.Request.Path, context.Response.StatusCode, elapsed);
+    }
+});
 // FIX M1: throttle BEFORE tenant resolution so a flood of requests is turned away before any
-// tenant or membership lookup runs. (The rate-limit policies no longer depend on ICurrentTenant.)
+// tenant or membership lookup runs; authentication has already populated the user/IP partitions.
 app.UseRateLimiter();
+app.UseAuthorization();
 app.UseTenant();
 // FIX H1: a no-op unless Access:Rls:Enabled is true. Must run after UseTenant so it sees the shop.
 app.UseRls();
+
+var platformHost = builder.Configuration["Platform:Host"]?.Trim();
+if (string.IsNullOrWhiteSpace(platformHost))
+{
+    app.Logger.LogWarning("Platform routes are disabled because Platform:Host is not configured.");
+}
+else
+{
+    var platform = app.MapGroup("/platform")
+        .WithTags("Platform")
+        .RequireHost(platformHost)
+        .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = "PlatformBearer" })
+        .RequireRateLimiting("platform.write");
+    platform.MapPlatformAccess("/access", "/platform/access");
+    platform.MapPlatformTenants("/tenants", "/platform/tenants");
+    platform.MapGroup("/users").UsePlatformScope().MapPlatformIdentityUsers("", "/platform/users");
+    platform.MapPlatformAuth("/auth");
+}
 
 app.MapIdentity();
 app.MapIdentityRegistration();

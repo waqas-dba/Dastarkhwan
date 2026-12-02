@@ -16,8 +16,28 @@ public static class IdentityEndpointExtensions
         var Identity = app.MapGroup(prefix).WithTags("Identity");
 
         MapAuth(Identity.MapGroup("/auth"));
-        MapUsers(Identity.MapGroup("/users"), $"{prefix}/users");
 
+        return app;
+    }
+
+    /// <summary>Maps privileged user administration under the host-restricted platform route group.</summary>
+    public static IEndpointRouteBuilder MapPlatformIdentityUsers(this IEndpointRouteBuilder app, string prefix = "/platform/users", string? locationPrefix = null)
+    {
+        prefix = NormalizePrefix(prefix);
+        MapUsers(app.MapGroup(prefix).WithTags("Platform.Identity.Users"), NormalizePrefix(locationPrefix ?? prefix));
+        return app;
+    }
+
+    public static IEndpointRouteBuilder MapPlatformAuth(this IEndpointRouteBuilder app, string prefix = "/platform/auth")
+    {
+        var auth = app.MapGroup(NormalizePrefix(prefix)).WithTags("Platform.Authentication");
+        var limited = auth.MapGroup("").RequireRateLimiting("platform.auth").AllowAnonymous();
+        limited.MapPost("/mfa/setup", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
+            (await service.BeginMfaEnrollmentAsync(request, ct)).ToHttpResult());
+        limited.MapPost("/mfa/confirm", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
+            (await service.ConfirmMfaEnrollmentAsync(request, ct)).ToHttpResult());
+        limited.MapPost("/login", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
+            (await service.LoginAsync(request, ct)).ToHttpResult());
         return app;
     }
 
@@ -73,8 +93,6 @@ public static class IdentityEndpointExtensions
     {
         // Every user-management route requires a signed-in user; the service enforces the specific
         // identity.* permission through the host's IIdentityAdminAuthorizer.
-        users.RequireAuthorization();
-
         users.MapGet("/", async (
                 string? search,
                 bool? isActive,
@@ -112,6 +130,10 @@ public static class IdentityEndpointExtensions
 
         users.MapDelete("/{id:guid}", async (Guid id, IUserService s, CancellationToken ct) =>
                 (await s.DeleteAsync(id, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
+
+        users.MapPost("/{id:guid}/mfa/reset", async (Guid id, IPlatformAuthService s, CancellationToken ct) =>
+                (await s.ResetMfaAsync(id, ct)).ToHttpResult())
             .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
     }
 

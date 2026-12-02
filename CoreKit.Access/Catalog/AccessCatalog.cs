@@ -2,7 +2,9 @@
 
 namespace CoreKit.Access.Catalog;
 
-public sealed record AccessPermissionDefinition(string Name, string Description);
+public sealed record AccessPermissionDefinition(
+    string Name, string Description, AccessPermissionScope Scope = AccessPermissionScope.Both,
+    bool PlatformAdministratorGrant = false);
 
 public sealed record AccessRoleTemplate(string Name, string? Description, IReadOnlyList<string> Permissions, string ScopeType = AccessScope.TenantType);
 
@@ -18,14 +20,18 @@ public sealed class AccessCatalogBuilder
 
     internal IReadOnlyList<AccessRoleTemplate> Templates => _templates;
 
-    public AccessCatalogBuilder Add(string name, string description)
+    public AccessCatalogBuilder Add(string name, string description,
+        AccessPermissionScope scope = AccessPermissionScope.Both, bool platformAdministratorGrant = false)
     {
         var normalized = (name ?? string.Empty).Trim().ToLowerInvariant();
         if (normalized.Length == 0 || normalized.Length > 100 || !PermissionPattern.IsMatch(normalized))
             throw new ArgumentException(
                 $"'{name}' is not a valid permission name. Use lower-case letters, digits and . _ - (for example 'sales.refund').",
                 nameof(name));
-        _permissions.TryAdd(normalized, new AccessPermissionDefinition(normalized, description ?? string.Empty));
+        if (!Enum.IsDefined(scope))
+            throw new ArgumentOutOfRangeException(nameof(scope));
+        _permissions.TryAdd(normalized, new AccessPermissionDefinition(
+            normalized, description ?? string.Empty, scope, platformAdministratorGrant));
         return this;
     }
 
@@ -69,13 +75,33 @@ public sealed class AccessCatalog
 
     public IReadOnlySet<string> Names => _names;
 
+    public IReadOnlySet<string> PlatformAdministratorPermissions => Permissions
+        .Where(p => p.PlatformAdministratorGrant).Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+
+    public IReadOnlySet<string> TenantPermissions => Permissions
+        .Where(p => p.Scope is AccessPermissionScope.TenantOnly or AccessPermissionScope.Both)
+        .Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+
+    public IReadOnlyList<AccessPermissionDefinition> ForScope(AccessScope scope)
+        => Permissions.Where(p => IsAllowedInScope(p.Name, scope)).ToList();
+
+    public bool IsAllowedInScope(string permission, AccessScope scope)
+    {
+        var definition = Permissions.FirstOrDefault(p => p.Name == permission);
+        if (definition is null) return false;
+        return scope.Type == AccessScope.TenantType
+            ? definition.Scope is AccessPermissionScope.TenantOnly or AccessPermissionScope.Both
+            : scope.Type == AccessScope.PlatformType
+                && definition.Scope is AccessPermissionScope.PlatformOnly or AccessPermissionScope.Both;
+    }
+
     public bool Contains(string permission) => _names.Contains(permission);
 
     internal static AccessCatalog Build(IEnumerable<AccessCatalogContribution> contributions)
     {
         var builder = new AccessCatalogBuilder();
         foreach (var permission in AccessPermissionNames.All)
-            builder.Add(permission.Name, permission.Description);
+            builder.Add(permission.Name, permission.Description, permission.Scope, permission.PlatformAdministratorGrant);
         foreach (var contribution in contributions)
             contribution.Configure(builder);
 
@@ -87,12 +113,17 @@ public sealed class AccessCatalog
                 throw new InvalidOperationException(
                     $"The role template '{template.Name}' uses the permission '{unknown}', which was never declared.");
 
-            if (string.Equals(template.ScopeType, AccessScope.TenantType, StringComparison.Ordinal))
+            foreach (var permissionName in template.Permissions)
             {
-                var platformOnly = template.Permissions.FirstOrDefault(AccessScopePolicy.IsPlatformOnly);
-                if (platformOnly is not null)
+                var permission = builder.Permissions.First(p => p.Name == permissionName);
+                if (string.Equals(template.ScopeType, AccessScope.TenantType, StringComparison.Ordinal)
+                    && permission.Scope == AccessPermissionScope.PlatformOnly)
                     throw new InvalidOperationException(
-                        $"The tenant role template '{template.Name}' uses the platform-only permission '{platformOnly}'.");
+                        $"The tenant role template '{template.Name}' uses the platform-only permission '{permissionName}'.");
+                if (string.Equals(template.ScopeType, AccessScope.PlatformType, StringComparison.Ordinal)
+                    && permission.Scope == AccessPermissionScope.TenantOnly)
+                    throw new InvalidOperationException(
+                        $"The platform role template '{template.Name}' uses the tenant-only permission '{permissionName}'.");
             }
         }
 

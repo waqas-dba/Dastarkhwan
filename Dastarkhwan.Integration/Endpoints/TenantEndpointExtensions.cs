@@ -43,6 +43,38 @@ public static class TenantEndpointExtensions
         return app;
     }
 
+    /// <summary>Maps tenant lifecycle administration at platform scope, on the platform host only.</summary>
+    public static IEndpointRouteBuilder MapPlatformTenants(this IEndpointRouteBuilder app, string prefix = "/platform/tenants", string? locationPrefix = null)
+    {
+        prefix = EndpointRoutes.NormalizePrefix(prefix);
+        var createdPath = EndpointRoutes.NormalizePrefix(locationPrefix ?? prefix);
+        var tenants = app.MapGroup(prefix).WithTags("Platform.Tenants");
+        tenants.MapGet("/", async (string? search, TenantStatus? status, int? page, int? pageSize, ITenantService s, CancellationToken ct) =>
+            (await s.ListAsync(new TenantListQuery { Search = search, Status = status, Page = page ?? 1, PageSize = pageSize ?? 20 }, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(TenantPermissionNames.Platform);
+        tenants.MapPost("/", async (CreateTenantRequest r, ITenantService s, CancellationToken ct) =>
+        {
+            var result = await s.CreateAsync(r, ct);
+            return result.IsSuccess ? Results.Created($"{createdPath}/{result.Value.Id}", result.Value) : result.ToHttpResult();
+        }).RequirePlatformScopePermission(TenantPermissionNames.Create).RequireRateLimiting(TenantWritePolicy);
+        tenants.MapPost("/{id:guid}/activate", async (Guid id, ITenantService s, CancellationToken ct) =>
+            (await s.ActivateAsync(id, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(TenantPermissionNames.ManageStatus).RequireRateLimiting(TenantWritePolicy);
+        tenants.MapPost("/{id:guid}/suspend", async (Guid id, ChangeTenantStatusRequest? r, ITenantService s, CancellationToken ct) =>
+            (await s.SuspendAsync(id, r ?? new ChangeTenantStatusRequest(), ct)).ToHttpResult())
+            .RequirePlatformScopePermission(TenantPermissionNames.ManageStatus).RequireRateLimiting(TenantWritePolicy);
+        tenants.MapPost("/{id:guid}/archive", async (Guid id, ChangeTenantStatusRequest? r, ITenantService s, CancellationToken ct) =>
+            (await s.ArchiveAsync(id, r ?? new ChangeTenantStatusRequest(), ct)).ToHttpResult())
+            .RequirePlatformScopePermission(TenantPermissionNames.ManageStatus).RequireRateLimiting(TenantWritePolicy);
+        tenants.MapPost("/{id:guid}/restore", async (Guid id, ITenantService s, CancellationToken ct) =>
+            (await s.RestoreAsync(id, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(TenantPermissionNames.ManageStatus).RequireRateLimiting(TenantWritePolicy);
+        tenants.MapDelete("/{id:guid}", async (Guid id, ITenantService s, CancellationToken ct) =>
+            (await s.DeleteAsync(id, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(TenantPermissionNames.Delete).RequireRateLimiting(TenantWritePolicy);
+        return app;
+    }
+
     public static IServiceCollection AddTenantRateLimiting(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddRateLimiter(limiter =>
@@ -76,17 +108,6 @@ public static class TenantEndpointExtensions
 
     private static void MapTenantRoutes(RouteGroupBuilder tenants, string basePath)
     {
-        tenants.MapGet("/", async (
-                string? search, TenantStatus? status, int? page, int? pageSize, ITenantService s, CancellationToken ct) =>
-            (await s.ListAsync(new TenantListQuery
-            {
-                Search = search,
-                Status = status,
-                Page = page ?? 1,
-                PageSize = pageSize ?? 20
-            }, ct)).ToHttpResult())
-            .RequireAccessPermission(TenantPermissionNames.Platform);
-
         // The tenant of the current request. Any signed-in member may read it.
         tenants.MapGet("/current", async (ITenantService s, CancellationToken ct) =>
                 (await s.GetCurrentAsync(ct)).ToHttpResult())
@@ -120,46 +141,12 @@ public static class TenantEndpointExtensions
             .ScopeToRouteTenant("id")
             .RequireAccessPermission(TenantPermissionNames.Read);
 
-        tenants.MapPost("/", async (CreateTenantRequest r, ITenantService s, CancellationToken ct) =>
-        {
-            var result = await s.CreateAsync(r, ct);
-
-            return result.IsSuccess
-                ? Results.Created($"{basePath}/{result.Value.Id}", result.Value)
-                : result.ToHttpResult();
-        }).RequireAccessPermission(TenantPermissionNames.Create)
-          .RequireRateLimiting(TenantWritePolicy);
-
         tenants.MapPut("/{id:guid}", async (Guid id, UpdateTenantRequest r, ITenantService s, CancellationToken ct) =>
                 (await s.UpdateAsync(id, r, ct)).ToHttpResult())
             .ScopeToRouteTenant("id")
             .RequireAccessPermission(TenantPermissionNames.Update)
             .RequireRateLimiting(TenantWritePolicy);
 
-        tenants.MapPost("/{id:guid}/activate", async (Guid id, ITenantService s, CancellationToken ct) =>
-                (await s.ActivateAsync(id, ct)).ToHttpResult())
-            .RequireAccessPermission(TenantPermissionNames.ManageStatus)
-            .RequireRateLimiting(TenantWritePolicy);
-
-        tenants.MapPost("/{id:guid}/suspend", async (Guid id, ChangeTenantStatusRequest? r, ITenantService s, CancellationToken ct) =>
-                (await s.SuspendAsync(id, r ?? new ChangeTenantStatusRequest(), ct)).ToHttpResult())
-            .RequireAccessPermission(TenantPermissionNames.ManageStatus)
-            .RequireRateLimiting(TenantWritePolicy);
-
-        tenants.MapPost("/{id:guid}/archive", async (Guid id, ChangeTenantStatusRequest? r, ITenantService s, CancellationToken ct) =>
-                (await s.ArchiveAsync(id, r ?? new ChangeTenantStatusRequest(), ct)).ToHttpResult())
-            .RequireAccessPermission(TenantPermissionNames.ManageStatus)
-            .RequireRateLimiting(TenantWritePolicy);
-
-        tenants.MapPost("/{id:guid}/restore", async (Guid id, ITenantService s, CancellationToken ct) =>
-                (await s.RestoreAsync(id, ct)).ToHttpResult())
-            .RequireAccessPermission(TenantPermissionNames.ManageStatus)
-            .RequireRateLimiting(TenantWritePolicy);
-
-        tenants.MapDelete("/{id:guid}", async (Guid id, ITenantService s, CancellationToken ct) =>
-                (await s.DeleteAsync(id, ct)).ToHttpResult())
-            .RequireAccessPermission(TenantPermissionNames.Delete)
-            .RequireRateLimiting(TenantWritePolicy);
     }
 
     private static void MapSettingRoutes(RouteGroupBuilder settings)

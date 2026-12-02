@@ -82,6 +82,10 @@ public static class ServiceCollectionExtensions
             .Validate(
                 o => !string.IsNullOrWhiteSpace(o.Issuer) && !string.IsNullOrWhiteSpace(o.Audience),
                 "Identity:Jwt:Issuer and Identity:Jwt:Audience must be set.")
+            .Validate(o => !string.IsNullOrWhiteSpace(o.PlatformAudience) && o.PlatformAudience != o.Audience,
+                "Identity:Jwt:PlatformAudience must be set and differ from the public audience.")
+            .Validate(o => o.PlatformAccessTokenMinutes is >= 1 and <= 30,
+                "Identity:Jwt:PlatformAccessTokenMinutes must be 1 to 30.")
             .Validate(o => o.AccessTokenMinutes is >= 1 and <= 120, "Identity:Jwt:AccessTokenMinutes must be 1 to 120.")
             .Validate(o => o.RefreshTokenDays is >= 1 and <= 365, "Identity:Jwt:RefreshTokenDays must be 1 to 365.")
             .Validate(o => o.RefreshTokenAbsoluteDays >= 0, "Identity:Jwt:RefreshTokenAbsoluteDays must be 0 or greater.")
@@ -218,80 +222,20 @@ public static class ServiceCollectionExtensions
         services.AddIdentityOutbox(configuration);
 
         services.AddScoped<IEmailVerificationService, EmailVerificationService>();
+        services.AddScoped<IPlatformAuthService, PlatformAuthService>();
 
         services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-            .AddJwtBearer();
+            .AddJwtBearer()
+            .AddJwtBearer("PlatformBearer");
 
         // Read the settings lazily, so they come from the same validated options the token service uses.
         services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
             .Configure<IOptions<JwtOptions>>((bearer, jwtOptions) =>
-            {
-                var jwt = jwtOptions.Value;
+                ConfigureJwtBearer(bearer, jwtOptions.Value, jwtOptions.Value.Audience));
 
-                bearer.MapInboundClaims = false; // keep claim names exactly as issued: "sub", "role", "permission"
-
-                bearer.TokenValidationParameters = new TokenValidationParameters
-                {
-                    ValidateIssuer = true,
-                    ValidIssuer = jwt.Issuer,
-                    ValidateAudience = true,
-                    ValidAudience = jwt.Audience,
-                    ValidateIssuerSigningKey = true,
-                    IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.SigningKey)),
-                    ValidateLifetime = true,
-                    ClockSkew = TimeSpan.FromSeconds(30),
-                    NameClaimType = "name",
-                    RoleClaimType = "role"
-                };
-
-                // Validate SecurityVersion: reject tokens whose secver claim doesn't match the user's current version.
-                // Uses IMemoryCache to avoid per-request DB queries. Cache TTL is short (30s) because
-                // SecurityVersion changes invalidate all tokens immediately via the token family mechanism.
-                bearer.Events = new JwtBearerEvents
-                {
-                    OnTokenValidated = async context =>
-                    {
-                        var secVerClaim = context.Principal?.FindFirst("secver");
-                        if (secVerClaim is null || !int.TryParse(secVerClaim.Value, out var tokenSecVer))
-                        {
-                            context.Fail("Missing or invalid SecurityVersion claim.");
-                            return;
-                        }
-
-                        var subClaim = context.Principal?.FindFirst(JwtRegisteredClaimNames.Sub);
-                        if (subClaim is null || !Guid.TryParse(subClaim.Value, out var userId))
-                        {
-                            context.Fail("Missing or invalid subject claim.");
-                            return;
-                        }
-
-                        var cache = context.HttpContext.RequestServices.GetRequiredService<IMemoryCache>();
-                        var cacheKey = SecurityVersionCacheKeys.For(userId);
-                        var cacheSeconds = jwtOptions.Value.SecurityVersionCacheSeconds;
-
-                        if (cacheSeconds <= 0 || !cache.TryGetValue<int>(cacheKey, out var currentSecVer))
-                        {
-                            var userRepository = context.HttpContext.RequestServices.GetRequiredService<IUserRepository>();
-                            var user = await userRepository.FindByIdAsync(userId, context.HttpContext.RequestAborted);
-
-                            if (user is null || !user.IsActive)
-                            {
-                                context.Fail("User not found or inactive.");
-                                return;
-                            }
-
-                            currentSecVer = user.SecurityVersion;
-                            if (cacheSeconds > 0)
-                                cache.Set(cacheKey, currentSecVer, TimeSpan.FromSeconds(cacheSeconds));
-                        }
-
-                        if (currentSecVer != tokenSecVer)
-                        {
-                            context.Fail("Token SecurityVersion does not match current user SecurityVersion.");
-                        }
-                    }
-                };
-            });
+        services.AddOptions<JwtBearerOptions>("PlatformBearer")
+            .Configure<IOptions<JwtOptions>>((bearer, jwtOptions) =>
+                ConfigureJwtBearer(bearer, jwtOptions.Value, jwtOptions.Value.PlatformAudience));
 
         services.AddAuthorization();
 
@@ -340,6 +284,61 @@ public static class ServiceCollectionExtensions
         });
 
         return services;
+    }
+
+    private static void ConfigureJwtBearer(JwtBearerOptions bearer, JwtOptions jwt, string audience)
+    {
+        bearer.MapInboundClaims = false;
+        bearer.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = jwt.Issuer,
+            ValidateAudience = true,
+            ValidAudience = audience,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.SigningKey)),
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.FromSeconds(30),
+            NameClaimType = "name",
+            RoleClaimType = "role"
+        };
+        bearer.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async context =>
+            {
+                var secVerClaim = context.Principal?.FindFirst("secver");
+                if (secVerClaim is null || !int.TryParse(secVerClaim.Value, out var tokenSecVer))
+                {
+                    context.Fail("Missing or invalid SecurityVersion claim.");
+                    return;
+                }
+                var subClaim = context.Principal?.FindFirst(JwtRegisteredClaimNames.Sub);
+                if (subClaim is null || !Guid.TryParse(subClaim.Value, out var userId))
+                {
+                    context.Fail("Missing or invalid subject claim.");
+                    return;
+                }
+
+                var cache = context.HttpContext.RequestServices.GetRequiredService<IMemoryCache>();
+                var cacheKey = SecurityVersionCacheKeys.For(userId);
+                var cacheSeconds = jwt.SecurityVersionCacheSeconds;
+                if (cacheSeconds <= 0 || !cache.TryGetValue<int>(cacheKey, out var currentSecVer))
+                {
+                    var userRepository = context.HttpContext.RequestServices.GetRequiredService<IUserRepository>();
+                    var user = await userRepository.FindByIdAsync(userId, context.HttpContext.RequestAborted);
+                    if (user is null || !user.IsActive)
+                    {
+                        context.Fail("User not found or inactive.");
+                        return;
+                    }
+                    currentSecVer = user.SecurityVersion;
+                    if (cacheSeconds > 0)
+                        cache.Set(cacheKey, currentSecVer, TimeSpan.FromSeconds(cacheSeconds));
+                }
+                if (currentSecVer != tokenSecVer)
+                    context.Fail("Token SecurityVersion does not match current user SecurityVersion.");
+            }
+        };
     }
 }
 

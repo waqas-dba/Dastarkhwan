@@ -43,8 +43,8 @@ internal static class AccessValidation
 
             if (!catalog.Contains(permission))
                 return AccessErrors.Validation($"The permission '{permission}' does not exist.");
-            if (scope is { Type: AccessScope.TenantType } && AccessScopePolicy.IsPlatformOnly(permission))
-                return AccessErrors.Validation($"The permission '{permission}' can only be granted at platform level.");
+            if (scope is { } resolvedScope && !catalog.IsAllowedInScope(permission, resolvedScope))
+                return AccessErrors.Validation($"The permission '{permission}' is not available in this scope.");
 
             if (seen.Add(permission))
                 cleaned.Add(permission);

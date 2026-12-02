@@ -37,6 +37,20 @@ public sealed class ClaimsAccessScopeContextTests
     }
 
     [Fact]
+    public void ExplicitPlatformEndpointScopeOverridesAnOwnersResolvedTenant()
+    {
+        var http = new DefaultHttpContext
+        {
+            User = new System.Security.Claims.ClaimsPrincipal(
+                new System.Security.Claims.ClaimsIdentity(new[] { new System.Security.Claims.Claim("sub", Guid.NewGuid().ToString()) }, "platform-test"))
+        };
+        http.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
+        http.Items[AccessScopeContextItemKeys.PlatformScope] = true;
+
+        Assert.Equal(AccessScope.ForPlatform(AccessScope.PlatformId), Create(http).Current);
+    }
+
+    [Fact]
     public void Current_ReturnsNull_WhenItemIsEmptyGuid()
     {
         var http = new DefaultHttpContext();

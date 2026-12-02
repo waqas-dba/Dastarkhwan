@@ -18,6 +18,13 @@ public static class AccessEndpointExtensions
     {
         var basePath = EndpointRoutes.NormalizePrefix(prefix);
         var access = app.MapGroup(basePath).WithTags("Access").RequireAuthorization();
+        access.AddEndpointFilter(async (context, next) =>
+        {
+            var scope = context.HttpContext.RequestServices.GetRequiredService<IAccessScopeContext>().Current;
+            if (scope is not { Type: AccessScope.TenantType })
+                return AccessErrors.ScopeRequired.ToHttpResult();
+            return await next(context);
+        });
 
         // What the signed-in user may do right now in this scope.
         access.MapGet("/me", async (IAccessService s, CancellationToken ct) =>
@@ -66,32 +73,62 @@ public static class AccessEndpointExtensions
         access.MapGet("/audit", async (int? page, int? pageSize, IAccessAuditLog s, CancellationToken ct) =>
             (await s.ListAsync(page ?? 1, pageSize ?? 50, ct)).ToHttpResult());
 
-        // Platform membership management (fixed platform scope, never ambient tenant scope)
-        var platform = access.MapGroup("/platform/members").WithTags("Access.Platform.Members");
+        return app;
+    }
 
-        platform.MapPost("", async (AddPlatformMemberRequest req, IPlatformMembershipService s, CancellationToken ct) =>
+    /// <summary>Maps platform role and membership administration. Call only from the platform host group.</summary>
+    public static IEndpointRouteBuilder MapPlatformAccess(this IEndpointRouteBuilder app, string prefix = "/platform/access", string? locationPrefix = null)
+    {
+        var basePath = EndpointRoutes.NormalizePrefix(prefix);
+        var createdPath = EndpointRoutes.NormalizePrefix(locationPrefix ?? prefix);
+        var platform = app.MapGroup(basePath).WithTags("Platform.Access");
+
+        platform.MapGet("/permissions", async (IAccessRoleService s, CancellationToken ct) =>
+            (await s.ListPermissionsAsync(ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.RolesRead);
+        platform.MapGet("/roles", async (IAccessRoleService s, CancellationToken ct) =>
+            (await s.ListAsync(ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.RolesRead);
+        platform.MapGet("/roles/{id:guid}", async (Guid id, IAccessRoleService s, CancellationToken ct) =>
+            (await s.GetAsync(id, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.RolesRead);
+        platform.MapPost("/roles", async (CreateAccessRoleRequest r, IAccessRoleService s, CancellationToken ct) =>
+        {
+            var result = await s.CreateAsync(r, ct);
+            return result.IsSuccess ? Results.Created($"{createdPath}/roles/{result.Value.Id}", result.Value) : result.ToHttpResult();
+        }).RequirePlatformScopePermission(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
+        platform.MapPut("/roles/{id:guid}", async (Guid id, UpdateAccessRoleRequest r, IAccessRoleService s, CancellationToken ct) =>
+            (await s.UpdateAsync(id, r, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
+        platform.MapPut("/roles/{id:guid}/permissions", async (Guid id, SetAccessRolePermissionsRequest r, IAccessRoleService s, CancellationToken ct) =>
+            (await s.SetPermissionsAsync(id, r, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
+        platform.MapDelete("/roles/{id:guid}", async (Guid id, IAccessRoleService s, CancellationToken ct) =>
+            (await s.DeleteAsync(id, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
+        platform.MapGet("/users/{userId:guid}/roles", async (Guid userId, IAccessAssignmentService s, CancellationToken ct) =>
+            (await s.GetRolesAsync(userId, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.AssignmentsRead);
+        platform.MapPut("/users/{userId:guid}/roles", async (Guid userId, SetAccessUserRolesRequest r, IAccessAssignmentService s, CancellationToken ct) =>
+            (await s.SetRolesAsync(userId, r, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.AssignmentsManage).RequireRateLimiting(AccessWritePolicy);
+        platform.MapGet("/audit", async (int? page, int? pageSize, IAccessAuditLog s, CancellationToken ct) =>
+            (await s.ListAsync(page ?? 1, pageSize ?? 50, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.AuditRead);
+        var members = platform.MapGroup("/members").WithTags("Platform.Access.Members");
+        members.MapPost("", async (AddPlatformMemberRequest req, IPlatformMembershipService s, CancellationToken ct) =>
         {
             var result = await s.AddMemberAsync(req.UserId, ct);
-            return result.IsSuccess
-                ? Results.Created($"{basePath}/platform/members/{req.UserId}", result)
-                : result.ToHttpResult();
-        }).RequireRateLimiting(AccessWritePolicy);
-
-        platform.MapGet("/{userId:guid}", async (
-            Guid userId, IPlatformMembershipService s, IAccessCurrentUser me, IPermissionChecker perms, CancellationToken ct) =>
+            return result.IsSuccess ? Results.Created($"{basePath}/members/{req.UserId}", result) : result.ToHttpResult();
+        }).RequirePlatformScopePermission(AccessPermissionNames.PlatformMembersManage).RequireRateLimiting(AccessWritePolicy);
+        members.MapGet("/{userId:guid}", async (Guid userId, IPlatformMembershipService s, CancellationToken ct) =>
         {
-            if (!me.IsAuthenticated || (me.UserId != userId && !await perms.HasPlatformPermissionAsync(AccessPermissionNames.AssignmentsRead, ct)))
-                return AccessErrors.Denied.ToHttpResult();
             var isMember = await s.IsMemberAsync(userId, ct);
             return isMember ? Results.Ok(new { userId, isMember = true }) : Results.NotFound(new { userId, isMember = false });
-        });
-
-        platform.MapDelete("/{userId:guid}", async (Guid userId, IPlatformMembershipService s, CancellationToken ct) =>
-        {
-            var result = await s.RevokeMemberAsync(userId, ct);
-            return result.IsSuccess ? Results.Ok(result) : result.ToHttpResult();
-        }).RequireRateLimiting(AccessWritePolicy);
-
+        }).RequirePlatformScopePermission(AccessPermissionNames.AssignmentsRead);
+        members.MapDelete("/{userId:guid}", async (Guid userId, IPlatformMembershipService s, CancellationToken ct) =>
+            (await s.RevokeMemberAsync(userId, ct)).ToHttpResult())
+            .RequirePlatformScopePermission(AccessPermissionNames.PlatformMembersManage).RequireRateLimiting(AccessWritePolicy);
         return app;
     }
 

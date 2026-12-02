@@ -46,6 +46,9 @@ public sealed class User
     /// implemented task: existing access tokens stay valid until expiry.
     /// </summary>
     public int SecurityVersion { get; set; }
+    /// <summary>AES-GCM encrypted TOTP seed for platform-only login; the plaintext seed is never persisted.</summary>
+    public string? PlatformTotpSecret { get; set; }
+    public bool PlatformTotpEnabled { get; set; }
 
     public ICollection<RefreshToken> RefreshTokens { get; set; } = new List<RefreshToken>();
 }

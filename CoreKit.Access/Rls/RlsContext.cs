@@ -27,7 +27,9 @@ public sealed class RlsContext
                     ? id
                     : (Guid?)null;
 
-            return state with { TenantId = tenantId };
+            var platformScope = request.Items.TryGetValue(AccessScopeContextItemKeys.PlatformScope, out var platformValue)
+                && platformValue is true;
+            return state with { TenantId = tenantId, IsPlatformAdmin = state.IsPlatformAdmin || platformScope };
         }
     }
 

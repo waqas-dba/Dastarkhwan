@@ -60,6 +60,26 @@ public sealed class AccessBackgroundContextTests : IDisposable
 
     private IAccessBackgroundExecutor Executor => _provider.GetRequiredService<IAccessBackgroundExecutor>();
 
+    private void GrantPlatformPermission(Guid userId, string permission)
+    {
+        using var scope = _provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AccessDbContext>();
+        var role = new AccessRole
+        {
+            Id = Guid.NewGuid(), ScopeType = AccessScope.PlatformType, ScopeId = AccessScope.PlatformId,
+            Name = "Background support", NormalizedName = "BACKGROUND SUPPORT", CreatedAt = _time.GetUtcNow().UtcDateTime,
+            ConcurrencyStamp = Guid.NewGuid()
+        };
+        role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
+        db.Roles.Add(role);
+        db.Assignments.Add(new AccessAssignment
+        {
+            RoleId = role.Id, UserId = userId, ScopeType = role.ScopeType, ScopeId = role.ScopeId,
+            MembershipGeneration = 1, AssignedAt = _time.GetUtcNow().UtcDateTime
+        });
+        db.SaveChanges();
+    }
+
     /// <summary>Issues a grant the way a workflow does: inside an authenticated, tenant-validated request.</summary>
     private async Task<AccessResult<AccessBackgroundGrantToken>> IssueAsHttp(
         Guid tenant, Guid user, string permission = Permission, TimeSpan? lifetime = null, bool authenticated = true)
@@ -148,6 +168,7 @@ public sealed class AccessBackgroundContextTests : IDisposable
     {
         var user = Guid.NewGuid();
         _members.AllowPlatform(AccessScope.PlatformId, user);
+        GrantPlatformPermission(user, Permission);
         var grant = (await IssuePlatformAsHttp(user)).Value;
 
         AccessScope? scopeSeen = null;
@@ -541,7 +562,7 @@ public sealed class AccessBackgroundContextTests : IDisposable
             if (scope.Type == AccessScope.PlatformType)
             {
                 var platformMember = scope.Id == AccessScope.PlatformId && _platformMembers.ContainsKey((scope.Id, userId));
-                return Task.FromResult<AccessMember?>(platformMember ? new AccessMember(true, 1) : null);
+                return Task.FromResult<AccessMember?>(platformMember ? new AccessMember(false, 1) : null);
             }
 
             var allowed = scope.Type == AccessScope.TenantType

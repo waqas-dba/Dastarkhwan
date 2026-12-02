@@ -161,6 +161,22 @@ Use this log for decisions affecting product behavior, security, data, compatibi
 **Consequences:** Product, security, data, compatibility, migration, and operational trade-offs.  
 **Review trigger:** Evidence that would justify reconsideration.
 
+## D-022 — Isolated platform host, audience and MFA
+**Status:** Accepted; implementation under review
+**Date:** 2026-12-02
+**Decision:** Platform administration uses a separately configured host (`Platform:Host`), a distinct JWT audience (`Identity:Jwt:PlatformAudience`), and password plus TOTP MFA. Platform routes are grouped under `/platform`; they are host-restricted and accept only `PlatformBearer` tokens. Public signup and ordinary login do not grant platform membership or emit the platform-admin claim.
+**Context:** A tenant claim or role named `Administrator` must not determine whether a caller can administer the platform. A platform token must not authorize merchant/public routes, and platform routes must not appear on merchant/public hosts.
+**Consequences:**
+- Configure `Platform:Host` per deployment; when it is empty, the host does not map platform routes.
+- Configure the public and platform audiences as different values. Platform access tokens last 10 minutes by default and have no refresh token.
+- First platform sign-in enrolls a TOTP authenticator at `/platform/auth/mfa/setup`, confirms it at `/platform/auth/mfa/confirm`, then uses `/platform/auth/login` for later sessions.
+- TOTP seeds are AES-GCM encrypted in Identity storage. The encryption key is derived with a purpose label from the JWT signing key; rotating that signing key requires platform MFA re-enrollment.
+- A different platform administrator with `identity.users.update` may reset another member's MFA through `POST /platform/users/{id}/mfa/reset`; the target must enroll again. Self-reset is denied. Recovery for the last platform administrator still requires a separately reviewed owner procedure before production use.
+- Platform requests are rate-limited separately and logged through `Platform.SecurityAudit`; external alert delivery depends on the deployment's configured logging sink.
+- Identity seeding is gated by the absence of any platform membership row, including revoked rows, so a seed account cannot be silently recreated after initial bootstrap. The owner must still turn off the seed setting after bootstrap.
+- Identity migration `AddPlatformTotp` adds the encrypted TOTP seed and enable flag. It is generated and model-checked, but has not been applied to a database in this task.
+**Review trigger:** Independent security review, evidence of a safer key lifecycle or recovery design, or deployment requirements that need multiple admin hosts.
+
 **Cross-reference — D-03 & D-18:**
 - **D-03 (JWT revocation / `SecurityVersion` validation):** Implemented. `CoreKit.Identity/Services/TokenService.cs` issues the `secver` claim in access tokens, and `CoreKit.Identity/Extensions/ServiceCollectionExtensions.cs` validates `secver` against the user's current `SecurityVersion` on every JWT (30s `IMemoryCache`). Stolen access tokens are invalidated within the cache TTL once `SecurityVersion` changes (credential change/deactivation). Logout revokes the refresh-token family only; whether immediate access-token blocklisting on logout (beyond `secver`/expiry) is required remains an Owner policy choice.
-- **D-18 (Rate limiting on tenant and access write endpoints):** Implemented on both write groups. `CoreKit.Access/Endpoints/AccessEndpointExtensions.cs` enforces `AccessWritePolicy` (`20/min` per partition) and `Dastarkhwan.Integration/Endpoints/TenantEndpointExtensions.cs` enforces `TenantWritePolicy` (`Tenant:RateLimit`), partitioned by authenticated `user:{userId}` (or `ip:{remoteIp}` when anonymous), evaluated in `UseRateLimiter()` after `UseIdentity()` and before `UseTenant()`.
+- **D-18 (Rate limiting on tenant and access write endpoints):** Implemented on both write groups. `CoreKit.Access/Endpoints/AccessEndpointExtensions.cs` enforces `AccessWritePolicy` (`20/min` per partition) and `Dastarkhwan.Integration/Endpoints/TenantEndpointExtensions.cs` enforces `TenantWritePolicy` (`Tenant:RateLimit`), partitioned by authenticated `user:{userId}` (or `ip:{remoteIp}` when anonymous), evaluated in `UseRateLimiter()` after authentication and before authorization/tenant resolution. The Web host adds separate platform authentication and write policies.

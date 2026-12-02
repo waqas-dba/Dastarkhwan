@@ -320,6 +320,24 @@ dotnet user-secrets remove "ConnectionStrings:Default"
 
 ---
 
+## Platform administration setup
+
+Platform administration is available only on the host configured in `Platform:Host`. Set a deployment-specific value such as `Platform__Host=admin.example.com`; leave it empty to keep platform routes disabled. The public and platform JWT audiences must differ. The platform login returns a 10-minute access token without a refresh token.
+
+On the configured admin host, enroll the first platform member's authenticator:
+
+1. `POST /platform/auth/mfa/setup` with `{"email":"admin@example.com","password":"…"}` returns an `enrollmentUri`. Add it to an authenticator app.
+2. `POST /platform/auth/mfa/confirm` with the email, password, and current six-digit `code` enables MFA and returns a platform access token.
+3. Later, `POST /platform/auth/login` with the same credentials and current code returns a new platform access token.
+4. Send that token as `Authorization: Bearer <token>` to routes such as `/platform/access/roles`, `/platform/tenants`, and `/platform/users`.
+5. A different platform administrator with `identity.users.update` can reset a member's MFA using `POST /platform/users/{id}/mfa/reset`. The target must enroll again. Self-reset is denied; last-administrator recovery requires a separately reviewed owner procedure.
+
+Ordinary `/identity/auth/login` tokens use the public audience and are rejected by `/platform/*`; platform tokens are rejected by ordinary Identity/Tenant/Access routes. Platform routes are matched only for the configured host. Add the admin UI's origin to `Cors:AllowedOrigins` if a browser client calls the API. The deployment's log sink should alert on `Warning` events from `Platform.SecurityAudit`; request bodies and credentials are not logged. Confirm the last-administrator recovery procedure before enabling platform administration in production.
+
+Identity migration `AddPlatformTotp` must be applied through the normal deployment migration process before starting a database with this version. This task generated and model-checked the migration but did not apply it to any database.
+
+---
+
 ## Security Notes — The "Why" Behind Each Rule
 
 | Rule | Why? |

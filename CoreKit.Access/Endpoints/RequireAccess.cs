@@ -1,5 +1,6 @@
 ﻿using CoreKit.Access.Abstractions;
 using CoreKit.Access.Contracts;
+using CoreKit.Access.Models;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace CoreKit.Access.Endpoints;
@@ -26,6 +27,67 @@ public static class AccessEndpointFilterExtensions
 
             return filter.InvokeAsync(context, next);
         });
+
+    /// <summary>Authorizes against the fixed platform scope, even when the caller owns a tenant.</summary>
+    public static TBuilder RequirePlatformScopePermission<TBuilder>(this TBuilder builder, string permission)
+        where TBuilder : IEndpointConventionBuilder
+        => builder.AddEndpointFilterFactory((factoryContext, next) => context =>
+        {
+            var filter = ActivatorUtilities.CreateInstance<RequirePlatformScopePermissionFilter>(
+                context.HttpContext.RequestServices, permission);
+            return filter.InvokeAsync(context, next);
+        });
+
+    /// <summary>
+    /// Establishes fixed platform scope for an endpoint whose service performs its own platform
+    /// permission check. Use only inside a host-restricted, PlatformBearer-protected route group.
+    /// </summary>
+    public static TBuilder UsePlatformScope<TBuilder>(this TBuilder builder)
+        where TBuilder : IEndpointConventionBuilder
+        => builder.AddEndpointFilter(async (context, next) =>
+        {
+            var items = context.HttpContext.Items;
+            var hadPrevious = items.TryGetValue(AccessScopeContextItemKeys.PlatformScope, out var previous);
+            items[AccessScopeContextItemKeys.PlatformScope] = true;
+            try { return await next(context); }
+            finally
+            {
+                if (hadPrevious) items[AccessScopeContextItemKeys.PlatformScope] = previous;
+                else items.Remove(AccessScopeContextItemKeys.PlatformScope);
+            }
+        });
+}
+
+/// <summary>Checks platform authority explicitly and establishes platform scope for the endpoint call.</summary>
+internal sealed class RequirePlatformScopePermissionFilter : IEndpointFilter
+{
+    private readonly string _permission;
+    private readonly AccessGuard _guard;
+
+    public RequirePlatformScopePermissionFilter(string permission, AccessGuard guard)
+    {
+        _permission = permission;
+        _guard = guard;
+    }
+
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var items = context.HttpContext.Items;
+        var hadPrevious = items.TryGetValue(AccessScopeContextItemKeys.PlatformScope, out var previous);
+        items[AccessScopeContextItemKeys.PlatformScope] = true;
+        try
+        {
+            var result = await _guard.RequirePlatformScopePermissionAsync(_permission, context.HttpContext.RequestAborted);
+            if (result.IsFailure)
+                return result.Error!.ToHttpResult();
+            return await next(context);
+        }
+        finally
+        {
+            if (hadPrevious) items[AccessScopeContextItemKeys.PlatformScope] = previous;
+            else items.Remove(AccessScopeContextItemKeys.PlatformScope);
+        }
+    }
 }
 
 /// <summary>

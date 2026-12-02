@@ -2,12 +2,15 @@ namespace CoreKit.Access.Contracts;
 
 /// <summary>What a person may do in a scope, resolved from membership and roles.</summary>
 public sealed record EffectiveAccess(
-    bool IsMember, bool IsOwner, IReadOnlySet<string> Permissions, IReadOnlyList<string> Roles)
+    bool IsMember, bool IsOwner, IReadOnlySet<string> Permissions, IReadOnlyList<string> Roles,
+    IReadOnlySet<string>? OwnerPermissions = null)
 {
     public static EffectiveAccess None { get; } =
         new(false, false, new HashSet<string>(StringComparer.Ordinal), Array.Empty<string>());
 
-    public bool Has(string permission) => IsMember && ((IsOwner && !AccessScopePolicy.IsPlatformOnly(permission)) || Permissions.Contains(permission));
+    public bool Has(string permission) => IsMember &&
+        (Permissions.Contains(permission)
+         || (IsOwner && (OwnerPermissions?.Contains(permission) ?? !AccessScopePolicy.IsPlatformOnly(permission))));
 }
 
 /// <summary>Role DTO returned by Access queries.</summary>

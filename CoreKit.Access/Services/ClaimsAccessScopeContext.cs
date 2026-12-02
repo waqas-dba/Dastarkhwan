@@ -24,6 +24,13 @@ public sealed class ClaimsAccessScopeContext : IAccessScopeContext
             // and set the tenant in HttpContext.Items, we operate in the tenant scope.
             var items = _accessor.HttpContext?.Items;
             if (items is not null &&
+                items.TryGetValue(AccessScopeContextItemKeys.PlatformScope, out var platformValue) &&
+                platformValue is true)
+            {
+                return AccessScope.ForPlatform(AccessScope.PlatformId);
+            }
+
+            if (items is not null &&
                 items.TryGetValue(AccessScopeContextItemKeys.TenantId, out var value) &&
                 value is Guid id && id != Guid.Empty)
             {

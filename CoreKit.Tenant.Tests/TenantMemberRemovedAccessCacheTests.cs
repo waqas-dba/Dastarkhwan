@@ -54,6 +54,7 @@ public sealed class TenantMemberRemovedAccessCacheTests : IDisposable
         services.AddLogging();
         services.AddTenant(config, options => options.UseSqlite(_tenantConnection));
         services.AddAccess(config, options => options.UseSqlite(_accessConnection));
+        services.AddAccessPermissions(p => p.Add("sales.create", "Test sale permission", AccessPermissionScope.TenantOnly));
         services.AddDastarkhwanIntegration();
 
         // Override the permission checker for tests to grant all permissions to the test user

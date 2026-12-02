@@ -55,6 +55,7 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         services.AddProblemDetails();
         services.AddTenant(config, options => options.UseSqlite(_tenantConnection));
         services.AddAccess(config, options => options.UseSqlite(_accessConnection));
+        services.AddAccessPermissions(p => p.Add("sales.create", "Test sale permission", AccessPermissionScope.TenantOnly));
         services.AddDastarkhwanIntegration();
 
         _provider = services.BuildServiceProvider(validateScopes: true);

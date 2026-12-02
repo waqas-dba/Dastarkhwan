@@ -14,11 +14,11 @@ public static class AccessPermissionNames
 
     public static IReadOnlyList<AccessPermissionDefinition> All { get; } = new List<AccessPermissionDefinition>
     {
-        new(RolesRead, "View roles and the permission list"),
-        new(RolesManage, "Create, change and delete roles"),
-        new(AssignmentsRead, "View which roles a person holds"),
-        new(AssignmentsManage, "Give and remove roles"),
-        new(AuditRead, "View the history of role and permission changes"),
-        new(PlatformMembersManage, "Add or remove platform members")
+        new(RolesRead, "View roles and the permission list", AccessPermissionScope.Both, true),
+        new(RolesManage, "Create, change and delete roles", AccessPermissionScope.Both, true),
+        new(AssignmentsRead, "View which roles a person holds", AccessPermissionScope.Both, true),
+        new(AssignmentsManage, "Give and remove roles", AccessPermissionScope.Both, true),
+        new(AuditRead, "View the history of role and permission changes", AccessPermissionScope.Both, true),
+        new(PlatformMembersManage, "Add or remove platform members", AccessPermissionScope.PlatformOnly, true)
     };
 }

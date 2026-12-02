@@ -93,7 +93,7 @@ D-019's Option B outbox/projection runtime machinery (event consumer, snapshot i
 - Registers outbox transports and hosted loops: `IdentityOutboxTransport` (`IIdentityOutboxTransport`) and `TenantOutboxTransport` (`ITenantOutboxTransport`) plus `AddTenantOutboxPublisher()` and `AddTenantOutboxRetention()`.
 - Registers onboarding (`AddDastarkhwanOnboarding()`), tenant/onboarding HTTP endpoints (`MapTenants`, `MapOnboarding`, `MapOnboardingBusiness`), and startup role reconciliation (`ReconcileTenantRolesAsync`, bulk-checking existing scopes via `IAccessMaintenance.ProvisionMissingScopesAsync`).
 - Does NOT register `ITenantProjectionGateway` or host an Access membership-event consumer (superseded by D-020/D-021).
-- Single composition host is `Dastarkhwan.Web` (`Program.cs`): runs `UseRateLimiter()` after `UseIdentity()` and before `UseTenant()`, wires `AddAccessRls` across all three `DbContext`s (`Access:Rls:Enabled`), schedules retention workers (`IdentityTokenRetentionService`, `IdentityOutboxRetentionService`, and `AccessCacheInvalidationRetentionService` using `RlsContext.EnterSystem()`), and exposes `/health/live` plus cached concurrent `/health/ready` (`503` fail-closed). `CoreKit.SampleHost` is removed.
+- Single composition host is `Dastarkhwan.Web` (`Program.cs`): runs authentication, platform security-event logging, authorization, and rate limiting before `UseTenant()`, maps platform endpoints only when `Platform:Host` is configured, wires `AddAccessRls` across all three `DbContext`s (`Access:Rls:Enabled`), schedules retention workers (`IdentityTokenRetentionService`, `IdentityOutboxRetentionService`, and `AccessCacheInvalidationRetentionService` using `RlsContext.EnterSystem()`), and exposes `/health/live` plus cached concurrent `/health/ready` (`503` fail-closed). `CoreKit.SampleHost` is removed.
 - No SharedKernel. No cross-module adopter/plugin implementation pattern.
 
 ## 8. SaaS and standalone composition
@@ -114,6 +114,10 @@ Pakistan is the initial market. Future UK support should use market settings/ada
 
 ## 10. Authentication and session security
 - Use short-lived JWT access tokens and rotating refresh tokens as accepted in `decisions.md`.
+- Platform administration uses a dedicated configured host (`Platform:Host`), `/platform` route group, and JWT audience distinct from public/merchant tokens. Platform routes accept only the `PlatformBearer` scheme; public signup and ordinary login do not grant platform membership or the `platform_admin` claim.
+- Platform login requires password plus TOTP and issues a 10-minute platform access token without refresh. TOTP seeds are encrypted at rest in Identity. A different platform administrator with `identity.users.update` can reset another member's MFA; recovery for the last administrator remains an operational gap until a reviewed owner procedure is implemented.
+- Declare each Access permission as tenant-only, platform-only, or shared. Tenant owners receive tenant-scoped permissions only; the platform Administrator template receives the explicit platform grant set, including designated support reads.
+- Keep platform-host rate limits and security-event logging separate. `Platform.SecurityAudit` emits structured warning logs for logins, sensitive writes, and failed responses; alert delivery is configured by the deployment's log sink.
 - Detect refresh-token reuse and revoke the affected token family/session according to the approved implementation design.
 - Do not store plaintext refresh tokens; protect stored token material and revoke sessions securely.
 - Lock an account for 15 minutes after 5 failed login attempts. Account lockout is not a replacement for IP/request rate limiting.

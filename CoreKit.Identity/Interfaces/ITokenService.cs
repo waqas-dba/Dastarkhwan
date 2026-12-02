@@ -16,7 +16,7 @@ public interface ITokenService
     /// Creates the signed access token. Roles and permissions are no longer embedded: Access is the
     /// authority and reads them from the database per request, so a stale token cannot grant access.
     /// </summary>
-    AccessTokenResult CreateAccessToken(User user, IEnumerable<Claim>? extraClaims = null);
+    AccessTokenResult CreateAccessToken(User user, IEnumerable<Claim>? extraClaims = null, string? audience = null, int? lifetimeMinutes = null);
 
     /// <summary>Creates a random token. RawToken goes to the client; only TokenHash is stored.</summary>
     GeneratedRefreshToken CreateRefreshToken();

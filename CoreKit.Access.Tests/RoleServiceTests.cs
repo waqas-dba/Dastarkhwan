@@ -43,6 +43,25 @@ public sealed class AccessRoleServiceReadTests : IDisposable
     }
 
     [Fact]
+    public async Task CustomPlatformRoleCanManagePlatformRolesWithoutAdministratorRoleName()
+    {
+        var platform = AccessScope.ForPlatform(AccessScope.PlatformId);
+        var support = _env.AddRole("Support", new[] { AccessPermissionNames.RolesRead }, platform);
+        var userId = Guid.NewGuid();
+        _env.Membership.Set(platform, userId, isOwner: false);
+        _env.Assign(userId, support);
+        _env.ScopeContext.Current = platform;
+        _env.SignIn(userId);
+
+        var authorization = await _env.Guard.RequirePlatformScopePermissionAsync(AccessPermissionNames.RolesRead, CancellationToken.None);
+        var roles = ResultAssert.Ok(await Svc.ListAsync());
+
+        Assert.True(authorization.IsSuccess);
+        Assert.Contains(roles, role => role.Name == "Support");
+        Assert.Single(roles);
+    }
+
+    [Fact]
     public async Task List_ShowsOnlyThisScopesRoles_SortedByName_WithMemberCounts()
     {
         _env.SignInOwner();

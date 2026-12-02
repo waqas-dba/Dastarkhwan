@@ -7,6 +7,8 @@ public sealed class JwtOptions
     public string SigningKey { get; set; } = string.Empty;
     public string Issuer { get; set; } = string.Empty;
     public string Audience { get; set; } = string.Empty;
+    public string PlatformAudience { get; set; } = "platform";
+    public int PlatformAccessTokenMinutes { get; set; } = 10;
     public int AccessTokenMinutes { get; set; } = 15;
 
     /// <summary>Sliding lifetime of each refresh token.</summary>

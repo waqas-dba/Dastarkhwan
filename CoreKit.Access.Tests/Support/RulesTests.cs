@@ -116,6 +116,21 @@ public sealed class AccessCatalogTests
     [Fact]
     public void RoleTemplate_NeedsAName()
         => Assert.Throws<ArgumentException>(() => new AccessCatalogBuilder().AddRoleTemplate("  ", null));
+
+    [Fact]
+    public void PermissionPlanes_KeepBusinessPermissionsOutOfPlatformAdminGrantSet()
+    {
+        var catalog = Build(b => b
+            .Add("sales.refund", "Refund a sale", AccessPermissionScope.TenantOnly)
+            .Add("support.customer.read", "Read customer data", AccessPermissionScope.Both, platformAdministratorGrant: true)
+            .AddRoleTemplateForScope("Support", "Platform support", AccessScope.PlatformType,
+                "support.customer.read", AccessPermissionNames.RolesRead));
+
+        Assert.DoesNotContain("sales.refund", catalog.PlatformAdministratorPermissions);
+        Assert.Contains("support.customer.read", catalog.PlatformAdministratorPermissions);
+        Assert.False(catalog.IsAllowedInScope("sales.refund", AccessScope.ForPlatform(AccessScope.PlatformId)));
+        Assert.True(catalog.IsAllowedInScope("sales.refund", AccessScope.ForTenant(Guid.NewGuid())));
+    }
 }
 
 public sealed class AccessValidationTests

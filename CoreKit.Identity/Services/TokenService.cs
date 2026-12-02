@@ -32,10 +32,11 @@ public sealed class TokenService : ITokenService
         _signingCredentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
     }
 
-    public AccessTokenResult CreateAccessToken(User user, IEnumerable<Claim>? extraClaims = null)
+    public AccessTokenResult CreateAccessToken(User user, IEnumerable<Claim>? extraClaims = null, string? audience = null, int? lifetimeMinutes = null)
     {
+        var tokenAudience = audience ?? _options.Audience;
         var now = _time.GetUtcNow().UtcDateTime;
-        var expires = now.AddMinutes(_options.AccessTokenMinutes);
+        var expires = now.AddMinutes(lifetimeMinutes ?? _options.AccessTokenMinutes);
 
         var claims = new List<Claim>
         {
@@ -43,7 +44,7 @@ public sealed class TokenService : ITokenService
             new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
             new Claim(JwtRegisteredClaimNames.Email, user.Email),
             new Claim(JwtRegisteredClaimNames.Iss, _options.Issuer),
-            new Claim(JwtRegisteredClaimNames.Aud, _options.Audience),
+            new Claim(JwtRegisteredClaimNames.Aud, tokenAudience),
             new Claim(JwtRegisteredClaimNames.Iat, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
             new Claim(JwtRegisteredClaimNames.Nbf, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
             new Claim(JwtRegisteredClaimNames.Exp, new DateTimeOffset(expires).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
@@ -66,7 +67,7 @@ public sealed class TokenService : ITokenService
             IssuedAt = now,
             SigningCredentials = _signingCredentials,
             Issuer = _options.Issuer,
-            Audience = _options.Audience
+            Audience = tokenAudience
         };
 
         var tokenString = _handler.CreateToken(tokenDescriptor);

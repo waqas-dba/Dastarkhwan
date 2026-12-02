@@ -63,7 +63,8 @@ internal sealed class TestEnv : IDisposable
         b.Add("sales.create", "Ring up a sale")
          .Add("sales.refund", "Refund a sale")
          .Add("products.view", "See products")
-         .Add("products.manage", "Create and edit products");
+         .Add("products.manage", "Create and edit products")
+         .Add("special.permission", "Test-only cross-tenant isolation permission");
 
         b.AddRoleTemplate(
             "Manager", "Runs the shop",

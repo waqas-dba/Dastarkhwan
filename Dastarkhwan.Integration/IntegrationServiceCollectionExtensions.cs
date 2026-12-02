@@ -34,9 +34,21 @@ public static class IntegrationServiceCollectionExtensions
         services.AddAccessPermissions(p =>
         {
             foreach (var permission in TenantPermissionNames.All)
-                p.Add(permission.Name, permission.Description);
+            {
+                var scope = permission.Name is TenantPermissionNames.Create
+                    or TenantPermissionNames.ManageStatus or TenantPermissionNames.Delete or TenantPermissionNames.Platform
+                    ? AccessPermissionScope.PlatformOnly
+                    : permission.Name is TenantPermissionNames.Read or TenantPermissionNames.SettingsRead
+                        or TenantPermissionNames.MembersRead or TenantPermissionNames.AuditRead
+                        ? AccessPermissionScope.Both
+                        : AccessPermissionScope.TenantOnly;
+                var platformGrant = scope == AccessPermissionScope.PlatformOnly
+                    || permission.Name is TenantPermissionNames.Read or TenantPermissionNames.SettingsRead
+                        or TenantPermissionNames.MembersRead or TenantPermissionNames.AuditRead;
+                p.Add(permission.Name, permission.Description, scope, platformAdministratorGrant: platformGrant);
+            }
             foreach (var permission in IdentityAccessPermissionNames.All)
-                p.Add(permission.Name, permission.Description);
+                p.Add(permission.Name, permission.Description, AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
 
             p.AddRoleTemplate("Owner", "Tenant owner with full tenant management access",
                 TenantPermissionNames.Read,
@@ -56,7 +68,6 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToTenantCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToAccessCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccessTokenClaimsContributor, TenantClaimsContributor>());
-        services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccessTokenClaimsContributor, PlatformAdminClaimsContributor>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITokenClaimsContributor, AccessTokenClaimsContributorAdapter>());
 
         services.TryAddScoped<ITenantCurrentUser>(sp =>
@@ -67,7 +78,9 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
         services.AddScoped<IIdentityAdminAuthorizer, PermissionBasedIdentityAdminAuthorizer>();
-        services.AddScoped<IPlatformAdministratorProvider, AccessPlatformAdministratorProvider>();
+        services.AddScoped<AccessPlatformAdministratorProvider>();
+        services.AddScoped<IPlatformAdministratorProvider>(sp => sp.GetRequiredService<AccessPlatformAdministratorProvider>());
+        services.AddScoped<IPlatformMemberProvider>(sp => sp.GetRequiredService<AccessPlatformAdministratorProvider>());
 
         return services;
     }

@@ -24,6 +24,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     private readonly IPlatformMemberProvider _members;
     private readonly IdentityDbContext _db;
     private readonly JwtOptions _jwt;
+    private readonly PlatformTotpOptions _totpOptions;
     private readonly TimeProvider _time;
     private readonly IIdentityAdminAuthorizer _adminAuthorizer;
     private readonly ICurrentUserService _currentUser;
@@ -31,7 +32,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     public PlatformAuthService(IAuthService auth, IUserRepository users, IRefreshTokenRepository refreshTokens,
         ITokenService tokens, PlatformTotpAuthenticator totp, IPlatformMemberProvider members, IdentityDbContext db,
-        IOptions<JwtOptions> jwt, TimeProvider time, IIdentityAdminAuthorizer adminAuthorizer,
+        IOptions<JwtOptions> jwt, IOptions<PlatformTotpOptions> totpOptions, TimeProvider time, IIdentityAdminAuthorizer adminAuthorizer,
         ICurrentUserService currentUser, ILogger<PlatformAuthService> logger)
     {
         _auth = auth;
@@ -42,6 +43,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         _members = members;
         _db = db;
         _jwt = jwt.Value;
+        _totpOptions = totpOptions.Value;
         _time = time;
         _adminAuthorizer = adminAuthorizer;
         _currentUser = currentUser;
@@ -57,6 +59,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         user.PlatformTotpSecret = _totp.ProtectSecret(secret);
         user.PlatformTotpEnabled = false;
         user.PlatformTotpLastUsedStep = null;
+        user.PlatformTotpFailedCount = 0;
+        user.PlatformTotpLockoutEnd = null;
         await _db.SaveChangesAsync(ct);
         var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
         var issuer = Uri.EscapeDataString("Dastarkhwan");
@@ -94,6 +98,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         user.PlatformTotpSecret = null;
         user.PlatformTotpEnabled = false;
         user.PlatformTotpLastUsedStep = null;
+        user.PlatformTotpFailedCount = 0;
+        user.PlatformTotpLockoutEnd = null;
         await _db.SaveChangesAsync(ct);
         _logger.LogWarning("Platform MFA reset: actor={ActorUserId} target={TargetUserId}", actorId, targetUserId);
         return CoreKit.Identity.Common.IdentityResult.Success();
@@ -127,10 +133,32 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         var encryptedSecret = user.PlatformTotpSecret;
         if (string.IsNullOrWhiteSpace(encryptedSecret)) return false;
 
+        var now = _time.GetUtcNow().UtcDateTime;
+
+        // Per-account TOTP lockout, checked before the code is evaluated. The answer is the
+        // same generic failure as a wrong code, so it reveals nothing about which factor failed.
+        // The counter behind this lockout is separate from the password counter on purpose:
+        // every attempt here starts with a successful password login, which resets
+        // AccessFailedCount — it must not reset the TOTP budget too.
+        if (user.PlatformTotpLockoutEnd is { } totpLockoutEnd && totpLockoutEnd > now)
+        {
+            _logger.LogWarning(
+                "Platform MFA attempt refused for user {UserId}: TOTP is locked until {LockoutEnd}.", user.Id, totpLockoutEnd);
+            return false;
+        }
+
         long step;
+        string? upgradedSecret = null;
         try
         {
-            if (!_totp.TryFindMatchingStep(_totp.UnprotectSecret(encryptedSecret), supplied, out step)) return false;
+            if (!_totp.TryFindMatchingStep(_totp.UnprotectSecret(encryptedSecret), supplied, out step))
+            {
+                await RegisterTotpFailureAsync(user, now, ct);
+                return false;
+            }
+
+            // Opportunistic legacy -> dedicated-key upgrade, persisted only on success below.
+            upgradedSecret = _totp.UpgradeProtection(encryptedSecret);
         }
         catch (CryptographicException)
         {
@@ -142,6 +170,11 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             _logger.LogError("Stored platform MFA data was invalid for user {UserId}.", user.Id);
             return false;
         }
+        catch (InvalidOperationException)
+        {
+            _logger.LogError("Stored platform MFA data could not be read for user {UserId}: the dedicated TOTP key is not configured.", user.Id);
+            return false;
+        }
 
         var userAtExpectedMfaState = _db.Users.Where(x => x.Id == user.Id &&
             x.PlatformTotpSecret == encryptedSecret && x.PlatformTotpEnabled == user.PlatformTotpEnabled &&
@@ -149,14 +182,58 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         var updated = enableMfa
             ? await userAtExpectedMfaState.ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.PlatformTotpLastUsedStep, (long?)step)
-                .SetProperty(x => x.PlatformTotpEnabled, true), ct)
+                .SetProperty(x => x.PlatformTotpEnabled, true)
+                .SetProperty(x => x.PlatformTotpFailedCount, 0)
+                .SetProperty(x => x.PlatformTotpLockoutEnd, (DateTime?)null)
+                .SetProperty(x => x.PlatformTotpSecret, upgradedSecret ?? encryptedSecret), ct)
             : await userAtExpectedMfaState.ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.PlatformTotpLastUsedStep, (long?)step), ct);
+                .SetProperty(x => x.PlatformTotpLastUsedStep, (long?)step)
+                .SetProperty(x => x.PlatformTotpFailedCount, 0)
+                .SetProperty(x => x.PlatformTotpLockoutEnd, (DateTime?)null)
+                .SetProperty(x => x.PlatformTotpSecret, upgradedSecret ?? encryptedSecret), ct);
 
-        if (updated != 1) return false;
+        if (updated != 1)
+        {
+            await RegisterTotpFailureAsync(user, now, ct);
+            return false;
+        }
+
         user.PlatformTotpLastUsedStep = step;
+        user.PlatformTotpFailedCount = 0;
+        user.PlatformTotpLockoutEnd = null;
+        if (upgradedSecret is not null)
+        {
+            user.PlatformTotpSecret = upgradedSecret;
+            _logger.LogInformation("Platform MFA secret for user {UserId} upgraded to the dedicated TOTP key.", user.Id);
+        }
         if (enableMfa) user.PlatformTotpEnabled = true;
         return true;
+    }
+
+    /// <summary>
+    /// Records one failed TOTP verification against the dedicated counter, atomically in the
+    /// database (never via the success path's SaveChanges, and never touching the password
+    /// failure counter). Reaching the threshold starts the lockout and resets the counter,
+    /// mirroring password lockout semantics.
+    /// </summary>
+    private async Task RegisterTotpFailureAsync(Entities.User user, DateTime now, CancellationToken ct)
+    {
+        await _db.Users
+            .Where(x => x.Id == user.Id)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.PlatformTotpFailedCount, x => x.PlatformTotpFailedCount + 1), ct);
+
+        var locked = await _db.Users
+            .Where(x => x.Id == user.Id && x.PlatformTotpFailedCount >= _totpOptions.FailedAttemptThreshold)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.PlatformTotpLockoutEnd, (DateTime?)now.AddMinutes(_totpOptions.LockoutMinutes))
+                .SetProperty(x => x.PlatformTotpFailedCount, 0), ct);
+
+        if (locked == 1)
+            _logger.LogWarning(
+                "Platform MFA locked for user {UserId} after {Threshold} failed TOTP codes.", user.Id, _totpOptions.FailedAttemptThreshold);
+        else
+            _logger.LogWarning("Platform MFA code rejected for user {UserId}.", user.Id);
     }
 
 }

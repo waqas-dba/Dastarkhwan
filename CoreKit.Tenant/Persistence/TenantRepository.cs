@@ -19,6 +19,10 @@ public interface ITenantRepository
     Task<(IReadOnlyList<TenantEntity> Items, int TotalCount)> ListAsync(
         string? search, TenantStatus? status, int page, int pageSize, CancellationToken ct = default);
 
+    /// <summary>Read-only Id projection: pages tenant ids without materializing tenant entities.</summary>
+    Task<(IReadOnlyList<Guid> Ids, int TotalCount)> ListIdsAsync(
+        int page, int pageSize, CancellationToken ct = default);
+
     void Add(TenantEntity tenant);
 
     void Remove(TenantEntity tenant);
@@ -81,6 +85,29 @@ public sealed class TenantRepository : ITenantRepository
             .ToListAsync(ct);
 
         return (items, totalCount);
+    }
+
+    public async Task<(IReadOnlyList<Guid> Ids, int TotalCount)> ListIdsAsync(
+        int page, int pageSize, CancellationToken ct = default)
+    {
+        var query = _db.Tenants.AsNoTracking();
+
+        var totalCount = await query.CountAsync(ct);
+
+        var skip = (int)Math.Min(
+            ((long)page - 1) * pageSize,
+            int.MaxValue);
+
+        // Order by Id so paging over the projection is stable; callers of the id list
+        // (startup reconciliation) are order-insensitive.
+        var ids = await query
+            .OrderBy(t => t.Id)
+            .Select(t => t.Id)
+            .Skip(skip)
+            .Take(pageSize)
+            .ToListAsync(ct);
+
+        return (ids, totalCount);
     }
 
     public void Add(TenantEntity tenant) => _db.Tenants.Add(tenant);

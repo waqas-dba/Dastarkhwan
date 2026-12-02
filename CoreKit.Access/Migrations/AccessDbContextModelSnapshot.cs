@@ -111,7 +111,6 @@ namespace CoreKit.Access.Migrations
             modelBuilder.Entity("CoreKit.Access.Entities.AccessCacheInvalidation", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<DateTime>("OccurredAt")
@@ -128,6 +127,8 @@ namespace CoreKit.Access.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ScopeType", "ScopeId", "OccurredAt");
 
                     b.ToTable("CacheInvalidations", "access");
                 });

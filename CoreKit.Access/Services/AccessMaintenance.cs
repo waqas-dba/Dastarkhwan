@@ -92,28 +92,17 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         var existingByName = existing.ToDictionary(r => r.NormalizedName, StringComparer.Ordinal);
         var now = _time.GetUtcNow().UtcDateTime;
         var created = 0;
-        var permissionsAdded = 0;
 
         foreach (var template in templates)
         {
             var normalized = AccessValidation.NormalizeName(template.Name);
-            if (existingByName.TryGetValue(normalized, out var existingRole))
+            if (existingByName.ContainsKey(normalized))
             {
-                var missing = template.Permissions
-                    .Except(existingRole.Permissions.Select(permission => permission.Permission), StringComparer.Ordinal)
-                    .ToList();
-                if (missing.Count == 0)
-                    continue;
-
-                var tracked = await _roles.FindForUpdateAsync(scope, existingRole.Id, ct);
-                if (tracked is null)
-                    throw new InvalidOperationException($"Template role '{template.Name}' disappeared during reconciliation.");
-
-                foreach (var permission in missing)
-                    tracked.Permissions.Add(new AccessRolePermission { RoleId = tracked.Id, Permission = permission });
-                tracked.UpdatedAt = now;
-                tracked.ConcurrencyStamp = Guid.NewGuid();
-                permissionsAdded += missing.Count;
+                // Provision-once (review R6): an existing role's permission set belongs to the
+                // tenant now — the owner may have deliberately removed a template permission
+                // (e.g. sales.refund from Manager), and provisioning must never resurrect it.
+                // Only template ROLES that are entirely missing are created (below), and only
+                // when AddMissingTemplateRolesToExistingScopes allows it for existing scopes.
                 continue;
             }
 
@@ -135,11 +124,11 @@ internal sealed class AccessMaintenance : IAccessMaintenance
             created++;
         }
 
-        if (created == 0 && permissionsAdded == 0)
+        if (created == 0)
             return;
 
         _audit.RecordSystem(scope, AccessAuditActions.ScopeProvisioned, "role-template-reconciliation",
-            $"roles added: {created}; permissions added: {permissionsAdded}");
+            $"roles added: {created}; permissions added: 0");
         var outcome = await _unitOfWork.SaveAsync(ct);
         if (outcome == SaveOutcome.ConstraintViolation)
         {
@@ -270,6 +259,15 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
         EnsureSaved(await _unitOfWork.SaveAsync(ct), "system role assignment");
         _cache.InvalidateUser(scope, userId);
+    }
+
+    public async Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(
+        AccessScope scope, string roleName, CancellationToken ct = default)
+    {
+        if (!scope.IsValid || string.IsNullOrWhiteSpace(roleName))
+            return Array.Empty<Guid>();
+        return await _assignments.ListUserIdsWithRoleAsync(
+            scope, AccessValidation.NormalizeName(roleName), null, ct);
     }
 
     public async Task AddPlatformMemberAsync(Guid userId, CancellationToken ct = default)

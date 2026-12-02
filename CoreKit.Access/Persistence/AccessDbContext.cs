@@ -108,6 +108,9 @@ public sealed class AccessDbContext : DbContext
             b.HasKey(x => x.Id);
             b.Property(x => x.Id).ValueGeneratedNever();
             b.Property(x => x.ScopeType).IsRequired();
+            // Supports the per-request LatestInvalidationSinceAsync lookup
+            // (ScopeType, ScopeId, OccurredAt > since) in AccessUnitOfWork.
+            b.HasIndex(x => new { x.ScopeType, x.ScopeId, x.OccurredAt });
         });
     }
 }

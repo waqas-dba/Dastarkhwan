@@ -14,9 +14,9 @@ public sealed class TenantSlugLookup : ITenantSlugLookup
         var all = new List<Guid>();
         for (int page = 1; ; page++)
         {
-            var (items, total) = await _tenants.ListAsync(null, null, page, PageSize, ct);
-            all.AddRange(items.Select(t => t.Id));
-            if (items.Count == 0 || (long)page * PageSize >= total) break;
+            var (ids, total) = await _tenants.ListIdsAsync(page, PageSize, ct);
+            all.AddRange(ids);
+            if (ids.Count == 0 || (long)page * PageSize >= total) break;
         }
         return all;
     }

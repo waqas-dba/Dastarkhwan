@@ -228,6 +228,9 @@ namespace CoreKit.Identity.Migrations
                         .HasColumnType("boolean")
                         .HasDefaultValue(false);
 
+                    b.Property<long?>("PlatformTotpLastUsedStep")
+                        .HasColumnType("bigint");
+
                     b.Property<string>("PlatformTotpSecret")
                         .HasMaxLength(512)
                         .HasColumnType("character varying(512)");

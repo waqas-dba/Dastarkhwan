@@ -31,6 +31,7 @@ public sealed class UserConfiguration : IEntityTypeConfiguration<User>
         builder.Property(x => x.SecurityVersion).IsRequired();
         builder.Property(x => x.PlatformTotpSecret).HasMaxLength(512);
         builder.Property(x => x.PlatformTotpEnabled).IsRequired().HasDefaultValue(false);
+        builder.Property(x => x.PlatformTotpLastUsedStep);
 
         // The database itself refuses a second account with the same email,
         // even if two requests race past the application check.

@@ -174,7 +174,7 @@ Use this log for decisions affecting product behavior, security, data, compatibi
 - A different platform administrator with `identity.users.update` may reset another member's MFA through `POST /platform/users/{id}/mfa/reset`; the target must enroll again. Self-reset is denied. Recovery for the last platform administrator still requires a separately reviewed owner procedure before production use.
 - Platform requests are rate-limited separately and logged through `Platform.SecurityAudit`; external alert delivery depends on the deployment's configured logging sink.
 - Identity seeding is gated by the absence of any platform membership row, including revoked rows, so a seed account cannot be silently recreated after initial bootstrap. The owner must still turn off the seed setting after bootstrap.
-- Identity migration `AddPlatformTotp` adds the encrypted TOTP seed and enable flag. It is generated and model-checked, but has not been applied to a database in this task.
+- Identity migrations `AddPlatformTotp` and `PreventPlatformTotpReplay` add the encrypted TOTP seed, enable flag, and last-consumed time step. Platform MFA consumes each matched time step with a conditional database update, so a code cannot be reused by sequential or concurrent requests. Both migrations are generated and model-checked, but have not been applied to a database in this task.
 **Review trigger:** Independent security review, evidence of a safer key lifecycle or recovery design, or deployment requirements that need multiple admin hosts.
 
 **Cross-reference — D-03 & D-18:**

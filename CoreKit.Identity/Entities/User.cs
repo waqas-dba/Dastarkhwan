@@ -49,6 +49,8 @@ public sealed class User
     /// <summary>AES-GCM encrypted TOTP seed for platform-only login; the plaintext seed is never persisted.</summary>
     public string? PlatformTotpSecret { get; set; }
     public bool PlatformTotpEnabled { get; set; }
+    /// <summary>The last TOTP time step consumed by platform MFA. Prevents replay, including concurrent requests.</summary>
+    public long? PlatformTotpLastUsedStep { get; set; }
 
     public ICollection<RefreshToken> RefreshTokens { get; set; } = new List<RefreshToken>();
 }

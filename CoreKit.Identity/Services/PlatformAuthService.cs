@@ -42,6 +42,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         var secret = Base32Encode(RandomNumberGenerator.GetBytes(20));
         user.PlatformTotpSecret = Protect(secret);
         user.PlatformTotpEnabled = false;
+        user.PlatformTotpLastUsedStep = null;
         await _db.SaveChangesAsync(ct);
         var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
         var issuer = Uri.EscapeDataString("Dastarkhwan");
@@ -52,10 +53,9 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     public async Task<IdentityResult<PlatformAuthResponse>> ConfirmMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default)
     {
         var user = await AuthenticateAndRevokeAsync(request, ct);
-        if (user?.PlatformTotpSecret is null || user.PlatformTotpEnabled || !VerifyStoredCode(user, request.Code))
+        if (user?.PlatformTotpSecret is null || user.PlatformTotpEnabled ||
+            !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: true, ct))
             return IdentityErrors.InvalidCredentials;
-        user.PlatformTotpEnabled = true;
-        await _db.SaveChangesAsync(ct);
         return IssuePlatformToken(user);
     }
 
@@ -63,7 +63,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     {
         var user = await AuthenticateAndRevokeAsync(request, ct);
         if (user?.PlatformTotpEnabled != true || string.IsNullOrWhiteSpace(user.PlatformTotpSecret) ||
-            !VerifyStoredCode(user, request.Code))
+            !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: false, ct))
             return IdentityErrors.InvalidCredentials;
         return IssuePlatformToken(user);
     }
@@ -79,6 +79,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         if (user is null) return IdentityErrors.NotFound("User");
         user.PlatformTotpSecret = null;
         user.PlatformTotpEnabled = false;
+        user.PlatformTotpLastUsedStep = null;
         await _db.SaveChangesAsync(ct);
         _logger.LogWarning("Platform MFA reset: actor={ActorUserId} target={TargetUserId}", actorId, targetUserId);
         return CoreKit.Identity.Common.IdentityResult.Success();
@@ -129,26 +130,39 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     private byte[] EncryptionKey() => SHA256.HashData(Encoding.UTF8.GetBytes("Dastarkhwan.PlatformMfa.v1:" + _jwt.SigningKey));
 
-    private bool VerifyCode(string secret, string? supplied)
+    private bool TryFindMatchingStep(string secret, string? supplied, out long matchedStep)
     {
+        matchedStep = -1;
         if (supplied is null || supplied.Length != 6 || supplied.Any(c => c is < '0' or > '9')) return false;
         var key = Base32Decode(secret);
         var current = _time.GetUtcNow().ToUnixTimeSeconds() / 30;
         var counter = new byte[8];
+        long? latestMatch = null;
         for (var offset = -1; offset <= 1; offset++)
         {
-            System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(counter, current + offset);
+            var step = current + offset;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(counter, step);
             var hash = HMACSHA1.HashData(key, counter);
             var index = hash[^1] & 0x0f;
             var number = (System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(hash.AsSpan(index, 4)) & 0x7fffffff) % 1_000_000;
-            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(number.ToString("D6")), Encoding.ASCII.GetBytes(supplied))) return true;
+            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(number.ToString("D6")), Encoding.ASCII.GetBytes(supplied)))
+                latestMatch = latestMatch is null ? step : Math.Max(latestMatch.Value, step);
         }
-        return false;
+        if (latestMatch is null) return false;
+        matchedStep = latestMatch.Value;
+        return true;
     }
 
-    private bool VerifyStoredCode(Entities.User user, string? supplied)
+    private async Task<bool> TryConsumeStoredCodeAsync(Entities.User user, string? supplied, bool enableMfa, CancellationToken ct)
     {
-        try { return VerifyCode(Unprotect(user.PlatformTotpSecret!), supplied); }
+        var encryptedSecret = user.PlatformTotpSecret;
+        if (string.IsNullOrWhiteSpace(encryptedSecret)) return false;
+
+        long step;
+        try
+        {
+            if (!TryFindMatchingStep(Unprotect(encryptedSecret), supplied, out step)) return false;
+        }
         catch (CryptographicException)
         {
             _logger.LogError("Stored platform MFA data could not be decrypted for user {UserId}.", user.Id);
@@ -159,6 +173,21 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             _logger.LogError("Stored platform MFA data was invalid for user {UserId}.", user.Id);
             return false;
         }
+
+        var userAtExpectedMfaState = _db.Users.Where(x => x.Id == user.Id &&
+            x.PlatformTotpSecret == encryptedSecret && x.PlatformTotpEnabled == user.PlatformTotpEnabled &&
+            (x.PlatformTotpLastUsedStep == null || x.PlatformTotpLastUsedStep < step));
+        var updated = enableMfa
+            ? await userAtExpectedMfaState.ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.PlatformTotpLastUsedStep, (long?)step)
+                .SetProperty(x => x.PlatformTotpEnabled, true), ct)
+            : await userAtExpectedMfaState.ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.PlatformTotpLastUsedStep, (long?)step), ct);
+
+        if (updated != 1) return false;
+        user.PlatformTotpLastUsedStep = step;
+        if (enableMfa) user.PlatformTotpEnabled = true;
+        return true;
     }
 
     private static string Base32Encode(byte[] bytes)

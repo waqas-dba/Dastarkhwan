@@ -59,7 +59,7 @@ Connection string in `appsettings.Development.json` (local, not committed):
 ```json
 {
   "ConnectionStrings": {
-    "Default": "Host=127.0.0.1;Database=dastarkhwan_db;Username=postgres;Password=123"
+    "Default": "Host=127.0.0.1;Database=dastarkhwan_db;Username=postgres;Password=${DB_PASSWORD}"
   }
 }
 ```
@@ -75,7 +75,7 @@ Create `Dastarkhwan.Web/appsettings.Development.json` with your local values:
 ```json
 {
   "ConnectionStrings": {
-    "Default": "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=your_home_password"
+    "Default": "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=${DB_PASSWORD}"
   },
   "Identity": {
     "Jwt": {
@@ -276,18 +276,18 @@ Instead of a file, you can use environment variables. **Precedence: Environment 
 
 ```bash
 # Windows PowerShell (current session only)
-$env:ConnectionStrings__Default = "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=your_password"
+$env:ConnectionStrings__Default = "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=${DB_PASSWORD}"
 $env:Identity__Jwt__SigningKey = "your-generated-key"
 
 # Windows PowerShell (persistent - user level)
-[Environment]::SetEnvironmentVariable("ConnectionStrings__Default", "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=your_password", "User")
+[Environment]::SetEnvironmentVariable("ConnectionStrings__Default", "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=${DB_PASSWORD}", "User")
 
 # Linux/Mac (current session)
-export ConnectionStrings__Default="Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=your_password"
+export ConnectionStrings__Default="Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=${DB_PASSWORD}"
 export Identity__Jwt__SigningKey="your-generated-key"
 
 # Linux/Mac (persistent - add to ~/.bashrc or ~/.zshrc)
-echo 'export ConnectionStrings__Default="Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=your_password"' >> ~/.bashrc
+echo 'export ConnectionStrings__Default="Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=${DB_PASSWORD}"' >> ~/.bashrc
 ```
 
 > **Why double underscore `__`?** .NET configuration uses `__` as hierarchy separator for environment variables. `ConnectionStrings__Default` maps to `ConnectionStrings:Default` in JSON.
@@ -302,7 +302,7 @@ cd Dastarkhwan.Web
 dotnet user-secrets init
 
 # Set secrets (stored in ~/.microsoft/usersecrets/<project-guid>/secrets.json)
-dotnet user-secrets set "ConnectionStrings:Default" "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=your_password"
+dotnet user-secrets set "ConnectionStrings:Default" "Host=localhost;Database=dastarkhwan_home;Username=postgres;Password=${DB_PASSWORD}"
 dotnet user-secrets set "Identity:Jwt:SigningKey" "your-generated-key"
 
 # List secrets
@@ -322,7 +322,7 @@ dotnet user-secrets remove "ConnectionStrings:Default"
 
 ## Platform administration setup
 
-Platform administration is available only on the host configured in `Platform:Host`. Set a deployment-specific value such as `Platform__Host=admin.example.com`; leave it empty to keep platform routes disabled. The public and platform JWT audiences must differ. The platform login returns a 10-minute access token without a refresh token.
+Platform administration is available only on dedicated platform hosts (decisions.md D-024). Configure them with the `Platform:Hosts` array (e.g. `Platform__Hosts__0=admin.example.com`, `Platform__Hosts__1=admin.internal:8443`) or the legacy single `Platform:Host` value (`Platform__Host=admin.example.com`; comma-separated values work). A host without a port matches any port. In **Development**, if nothing is configured the platform defaults to `localhost` (any port), so `/platform/*` works out of the box on the usual 5000/5001 launch profiles. In **Production**, leave it empty to keep platform routes disabled (fail-closed); the startup log states exactly what to set to enable them, and lists the effective hosts when they are enabled. The public and platform JWT audiences must differ. The platform login returns a 10-minute access token without a refresh token.
 
 On the configured admin host, enroll the first platform member's authenticator:
 

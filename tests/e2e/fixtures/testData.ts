@@ -26,7 +26,7 @@ export interface TestContext {
   tenantBStaff: TestUser;
 }
 
-export const TEST_PASSWORD = 'TestPass123!';
+export const TEST_PASSWORD = process.env.E2E_TEST_PASSWORD ?? '';
 
 export async function createTestUser(
   client: ApiClient,
@@ -90,10 +90,10 @@ export async function setupTestContext(
   client: ApiClient
 ): Promise<TestContext> {
   // Login as admin (seeded during host startup)
-  const adminRes = await client.login('testuser@example.com', 'TestPass123!');
+  const adminRes = await client.login('testuser@example.com', TEST_PASSWORD);
   if (!adminRes.ok()) {
     // Admin might not exist, try the audit-admin user
-    const auditRes = await client.login('testuser@example.com', 'TestPass123!');
+    const auditRes = await client.login('testuser@example.com', TEST_PASSWORD);
     if (!auditRes.ok()) {
       throw new Error('Cannot login as admin or audit-admin');
     }
@@ -110,7 +110,7 @@ export async function setupTestContext(
   const adminUser: TestUser = {
     id: adminRes.user.id,
     email: 'admin@example.com',
-    password: 'a-long-test-password',
+    password: TEST_PASSWORD,
     mobile: '+15551000000',
     displayName: 'Admin User',
   };

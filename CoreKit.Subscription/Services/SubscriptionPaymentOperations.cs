@@ -45,7 +45,8 @@ public sealed partial class SubscriptionService
             Amount = request.Amount, Currency = invoice.Currency, Method = method!, Reference = reference!,
             PaidAtUtc = request.PaidAtUtc.Kind == DateTimeKind.Utc ? request.PaidAtUtc : request.PaidAtUtc.ToUniversalTime(),
             Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
-            Status = ManualPaymentStatus.PendingReview, SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
+            Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
+            SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
         };
         _db.Payments.Add(payment);
         await AddAuditAsync(tenantId, "payment.submitted", "payment", payment.Id, null, ct);
@@ -73,61 +74,8 @@ public sealed partial class SubscriptionService
         payment.ConcurrencyStamp = Guid.NewGuid();
         if (approve)
         {
-            var outstanding = invoice.Total - invoice.Paid;
-            if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding != payment.Amount)
-                return Fail<ManualPaymentDto>("subscription.invoice_balance_changed", "Invoice balance changed and the payment cannot be allocated.", 409);
-            invoice.Paid += payment.Amount;
-            invoice.Status = invoice.Paid == invoice.Total ? InvoiceStatus.Paid : InvoiceStatus.Issued;
-            invoice.ConcurrencyStamp = Guid.NewGuid();
-            var subscription = await _db.Subscriptions.FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
-            if (subscription is null) return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
-            if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
-                return Fail<ManualPaymentDto>("subscription.payment_not_allowed", "A cancelled or suspended subscription cannot be activated by payment review.", 409);
-            // Approving a payment settles the invoice, but it must not rewrite history (IND-05):
-            // an invoice whose period already ended before the current period started is stale —
-            // it is marked paid and changes nothing about the subscription's current period.
-            var isStalePeriod = subscription.CurrentPeriodStartsAtUtc is { } currentStart
-                && invoice.PeriodEndUtc <= currentStart;
-            if (!isStalePeriod)
-            {
-                // A scheduled plan change applies when the settled invoice's period reaches the
-                // change's effective date — the tenant stays on the old plan until then (D-025).
-                // The invoice must also have been issued at or after the change was requested:
-                // an invoice issued earlier was priced from the old plan, so settling it must
-                // not apply the change at the old price (F-03) — the change stays pending and
-                // applies from the next newly priced invoice instead. A missing request time
-                // (a change already in flight before it was recorded) keeps the old behaviour.
-                if (subscription.PendingPlanVersionId is { } pendingId
-                    && subscription.PendingChangeAtUtc is { } changeAt && invoice.PeriodStartUtc >= changeAt
-                    && (subscription.PendingChangeRequestedAtUtc is not { } requestedAt || invoice.IssuedAtUtc >= requestedAt))
-                {
-                    var pending = await _db.PlanVersions.Include(x => x.Plan)
-                        .FirstOrDefaultAsync(x => x.Id == pendingId, ct);
-                    if (pending is not null && pending.Status == PlanStatus.Published && pending.Plan.Status == PlanStatus.Published)
-                    {
-                        subscription.PlanVersionId = pending.Id; subscription.PlanId = pending.PlanId;
-                        subscription.PlanVersionNumber = pending.VersionNumber; subscription.PlanNameSnapshot = pending.Name;
-                        subscription.BillingCycle = subscription.PendingBillingCycle ?? subscription.BillingCycle;
-                        subscription.AgreedPrice = invoice.Total; subscription.Currency = pending.Currency;
-                        subscription.GracePeriodDays = pending.GracePeriodDays;
-                        subscription.PendingPlanVersionId = null; subscription.PendingBillingCycle = null;
-                        subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null;
-                        await AddAuditAsync(payment.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
-                    }
-                }
-                subscription.Status = SubscriptionStatus.Active; subscription.CurrentPeriodStartsAtUtc = invoice.PeriodStartUtc;
-                subscription.CurrentPeriodEndsAtUtc = invoice.PeriodEndUtc; subscription.TrialEndsAtUtc = null;
-                subscription.GraceEndsAtUtc = null;
-                // A scheduled cancellation is revoked only by a payment that covers a period
-                // starting at or after the cancellation date; older payments leave it in place.
-                if (subscription.CancelAtUtc is { } cancelAt && invoice.PeriodStartUtc >= cancelAt)
-                {
-                    subscription.CancelAtUtc = null; subscription.CancelledAtUtc = null;
-                }
-            }
-            subscription.ConcurrencyStamp = Guid.NewGuid();
-            await AddAuditAsync(payment.TenantId, "invoice.settled", "invoice", invoice.Id, null, ct);
-            await AddAuditAsync(payment.TenantId, "subscription.payment_activated", "subscription", subscription.Id, null, ct);
+            var failure = await SettleApprovedPaymentAsync(payment, invoice, ct);
+            if (failure is not null) return failure;
         }
         await AddAuditAsync(payment.TenantId, approve ? "payment.approved" : "payment.rejected", "payment", payment.Id, request.Reason, ct);
         try
@@ -144,13 +92,96 @@ public sealed partial class SubscriptionService
         return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
     }
 
+    // Cash received in person is recorded by the platform operator (D-029). The recording
+    // logic lives in SubscriptionPaymentRecorder — the payment-recording surface a future
+    // CoreKit.Payments module would own; this delegation only injects the shared
+    // settlement operation so recorded cash settles exactly like an approved submission.
+    public Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId,
+        RecordCashPaymentRequest request, CancellationToken ct = default)
+        => new SubscriptionPaymentRecorder(_db, _http, _time)
+            .RecordCashPaymentAsync(tenantId, request, SettleApprovedPaymentAsync, ct);
+
+    // The one settlement path for an approved payment, shared by operator verification of a
+    // tenant-submitted payment and by an operator recording cash received in person (D-029);
+    // a future gateway confirmation must settle through here too, so the balance re-check,
+    // the IND-05 stale-period guard, the D-025/F-03 plan-change timing and the cancellation
+    // rules can never diverge between entry paths. Assumes the caller owns the transaction
+    // and persists; returns a failure result, or null when the payment settled.
+    private async Task<SubscriptionResult<ManualPaymentDto>?> SettleApprovedPaymentAsync(
+        ManualPayment payment, SubscriptionInvoice invoice, CancellationToken ct)
+    {
+        var outstanding = invoice.Total - invoice.Paid;
+        if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding != payment.Amount)
+            return Fail<ManualPaymentDto>("subscription.invoice_balance_changed", "Invoice balance changed and the payment cannot be allocated.", 409);
+        invoice.Paid += payment.Amount;
+        invoice.Status = invoice.Paid == invoice.Total ? InvoiceStatus.Paid : InvoiceStatus.Issued;
+        invoice.ConcurrencyStamp = Guid.NewGuid();
+        var subscription = await _db.Subscriptions.FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
+        if (subscription is null) return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
+        if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
+            return Fail<ManualPaymentDto>("subscription.payment_not_allowed", "A cancelled or suspended subscription cannot be activated by payment review.", 409);
+        // Approving a payment settles the invoice, but it must not rewrite history (IND-05):
+        // an invoice whose period already ended before the current period started is stale —
+        // it is marked paid and changes nothing about the subscription's current period.
+        var isStalePeriod = subscription.CurrentPeriodStartsAtUtc is { } currentStart
+            && invoice.PeriodEndUtc <= currentStart;
+        if (!isStalePeriod)
+        {
+            // A scheduled plan change applies when the settled invoice's period reaches the
+            // change's effective date — the tenant stays on the old plan until then (D-025).
+            // The invoice must also have been issued at or after the change was requested:
+            // an invoice issued earlier was priced from the old plan, so settling it must
+            // not apply the change at the old price (F-03) — the change stays pending and
+            // applies from the next newly priced invoice instead. A missing request time
+            // (a change already in flight before it was recorded) keeps the old behaviour.
+            if (subscription.PendingPlanVersionId is { } pendingId
+                && subscription.PendingChangeAtUtc is { } changeAt && invoice.PeriodStartUtc >= changeAt
+                && (subscription.PendingChangeRequestedAtUtc is not { } requestedAt || invoice.IssuedAtUtc >= requestedAt))
+            {
+                var pending = await _db.PlanVersions.Include(x => x.Plan)
+                    .FirstOrDefaultAsync(x => x.Id == pendingId, ct);
+                if (pending is not null && pending.Status == PlanStatus.Published && pending.Plan.Status == PlanStatus.Published)
+                {
+                    subscription.PlanVersionId = pending.Id; subscription.PlanId = pending.PlanId;
+                    subscription.PlanVersionNumber = pending.VersionNumber; subscription.PlanNameSnapshot = pending.Name;
+                    subscription.BillingCycle = subscription.PendingBillingCycle ?? subscription.BillingCycle;
+                    subscription.AgreedPrice = invoice.Total; subscription.Currency = pending.Currency;
+                    subscription.GracePeriodDays = pending.GracePeriodDays;
+                    subscription.PendingPlanVersionId = null; subscription.PendingBillingCycle = null;
+                    subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null;
+                    await AddAuditAsync(payment.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
+                }
+            }
+            subscription.Status = SubscriptionStatus.Active; subscription.CurrentPeriodStartsAtUtc = invoice.PeriodStartUtc;
+            subscription.CurrentPeriodEndsAtUtc = invoice.PeriodEndUtc; subscription.TrialEndsAtUtc = null;
+            subscription.GraceEndsAtUtc = null;
+            // A scheduled cancellation is revoked only by a payment that covers a period
+            // starting at or after the cancellation date; older payments leave it in place.
+            if (subscription.CancelAtUtc is { } cancelAt && invoice.PeriodStartUtc >= cancelAt)
+            {
+                subscription.CancelAtUtc = null; subscription.CancelledAtUtc = null;
+            }
+        }
+        subscription.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(payment.TenantId, "invoice.settled", "invoice", invoice.Id, null, ct);
+        await AddAuditAsync(payment.TenantId, "subscription.payment_activated", "subscription", subscription.Id, null, ct);
+        return null;
+    }
+
     public async Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
     {
         (page, pageSize) = NormalizePage(page, pageSize);
         var query = _db.Payments.AsNoTracking().Where(x => x.Status == ManualPaymentStatus.PendingReview);
         var total = await query.CountAsync(ct);
-        var items = await query.OrderBy(x => x.SubmittedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks))
+        // The review queue must identify whose payment it is (G-1): tenant id, invoice
+        // number and the plan name snapshot travel with every pending payment.
+        var items = await (from p in query
+                           join i in _db.Invoices.AsNoTracking() on p.InvoiceId equals i.Id
+                           join s in _db.Subscriptions.AsNoTracking() on i.SubscriptionId equals s.Id
+                           orderby p.SubmittedAtUtc
+                           select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
+                               p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot))
+            .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
     }
@@ -162,12 +193,12 @@ public sealed partial class SubscriptionService
         var query = _db.Payments.AsNoTracking().Where(x => x.TenantId == tenantId);
         var total = await query.CountAsync(ct);
         var items = await query.OrderByDescending(x => x.SubmittedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks))
+            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks, x.Source))
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
     }
 
     private static ManualPaymentDto ToPaymentDto(ManualPayment row)
         => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
-            row.Status, row.SubmittedAtUtc, row.Remarks);
+            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source);
 }

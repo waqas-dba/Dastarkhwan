@@ -1,0 +1,140 @@
+using System.Security.Claims;
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
+using CoreKit.Subscription.Persistence;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Subscription.Services;
+
+/// <summary>
+/// Payment recording: how confirmed money enters the subscription ledger. Today this is
+/// only the platform operator recording cash received in person (D-029); a future
+/// CoreKit.Payments module would own this surface. Settlement itself is NOT here — the
+/// caller injects the one shared settlement operation, so every recording path settles
+/// under identical revenue rules.
+/// </summary>
+internal sealed class SubscriptionPaymentRecorder
+{
+    private readonly SubscriptionDbContext _db;
+    private readonly IHttpContextAccessor _http;
+    private readonly TimeProvider _time;
+
+    public SubscriptionPaymentRecorder(SubscriptionDbContext db, IHttpContextAccessor http, TimeProvider time)
+    {
+        _db = db; _http = http; _time = time;
+    }
+
+    private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
+
+    private Guid? ActorId
+    {
+        get
+        {
+            var value = _http.HttpContext?.User.FindFirst("sub")?.Value
+                ?? _http.HttpContext?.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            return Guid.TryParse(value, out var id) ? id : null;
+        }
+    }
+
+    private static SubscriptionResult<T> Fail<T>(string code, string message, int status = 400)
+        => SubscriptionResult<T>.Fail(code, message, status);
+
+    // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
+    // race against one of the module's unique indexes (mirrors SubscriptionService, F-07).
+    private static bool IsUniqueViolation(DbUpdateException exception)
+        => exception.InnerException is Npgsql.PostgresException { SqlState: "23505" };
+
+    private void AddAudit(Guid? tenantId, string operation, string entityType, Guid entityId, string? reason = null)
+    {
+        _db.AuditLogs.Add(new SubscriptionAuditLog
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, Operation = operation, EntityType = entityType,
+            EntityId = entityId.ToString("N"), ActorId = ActorId, Reason = CleanReason(reason), OccurredAtUtc = UtcNow
+        });
+    }
+
+    private static string? CleanReason(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) return null;
+        var clean = reason.Trim();
+        return clean.Length <= 500 ? clean : clean[..500];
+    }
+
+    private static ManualPaymentDto ToPaymentDto(ManualPayment row)
+        => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
+            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source);
+
+    // Cash received in person by a platform operator (D-029): the tenant chose the plan,
+    // the operator takes the cash against that plan's open invoice and records it here —
+    // no tenant-side submission is involved. The payment is created already verified by
+    // the acting operator and settles through the same SettleApprovedPaymentAsync path
+    // as an approved tenant submission, so the subscription activates in this one action
+    // under identical revenue rules.
+    public async Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId,
+        RecordCashPaymentRequest request,
+        Func<ManualPayment, SubscriptionInvoice, CancellationToken, Task<SubscriptionResult<ManualPaymentDto>?>> settleApprovedPayment,
+        CancellationToken ct = default)
+    {
+        if (request.Amount <= 0m)
+            return Fail<ManualPaymentDto>("subscription.validation", "A positive amount is required.");
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
+        if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
+        var outstanding = invoice.Total - invoice.Paid;
+        if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
+            return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
+        if (request.Amount != outstanding)
+            return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; record the exact outstanding amount.");
+        // A payment the tenant already submitted must be verified or rejected first —
+        // recording cash must never silently bypass the review queue.
+        if (await _db.Payments.AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
+            return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review; verify or reject it before recording cash.", 409);
+        var note = string.IsNullOrWhiteSpace(request.Note) ? null
+            : request.Note.Trim()[..Math.Min(request.Note.Trim().Length, 1000)];
+        var planName = await _db.Subscriptions.Where(x => x.Id == invoice.SubscriptionId)
+            .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
+        var payment = new ManualPayment
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id,
+            // Deterministic per invoice: the (TenantId, IdempotencyKey) unique index turns
+            // an accidental second recording for the same invoice into a conflict, never
+            // a duplicate payment.
+            IdempotencyKey = $"platform-cash-{invoice.Id:N}",
+            Amount = request.Amount, Currency = invoice.Currency, Method = "Cash",
+            // The system receipt reference for cash: it embeds the unique invoice number,
+            // so the reference-uniqueness rule (SUB-04/D-027(c)) can never collide with a
+            // payment for another invoice.
+            Reference = $"CASH-{invoice.Number}",
+            PaidAtUtc = UtcNow, Remarks = note,
+            Status = ManualPaymentStatus.Approved, Source = PaymentSource.PlatformRecorded,
+            SubmittedAtUtc = UtcNow, SubmittedBy = ActorId,
+            VerifiedAtUtc = UtcNow, VerifiedBy = ActorId
+        };
+        _db.Payments.Add(payment);
+        var failure = await settleApprovedPayment(payment, invoice, ct);
+        if (failure is not null) return failure;
+        AddAudit(tenantId, "payment.recorded", "payment", payment.Id, note);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await transaction.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before recording again.", 409);
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            await transaction.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was recorded concurrently for this invoice.", 409);
+        }
+        return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment) with
+        {
+            TenantId = tenantId, InvoiceNumber = invoice.Number, PlanName = planName
+        });
+    }
+}

@@ -519,6 +519,127 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Admin_recorded_cash_payment_activates_plan_and_settles_invoice()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CASH", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        Assert.True(requested.IsSuccess);
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+
+        // One operator action: record the cash received in person (D-029).
+        var recorded = await _service.RecordCashPaymentAsync(tenantId,
+            new RecordCashPaymentRequest(invoice.Id, 1000m, "Paid at the counter"));
+
+        Assert.True(recorded.IsSuccess);
+        Assert.Equal(ManualPaymentStatus.Approved, recorded.Value!.Status);
+        Assert.Equal(PaymentSource.PlatformRecorded, recorded.Value.Source);
+        Assert.Equal("Cash", recorded.Value.Method);
+        Assert.Equal($"CASH-{invoice.Number}", recorded.Value.Reference);
+        Assert.Equal("Paid at the counter", recorded.Value.Remarks);
+        Assert.Equal(tenantId, recorded.Value.TenantId);
+        Assert.Equal(invoice.Number, recorded.Value.InvoiceNumber);
+        Assert.Equal("Plan CASH", recorded.Value.PlanName);
+        // The acting admin is stamped as the payment's verifier.
+        var row = await _db.Payments.SingleAsync(x => x.Id == recorded.Value.Id);
+        Assert.Equal(_actor, row.VerifiedBy);
+        Assert.NotNull(row.VerifiedAtUtc);
+        // The invoice is settled and the plan is active for the invoice's period.
+        var paidInvoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.Equal(InvoiceStatus.Paid, paidInvoice.Status);
+        Assert.Equal(0m, paidInvoice.Outstanding);
+        Assert.Equal(SubscriptionStatus.Active, await _entitlements.GetStatusAsync(tenantId));
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(invoice.PeriodEndUtc, current.Value!.CurrentPeriodEndsAtUtc);
+    }
+
+    [Fact]
+    public async Task Admin_recorded_cash_payment_must_equal_the_outstanding_amount()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CASHAMT", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+
+        var recorded = await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 999m));
+
+        Assert.False(recorded.IsSuccess);
+        Assert.Equal("subscription.payment_amount", recorded.Failure!.Code);
+        Assert.Equal(SubscriptionStatus.Pending, await _entitlements.GetStatusAsync(tenantId));
+    }
+
+    [Fact]
+    public async Task Admin_recorded_cash_payment_rejects_a_settled_invoice_and_another_tenants_invoice()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CASHDONE", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.True((await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 1000m))).IsSuccess);
+
+        var again = await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 1000m));
+        Assert.False(again.IsSuccess);
+        Assert.Equal("subscription.invoice_settled", again.Failure!.Code);
+
+        // An invoice id quoted under a different tenant is simply not found.
+        var stranger = await _service.RecordCashPaymentAsync(Guid.NewGuid(), new RecordCashPaymentRequest(invoice.Id, 1000m));
+        Assert.False(stranger.IsSuccess);
+        Assert.Equal("subscription.invoice_not_found", stranger.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Admin_recorded_cash_payment_does_not_bypass_a_pending_tenant_payment()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CASHPEND", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "TXN-PENDING", _time.Now.UtcDateTime, 1000m, null, "key-cash-pending"));
+        Assert.True(submitted.IsSuccess);
+
+        var recorded = await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 1000m));
+
+        Assert.False(recorded.IsSuccess);
+        Assert.Equal("subscription.payment_pending", recorded.Failure!.Code);
+        // The pending submission is untouched and still verifies through the normal path.
+        Assert.True((await _service.VerifyPaymentAsync(submitted.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Pending_review_queue_identifies_the_payer_and_payment_sources_are_stamped()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("QUEUE", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "Easypaisa", "EFT-QUEUE", _time.Now.UtcDateTime, 1000m, null, "key-queue"));
+        Assert.True(submitted.IsSuccess);
+        Assert.Equal(PaymentSource.TenantSubmitted, submitted.Value!.Source);
+
+        // G-1: the operator queue shows whose payment it is, for which invoice and plan.
+        var pending = await _service.ListPendingPaymentsAsync(1, 10);
+        var item = pending.Items.Single();
+        Assert.Equal(tenantId, item.TenantId);
+        Assert.Equal(invoice.Number, item.InvoiceNumber);
+        Assert.Equal("Plan QUEUE", item.PlanName);
+        Assert.Equal(PaymentSource.TenantSubmitted, item.Source);
+    }
+
+    [Fact]
     public async Task Plan_with_current_subscriptions_cannot_be_archived()
     {
         await AddFeaturesAsync();

@@ -7,6 +7,9 @@ public enum PlanVisibility { Public, Private }
 public enum EntitlementType { Boolean, Numeric }
 public enum InvoiceStatus { Draft, Issued, Paid, Overdue, Void }
 public enum ManualPaymentStatus { PendingReview, Approved, Rejected }
+/// <summary>How a payment entered the system. Gateway is reserved for future automated
+/// provider confirmations; no gateway path exists yet (D-029).</summary>
+public enum PaymentSource { TenantSubmitted, PlatformRecorded, Gateway }
 
 public sealed record EntitlementInput(string FeatureKey, bool? BooleanValue = null, decimal? NumericValue = null, bool Unlimited = false);
 public sealed record FeatureInput(string Key, string Name, string? Description, EntitlementType Type, string? Unit = null, bool PubliclyDisplayed = true, bool UnlimitedAllowed = false);
@@ -45,12 +48,21 @@ public sealed record SetSubscriptionOverridesRequest(IReadOnlyList<EntitlementIn
 public sealed record SubmitManualPaymentRequest(Guid InvoiceId, string Method, string Reference, DateTime PaidAtUtc,
     decimal Amount, string? Remarks, string IdempotencyKey);
 public sealed record VerifyManualPaymentRequest(string? Reason = null);
+/// <summary>Platform operator recording cash received in person against a tenant's open
+/// invoice (D-029). The method is fixed to Cash by the endpoint; Note is the operator's
+/// optional note, kept on the payment as its remarks.</summary>
+public sealed record RecordCashPaymentRequest(Guid InvoiceId, decimal Amount, string? Note = null);
 public sealed record InvoiceLineDto(string Description, decimal Quantity, decimal UnitPrice, decimal Amount);
 public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, DateTime IssuedAtUtc, DateTime DueAtUtc,
     DateTime PeriodStartUtc, DateTime PeriodEndUtc, string Currency, decimal Subtotal, decimal Total, decimal Paid,
     decimal Outstanding, InvoiceStatus Status, IReadOnlyList<InvoiceLineDto> Lines);
+/// <summary>TenantId, InvoiceNumber and PlanName are populated on operator-facing views
+/// (the pending-review queue, a recorded cash payment) so an operator can tell whose
+/// payment it is (G-1); tenant-facing lists leave them null.</summary>
 public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, string Currency, string Method,
-    string Reference, DateTime PaidAtUtc, ManualPaymentStatus Status, DateTime SubmittedAtUtc, string? Remarks);
+    string Reference, DateTime PaidAtUtc, ManualPaymentStatus Status, DateTime SubmittedAtUtc, string? Remarks,
+    PaymentSource Source = PaymentSource.TenantSubmitted,
+    Guid? TenantId = null, string? InvoiceNumber = null, string? PlanName = null);
 public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType Type, bool Configured,
     bool Unlimited, bool? BooleanValue, decimal? NumericValue);
 public sealed record SubscriptionPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
@@ -100,6 +112,7 @@ public interface ISubscriptionService
     Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);

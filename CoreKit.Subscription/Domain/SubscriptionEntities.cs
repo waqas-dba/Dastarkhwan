@@ -160,6 +160,10 @@ public sealed class ManualPayment
     public DateTime PaidAtUtc { get; set; }
     public string? Remarks { get; set; }
     public ManualPaymentStatus Status { get; set; }
+    // How this payment entered the system: reported by the tenant, or recorded by a
+    // platform operator (e.g. cash received in person, D-029). Gateway is reserved for
+    // future automated provider confirmations. Never inferred from Method or actor.
+    public PaymentSource Source { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public DateTime SubmittedAtUtc { get; set; }
     public Guid? SubmittedBy { get; set; }

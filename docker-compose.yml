@@ -1,0 +1,68 @@
+# Dastarkhwan — single-host deployment stack (see docs/DEPLOYMENT.md).
+#
+# Secrets are NEVER written in this file. Provide them through the shell environment
+# or an uncommitted .env file next to this file (docker compose reads .env automatically):
+#
+#   POSTGRES_PASSWORD   password for the PostgreSQL role below
+#   JWT_SIGNING_KEY     Identity JWT signing key (32+ random bytes)
+#   TOTP_ENCRYPTION_KEY dedicated base64 32-byte key for platform TOTP seed encryption
+#   PLATFORM_HOST       host name on which /platform/* answers (e.g. admin.example.com)
+#
+# The ${VAR:?…} syntax makes `docker compose up` fail fast with a clear message
+# when a required secret has not been supplied.
+
+services:
+  db:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dastarkhwan_db
+      POSTGRES_USER: dastarkhwan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/DEPLOYMENT.md}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dastarkhwan -d dastarkhwan_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # Host port is overridable (WEB_PORT) so the stack can sit behind a reverse proxy.
+      - "${WEB_PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_HTTP_PORTS: "8080"
+      # One database, four module schemas (identity, access, tenant, subscription).
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=<redacted>"
+      Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docs/DEPLOYMENT.md}
+      # Required outside Development (Program.cs refuses to start without it, IDN-01):
+      # platform MFA secrets must not fall back to a key derived from the JWT key.
+      Identity__PlatformTotp__EncryptionKey: ${TOTP_ENCRYPTION_KEY:?Set TOTP_ENCRYPTION_KEY - see docs/DEPLOYMENT.md}
+      # Platform administration answers only on this host; empty means disabled (fail-closed, D-024).
+      Platform__Host: ${PLATFORM_HOST:?Set PLATFORM_HOST - see docs/DEPLOYMENT.md}
+      # First browser origin allowed by CORS; add more as Cors__AllowedOrigins__1, __2, …
+      Cors__AllowedOrigins__0: ${CORS_ORIGIN:-https://app.example.com}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health/live || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  db-data:
+
+networks:
+  # A fixed network name lets the one-off migration container in docs/DEPLOYMENT.md
+  # join the stack deterministically (docker run --network dastarkhwan-net …).
+  default:
+    name: dastarkhwan-net

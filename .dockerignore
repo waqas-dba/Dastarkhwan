@@ -1,0 +1,16 @@
+# Keep the build context small and free of local state and secrets.
+.git
+.github
+.kilo
+**/bin
+**/obj
+**/out
+**/TestResults
+*.user
+.vs
+.env
+.env.*
+!.env.example
+Dockerfile
+docker-compose.yml
+.dockerignore

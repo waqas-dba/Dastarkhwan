@@ -350,6 +350,11 @@ public sealed class SubscriptionServiceTests : IDisposable
     {
         var first = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
+        // A trialing subscription has no invoice yet: the first paid invoice is issued when
+        // the trial period rolls over. Advance to the trial end and run the lifecycle pass,
+        // then pay that invoice — the real conversion path (F-01).
+        _time.Now = _time.Now.AddDays(5);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
             "BankTransfer", "REF-CONVERT", _time.Now.UtcDateTime, 1000m, null, "key-convert"));

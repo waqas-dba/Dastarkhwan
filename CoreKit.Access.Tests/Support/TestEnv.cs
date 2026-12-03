@@ -173,12 +173,31 @@ internal sealed class TestEnv : IDisposable
             AssignedAt = UtcNow
         }));
 
+    /// <summary>
+    /// The production tenant "Owner" system role permission set (D-023). An owner is a member who
+    /// holds this protected role; it grants role/assignment management and audit read so the owner
+    /// can tailor custom roles, plus the baseline business permissions. Mirrors the Owner template
+    /// registered in Dastarkhwan.Web/Program.cs and pinned by ProductionTemplateCatalogTests.
+    /// </summary>
+    private static readonly string[] OwnerRolePermissions =
+    {
+        "sales.create", "sales.refund", "products.view", "products.manage",
+        AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage,
+        AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage,
+        AccessPermissionNames.AuditRead
+    };
+
     /// <summary>A person who belongs to the scope, optionally an owner, optionally holding roles.</summary>
     public Guid AddMember(bool isOwner = false, AccessRole[]? roles = null, AccessScope? scope = null)
     {
         var id = Guid.NewGuid();
+        var s = scope ?? Scope;
 
-        Membership.Set(scope ?? Scope, id, isOwner);
+        Membership.Set(s, id, isOwner);
+
+        // D-023: an owner holds the protected "Owner" system role rather than implicit all-permissions.
+        if (isOwner)
+            Assign(id, AddRole("Owner", OwnerRolePermissions, s));
 
         foreach (var role in roles ?? Array.Empty<AccessRole>())
             Assign(id, role);

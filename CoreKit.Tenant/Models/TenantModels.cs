@@ -8,8 +8,6 @@ public sealed class TenantDto
 
     public string Name { get; set; } = null!;
 
-    public string Slug { get; set; } = null!;
-
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public TenantStatus Status { get; set; }
 
@@ -26,9 +24,6 @@ public sealed class CreateTenantRequest
 {
     public string Name { get; set; } = string.Empty;
 
-    /// <summary>Optional. Generated from the name when empty.</summary>
-    public string? Slug { get; set; }
-
     /// <summary>False creates the tenant as Pending, for flows that need approval first.</summary>
     public bool ActivateImmediately { get; set; } = true;
 
@@ -40,8 +35,6 @@ public sealed class CreateTenantRequest
 public sealed class UpdateTenantRequest
 {
     public string? Name { get; set; }
-
-    public string? Slug { get; set; }
 }
 
 public sealed class ChangeTenantStatusRequest
@@ -108,8 +101,6 @@ public sealed class TenantMemberDto
 public sealed class TenantMembershipDto
 {
     public Guid TenantId { get; set; }
-
-    public string Slug { get; set; } = null!;
 
     public string Name { get; set; } = null!;
 

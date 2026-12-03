@@ -4,12 +4,12 @@ namespace CoreKit.Tenant.Services;
 
 public interface ITenantInfoCache
 {
-    /// <summary>Forgets what is remembered about a tenant, by id and by each given slug.</summary>
-    void Invalidate(Guid id, params string[] slugs);
+    /// <summary>Forgets what is remembered about a tenant.</summary>
+    void Invalidate(Guid id);
 }
 
 /// <summary>
-/// Finds a tenant's id, slug and status quickly. The answer is remembered for a short time, and the
+/// Finds a tenant's id and status quickly. The answer is remembered for a short time, and the
 /// services forget it the moment a tenant changes. With several servers a change can take up to
 /// Tenant:InfoCacheSeconds to reach the others.
 /// </summary>
@@ -68,22 +68,9 @@ public sealed class TenantInfoProvider : ITenantInfoProvider, ITenantInfoCache
         return result;
     }
 
-    public async Task<TenantInfo?> GetBySlugAsync(string slug, CancellationToken ct = default)
-    {
-        var normalized = TenantSlug.Normalize(slug);
-
-        if (_cache.TryGetValue(SlugKey(normalized), out TenantInfo? cached) && cached is not null)
-            return cached;
-
-        return Remember(await _tenants.FindBySlugAsync(normalized, ct));
-    }
-
-    public void Invalidate(Guid id, params string[] slugs)
+    public void Invalidate(Guid id)
     {
         _cache.Remove(IdKey(id));
-
-        foreach (var slug in slugs)
-            _cache.Remove(SlugKey(TenantSlug.Normalize(slug)));
     }
 
     private TenantInfo? Remember(TenantEntity? tenant)
@@ -94,15 +81,10 @@ public sealed class TenantInfoProvider : ITenantInfoProvider, ITenantInfoCache
         var info = TenantMapper.ToInfo(tenant);
 
         if (_ttl > TimeSpan.Zero)
-        {
             _cache.Set(IdKey(info.Id), info, _ttl);
-            _cache.Set(SlugKey(info.Slug), info, _ttl);
-        }
 
         return info;
     }
 
     private static string IdKey(Guid id) => $"{KeyPrefix}id:{id:N}";
-
-    private static string SlugKey(string slug) => $"{KeyPrefix}slug:{slug}";
 }

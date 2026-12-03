@@ -94,10 +94,10 @@ public sealed class TenantAuditLogTests : IDisposable
     [Fact]
     public async Task Audit_IsSavedAtomicallyWithTheChange()
     {
-        _env.AddTenant("Acme", "acme");
+        _env.AddTenant("Acme");
 
-        // The second create fails on the unique slug, so its audit entry must not exist either.
-        await _env.NewScopeService().CreateAsync(new CreateTenantRequest { Name = "Dup", Slug = "acme" });
+        // The second create fails validation, so its audit entry must not exist either.
+        await _env.NewScopeService().CreateAsync(new CreateTenantRequest { Name = "" });
 
         Assert.Empty(_env.Read(db => db.AuditEntries.ToList()));
     }
@@ -110,7 +110,7 @@ public static class TestEnvExtensions
 
 public sealed class TenantEventPublisherTests
 {
-    private static TenantCreatedEvent Event() => new(Guid.NewGuid(), "acme", "Acme", TenantStatus.Active, DateTime.UtcNow);
+    private static TenantCreatedEvent Event() => new(Guid.NewGuid(), "Acme", TenantStatus.Active, DateTime.UtcNow);
 
     private static TenantEventPublisher PublisherWith(Action<IServiceCollection> register)
     {
@@ -186,61 +186,35 @@ public sealed class TenantInfoProviderTests : IDisposable
         => _env.Seed(db => db.Tenants.Single(t => t.Id == id).Name = name);
 
     [Fact]
-    public async Task FindsByIdAndBySlug_NormalizingTheSlug()
+    public async Task FindsById()
     {
         var tenant = _env.AddTenant("Acme", "acme", TenantStatus.Suspended);
 
         var byId = await _env.InfoProvider.GetByIdAsync(tenant.Id);
-        var bySlug = await _env.InfoProvider.GetBySlugAsync("  ACME ");
 
-        Assert.Equal(new TenantInfo(tenant.Id, "acme", "Acme", TenantStatus.Suspended), byId);
-        Assert.Equal(byId, bySlug);
+        Assert.Equal(new TenantInfo(tenant.Id, "Acme", TenantStatus.Suspended), byId);
     }
 
     [Fact]
     public async Task UnknownTenantsAreNull()
     {
         Assert.Null(await _env.InfoProvider.GetByIdAsync(Guid.NewGuid()));
-        Assert.Null(await _env.InfoProvider.GetBySlugAsync("nobody"));
-        Assert.Null(await _env.InfoProvider.GetBySlugAsync("   "));
     }
 
     [Fact]
     public async Task AnswersAreRememberedUntilInvalidated()
     {
-        var tenant = _env.AddTenant("Acme", "acme");
-        await _env.InfoProvider.GetByIdAsync(tenant.Id);
+        using var env = new TestEnv(new TenantOptions { InfoCacheSeconds = 30 });
+        var tenant = env.AddTenant("Acme", "acme");
+        await env.InfoProvider.GetByIdAsync(tenant.Id);
 
-        ChangeNameBehindTheCache(tenant.Id, "Changed");
+        env.Seed(db => db.Tenants.Single(t => t.Id == tenant.Id).Name = "Changed");
 
-        Assert.Equal("Acme", (await _env.InfoProvider.GetByIdAsync(tenant.Id))!.Name);
+        Assert.Equal("Acme", (await env.InfoProvider.GetByIdAsync(tenant.Id))!.Name);
 
-        _env.InfoProvider.Invalidate(tenant.Id, "acme");
+        env.InfoProvider.Invalidate(tenant.Id);
 
-        Assert.Equal("Changed", (await _env.InfoProvider.GetByIdAsync(tenant.Id))!.Name);
-    }
-
-    [Fact]
-    public async Task OneLookupFillsBothKeys()
-    {
-        var tenant = _env.AddTenant("Acme", "acme");
-        await _env.InfoProvider.GetByIdAsync(tenant.Id);
-
-        ChangeNameBehindTheCache(tenant.Id, "Changed");
-
-        Assert.Equal("Acme", (await _env.InfoProvider.GetBySlugAsync("acme"))!.Name);
-    }
-
-    [Fact]
-    public async Task InvalidateByIdAndSlugForgetsBoth()
-    {
-        var tenant = _env.AddTenant("Acme", "acme");
-        await _env.InfoProvider.GetByIdAsync(tenant.Id);
-        ChangeNameBehindTheCache(tenant.Id, "Changed");
-
-        _env.InfoProvider.Invalidate(tenant.Id, "ACME");
-
-        Assert.Equal("Changed", (await _env.InfoProvider.GetBySlugAsync("acme"))!.Name);
+        Assert.Equal("Changed", (await env.InfoProvider.GetByIdAsync(tenant.Id))!.Name);
     }
 
     [Fact]
@@ -258,10 +232,10 @@ public sealed class TenantInfoProviderTests : IDisposable
     [Fact]
     public async Task MissesAreNotRemembered()
     {
-        Assert.Null(await _env.InfoProvider.GetBySlugAsync("acme"));
+        Assert.Null(await _env.InfoProvider.GetByIdAsync(Guid.NewGuid()));
 
-        _env.AddTenant("Acme", "acme");
+        var tenant = _env.AddTenant("Acme", "acme");
 
-        Assert.NotNull(await _env.InfoProvider.GetBySlugAsync("acme"));
+        Assert.NotNull(await _env.InfoProvider.GetByIdAsync(tenant.Id));
     }
 }

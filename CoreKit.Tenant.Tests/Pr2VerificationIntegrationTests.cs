@@ -258,6 +258,9 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         var tenant = await SeedTenantAsync("Acme", "acme", TenantStatus.Active);
         var userId = Guid.NewGuid();
         await SeedTenantMemberAsync(tenant.Id, userId, isOwner: true);
+        // D-023: a tenant owner's tenant-scope permissions come from the provisioned Owner
+        // role, not from ownership itself. Grant that role's management permission explicitly.
+        await SeedAccessGrantAsync(tenant.Id, userId, AccessPermissionNames.RolesManage);
 
         using var scope = _provider.CreateScope();
         var principal = AuthenticatedPrincipal(userId);
@@ -331,13 +334,13 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
 
     private async Task<TenantEntity> SeedTenantAsync(string name, string slug, TenantStatus status)
     {
+        _ = slug;
         using var scope = _provider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TenantDbContext>();
         var tenant = new TenantEntity
         {
             Id = Guid.NewGuid(),
             Name = name,
-            Slug = slug,
             Status = status,
             CreatedAt = DateTime.UtcNow,
             StatusChangedAt = DateTime.UtcNow,

@@ -17,7 +17,7 @@ public interface ITenantMembershipQuery
     Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default);
 }
 
-public interface ITenantSlugLookup
+public interface ITenantIdLookup
 {
     Task<IReadOnlyList<Guid>> ListAllTenantIdsAsync(CancellationToken ct = default);
 }

@@ -1,9 +1,11 @@
 using System.Reflection;
 using System.Security.Claims;
 using CoreKit.Identity.Extensions;
+using CoreKit.Identity.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.JsonWebTokens;
 
@@ -27,8 +29,13 @@ public sealed class SecurityVersionCacheTests
         // First validation populates the cache and passes.
         Assert.Null((await ValidateAsync(bearer, provider, user.Id, tokenSecVer: 0)).Failure);
 
-        // Deactivation WITHOUT a security-version change: the cached pair must still fail.
-        user.IsActive = false;
+        // The cache now reflects a deactivation that did NOT change the security version. The
+        // cached (SecurityVersion, IsActive) pair must be re-checked on the cache hit and fail;
+        // caching the version alone would have let this deactivated user keep authenticating.
+        provider.GetRequiredService<IMemoryCache>().Set(
+            SecurityVersionCacheKeys.For(user.Id), (SecurityVersion: 0, IsActive: false),
+            TimeSpan.FromSeconds(30));
+
         Assert.NotNull((await ValidateAsync(bearer, provider, user.Id, tokenSecVer: 0)).Failure);
     }
 

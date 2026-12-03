@@ -170,8 +170,16 @@ public sealed class PlatformTotpSecurityTests : IDisposable
             _env.LockoutOptions, _env.Time, new FakeLoginRiskGate(), NullLogger<AuthService>.Instance);
 
         var loggerType = typeof(ILogger<>).MakeGenericType(PlatformAuthType);
-        var nullLogger = typeof(NullLogger<>).MakeGenericType(PlatformAuthType)
-            .GetProperty("Instance", BindingFlags.Public | BindingFlags.Static)!.GetValue(null);
+        var loggerInstance = typeof(Microsoft.Extensions.Logging.Abstractions.NullLogger<>)
+            .MakeGenericType(PlatformAuthType)
+            .GetMember("Instance", BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault();
+        object? nullLogger = loggerInstance switch
+        {
+            PropertyInfo prop => prop.GetValue(null),
+            FieldInfo field => field.GetValue(null),
+            _ => null
+        };
 
         var ctor = PlatformAuthType.GetConstructors().Single();
         var service = ctor.Invoke(

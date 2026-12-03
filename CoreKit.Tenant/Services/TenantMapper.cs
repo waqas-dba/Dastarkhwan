@@ -6,7 +6,6 @@ public static class TenantMapper
     {
         Id = tenant.Id,
         Name = tenant.Name,
-        Slug = tenant.Slug,
         Status = tenant.Status,
         StatusReason = tenant.StatusReason,
         CreatedAt = tenant.CreatedAt,
@@ -15,7 +14,7 @@ public static class TenantMapper
     };
 
     public static TenantInfo ToInfo(TenantEntity tenant)
-        => new(tenant.Id, tenant.Slug, tenant.Name, tenant.Status);
+        => new(tenant.Id, tenant.Name, tenant.Status);
 
     public static TenantSettingDto ToDto(TenantSetting setting) => new()
     {
@@ -37,7 +36,6 @@ public static class TenantMapper
     public static TenantMembershipDto ToMembershipDto(TenantMember member) => new()
     {
         TenantId = member.TenantId,
-        Slug = member.Tenant.Slug,
         Name = member.Tenant.Name,
         Status = member.Tenant.Status,
         IsOwner = member.IsOwner,

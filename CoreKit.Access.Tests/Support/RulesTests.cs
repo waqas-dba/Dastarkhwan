@@ -212,11 +212,15 @@ public sealed class EffectiveAccessTests
     }
 
     [Fact]
-    public void AnOwner_HasEveryPermission_EvenOnesNobodyDeclared()
+    public void AnOwner_HasOnlyThePermissionsTheyHold_NotImplicitlyEverything()
     {
-        var access = new EffectiveAccess(true, true, new HashSet<string>(), Array.Empty<string>());
+        // D-023: ownership is no longer implicit all-permissions. An owner's access is
+        // resolved from the protected Owner role into the permission set, so Has is
+        // permission-based and an owner does not hold permissions nobody granted.
+        var access = new EffectiveAccess(true, true, new HashSet<string> { "sales.create" }, Array.Empty<string>());
 
-        Assert.True(access.Has("anything.at.all"));
+        Assert.True(access.Has("sales.create"));
+        Assert.False(access.Has("anything.at.all"));
     }
 
     [Fact]

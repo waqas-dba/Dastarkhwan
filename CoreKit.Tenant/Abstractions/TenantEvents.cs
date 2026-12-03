@@ -37,16 +37,16 @@ public sealed record TenantMemberOwnershipChanged(
     Guid TenantId, Guid UserId, bool IsOwner, DateTime OccurredAt) : ITenantIntegrationEvent;
 
 public sealed record TenantCreatedEvent(
-    Guid TenantId, string Slug, string Name, TenantStatus Status, DateTime OccurredAt) : ITenantEvent;
+    Guid TenantId, string Name, TenantStatus Status, DateTime OccurredAt) : ITenantEvent;
 
 public sealed record TenantUpdatedEvent(
-    Guid TenantId, string Slug, string Name, DateTime OccurredAt) : ITenantEvent;
+    Guid TenantId, string Name, DateTime OccurredAt) : ITenantEvent;
 
 public sealed record TenantStatusChangedEvent(
     Guid TenantId, TenantStatus From, TenantStatus To, string? Reason, DateTime OccurredAt) : ITenantEvent;
 
 public sealed record TenantDeletedEvent(
-    Guid TenantId, string Slug, DateTime OccurredAt) : ITenantEvent;
+    Guid TenantId, DateTime OccurredAt) : ITenantEvent;
 
 public sealed record TenantMemberAddedEvent(
     Guid TenantId, Guid UserId, bool IsOwner, DateTime OccurredAt) : ITenantEvent;

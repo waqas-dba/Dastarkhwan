@@ -33,7 +33,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var setter = new TestTenantContextSetter();
         var membership = new FakeTenantMembershipReader();
         membership.Members[(tenantId, userId)] = new TenantMemberInfo(false);
-        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", "acme", TenantStatus.Active));
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Active));
         var nextCalled = false;
         var middleware = new TenantResolutionMiddleware(
             _ => { nextCalled = true; return Task.CompletedTask; },
@@ -43,7 +43,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         context.RequestServices = CreateTestServices();
         context.User = Authenticated(userId);
         context.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
-        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, null, "header")) };
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "header")) };
 
         await middleware.InvokeAsync(context, membership, strategies, provider, setter);
 
@@ -58,7 +58,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var tenantId = Guid.NewGuid();
         var setter = new TestTenantContextSetter();
         var membership = new FakeTenantMembershipReader();
-        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", "acme", TenantStatus.Active));
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Active));
         var nextCalled = false;
         var middleware = new TenantResolutionMiddleware(
             _ => { nextCalled = true; return Task.CompletedTask; },
@@ -67,7 +67,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var context = new DefaultHttpContext();
         context.RequestServices = CreateTestServices();
         context.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
-        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, null, "header")) };
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "header")) };
 
         await middleware.InvokeAsync(context, membership, strategies, provider, setter);
 
@@ -82,14 +82,14 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var tenantId = Guid.NewGuid();
         var setter = new TestTenantContextSetter();
         var membership = new FakeTenantMembershipReader();
-        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", "acme", TenantStatus.Active));
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Active));
         var middleware = new TenantResolutionMiddleware(
             _ => Task.CompletedTask,
             Options.Create(new TenantOptions()),
             NullLogger<TenantResolutionMiddleware>.Instance);
         var context = new DefaultHttpContext();
         context.RequestServices = CreateTestServices();
-        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, null, "header")) };
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "header")) };
 
         await middleware.InvokeAsync(context, membership, strategies, provider, setter);
 
@@ -129,7 +129,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var userId = Guid.NewGuid();
         var setter = new TestTenantContextSetter();
         var membership = new FakeTenantMembershipReader();
-        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", "acme", TenantStatus.Active));
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Active));
         var nextCalled = false;
         var middleware = new TenantResolutionMiddleware(
             _ => { nextCalled = true; return Task.CompletedTask; },
@@ -139,7 +139,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         context.RequestServices = CreateTestServices();
         context.User = Authenticated(userId);
         context.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
-        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, null, "claim")) };
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "claim")) };
 
         await middleware.InvokeAsync(context, membership, strategies, provider, setter);
 
@@ -160,7 +160,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var context = new DefaultHttpContext();
         context.RequestServices = CreateTestServices();
         context.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
-        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(Guid.NewGuid(), null, "header")) };
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(Guid.NewGuid(), "header")) };
 
         await middleware.InvokeAsync(context, new FakeTenantMembershipReader(), strategies, new FakeTenantInfoProvider(), setter);
 
@@ -181,8 +181,8 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var context = new DefaultHttpContext();
         context.RequestServices = CreateTestServices();
         context.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
-        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", "acme", TenantStatus.Suspended));
-        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, null, "header")) };
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Suspended));
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "header")) };
 
         await middleware.InvokeAsync(context, new FakeTenantMembershipReader(), strategies, provider, setter);
 
@@ -205,12 +205,12 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         context.RequestServices = CreateTestServices();
         context.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
         var provider = new FakeTenantInfoProvider(
-            new TenantInfo(own, "Own", "own", TenantStatus.Active),
-            new TenantInfo(other, "Other", "other", TenantStatus.Active));
+            new TenantInfo(own, "Own", TenantStatus.Active),
+            new TenantInfo(other, "Other", TenantStatus.Active));
         var strategies = new ITenantResolutionStrategy[]
         {
-            new FixedStrategy(new TenantIdentifier(own, null, "claim")),
-            new FixedStrategy(new TenantIdentifier(other, null, "header"))
+            new FixedStrategy(new TenantIdentifier(own, "claim")),
+            new FixedStrategy(new TenantIdentifier(other, "header"))
         };
 
         await middleware.InvokeAsync(context, new FakeTenantMembershipReader(), strategies, provider, setter);
@@ -226,7 +226,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var tenantId = Guid.NewGuid();
         var setter = new TestTenantContextSetter();
         var membership = new FakeTenantMembershipReader();
-        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", "acme", TenantStatus.Active));
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Active));
         var nextCalled = false;
         var middleware = new TenantResolutionMiddleware(
             _ => { nextCalled = true; return Task.CompletedTask; },
@@ -236,7 +236,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         context.RequestServices = CreateTestServices();
         context.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", "not-a-guid") }, "test"));
         context.Items[AccessScopeContextItemKeys.TenantId] = Guid.NewGuid();
-        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, null, "claim")) };
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "claim")) };
 
         await middleware.InvokeAsync(context, membership, strategies, provider, setter);
 

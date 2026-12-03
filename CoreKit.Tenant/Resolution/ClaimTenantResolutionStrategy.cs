@@ -22,7 +22,7 @@ public sealed class ClaimTenantResolutionStrategy : ITenantResolutionStrategy
         var value = user.FindFirst(_options.ClaimType)?.Value;
 
         TenantIdentifier? identifier = Guid.TryParse(value, out var id) && id != Guid.Empty
-            ? new TenantIdentifier(id, null, "claim")
+            ? new TenantIdentifier(id, "claim")
             : null;
 
         return Task.FromResult(identifier);

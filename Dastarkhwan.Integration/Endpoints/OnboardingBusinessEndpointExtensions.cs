@@ -10,7 +10,6 @@ namespace Dastarkhwan.Integration.Endpoints;
 public sealed class CreateOnboardingBusinessRequest
 {
     public string Name { get; set; } = string.Empty;
-    public string? Slug { get; set; }
 }
 
 public static class OnboardingBusinessEndpointExtensions
@@ -26,11 +25,11 @@ public static class OnboardingBusinessEndpointExtensions
             IOnboardingBusinessService service,
             CancellationToken ct) =>
         {
-            var result = await service.CreateBusinessAsync(request.Name, request.Slug, ct);
+            var result = await service.CreateBusinessAsync(request.Name, ct);
 
             if (result.IsSuccess)
             {
-                var payload = new { tenantId = result.TenantId, slug = result.Slug, name = result.Name };
+                var payload = new { tenantId = result.TenantId, name = result.Name };
 
                 // 200 when the person already had a shop, 201 only when one was really created.
                 // The Location now points at a route that exists (the owner can read it since the H2 fix).

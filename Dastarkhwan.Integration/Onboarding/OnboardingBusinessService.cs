@@ -13,7 +13,6 @@ public sealed class OnboardingBusinessResult
     public bool IsSuccess { get; init; }
     public bool AlreadyExisted { get; init; }
     public Guid? TenantId { get; init; }
-    public string? Slug { get; init; }
     public string? Name { get; init; }
     public string? Error { get; init; }
     public string? ErrorCode { get; init; }
@@ -29,7 +28,7 @@ public interface IOnboardingBusinessService
     /// an active tenant, that tenant is returned instead of creating a duplicate.
     /// </summary>
     Task<OnboardingBusinessResult> CreateBusinessAsync(
-        string name, string? slug, CancellationToken ct = default);
+        string name, CancellationToken ct = default);
 }
 
 public sealed class OnboardingBusinessService : IOnboardingBusinessService
@@ -52,7 +51,7 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
     }
 
     public async Task<OnboardingBusinessResult> CreateBusinessAsync(
-        string name, string? slug, CancellationToken ct = default)
+        string name, CancellationToken ct = default)
     {
         var current = await _auth.GetCurrentUserAsync(ct);
         if (current.IsFailure)
@@ -97,7 +96,6 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             new CreateTenantRequest
             {
                 Name = name,
-                Slug = slug,
                 ActivateImmediately = true,
                 OwnerUserId = user.Id
             },
@@ -127,14 +125,14 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         if (outcome.AlreadyExisted)
         {
             _logger.LogInformation(
-                "User {UserId} already owns tenant {TenantId} ({Slug}); returning existing.",
-                user.Id, tenant.Id, tenant.Slug);
+                "User {UserId} already owns tenant {TenantId}; returning existing.",
+                user.Id, tenant.Id);
         }
         else
         {
             _logger.LogInformation(
-                "User {UserId} created business {TenantId} ({Slug}) with name '{Name}'.",
-                user.Id, tenant.Id, tenant.Slug, tenant.Name);
+                "User {UserId} created business {TenantId} with name '{Name}'.",
+                user.Id, tenant.Id, tenant.Name);
         }
 
         return new OnboardingBusinessResult
@@ -142,7 +140,6 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             IsSuccess = true,
             AlreadyExisted = outcome.AlreadyExisted,
             TenantId = tenant.Id,
-            Slug = tenant.Slug,
             Name = tenant.Name
         };
     }

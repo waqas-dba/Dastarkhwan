@@ -85,8 +85,6 @@ public sealed class TenantResolutionMiddleware
 
             if (identifier.Id is { } id)
                 info = await provider.GetByIdAsync(id, ct);
-            else if (!string.IsNullOrWhiteSpace(identifier.Slug))
-                info = await provider.GetBySlugAsync(identifier.Slug, ct);
 
             if (info is null)
             {

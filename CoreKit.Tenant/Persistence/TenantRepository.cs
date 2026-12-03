@@ -8,13 +8,8 @@ public interface ITenantRepository
     /// <summary>Read-only batch lookup.</summary>
     Task<IReadOnlyList<TenantEntity>> FindByIdsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct = default);
 
-    /// <summary>Read-only. The slug must already be normalized.</summary>
-    Task<TenantEntity?> FindBySlugAsync(string slug, CancellationToken ct = default);
-
     /// <summary>Tracked: change it, then save through the unit of work.</summary>
     Task<TenantEntity?> FindForUpdateAsync(Guid id, CancellationToken ct = default);
-
-    Task<bool> SlugExistsAsync(string slug, Guid? excludingTenantId, CancellationToken ct = default);
 
     Task<(IReadOnlyList<TenantEntity> Items, int TotalCount)> ListAsync(
         string? search, TenantStatus? status, int page, int pageSize, CancellationToken ct = default);
@@ -48,15 +43,8 @@ public sealed class TenantRepository : ITenantRepository
             .ToListAsync(ct);
     }
 
-    public Task<TenantEntity?> FindBySlugAsync(string slug, CancellationToken ct = default)
-        => _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.Slug == slug, ct);
-
     public Task<TenantEntity?> FindForUpdateAsync(Guid id, CancellationToken ct = default)
         => _db.Tenants.FirstOrDefaultAsync(t => t.Id == id, ct);
-
-    public Task<bool> SlugExistsAsync(string slug, Guid? excludingTenantId, CancellationToken ct = default)
-        => _db.Tenants.AnyAsync(
-            t => t.Slug == slug && (excludingTenantId == null || t.Id != excludingTenantId.Value), ct);
 
     public async Task<(IReadOnlyList<TenantEntity> Items, int TotalCount)> ListAsync(
         string? search, TenantStatus? status, int page, int pageSize, CancellationToken ct = default)
@@ -66,7 +54,7 @@ public sealed class TenantRepository : ITenantRepository
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim().ToLowerInvariant();
-            query = query.Where(t => t.Slug.Contains(term) || t.Name.ToLower().Contains(term));
+            query = query.Where(t => t.Name.ToLower().Contains(term));
         }
 
         if (status.HasValue)
@@ -79,7 +67,7 @@ public sealed class TenantRepository : ITenantRepository
             int.MaxValue);
 
         var items = await query
-            .OrderBy(t => t.Slug)
+            .OrderBy(t => t.Name)
             .Skip(skip)
             .Take(pageSize)
             .ToListAsync(ct);

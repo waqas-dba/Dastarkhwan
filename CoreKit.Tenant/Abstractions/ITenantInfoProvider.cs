@@ -6,6 +6,4 @@ public interface ITenantInfoProvider
 
     Task<IReadOnlyDictionary<Guid, TenantInfo>> GetByIdsAsync(
         IReadOnlyCollection<Guid> ids, CancellationToken ct = default);
-
-    Task<TenantInfo?> GetBySlugAsync(string slug, CancellationToken ct = default);
 }

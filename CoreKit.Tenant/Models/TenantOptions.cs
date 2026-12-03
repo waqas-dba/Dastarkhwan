@@ -11,30 +11,15 @@ public sealed class TenantOptions
     /// </summary>
     public bool PersistOutboxMessages { get; set; } = true;
 
-    /// <summary>Slugs nobody may take, because they usually mean something to the platform.</summary>
-    public static readonly IReadOnlyList<string> DefaultReservedSlugs = new[]
-    {
-        "www", "api", "app", "admin", "root", "system", "platform", "support", "help", "status",
-        "mail", "static", "assets", "cdn", "auth", "login", "signup", "dashboard", "billing", "docs", "blog"
-    };
-
-    /// <summary>Added to <see cref="DefaultReservedSlugs"/>.</summary>
-    public List<string> AdditionalReservedSlugs { get; set; } = new();
-
     public int MaxSettingsPerTenant { get; set; } = 200;
 
-    /// <summary>How long a tenant's id, slug and status are remembered. 0 turns the cache off.</summary>
+    /// <summary>How long a tenant's id and status are remembered. 0 turns the cache off.</summary>
     public int InfoCacheSeconds { get; set; } = 0;
 
     /// <summary>How long a user's tenant membership is remembered. 0 turns the cache off.</summary>
     public int MembershipCacheSeconds { get; set; } = 0;
 
     public TenantResolutionOptions Resolution { get; set; } = new();
-
-    public IReadOnlyCollection<string> GetReservedSlugs()
-        => DefaultReservedSlugs
-            .Concat(AdditionalReservedSlugs.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim().ToLowerInvariant()))
-            .ToList();
 }
 
 public sealed class TenantResolutionOptions

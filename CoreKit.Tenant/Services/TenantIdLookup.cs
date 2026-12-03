@@ -3,11 +3,11 @@ using CoreKit.Tenant.Persistence;
 
 namespace CoreKit.Tenant.Services;
 
-public sealed class TenantSlugLookup : ITenantSlugLookup
+public sealed class TenantIdLookup : ITenantIdLookup
 {
     private const int PageSize = 200;
     private readonly ITenantRepository _tenants;
-    public TenantSlugLookup(ITenantRepository tenants) => _tenants = tenants;
+    public TenantIdLookup(ITenantRepository tenants) => _tenants = tenants;
 
     public async Task<IReadOnlyList<Guid>> ListAllTenantIdsAsync(CancellationToken ct = default)
     {

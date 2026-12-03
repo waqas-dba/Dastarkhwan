@@ -31,6 +31,9 @@ public sealed class AccessBackgroundContextTests : IDisposable
         _connection.Open();
         _connection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
         _provider = BuildServices().BuildServiceProvider();
+        // Membership alone no longer implies permissions (D-023): an allowed tenant member must also
+        // hold a role that grants the permission before it can issue a grant.
+        _members.SetGrant(GrantTenantPermission);
 
         using var scope = _provider.CreateScope();
         scope.ServiceProvider.GetRequiredService<AccessDbContext>().Database.EnsureCreated();
@@ -75,6 +78,28 @@ public sealed class AccessBackgroundContextTests : IDisposable
         db.Assignments.Add(new AccessAssignment
         {
             RoleId = role.Id, UserId = userId, ScopeType = role.ScopeType, ScopeId = role.ScopeId,
+            MembershipGeneration = 1, AssignedAt = _time.GetUtcNow().UtcDateTime
+        });
+        db.SaveChanges();
+    }
+
+    private void GrantTenantPermission(Guid tenant, Guid user, string permission)
+    {
+        using var scope = _provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AccessDbContext>();
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var role = new AccessRole
+        {
+            Id = Guid.NewGuid(), ScopeType = AccessScope.TenantType, ScopeId = tenant,
+            Name = "Background tenant grant " + suffix, NormalizedName = "BACKGROUND TENANT GRANT " + suffix,
+            CreatedAt = _time.GetUtcNow().UtcDateTime,
+            ConcurrencyStamp = Guid.NewGuid()
+        };
+        role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
+        db.Roles.Add(role);
+        db.Assignments.Add(new AccessAssignment
+        {
+            RoleId = role.Id, UserId = user, ScopeType = role.ScopeType, ScopeId = role.ScopeId,
             MembershipGeneration = 1, AssignedAt = _time.GetUtcNow().UtcDateTime
         });
         db.SaveChanges();
@@ -548,8 +573,15 @@ public sealed class AccessBackgroundContextTests : IDisposable
         private readonly ConcurrentDictionary<(Guid Tenant, Guid User), bool> _members = new();
         private readonly ConcurrentDictionary<(Guid Platform, Guid User), bool> _platformMembers = new();
         private readonly ConcurrentDictionary<Guid, bool> _everyone = new();
+        private Action<Guid, Guid, string>? _grant;
 
-        public void Allow(Guid tenant, Guid user) => _members[(tenant, user)] = true;
+        public void SetGrant(Action<Guid, Guid, string> grant) => _grant = grant;
+
+        public void Allow(Guid tenant, Guid user)
+        {
+            _members[(tenant, user)] = true;
+            _grant?.Invoke(tenant, user, Permission);
+        }
 
         public void AllowPlatform(Guid platform, Guid user) => _platformMembers[(platform, user)] = true;
 

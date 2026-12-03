@@ -56,7 +56,7 @@ public sealed class OnboardingStatusService : IOnboardingStatusService
                 continue;
 
             tenants.Add(new OnboardingTenant(
-                info.Id, info.Slug, info.Name, info.Status.ToString(), membership.IsOwner));
+                info.Id, info.Name, info.Status.ToString(), membership.IsOwner));
         }
 
         var preferred = tenants.Count == 0

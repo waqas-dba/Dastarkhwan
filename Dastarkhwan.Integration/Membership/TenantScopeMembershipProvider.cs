@@ -21,7 +21,7 @@ public sealed class TenantScopeMembershipProvider : IScopeMembershipProvider
     public async Task<AccessMember?> FindAsync(Guid scopeId, Guid userId, CancellationToken ct = default)
     {
         var info = await _reader.FindFreshAsync(scopeId, userId, ct);
-        return info is null ? null : new AccessMember(false, info.MembershipGeneration);
+        return info is null ? null : new AccessMember(info.IsOwner, info.MembershipGeneration);
     }
 
     public async Task<IReadOnlyList<AccessScope>> ListScopesForUserAsync(Guid userId, CancellationToken ct = default)

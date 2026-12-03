@@ -7,7 +7,7 @@ public static class OnboardingStages
     public const string Ready = "ready";
 }
 
-public sealed record OnboardingTenant(Guid Id, string Slug, string Name, string Status, bool IsOwner);
+public sealed record OnboardingTenant(Guid Id, string Name, string Status, bool IsOwner);
 
 public sealed record OnboardingStatus(
     string Stage,

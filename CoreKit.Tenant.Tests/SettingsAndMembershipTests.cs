@@ -425,7 +425,7 @@ public sealed class TenantMembershipServiceTests : IDisposable
 
         var list = ResultAssert.Ok(await Svc.ListForUserAsync(user));
 
-        Assert.Equal(new[] { "acme", "other" }, list.Select(m => m.Slug));
+        Assert.Equal(new[] { "Acme", "Other" }, list.Select(m => m.Name));
         Assert.True(list[0].IsOwner && list[0].IsDefault);
         Assert.Equal(TenantStatus.Suspended, list[1].Status);
     }

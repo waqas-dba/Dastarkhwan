@@ -20,7 +20,7 @@ public interface ITenantService
     Task<TenantResult<OnboardingTenantOutcome>> EnsureOnboardingTenantAsync(
         CreateTenantRequest request, Guid ownerUserId, CancellationToken ct = default);
 
-    /// <summary>A tenant may rename itself. Changing the slug is platform only.</summary>
+    /// <summary>A tenant may rename itself.</summary>
     Task<TenantResult<TenantDto>> UpdateAsync(Guid id, UpdateTenantRequest request, CancellationToken ct = default);
 
     /// <summary>Platform only. Pending or Suspended to Active.</summary>

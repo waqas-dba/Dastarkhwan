@@ -114,7 +114,7 @@ public sealed class TenantOutboxTests : IDisposable
     [Fact]
     public void Stage_RefusesAnUntrackedTenant()
     {
-        var detached = new TenantEntity { Id = Guid.NewGuid(), Name = "X", Slug = "x", ConcurrencyStamp = Guid.NewGuid() };
+        var detached = new TenantEntity { Id = Guid.NewGuid(), Name = "X", ConcurrencyStamp = Guid.NewGuid() };
         var member = new TenantMember { TenantId = detached.Id, UserId = Guid.NewGuid(), MembershipGeneration = 1 };
 
         Assert.Throws<InvalidOperationException>(() =>

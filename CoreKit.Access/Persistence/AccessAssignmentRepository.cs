@@ -83,9 +83,12 @@ internal sealed class AccessAssignmentRepository : IAccessAssignmentRepository
         }
         else
         {
-            if (membershipGeneration is not { } generation)
-                return Array.Empty<Guid>();
-            query = query.Where(a => a.MembershipGeneration == generation);
+            // When a generation is supplied, restrict to holders at that generation. When it is
+            // null (e.g. the sole-owner guard, which cannot see Tenant's membership flag), count
+            // every current holder of the role in the scope — the conservative approximation
+            // documented on IsSoleTenantOwnerAsync — rather than reporting none.
+            if (membershipGeneration is { } generation)
+                query = query.Where(a => a.MembershipGeneration == generation);
         }
 
         return await query.Select(a => a.UserId).Distinct().ToListAsync(ct);

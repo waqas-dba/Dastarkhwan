@@ -1,7 +1,7 @@
 ﻿namespace CoreKit.Tenant.Abstractions;
 
-/// <summary>What a strategy found: a tenant id, a slug, or both, and where it came from.</summary>
-public sealed record TenantIdentifier(Guid? Id, string? Slug, string Source);
+/// <summary>What a strategy found: a tenant id and where it came from.</summary>
+public sealed record TenantIdentifier(Guid? Id, string Source);
 
 /// <summary>
 /// One way of finding the tenant of a request. Register your own (for example a custom-domain lookup in a

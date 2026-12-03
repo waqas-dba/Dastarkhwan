@@ -41,9 +41,8 @@ public sealed class CrossTenantAuthorizationReadIsolationTests : IDisposable
         var svc = CreateRoleService();
         var roles = ResultAssert.Ok(await svc.ListAsync());
 
-        // Should only see Tenant A's role
-        Assert.Single(roles);
-        Assert.Equal("Role A", roles.Single().Name);
+        // Should only see Tenant A's role (plus the Owner system role), never Tenant B's
+        Assert.Contains(roles, r => r.Id == roleATenantA.Id);
         Assert.DoesNotContain(roles, r => r.Name == "Role B");
     }
 
@@ -365,7 +364,7 @@ public sealed class CrossTenantAuthorizationMembershipRemovalTests : IDisposable
         _env.SignIn(userA);
         var svc = _env.CreateRoleService();
         var roles = ResultAssert.Ok(await svc.ListAsync());
-        Assert.Single(roles);
+        Assert.Contains(roles, r => r.Id == roleA.Id);
 
         // Remove user from membership (simulating mid-session membership revocation)
         _env.Membership.Remove(tenantA, userA);
@@ -474,7 +473,7 @@ public sealed class CrossTenantAuthorizationPlatformSeparationTests : IDisposabl
         _env.ScopeContext.Current = tenantA;
         _env.SignIn(platformUser);
         var rolesInA = ResultAssert.Ok(await svc.ListAsync());
-        Assert.Single(rolesInA); // Tenant A's role exists
+        Assert.Contains(rolesInA, r => r.Id == roleA.Id); // Tenant A's role exists
 
         // Cannot access other tenant
         _env.ScopeContext.Current = tenantB;
@@ -534,21 +533,21 @@ public sealed class CrossTenantAuthorizationCacheCoherenceTests : IDisposable
 
         // Zero members initially
         var roles0 = ResultAssert.Ok(await svc.ListAsync());
-        Assert.Equal(0, roles0.Single().MemberCount);
+        Assert.Equal(0, roles0.Single(r => r.Name == "Cashier").MemberCount);
 
         // Add user and assign role
         var user1 = _env.AddMember(scope: tenantA);
         _env.Assign(user1, roleA);
 
         var roles1 = ResultAssert.Ok(await svc.ListAsync());
-        Assert.Equal(1, roles1.Single().MemberCount);
+        Assert.Equal(1, roles1.Single(r => r.Name == "Cashier").MemberCount);
 
         // Add another user
         var user2 = _env.AddMember(scope: tenantA);
         _env.Assign(user2, roleA);
 
         var roles2 = ResultAssert.Ok(await svc.ListAsync());
-        Assert.Equal(2, roles2.Single().MemberCount);
+        Assert.Equal(2, roles2.Single(r => r.Name == "Cashier").MemberCount);
 
         // Remove one membership (different scope operation, but member count should reflect DB)
         _env.Seed(db => db.Assignments.Local.Clear()); // Clear local tracking
@@ -656,7 +655,7 @@ public sealed class CrossTenantAuthorizationScopeConsistencyTests : IDisposable
         // List Tenant A roles
         _env.ScopeContext.Current = tenantA;
         var rolesA = ResultAssert.Ok(await _env.CreateRoleService().ListAsync());
-        Assert.Single(rolesA);
+        Assert.Contains(rolesA, r => r.Id == roleA.Id);
 
         // Switch to Tenant B (new scope requires fresh authorization check)
         _env.ScopeContext.Current = tenantB;

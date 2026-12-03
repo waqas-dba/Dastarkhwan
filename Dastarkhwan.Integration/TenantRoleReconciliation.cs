@@ -23,7 +23,7 @@ public static class TenantRoleReconciliation
         ArgumentNullException.ThrowIfNull(services);
 
         using var scope = services.CreateScope();
-        var tenantLookup = scope.ServiceProvider.GetRequiredService<ITenantSlugLookup>();
+        var tenantLookup = scope.ServiceProvider.GetRequiredService<ITenantIdLookup>();
         var membershipQuery = scope.ServiceProvider.GetRequiredService<ITenantMembershipQuery>();
         var membershipReader = scope.ServiceProvider.GetRequiredService<ITenantMembershipReader>();
         var maintenance = scope.ServiceProvider.GetRequiredService<IAccessMaintenance>();

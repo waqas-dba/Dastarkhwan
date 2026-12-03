@@ -48,7 +48,7 @@ public sealed class IntegrationEventTests
     {
         var tenantId = Guid.NewGuid();
 
-        await PublisherWith().PublishAsync(new TenantCreatedEvent(tenantId, "acme", "Acme", TenantStatus.Active, Moment));
+        await PublisherWith().PublishAsync(new TenantCreatedEvent(tenantId, "Acme", TenantStatus.Active, Moment));
 
         Assert.Equal(new TenantCreated(tenantId, Moment), Assert.Single(_kernelEvents));
     }
@@ -58,7 +58,7 @@ public sealed class IntegrationEventTests
     {
         var tenantId = Guid.NewGuid();
 
-        await PublisherWith().PublishAsync(new TenantDeletedEvent(tenantId, "acme", Moment));
+        await PublisherWith().PublishAsync(new TenantDeletedEvent(tenantId, Moment));
 
         Assert.Equal(new TenantDeleted(tenantId, Moment), Assert.Single(_kernelEvents));
     }
@@ -77,7 +77,7 @@ public sealed class IntegrationEventTests
     [Fact]
     public async Task OtherTenantEvents_AreNotAnnouncedToOtherModules()
     {
-        await PublisherWith().PublishAsync(new TenantUpdatedEvent(Guid.NewGuid(), "acme", "Acme", Moment));
+        await PublisherWith().PublishAsync(new TenantUpdatedEvent(Guid.NewGuid(), "Acme", Moment));
         await PublisherWith().PublishAsync(
             new TenantStatusChangedEvent(Guid.NewGuid(), TenantStatus.Active, TenantStatus.Suspended, null, Moment));
 
@@ -87,7 +87,7 @@ public sealed class IntegrationEventTests
     [Fact]
     public async Task TenantsOwnHandlers_StillReceiveTheRichEvent()
     {
-        await PublisherWith().PublishAsync(new TenantCreatedEvent(Guid.NewGuid(), "acme", "Acme", TenantStatus.Active, Moment));
+        await PublisherWith().PublishAsync(new TenantCreatedEvent(Guid.NewGuid(), "Acme", TenantStatus.Active, Moment));
 
         Assert.Single(_tenantEvents);
         Assert.Single(_kernelEvents);
@@ -99,7 +99,7 @@ public sealed class IntegrationEventTests
         var publisher = PublisherWith(s =>
             s.AddSingleton<ITenantIntegrationEventHandler<TenantDeleted>>(new KernelThrower<TenantDeleted>()));
 
-        await publisher.PublishAsync(new TenantDeletedEvent(Guid.NewGuid(), "acme", Moment));
+        await publisher.PublishAsync(new TenantDeletedEvent(Guid.NewGuid(), Moment));
 
         Assert.Single(_kernelEvents);   // the healthy handler still ran
     }

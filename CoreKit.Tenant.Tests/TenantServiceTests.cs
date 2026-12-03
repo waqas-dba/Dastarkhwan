@@ -9,17 +9,15 @@ public sealed class TenantServiceCreateTests : IDisposable
     private TenantService Svc => _env.CreateTenantService();
 
     [Fact]
-    public async Task Create_ActivatesByDefault_AndBuildsTheSlugFromTheName()
+    public async Task Create_ActivatesByDefault()
     {
         var dto = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "  Acme Foods " }));
 
         Assert.Equal("Acme Foods", dto.Name);
-        Assert.Equal("acme-foods", dto.Slug);
         Assert.Equal(TenantStatus.Active, dto.Status);
         Assert.Equal(_env.UtcNow, dto.CreatedAt);
 
         var row = _env.Read(db => db.Tenants.AsNoTracking().Single(t => t.Id == dto.Id));
-        Assert.Equal("acme-foods", row.Slug);
         Assert.NotEqual(Guid.Empty, row.ConcurrencyStamp);
     }
 
@@ -30,14 +28,6 @@ public sealed class TenantServiceCreateTests : IDisposable
             new CreateTenantRequest { Name = "Acme", ActivateImmediately = false }));
 
         Assert.Equal(TenantStatus.Pending, dto.Status);
-    }
-
-    [Fact]
-    public async Task Create_NormalizesAnExplicitSlug()
-    {
-        var dto = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme", Slug = "  My-Shop " }));
-
-        Assert.Equal("my-shop", dto.Slug);
     }
 
     [Theory]
@@ -51,70 +41,6 @@ public sealed class TenantServiceCreateTests : IDisposable
     public async Task Create_RejectsATooLongName()
         => ResultAssert.Fails(
             await Svc.CreateAsync(new CreateTenantRequest { Name = new string('a', 201) }), TenantErrorKind.Validation);
-
-    [Theory]
-    [InlineData("ab")]
-    [InlineData("-abc")]
-    [InlineData("ab--cd")]
-    [InlineData("has space")]
-    [InlineData("under_score")]
-    public async Task Create_RejectsAnInvalidSlug(string slug)
-        => ResultAssert.Fails(
-            await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme", Slug = slug }), TenantErrorKind.Validation);
-
-    [Fact]
-    public async Task Create_RejectsAReservedSlug()
-        => ResultAssert.Fails(
-            await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme", Slug = "admin" }), TenantErrorKind.Validation);
-
-    [Fact]
-    public async Task Create_RejectsConfiguredReservedSlugs()
-    {
-        _env.Config.AdditionalReservedSlugs.Add("shop");
-
-        ResultAssert.Fails(
-            await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme", Slug = "SHOP" }), TenantErrorKind.Validation);
-    }
-
-    [Fact]
-    public async Task Create_RejectsADuplicateSlug_IgnoringCase()
-    {
-        _env.AddTenant("Acme", "acme");
-
-        ResultAssert.Fails(
-            await Svc.CreateAsync(new CreateTenantRequest { Name = "Other", Slug = "ACME" }),
-            TenantErrorKind.Conflict);
-    }
-
-    [Fact]
-    public async Task Create_GeneratedSlugsGetASuffixWhenTaken()
-    {
-        _env.AddTenant("Acme Foods", "acme-foods");
-        _env.AddTenant("Acme Foods 2", "acme-foods-2");
-
-        var dto = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme Foods" }));
-
-        Assert.Equal("acme-foods-3", dto.Slug);
-    }
-
-    [Fact]
-    public async Task Create_GeneratedSlugsSkipReservedNames()
-    {
-        var dto = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Admin" }));
-
-        Assert.Equal("admin-2", dto.Slug);
-    }
-
-    [Theory]
-    [InlineData("ab", "tenant-ab")]
-    [InlineData("\u0627\u0631\u062f\u0648", "tenant")]
-    [InlineData("!!!", "tenant")]
-    public async Task Create_GeneratesAFallbackSlugForUnusableNames(string name, string expected)
-    {
-        var dto = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = name }));
-
-        Assert.Equal(expected, dto.Slug);
-    }
 
     [Fact]
     public async Task Create_WithOwner_AddsThemAsOwnerAndDefault()
@@ -185,15 +111,12 @@ public sealed class TenantServiceCreateTests : IDisposable
 
         var created = Assert.Single(_env.EventsOf<TenantCreatedEvent>());
         Assert.Equal(dto.Id, created.TenantId);
-        Assert.Equal("acme", created.Slug);
     }
 
     [Fact]
     public async Task Create_FailureLeavesNoAuditOrEvent()
     {
-        _env.AddTenant("Acme", "acme");
-
-        await Svc.CreateAsync(new CreateTenantRequest { Name = "Other", Slug = "acme" });
+        await Svc.CreateAsync(new CreateTenantRequest { Name = "" });
 
         Assert.Empty(_env.EventsOf<TenantCreatedEvent>());
         Assert.Empty(_env.Read(db => db.AuditEntries.ToList()));
@@ -226,29 +149,6 @@ public sealed class TenantServiceUpdateTests : IDisposable
     }
 
     [Fact]
-    public async Task Update_PlatformCanChangeTheSlug()
-    {
-        var tenant = _env.AddTenant("Acme", "acme");
-
-        var dto = ResultAssert.Ok(await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Slug = " New-Slug " }));
-
-        Assert.Equal("new-slug", dto.Slug);
-    }
-
-    [Fact]
-    public async Task Update_TenantMayRenameItselfButNotChangeItsSlug()
-    {
-        var tenant = _env.AddTenant("Acme", "acme");
-        _env.Actor.IsPlatformAdmin = false;
-        using var _ = _env.CurrentTenant.Change(tenant.Id);
-
-        ResultAssert.Ok(await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Name = "Renamed" }));
-        ResultAssert.Fails(
-            await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Slug = "other" }),
-            TenantErrorKind.Forbidden, "tenant.platform_only");
-    }
-
-    [Fact]
     public async Task Update_RefusesAnotherTenant()
     {
         var own = _env.AddTenant("Own", "own");
@@ -278,37 +178,12 @@ public sealed class TenantServiceUpdateTests : IDisposable
     }
 
     [Fact]
-    public async Task Update_RejectsAnInvalidName_AndAnInvalidSlug()
+    public async Task Update_RejectsAnInvalidName()
     {
         var tenant = _env.AddTenant("Acme", "acme");
 
         ResultAssert.Fails(
             await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Name = "  " }), TenantErrorKind.Validation);
-        ResultAssert.Fails(
-            await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Slug = "a" }), TenantErrorKind.Validation);
-        ResultAssert.Fails(
-            await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Slug = "admin" }), TenantErrorKind.Validation);
-    }
-
-    [Fact]
-    public async Task Update_RejectsADuplicateSlug()
-    {
-        var tenant = _env.AddTenant("Acme", "acme");
-        _env.AddTenant("Other", "other");
-
-        ResultAssert.Fails(
-            await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Slug = "OTHER" }), TenantErrorKind.Conflict);
-    }
-
-    [Fact]
-    public async Task Update_RefusedRequestChangesNothing()
-    {
-        var tenant = _env.AddTenant("Acme", "acme");
-
-        // The name is fine but the slug is not: the name must not be saved either.
-        await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Name = "Renamed", Slug = "a" });
-
-        Assert.Equal("Acme", _env.Read(db => db.Tenants.Single(t => t.Id == tenant.Id)).Name);
     }
 
     [Fact]
@@ -317,7 +192,7 @@ public sealed class TenantServiceUpdateTests : IDisposable
         var tenant = _env.AddTenant("Acme", "acme");
 
         var dto = ResultAssert.Ok(await Svc.UpdateAsync(
-            tenant.Id, new UpdateTenantRequest { Name = "Acme", Slug = "acme" }));
+            tenant.Id, new UpdateTenantRequest { Name = "Acme" }));
 
         Assert.Null(dto.UpdatedAt);
         Assert.Empty(_env.Read(db => db.AuditEntries.ToList()));
@@ -340,13 +215,10 @@ public sealed class TenantServiceUpdateTests : IDisposable
     {
         var tenant = _env.AddTenant("Acme", "acme");
         await _env.InfoProvider.GetByIdAsync(tenant.Id);
-        await _env.InfoProvider.GetBySlugAsync("acme");
 
-        await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Name = "Acme Ltd", Slug = "acme-ltd" });
+        await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Name = "Acme Ltd" });
 
         Assert.Equal("Acme Ltd", (await _env.InfoProvider.GetByIdAsync(tenant.Id))!.Name);
-        Assert.Null(await _env.InfoProvider.GetBySlugAsync("acme"));
-        Assert.NotNull(await _env.InfoProvider.GetBySlugAsync("acme-ltd"));
     }
 }
 
@@ -512,7 +384,7 @@ public sealed class TenantServiceStatusTests : IDisposable
         Assert.Contains(TenantAuditActions.Deleted, actions);
 
         var deleted = Assert.Single(_env.EventsOf<TenantDeletedEvent>());
-        Assert.Equal(tenant.Slug, deleted.Slug);
+        Assert.Equal(tenant.Id, deleted.TenantId);
     }
 
     [Theory]
@@ -568,7 +440,7 @@ public sealed class TenantServiceReadTests : IDisposable
 
         var dto = ResultAssert.Ok(await Svc.GetAsync(tenant.Id));
 
-        Assert.Equal("acme", dto.Slug);
+        Assert.Equal("Acme", dto.Name);
     }
 
     [Fact]
@@ -615,30 +487,30 @@ public sealed class TenantServiceReadTests : IDisposable
     }
 
     [Fact]
-    public async Task List_IsOrderedBySlug_AndPaged()
+    public async Task List_IsOrderedByName_AndPaged()
     {
-        _env.AddTenant("Bravo", "bravo");
-        _env.AddTenant("Alpha", "alpha");
-        _env.AddTenant("Charlie", "charlie");
+        _env.AddTenant("Bravo");
+        _env.AddTenant("Alpha");
+        _env.AddTenant("Charlie");
 
         var page = ResultAssert.Ok(await Svc.ListAsync(new TenantListQuery { Page = 2, PageSize = 2 }));
 
         Assert.Equal(3, page.TotalCount);
         Assert.Equal(2, page.TotalPages);
-        Assert.Equal(new[] { "charlie" }, page.Items.Select(t => t.Slug));
+        Assert.Equal(new[] { "Charlie" }, page.Items.Select(t => t.Name));
     }
 
     [Fact]
-    public async Task List_SearchesNameAndSlug_IgnoringCase()
+    public async Task List_SearchesByName_IgnoringCase()
     {
-        _env.AddTenant("Green Grocers", "greens");
-        _env.AddTenant("Blue Books", "bluebooks");
+        _env.AddTenant("Green Grocers");
+        _env.AddTenant("Blue Books");
 
         var byName = ResultAssert.Ok(await Svc.ListAsync(new TenantListQuery { Search = "GROCER" }));
-        var bySlug = ResultAssert.Ok(await Svc.ListAsync(new TenantListQuery { Search = "bluebo" }));
+        var byOtherName = ResultAssert.Ok(await Svc.ListAsync(new TenantListQuery { Search = "BLUE" }));
 
-        Assert.Equal(new[] { "greens" }, byName.Items.Select(t => t.Slug));
-        Assert.Equal(new[] { "bluebooks" }, bySlug.Items.Select(t => t.Slug));
+        Assert.Equal(new[] { "Green Grocers" }, byName.Items.Select(t => t.Name));
+        Assert.Equal(new[] { "Blue Books" }, byOtherName.Items.Select(t => t.Name));
     }
 
     [Fact]
@@ -649,7 +521,7 @@ public sealed class TenantServiceReadTests : IDisposable
 
         var page = ResultAssert.Ok(await Svc.ListAsync(new TenantListQuery { Status = TenantStatus.Suspended }));
 
-        Assert.Equal(new[] { "paused" }, page.Items.Select(t => t.Slug));
+        Assert.Equal(new[] { "Paused" }, page.Items.Select(t => t.Name));
     }
 
     [Theory]

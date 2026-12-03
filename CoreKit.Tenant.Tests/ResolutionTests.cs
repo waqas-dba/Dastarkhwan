@@ -26,7 +26,7 @@ public sealed class TenantResolutionStrategyTests
 
         var result = await new ClaimTenantResolutionStrategy(Options.Create(_config)).ResolveAsync(context);
 
-        Assert.Equal(new TenantIdentifier(id, null, "claim"), result);
+        Assert.Equal(new TenantIdentifier(id, "claim"), result);
     }
 
     [Fact]
@@ -65,7 +65,7 @@ public sealed class TenantResolutionStrategyTests
     }
 
     [Fact]
-    public async Task Header_WhenTrusted_ReadsAnIdOrASlug()
+    public async Task Header_WhenTrusted_ReadsTheId_AndIgnoresNonGuidValues()
     {
         _config.Resolution.TrustHeader = true;
         var strategy = new HeaderTenantResolutionStrategy(Options.Create(_config));
@@ -73,11 +73,11 @@ public sealed class TenantResolutionStrategyTests
 
         var byId = new DefaultHttpContext();
         byId.Request.Headers["X-Tenant-Id"] = $"  {id} ";
-        var bySlug = new DefaultHttpContext();
-        bySlug.Request.Headers["X-Tenant-Id"] = "acme";
+        var notAGuid = new DefaultHttpContext();
+        notAGuid.Request.Headers["X-Tenant-Id"] = "acme";
 
-        Assert.Equal(new TenantIdentifier(id, null, "header"), await strategy.ResolveAsync(byId));
-        Assert.Equal(new TenantIdentifier(null, "acme", "header"), await strategy.ResolveAsync(bySlug));
+        Assert.Equal(new TenantIdentifier(id, "header"), await strategy.ResolveAsync(byId));
+        Assert.Null(await strategy.ResolveAsync(notAGuid));
         Assert.Null(await strategy.ResolveAsync(new DefaultHttpContext()));
     }
 
@@ -86,12 +86,13 @@ public sealed class TenantResolutionStrategyTests
     {
         _config.Resolution.TrustHeader = true;
         _config.Resolution.HeaderName = "X-Org";
+        var id = Guid.NewGuid();
         var context = new DefaultHttpContext();
-        context.Request.Headers["X-Org"] = "acme";
+        context.Request.Headers["X-Org"] = id.ToString();
 
         var result = await new HeaderTenantResolutionStrategy(Options.Create(_config)).ResolveAsync(context);
 
-        Assert.Equal("acme", result!.Slug);
+        Assert.Equal(id, result!.Id);
     }
 
     [Fact]
@@ -200,32 +201,13 @@ public sealed class TenantResolutionMiddlewareTests : IDisposable
     }
 
     [Fact]
-    public async Task TrustedHeaderResolvesByIdAndBySlug()
+    public async Task TrustedHeaderResolvesById()
     {
         _env.Config.Resolution.TrustHeader = true;
-        var tenant = _env.AddTenant("Acme", "acme");
+        var tenant = _env.AddTenant("Acme");
 
         await RunAsync(Request(header: tenant.Id.ToString()));
         Assert.Equal(tenant.Id, _env.CurrentTenant.Id);
-
-        using var other = new TestEnv();
-        other.Config.Resolution.TrustHeader = true;
-        var bySlugTenant = other.AddTenant("Shop", "shop");
-        var middleware = new TenantResolutionMiddleware(
-            _ => Task.CompletedTask,
-            Options.Create(new TenantOptions()),
-            NullLogger<TenantResolutionMiddleware>.Instance);
-        var membership = new TenantMembershipReader(other.Members, other.Tenants, new MemoryCache(new MemoryCacheOptions()), Options.Create(other.Config));
-        var options = Options.Create(other.Config);
-
-        await middleware.InvokeAsync(
-            Request(header: "SHOP"),
-            membership,
-            new ITenantResolutionStrategy[] { new HeaderTenantResolutionStrategy(options) },
-            other.InfoProvider,
-            other.CurrentTenant);
-
-        Assert.Equal(bySlugTenant.Id, other.CurrentTenant.Id);
     }
 
     [Fact]

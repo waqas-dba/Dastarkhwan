@@ -211,30 +211,11 @@ public sealed class TenantService : ITenantService
         if (ownerUserId == Guid.Empty)
             return (TenantErrors.Validation("The owner user id is not valid."), null, null);
 
-        string slug;
-        if (string.IsNullOrWhiteSpace(request.Slug))
-        {
-            var generated = await GenerateUniqueSlugAsync(name!, ct);
-            if (generated is null)
-                return (TenantErrors.Conflict("A free slug could not be generated. Please choose one."), null, null);
-            slug = generated;
-        }
-        else
-        {
-            slug = TenantSlug.Normalize(request.Slug);
-            var slugError = TenantSlug.Validate(slug, _options.GetReservedSlugs());
-            if (slugError is not null)
-                return (TenantErrors.Validation(slugError), null, null);
-            if (await _tenants.SlugExistsAsync(slug, null, ct))
-                return (TenantErrors.Conflict("A tenant with this slug already exists."), null, null);
-        }
-
         var now = Now();
         var tenant = new TenantEntity
         {
             Id = Guid.NewGuid(),
             Name = name!,
-            Slug = slug,
             Status = initialStatus,
             CreatedAt = now,
             StatusChangedAt = now,
@@ -242,7 +223,7 @@ public sealed class TenantService : ITenantService
         };
 
         _tenants.Add(tenant);
-        _audit.Record(tenant.Id, TenantAuditActions.Created, $"slug: {slug}; status: {tenant.Status}");
+        _audit.Record(tenant.Id, TenantAuditActions.Created, $"status: {tenant.Status}");
         _outbox.StageLifecycleEvent(
             tenant, TenantOutboxEventTypes.TenantCreated, null, tenant.Status.ToString(), now);
 
@@ -266,7 +247,7 @@ public sealed class TenantService : ITenantService
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
             return (saveError, null, null);
 
-        var createdEvent = new TenantCreatedEvent(tenant.Id, tenant.Slug, tenant.Name, tenant.Status, now);
+        var createdEvent = new TenantCreatedEvent(tenant.Id, tenant.Name, tenant.Status, now);
         var memberEvent = owner is not null
             ? new TenantMemberAddedEvent(tenant.Id, owner.UserId, true, now)
             : null;
@@ -293,24 +274,6 @@ public sealed class TenantService : ITenantService
                 return nameError;
         }
 
-        string? newSlug = null;
-
-        if (request.Slug is not null)
-        {
-            if (await _guard.EnsurePlatformScopeAsync(ct) is { } slugDenied)
-                return slugDenied;
-
-            if (!await _permissions.HasPlatformPermissionAsync(TenantPermissionNames.Update, ct))
-                return TenantErrors.Forbidden(TenantPermissionNames.Update);
-
-            newSlug = TenantSlug.Normalize(request.Slug);
-
-            var slugError = TenantSlug.Validate(newSlug, _options.GetReservedSlugs());
-
-            if (slugError is not null)
-                return TenantErrors.Validation(slugError);
-        }
-
         var tenant = await _tenants.FindForUpdateAsync(id, ct);
 
         if (tenant is null)
@@ -320,18 +283,9 @@ public sealed class TenantService : ITenantService
             return TenantErrors.ArchivedReadOnly;
 
         var changes = new List<string>();
-        var oldSlug = tenant.Slug;
 
         if (newName is not null && newName != tenant.Name)
             changes.Add($"name: {tenant.Name} -> {newName}");
-
-        if (newSlug is not null && newSlug != tenant.Slug)
-        {
-            if (await _tenants.SlugExistsAsync(newSlug, id, ct))
-                return TenantErrors.Conflict("A tenant with this slug already exists.");
-
-            changes.Add($"slug: {tenant.Slug} -> {newSlug}");
-        }
 
         if (changes.Count == 0)
             return TenantResult.Success(TenantMapper.ToDto(tenant));
@@ -341,9 +295,6 @@ public sealed class TenantService : ITenantService
         if (newName is not null)
             tenant.Name = newName;
 
-        if (newSlug is not null)
-            tenant.Slug = newSlug;
-
         tenant.UpdatedAt = now;
         tenant.ConcurrencyStamp = Guid.NewGuid();
 
@@ -352,9 +303,9 @@ public sealed class TenantService : ITenantService
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
             return saveError;
 
-        _cache.Invalidate(id, oldSlug, tenant.Slug);
+        _cache.Invalidate(id);
 
-        await _events.PublishAsync(new TenantUpdatedEvent(id, tenant.Slug, tenant.Name, now), ct);
+        await _events.PublishAsync(new TenantUpdatedEvent(id, tenant.Name, now), ct);
 
         return TenantResult.Success(TenantMapper.ToDto(tenant));
     }
@@ -388,10 +339,9 @@ public sealed class TenantService : ITenantService
             return TenantErrors.Conflict("Archive the tenant before deleting it.");
 
         var now = Now();
-        var slug = tenant.Slug;
 
         _tenants.Remove(tenant); // settings and members go with it (cascade); the audit trail stays
-        _audit.Record(id, TenantAuditActions.Deleted, $"slug: {slug}");
+        _audit.Record(id, TenantAuditActions.Deleted, "deleted");
 
         // The tenant row is gone after this SaveChanges, so this is the only event that can tell an external
         // consumer the tenant no longer exists. The outbox has no foreign key to the tenant, so it survives.
@@ -402,9 +352,9 @@ public sealed class TenantService : ITenantService
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
             return saveError;
 
-        _cache.Invalidate(id, slug);
+        _cache.Invalidate(id);
 
-        await _events.PublishAsync(new TenantDeletedEvent(id, slug, now), ct);
+        await _events.PublishAsync(new TenantDeletedEvent(id, now), ct);
 
         return TenantResult.Success();
     }
@@ -452,43 +402,11 @@ public sealed class TenantService : ITenantService
         if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
             return saveError;
 
-        _cache.Invalidate(id, tenant.Slug);
+        _cache.Invalidate(id);
 
         await _events.PublishAsync(new TenantStatusChangedEvent(id, from, target, tenant.StatusReason, now), ct);
 
         return TenantResult.Success(TenantMapper.ToDto(tenant));
-    }
-
-    /// <summary>"acme-foods", then "acme-foods-2", "acme-foods-3"... Reserved and invalid candidates are skipped.</summary>
-    private async Task<string?> GenerateUniqueSlugAsync(string name, CancellationToken ct)
-    {
-        var baseSlug = TenantSlug.FromName(name);
-
-        if (baseSlug.Length == 0)
-            baseSlug = "tenant";
-        else if (baseSlug.Length < TenantSlug.MinLength)
-            baseSlug = "tenant-" + baseSlug;
-
-        var reserved = _options.GetReservedSlugs();
-
-        for (var attempt = 1; attempt <= 1000; attempt++)
-        {
-            var suffix = attempt == 1 ? string.Empty : "-" + attempt;
-
-            var stem = baseSlug.Length + suffix.Length > TenantSlug.MaxLength
-                ? baseSlug[..(TenantSlug.MaxLength - suffix.Length)].TrimEnd('-')
-                : baseSlug;
-
-            var candidate = stem + suffix;
-
-            if (TenantSlug.Validate(candidate, reserved) is not null)
-                continue;
-
-            if (!await _tenants.SlugExistsAsync(candidate, null, ct))
-                return candidate;
-        }
-
-        return null;
     }
 
     private DateTime Now() => _time.GetUtcNow().UtcDateTime;

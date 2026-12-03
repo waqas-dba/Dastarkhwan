@@ -10,9 +10,6 @@ public sealed class TenantEntity
 
     public string Name { get; set; } = null!;
 
-    /// <summary>Lower-case, unique, URL- and DNS-safe identifier such as "acme-foods".</summary>
-    public string Slug { get; set; } = null!;
-
     public TenantStatus Status { get; set; }
 
     public string? StatusReason { get; set; }

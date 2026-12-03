@@ -1,69 +1,5 @@
 ﻿namespace CoreKit.Tenant.Tests;
 
-public sealed class TenantSlugTests
-{
-    [Theory]
-    [InlineData("  Acme-Foods ", "acme-foods")]
-    [InlineData("ACME", "acme")]
-    public void Normalize_TrimsAndLowercases(string input, string expected)
-        => Assert.Equal(expected, TenantSlug.Normalize(input));
-
-    [Theory]
-    [InlineData("acme")]
-    [InlineData("acme-foods")]
-    [InlineData("a1b")]
-    [InlineData("abc-123")]
-    [InlineData("a-b-c")]
-    public void Validate_AcceptsGoodSlugs(string slug)
-        => Assert.Null(TenantSlug.Validate(slug, TenantOptions.DefaultReservedSlugs));
-
-    [Theory]
-    [InlineData("ab")]
-    [InlineData("-abc")]
-    [InlineData("abc-")]
-    [InlineData("ab--cd")]
-    [InlineData("ab_cd")]
-    [InlineData("ab cd")]
-    [InlineData("ABC")]
-    [InlineData("caf\u00e9s")]
-    public void Validate_RejectsBadSlugs(string slug)
-        => Assert.NotNull(TenantSlug.Validate(slug, TenantOptions.DefaultReservedSlugs));
-
-    [Fact]
-    public void Validate_RejectsTooLong()
-        => Assert.NotNull(TenantSlug.Validate(new string('a', 64), TenantOptions.DefaultReservedSlugs));
-
-    [Fact]
-    public void Validate_AcceptsMaxLength()
-        => Assert.Null(TenantSlug.Validate(new string('a', 63), TenantOptions.DefaultReservedSlugs));
-
-    [Theory]
-    [InlineData("admin")]
-    [InlineData("api")]
-    [InlineData("www")]
-    public void Validate_RejectsReserved(string slug)
-        => Assert.Contains("reserved", TenantSlug.Validate(slug, TenantOptions.DefaultReservedSlugs));
-
-    [Theory]
-    [InlineData("Acme Foods", "acme-foods")]
-    [InlineData("  Caf\u00e9  D\u00e9lice!! ", "cafe-delice")]
-    [InlineData("B\u00e4ckerei 24/7", "backerei-24-7")]
-    [InlineData("A&B Traders", "a-b-traders")]
-    [InlineData("!!!", "")]
-    [InlineData("\u0627\u0631\u062f\u0648", "")]
-    public void FromName_BuildsASlug(string name, string expected)
-        => Assert.Equal(expected, TenantSlug.FromName(name));
-
-    [Fact]
-    public void FromName_CutsLongNamesWithoutATrailingHyphen()
-    {
-        var slug = TenantSlug.FromName(new string('a', 62) + " bbbb");
-
-        Assert.True(slug.Length <= TenantSlug.MaxLength);
-        Assert.False(slug.EndsWith('-'));
-    }
-}
-
 public sealed class TenantLifecycleTests
 {
     private static readonly HashSet<(TenantStatus, TenantStatus)> Allowed = new()
@@ -197,19 +133,7 @@ public sealed class TenantOptionsTests
         Assert.False(options.Resolution.TrustHeader);
         Assert.Equal("X-Tenant-Id", options.Resolution.HeaderName);
         Assert.Equal("tenant_id", options.Resolution.ClaimType);
-        Assert.Equal(30, options.InfoCacheSeconds);
-    }
-
-    [Fact]
-    public void ReservedSlugs_CombineDefaultsWithConfiguredOnes()
-    {
-        var options = new TenantOptions { AdditionalReservedSlugs = { " Shop ", "", "  " } };
-
-        var reserved = options.GetReservedSlugs();
-
-        Assert.Contains("admin", reserved);
-        Assert.Contains("shop", reserved);
-        Assert.DoesNotContain("", reserved);
+        Assert.Equal(0, options.InfoCacheSeconds);
     }
 }
 

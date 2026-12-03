@@ -24,7 +24,7 @@ public sealed class AccessAssignmentServiceTests : IDisposable
 
         Assert.Equal("Cashier", Assert.Single(roles).Name);
 
-        var assignment = _env.Read(db => db.Assignments.Single());
+        var assignment = _env.Read(db => db.Assignments.Single(a => a.UserId == staff));
         Assert.Equal(staff, assignment.UserId);
         Assert.Equal(cashier.Id, assignment.RoleId);
         Assert.Equal(owner, assignment.AssignedBy);
@@ -46,7 +46,7 @@ public sealed class AccessAssignmentServiceTests : IDisposable
         var roles = ResultAssert.Ok(await Svc.SetRolesAsync(staff, Roles(stock)));
 
         Assert.Equal(new[] { "Stock" }, roles.Select(r => r.Name));
-        Assert.Equal(stock.Id, _env.Read(db => db.Assignments.Single()).RoleId);
+        Assert.Equal(stock.Id, _env.Read(db => db.Assignments.Single(a => a.UserId == staff)).RoleId);
     }
 
     [Fact]
@@ -59,7 +59,7 @@ public sealed class AccessAssignmentServiceTests : IDisposable
         var roles = ResultAssert.Ok(await Svc.SetRolesAsync(staff, new SetAccessUserRolesRequest()));
 
         Assert.Empty(roles);
-        Assert.Empty(_env.Read(db => db.Assignments.ToList()));
+        Assert.Empty(_env.Read(db => db.Assignments.Where(a => a.UserId == staff).ToList()));
     }
 
     [Fact]
@@ -84,18 +84,18 @@ public sealed class AccessAssignmentServiceTests : IDisposable
         var request = new SetAccessUserRolesRequest { RoleIds = { cashier.Id, cashier.Id, Guid.Empty } };
 
         Assert.Single(ResultAssert.Ok(await Svc.SetRolesAsync(staff, request)));
-        Assert.Single(_env.Read(db => db.Assignments.ToList()));
+        Assert.Single(_env.Read(db => db.Assignments.Where(a => a.UserId == staff).ToList()));
     }
 
     [Fact]
     public async Task SetRoles_OnlyForPeopleWhoBelongToTheScope()
     {
-        _env.SignInOwner();
+        var owner = _env.SignInOwner();
         var cashier = _env.AddRole("Cashier");
 
         ResultAssert.Fails(await Svc.SetRolesAsync(Guid.NewGuid(), Roles(cashier)), AccessErrorKind.Validation);
         ResultAssert.Fails(await Svc.SetRolesAsync(Guid.Empty, Roles(cashier)), AccessErrorKind.Validation);
-        Assert.Empty(_env.Read(db => db.Assignments.ToList()));
+        Assert.Empty(_env.Read(db => db.Assignments.Where(a => a.UserId != owner).ToList()));
     }
 
     [Fact]

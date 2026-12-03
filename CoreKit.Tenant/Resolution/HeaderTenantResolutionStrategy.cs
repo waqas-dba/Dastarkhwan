@@ -19,13 +19,9 @@ public sealed class HeaderTenantResolutionStrategy : ITenantResolutionStrategy
 
         var value = httpContext.Request.Headers[_options.HeaderName].ToString().Trim();
 
-        if (value.Length == 0)
+        if (value.Length == 0 || !Guid.TryParse(value, out var id) || id == Guid.Empty)
             return Task.FromResult<TenantIdentifier?>(null);
 
-        TenantIdentifier identifier = Guid.TryParse(value, out var id)
-            ? new TenantIdentifier(id, null, "header")
-            : new TenantIdentifier(null, value, "header");
-
-        return Task.FromResult<TenantIdentifier?>(identifier);
+        return Task.FromResult<TenantIdentifier?>(new TenantIdentifier(id, "header"));
     }
 }

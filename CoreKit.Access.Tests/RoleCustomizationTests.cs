@@ -48,7 +48,7 @@ public sealed class ProtectedTenantOwnerRoleTests : IDisposable
         Assert.Equal("Teller", dto.Name);
 
         ResultAssert.Ok(await Svc.DeleteAsync(cashier.Id));
-        Assert.Empty(_env.Read(db => db.Roles.ToList()));
+        Assert.DoesNotContain(_env.Read(db => db.Roles.ToList()), r => r.Id == cashier.Id);
     }
 
     [Fact]

@@ -33,14 +33,11 @@ public sealed class TenantDbContext : DbContext
             b.HasKey(x => x.Id);
             b.Property(x => x.Id).ValueGeneratedNever();
             b.Property(x => x.Name).IsRequired().HasMaxLength(200);
-            b.Property(x => x.Slug).IsRequired().HasMaxLength(63);
             b.Property(x => x.Status).HasConversion<string>().HasMaxLength(20).IsRequired();
             b.Property(x => x.StatusReason).HasMaxLength(500);
             b.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             b.Property(x => x.LastEventSequence).IsRequired();
 
-            // The database itself refuses a second tenant with the same slug, even if two requests race.
-            b.HasIndex(x => x.Slug).IsUnique().HasDatabaseName("UX_TENANT_Tenants_Slug");
             b.HasIndex(x => x.Status);
 
             b.HasMany(x => x.Settings).WithOne(x => x.Tenant)

@@ -73,7 +73,7 @@ public sealed class AccessRoleServiceReadTests : IDisposable
 
         var roles = ResultAssert.Ok(await Svc.ListAsync());
 
-        Assert.Equal(new[] { "Alpha", "Zeta" }, roles.Select(r => r.Name));
+        Assert.Equal(new[] { "Alpha", "Owner", "Zeta" }, roles.Select(r => r.Name));
         Assert.Equal(2, roles.Single(r => r.Name == "Zeta").MemberCount);
         Assert.Equal(0, roles.Single(r => r.Id == alpha.Id).MemberCount);
         Assert.Equal(new[] { "sales.create" }, roles.Single(r => r.Name == "Zeta").Permissions);
@@ -374,7 +374,7 @@ public sealed class AccessRoleServiceChangeTests : IDisposable
         var dto = ResultAssert.Ok(await Svc.SetPermissionsAsync(role.Id, new SetAccessRolePermissionsRequest { ConcurrencyStamp = role.ConcurrencyStamp }));
 
         Assert.Empty(dto.Permissions);
-        Assert.Empty(_env.Read(db => db.RolePermissions.ToList()));
+        Assert.Empty(_env.Read(db => db.RolePermissions.Where(p => p.RoleId == role.Id).ToList()));
     }
 
     [Fact]
@@ -448,8 +448,8 @@ public sealed class AccessRoleServiceChangeTests : IDisposable
 
         ResultAssert.Ok(await Svc.DeleteAsync(role.Id));
 
-        Assert.Empty(_env.Read(db => db.Roles.ToList()));
-        Assert.Empty(_env.Read(db => db.RolePermissions.ToList()));
+        Assert.DoesNotContain(_env.Read(db => db.Roles.ToList()), r => r.Id == role.Id);
+        Assert.Empty(_env.Read(db => db.RolePermissions.Where(p => p.RoleId == role.Id).ToList()));
         Assert.Contains(_env.Read(db => db.AuditEntries.ToList()), a => a.Action == AccessAuditActions.RoleDeleted);
     }
 
@@ -461,7 +461,7 @@ public sealed class AccessRoleServiceChangeTests : IDisposable
         _env.AddMember(roles: new[] { role });
 
         ResultAssert.Fails(await Svc.DeleteAsync(role.Id), AccessErrorKind.Conflict);
-        Assert.Single(_env.Read(db => db.Roles.ToList()));
+        Assert.Contains(_env.Read(db => db.Roles.ToList()), r => r.Id == role.Id);
     }
 
     [Fact]

@@ -132,11 +132,12 @@ public sealed class TestEnv : IDisposable
     public TenantEntity AddTenant(
         string name = "Acme Foods", string? slug = null, TenantStatus status = TenantStatus.Active, string? reason = null)
     {
+        // The slug parameter is retained for call-site compatibility only; tenants no longer have a slug.
+        _ = slug;
         var tenant = new TenantEntity
         {
             Id = Guid.NewGuid(),
             Name = name,
-            Slug = slug ?? TenantSlug.FromName(name),
             Status = status,
             StatusReason = reason,
             CreatedAt = UtcNow,

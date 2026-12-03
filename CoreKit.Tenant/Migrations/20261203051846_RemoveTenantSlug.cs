@@ -30,8 +30,27 @@ namespace CoreKit.Tenant.Migrations
                 table: "TENANT_Tenants",
                 type: "character varying(63)",
                 maxLength: 63,
+                nullable: true);
+
+            // Tenant slugs were intentionally removed, so the original values cannot be restored.
+            // Generate unique placeholders from each stable tenant ID to make downgrade safe for
+            // databases containing more than one tenant.
+            migrationBuilder.Sql(
+                "UPDATE tenant.\"TENANT_Tenants\" " +
+                "SET \"Slug\" = 'tenant-' || REPLACE(\"Id\"::text, '-', '') " +
+                "WHERE \"Slug\" IS NULL;");
+
+            migrationBuilder.AlterColumn<string>(
+                name: "Slug",
+                schema: "tenant",
+                table: "TENANT_Tenants",
+                type: "character varying(63)",
+                maxLength: 63,
                 nullable: false,
-                defaultValue: "");
+                oldClrType: typeof(string),
+                oldType: "character varying(63)",
+                oldMaxLength: 63,
+                oldNullable: true);
 
             migrationBuilder.CreateIndex(
                 name: "UX_TENANT_Tenants_Slug",

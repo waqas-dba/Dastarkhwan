@@ -1,10 +1,14 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Security.Claims;
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Abstractions;
 using CoreKit.Access.Extensions;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -21,15 +25,20 @@ public sealed class AccessBackgroundContextTests : IDisposable
     private const string OtherPermission = "test.other";
     private const string Job = "test.job";
 
-    private readonly SqliteConnection _connection = new("DataSource=:memory:;Foreign Keys=True");
+    private readonly string _connectionString =
+        $"DataSource=AccessBackgroundContextTests-{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Foreign Keys=True";
+    private readonly SqliteConnection _databaseAnchor;
+    private readonly RegisterSqliteFunctionsInterceptor _sqliteFunctions = new();
     private readonly ManualTime _time = new() { Now = new DateTimeOffset(2026, 11, 15, 12, 0, 0, TimeSpan.Zero) };
     private readonly StubMembership _members = new();
     private readonly ServiceProvider _provider;
 
     public AccessBackgroundContextTests()
     {
-        _connection.Open();
-        _connection.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
+        // Keep the named in-memory database alive while each DbContext receives its own connection.
+        // Sharing one SqliteConnection across concurrent jobs races EF's connection initialization.
+        _databaseAnchor = new SqliteConnection(_connectionString);
+        _databaseAnchor.Open();
         _provider = BuildServices().BuildServiceProvider();
         // Membership alone no longer implies permissions (D-023): an allowed tenant member must also
         // hold a role that grants the permission before it can issue a grant.
@@ -42,7 +51,7 @@ public sealed class AccessBackgroundContextTests : IDisposable
     public void Dispose()
     {
         _provider.Dispose();
-        _connection.Dispose();
+        _databaseAnchor.Dispose();
     }
 
     private ServiceCollection BuildServices()
@@ -50,7 +59,8 @@ public sealed class AccessBackgroundContextTests : IDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<TimeProvider>(_time);
-        services.AddAccess(new ConfigurationBuilder().Build(), o => o.UseSqlite(_connection));
+        services.AddAccess(new ConfigurationBuilder().Build(), o =>
+            o.UseSqlite(_connectionString).AddInterceptors(_sqliteFunctions));
         services.AddAccessPermissions(p => p.Add(Permission, "Test permission").Add(OtherPermission, "Other permission"));
         services.RemoveAll<IScopeMembershipProvider>();
         services.AddSingleton<IScopeMembershipProvider>(new StubScopeMembershipProvider(_members, AccessScope.TenantType));
@@ -59,6 +69,27 @@ public sealed class AccessBackgroundContextTests : IDisposable
         // A deterministic key ring for tests: each provider gets its own, so a token never crosses providers.
         services.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
         return services;
+    }
+
+    private sealed class RegisterSqliteFunctionsInterceptor : DbConnectionInterceptor
+    {
+        public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+            => Register(connection);
+
+        public override Task ConnectionOpenedAsync(
+            DbConnection connection,
+            ConnectionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            Register(connection);
+            return Task.CompletedTask;
+        }
+
+        private static void Register(DbConnection connection)
+        {
+            if (connection is SqliteConnection sqlite)
+                sqlite.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
+        }
     }
 
     private IAccessBackgroundExecutor Executor => _provider.GetRequiredService<IAccessBackgroundExecutor>();
@@ -528,7 +559,8 @@ public sealed class AccessBackgroundContextTests : IDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<TimeProvider>(_time);
-        services.AddAccess(new ConfigurationBuilder().Build(), o => o.UseSqlite(_connection));
+        services.AddAccess(new ConfigurationBuilder().Build(), o =>
+            o.UseSqlite(_connectionString).AddInterceptors(_sqliteFunctions));
         services.AddScoped<IAccessCurrentUser>(sp => new StubCurrentUser(id));
         services.AddAccessBackgroundContext();
 

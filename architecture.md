@@ -93,7 +93,7 @@ D-019's Option B outbox/projection runtime machinery (event consumer, snapshot i
 - Registers outbox transports and hosted loops: `IdentityOutboxTransport` (`IIdentityOutboxTransport`) and `TenantOutboxTransport` (`ITenantOutboxTransport`) plus `AddTenantOutboxPublisher()` and `AddTenantOutboxRetention()`.
 - Registers onboarding (`AddDastarkhwanOnboarding()`), tenant/onboarding HTTP endpoints (`MapTenants`, `MapOnboarding`, `MapOnboardingBusiness`), and startup role reconciliation (`ReconcileTenantRolesAsync`, bulk-checking existing scopes via `IAccessMaintenance.ProvisionMissingScopesAsync`).
 - Does NOT register `ITenantProjectionGateway` or host an Access membership-event consumer (superseded by D-020/D-021).
-- Single composition host is `Dastarkhwan.Web` (`Program.cs`): runs authentication, platform security-event logging, authorization, and rate limiting before `UseTenant()`, maps platform endpoints only when `Platform:Host` is configured, wires `AddAccessRls` across all three `DbContext`s (`Access:Rls:Enabled`), schedules retention workers (`IdentityTokenRetentionService`, `IdentityOutboxRetentionService`, and `AccessCacheInvalidationRetentionService` using `RlsContext.EnterSystem()`), and exposes `/health/live` plus cached concurrent `/health/ready` (`503` fail-closed). `CoreKit.SampleHost` is removed.
+- Single composition host is `Dastarkhwan.Web` (`Program.cs`): runs authentication, platform security-event logging, authorization, and rate limiting before `UseTenant()`, maps platform endpoints only for configured hosts, and in non-Development environments accepts `/platform/*` only through a configured trusted proxy supplying `X-Forwarded-Host`. The proxy must replace client-supplied forwarded-host values; `RequireHost` then matches the forwarded host. `AddAccessRls` can attach session-context interceptors to all three `DbContext`s, but there are currently no PostgreSQL RLS policy migrations and it remains disabled. The host schedules retention workers (`IdentityTokenRetentionService`, `IdentityOutboxRetentionService`, and `AccessCacheInvalidationRetentionService`) and exposes `/health/live` plus cached concurrent `/health/ready` (`503` fail-closed). `CoreKit.SampleHost` is removed.
 - No SharedKernel. No cross-module adopter/plugin implementation pattern.
 
 ## 8. SaaS and standalone composition
@@ -106,6 +106,7 @@ D-019's Option B outbox/projection runtime machinery (event consumer, snapshot i
 These are distinct concepts:
 - Tenant: SaaS account boundary.
 - Store: merchant business.
+- Store owns any public storefront slug; Tenant has no slug. Proposed uniqueness is within a tenant, but M8 must confirm this together with the URL/host shape and Domain routing before adding the Store schema or publishing storefront URLs. A slug is a routing key only, never authorization.
 - Market: country/market rules and availability.
 - Currency: transaction unit.
 - Domain/hostname: routing input, not authorization.

@@ -27,6 +27,7 @@ internal sealed class ForwardedHeadersStartupCheck : IHostedService
                 "ForwardedHeaders has no KnownProxies/KnownIPNetworks configured. " +
                 "If this app is behind a load balancer, RemoteIpAddress will be the proxy IP, " +
                 "affecting rate limiting and IP-based decisions. " +
+                "Production /platform requests will also be denied unless the proxy peer is trusted. " +
                 "Configure ForwardedHeaders:KnownProxies or KnownIPNetworks.");
         return Task.CompletedTask;
     }

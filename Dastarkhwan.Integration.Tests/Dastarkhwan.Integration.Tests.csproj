@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Dastarkhwan.Integration\Dastarkhwan.Integration.csproj" />
+    <ProjectReference Include="..\Dastarkhwan.Web\Dastarkhwan.Web.csproj" />
     <ProjectReference Include="..\CoreKit.Access\CoreKit.Access.csproj" />
     <ProjectReference Include="..\CoreKit.Tenant\CoreKit.Tenant.csproj" />
   </ItemGroup>

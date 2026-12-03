@@ -28,6 +28,26 @@ public sealed class MigrationSnapshotTests
     private const string OutboxTable = "TENANT_OutboxMessages";
     private const string TenantTable = "TENANT_Tenants";
 
+    [Fact]
+    public void RemovingTenantSlugCanBeDowngradedForMultipleTenants()
+    {
+        // Generate SQL only; no database connection is opened. The fallback is derived per row
+        // from the stable tenant ID so the historical unique slug index can be recreated.
+        var options = new DbContextOptionsBuilder<TenantDbContext>()
+            .UseNpgsql("Host=localhost;Database=not-used;Username=not-used;Password=not-used")
+            .Options;
+        using var db = new TenantDbContext(options);
+        var migrator = db.GetService<IMigrator>();
+
+        var script = migrator.GenerateScript(
+            fromMigration: "20261203051846_RemoveTenantSlug",
+            toMigration: "20261122175828_AddSchemasForSingleDb");
+
+        Assert.Contains("tenant-", script, StringComparison.Ordinal);
+        Assert.Contains("REPLACE(\"Id\"::text, '-', '')", script, StringComparison.Ordinal);
+        Assert.Contains("CREATE UNIQUE INDEX", script, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static readonly (string Name, Type ClrType, bool Nullable, int? MaxLength)[] OutboxColumns =
     {
         ("EventId", typeof(Guid), false, null),

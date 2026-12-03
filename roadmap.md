@@ -40,7 +40,7 @@ Slices are prepared/implemented by the assigned implementation owner (OpenCode d
 
 | Slice | Task | Status | Boundary / completion evidence |
 |---|---|---|---|
-| S1 | Documentation only: synchronize `current-state.md` and `roadmap.md` with accepted decisions, current evidence and current agent allocation | Under review | Synchronized on 2026-12-01 against `a531249` + current working-tree updates (`architecture.md`, `decisions.md`, `roadmap.md`, `current-state.md`). Independent review and Project Owner acceptance remain pending. |
+| S1 | Documentation only: synchronize `current-state.md` and `roadmap.md` with accepted decisions, current evidence and current agent allocation | Under review | Refreshed on 2026-12-03 against HEAD `4832a31` plus current remediation changes. Independent review and Project Owner acceptance remain pending. |
 | S2.1 | Create a dedicated `CoreKit.Access.Tests` project | Completed verified (local suite) | `CoreKit.Access.Tests` exists with Access-focused suites (`AuthorityAndCacheTests`, `MaintenanceAndAuditTests`, `AccessBackgroundContextTests`, `CrossTenantAuthorizationTests`, `RoleAssignmentScopeConsistencyTests`, etc.). |
 | S2.2 | Update architecture-test coverage and references for intended modules | In progress (under verification) | Boundary rules cover Identity, Access, Tenant, all three `*.Contracts` assemblies, `Dastarkhwan.Integration`, and `Dastarkhwan.Web` (`CoreKit.SampleHost` removed; `CoreKit.Identity.Contracts` added to `Dastarkhwan.slnx`). `CoreKit.SharedKernel` is empty (no `.csproj`, no source, unreferenced). |
 | S3 | Review the Access migration | Under review | Access migration files are committed under `CoreKit.Access/Migrations/` (including `AddAccessCacheInvalidations` and retained projection history). Database application requires separate explicit authorization. |
@@ -140,7 +140,7 @@ Map verified hostnames to the correct tenant/site/store. Verify custom-domain ow
 
 ## M8 — Store management and Catalog
 
-Implement store profile/status/settings/branding and product/category/availability workflows. Enforce store ownership on protected operations.
+Implement store profile/status/settings/branding and product/category/availability workflows. Store owns the public storefront slug; Tenant does not. Confirm slug uniqueness scope and URL shape with M7 Domain routing before schema/API implementation. Enforce store ownership on protected operations.
 
 **Done when:** public catalog and merchant management are correctly scoped and tested.
 

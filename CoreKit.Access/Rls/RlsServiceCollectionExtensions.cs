@@ -10,8 +10,10 @@ public sealed class RlsOptions
     public const string SectionName = "Access:Rls";
 
     /// <summary>
-    /// Off by default. Turn on only after your RLS policies exist and every background worker that touches
-    /// protected tables runs inside <see cref="RlsContext.EnterSystem"/>; otherwise workers see no rows.
+    /// Off by default. This only attaches session-context interceptors; it does not create or enable
+    /// PostgreSQL RLS policies. Turn it on only after policy migrations exist and every background worker
+    /// that touches protected tables runs inside <see cref="RlsContext.EnterSystem"/>; otherwise workers
+    /// may see unfiltered rows or no rows, depending on the database schema and role.
     /// </summary>
     public bool Enabled { get; set; }
 

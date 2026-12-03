@@ -67,7 +67,7 @@ builder.Services.AddHsts(options =>
 var knownProxies = builder.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? Array.Empty<string>();
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
-    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedHost;
     foreach (var proxy in knownProxies)
     {
         if (System.Net.IPAddress.TryParse(proxy, out var address))
@@ -270,10 +270,13 @@ app.MapGet("/health/ready", async (
     return reachable ? Results.Ok(new { status = "ready" }) : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 });
 
+// Preserve the network peer before trusted forwarded headers replace it with the client address.
+app.UseMiddleware<PlatformIngressCaptureMiddleware>();
 app.UseForwardedHeaders();
 app.UseHsts();
 // Security headers on every response — applied before CORS to avoid header ordering issues.
 app.UseSecurityHeaders();
+app.UseMiddleware<PlatformIngressGuardMiddleware>();
 // CORS must come BEFORE UseHttpsRedirection so OPTIONS preflights get CORS headers, not 307 redirects.
 app.UseCors("Default");
 app.UseHttpsRedirection();
@@ -323,9 +326,10 @@ app.UseRls();
 //                     (env: Platform__Host=admin.example.com or Platform__Hosts__0=...)
 // Development convenience: with nothing configured, Development defaults to "localhost"
 // (any port, so launchSettings 5000/5001 both work). A host value without a port matches
-// any port; include a port to pin one. Host restriction is defence-in-depth only — every
-// platform route still requires the PlatformBearer scheme, a platform-admin permission
-// check against the database, and (for login) password + TOTP.
+// any port; include a port to pin one. Production requests must also arrive through a configured
+// trusted proxy that supplies a validated X-Forwarded-Host; the proxy must replace client values.
+// Every platform route still requires the PlatformBearer scheme, a database permission check,
+// and (for login) password + TOTP.
 var platformHosts = ResolvePlatformHosts(builder.Configuration, app.Environment);
 if (platformHosts.Count == 0)
 {

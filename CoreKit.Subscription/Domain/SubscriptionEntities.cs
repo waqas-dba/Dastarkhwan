@@ -1,0 +1,173 @@
+using CoreKit.Subscription.Contracts;
+
+namespace CoreKit.Subscription.Domain;
+
+public sealed class SubscriptionPlan
+{
+    public Guid Id { get; set; }
+    public string Code { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    public string? Description { get; set; }
+    public string Category { get; set; } = null!;
+    public PlanVisibility Visibility { get; set; }
+    public PlanStatus Status { get; set; }
+    public int DisplayOrder { get; set; }
+    public bool Recommended { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public ICollection<SubscriptionPlanVersion> Versions { get; set; } = new List<SubscriptionPlanVersion>();
+}
+
+public sealed class SubscriptionPlanVersion
+{
+    public Guid Id { get; set; }
+    public Guid PlanId { get; set; }
+    public SubscriptionPlan Plan { get; set; } = null!;
+    public int VersionNumber { get; set; }
+    public string Name { get; set; } = null!;
+    public string? Description { get; set; }
+    public decimal MonthlyPrice { get; set; }
+    public decimal AnnualPrice { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public int TrialDays { get; set; }
+    public int GracePeriodDays { get; set; }
+    public PlanStatus Status { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime? EffectiveAtUtc { get; set; }
+    public DateTime? PublishedAtUtc { get; set; }
+    public Guid? PublishedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<PlanEntitlement> Entitlements { get; set; } = new List<PlanEntitlement>();
+}
+
+public sealed class SubscriptionFeature
+{
+    public string Key { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    public string? Description { get; set; }
+    public EntitlementType Type { get; set; }
+    public string? Unit { get; set; }
+    public bool PubliclyDisplayed { get; set; }
+    public bool UnlimitedAllowed { get; set; }
+    public bool Active { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+}
+
+public sealed class PlanEntitlement
+{
+    public Guid PlanVersionId { get; set; }
+    public SubscriptionPlanVersion PlanVersion { get; set; } = null!;
+    public string FeatureKey { get; set; } = null!;
+    public SubscriptionFeature Feature { get; set; } = null!;
+    public bool? BooleanValue { get; set; }
+    public decimal? NumericValue { get; set; }
+    public bool Unlimited { get; set; }
+}
+
+public sealed class TenantSubscription
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid PlanId { get; set; }
+    public Guid PlanVersionId { get; set; }
+    public SubscriptionPlanVersion PlanVersion { get; set; } = null!;
+    public SubscriptionStatus Status { get; set; }
+    public BillingCycle BillingCycle { get; set; }
+    public decimal AgreedPrice { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public string PlanNameSnapshot { get; set; } = null!;
+    public int PlanVersionNumber { get; set; }
+    public int GracePeriodDays { get; set; }
+    public string? TermsReason { get; set; }
+    public DateTime StartsAtUtc { get; set; }
+    public DateTime CurrentPeriodStartsAtUtc { get; set; }
+    public DateTime? CurrentPeriodEndsAtUtc { get; set; }
+    public DateTime? TrialEndsAtUtc { get; set; }
+    public DateTime? GraceEndsAtUtc { get; set; }
+    public DateTime? CancelAtUtc { get; set; }
+    public DateTime? CancelledAtUtc { get; set; }
+    public string? CancellationReason { get; set; }
+    public Guid? PendingPlanVersionId { get; set; }
+    public BillingCycle? PendingBillingCycle { get; set; }
+    public DateTime? PendingChangeAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<SubscriptionOverride> Overrides { get; set; } = new List<SubscriptionOverride>();
+}
+
+public sealed class SubscriptionOverride
+{
+    public Guid SubscriptionId { get; set; }
+    public TenantSubscription Subscription { get; set; } = null!;
+    public string FeatureKey { get; set; } = null!;
+    public bool? BooleanValue { get; set; }
+    public decimal? NumericValue { get; set; }
+    public bool Unlimited { get; set; }
+    public Guid UpdatedBy { get; set; }
+    public DateTime UpdatedAtUtc { get; set; }
+}
+
+public sealed class SubscriptionInvoice
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid SubscriptionId { get; set; }
+    public string Number { get; set; } = null!;
+    public string OperationKey { get; set; } = null!;
+    public string Purpose { get; set; } = null!;
+    public DateTime IssuedAtUtc { get; set; }
+    public DateTime DueAtUtc { get; set; }
+    public DateTime PeriodStartUtc { get; set; }
+    public DateTime PeriodEndUtc { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public decimal Subtotal { get; set; }
+    public decimal Total { get; set; }
+    public decimal Paid { get; set; }
+    public InvoiceStatus Status { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<SubscriptionInvoiceLine> Lines { get; set; } = new List<SubscriptionInvoiceLine>();
+}
+
+public sealed class SubscriptionInvoiceLine
+{
+    public Guid Id { get; set; }
+    public Guid InvoiceId { get; set; }
+    public SubscriptionInvoice Invoice { get; set; } = null!;
+    public string Description { get; set; } = null!;
+    public decimal Quantity { get; set; }
+    public decimal UnitPrice { get; set; }
+    public decimal Amount { get; set; }
+}
+
+public sealed class ManualPayment
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid InvoiceId { get; set; }
+    public string IdempotencyKey { get; set; } = null!;
+    public decimal Amount { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public string Method { get; set; } = null!;
+    public string Reference { get; set; } = null!;
+    public DateTime PaidAtUtc { get; set; }
+    public string? Remarks { get; set; }
+    public ManualPaymentStatus Status { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public DateTime SubmittedAtUtc { get; set; }
+    public Guid? SubmittedBy { get; set; }
+    public DateTime? VerifiedAtUtc { get; set; }
+    public Guid? VerifiedBy { get; set; }
+    public string? VerificationReason { get; set; }
+}
+
+public sealed class SubscriptionAuditLog
+{
+    public Guid Id { get; set; }
+    public Guid? TenantId { get; set; }
+    public string Operation { get; set; } = null!;
+    public string EntityType { get; set; } = null!;
+    public string EntityId { get; set; } = null!;
+    public Guid? ActorId { get; set; }
+    public string? Reason { get; set; }
+    public DateTime OccurredAtUtc { get; set; }
+}

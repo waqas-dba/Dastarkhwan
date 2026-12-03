@@ -29,6 +29,8 @@ internal static class SolutionInventory
         "CoreKit.Access/CoreKit.Access.csproj",
         "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
         "CoreKit.Tenant/CoreKit.Tenant.csproj",
+        "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
+        "CoreKit.Subscription/CoreKit.Subscription.csproj",
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
 
@@ -44,6 +46,7 @@ internal static class SolutionInventory
         "CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj",
         "CoreKit.Access.Tests/CoreKit.Access.Tests.csproj",
         "CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj",
+        "CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj",
         "CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj",
         "Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj",
     };
@@ -58,6 +61,7 @@ internal static class SolutionInventory
             ["CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj"] = "CoreKit.Architecture.Tests",
             ["CoreKit.Access.Tests/CoreKit.Access.Tests.csproj"] = "CoreKit.Access.Tests",
             ["CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj"] = "CoreKit.Tenant.Tests",
+            ["CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj"] = "CoreKit.Subscription.Tests",
             ["CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj"] = "CoreKit.Identity.Tests",
             ["Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj"] = "Dastarkhwan.Integration.Tests",
         };
@@ -75,6 +79,8 @@ internal static class SolutionInventory
             ["CoreKit.Access/CoreKit.Access.csproj"] = "CoreKit.Access",
             ["CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"] = "CoreKit.Tenant.Contracts",
             ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = "CoreKit.Tenant",
+            ["CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"] = "CoreKit.Subscription.Contracts",
+            ["CoreKit.Subscription/CoreKit.Subscription.csproj"] = "CoreKit.Subscription",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",
         };
 

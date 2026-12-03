@@ -100,7 +100,7 @@ builder.Services.AddAccessRls(builder.Configuration, rls => rls
     .On<TenantDbContext>()
     .On<AccessDbContext>());
 
-builder.Services.AddDastarkhwanIntegration();
+builder.Services.AddDastarkhwanIntegration(builder.Configuration);
 builder.Services.AddDastarkhwanOnboarding();
 builder.Services.AddTenantRateLimiting(builder.Configuration);
 builder.Services.AddAccessRateLimiting();
@@ -347,6 +347,7 @@ else
         .RequireRateLimiting("platform.write");
     platform.MapPlatformAccess("/access", "/platform/access");
     platform.MapPlatformTenants("/tenants", "/platform/tenants");
+    platform.MapPlatformSubscriptions();
     platform.MapGroup("/users").UsePlatformScope().MapPlatformIdentityUsers("", "/platform/users");
     platform.MapPlatformAuth("/auth");
 }
@@ -374,6 +375,7 @@ static IReadOnlyList<string> ResolvePlatformHosts(IConfiguration configuration, 
 app.MapIdentity();
 app.MapIdentityRegistration();
 app.MapTenants();
+app.MapSubscription();
 app.MapOnboarding();
 app.MapOnboardingBusiness();
 app.MapAccess();

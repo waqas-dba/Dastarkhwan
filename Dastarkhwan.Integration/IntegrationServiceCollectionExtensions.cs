@@ -7,6 +7,8 @@ using CoreKit.Identity.Outbox;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Outbox;
+using CoreKit.Subscription.Services;
+using Microsoft.Extensions.Configuration;
 using Dastarkhwan.Integration.Authorization;
 using Dastarkhwan.Integration.Identity;
 using Dastarkhwan.Integration.Membership;
@@ -17,9 +19,10 @@ namespace Dastarkhwan.Integration;
 
 public static class IntegrationServiceCollectionExtensions
 {
-    public static IServiceCollection AddDastarkhwanIntegration(this IServiceCollection services)
+    public static IServiceCollection AddDastarkhwanIntegration(this IServiceCollection services, IConfiguration? configuration = null)
     {
         ArgumentNullException.ThrowIfNull(services);
+        if (configuration is not null) services.AddSubscription(configuration);
 
         services.RemoveAll<IIdentityOutboxTransport>();
         services.AddScoped<IIdentityOutboxTransport, IdentityOutboxTransport>();
@@ -50,6 +53,12 @@ public static class IntegrationServiceCollectionExtensions
             foreach (var permission in IdentityAccessPermissionNames.All)
                 p.Add(permission.Name, permission.Description, AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
 
+            p.Add("subscription.view", "View subscription plans, current status and billing history", AccessPermissionScope.Both, platformAdministratorGrant: true);
+            p.Add("subscription.manage", "Request subscription changes and renewals", AccessPermissionScope.TenantOnly);
+            p.Add("subscription.payments.submit", "Submit a manual subscription payment", AccessPermissionScope.TenantOnly);
+            p.Add("platform.subscriptions.manage", "Manage subscription plans and tenant agreements", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
+            p.Add("platform.subscriptions.audit", "View subscription administrative audit history", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
+
             p.AddRoleTemplate("Owner", "Tenant owner with full tenant management access",
                 CoreKit.Access.Constants.AccessPermissionNames.RolesManage,
                 CoreKit.Access.Constants.AccessPermissionNames.AuditRead,
@@ -59,7 +68,10 @@ public static class IntegrationServiceCollectionExtensions
                 TenantPermissionNames.SettingsUpdate,
                 TenantPermissionNames.MembersRead,
                 TenantPermissionNames.MembersManage,
-                TenantPermissionNames.AuditRead);
+                TenantPermissionNames.AuditRead,
+                "subscription.view",
+                "subscription.manage",
+                "subscription.payments.submit");
         });
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, TenantScopeMembershipProvider>());

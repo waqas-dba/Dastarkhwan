@@ -40,12 +40,12 @@ Slices are prepared/implemented by the assigned implementation owner (OpenCode d
 
 | Slice | Task | Status | Boundary / completion evidence |
 |---|---|---|---|
-| S1 | Documentation only: synchronize `current-state.md` and `roadmap.md` with accepted decisions, current evidence and current agent allocation | Under review | Refreshed on 2026-12-03 against HEAD `4832a31` plus current remediation changes. Independent review and Project Owner acceptance remain pending. |
+| S1 | Documentation only: synchronize `current-state.md` and `roadmap.md` with accepted decisions, current evidence and current agent allocation | Under review | Refreshed on 2026-12-03 against HEAD `f2f2b65` plus current Subscription implementation changes. Independent review and Project Owner acceptance remain pending. |
 | S2.1 | Create a dedicated `CoreKit.Access.Tests` project | Completed verified (local suite) | `CoreKit.Access.Tests` exists with Access-focused suites (`AuthorityAndCacheTests`, `MaintenanceAndAuditTests`, `AccessBackgroundContextTests`, `CrossTenantAuthorizationTests`, `RoleAssignmentScopeConsistencyTests`, etc.). |
-| S2.2 | Update architecture-test coverage and references for intended modules | In progress (under verification) | Boundary rules cover Identity, Access, Tenant, all three `*.Contracts` assemblies, `Dastarkhwan.Integration`, and `Dastarkhwan.Web` (`CoreKit.SampleHost` removed; `CoreKit.Identity.Contracts` added to `Dastarkhwan.slnx`). `CoreKit.SharedKernel` is empty (no `.csproj`, no source, unreferenced). |
+| S2.2 | Update architecture-test coverage and references for intended modules | Verified locally | Boundary rules cover Identity, Access, Tenant, Subscription, their module-owned contracts, Integration, and Web. Full architecture suite passes `98/98`. `CoreKit.SharedKernel` is empty and unreferenced. |
 | S3 | Review the Access migration | Under review | Access migration files are committed under `CoreKit.Access/Migrations/` (including `AddAccessCacheInvalidations` and retained projection history). Database application requires separate explicit authorization. |
 | S4.1 | Inventory Tenant-to-Identity references and classify each | Completed verified | Zero direct `CoreKit.Identity` references remain in `CoreKit.Tenant`; Identity user lookups and deletion guards cross modules only through `Dastarkhwan.Integration` adapters (`IdentityOwnerUserValidator`, `UserDeletionGuard`). |
-| S4.2 | Tenant–Access foundation: establish public contract integration, tenant scope context, membership adapter, safe DI composition and fail-closed behavior | Implemented (D-020 + `a531249`) | Each CoreKit module references only its own `*.Contracts` assembly (`CoreKit.Identity`→`CoreKit.Identity.Contracts`, `CoreKit.Access`→`CoreKit.Access.Contracts`, `CoreKit.Tenant`→`CoreKit.Tenant.Contracts`). `AccessMembership` resolves via `IScopeMembershipProvider` (`TenantScopeMembershipProvider` in Integration delegates to `ITenantMembershipReader`). Integration registers `TenantCreatedToAccessProvision`, `TenantMemberRemovedToAccessMaintenance`, `TenantMemberOwnershipChangedToAccessMaintenance`, `TenantDeletedToAccessCleanup`, `IdentityUserDeletedToTenantCleanup`, `IdentityUserDeletedToAccessCleanup`, claims contributors, and `ITenantCurrentUser`/`ITenantPermissionChecker` bridges. Owner promotion/demotion invalidates Access cache via `TenantMemberOwnershipChangedToAccessMaintenance`. |
+| S4.2 | Tenant–Access foundation: establish public contract integration, tenant scope context, membership adapter, safe DI composition and fail-closed behavior | Implemented (D-020 + `a531249`) | Identity, Access, and Tenant use their own `*.Contracts`; Subscription references only its own contracts and Tenant's trusted context contract. No CoreKit module references another module implementation. `AccessMembership` resolves via `IScopeMembershipProvider` (`TenantScopeMembershipProvider` in Integration delegates to `ITenantMembershipReader`). Integration registers tenant/access event handlers, claims contributors, and tenant authorization bridges. Owner promotion/demotion invalidates Access cache via `TenantMemberOwnershipChangedToAccessMaintenance`. |
 | S4.3 | Platform authorization: define and implement explicit Access-owned platform/cross-tenant authorization | Implemented (review pending acceptance) | `ClaimsAccessScopeContext` falls back to `Platform` scope only for authenticated users holding `CoreKitClaimTypes.PlatformAdmin = "true"`; `PlatformSensitiveAuthorityContributor` requires fresh authority for sensitive platform operations; `PlatformMembershipService.RevokeMemberAsync` enforces last-administrator protection under `AccessPlatformInvariants.AdministratorsLockKey` advisory lock on PostgreSQL. |
 | S4.4 | Tenant permission enforcement: enforce named Access permissions across protected Tenant operations | In progress | `TenantMembershipService` enforces `MembersRead` / `MembersManage` (fresh authority) and `TenantSettingsService` enforces `SettingsRead` / `SettingsUpdate`, wrapped in `tenant.ownership:{tenantId:N}` advisory locks for owner/member mutations. Rate limiting (`TenantWritePolicy` & `AccessWritePolicy`) partitions by authenticated user ID or client IP. Product/store operations remain pending M8+. |
 | S5.1 | Inspect current Identity login and failed-attempt flow | Completed verified | Verified login transition concurrency, F-04 anti-enumeration lockout response (`InvalidCredentials` returned during lockout), and `SecurityVersion` rehash/session-issuance guards. |
@@ -70,7 +70,7 @@ Committed migrations exist for Access (`CoreKit.Access/Migrations/`), Identity (
 
 Align module registration, public contracts, persistence ownership, configuration, errors and test conventions. Remove circular dependencies and private cross-module database access.
 
-Boundary tests cover Identity, Access, Tenant, all three `*.Contracts` assemblies, `Dastarkhwan.Integration`, and `Dastarkhwan.Web` (`CoreKit.SharedKernel` is empty and unreferenced; `CoreKit.SampleHost` removed). Each CoreKit module references only its own `*.Contracts` assembly (zero cross-module project references). Access suites live in `CoreKit.Access.Tests`; boundary enforcement uses evaluated MSBuild project references.
+Boundary tests cover Identity, Access, Tenant, Subscription, their public contracts, Integration, and Web (`CoreKit.SharedKernel` is empty and unreferenced; `CoreKit.SampleHost` removed). Modules do not reference another module implementation; Subscription references only its own contracts and `CoreKit.Tenant.Contracts` for tenant context. Access suites live in `CoreKit.Access.Tests`; boundary enforcement uses evaluated MSBuild project references.
 
 **Done when:** module dependency rules and test organization accurately cover the intended modules, with no circular or private persistence access.
 
@@ -104,7 +104,7 @@ Tenant represents the SaaS account boundary; Store represents a merchant busines
 
 ## M6 — SaaS Subscription (`CoreKit.Subscription`)
 
-**Status: Pending**
+**Status: Under review (local implementation; independent review and Project Owner acceptance pending)**
 
 **Priority: Required core platform capability.**
 
@@ -112,25 +112,29 @@ Implement subscription management for restaurant and store tenants using the Das
 
 **Scope:**
 - Subscription plans, pricing and plan configuration.
+- Immutable published plan versions with monthly and annual fixed prices.
 - Tenant subscription lifecycle: trial, active, suspended, cancelled and expired.
 - Subscription start, renewal, expiry and cancellation.
-- Plan features, entitlements and configurable usage limits.
+- Boolean and numeric feature entitlements, explicit unlimited values, and tenant-specific overrides.
 - Server-side subscription and entitlement enforcement.
-- Subscription history and status transitions.
-- Subscription billing records.
-- Payment-provider integration through approved contracts.
+- Subscription history, audit records, invoices and manual payment submission/review.
+- Paginated tenant and platform administration APIs protected by Access permissions.
+- Retry-safe expiry/renewal processing inside the existing application host.
 
 **Architecture boundaries:**
 - Implement as a separate reusable `CoreKit.Subscription` module.
 - Keep subscription management separate from Identity, Access and Tenant responsibilities.
 - Integrate through approved public contracts; never access another module's private tables or `DbContext`.
 - Tenant subscription billing must remain separate from customer food-order payments handled by M10.
-- Support replaceable payment-provider integrations and market-specific configuration.
-- Do not introduce a specific payment provider without a separate approved decision.
+- Tenant identity comes from trusted `ICurrentTenant`; platform assignment receives an authorized tenant ID.
+- Keep Subscription-owned data in its own schema and expose entitlement decisions through its public contracts.
+- Do not introduce a payment gateway, external worker host, broker, or CI/CD workflow in this milestone.
 
-**Dependencies:** M5 Tenant and Store foundations.
+**MVP exclusions:** usage-metered billing, prorations, discounts/credits, advanced tax, multiple currencies, automatic payment, and payment-proof file uploads remain deferred until their commercial rules or secure storage contracts are approved. Manual payment review supports method/reference/remarks. Immediate plan changes are rejected; accepted changes take effect at renewal.
 
-**Done when:** plan management, subscription lifecycle, entitlements, usage limits and tenant-level enforcement have reviewed contracts, focused tests, documented failure behavior and independent security review.
+**Dependencies:** M5 Tenant context; Store is not required for the initial subscription backend.
+
+**Done when:** plan/version management, subscription lifecycle, entitlements, manual invoice/payment review, tenant isolation, expiry processing, documented failure behavior, focused tests, migration review, and independent security review are complete.
 
 ## M7 — Domain routing
 

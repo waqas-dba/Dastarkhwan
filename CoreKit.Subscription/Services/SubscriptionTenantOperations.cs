@@ -1,0 +1,313 @@
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Subscription.Services;
+
+public sealed partial class SubscriptionService
+{
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default)
+    {
+        if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Subscription assignment details are required.");
+        if (request.TenantId == Guid.Empty) return Fail<SubscriptionSummaryDto>("subscription.validation", "Tenant id is required.");
+        if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
+        var version = await PublishedVersionAsync(request.PlanVersionId, ct);
+        if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "Plan version is not available for assignment.", 409);
+        if (request.AgreedPrice is < 0m or > MaxSubscriptionPrice)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", "Agreed price is outside the supported currency range.");
+        if (await HasCurrentSubscriptionAsync(request.TenantId, ct)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
+        var startsAt = request.StartsAtUtc?.ToUniversalTime() ?? UtcNow;
+        var trialDays = request.TrialDays ?? version.TrialDays;
+        if (trialDays is < 0 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial duration must be between 0 and 365 days.");
+        var row = NewSubscription(request.TenantId, version, request.BillingCycle, startsAt,
+            request.AgreedPrice ?? PriceFor(version, request.BillingCycle), trialDays, request.Reason);
+        var overrideError = await ApplyOverridesAsync(row, request.Overrides ?? Array.Empty<EntitlementInput>(), ct);
+        if (overrideError is not null) return Fail<SubscriptionSummaryDto>("subscription.invalid_override", overrideError);
+        _db.Subscriptions.Add(row);
+        if (row.Status == SubscriptionStatus.Pending || row.Status == SubscriptionStatus.Active)
+            await CreateInitialInvoiceAsync(row, ct);
+        await AddAuditAsync(row.TenantId, "subscription.assigned", "subscription", row.Id, request.Reason, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId,
+        IReadOnlyList<EntitlementInput> overrides, ChangeSubscriptionRequest request, CancellationToken ct = default)
+    {
+        if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Override change details are required.");
+        var row = await CurrentSubscriptions().Include(x => x.Overrides)
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+        var desired = overrides ?? Array.Empty<EntitlementInput>();
+        var error = await ValidateOverridesAsync(desired, ct);
+        if (error is not null) return Fail<SubscriptionSummaryDto>("subscription.invalid_override", error);
+        var byKey = desired.ToDictionary(x => x.FeatureKey.Trim().ToLowerInvariant(), StringComparer.Ordinal);
+        foreach (var current in row.Overrides.ToList())
+        {
+            if (!byKey.TryGetValue(current.FeatureKey, out var value))
+            {
+                _db.Overrides.Remove(current);
+                continue;
+            }
+            current.BooleanValue = value.BooleanValue; current.NumericValue = value.NumericValue; current.Unlimited = value.Unlimited;
+            current.UpdatedBy = ActorId ?? Guid.Empty; current.UpdatedAtUtc = UtcNow;
+            byKey.Remove(current.FeatureKey);
+        }
+        foreach (var pair in byKey)
+            row.Overrides.Add(new SubscriptionOverride { SubscriptionId = row.Id, FeatureKey = pair.Key,
+                BooleanValue = pair.Value.BooleanValue, NumericValue = pair.Value.NumericValue, Unlimited = pair.Value.Unlimited,
+                UpdatedBy = ActorId ?? Guid.Empty, UpdatedAtUtc = UtcNow });
+        row.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(tenantId, "subscription.overrides_updated", "subscription", row.Id, request.Reason, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default)
+    {
+        if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentSubscriptions().AsNoTracking().Include(x => x.Overrides)
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        return row is null
+            ? Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404)
+            : SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default)
+    {
+        if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan selection is required.");
+        if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
+        var version = await PublishedVersionAsync(request.PlanVersionId, ct, requirePublic: true);
+        if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
+        if (await HasCurrentSubscriptionAsync(tenantId, ct)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription. Request a plan change instead.", 409);
+
+        var trialDays = request.StartTrial ? version.TrialDays : 0;
+        var row = NewSubscription(tenantId, version, request.BillingCycle, UtcNow, PriceFor(version, request.BillingCycle), trialDays, null);
+        _db.Subscriptions.Add(row);
+        if (row.Status is SubscriptionStatus.Pending or SubscriptionStatus.Active)
+            await CreateInitialInvoiceAsync(row, ct);
+        await AddAuditAsync(tenantId, "subscription.requested", "subscription", row.Id, null, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default)
+    {
+        if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan change details are required.");
+        if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
+        if (!request.AtNextRenewal) return Fail<SubscriptionSummaryDto>("subscription.policy", "Immediate plan changes are not enabled; changes are scheduled for renewal.", 409);
+        var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+        if (row.Status is not (SubscriptionStatus.Active or SubscriptionStatus.Trialing or SubscriptionStatus.PastDue))
+            return Fail<SubscriptionSummaryDto>("subscription.transition", "This subscription cannot change plans in its current status.", 409);
+        var version = await PublishedVersionAsync(request.PlanVersionId, ct, requirePublic: true);
+        if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
+        var effective = row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc;
+        if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no renewal date.", 409);
+        row.PendingPlanVersionId = version.Id; row.PendingBillingCycle = request.BillingCycle; row.PendingChangeAtUtc = effective;
+        row.TermsReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(tenantId, "subscription.plan_change_requested", "subscription", row.Id, request.Reason, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default)
+    {
+        if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Cancellation details are required.");
+        if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentSubscriptions().FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+        var effective = request.AtPeriodEnd ? row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc : UtcNow;
+        if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no end date to cancel against.", 409);
+        row.CancelAtUtc = effective; row.CancellationReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
+        if (effective <= UtcNow) { row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = UtcNow; }
+        await AddAuditAsync(tenantId, "subscription.cancellation_requested", "subscription", row.Id, request.Reason, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
+        => await ChangeStatusAsync(tenantId, SubscriptionStatus.Suspended, request.Reason, ct);
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> ReactivateAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
+        => await ChangeStatusAsync(tenantId, SubscriptionStatus.Active, request.Reason, ct);
+
+    private async Task<SubscriptionResult<SubscriptionSummaryDto>> ChangeStatusAsync(Guid tenantId, SubscriptionStatus status, string? reason, CancellationToken ct)
+    {
+        var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+        var allowed = status == SubscriptionStatus.Suspended
+            ? row.Status is SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Trialing
+            : row.Status is SubscriptionStatus.Suspended or SubscriptionStatus.Expired;
+        if (!allowed) return Fail<SubscriptionSummaryDto>("subscription.transition", "Invalid subscription status transition.", 409);
+        row.Status = status; row.GraceEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(tenantId, status == SubscriptionStatus.Suspended ? "subscription.suspended" : "subscription.reactivated", "subscription", row.Id, reason, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendTrialAsync(Guid tenantId, int additionalDays,
+        ChangeSubscriptionRequest request, CancellationToken ct = default)
+    {
+        if (additionalDays is < 1 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial extension must be from 1 to 365 days.");
+        var row = await _db.Subscriptions.Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Status == SubscriptionStatus.Trialing, ct);
+        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No active trial was found.", 404);
+        row.TrialEndsAtUtc = (row.TrialEndsAtUtc ?? UtcNow).AddDays(additionalDays);
+        row.CurrentPeriodEndsAtUtc = row.TrialEndsAtUtc; row.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(tenantId, "subscription.trial_extended", "subscription", row.Id, request.Reason, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    public async Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default)
+    {
+        if (CurrentTenantId is not { } tenantId) return Fail<InvoiceDto>("tenant.required", "A resolved tenant is required.", 400);
+        var subscription = await _db.Subscriptions.OrderByDescending(x => x.StartsAtUtc)
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (subscription is null || subscription.Status is not (SubscriptionStatus.Pending or SubscriptionStatus.Trialing
+            or SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Expired))
+            return Fail<InvoiceDto>("subscription.not_found", "No renewable subscription was found.", 404);
+        var openInvoice = await _db.Invoices.Include(x => x.Lines).Where(x => x.TenantId == tenantId
+                && x.SubscriptionId == subscription.Id && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue))
+            .OrderBy(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
+        if (openInvoice is not null) return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(openInvoice));
+        var periodStart = subscription.CurrentPeriodEndsAtUtc ?? subscription.TrialEndsAtUtc ?? UtcNow;
+        var periodEnd = AddCycle(periodStart, subscription.BillingCycle);
+        var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
+        var invoice = await CreateInvoiceAsync(subscription, "Renewal", key, periodStart, periodEnd, subscription.AgreedPrice, ct);
+        await AddAuditAsync(tenantId, "subscription.renewal_requested", "invoice", invoice.Id, null, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(invoice));
+    }
+
+    public async Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        if (CurrentTenantId is not { } tenantId) return Page(Array.Empty<InvoiceDto>(), 1, 20, 0);
+        return await ListInvoicesCoreAsync(tenantId, page, pageSize, ct);
+    }
+
+    public async Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default)
+    {
+        if (CurrentTenantId is not { } tenantId) return Fail<InvoiceDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await _db.Invoices.AsNoTracking().Include(x => x.Lines)
+            .FirstOrDefaultAsync(x => x.Id == invoiceId && x.TenantId == tenantId, ct);
+        return row is null ? Fail<InvoiceDto>("subscription.invoice_not_found", "Invoice was not found.", 404)
+            : SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(row));
+    }
+
+    public Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default)
+        => ListInvoicesCoreAsync(tenantId, page, pageSize, ct);
+
+    private async Task<SubscriptionPage<InvoiceDto>> ListInvoicesCoreAsync(Guid tenantId, int page, int pageSize, CancellationToken ct)
+    {
+        (page, pageSize) = NormalizePage(page, pageSize);
+        var query = _db.Invoices.AsNoTracking().Where(x => x.TenantId == tenantId);
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderByDescending(x => x.IssuedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
+            .Include(x => x.Lines).ToListAsync(ct);
+        return Page(rows.Select(ToInvoiceDto).ToList(), page, pageSize, total);
+    }
+
+    public async Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status,
+        int page, int pageSize, CancellationToken ct = default)
+    {
+        (page, pageSize) = NormalizePage(page, pageSize);
+        var query = _db.Subscriptions.AsNoTracking().Include(x => x.Overrides).AsQueryable();
+        if (tenantId.HasValue) query = query.Where(x => x.TenantId == tenantId.Value);
+        if (status.HasValue) query = query.Where(x => x.Status == status.Value);
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderByDescending(x => x.StartsAtUtc).Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+        var items = await ToSummariesAsync(rows, ct);
+        return Page(items, page, pageSize, total);
+    }
+
+    public async Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default)
+    {
+        (page, pageSize) = NormalizePage(page, pageSize);
+        var query = _db.AuditLogs.AsNoTracking().AsQueryable();
+        if (tenantId.HasValue) query = query.Where(x => x.TenantId == tenantId.Value);
+        var total = await query.CountAsync(ct);
+        var items = await query.OrderByDescending(x => x.OccurredAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new SubscriptionAuditDto(x.Id, x.TenantId, x.Operation, x.EntityType, x.EntityId, x.ActorId, x.Reason, x.OccurredAtUtc)).ToListAsync(ct);
+        return Page(items, page, pageSize, total);
+    }
+
+    private async Task<SubscriptionPlanVersion?> PublishedVersionAsync(Guid id, CancellationToken ct, bool requirePublic = false)
+        => await _db.PlanVersions.Include(x => x.Plan).Include(x => x.Entitlements).ThenInclude(x => x.Feature)
+            .Where(x => x.Id == id && x.Status == PlanStatus.Published && x.EffectiveAtUtc <= UtcNow && x.Plan.Status == PlanStatus.Published)
+            .Where(x => !requirePublic || x.Plan.Visibility == PlanVisibility.Public)
+            .FirstOrDefaultAsync(ct);
+
+    private async Task<bool> HasCurrentSubscriptionAsync(Guid tenantId, CancellationToken ct)
+        => await CurrentSubscriptions().AnyAsync(x => x.TenantId == tenantId, ct);
+
+    private IQueryable<TenantSubscription> CurrentSubscriptions()
+        => _db.Subscriptions.Where(x => x.Status == SubscriptionStatus.Pending
+            || x.Status == SubscriptionStatus.Trialing || x.Status == SubscriptionStatus.Active
+            || x.Status == SubscriptionStatus.PastDue || x.Status == SubscriptionStatus.Suspended);
+
+    private TenantSubscription NewSubscription(Guid tenantId, SubscriptionPlanVersion version, BillingCycle cycle,
+        DateTime startsAt, decimal agreedPrice, int trialDays, string? reason)
+    {
+        var trialEnd = trialDays > 0 ? startsAt.AddDays(trialDays) : (DateTime?)null;
+        var zero = agreedPrice == 0m;
+        return new TenantSubscription
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, PlanId = version.PlanId, PlanVersionId = version.Id,
+            Status = trialEnd.HasValue ? SubscriptionStatus.Trialing : zero ? SubscriptionStatus.Active : SubscriptionStatus.Pending,
+            BillingCycle = cycle, AgreedPrice = agreedPrice, Currency = version.Currency,
+            PlanNameSnapshot = version.Name, PlanVersionNumber = version.VersionNumber,
+            GracePeriodDays = version.GracePeriodDays, TermsReason = CleanReason(reason),
+            StartsAtUtc = startsAt, CurrentPeriodStartsAtUtc = startsAt,
+            CurrentPeriodEndsAtUtc = trialEnd ?? AddCycle(startsAt, cycle), TrialEndsAtUtc = trialEnd,
+            CreatedBy = ActorId, ConcurrencyStamp = Guid.NewGuid()
+        };
+    }
+
+    private async Task<string?> ApplyOverridesAsync(TenantSubscription subscription, IReadOnlyList<EntitlementInput> overrides, CancellationToken ct)
+    {
+        var error = await ValidateOverridesAsync(overrides, ct);
+        if (error is not null) return error;
+        foreach (var value in overrides)
+            subscription.Overrides.Add(new SubscriptionOverride { SubscriptionId = subscription.Id,
+                FeatureKey = value.FeatureKey.Trim().ToLowerInvariant(), BooleanValue = value.BooleanValue,
+                NumericValue = value.NumericValue, Unlimited = value.Unlimited, UpdatedBy = ActorId ?? Guid.Empty, UpdatedAtUtc = UtcNow });
+        return null;
+    }
+
+    private async Task<string?> ValidateOverridesAsync(IReadOnlyList<EntitlementInput> overrides, CancellationToken ct)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var value in overrides)
+        {
+            if (value is null || string.IsNullOrWhiteSpace(value.FeatureKey)) return "Override feature key is required.";
+            var key = value.FeatureKey.Trim().ToLowerInvariant();
+            if (!seen.Add(key)) return $"Duplicate override '{key}'.";
+            var feature = await _db.Features.FirstOrDefaultAsync(x => x.Key == key && x.Active, ct);
+            if (feature is null) return $"Unknown or inactive feature '{key}'.";
+            if (feature.Type == EntitlementType.Boolean && (value.BooleanValue is null || value.NumericValue is not null || value.Unlimited))
+                return $"Boolean feature '{key}' requires only a Boolean value.";
+            if (feature.Type == EntitlementType.Numeric && (value.BooleanValue is not null || value.Unlimited && !feature.UnlimitedAllowed
+                || !value.Unlimited && value.NumericValue is null or < 0 or > MaxEntitlementValue))
+                return $"Numeric feature '{key}' requires a non-negative value or an allowed explicit unlimited value.";
+        }
+        return null;
+    }
+
+    private async Task CreateInitialInvoiceAsync(TenantSubscription row, CancellationToken ct)
+    {
+        var start = row.Status == SubscriptionStatus.Trialing ? row.TrialEndsAtUtc!.Value : row.StartsAtUtc;
+        var end = AddCycle(start, row.BillingCycle);
+        var purpose = row.Status == SubscriptionStatus.Trialing ? "TrialConversion" : "Initial";
+        var operation = $"initial:{row.Id:N}";
+        await CreateInvoiceAsync(row, purpose, operation, start, end, row.AgreedPrice, ct);
+        if (row.AgreedPrice == 0m) row.Status = SubscriptionStatus.Active;
+    }
+
+    private static InvoiceDto ToInvoiceDto(SubscriptionInvoice row)
+        => new(row.Id, row.Number, row.SubscriptionId, row.IssuedAtUtc, row.DueAtUtc, row.PeriodStartUtc,
+            row.PeriodEndUtc, row.Currency, row.Subtotal, row.Total, row.Paid, row.Total - row.Paid, row.Status,
+            row.Lines.OrderBy(x => x.Id).Select(x => new InvoiceLineDto(x.Description, x.Quantity, x.UnitPrice, x.Amount)).ToArray());
+}

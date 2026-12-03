@@ -1,0 +1,124 @@
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Subscription.Services;
+
+public sealed partial class SubscriptionService
+{
+    public async Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default)
+    {
+        if (CurrentTenantId is not { } tenantId) return Fail<ManualPaymentDto>("tenant.required", "A resolved tenant is required.", 400);
+        var method = request.Method?.Trim(); var reference = request.Reference?.Trim(); var key = request.IdempotencyKey?.Trim();
+        if (string.IsNullOrWhiteSpace(method) || method.Length > 40 || string.IsNullOrWhiteSpace(reference) || reference.Length > 120
+            || string.IsNullOrWhiteSpace(key) || key.Length > 120 || request.Amount <= 0m)
+            return Fail<ManualPaymentDto>("subscription.validation", "Method, payment reference, idempotency key and a positive amount are required.");
+        var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
+        if (existing is not null)
+        {
+            if (existing.InvoiceId != request.InvoiceId || existing.Amount != request.Amount || existing.Reference != reference)
+                return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
+            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing));
+        }
+        var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
+        if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
+        var outstanding = invoice.Total - invoice.Paid;
+        if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
+            return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
+        if (request.Amount != outstanding)
+            return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; submit the exact outstanding amount.");
+        if (await _db.Payments.AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
+            return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review.", 409);
+        var payment = new ManualPayment
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id, IdempotencyKey = key!,
+            Amount = request.Amount, Currency = invoice.Currency, Method = method!, Reference = reference!,
+            PaidAtUtc = request.PaidAtUtc.Kind == DateTimeKind.Utc ? request.PaidAtUtc : request.PaidAtUtc.ToUniversalTime(),
+            Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
+            Status = ManualPaymentStatus.PendingReview, SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
+        };
+        _db.Payments.Add(payment);
+        await AddAuditAsync(tenantId, "payment.submitted", "payment", payment.Id, null, ct);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateException)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was submitted concurrently for this invoice.", 409);
+        }
+        return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+    }
+
+    public async Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve,
+        VerifyManualPaymentRequest request, CancellationToken ct = default)
+    {
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        var payment = await _db.Payments.FirstOrDefaultAsync(x => x.Id == paymentId, ct);
+        if (payment is null) return Fail<ManualPaymentDto>("subscription.payment_not_found", "Payment was not found.", 404);
+        if (payment.Status != ManualPaymentStatus.PendingReview)
+            return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment has already been reviewed.", 409);
+        var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == payment.InvoiceId && x.TenantId == payment.TenantId, ct);
+        if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Payment invoice was not found.", 409);
+        payment.Status = approve ? ManualPaymentStatus.Approved : ManualPaymentStatus.Rejected;
+        payment.VerifiedAtUtc = UtcNow; payment.VerifiedBy = ActorId; payment.VerificationReason = CleanReason(request.Reason);
+        payment.ConcurrencyStamp = Guid.NewGuid();
+        if (approve)
+        {
+            var outstanding = invoice.Total - invoice.Paid;
+            if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding != payment.Amount)
+                return Fail<ManualPaymentDto>("subscription.invoice_balance_changed", "Invoice balance changed and the payment cannot be allocated.", 409);
+            invoice.Paid += payment.Amount;
+            invoice.Status = invoice.Paid == invoice.Total ? InvoiceStatus.Paid : InvoiceStatus.Issued;
+            invoice.ConcurrencyStamp = Guid.NewGuid();
+            var subscription = await _db.Subscriptions.FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
+            if (subscription is null) return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
+            if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
+                return Fail<ManualPaymentDto>("subscription.payment_not_allowed", "A cancelled or suspended subscription cannot be activated by payment review.", 409);
+            subscription.Status = SubscriptionStatus.Active; subscription.CurrentPeriodStartsAtUtc = invoice.PeriodStartUtc;
+            subscription.CurrentPeriodEndsAtUtc = invoice.PeriodEndUtc; subscription.TrialEndsAtUtc = null;
+            subscription.GraceEndsAtUtc = null; subscription.CancelAtUtc = null; subscription.CancelledAtUtc = null;
+            subscription.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(payment.TenantId, "invoice.settled", "invoice", invoice.Id, null, ct);
+            await AddAuditAsync(payment.TenantId, "subscription.payment_activated", "subscription", subscription.Id, null, ct);
+        }
+        await AddAuditAsync(payment.TenantId, approve ? "payment.approved" : "payment.rejected", "payment", payment.Id, request.Reason, ct);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await transaction.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before reviewing again.", 409);
+        }
+        return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+    }
+
+    public async Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        (page, pageSize) = NormalizePage(page, pageSize);
+        var query = _db.Payments.AsNoTracking().Where(x => x.Status == ManualPaymentStatus.PendingReview);
+        var total = await query.CountAsync(ct);
+        var items = await query.OrderBy(x => x.SubmittedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks))
+            .ToListAsync(ct);
+        return Page(items, page, pageSize, total);
+    }
+
+    public async Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        if (CurrentTenantId is not { } tenantId) return Page(Array.Empty<ManualPaymentDto>(), 1, 20, 0);
+        (page, pageSize) = NormalizePage(page, pageSize);
+        var query = _db.Payments.AsNoTracking().Where(x => x.TenantId == tenantId);
+        var total = await query.CountAsync(ct);
+        var items = await query.OrderByDescending(x => x.SubmittedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks))
+            .ToListAsync(ct);
+        return Page(items, page, pageSize, total);
+    }
+
+    private static ManualPaymentDto ToPaymentDto(ManualPayment row)
+        => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
+            row.Status, row.SubmittedAtUtc, row.Remarks);
+}

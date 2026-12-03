@@ -1,0 +1,164 @@
+using CoreKit.Subscription.Domain;
+using CoreKit.Subscription.Contracts;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Subscription.Persistence;
+
+/// <summary>Subscription owns every table in this context and persists it in the subscription schema.</summary>
+public sealed class SubscriptionDbContext(DbContextOptions<SubscriptionDbContext> options) : DbContext(options)
+{
+    public const string Schema = "subscription";
+    public const string MigrationsHistoryTable = "__SubscriptionMigrationsHistory";
+
+    public DbSet<SubscriptionPlan> Plans => Set<SubscriptionPlan>();
+    public DbSet<SubscriptionPlanVersion> PlanVersions => Set<SubscriptionPlanVersion>();
+    public DbSet<SubscriptionFeature> Features => Set<SubscriptionFeature>();
+    public DbSet<PlanEntitlement> PlanEntitlements => Set<PlanEntitlement>();
+    public DbSet<TenantSubscription> Subscriptions => Set<TenantSubscription>();
+    public DbSet<SubscriptionOverride> Overrides => Set<SubscriptionOverride>();
+    public DbSet<SubscriptionInvoice> Invoices => Set<SubscriptionInvoice>();
+    public DbSet<SubscriptionInvoiceLine> InvoiceLines => Set<SubscriptionInvoiceLine>();
+    public DbSet<ManualPayment> Payments => Set<ManualPayment>();
+    public DbSet<SubscriptionAuditLog> AuditLogs => Set<SubscriptionAuditLog>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.HasDefaultSchema(Schema);
+        b.Entity<SubscriptionPlan>(e =>
+        {
+            e.ToTable("SUB_Plans"); e.HasKey(x => x.Id); e.Property(x => x.Code).HasMaxLength(80).IsRequired();
+            e.Property(x => x.Name).HasMaxLength(160).IsRequired(); e.Property(x => x.Description).HasMaxLength(2000);
+            e.Property(x => x.Category).HasMaxLength(40).IsRequired(); e.Property(x => x.Visibility).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16); e.HasIndex(x => x.Code).IsUnique();
+            e.HasIndex(x => new { x.Status, x.Visibility, x.DisplayOrder });
+            e.HasMany(x => x.Versions).WithOne(x => x.Plan).HasForeignKey(x => x.PlanId).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<SubscriptionPlanVersion>(e =>
+        {
+            e.ToTable("SUB_PlanVersions", t => t.HasCheckConstraint("CK_SUB_PlanVersions_Prices", "\"MonthlyPrice\" >= 0 AND \"AnnualPrice\" >= 0")); e.HasKey(x => x.Id); e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.Description).HasMaxLength(2000); e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.MonthlyPrice).HasPrecision(18, 2); e.Property(x => x.AnnualPrice).HasPrecision(18, 2);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.PlanId, x.VersionNumber }).IsUnique();
+            e.HasAlternateKey(x => new { x.PlanId, x.Id }).HasName("AK_SUB_PlanVersions_Plan_Id");
+            e.HasIndex(x => x.PlanId).IsUnique().HasFilter("\"Status\" = 'Draft'");
+            e.HasMany(x => x.Entitlements).WithOne(x => x.PlanVersion).HasForeignKey(x => x.PlanVersionId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<SubscriptionFeature>(e =>
+        {
+            e.ToTable("SUB_Features"); e.HasKey(x => x.Key); e.Property(x => x.Key).HasMaxLength(100);
+            e.Property(x => x.Name).HasMaxLength(160).IsRequired(); e.Property(x => x.Description).HasMaxLength(1000);
+            e.Property(x => x.Unit).HasMaxLength(40); e.Property(x => x.Type).HasConversion<string>().HasMaxLength(16);
+        });
+        b.Entity<PlanEntitlement>(e =>
+        {
+            e.ToTable("SUB_PlanEntitlements"); e.HasKey(x => new { x.PlanVersionId, x.FeatureKey });
+            e.HasOne(x => x.Feature).WithMany().HasForeignKey(x => x.FeatureKey).OnDelete(DeleteBehavior.Restrict);
+            e.Property(x => x.NumericValue).HasPrecision(18, 4);
+        });
+        b.Entity<TenantSubscription>(e =>
+        {
+            e.ToTable("SUB_Subscriptions"); e.HasKey(x => x.Id); e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
+            e.Property(x => x.BillingCycle).HasConversion<string>().HasMaxLength(16); e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.PlanNameSnapshot).HasMaxLength(160).IsRequired(); e.Property(x => x.TermsReason).HasMaxLength(500);
+            e.Property(x => x.CancellationReason).HasMaxLength(500); e.Property(x => x.AgreedPrice).HasPrecision(18, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasAlternateKey(x => new { x.TenantId, x.Id }).HasName("AK_SUB_Subscriptions_Tenant_Id");
+            e.HasIndex(x => x.TenantId).IsUnique().HasFilter("\"Status\" IN ('Pending','Trialing','Active','PastDue','Suspended')");
+            e.HasIndex(x => new { x.Status, x.CurrentPeriodEndsAtUtc });
+            e.HasOne(x => x.PlanVersion).WithMany().HasForeignKey(x => new { x.PlanId, x.PlanVersionId })
+                .HasPrincipalKey(x => new { x.PlanId, x.Id }).OnDelete(DeleteBehavior.Restrict);
+            e.HasMany(x => x.Overrides).WithOne(x => x.Subscription).HasForeignKey(x => x.SubscriptionId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<SubscriptionOverride>(e =>
+        {
+            e.ToTable("SUB_Overrides"); e.HasKey(x => new { x.SubscriptionId, x.FeatureKey }); e.Property(x => x.NumericValue).HasPrecision(18, 4);
+            e.Property(x => x.FeatureKey).HasMaxLength(100);
+            e.HasOne<SubscriptionFeature>().WithMany().HasForeignKey(x => x.FeatureKey).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<SubscriptionInvoice>(e =>
+        {
+            e.ToTable("SUB_Invoices", t => t.HasCheckConstraint("CK_SUB_Invoices_Balance", "\"Total\" >= 0 AND \"Paid\" >= 0 AND \"Paid\" <= \"Total\"")); e.HasKey(x => x.Id); e.Property(x => x.Number).HasMaxLength(48).IsRequired();
+            e.Property(x => x.OperationKey).HasMaxLength(160).IsRequired(); e.Property(x => x.Purpose).HasMaxLength(30).IsRequired();
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.Property(x => x.Subtotal).HasPrecision(18, 2); e.Property(x => x.Total).HasPrecision(18, 2); e.Property(x => x.Paid).HasPrecision(18, 2);
+            e.HasIndex(x => x.Number).IsUnique(); e.HasIndex(x => x.OperationKey).IsUnique(); e.HasIndex(x => new { x.TenantId, x.IssuedAtUtc });
+            e.HasAlternateKey(x => new { x.TenantId, x.Id }).HasName("AK_SUB_Invoices_Tenant_Id");
+            e.HasOne<TenantSubscription>().WithMany().HasForeignKey(x => new { x.TenantId, x.SubscriptionId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Restrict);
+            e.HasMany(x => x.Lines).WithOne(x => x.Invoice).HasForeignKey(x => x.InvoiceId).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<SubscriptionInvoiceLine>(e =>
+        {
+            e.ToTable("SUB_InvoiceLines", t => t.HasCheckConstraint("CK_SUB_InvoiceLines_Amounts", "\"Quantity\" > 0 AND \"UnitPrice\" >= 0 AND \"Amount\" >= 0")); e.HasKey(x => x.Id); e.Property(x => x.Description).HasMaxLength(300).IsRequired();
+            e.Property(x => x.Quantity).HasPrecision(18, 4); e.Property(x => x.UnitPrice).HasPrecision(18, 2); e.Property(x => x.Amount).HasPrecision(18, 2);
+        });
+        b.Entity<ManualPayment>(e =>
+        {
+            e.ToTable("SUB_ManualPayments", t => t.HasCheckConstraint("CK_SUB_ManualPayments_Amount", "\"Amount\" > 0")); e.HasKey(x => x.Id); e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Method).HasMaxLength(40).IsRequired();
+            e.Property(x => x.Reference).HasMaxLength(120).IsRequired(); e.Property(x => x.Remarks).HasMaxLength(1000);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20); e.Property(x => x.VerificationReason).HasMaxLength(500);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.Property(x => x.Amount).HasPrecision(18, 2); e.HasIndex(x => new { x.TenantId, x.IdempotencyKey }).IsUnique();
+            e.HasOne<SubscriptionInvoice>().WithMany().HasForeignKey(x => new { x.TenantId, x.InvoiceId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Restrict);
+            e.HasIndex(x => x.InvoiceId).IsUnique().HasFilter("\"Status\" = 'PendingReview'");
+            e.HasIndex(x => new { x.Status, x.SubmittedAtUtc });
+        });
+        b.Entity<SubscriptionAuditLog>(e =>
+        {
+            e.ToTable("SUB_AuditLogs"); e.HasKey(x => x.Id); e.Property(x => x.Operation).HasMaxLength(80).IsRequired();
+            e.Property(x => x.EntityType).HasMaxLength(80).IsRequired(); e.Property(x => x.EntityId).HasMaxLength(80).IsRequired();
+            e.Property(x => x.Reason).HasMaxLength(500); e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });
+        });
+    }
+
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        EnsurePublishedVersionsAreImmutable();
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+
+    public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        await EnsurePublishedVersionsAreImmutableAsync(cancellationToken);
+        return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
+    private void EnsurePublishedVersionsAreImmutable()
+    {
+        if (ChangeTracker.Entries<SubscriptionPlanVersion>().Any(x =>
+            (x.State is EntityState.Modified or EntityState.Deleted)
+            && x.Property(y => y.Status).OriginalValue == PlanStatus.Published))
+            throw new InvalidOperationException("Published plan versions are immutable; create a new draft version instead.");
+        foreach (var entry in ChangeTracker.Entries<PlanEntitlement>().Where(x => x.State is EntityState.Added or EntityState.Modified or EntityState.Deleted))
+        {
+            var versionId = entry.Entity.PlanVersionId;
+            var tracked = ChangeTracker.Entries<SubscriptionPlanVersion>().FirstOrDefault(x => x.Entity.Id == versionId);
+            var published = tracked is not null
+                ? tracked.Entity.Status == PlanStatus.Published
+                : PlanVersions.Any(x => x.Id == versionId && x.Status == PlanStatus.Published);
+            if (published) throw new InvalidOperationException("Entitlements of published plan versions are immutable.");
+        }
+    }
+
+    private async Task EnsurePublishedVersionsAreImmutableAsync(CancellationToken cancellationToken)
+    {
+        if (ChangeTracker.Entries<SubscriptionPlanVersion>().Any(x =>
+            (x.State is EntityState.Modified or EntityState.Deleted)
+            && x.Property(y => y.Status).OriginalValue == PlanStatus.Published))
+            throw new InvalidOperationException("Published plan versions are immutable; create a new draft version instead.");
+        foreach (var entry in ChangeTracker.Entries<PlanEntitlement>().Where(x => x.State is EntityState.Added or EntityState.Modified or EntityState.Deleted))
+        {
+            var versionId = entry.Entity.PlanVersionId;
+            var tracked = ChangeTracker.Entries<SubscriptionPlanVersion>().FirstOrDefault(x => x.Entity.Id == versionId);
+            var published = tracked is not null
+                ? tracked.Entity.Status == PlanStatus.Published
+                : await PlanVersions.AnyAsync(x => x.Id == versionId && x.Status == PlanStatus.Published, cancellationToken);
+            if (published) throw new InvalidOperationException("Entitlements of published plan versions are immutable.");
+        }
+    }
+}

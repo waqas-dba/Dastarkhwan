@@ -26,17 +26,21 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Identity.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Access.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Tenant.Contracts"] = Array.Empty<string>(),
+            ["CoreKit.Subscription.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts" },
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
             ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts" },
+            ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts" },
             ["Dastarkhwan.Integration"] = new[]
             {
                 "CoreKit.Identity",
                 "CoreKit.Access",
                 "CoreKit.Tenant",
+                "CoreKit.Subscription",
                 "CoreKit.Identity.Contracts",
                 "CoreKit.Access.Contracts",
                 "CoreKit.Tenant.Contracts",
+                "CoreKit.Subscription.Contracts",
             },
         };
 
@@ -50,17 +54,25 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" },
             ["CoreKit.Identity/CoreKit.Identity.csproj"] = new[] { "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj" },
             ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = new[] { "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj" },
+            ["CoreKit.Subscription/CoreKit.Subscription.csproj"] = new[]
+            {
+                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"
+            },
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = new[]
             {
                 "CoreKit.Identity/CoreKit.Identity.csproj",
                 "CoreKit.Access/CoreKit.Access.csproj",
                 "CoreKit.Tenant/CoreKit.Tenant.csproj",
+                "CoreKit.Subscription/CoreKit.Subscription.csproj",
                 "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
             },
             ["Dastarkhwan.Web/Dastarkhwan.Web.csproj"] = new[]
             {
@@ -94,6 +106,8 @@ internal static class ModuleBoundaryMatrix
             "CoreKit.Access",
             "CoreKit.Tenant.Contracts",
             "CoreKit.Tenant",
+            "CoreKit.Subscription.Contracts",
+            "CoreKit.Subscription",
             "Dastarkhwan.Integration",
         };
 

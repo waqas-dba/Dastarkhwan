@@ -1,0 +1,116 @@
+namespace CoreKit.Subscription.Contracts;
+
+public enum SubscriptionStatus { Pending, Trialing, Active, PastDue, Suspended, Expired, Cancelled }
+public enum BillingCycle { Monthly, Annual }
+public enum PlanStatus { Draft, Published, Inactive, Archived }
+public enum PlanVisibility { Public, Private }
+public enum EntitlementType { Boolean, Numeric }
+public enum InvoiceStatus { Draft, Issued, Paid, Overdue, Void }
+public enum ManualPaymentStatus { PendingReview, Approved, Rejected }
+
+public sealed record EntitlementInput(string FeatureKey, bool? BooleanValue = null, decimal? NumericValue = null, bool Unlimited = false);
+public sealed record FeatureInput(string Key, string Name, string? Description, EntitlementType Type, string? Unit = null, bool PubliclyDisplayed = true, bool UnlimitedAllowed = false);
+public sealed record CreatePlanRequest(string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
+    int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
+    int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
+public sealed record UpdateDraftPlanRequest(string Name, string? Description, string Category, PlanVisibility Visibility,
+    int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
+    int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
+public sealed record CreateFeatureRequest(FeatureInput Feature);
+public sealed record PublishPlanRequest(DateTime EffectiveAtUtc);
+public sealed record PlanDto(Guid Id, string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
+    PlanStatus Status, int DisplayOrder, bool Recommended, Guid? PublishedVersionId, int? PublishedVersionNumber,
+    decimal? MonthlyPrice, decimal? AnnualPrice, string? Currency, int? TrialDays, int? GracePeriodDays,
+    IReadOnlyList<EntitlementInput> Entitlements, PlanVersionDto? DraftVersion = null);
+public sealed record FeatureDto(string Key, string Name, string? Description, EntitlementType Type, string? Unit,
+    bool PubliclyDisplayed, bool UnlimitedAllowed, bool Active);
+public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, PlanStatus Status,
+    decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays, int GracePeriodDays,
+    DateTime? EffectiveAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
+public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId, Guid PlanVersionId, string PlanName,
+    int PlanVersion, SubscriptionStatus Status, BillingCycle BillingCycle, decimal AgreedPrice, string Currency,
+    DateTime StartsAtUtc, DateTime? CurrentPeriodEndsAtUtc, DateTime? TrialEndsAtUtc, DateTime? GraceEndsAtUtc,
+    DateTime? CancelAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
+public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = true);
+public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
+    DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
+    IReadOnlyList<EntitlementInput>? Overrides = null);
+public sealed record CustomSubscriptionAgreementRequest(Guid PlanVersionId, BillingCycle BillingCycle,
+    DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
+    IReadOnlyList<EntitlementInput>? Overrides = null);
+public sealed record ChangePlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool AtNextRenewal = true, string? Reason = null);
+public sealed record CancelSubscriptionRequest(bool AtPeriodEnd = true, string? Reason = null);
+public sealed record ChangeSubscriptionRequest(string? Reason = null);
+public sealed record SetSubscriptionOverridesRequest(IReadOnlyList<EntitlementInput> Overrides, string? Reason = null);
+public sealed record SubmitManualPaymentRequest(Guid InvoiceId, string Method, string Reference, DateTime PaidAtUtc,
+    decimal Amount, string? Remarks, string IdempotencyKey);
+public sealed record VerifyManualPaymentRequest(string? Reason = null);
+public sealed record InvoiceLineDto(string Description, decimal Quantity, decimal UnitPrice, decimal Amount);
+public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, DateTime IssuedAtUtc, DateTime DueAtUtc,
+    DateTime PeriodStartUtc, DateTime PeriodEndUtc, string Currency, decimal Subtotal, decimal Total, decimal Paid,
+    decimal Outstanding, InvoiceStatus Status, IReadOnlyList<InvoiceLineDto> Lines);
+public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, string Currency, string Method,
+    string Reference, DateTime PaidAtUtc, ManualPaymentStatus Status, DateTime SubmittedAtUtc, string? Remarks);
+public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType Type, bool Configured,
+    bool Unlimited, bool? BooleanValue, decimal? NumericValue);
+public sealed record SubscriptionPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
+public sealed record SubscriptionAuditDto(Guid Id, Guid? TenantId, string Operation, string EntityType,
+    string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
+
+public sealed record SubscriptionFailure(string Code, string Message, int HttpStatus);
+
+public sealed class SubscriptionResult<T>
+{
+    private SubscriptionResult(T? value, SubscriptionFailure? failure) { Value = value; Failure = failure; }
+    public bool IsSuccess => Failure is null;
+    public T? Value { get; }
+    public SubscriptionFailure? Failure { get; }
+    public static SubscriptionResult<T> Success(T value) => new(value, null);
+    public static SubscriptionResult<T> Fail(string code, string message, int httpStatus = 400)
+        => new(default, new SubscriptionFailure(code, message, httpStatus));
+}
+
+/// <summary>Subscription application operations. Tenant-facing methods derive tenant identity from trusted context.</summary>
+public interface ISubscriptionService
+{
+    Task<SubscriptionResult<PlanDto>> CreatePlanAsync(CreatePlanRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<PlanDto>> UpdateDraftAsync(Guid planId, UpdateDraftPlanRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<PlanDto>> CreateNextDraftAsync(Guid planId, CancellationToken ct = default);
+    Task<SubscriptionResult<PlanDto>> PublishAsync(Guid planId, PublishPlanRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<PlanDto>> SetPlanStatusAsync(Guid planId, PlanStatus status, CancellationToken ct = default);
+    Task<SubscriptionResult<FeatureDto>> CreateFeatureAsync(CreateFeatureRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<FeatureDto>> SetFeatureActiveAsync(string key, bool active, CancellationToken ct = default);
+    Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default);
+    Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default);
+    Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId, IReadOnlyList<EntitlementInput> overrides,
+        ChangeSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> ReactivateAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendTrialAsync(Guid tenantId, int additionalDays, ChangeSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default);
+    Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default);
+    Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default);
+    Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
+    Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
+}
+
+/// <summary>Server-side entitlement contract for consuming modules. Missing subscriptions and unknown keys deny access.</summary>
+public interface ISubscriptionEntitlementReader
+{
+    Task<EffectiveEntitlementDto> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct = default);
+    Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default);
+    Task<decimal?> GetNumericLimitAsync(Guid tenantId, string featureKey, CancellationToken ct = default);
+    Task<bool> IsWithinLimitAsync(Guid tenantId, string featureKey, decimal currentUsage, CancellationToken ct = default);
+    Task<SubscriptionStatus?> GetStatusAsync(Guid tenantId, CancellationToken ct = default);
+}

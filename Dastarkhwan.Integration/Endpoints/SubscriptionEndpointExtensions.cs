@@ -1,0 +1,126 @@
+using CoreKit.Access.Endpoints;
+using CoreKit.Subscription.Contracts;
+using Dastarkhwan.Integration.Authorization;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+
+namespace Dastarkhwan.Integration.Endpoints;
+
+/// <summary>Composes Subscription use cases with the host's Access permissions; the module never depends on Access.</summary>
+public static class SubscriptionEndpointExtensions
+{
+    public static IEndpointRouteBuilder MapSubscription(this IEndpointRouteBuilder app, string prefix = "/subscription")
+    {
+        var group = app.MapGroup(prefix).WithTags("Subscription");
+        group.MapGet("/plans", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListPlansAsync(false, page ?? 1, pageSize ?? 20, ct))).AllowAnonymous();
+        group.MapGet("/current", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetCurrentAsync(ct))).RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/invoices", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTenantInvoicesAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/invoices/{invoiceId:guid}", async (Guid invoiceId, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetTenantInvoiceAsync(invoiceId, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/payments", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTenantPaymentsAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapPost("/plans", async (TenantPlanRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.RequestPlanAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/renewals", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.RenewAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/plan-change", async (ChangePlanRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.RequestChangeAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/cancellation", async (CancelSubscriptionRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.RequestCancellationAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/payments", async (SubmitManualPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.SubmitPaymentAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.payments.submit").RequireRateLimiting("tenant.write");
+        return app;
+    }
+
+    /// <summary>Must be mapped inside the host-restricted PlatformBearer route group.</summary>
+    public static IEndpointRouteBuilder MapPlatformSubscriptions(this IEndpointRouteBuilder app, string prefix = "/subscriptions")
+    {
+        var group = app.MapGroup(prefix).WithTags("Platform.Subscriptions");
+        group.MapGet("/plans", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListPlansAsync(true, page ?? 1, pageSize ?? 50, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/plans/{planId:guid}/versions", async (Guid planId, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListPlanVersionsAsync(planId, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/plans", async (CreatePlanRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.CreatePlanAsync(request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPut("/plans/{planId:guid}/draft", async (Guid planId, UpdateDraftPlanRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateDraftAsync(planId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/plans/{planId:guid}/draft", async (Guid planId, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.CreateNextDraftAsync(planId, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/plans/{planId:guid}/publish", async (Guid planId, PublishPlanRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.PublishAsync(planId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPut("/plans/{planId:guid}/status/{status}", async (Guid planId, PlanStatus status, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.SetPlanStatusAsync(planId, status, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/features", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListFeaturesAsync(page ?? 1, pageSize ?? 100, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/features", async (CreateFeatureRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.CreateFeatureAsync(request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPut("/features/{key}/active", async (string key, bool active, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.SetFeatureActiveAsync(key, active, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/assign", async (Guid tenantId, CustomSubscriptionAgreementRequest request,
+            ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.AssignAsync(new AssignSubscriptionRequest(tenantId, request.PlanVersionId, request.BillingCycle,
+                request.StartsAtUtc, request.TrialDays, request.AgreedPrice, request.Reason, request.Overrides), ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPut("/{tenantId:guid}/overrides", async (Guid tenantId, SetSubscriptionOverridesRequest request,
+            ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.SetOverridesAsync(tenantId, request.Overrides, new ChangeSubscriptionRequest(request.Reason), ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/suspend", async (Guid tenantId, ChangeSubscriptionRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.SuspendAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/reactivate", async (Guid tenantId, ChangeSubscriptionRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.ReactivateAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/extend-trial", async (Guid tenantId, int additionalDays, ChangeSubscriptionRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.ExtendTrialAsync(tenantId, additionalDays, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/", async (Guid? tenantId, SubscriptionStatus? status, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListSubscriptionsAsync(tenantId, status, page ?? 1, pageSize ?? 50, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/{tenantId:guid}/invoices", async (Guid tenantId, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListInvoicesAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/payments/pending", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListPendingPaymentsAsync(page ?? 1, pageSize ?? 50, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/payments/{paymentId:guid}/verify", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.VerifyPaymentAsync(paymentId, true, request ?? new VerifyManualPaymentRequest(), ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/payments/{paymentId:guid}/reject", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.VerifyPaymentAsync(paymentId, false, request ?? new VerifyManualPaymentRequest(), ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/audit", async (Guid? tenantId, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListAuditAsync(tenantId, page ?? 1, pageSize ?? 100, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.audit");
+        return app;
+    }
+
+    private static IResult ToHttp<T>(SubscriptionResult<T> result)
+        => result.IsSuccess ? Results.Ok(result.Value) : Results.Problem(
+            statusCode: result.Failure!.HttpStatus,
+            title: result.Failure.Code,
+            detail: result.Failure.Message,
+            extensions: new Dictionary<string, object?> { ["code"] = result.Failure.Code });
+}

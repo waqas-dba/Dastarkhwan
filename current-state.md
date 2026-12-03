@@ -32,20 +32,20 @@ A status must describe the evidence available, not the intended architecture or 
 
 | Field | Value |
 |---|---|
-| Latest inspected commit | `4832a31b14806c2ff273261e9ba9f05ab1010b44` |
-| Commit date | 2026-12-03T11:41:43+05:00 |
-| Repository evidence | Current source inspection; solution build succeeded with `0` warnings and `0` errors; all five .NET test projects passed in the current working tree after remediation. |
-| Local HEAD | `4832a31b14806c2ff273261e9ba9f05ab1010b44` |
-| Local working-tree status | Review remediations implemented and locally verified; changes are uncommitted. Independent security/architecture review and Project Owner acceptance remain pending. |
-| Source inspection baseline | `4832a31b14806c2ff273261e9ba9f05ab1010b44` + current task changes |
+| Latest inspected commit | `f2f2b652d4c92baca71a57b97e5b4d3628117f64` |
+| Commit date | 2026-12-03T14:27:43+05:00 |
+| Repository evidence | Subscription module and host composition added in the working tree. Full solution build succeeded with `0` warnings and `0` errors; full solution tests passed `832/832`. |
+| Local HEAD | `f2f2b652d4c92baca71a57b97e5b4d3628117f64` |
+| Local working-tree status | Subscription implementation and documentation are uncommitted. Independent security/architecture review and Project Owner acceptance remain pending. |
+| Source inspection baseline | `f2f2b652d4c92baca71a57b97e5b4d3628117f64` + current task changes |
 | Documentation snapshot | 2026-12-03 |
-| Scope | Platform ingress hardening, tenant slug removal migration rollback, Postman development defaults, SQLite test isolation, focused verification, and current-state refresh. CI/CD was excluded; no database was modified. |
+| Scope | M6 Subscription backend, public contracts, Integration/host endpoints, schema migrations, focused SQLite tests, and roadmap/current-state/architecture documentation. CI/CD was excluded; no database was modified. |
 
 Historical baselines preserved: `fc4a08976b737d47464365477944e9c5cd328b42` (2026-11-28, `chore: update ports to 5000/5001 in launchSettings and Postman files`), `3c562cf` (2026-11-24, P0 refactoring baseline), `d641921` / `1eef3be` (2026-11-22, P5 atomic refresh rotation), `7ed4c61fca8b06f35a0e2f1ce5f806ae22ad0043` (2026-11-13, `docs(governance): accept D-017 automation and align agent guidance`), `c9dbbe12e4611883ad4374f84067efc99b03ff29` (2026-11-15, `update the current sate and road map`), `7115b14b9d90da5617e55836283e8d5dd00810db` (2026-11-15, `docs(governance): synchronize core documents with baseline 1c832de`), and `1c832de9710630fc9f0e8bbffd43ca08fe382c2d` (2026-11-15, `Fix Tenant membership revocation -> Access cache consistency`).
 
-## Verified local build and test evidence (2026-12-03)
+## Earlier baseline verification (before M6, 2026-12-03)
 
-The source baseline is `4832a31b14806c2ff273261e9ba9f05ab1010b44`; the results below include the current uncommitted remediation changes. Build and test outputs were redirected to a temporary output directory because the normal build output was locked by another process. The architecture tests were given the explicit solution directory so they could locate the solution from that temporary output path.
+The results below are retained as historical evidence for baseline `4832a31b14806c2ff273261e9ba9f05ab1010b44`; they do not describe the current M6 working tree.
 
 | Project | Command | Outcome | Notes |
 |---|---|---|---|
@@ -55,20 +55,27 @@ The source baseline is `4832a31b14806c2ff273261e9ba9f05ab1010b44`; the results b
 
 > **Note:** No live PostgreSQL database was used. PostgreSQL RLS policies are not present in the repository, `Access:Rls:Enabled` remains false, and migration SQL was generated but not applied. Passing unit tests do not verify PostgreSQL advisory locks, RLS enforcement, or production migration behavior.
 
+## Current M6 verification (2026-12-03)
+
+Baseline HEAD: `f2f2b652d4c92baca71a57b97e5b4d3628117f64`. The complete solution build succeeded with `0` warnings and `0` errors. `dotnet test Dastarkhwan.slnx --no-build --no-restore --verbosity minimal -m:1 -nr:false -e COREKIT_SOLUTION_DIR=D:\waqas-dba\Dastarkhwan` passed `832/832` tests: Access `243`, Architecture `98`, Identity `162`, Subscription `10`, Tenant `307`, Integration `12`.
+
+Subscription EF checks report no pending model changes. A PostgreSQL migration script was generated using a placeholder design-time connection value; it was inspected for Subscription schema/history, concurrency fields, and tenant/plan consistency foreign keys. It was not applied. No live PostgreSQL database was used.
+
 ## Findings at the current snapshot
 
 | Area | Status | Evidence and limitations |
 |---|---|---|
-| Architecture tests | **Verified at current snapshot** | `CoreKit.Architecture.Tests` passes `85/85`. Every CoreKit module (`CoreKit.Identity`, `CoreKit.Access`, `CoreKit.Tenant`) references only its own `*.Contracts` assembly; `Dastarkhwan.Integration` composes all three modules and all three `*.Contracts` assemblies; `Dastarkhwan.Web` is the single host (`CoreKit.SampleHost` removed; `CoreKit.SharedKernel` empty/unreferenced). |
+| Architecture tests | **Verified at current snapshot** | `CoreKit.Architecture.Tests` passes `98/98`. Subscription references only `Subscription.Contracts` and the trusted tenant context contract; `Dastarkhwan.Integration` composes the four modules and their public contracts; `Dastarkhwan.Web` remains the single host. |
 | Access implementation | **Verified at current snapshot** | Services, endpoints (`AccessWritePolicy` rate-limited `20/min`), audit, background execution context (`AccessBackgroundContext`), and `RlsContext` exist. `AccessMembership` resolves membership via `IScopeMembershipProvider` (`PlatformScopeMembershipProvider` built in; `TenantScopeMembershipProvider` registered by Integration per D-020). Permission definitions declare tenant/platform/shared scope and are filtered during role validation and access resolution. Last verified `CoreKit.Access.Tests`: `243/243`. |
 | Access migrations | **Under review** | Committed migrations under `CoreKit.Access/Migrations/` (including `20261129131723_AddAccessCacheInvalidations` and retained projection history `20261115151925_AddAccessMembershipProjection`, `20261116043029_AddAccessMembershipStreamAndFreshness`). Snapshot consistency tests pass; live PostgreSQL migration execution not re-run in this pass. |
 | Identity | **Verified at current snapshot** | Uses thread-safe `JsonWebTokenHandler`, `secver` JWT claim validation (30s cache), atomic refresh-token rotation + family replay revocation, 5-attempt / 15-minute lockout returning `InvalidCredentials` during lockout (`F-04`), `AdministratorGuard` PostgreSQL advisory lock on user deactivation/deletion, PII-safe email logging, and bulk outbox dispatch claiming. Last verified `CoreKit.Identity.Tests`: `162/162`. |
 | Identity migrations & RBAC removal | **Under review** | `RemoveIdentityRbacTables` drops legacy Identity RBAC tables; Identity no longer references Access or exposes RBAC endpoints. Snapshot/model build passes; live DB verification separate. |
-| Tenant | **Verified at current snapshot** | `CoreKit.Tenant.csproj` references only `CoreKit.Tenant.Contracts`. `TenantActor` consumes `ITenantCurrentUser`/`ITenantPermissionChecker`. Tenant resolution validates membership server-side. Tenant slug was removed from the live model/API by `20261203051846_RemoveTenantSlug`; downgrade reconstructs unique ID-derived placeholders, not the original values. The database and service do **not** enforce tenant-name uniqueness; tenant GUID remains the stable identity. `CoreKit.Tenant.Tests` passes `304/304`. |
-| Tenant–Access integration | **Verified at current snapshot** | D-020 direct queries implemented via `IScopeMembershipProvider` (`TenantScopeMembershipProvider` -> `ITenantMembershipReader`). Both `TenantMemberRemovedToAccessMaintenance` and `TenantMemberOwnershipChangedToAccessMaintenance` invalidate Access cache and stage durable invalidation rows. `TenantCreatedToAccessProvision` provisions default/Owner roles, `TenantRoleReconciliation` batch-provisions missing scope templates at startup, and `TenantWritePolicy` partitions rate limits by authenticated `user:{userId}` or `ip:{remoteIp}`. The complete `Dastarkhwan.Integration.Tests` project passes `12/12`. |
+| Tenant | **Verified at current snapshot** | `CoreKit.Tenant.csproj` references only `CoreKit.Tenant.Contracts`. Tenant resolution validates membership server-side. Tenant slug was removed by `20261203051846_RemoveTenantSlug`. `TenantService` uses case-insensitive duplicate-name checks on create and rename (HEAD `f2f2b65`), but the database has no unique normalized-name constraint, so concurrent writes can still race; tenant GUID remains the stable identity. `CoreKit.Tenant.Tests` passes `307/307`. |
+| Tenant–Access integration | **Verified at current snapshot** | D-020 direct queries implemented via `IScopeMembershipProvider` (`TenantScopeMembershipProvider` -> `ITenantMembershipReader`). `TenantCreatedToAccessProvision` provisions default/Owner roles, role reconciliation batches missing scope templates, and tenant write limits partition by user or client IP. Integration tests pass `12/12`. |
 | Platform authorization | **Under review** | `/platform/*` is mapped only for configured platform hosts and requires `PlatformBearer` (audience `Identity:Jwt:PlatformAudience`); `/platform/auth` uses password + TOTP and issues 10-minute access-only tokens. In non-Development environments, platform requests now require a configured trusted proxy and `X-Forwarded-Host`; `RequireHost` matches the forwarded host. The proxy must replace client-supplied host-forwarding values. The complete integration test project passes `12/12`, including focused middleware coverage; end-to-end ingress behavior still needs deployment verification. Independent review and manual admin-host/MFA verification remain. |
 | Tenant isolation & RLS | **In progress** | `TenantAwareDbContext` applies tenant query filters and Tenant resolution validates membership server-side. `AddAccessRls` only propagates session context; no PostgreSQL `CREATE POLICY`/`ENABLE ROW LEVEL SECURITY` migrations exist, and `Access:Rls:Enabled` defaults to `false`. Do not treat the interceptor as row-level protection. Live PostgreSQL policy design and runtime verification remain open. |
-| Store and later product modules (M6–M14) | **Pending** | No implementation started for Subscription (`CoreKit.Subscription`), Domain routing (`M7`), Store/Catalog (`M8`), Cart/Checkout (`M9`), Orders/Payments (`M10`), Fulfillment (`M11`), Frontend (`M12`), or Marketplace (`M13`). Store-level slug belongs with the Store/Domain routing work; there is no Store entity or public store URL yet. |
+| Subscription (M6) | **Under review** | `CoreKit.Subscription` and `.Contracts` own plan/version management, fixed monthly/annual pricing, typed entitlements and tenant overrides, trial/lifecycle, invoices/manual payment review, audit, tenant/platform APIs, entitlement reader, and retry-safe lifecycle processing. Full solution tests pass `832/832`; independent review and Owner acceptance remain. No secure file-storage contract exists, so payment-proof uploads are deferred. |
+| Later product modules (M7–M14) | **Pending** | Domain routing (M7), Store/Catalog (M8), Cart/Checkout (M9), Orders/Payments (M10), Fulfillment (M11), Frontend (M12), and Marketplace (M13) remain pending. Store-level slug belongs with Store/Domain routing; there is no Store entity or public store URL yet. |
 | Committed-secret follow-up | **Unknown** | Historical M0 finding carried forward. No new evidence of secret rotation or Git history remediation recorded. |
 
 ## Completed audit and architecture items
@@ -85,12 +92,12 @@ The source baseline is `4832a31b14806c2ff273261e9ba9f05ab1010b44`; the results b
 | Milestone | Status | Notes |
 |---|---|---|
 | M0 — Repository baseline | Reported complete (not independently verified) | Historical inspection report at `9555b8c`. |
-| M1 — Essential architecture decisions | In progress | Accepted decisions in `decisions.md`; architecture, roadmap, requirements, and status docs refreshed on 2026-12-03 against HEAD `4832a31b14806c2ff273261e9ba9f05ab1010b44` plus the current working-tree changes. |
-| M2 — Module foundation | Verified at current snapshot (local suite) | Strict per-module `*.Contracts` isolation enforced by `CoreKit.Architecture.Tests` (`85/85` passed). |
+| M1 — Essential architecture decisions | In progress | Accepted decisions in `decisions.md`; docs refreshed on 2026-12-03 against HEAD `f2f2b652d4c92baca71a57b97e5b4d3628117f64` plus the current working-tree changes. |
+| M2 — Module foundation | Verified at current snapshot (local suite) | Module implementation boundaries are enforced by `CoreKit.Architecture.Tests` (`98/98` passed); Subscription consumes Tenant only through its public context contract. |
 | M3 — Identity | Verified at current snapshot (local suite) | Last baseline run: `CoreKit.Identity.Tests` `162/162`; PostgreSQL advisory lock & production email provider runtime checks remain unverified. |
 | M4 — Access | Verified at current snapshot (local suite) | Last baseline run: `CoreKit.Access.Tests` `243/243`; legacy projection migrations remain in history with no runtime projection code. |
-| M5 — Tenant and Store | **Tenant verified locally; Store pending** | Current working-tree run: Tenant `304/304`, Integration `12/12`; Tenant has no slug. Store module and store-level slug remain pending (`M8`). |
-| M6 — SaaS Subscription (`CoreKit.Subscription`) | Pending | Not started. |
+| M5 — Tenant and Store | **Tenant verified locally; Store pending** | Current working-tree run: Tenant `307/307`, Integration `12/12`; Tenant has no slug. Store module and store-level slug remain pending (`M8`). |
+| M6 — SaaS Subscription (`CoreKit.Subscription`) | Under review | Local implementation and full solution verification (`832/832`) are complete; independent review and Project Owner acceptance remain pending. |
 | M7–M14 | Pending | Not started. |
 
 ## Deferred decisions
@@ -120,9 +127,9 @@ Only one agent may modify the shared working tree at a time. Routine implementat
 
 ## Next proposed work
 
-1. Independent read-only review & Project Owner acceptance of the `a531249` working-tree review/remediation diff (`Dastarkhwan.Web`, `Dastarkhwan.Integration`, `CoreKit.*`, tests, and updated `.md` documentation) prior to committing.
-2. Live PostgreSQL integration check (optional pre-staging smoke check): verify migrations, `pg_advisory_xact_lock` paths, and `Access:Rls:Enabled=true` queries against a positively identified development PostgreSQL database (separate explicit Owner approval required for DB operations).
-3. Proceed to the next approved product milestone (`M6 — CoreKit.Subscription` or `M8 — Store`, per Owner prioritization).
+1. Independent read-only architecture/security review and Project Owner acceptance of M6.
+2. Apply and verify the reviewed migrations only against a positively identified development database when explicitly included in an approved task.
+3. Start the next approved product milestone after M6 acceptance; Store-level slug remains with M7/M8.
 
 ## Update log
 
@@ -131,6 +138,7 @@ Only one agent may modify the shared working tree at a time. Routine implementat
 | 2026-10-23 | M0 baseline inspection findings recorded | User-provided report for commit `9555b8c` |
 | 2026-11-15 | `DK-DOCUMENTATION-SYNC-04` / `FINALIZE-05` / `FINALIZE-06` synchronized core docs around `1c832de`–`c9dbbe12`; removed SharedKernel | Git/source inspection |
 | 2026-11-24 | P0–P9 refactoring baseline verified at `3c562cf` | Build/test run at `3c562cf` |
+| 2026-12-03 | M6 Subscription backend added to local working tree | Full solution tests `832/832`; EF model has no pending changes; migration SQL generated and not applied |
 | 2026-11-28 | `DK-DOCUMENTATION-ARCHITECTURE-ALIGNMENT-01` reconciled docs against HEAD `fc4a089` (D-020 direct queries) | Source inspection at `fc4a089` |
 | 2026-12-01 | Deep application review, bug/security/performance/architecture fixes across Identity, Access, Tenant, Integration, Web, and all 5 test projects against HEAD `a531249`; updated `architecture.md`, `decisions.md`, `roadmap.md`, and `current-state.md` to reflect `IScopeMembershipProvider` module isolation, `TenantMemberOwnershipChangedToAccessMaintenance` cache invalidation, `AccessWritePolicy`/`TenantWritePolicy` rate limiting, advisory locks, F-04 anti-enumeration lockout, and full green local verification | `Dastarkhwan.Web` build (`0` warnings, `0` errors); `CoreKit.Identity.Tests` `152/152`; `CoreKit.Access.Tests` `226/226`; `CoreKit.Tenant.Tests` `358/358`; `CoreKit.Architecture.Tests` `85/85`; `Dastarkhwan.Integration.Tests` `2/2` (`823/823` total) |
 

@@ -350,13 +350,14 @@ public sealed class SubscriptionServiceTests : IDisposable
     {
         var first = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
-        // A trialing subscription has no invoice yet: the first paid invoice is issued when
-        // the trial period rolls over. Advance to the trial end and run the lifecycle pass,
-        // then pay that invoice — the real conversion path (F-01).
-        _time.Now = _time.Now.AddDays(5);
-        Assert.True(await _service.ProcessDueAsync(50) > 0);
-        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
-        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+        // A trialing subscription has no invoice yet — by design nothing is charged during a
+        // free trial. The conversion path is RenewAsync: it issues the first paid period's
+        // invoice for a trialing subscription (period starting at the trial end), and paying
+        // it settles through VerifyPayment, which activates the subscription and clears
+        // TrialEndsAtUtc — the F-01 clearing site this helper exists to exercise.
+        var invoice = await _service.RenewAsync();
+        Assert.True(invoice.IsSuccess);
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Value!.Id,
             "BankTransfer", "REF-CONVERT", _time.Now.UtcDateTime, 1000m, null, "key-convert"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);

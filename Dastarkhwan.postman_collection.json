@@ -8,6 +8,143 @@
   },
   "item": [
     {
+      "name": "Platform (bootstrap + tenant CRUD)",
+      "item": [
+        {
+          "name": "POST /platform/auth/mfa/setup",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{baseUrl}}/platform/auth/mfa/setup", "host": ["{{baseUrl}}"], "path": ["platform", "auth", "mfa", "setup"] },
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{adminPassword}}\"\n}" }
+          },
+          "event": [ { "listen": "test", "script": { "exec": [
+            "pm.test('mfa setup returns 200', () => pm.response.to.have.status(200));",
+            "const json = pm.response.json();",
+            "const uri = json.enrollmentUri || '';",
+            "const m = uri.match(/secret=([A-Z2-7]+)/i);",
+            "pm.test('enrollment secret is returned', () => pm.expect(m).to.not.be.null);",
+            "if (m) pm.collectionVariables.set('totpSecret', m[1].toUpperCase());"
+          ], "type": "text/javascript" } } ]
+        },
+        {
+          "name": "POST /platform/auth/mfa/confirm",
+          "event": [
+            { "listen": "prerequest", "script": { "exec": [
+              "const secret = pm.collectionVariables.get('totpSecret');",
+              "if (!secret) throw new Error('No TOTP secret captured from mfa/setup');",
+              "function sha1(msg) {",
+              "  const rotl = (n, s) => ((n << s) | (n >>> (32 - s))) >>> 0;",
+              "  const m = msg.slice(); m.push(0x80);",
+              "  while (m.length % 64 !== 56) m.push(0);",
+              "  const bitLen = msg.length * 8;",
+              "  m.push(0, 0, 0, 0, (bitLen >>> 24) & 0xff, (bitLen >>> 16) & 0xff, (bitLen >>> 8) & 0xff, bitLen & 0xff);",
+              "  let h0 = 0x67452301, h1 = 0xEFCDAB89, h2 = 0x98BADCFE, h3 = 0x10325476, h4 = 0xC3D2E1F0;",
+              "  for (let i = 0; i < m.length; i += 64) {",
+              "    const w = new Array(80);",
+              "    for (let j = 0; j < 16; j++) w[j] = ((m[i + j * 4] << 24) | (m[i + j * 4 + 1] << 16) | (m[i + j * 4 + 2] << 8) | m[i + j * 4 + 3]) >>> 0;",
+              "    for (let j = 16; j < 80; j++) w[j] = rotl((w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16]) >>> 0, 1);",
+              "    let a = h0, b = h1, c = h2, d = h3, e = h4;",
+              "    for (let j = 0; j < 80; j++) {",
+              "      let f, k;",
+              "      if (j < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999; }",
+              "      else if (j < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }",
+              "      else if (j < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }",
+              "      else { f = b ^ c ^ d; k = 0xCA62C1D6; }",
+              "      const t = (rotl(a, 5) + f + e + k + w[j]) >>> 0;",
+              "      e = d; d = c; c = rotl(b, 30); b = a; a = t;",
+              "    }",
+              "    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;",
+              "  }",
+              "  const out = [];",
+              "  [h0, h1, h2, h3, h4].forEach(h => out.push((h >>> 24) & 0xff, (h >>> 16) & 0xff, (h >>> 8) & 0xff, h & 0xff));",
+              "  return out;",
+              "}",
+              "function hmacSha1(key, msg) {",
+              "  if (key.length > 64) key = sha1(key);",
+              "  const k = key.slice(); while (k.length < 64) k.push(0);",
+              "  const ipad = k.map(x => x ^ 0x36), opad = k.map(x => x ^ 0x5c);",
+              "  return sha1(opad.concat(sha1(ipad.concat(msg))));",
+              "}",
+              "const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';",
+              "let bits = 0, value = 0; const key = [];",
+              "for (const ch of secret.replace(/=+$/, '')) { const idx = alphabet.indexOf(ch); if (idx === -1) continue; value = (value << 5) | idx; bits += 5; if (bits >= 8) { key.push((value >>> (bits - 8)) & 0xff); bits -= 8; } }",
+              "const counter = Math.floor(Date.now() / 1000 / 30);",
+              "const msg = []; let c = counter; for (let i = 7; i >= 0; i--) { msg[i] = c & 0xff; c = Math.floor(c / 256); }",
+              "const hash = hmacSha1(key, msg);",
+              "const offset = hash[hash.length - 1] & 0x0f;",
+              "const bin = ((hash[offset] & 0x7f) << 24) | (hash[offset + 1] << 16) | (hash[offset + 2] << 8) | hash[offset + 3];",
+              "pm.collectionVariables.set('totpCode', (bin % 1000000).toString().padStart(6, '0'));"
+            ], "type": "text/javascript" } },
+            { "listen": "test", "script": { "exec": [
+              "pm.test('mfa confirm returns 200', () => pm.response.to.have.status(200));",
+              "const json = pm.response.json();",
+              "pm.test('platform token issued', () => pm.expect(json.accessToken).to.be.a('string').and.not.empty);",
+              "if (json.accessToken) pm.collectionVariables.set('platformAccessToken', json.accessToken);",
+              "if (json.accessToken) { try { const p = json.accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'); const d = JSON.parse(atob(p + '==='.slice((p.length + 3) % 4))); if (d.sub) pm.collectionVariables.set('userId', d.sub); } catch (e) {} }"
+            ], "type": "text/javascript" } }
+          ],
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{baseUrl}}/platform/auth/mfa/confirm", "host": ["{{baseUrl}}"], "path": ["platform", "auth", "mfa", "confirm"] },
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{adminPassword}}\",\n  \"code\": \"{{totpCode}}\"\n}" }
+          }
+        },
+        {
+          "name": "GET /platform/tenants",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{baseUrl}}/platform/tenants?page=1&pageSize=20", "host": ["{{baseUrl}}"], "path": ["platform", "tenants"], "query": [ { "key": "page", "value": "1" }, { "key": "pageSize", "value": "20" } ] },
+            "header": [ { "key": "Authorization", "value": "Bearer {{platformAccessToken}}" } ]
+          },
+          "event": [ { "listen": "test", "script": { "exec": [
+            "pm.test('platform tenant list returns 200', () => pm.response.to.have.status(200));",
+            "pm.test('tenant list is paged', () => pm.expect(pm.response.json()).to.have.property('items'));"
+          ], "type": "text/javascript" } } ]
+        },
+        {
+          "name": "POST /platform/tenants (no slug)",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{baseUrl}}/platform/tenants", "host": ["{{baseUrl}}"], "path": ["platform", "tenants"] },
+            "header": [ { "key": "Content-Type", "value": "application/json" }, { "key": "Authorization", "value": "Bearer {{platformAccessToken}}" } ],
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Acme Corp\",\n  \"activateImmediately\": true,\n  \"ownerUserId\": \"{{userId}}\"\n}" }
+          },
+          "event": [ { "listen": "test", "script": { "exec": [
+            "pm.test('platform tenant create returns 201', () => pm.response.to.have.status(201));",
+            "const json = pm.response.json();",
+            "pm.test('created tenant has no slug (slug moved to store level)', () => pm.expect(json).to.not.have.property('slug'));",
+            "pm.test('created tenant name is echoed', () => pm.expect(json.name).to.eql('Acme Corp'));",
+            "if (json.id) pm.collectionVariables.set('tenantId', json.id);"
+          ], "type": "text/javascript" } } ]
+        },
+        {
+          "name": "POST /platform/tenants/:id/archive",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{baseUrl}}/platform/tenants/{{tenantId}}/archive", "host": ["{{baseUrl}}"], "path": ["platform", "tenants", "{{tenantId}}", "archive"] },
+            "header": [ { "key": "Content-Type", "value": "application/json" }, { "key": "Authorization", "value": "Bearer {{platformAccessToken}}" } ],
+            "body": { "mode": "raw", "raw": "{\n  \"reason\": \"postman lifecycle test\"\n}" }
+          },
+          "event": [ { "listen": "test", "script": { "exec": [
+            "pm.test('archive tenant returns 200', () => pm.response.to.have.status(200));"
+          ], "type": "text/javascript" } } ]
+        },
+        {
+          "name": "POST /platform/tenants/:id/restore",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{baseUrl}}/platform/tenants/{{tenantId}}/restore", "host": ["{{baseUrl}}"], "path": ["platform", "tenants", "{{tenantId}}", "restore"] },
+            "header": [ { "key": "Authorization", "value": "Bearer {{platformAccessToken}}" } ]
+          },
+          "event": [ { "listen": "test", "script": { "exec": [
+            "pm.test('restore tenant returns 200', () => pm.response.to.have.status(200));"
+          ], "type": "text/javascript" } } ]
+        }
+      ]
+    },
+    {
       "name": "Health",
       "item": [
         {
@@ -1073,6 +1210,21 @@
       "type": "string"
     },
     {
+      "key": "platformAccessToken",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "totpSecret",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "totpCode",
+      "value": "",
+      "type": "string"
+    },
+    {
       "key": "roleId",
       "value": "",
       "type": "string"
@@ -1112,15 +1264,5 @@
       "value": "a-long-test-password",
       "type": "string"
     }
-  ],
-  "auth": {
-    "type": "bearer",
-    "bearer": [
-      {
-        "key": "token",
-        "value": "{{accessToken}}",
-        "type": "string"
-      }
-    ]
-  }
+  ]
 }

@@ -31,7 +31,7 @@ public sealed partial class SubscriptionService
         _db.Plans.Add(plan);
         await AddAuditAsync(null, "plan.created", "plan", plan.Id, null, ct);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
             // A concurrent create with the same code won the race; the unique index is the arbiter.
             _db.ChangeTracker.Clear();

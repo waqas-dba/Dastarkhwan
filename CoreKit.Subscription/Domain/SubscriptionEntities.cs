@@ -83,6 +83,10 @@ public sealed class TenantSubscription
     public DateTime CurrentPeriodStartsAtUtc { get; set; }
     public DateTime? CurrentPeriodEndsAtUtc { get; set; }
     public DateTime? TrialEndsAtUtc { get; set; }
+    // Durable record that this subscription started with a trial. Unlike TrialEndsAtUtc —
+    // a current-state field cleared when the trial converts or the period rolls over — this
+    // marker is never cleared, so "has this tenant ever trialled" survives conversion (F-01).
+    public DateTime? TrialStartedAtUtc { get; set; }
     public DateTime? GraceEndsAtUtc { get; set; }
     public DateTime? CancelAtUtc { get; set; }
     public DateTime? CancelledAtUtc { get; set; }
@@ -90,6 +94,10 @@ public sealed class TenantSubscription
     public Guid? PendingPlanVersionId { get; set; }
     public BillingCycle? PendingBillingCycle { get; set; }
     public DateTime? PendingChangeAtUtc { get; set; }
+    // When the pending change was requested. An invoice issued before this moment was priced
+    // from the old plan, so settling it must not apply the change (F-03); the change applies
+    // from the next invoice issued at or after the request.
+    public DateTime? PendingChangeRequestedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<SubscriptionOverride> Overrides { get; set; } = new List<SubscriptionOverride>();

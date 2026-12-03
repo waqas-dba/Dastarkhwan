@@ -137,7 +137,11 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         // change only ever takes effect at renewal (D-025). Best effort by design: if no public
         // plan exists yet, or assignment fails, the business is still created and fully usable;
         // a subscription can be assigned afterwards.
-        var trial = await TryStartTrialAsync(tenant.Id, ct);
+        // Trial start belongs to creating a business: on the AlreadyExisted path nothing new
+        // is created, so a repeat call must not silently create a subscription either (F-04).
+        var trial = outcome.AlreadyExisted
+            ? (Started: false, PlanName: (string?)null)
+            : await TryStartTrialAsync(tenant.Id, ct);
 
         if (outcome.AlreadyExisted)
         {
@@ -170,17 +174,30 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         try
         {
             var plans = await subscriptions.ListPlansAsync(includePrivate: false, page: 1, pageSize: 100, ct);
-            var plan = plans.Items.Where(x => x.PublishedVersionId is not null)
-                .OrderByDescending(x => x.Recommended).ThenBy(x => x.DisplayOrder).FirstOrDefault();
-            if (plan is null) return (false, null);
-            var assigned = await subscriptions.AssignAsync(new AssignSubscriptionRequest(
-                tenantId, plan.PublishedVersionId!.Value, BillingCycle.Monthly,
-                Reason: "Free trial started automatically at signup."), ct);
-            if (assigned.IsSuccess) return (true, plan.Name);
-            if (assigned.Failure?.Code == "subscription.exists") return (true, null);
-            _logger.LogWarning(
-                "Trial auto-start failed for tenant {TenantId}: {Code} {Message}",
-                tenantId, assigned.Failure?.Code, assigned.Failure?.Message);
+            foreach (var plan in plans.Items.Where(x => x.PublishedVersionId is not null)
+                         .OrderByDescending(x => x.Recommended).ThenBy(x => x.DisplayOrder))
+            {
+                // Assign from the plan's newest *effective* published version — the same rule
+                // the Subscription service applies (PublishedVersionAsync). PlanDto's
+                // PublishedVersionId is the newest published version even when it is
+                // future-dated; assigning that version is rejected and the trial silently
+                // never started (F-05).
+                var versions = await subscriptions.ListPlanVersionsAsync(plan.Id, ct);
+                var version = versions
+                    .Where(x => x.Status == PlanStatus.Published
+                        && x.EffectiveAtUtc is { } effective && effective <= DateTime.UtcNow)
+                    .OrderByDescending(x => x.VersionNumber).FirstOrDefault();
+                if (version is null) continue;
+                var assigned = await subscriptions.AssignAsync(new AssignSubscriptionRequest(
+                    tenantId, version.Id, BillingCycle.Monthly,
+                    Reason: "Free trial started automatically at signup."), ct);
+                if (assigned.IsSuccess) return (true, plan.Name);
+                if (assigned.Failure?.Code == "subscription.exists") return (true, null);
+                _logger.LogWarning(
+                    "Trial auto-start failed for tenant {TenantId}: {Code} {Message}",
+                    tenantId, assigned.Failure?.Code, assigned.Failure?.Message);
+                return (false, null);
+            }
             return (false, null);
         }
         catch (Exception ex)

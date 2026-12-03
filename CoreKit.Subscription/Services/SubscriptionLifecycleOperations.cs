@@ -65,6 +65,7 @@ public sealed partial class SubscriptionService
                 row.PlanNameSnapshot = version.Name; row.BillingCycle = targetCycle; row.AgreedPrice = PriceFor(version, targetCycle);
                 row.Currency = version.Currency; row.GracePeriodDays = version.GracePeriodDays;
                 row.PendingPlanVersionId = null; row.PendingBillingCycle = null; row.PendingChangeAtUtc = null;
+                row.PendingChangeRequestedAtUtc = null;
             }
 
             var periodEnd = AddCycle(periodStart, row.BillingCycle);

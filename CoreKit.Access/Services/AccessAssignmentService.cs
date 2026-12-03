@@ -99,7 +99,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
                 return;
             }
             // Tenant counterpart of the sole-administrator guard above, checked inside the same
-            // per-user advisory lock so two concurrent strippings cannot both pass.
+            // per-scope advisory lock so two concurrent strippings cannot both pass.
             if (scope.Type == AccessScope.TenantType
                 && !keepsOwnerRole
                 && await AccessPlatformInvariants.IsSoleTenantOwnerAsync(_assignments, scope, userId, innerCt))

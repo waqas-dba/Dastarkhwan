@@ -562,6 +562,9 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<DateTime?>("PendingChangeAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("PendingChangeRequestedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<Guid?>("PendingPlanVersionId")
                         .HasColumnType("uuid");
 
@@ -595,6 +598,9 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .HasColumnType("character varying(500)");
 
                     b.Property<DateTime?>("TrialEndsAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("TrialStartedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
                     b.HasKey("Id");

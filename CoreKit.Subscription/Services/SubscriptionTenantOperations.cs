@@ -33,7 +33,7 @@ public sealed partial class SubscriptionService
             await CreateInitialInvoiceAsync(row, ct);
         await AddAuditAsync(row.TenantId, "subscription.assigned", "subscription", row.Id, request.Reason, ct);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
             // The filtered unique index (one current subscription per tenant) is the arbiter of races.
             _db.ChangeTracker.Clear();
@@ -100,8 +100,9 @@ public sealed partial class SubscriptionService
             await CreateInitialInvoiceAsync(row, ct);
         await AddAuditAsync(tenantId, "subscription.requested", "subscription", row.Id, null, ct);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
+            // The filtered unique index (one current subscription per tenant) is the arbiter of races.
             _db.ChangeTracker.Clear();
             return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         }
@@ -123,6 +124,7 @@ public sealed partial class SubscriptionService
         var effective = row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc;
         if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no renewal date.", 409);
         row.PendingPlanVersionId = version.Id; row.PendingBillingCycle = request.BillingCycle; row.PendingChangeAtUtc = effective;
+        row.PendingChangeRequestedAtUtc = UtcNow;
         row.TermsReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(tenantId, "subscription.plan_change_requested", "subscription", row.Id, request.Reason, ct);
         await _db.SaveChangesAsync(ct);
@@ -279,10 +281,13 @@ public sealed partial class SubscriptionService
                 && other.Status == PlanStatus.Published && other.EffectiveAtUtc <= UtcNow))
             .FirstOrDefaultAsync(ct);
 
-    // A business gets one plan-default trial, ever. Any earlier subscription that carried a trial —
-    // in any status, including Expired or Cancelled — suppresses later default trials (SUB-02).
+    // A business gets one plan-default trial, ever. Any earlier subscription that started a
+    // trial — in any status, including Expired or Cancelled — suppresses later default trials
+    // (SUB-02). The check uses the durable TrialStartedAtUtc marker, never TrialEndsAtUtc:
+    // the latter is current state and is cleared when a trial converts to a paid period or
+    // the lifecycle worker rolls the period over, which used to defeat this check (F-01).
     private async Task<bool> HasUsedTrialAsync(Guid tenantId, CancellationToken ct)
-        => await _db.Subscriptions.AnyAsync(x => x.TenantId == tenantId && x.TrialEndsAtUtc != null, ct);
+        => await _db.Subscriptions.AnyAsync(x => x.TenantId == tenantId && x.TrialStartedAtUtc != null, ct);
 
     private async Task<bool> HasCurrentSubscriptionAsync(Guid tenantId, CancellationToken ct)
         => await CurrentSubscriptions().AnyAsync(x => x.TenantId == tenantId, ct);
@@ -306,6 +311,7 @@ public sealed partial class SubscriptionService
             GracePeriodDays = version.GracePeriodDays, TermsReason = CleanReason(reason),
             StartsAtUtc = startsAt, CurrentPeriodStartsAtUtc = startsAt,
             CurrentPeriodEndsAtUtc = trialEnd ?? AddCycle(startsAt, cycle), TrialEndsAtUtc = trialEnd,
+            TrialStartedAtUtc = trialEnd.HasValue ? startsAt : (DateTime?)null,
             CreatedBy = ActorId, ConcurrencyStamp = Guid.NewGuid()
         };
     }

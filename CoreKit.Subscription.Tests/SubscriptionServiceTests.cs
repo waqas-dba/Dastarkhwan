@@ -282,6 +282,86 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Trial_is_not_granted_again_after_it_converts_to_paid()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CONVERTED", trialDays: 5);
+        _tenant.Id = Guid.NewGuid();
+        await ConvertTrialViaPaymentAsync(plan.Value!.PublishedVersionId!.Value);
+        Assert.NotNull(await _db.Subscriptions.Where(x => x.TenantId == _tenant.Id.Value).Select(x => x.TrialStartedAtUtc).SingleAsync());
+
+        var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
+        Assert.True(cancelled.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Cancelled, cancelled.Value!.Status);
+
+        // Conversion cleared TrialEndsAtUtc, but the durable marker still suppresses a
+        // second plan-default trial (F-01).
+        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly));
+        Assert.True(second.IsSuccess);
+        Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
+        Assert.Null(second.Value.TrialEndsAtUtc);
+    }
+
+    [Fact]
+    public async Task Trial_is_not_granted_again_after_the_trial_period_rolls_over()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("ROLLOVER", trialDays: 5);
+        _tenant.Id = Guid.NewGuid();
+        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
+
+        // The lifecycle worker rolls the trial into the first paid period, which also
+        // clears TrialEndsAtUtc; the durable marker must survive it (F-01).
+        _time.Now = _time.Now.AddDays(5);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var rolled = await _db.Subscriptions.SingleAsync(x => x.TenantId == _tenant.Id.Value);
+        Assert.Null(rolled.TrialEndsAtUtc);
+        Assert.NotNull(rolled.TrialStartedAtUtc);
+
+        var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
+        Assert.True(cancelled.IsSuccess);
+
+        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly));
+        Assert.True(second.IsSuccess);
+        Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
+        Assert.Null(second.Value.TrialEndsAtUtc);
+    }
+
+    [Fact]
+    public async Task Operator_assigned_trial_remains_available_after_a_converted_trial()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("OPERATORTRIAL", trialDays: 5);
+        _tenant.Id = Guid.NewGuid();
+        await ConvertTrialViaPaymentAsync(plan.Value!.PublishedVersionId!.Value);
+        Assert.True((await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false))).IsSuccess);
+
+        // D-027: an explicit operator TrialDays is a deliberate, audited exception to
+        // trial-once and stays available even after a converted trial (F-01).
+        var assigned = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id.Value,
+            plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 7, Reason: "Goodwill exception"));
+        Assert.True(assigned.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Trialing, assigned.Value!.Status);
+        Assert.NotNull(assigned.Value.TrialEndsAtUtc);
+    }
+
+    private async Task ConvertTrialViaPaymentAsync(Guid planVersionId)
+    {
+        var first = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly));
+        Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "REF-CONVERT", _time.Now.UtcDateTime, 1000m, null, "key-convert"));
+        Assert.True(payment.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var converted = await _service.GetCurrentAsync();
+        Assert.Equal(SubscriptionStatus.Active, converted.Value!.Status);
+        // Conversion clears the current-state trial end; the durable marker must remain.
+        Assert.Null(converted.Value.TrialEndsAtUtc);
+    }
+
+    [Fact]
     public async Task Plan_change_is_priced_at_renewal_and_applies_when_the_renewal_is_paid()
     {
         await AddFeaturesAsync();
@@ -305,6 +385,49 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(basic.Value.PublishedVersionId, afterRenewalInvoice.Value!.PlanVersionId);
 
         var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-PRO", _time.Now.UtcDateTime, 2000m, null, "key-pro"));
+        Assert.True(pay2.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(pro.Value.PublishedVersionId, current.Value!.PlanVersionId);
+        Assert.Equal(2000m, current.Value.AgreedPrice);
+    }
+
+    [Fact]
+    public async Task Plan_change_is_not_applied_by_paying_an_invoice_issued_before_the_change()
+    {
+        await AddFeaturesAsync();
+        var basic = await CreatePublishedPlanAsync("EARLYBASIC", trialDays: 0);
+        var pro = await CreatePublishedPlanAsync("EARLYPRO", trialDays: 0, monthlyPrice: 2000m);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-EARLY-1", _time.Now.UtcDateTime, 1000m, null, "key-early-1"));
+        Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+
+        // The renewal invoice for the next period is issued — priced from the old plan —
+        // BEFORE the plan change is requested.
+        var earlyRenewal = await _service.RenewAsync();
+        Assert.True(earlyRenewal.IsSuccess);
+        Assert.Equal(1000m, earlyRenewal.Value!.Total);
+
+        _time.Now = _time.Now.AddMinutes(1);
+        var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, AtNextRenewal: true));
+        Assert.True(change.IsSuccess);
+
+        // Paying that pre-change invoice settles it and advances the period, but must not
+        // apply the new plan at the old plan's price (F-03).
+        var payEarly = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(earlyRenewal.Value.Id, "BankTransfer", "REF-EARLY-2", _time.Now.UtcDateTime, 1000m, null, "key-early-2"));
+        Assert.True(payEarly.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payEarly.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var afterEarly = await _service.GetCurrentAsync();
+        Assert.Equal(basic.Value.PublishedVersionId, afterEarly.Value!.PlanVersionId);
+        Assert.Equal(1000m, afterEarly.Value.AgreedPrice);
+
+        // The change stays pending and applies from the next newly priced invoice.
+        var renewal = await _service.RenewAsync();
+        Assert.True(renewal.IsSuccess);
+        Assert.Equal(2000m, renewal.Value!.Total);
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-EARLY-3", _time.Now.UtcDateTime, 2000m, null, "key-early-3"));
         Assert.True(pay2.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();
@@ -370,6 +493,27 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
             "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-b"));
+        Assert.False(reused.IsSuccess);
+        Assert.Equal("subscription.payment_reference_used", reused.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Payment_reference_reuse_is_rejected_regardless_of_case()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("REFCASE", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.True((await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
+            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-case-a"))).IsSuccess);
+
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        // Same real-world payment, re-typed in different case (F-02).
+        var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
+            "easypaisa", "eft-123", _time.Now.UtcDateTime, 1000m, null, "key-case-b"));
         Assert.False(reused.IsSuccess);
         Assert.Equal("subscription.payment_reference_used", reused.Failure!.Code);
     }

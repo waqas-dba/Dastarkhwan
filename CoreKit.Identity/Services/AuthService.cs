@@ -105,11 +105,17 @@ public sealed class AuthService : IAuthService
 
         // A locked account answers exactly like a wrong password, after the same hashing work.
         // A distinct "locked" answer would tell anyone who can send a few bad logins that an email has an
-        // account. The failure counter already reflects the attempts that established the lockout, so it is
-        // not incremented again. The lockout is recorded in the server log only.
+        // account. The lockout is recorded in the server log only. A wrong password is still
+        // registered, though: the atomic transition preserves the active lockout (it is never
+        // extended by these attempts), so every failed attempt is counted exactly once and a
+        // concurrent attempt that happens to observe the lockout is not lost. A correct
+        // password is not counted — it is not a failed attempt.
         if (user.LockoutEnd is { } lockoutEnd && lockoutEnd > now)
         {
-            _ = _hasher.Verify(user.PasswordHash, password);
+            var lockedCheck = _hasher.Verify(user.PasswordHash, password);
+            if (lockedCheck == PasswordCheckResult.Failed)
+                await _userRepository.RegisterFailedLoginAttemptAsync(
+                    user.Id, now, lockoutEnd: now.AddMinutes(_lockoutOptions.DurationMinutes), threshold: _lockoutOptions.Threshold, ct);
             _logger.LogInformation("Login blocked for user {UserId}: account is locked until {LockoutEnd}.", user.Id, lockoutEnd);
             return IdentityErrors.InvalidCredentials;
         }
@@ -173,9 +179,9 @@ public sealed class AuthService : IAuthService
         }
 
         // Wrong password, or an inactive account: recorded by the atomic failed-login transition.
-        // Every concurrent failed request that observed an unlocked account calls this, so no
-        // increment is lost: PostgreSQL row locks serialize the UPDATEs and each one reads the
-        // current counter value. A request that observes an already-locked account returns above.
+        // Every failed request calls this (or the locked-account branch above, when it observed
+        // the lockout first), so no increment is lost: PostgreSQL row locks serialize the
+        // UPDATEs and each one reads the current counter value.
         await _userRepository.RegisterFailedLoginAttemptAsync(
             user.Id, now, lockoutEnd: now.AddMinutes(_lockoutOptions.DurationMinutes), threshold: _lockoutOptions.Threshold, ct);
 

@@ -43,6 +43,13 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private SubscriptionResult<T> Fail<T>(string code, string message, int status = 400)
         => SubscriptionResult<T>.Fail(code, message, status);
 
+    // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
+    // race against one of the module's unique indexes; any other database failure must
+    // surface instead of being misreported as a conflict (F-07). Mirrors the unit-of-work
+    // constraint checks in Tenant and Access.
+    private static bool IsUniqueViolation(DbUpdateException exception)
+        => exception.InnerException is Npgsql.PostgresException { SqlState: "23505" };
+
     private Guid? CurrentTenantId => _tenant.IsResolved ? _tenant.Id : null;
 
     private async Task AddAuditAsync(Guid? tenantId, string operation, string entityType, Guid entityId,

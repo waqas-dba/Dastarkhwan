@@ -31,7 +31,12 @@ public sealed partial class SubscriptionService
             return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review.", 409);
         // One real-world payment (same method + reference) can pay for exactly one invoice, ever:
         // reusing a bank/Easypaisa/JazzCash reference across invoices or tenants is rejected (SUB-04).
-        if (await _db.Payments.AnyAsync(x => x.Method == method && x.Reference == reference
+        // The comparison is case-insensitive — a reference re-typed in different case is the same
+        // real-world payment (F-02); stored values keep their original casing. Known limitation
+        // (D-028): this remains an application-level check with no database unique index behind
+        // it, so two truly concurrent submissions of the same reference can still both pass.
+        var methodKey = method!.ToUpperInvariant(); var referenceKey = reference!.ToUpperInvariant();
+        if (await _db.Payments.AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
                 && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected, ct))
             return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
         var payment = new ManualPayment
@@ -87,8 +92,14 @@ public sealed partial class SubscriptionService
             {
                 // A scheduled plan change applies when the settled invoice's period reaches the
                 // change's effective date — the tenant stays on the old plan until then (D-025).
+                // The invoice must also have been issued at or after the change was requested:
+                // an invoice issued earlier was priced from the old plan, so settling it must
+                // not apply the change at the old price (F-03) — the change stays pending and
+                // applies from the next newly priced invoice instead. A missing request time
+                // (a change already in flight before it was recorded) keeps the old behaviour.
                 if (subscription.PendingPlanVersionId is { } pendingId
-                    && subscription.PendingChangeAtUtc is { } changeAt && invoice.PeriodStartUtc >= changeAt)
+                    && subscription.PendingChangeAtUtc is { } changeAt && invoice.PeriodStartUtc >= changeAt
+                    && (subscription.PendingChangeRequestedAtUtc is not { } requestedAt || invoice.IssuedAtUtc >= requestedAt))
                 {
                     var pending = await _db.PlanVersions.Include(x => x.Plan)
                         .FirstOrDefaultAsync(x => x.Id == pendingId, ct);
@@ -100,7 +111,7 @@ public sealed partial class SubscriptionService
                         subscription.AgreedPrice = invoice.Total; subscription.Currency = pending.Currency;
                         subscription.GracePeriodDays = pending.GracePeriodDays;
                         subscription.PendingPlanVersionId = null; subscription.PendingBillingCycle = null;
-                        subscription.PendingChangeAtUtc = null;
+                        subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null;
                         await AddAuditAsync(payment.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
                     }
                 }

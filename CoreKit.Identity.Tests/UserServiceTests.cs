@@ -755,8 +755,10 @@ public sealed class UserServiceTests : IDisposable
         using var db = _env.NewContext();
         var userAfter = await db.Users.FirstOrDefaultAsync(u => u.Id == user);
         Assert.NotNull(userAfter);
-        // Counter should NOT increment when account is already locked (early return)
-        Assert.Equal(5, userAfter.AccessFailedCount);
+        // A wrong-password attempt is registered even when it observes the lockout, so the
+        // counter moves to 6; the atomic transition preserves the active lockout, so its
+        // end is unchanged (never extended by attempts during the lockout).
+        Assert.Equal(6, userAfter.AccessFailedCount);
         Assert.Equal(originalLockoutEnd, userAfter.LockoutEnd);
     }
 
@@ -876,8 +878,9 @@ public sealed class UserServiceTests : IDisposable
         using var db = _env.NewContext();
         var userAfter = await db.Users.FirstOrDefaultAsync(u => u.NormalizedEmail == IdentityNormalizer.NormalizeEmail(email));
         Assert.NotNull(userAfter);
-        // Only 5 increments: first 5 attempts before lockout; remaining 5 return AccountLocked early without incrementing
-        Assert.Equal(5, userAfter.AccessFailedCount);
+        // All 10 increments land: a wrong-password attempt is registered even when it
+        // observes the already-established lockout, so concurrent attempts cannot be lost.
+        Assert.Equal(attemptCount, userAfter.AccessFailedCount);
         Assert.True(userAfter.LockoutEnd.HasValue);
     }
 

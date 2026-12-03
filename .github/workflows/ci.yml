@@ -9,10 +9,23 @@ on:
 env:
   DOTNET_VERSION: 10.0.x
   POSTGRES_USER: dastarkhwan
-  POSTGRES_PASSWORD: dastarkhwan_dev_only
+  # Per-run throwaway password: unique to this workflow run, never a committed reusable secret.
+  POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
   POSTGRES_DB: dastarkhwan_test
 
 jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan for committed secrets (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   build-and-test:
     runs-on: ubuntu-latest
 
@@ -45,19 +58,39 @@ jobs:
       - name: Build
         run: dotnet build Dastarkhwan.slnx --no-restore
 
+      # COREKIT_REQUIRE_POSTGRES=1 makes the Postgres-backed tests fail loudly instead of
+      # silently skipping when Postgres is unreachable (QA-03).
       - name: Run Identity tests
         run: dotnet test CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj --no-build --verbosity normal
         env:
+          COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
       - name: Run Access tests
         run: dotnet test CoreKit.Access.Tests/CoreKit.Access.Tests.csproj --no-build --verbosity normal
         env:
+          COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
       - name: Run Tenant tests
         run: dotnet test CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj --no-build --verbosity normal
         env:
+          COREKIT_REQUIRE_POSTGRES: "1"
+          ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Run Subscription tests
+        run: dotnet test CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj --no-build --verbosity normal
+        env:
+          COREKIT_REQUIRE_POSTGRES: "1"
+          ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Run Architecture tests
+        run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal
+
+      - name: Run Integration tests
+        run: dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj --no-build --verbosity normal
+        env:
+          COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
   composed-smoke-test:
@@ -90,15 +123,18 @@ jobs:
       - name: Build solution
         run: dotnet build Dastarkhwan.slnx
 
-      - name: Run composed smoke test (Identity + Tenant + Access)
+      # The previous step filtered to "ComposedSmokeTest", a name no test carries, so the job
+      # ran zero tests and passed. The composed-system check is the full Integration suite
+      # against real Postgres — no filter (QA-05).
+      - name: Run composed smoke tests (full Integration suite)
         run: |
+          export Identity__Jwt__SigningKey="$(openssl rand -base64 48)"
           dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj \
             --no-build \
-            --filter "FullyQualifiedName~ComposedSmokeTest" \
             --verbosity normal
         env:
+          COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
-          Identity__Jwt__SigningKey: this-is-a-dev-only-signing-key-that-is-at-least-32-bytes-long
           Identity__Jwt__Issuer: https://localhost:5000
           Identity__Jwt__Audience: dastarkhwan
           Identity__Lockout__Threshold: 5

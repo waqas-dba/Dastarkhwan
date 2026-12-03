@@ -115,6 +115,7 @@ public sealed class TenantMemberRemovedAccessCacheTests : IDisposable
         {
             Id = tenantId,
             Name = "Acme",
+            NormalizedName = TenantEntity.NormalizeName("Acme"),
             Status = TenantStatus.Active,
             CreatedAt = DateTime.UtcNow,
             StatusChangedAt = DateTime.UtcNow,

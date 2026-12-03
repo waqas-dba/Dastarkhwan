@@ -138,6 +138,7 @@ public sealed class TestEnv : IDisposable
         {
             Id = Guid.NewGuid(),
             Name = name,
+            NormalizedName = TenantEntity.NormalizeName(name),
             Status = status,
             StatusReason = reason,
             CreatedAt = UtcNow,

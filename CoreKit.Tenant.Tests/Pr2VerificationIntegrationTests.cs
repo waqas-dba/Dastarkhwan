@@ -341,6 +341,7 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         {
             Id = Guid.NewGuid(),
             Name = name,
+            NormalizedName = TenantEntity.NormalizeName(name),
             Status = status,
             CreatedAt = DateTime.UtcNow,
             StatusChangedAt = DateTime.UtcNow,

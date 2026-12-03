@@ -43,6 +43,20 @@ public sealed class TenantServiceCreateTests : IDisposable
             await Svc.CreateAsync(new CreateTenantRequest { Name = new string('a', 201) }), TenantErrorKind.Validation);
 
     [Fact]
+    public async Task Create_RejectsADuplicateName_CaseInsensitiveAndTrimmed()
+    {
+        ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme Foods" }));
+
+        ResultAssert.Fails(
+            await Svc.CreateAsync(new CreateTenantRequest { Name = "acme foods" }),
+            TenantErrorKind.Conflict, "conflict");
+
+        ResultAssert.Fails(
+            await Svc.CreateAsync(new CreateTenantRequest { Name = "  Acme Foods  " }),
+            TenantErrorKind.Conflict, "conflict");
+    }
+
+    [Fact]
     public async Task Create_WithOwner_AddsThemAsOwnerAndDefault()
     {
         var owner = Guid.NewGuid();
@@ -184,6 +198,30 @@ public sealed class TenantServiceUpdateTests : IDisposable
 
         ResultAssert.Fails(
             await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Name = "  " }), TenantErrorKind.Validation);
+    }
+
+    [Fact]
+    public async Task Update_RenameToAnExistingName_IsRejected_CaseInsensitive()
+    {
+        var first = _env.AddTenant("Acme", "acme");
+        _env.AddTenant("Beta", "beta");
+
+        ResultAssert.Fails(
+            await Svc.UpdateAsync(first.Id, new UpdateTenantRequest { Name = "beta" }),
+            TenantErrorKind.Conflict, "conflict");
+
+        Assert.Equal("Acme", _env.Read(db => db.Tenants.Single(t => t.Id == first.Id)).Name);
+    }
+
+    [Fact]
+    public async Task Update_RenameToItsOwnName_WithDifferentCase_IsAllowed()
+    {
+        var tenant = _env.AddTenant("Acme", "acme");
+
+        var dto = ResultAssert.Ok(await Svc.UpdateAsync(
+            tenant.Id, new UpdateTenantRequest { Name = "ACME" }));
+
+        Assert.Equal("ACME", dto.Name);
     }
 
     [Fact]

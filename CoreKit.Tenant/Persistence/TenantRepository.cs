@@ -18,6 +18,12 @@ public interface ITenantRepository
     Task<(IReadOnlyList<Guid> Ids, int TotalCount)> ListIdsAsync(
         int page, int pageSize, CancellationToken ct = default);
 
+    /// <summary>
+    /// Case-insensitive name existence check. When <paramref name="excludeId"/> is supplied that tenant is
+    /// ignored, so a rename can be checked against every other tenant.
+    /// </summary>
+    Task<bool> ExistsByNameAsync(string name, Guid? excludeId = null, CancellationToken ct = default);
+
     void Add(TenantEntity tenant);
 
     void Remove(TenantEntity tenant);
@@ -101,4 +107,15 @@ public sealed class TenantRepository : ITenantRepository
     public void Add(TenantEntity tenant) => _db.Tenants.Add(tenant);
 
     public void Remove(TenantEntity tenant) => _db.Tenants.Remove(tenant);
+
+    public async Task<bool> ExistsByNameAsync(string name, Guid? excludeId = null, CancellationToken ct = default)
+    {
+        var normalized = name.Trim().ToLowerInvariant();
+        var query = _db.Tenants.AsNoTracking().Where(t => t.Name.ToLower() == normalized);
+
+        if (excludeId.HasValue)
+            query = query.Where(t => t.Id != excludeId.Value);
+
+        return await query.AnyAsync(ct);
+    }
 }

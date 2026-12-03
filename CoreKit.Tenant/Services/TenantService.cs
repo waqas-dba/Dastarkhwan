@@ -208,6 +208,9 @@ public sealed class TenantService : ITenantService
         if (nameError is not null)
             return (nameError, null, null);
 
+        if (await _tenants.ExistsByNameAsync(name!, ct: ct))
+            return (TenantErrors.Conflict("A tenant with this name already exists."), null, null);
+
         if (ownerUserId == Guid.Empty)
             return (TenantErrors.Validation("The owner user id is not valid."), null, null);
 
@@ -281,6 +284,12 @@ public sealed class TenantService : ITenantService
 
         if (tenant.Status == TenantStatus.Archived)
             return TenantErrors.ArchivedReadOnly;
+
+        if (newName is not null && !string.Equals(newName, tenant.Name, StringComparison.Ordinal))
+        {
+            if (await _tenants.ExistsByNameAsync(newName, excludeId: id, ct: ct))
+                return TenantErrors.Conflict("A tenant with this name already exists.");
+        }
 
         var changes = new List<string>();
 

@@ -219,6 +219,7 @@ public sealed class TenantService : ITenantService
         {
             Id = Guid.NewGuid(),
             Name = name!,
+            NormalizedName = TenantEntity.NormalizeName(name!),
             Status = initialStatus,
             CreatedAt = now,
             StatusChangedAt = now,
@@ -302,7 +303,10 @@ public sealed class TenantService : ITenantService
         var now = Now();
 
         if (newName is not null)
+        {
             tenant.Name = newName;
+            tenant.NormalizedName = TenantEntity.NormalizeName(newName);
+        }
 
         tenant.UpdatedAt = now;
         tenant.ConcurrencyStamp = Guid.NewGuid();

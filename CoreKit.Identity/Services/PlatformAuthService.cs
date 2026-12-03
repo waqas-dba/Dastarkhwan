@@ -100,6 +100,11 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         user.PlatformTotpLastUsedStep = null;
         user.PlatformTotpFailedCount = 0;
         user.PlatformTotpLockoutEnd = null;
+        // An MFA reset usually means the account may be compromised: kill every live session with
+        // it, exactly as a password reset does — bump the security version (invalidates access
+        // tokens at the next secver check) and revoke all refresh-token families (IDN-02).
+        user.SecurityVersion++;
+        await _refreshTokens.RevokeAllForUserAsync(targetUserId, RefreshTokenRevokedReasons.MfaReset, _time.GetUtcNow().UtcDateTime, ct);
         await _db.SaveChangesAsync(ct);
         _logger.LogWarning("Platform MFA reset: actor={ActorUserId} target={TargetUserId}", actorId, targetUserId);
         return CoreKit.Identity.Common.IdentityResult.Success();

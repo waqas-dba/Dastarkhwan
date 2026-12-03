@@ -110,8 +110,8 @@ public sealed class TenantRepository : ITenantRepository
 
     public async Task<bool> ExistsByNameAsync(string name, Guid? excludeId = null, CancellationToken ct = default)
     {
-        var normalized = name.Trim().ToLowerInvariant();
-        var query = _db.Tenants.AsNoTracking().Where(t => t.Name.ToLower() == normalized);
+        var normalized = TenantEntity.NormalizeName(name);
+        var query = _db.Tenants.AsNoTracking().Where(t => t.NormalizedName == normalized);
 
         if (excludeId.HasValue)
             query = query.Where(t => t.Id != excludeId.Value);

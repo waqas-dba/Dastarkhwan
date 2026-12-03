@@ -20,4 +20,7 @@ public interface ITenantMembershipQuery
 public interface ITenantIdLookup
 {
     Task<IReadOnlyList<Guid>> ListAllTenantIdsAsync(CancellationToken ct = default);
+
+    /// <summary>True when a tenant with this id exists (any status).</summary>
+    Task<bool> ExistsAsync(Guid tenantId, CancellationToken ct = default);
 }

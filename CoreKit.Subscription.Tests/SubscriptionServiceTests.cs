@@ -237,6 +237,157 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.False(await _db.Features.AnyAsync(x => x.Key == "invalid_type"));
     }
 
+    [Fact]
+    public async Task Superseded_plan_version_cannot_start_a_new_subscription()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("VERSIONED", trialDays: 0);
+        var v1 = plan.Value!.PublishedVersionId!.Value;
+        var planId = plan.Value.Id;
+
+        await _service.CreateNextDraftAsync(planId);
+        await _service.UpdateDraftAsync(planId, DraftRequest(price: 1500));
+        var republished = await _service.PublishAsync(planId, new PublishPlanRequest(_time.Now.AddMinutes(1).UtcDateTime));
+        Assert.True(republished.IsSuccess);
+        _time.Now = _time.Now.AddMinutes(2);
+
+        _tenant.Id = Guid.NewGuid();
+        var oldVersion = await _service.RequestPlanAsync(new TenantPlanRequest(v1, BillingCycle.Monthly, StartTrial: false));
+        Assert.False(oldVersion.IsSuccess);
+        Assert.Equal("subscription.plan_unavailable", oldVersion.Failure!.Code);
+
+        var current = await _service.RequestPlanAsync(new TenantPlanRequest(republished.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        Assert.True(current.IsSuccess);
+        Assert.Equal(1500m, current.Value!.AgreedPrice);
+    }
+
+    [Fact]
+    public async Task Trial_is_granted_only_once_per_tenant()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("ONETRIAL", trialDays: 5);
+        _tenant.Id = Guid.NewGuid();
+
+        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
+
+        var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
+        Assert.True(cancelled.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Cancelled, cancelled.Value!.Status);
+
+        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        Assert.True(second.IsSuccess);
+        Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
+        Assert.Null(second.Value.TrialEndsAtUtc);
+    }
+
+    [Fact]
+    public async Task Plan_change_is_priced_at_renewal_and_applies_when_the_renewal_is_paid()
+    {
+        await AddFeaturesAsync();
+        var basic = await CreatePublishedPlanAsync("BASIC", trialDays: 0);
+        var pro = await CreatePublishedPlanAsync("PRO", trialDays: 0, monthlyPrice: 2000m);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-BASIC", _time.Now.UtcDateTime, 1000m, null, "key-basic"));
+        Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+
+        var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, AtNextRenewal: true));
+        Assert.True(change.IsSuccess);
+        // Still on the old plan until renewal (D-025).
+        Assert.Equal(basic.Value.PublishedVersionId, change.Value!.PlanVersionId);
+
+        var renewal = await _service.RenewAsync();
+        Assert.True(renewal.IsSuccess);
+        Assert.Equal(2000m, renewal.Value!.Total);
+        var afterRenewalInvoice = await _service.GetCurrentAsync();
+        Assert.Equal(basic.Value.PublishedVersionId, afterRenewalInvoice.Value!.PlanVersionId);
+
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-PRO", _time.Now.UtcDateTime, 2000m, null, "key-pro"));
+        Assert.True(pay2.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(pro.Value.PublishedVersionId, current.Value!.PlanVersionId);
+        Assert.Equal(2000m, current.Value.AgreedPrice);
+    }
+
+    [Fact]
+    public async Task Approving_a_stale_invoice_does_not_rewind_the_current_period()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("STALE", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        var assigned = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id.Value,
+            plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-1", _time.Now.UtcDateTime, 1000m, null, "key-1"));
+        Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var renewal = await _service.RenewAsync();
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value!.Id, "BankTransfer", "REF-2", _time.Now.UtcDateTime, 1000m, null, "key-2"));
+        Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var periodBefore = (await _service.GetCurrentAsync()).Value!.CurrentPeriodEndsAtUtc;
+
+        // A stale invoice from two periods ago gets settled late (e.g. an offline reconciliation).
+        var stale = new CoreKit.Subscription.Domain.SubscriptionInvoice
+        {
+            Id = Guid.NewGuid(), TenantId = _tenant.Id.Value, SubscriptionId = assigned.Value!.Id,
+            Number = "DK-STALE-1", OperationKey = "manual:stale-1", Purpose = "Renewal",
+            IssuedAtUtc = _time.Now.AddMonths(-2).UtcDateTime, DueAtUtc = _time.Now.AddMonths(-2).UtcDateTime,
+            PeriodStartUtc = _time.Now.AddMonths(-2).UtcDateTime, PeriodEndUtc = _time.Now.AddMonths(-1).UtcDateTime,
+            Currency = "PKR", Subtotal = 1000m, Total = 1000m, Paid = 0m, Status = InvoiceStatus.Issued
+        };
+        stale.Lines.Add(new CoreKit.Subscription.Domain.SubscriptionInvoiceLine
+        {
+            Id = Guid.NewGuid(), InvoiceId = stale.Id, Description = "Stale period", Quantity = 1, UnitPrice = 1000m, Amount = 1000m
+        });
+        _db.Invoices.Add(stale);
+        await _db.SaveChangesAsync();
+
+        var payStale = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(stale.Id, "BankTransfer", "REF-STALE", _time.Now.UtcDateTime, 1000m, null, "key-stale"));
+        Assert.True(payStale.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payStale.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(periodBefore, current.Value!.CurrentPeriodEndsAtUtc);
+        Assert.Equal(SubscriptionStatus.Active, current.Value.Status);
+    }
+
+    [Fact]
+    public async Task Payment_reference_cannot_be_reused_for_another_invoice()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("REFUSE", trialDays: 0);
+        var tenantA = Guid.NewGuid();
+        _tenant.Id = tenantA;
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.True((await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
+            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-a"))).IsSuccess);
+
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
+            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-b"));
+        Assert.False(reused.IsSuccess);
+        Assert.Equal("subscription.payment_reference_used", reused.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Plan_with_current_subscriptions_cannot_be_archived()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("INUSE", trialDays: 0, monthlyPrice: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id.Value,
+            plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+
+        var archived = await _service.SetPlanStatusAsync(plan.Value.Id, PlanStatus.Archived);
+        Assert.False(archived.IsSuccess);
+        Assert.Equal("subscription.plan_in_use", archived.Failure!.Code);
+    }
+
     private async Task AddFeaturesAsync()
     {
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);

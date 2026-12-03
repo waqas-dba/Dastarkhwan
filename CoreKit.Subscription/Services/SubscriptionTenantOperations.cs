@@ -11,6 +11,8 @@ public sealed partial class SubscriptionService
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Subscription assignment details are required.");
         if (request.TenantId == Guid.Empty) return Fail<SubscriptionSummaryDto>("subscription.validation", "Tenant id is required.");
         if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
+        if (_tenantLookup is not null && !await _tenantLookup.ExistsAsync(request.TenantId, ct))
+            return Fail<SubscriptionSummaryDto>("subscription.tenant_not_found", "Tenant was not found.", 404);
         var version = await PublishedVersionAsync(request.PlanVersionId, ct);
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "Plan version is not available for assignment.", 409);
         if (request.AgreedPrice is < 0m or > MaxSubscriptionPrice)
@@ -19,6 +21,9 @@ public sealed partial class SubscriptionService
         var startsAt = request.StartsAtUtc?.ToUniversalTime() ?? UtcNow;
         var trialDays = request.TrialDays ?? version.TrialDays;
         if (trialDays is < 0 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial duration must be between 0 and 365 days.");
+        // The plan's default trial is granted once per tenant (SUB-02). An explicit TrialDays from
+        // a platform operator is a deliberate, audited exception and is honoured as given (D-027).
+        if (request.TrialDays is null && trialDays > 0 && await HasUsedTrialAsync(request.TenantId, ct)) trialDays = 0;
         var row = NewSubscription(request.TenantId, version, request.BillingCycle, startsAt,
             request.AgreedPrice ?? PriceFor(version, request.BillingCycle), trialDays, request.Reason);
         var overrideError = await ApplyOverridesAsync(row, request.Overrides ?? Array.Empty<EntitlementInput>(), ct);
@@ -27,7 +32,13 @@ public sealed partial class SubscriptionService
         if (row.Status == SubscriptionStatus.Pending || row.Status == SubscriptionStatus.Active)
             await CreateInitialInvoiceAsync(row, ct);
         await AddAuditAsync(row.TenantId, "subscription.assigned", "subscription", row.Id, request.Reason, ct);
-        await _db.SaveChangesAsync(ct);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateException)
+        {
+            // The filtered unique index (one current subscription per tenant) is the arbiter of races.
+            _db.ChangeTracker.Clear();
+            return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
+        }
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
@@ -82,13 +93,18 @@ public sealed partial class SubscriptionService
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
         if (await HasCurrentSubscriptionAsync(tenantId, ct)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription. Request a plan change instead.", 409);
 
-        var trialDays = request.StartTrial ? version.TrialDays : 0;
+        var trialDays = request.StartTrial && !await HasUsedTrialAsync(tenantId, ct) ? version.TrialDays : 0;
         var row = NewSubscription(tenantId, version, request.BillingCycle, UtcNow, PriceFor(version, request.BillingCycle), trialDays, null);
         _db.Subscriptions.Add(row);
         if (row.Status is SubscriptionStatus.Pending or SubscriptionStatus.Active)
             await CreateInitialInvoiceAsync(row, ct);
         await AddAuditAsync(tenantId, "subscription.requested", "subscription", row.Id, null, ct);
-        await _db.SaveChangesAsync(ct);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateException)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
+        }
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
@@ -174,9 +190,27 @@ public sealed partial class SubscriptionService
             .OrderBy(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
         if (openInvoice is not null) return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(openInvoice));
         var periodStart = subscription.CurrentPeriodEndsAtUtc ?? subscription.TrialEndsAtUtc ?? UtcNow;
-        var periodEnd = AddCycle(periodStart, subscription.BillingCycle);
+        // Plan changes take effect at renewal, never mid-period (D-025). A manual renewal therefore
+        // only *prices* the renewal invoice: when a change is scheduled, the invoice is priced from
+        // the pending plan, while the subscription row keeps the current plan (and its entitlements)
+        // until the invoice is settled or the lifecycle worker rolls the period over — both of which
+        // apply the pending change at the period boundary (SUB-06).
+        var renewalPrice = subscription.AgreedPrice;
+        var renewalCycle = subscription.BillingCycle;
+        var changedPlan = false;
+        if (subscription.PendingPlanVersionId is { } pendingVersionId)
+        {
+            var pending = await _db.PlanVersions.Include(x => x.Plan)
+                .FirstOrDefaultAsync(x => x.Id == pendingVersionId, ct);
+            if (pending is null || pending.Status != PlanStatus.Published || pending.Plan.Status != PlanStatus.Published)
+                return Fail<InvoiceDto>("subscription.plan_unavailable", "The scheduled plan change targets a plan version that is no longer available.", 409);
+            renewalCycle = subscription.PendingBillingCycle ?? subscription.BillingCycle;
+            renewalPrice = PriceFor(pending, renewalCycle);
+            changedPlan = true;
+        }
+        var periodEnd = AddCycle(periodStart, renewalCycle);
         var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
-        var invoice = await CreateInvoiceAsync(subscription, "Renewal", key, periodStart, periodEnd, subscription.AgreedPrice, ct);
+        var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct);
         await AddAuditAsync(tenantId, "subscription.renewal_requested", "invoice", invoice.Id, null, ct);
         await _db.SaveChangesAsync(ct);
         return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(invoice));
@@ -238,7 +272,17 @@ public sealed partial class SubscriptionService
         => await _db.PlanVersions.Include(x => x.Plan).Include(x => x.Entitlements).ThenInclude(x => x.Feature)
             .Where(x => x.Id == id && x.Status == PlanStatus.Published && x.EffectiveAtUtc <= UtcNow && x.Plan.Status == PlanStatus.Published)
             .Where(x => !requirePublic || x.Plan.Visibility == PlanVisibility.Public)
+            // Only the newest effective published version of a plan may start a NEW agreement.
+            // Older published versions stay immutable and keep serving the subscriptions that
+            // already reference them, but they are no longer purchasable (IND-03).
+            .Where(x => !_db.PlanVersions.Any(other => other.PlanId == x.PlanId && other.VersionNumber > x.VersionNumber
+                && other.Status == PlanStatus.Published && other.EffectiveAtUtc <= UtcNow))
             .FirstOrDefaultAsync(ct);
+
+    // A business gets one plan-default trial, ever. Any earlier subscription that carried a trial —
+    // in any status, including Expired or Cancelled — suppresses later default trials (SUB-02).
+    private async Task<bool> HasUsedTrialAsync(Guid tenantId, CancellationToken ct)
+        => await _db.Subscriptions.AnyAsync(x => x.TenantId == tenantId && x.TrialEndsAtUtc != null, ct);
 
     private async Task<bool> HasCurrentSubscriptionAsync(Guid tenantId, CancellationToken ct)
         => await CurrentSubscriptions().AnyAsync(x => x.TenantId == tenantId, ct);

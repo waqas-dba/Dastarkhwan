@@ -10,4 +10,5 @@ public static class RefreshTokenRevokedReasons
     public const string AdminPasswordChange = "admin_password_change";
     public const string UserDeactivated = "user_deactivated";
     public const string EmailNotConfirmed = "email_not_confirmed";
+    public const string MfaReset = "mfa_reset";
 }

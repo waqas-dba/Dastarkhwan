@@ -30,7 +30,13 @@ public sealed partial class SubscriptionService
         plan.Versions.Add(version);
         _db.Plans.Add(plan);
         await AddAuditAsync(null, "plan.created", "plan", plan.Id, null, ct);
-        await _db.SaveChangesAsync(ct);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateException)
+        {
+            // A concurrent create with the same code won the race; the unique index is the arbiter.
+            _db.ChangeTracker.Clear();
+            return Fail<PlanDto>("subscription.plan_duplicate", "That plan code is already in use.", 409);
+        }
         return SubscriptionResult<PlanDto>.Success(await ToPlanDtoAsync(plan, ct, includeDraft: true));
     }
 
@@ -109,6 +115,11 @@ public sealed partial class SubscriptionService
             return Fail<PlanDto>("subscription.validation", "Use draft editing and publishing operations to change plan versions.");
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements).FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
+        if (status == PlanStatus.Archived && await _db.Subscriptions.AnyAsync(x => x.PlanId == planId
+                && (x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Trialing
+                    || x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.PastDue
+                    || x.Status == SubscriptionStatus.Suspended), ct))
+            return Fail<PlanDto>("subscription.plan_in_use", "This plan still has current subscriptions and cannot be archived. Move or end those subscriptions first.", 409);
         plan.Status = status;
         await AddAuditAsync(null, status == PlanStatus.Archived ? "plan.archived" : "plan.deactivated", "plan", plan.Id, null, ct);
         await _db.SaveChangesAsync(ct);
@@ -157,7 +168,9 @@ public sealed partial class SubscriptionService
         var total = await query.CountAsync(ct);
         var rows = await query.OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).Skip((page - 1) * pageSize).Take(pageSize)
             .Include(x => x.Versions).ThenInclude(x => x.Entitlements).ToListAsync(ct);
-        return Page(await Task.WhenAll(rows.Select(x => ToPlanDtoAsync(x, ct, includePrivate))), page, pageSize, total);
+        // Map synchronously from the included collections: firing per-plan queries via Task.WhenAll
+        // on one scoped DbContext is both an N+1 and an EF Core concurrency violation (PERF-01).
+        return Page(rows.Select(x => ToPlanDto(x, includePrivate)).ToList(), page, pageSize, total);
     }
 
     public async Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default)
@@ -255,6 +268,23 @@ public sealed partial class SubscriptionService
         if (trialDays is < 0 or > 365 || graceDays is < 0 or > 90) return "Trial and grace periods are outside the supported range.";
         if (entitlements is null) return "Entitlements are required.";
         return null;
+    }
+
+    // Synchronous DTO mapping from already-loaded Versions/Entitlements (used by list endpoints,
+    // whose queries Include both collections). Never issues a database query.
+    private static PlanDto ToPlanDto(SubscriptionPlan plan, bool includeDraft = false)
+    {
+        var version = plan.Versions.Where(x => x.Status == PlanStatus.Published)
+            .OrderByDescending(x => x.VersionNumber).FirstOrDefault();
+        var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
+        IReadOnlyList<EntitlementInput> entitlements = version is null
+            ? Array.Empty<EntitlementInput>()
+            : version.Entitlements.OrderBy(x => x.FeatureKey)
+                .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited)).ToArray();
+        return new PlanDto(plan.Id, plan.Code, plan.Name, plan.Description, plan.Category, plan.Visibility,
+            plan.Status, plan.DisplayOrder, plan.Recommended, version?.Id, version?.VersionNumber,
+            version?.MonthlyPrice, version?.AnnualPrice, version?.Currency, version?.TrialDays, version?.GracePeriodDays,
+            entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft) : null);
     }
 
     private async Task<PlanDto> ToPlanDtoAsync(SubscriptionPlan plan, CancellationToken ct, bool includeDraft = false)

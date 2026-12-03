@@ -1,8 +1,10 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Identity.Interfaces;
+using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Models;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Dastarkhwan.Integration.Onboarding;
@@ -14,6 +16,10 @@ public sealed class OnboardingBusinessResult
     public bool AlreadyExisted { get; init; }
     public Guid? TenantId { get; init; }
     public string? Name { get; init; }
+    /// <summary>True when a subscription (normally the free trial) is in place for the business.</summary>
+    public bool SubscriptionStarted { get; init; }
+    /// <summary>Name of the plan the business was started on, when one was assigned.</summary>
+    public string? PlanName { get; init; }
     public string? Error { get; init; }
     public string? ErrorCode { get; init; }
     public int? StatusCode { get; init; }
@@ -36,17 +42,20 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
     private readonly ITenantService _tenantService;
     private readonly IAccessMaintenance _maintenance;
     private readonly IAuthService _auth;
+    private readonly IServiceProvider _services;
     private readonly ILogger<OnboardingBusinessService> _logger;
 
     public OnboardingBusinessService(
         ITenantService tenantService,
         IAccessMaintenance maintenance,
         IAuthService auth,
+        IServiceProvider services,
         ILogger<OnboardingBusinessService> logger)
     {
         _tenantService = tenantService;
         _maintenance = maintenance;
         _auth = auth;
+        _services = services;
         _logger = logger;
     }
 
@@ -122,6 +131,14 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         // Tenant transaction has committed by now; idempotent ProvisionScopeAsync ensures default roles exist.
         await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenant.Id), ct);
 
+        // Simple onboarding (D-026): the owner is never asked to pick a plan while signing up.
+        // The business starts immediately on the free trial of the platform's recommended public
+        // plan; choosing or changing a plan — and paying — happens later in Billing, and a plan
+        // change only ever takes effect at renewal (D-025). Best effort by design: if no public
+        // plan exists yet, or assignment fails, the business is still created and fully usable;
+        // a subscription can be assigned afterwards.
+        var trial = await TryStartTrialAsync(tenant.Id, ct);
+
         if (outcome.AlreadyExisted)
         {
             _logger.LogInformation(
@@ -140,8 +157,38 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             IsSuccess = true,
             AlreadyExisted = outcome.AlreadyExisted,
             TenantId = tenant.Id,
-            Name = tenant.Name
+            Name = tenant.Name,
+            SubscriptionStarted = trial.Started,
+            PlanName = trial.PlanName
         };
+    }
+
+    private async Task<(bool Started, string? PlanName)> TryStartTrialAsync(Guid tenantId, CancellationToken ct)
+    {
+        var subscriptions = _services.GetService<ISubscriptionService>();
+        if (subscriptions is null) return (false, null);
+        try
+        {
+            var plans = await subscriptions.ListPlansAsync(includePrivate: false, page: 1, pageSize: 100, ct);
+            var plan = plans.Items.Where(x => x.PublishedVersionId is not null)
+                .OrderByDescending(x => x.Recommended).ThenBy(x => x.DisplayOrder).FirstOrDefault();
+            if (plan is null) return (false, null);
+            var assigned = await subscriptions.AssignAsync(new AssignSubscriptionRequest(
+                tenantId, plan.PublishedVersionId!.Value, BillingCycle.Monthly,
+                Reason: "Free trial started automatically at signup."), ct);
+            if (assigned.IsSuccess) return (true, plan.Name);
+            if (assigned.Failure?.Code == "subscription.exists") return (true, null);
+            _logger.LogWarning(
+                "Trial auto-start failed for tenant {TenantId}: {Code} {Message}",
+                tenantId, assigned.Failure?.Code, assigned.Failure?.Message);
+            return (false, null);
+        }
+        catch (Exception ex)
+        {
+            // Never let billing setup break business creation.
+            _logger.LogWarning(ex, "Trial auto-start failed for tenant {TenantId}.", tenantId);
+            return (false, null);
+        }
     }
 
     private static int MapStatusCode(TenantErrorKind kind) => kind switch

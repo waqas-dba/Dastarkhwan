@@ -16,5 +16,14 @@ public sealed class PlatformSensitiveAuthorityContributor : IAuthorityPolicyCont
         yield return TenantPermissionNames.ManageStatus;
         yield return TenantPermissionNames.Delete;
         yield return TenantPermissionNames.Platform;
+        yield return TenantPermissionNames.MembersManage;
+        yield return TenantPermissionNames.SettingsUpdate;
+        // Money-moving and membership-moving operations must never be authorized from the
+        // 30-second access cache: a revoked operator loses them immediately (SEC-04). These
+        // names are the same literals the subscription endpoints require.
+        yield return "platform.subscriptions.manage";
+        yield return "platform.subscriptions.audit";
+        yield return "subscription.manage";
+        yield return "subscription.payments.submit";
     }
 }

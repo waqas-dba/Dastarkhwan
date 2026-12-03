@@ -21,10 +21,12 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly ICurrentTenant _tenant;
     private readonly IHttpContextAccessor _http;
     private readonly TimeProvider _time;
+    private readonly ITenantIdLookup? _tenantLookup;
 
-    public SubscriptionService(SubscriptionDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time)
+    public SubscriptionService(SubscriptionDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
+        ITenantIdLookup? tenantLookup = null)
     {
-        _db = db; _tenant = tenant; _http = http; _time = time;
+        _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;

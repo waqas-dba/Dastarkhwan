@@ -10,10 +10,15 @@ internal static class AccessPlatformInvariants
 
     public const string AdministratorsLockKey = PlatformInvariants.AdministratorsLockKey;
 
+    // The lock must serialize everything that can change the scope's Owner set. The sole-owner
+    // invariant is per scope, so the tenant key is per scope too: keying it per target user let two
+    // concurrent calls stripping two *different* owners each see two owners and both pass,
+    // leaving the tenant with none (ACC-01). Assignment changes are low-frequency admin
+    // operations, so per-scope serialization costs nothing in practice.
     public static string AssignmentLockKey(AccessScope scope, Guid userId)
         => scope.Type == AccessScope.PlatformType
             ? AdministratorsLockKey
-            : $"access.assign:{scope.Type}:{scope.Id:N}:{userId:N}";
+            : $"access.assign:{scope.Type}:{scope.Id:N}";
 
     public static async Task<bool> IsSoleAdministratorAsync(
         IAccessAssignmentRepository assignments, Guid userId, CancellationToken ct)

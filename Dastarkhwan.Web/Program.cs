@@ -14,6 +14,7 @@ using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Persistence;
 using CoreKit.Identity.Seeding;
 using CoreKit.Identity.Services;
+using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Endpoints;
 using CoreKit.Tenant.Extensions;
@@ -98,7 +99,8 @@ builder.Services.AddAccess(builder.Configuration);
 builder.Services.AddAccessRls(builder.Configuration, rls => rls
     .On<IdentityDbContext>()
     .On<TenantDbContext>()
-    .On<AccessDbContext>());
+    .On<AccessDbContext>()
+    .On<SubscriptionDbContext>());
 
 builder.Services.AddDastarkhwanIntegration(builder.Configuration);
 builder.Services.AddDastarkhwanOnboarding();
@@ -170,6 +172,7 @@ if (app.Environment.IsDevelopment())
     await scope.ServiceProvider.GetRequiredService<IdentityDbContext>().Database.MigrateAsync();
     await scope.ServiceProvider.GetRequiredService<TenantDbContext>().Database.MigrateAsync();
     await scope.ServiceProvider.GetRequiredService<AccessDbContext>().Database.MigrateAsync();
+    await scope.ServiceProvider.GetRequiredService<SubscriptionDbContext>().Database.MigrateAsync();
 }
 else
 {
@@ -179,7 +182,8 @@ else
     {
         sp.GetRequiredService<IdentityDbContext>(),
         sp.GetRequiredService<TenantDbContext>(),
-        sp.GetRequiredService<AccessDbContext>()
+        sp.GetRequiredService<AccessDbContext>(),
+        sp.GetRequiredService<SubscriptionDbContext>()
     })
     {
         if (!await context.Database.CanConnectAsync())
@@ -197,6 +201,14 @@ else
             throw new InvalidOperationException(
                 $"Database for {context.GetType().Name} has pending migrations: {string.Join(", ", pendingMigrations)}. Apply migrations as a deployment step before starting the application.");
         }
+    }
+
+    // Platform MFA secrets must not fall back to a key derived from the JWT signing key outside
+    // Development (IDN-01): one leaked key must never both forge tokens and decrypt TOTP seeds.
+    if (string.IsNullOrWhiteSpace(builder.Configuration["Identity:PlatformTotp:EncryptionKey"]))
+    {
+        throw new InvalidOperationException(
+            "Identity:PlatformTotp:EncryptionKey is required outside Development. Set Identity__PlatformTotp__EncryptionKey to a dedicated base64 32-byte key.");
     }
 }
 
@@ -240,6 +252,7 @@ app.MapGet("/health/ready", async (
     IdentityDbContext identity,
     TenantDbContext tenant,
     AccessDbContext access,
+    SubscriptionDbContext subscription,
     HttpContext httpContext) =>
 {
     var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -251,7 +264,8 @@ app.MapGet("/health/ready", async (
             var results = await Task.WhenAll(
                 identity.Database.CanConnectAsync(timeout.Token),
                 tenant.Database.CanConnectAsync(timeout.Token),
-                access.Database.CanConnectAsync(timeout.Token));
+                access.Database.CanConnectAsync(timeout.Token),
+                subscription.Database.CanConnectAsync(timeout.Token));
             var ok = results.All(static r => r);
             entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
             return ok;

@@ -10,6 +10,15 @@ public sealed class TenantEntity
 
     public string Name { get; set; } = null!;
 
+    /// <summary>
+    /// Trimmed, upper-invariant form of <see cref="Name"/> carrying a unique index, so tenant-name
+    /// uniqueness is enforced by the database and not only by a check-then-insert in the service
+    /// (DB-01). Set wherever Name is set; use <see cref="NormalizeName"/> so the two never drift.
+    /// </summary>
+    public string? NormalizedName { get; set; }
+
+    public static string NormalizeName(string name) => name.Trim().ToUpperInvariant();
+
     public TenantStatus Status { get; set; }
 
     public string? StatusReason { get; set; }

@@ -33,6 +33,8 @@ public sealed class TenantDbContext : DbContext
             b.HasKey(x => x.Id);
             b.Property(x => x.Id).ValueGeneratedNever();
             b.Property(x => x.Name).IsRequired().HasMaxLength(200);
+            b.Property(x => x.NormalizedName).HasMaxLength(200);
+            b.HasIndex(x => x.NormalizedName).IsUnique();
             b.Property(x => x.Status).HasConversion<string>().HasMaxLength(20).IsRequired();
             b.Property(x => x.StatusReason).HasMaxLength(500);
             b.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();

@@ -9,6 +9,9 @@ public sealed class TenantIdLookup : ITenantIdLookup
     private readonly ITenantRepository _tenants;
     public TenantIdLookup(ITenantRepository tenants) => _tenants = tenants;
 
+    public async Task<bool> ExistsAsync(Guid tenantId, CancellationToken ct = default)
+        => await _tenants.FindByIdAsync(tenantId, ct) is not null;
+
     public async Task<IReadOnlyList<Guid>> ListAllTenantIdsAsync(CancellationToken ct = default)
     {
         var all = new List<Guid>();

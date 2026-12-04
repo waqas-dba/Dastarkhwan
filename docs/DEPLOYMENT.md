@@ -151,6 +151,32 @@ Before calling a deployment live, confirm:
 - [ ] A backup (§5) has been taken and a restore drill (§7) has been performed at least
       once on this stack.
 
+### Go-live gates — hard blockers for the first production deployment with real tenant data
+
+The checklist above makes a deployment *work*. The gates below make it *allowed*.
+Each is a hard gate: the first production deployment that carries real tenant data
+must not proceed until every gate is passed and its verification has been observed.
+Development and staging with non-production data are never gated.
+
+- [ ] **RLS implemented and verified (D-033).** The PostgreSQL row-level-security
+      policies in `docs/RLS-IMPLEMENTATION-PLAN.md` are applied, the web app connects
+      as the non-owner runtime role (not the `dastarkhwan` owner), and
+      `Access:Rls:Enabled` is `true`. *Verify:* the plan's PostgreSQL verification
+      suite is green in CI, and a spot check as the runtime role with no session
+      variables set returns zero rows from a tenant table.
+- [ ] **Secrets rotated.** The live `JWT_SIGNING_KEY`, `TOTP_ENCRYPTION_KEY`,
+      `POSTGRES_PASSWORD`, and the bootstrap seed-admin password are fresh values
+      generated for production (§1) — not any value that has ever appeared in the
+      Git history, which must be treated as compromised. *Verify:* each value was
+      generated at go-live time per §1, the seed variables were removed after the
+      bootstrap ceremony (§2), and the first platform admin has changed/signed in
+      with the production credentials.
+- [ ] **Platform host and first-admin MFA live.** `PLATFORM_HOST` is the real admin
+      host, the proxy contract above is in place, and the first platform
+      administrator has signed in on the platform host and enrolled TOTP.
+      *Verify:* a sign-in on the platform host completes the TOTP challenge, and
+      `/platform/*` does not answer on the application host.
+
 ---
 
 ## 5. Backup
@@ -246,5 +272,7 @@ stack or a throwaway compose project (`docker compose -p drill up -d db`):
   (PITR/WAL archiving is future work — the RPO above is the accepted trade-off).
 - TLS, proxying, and log shipping are the operator's reverse-proxy concern (§4);
   application logs are the containers' stdout (`docker compose logs`).
-- Row-level security stays as configured in the application (`Access:Rls:Enabled`,
-  default off) — this stack does not change that decision.
+- Row-level security stays off in this stack (`Access:Rls:Enabled`, default off)
+  until the D-033 go-live gate is executed — see the go-live gates in §4 and
+  `docs/RLS-IMPLEMENTATION-PLAN.md`. Turning the flag on before the policy
+  migrations exist is not a supported state.

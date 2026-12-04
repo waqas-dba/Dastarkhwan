@@ -273,7 +273,9 @@ public sealed class PostgresLoginTransitionTests
     /// <summary>
     /// A uniquely named scratch database created on the configured PostgreSQL server for one test
     /// and dropped again on disposal. It never touches the configured database itself, and its
-    /// name is generated, so it cannot collide with real data.
+    /// name is generated, so it cannot collide with real data. When PostgreSQL is unavailable the
+    /// test skips — unless <c>COREKIT_REQUIRE_POSTGRES=1</c> is set, in which case unavailability
+    /// fails the test instead, mirroring Access's <c>PostgresScratchDb</c> (QA-F3, D-035).
     /// </summary>
     private sealed class PostgresScratchDb : IAsyncDisposable
     {
@@ -291,10 +293,17 @@ public sealed class PostgresLoginTransitionTests
 
         public static async Task<PostgresScratchDb?> TryCreateAsync(ITestOutputHelper output)
         {
+            var required = string.Equals(Environment.GetEnvironmentVariable("COREKIT_REQUIRE_POSTGRES"), "1", StringComparison.OrdinalIgnoreCase);
             var baseConnection = Environment.GetEnvironmentVariable("ConnectionStrings__Default");
             if (string.IsNullOrWhiteSpace(baseConnection))
             {
-                output.WriteLine("Skipped: ConnectionStrings__Default is not set; no PostgreSQL integration coverage in this environment.");
+                var message = "Skipped: ConnectionStrings__Default is not set; no PostgreSQL integration coverage in this environment.";
+                if (required)
+                {
+                    output.WriteLine("FAIL: " + message);
+                    throw new InvalidOperationException(message);
+                }
+                output.WriteLine(message);
                 return null;
             }
 
@@ -321,7 +330,13 @@ public sealed class PostgresLoginTransitionTests
             }
             catch (Exception ex)
             {
-                output.WriteLine($"Skipped: could not create an isolated scratch database on the configured PostgreSQL server ({ex.Message}).");
+                var message = $"Skipped: could not create an isolated scratch database on the configured PostgreSQL server ({ex.Message}).";
+                if (required)
+                {
+                    output.WriteLine("FAIL: " + message);
+                    throw new InvalidOperationException(message, ex);
+                }
+                output.WriteLine(message);
                 await TryDropAsync(baseConnection, databaseName);
                 return null;
             }

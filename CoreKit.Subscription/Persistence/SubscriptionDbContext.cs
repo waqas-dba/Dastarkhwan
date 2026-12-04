@@ -136,7 +136,16 @@ public sealed class SubscriptionDbContext : DbContext
         });
         b.Entity<SubscriptionAuditLog>(e =>
         {
-            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            // Audit rows are the one filtered set whose TenantId is nullable: plan/feature
+            // administration writes platform rows with TenantId = null. The plain equality
+            // filter used by the other sets would translate a null CurrentTenantId to
+            // "TenantId IS NULL" and hand a tenant-less context exactly those platform rows
+            // — fail OPEN for this set. The explicit CurrentTenantId != null term makes the
+            // audit log fail closed like every other set: no resolved tenant, no rows; a
+            // resolved tenant sees only its own rows, never the platform (null) rows (D-035).
+            // ListAuditAsync, the only reader, bypasses with IgnoreQueryFilters() behind the
+            // platform audit permission and is unaffected.
+            e.HasQueryFilter(x => CurrentTenantId != null && x.TenantId == CurrentTenantId);
             e.ToTable("SUB_AuditLogs"); e.HasKey(x => x.Id); e.Property(x => x.Operation).HasMaxLength(80).IsRequired();
             e.Property(x => x.EntityType).HasMaxLength(80).IsRequired(); e.Property(x => x.EntityId).HasMaxLength(80).IsRequired();
             e.Property(x => x.Reason).HasMaxLength(500); e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });

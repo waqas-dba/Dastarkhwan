@@ -97,6 +97,28 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     }
 
     [Fact]
+    public async Task Audit_log_filter_fails_closed_for_platform_rows_without_a_tenant()
+    {
+        // D-035: plan administration writes audit rows with TenantId = null (platform rows).
+        // SubscriptionAuditLog is the one filtered set with a nullable TenantId, so its
+        // filter must not let a tenant-less context match those rows via "TenantId IS NULL".
+        var platform = Service(AllowAll);
+        await CreatePublishedPlanAsync(platform, "AUDIT");
+
+        // Sanity: platform (null-tenant) audit rows really exist in the store.
+        Assert.NotEmpty(await _db.AuditLogs.IgnoreQueryFilters().Where(x => x.TenantId == null).ToListAsync());
+
+        // No resolved tenant: the filtered audit set is empty — fail closed, like the
+        // subscription/invoice/payment sets asserted in the isolation test above.
+        _tenant.Id = null;
+        Assert.Empty(await _db.AuditLogs.ToListAsync());
+
+        // A resolved tenant still never sees the platform (null-tenant) rows.
+        _tenant.Id = Guid.NewGuid();
+        Assert.Empty(await _db.AuditLogs.ToListAsync());
+    }
+
+    [Fact]
     public async Task Platform_verify_payment_works_with_no_tenant_context()
     {
         var service = Service(AllowAll);

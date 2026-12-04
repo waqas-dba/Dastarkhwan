@@ -14,6 +14,17 @@ public sealed partial class SubscriptionService
         if (string.IsNullOrWhiteSpace(method) || method.Length > 40 || string.IsNullOrWhiteSpace(reference) || reference.Length > 120
             || string.IsNullOrWhiteSpace(key) || key.Length > 120 || request.Amount <= 0m)
             return Fail<ManualPaymentDto>("subscription.validation", "Method, payment reference, idempotency key and a positive amount are required.");
+        // The CASH- prefix is reserved for operator-recorded cash payments (D-029/D-035):
+        // SubscriptionPaymentRecorder mints its references as CASH-<invoice number>, and the
+        // global (method, reference) unique index (D-031) would let a tenant who learned
+        // another invoice's number squat that exact reference first and block the operator's
+        // cash recording for that invoice. Tenant submissions may therefore never use the
+        // prefix. The comparison is case-insensitive, matching the normalization the
+        // reference-uniqueness check below applies, so a lowercase "cash-..." is rejected too.
+        // RecordCashPaymentAsync does not pass through here (it uses the recorder directly),
+        // so the operator path is unaffected.
+        if (reference!.StartsWith("CASH-", StringComparison.OrdinalIgnoreCase))
+            return Fail<ManualPaymentDto>("subscription.payment_reference_reserved", "Payment references starting with CASH- are reserved for operator-recorded cash payments; submit the reference from your own transfer instead.");
         var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
         if (existing is not null)
         {

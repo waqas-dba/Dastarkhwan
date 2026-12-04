@@ -32,14 +32,14 @@ A status must describe the evidence available, not the intended architecture or 
 
 | Field | Value |
 |---|---|
-| Latest inspected commit | `f2f2b652d4c92baca71a57b97e5b4d3628117f64` |
-| Commit date | 2026-12-03T14:27:43+05:00 |
-| Repository evidence | Subscription module and host composition added in the working tree. Full solution build succeeded with `0` warnings and `0` errors; full solution tests passed `832/832`. |
-| Local HEAD | `f2f2b652d4c92baca71a57b97e5b4d3628117f64` |
-| Local working-tree status | Subscription implementation and documentation are uncommitted. Independent security/architecture review and Project Owner acceptance remain pending. |
-| Source inspection baseline | `f2f2b652d4c92baca71a57b97e5b4d3628117f64` + current task changes |
-| Documentation snapshot | 2026-12-03 |
-| Scope | M6 Subscription backend, public contracts, Integration/host endpoints, schema migrations, focused SQLite tests, and roadmap/current-state/architecture documentation. CI/CD was excluded; no database was modified. |
+| Latest inspected commit | `90ab289` (master) |
+| Commit date | 2026-12-04 |
+| Repository evidence | Subscription is committed and pushed to master through the D-030…D-034 rounds (isolation/guards, payment-reference index, design pass, RLS gate record, platform-admin claims registration); master HEAD is `90ab289`. CI run #144 was fully green at `848/848`; a CI verdict on `90ab289` is pending. |
+| Local HEAD | `90ab289` (master; content-identical local tree) |
+| Local working-tree status | Clean at the snapshot; everything described here is committed. The 2026-12-04 multi-role Deep Review of this HEAD is complete (no P0/P1 findings); its fix-now bundle is recorded as D-035. |
+| Source inspection baseline | `90ab289` |
+| Documentation snapshot | 2026-12-04 |
+| Scope | M6 Subscription backend as committed on master, plus the D-030…D-034 hardening/design rounds and the D-035 fix-now bundle. |
 
 Historical baselines preserved: `fc4a08976b737d47464365477944e9c5cd328b42` (2026-11-28, `chore: update ports to 5000/5001 in launchSettings and Postman files`), `3c562cf` (2026-11-24, P0 refactoring baseline), `d641921` / `1eef3be` (2026-11-22, P5 atomic refresh rotation), `7ed4c61fca8b06f35a0e2f1ce5f806ae22ad0043` (2026-11-13, `docs(governance): accept D-017 automation and align agent guidance`), `c9dbbe12e4611883ad4374f84067efc99b03ff29` (2026-11-15, `update the current sate and road map`), `7115b14b9d90da5617e55836283e8d5dd00810db` (2026-11-15, `docs(governance): synchronize core documents with baseline 1c832de`), and `1c832de9710630fc9f0e8bbffd43ca08fe382c2d` (2026-11-15, `Fix Tenant membership revocation -> Access cache consistency`).
 
@@ -55,7 +55,9 @@ The results below are retained as historical evidence for baseline `4832a31b1480
 
 > **Note:** No live PostgreSQL database was used. PostgreSQL RLS policies are not present in the repository, `Access:Rls:Enabled` remains false, and migration SQL was generated but not applied. Passing unit tests do not verify PostgreSQL advisory locks, RLS enforcement, or production migration behavior.
 
-## Current M6 verification (2026-12-03)
+## Current M6 verification (2026-12-03) — superseded 2026-12-04
+
+> **Superseded (2026-12-04):** the paragraph below describes the pre-commit working-tree state at `f2f2b65` and is retained as historical evidence only. Current facts: Subscription is committed and pushed to master through the D-030…D-034 rounds (master `90ab289`); the Subscription suite stands at ~31 tests; CI run #144 was fully green at `848/848` tests, and a new CI verdict on `90ab289` is pending. The multi-role Deep Review of `90ab289` (2026-12-04) found no P0/P1 issues; its fix-now bundle is D-035.
 
 Baseline HEAD: `f2f2b652d4c92baca71a57b97e5b4d3628117f64`. The complete solution build succeeded with `0` warnings and `0` errors. `dotnet test Dastarkhwan.slnx --no-build --no-restore --verbosity minimal -m:1 -nr:false -e COREKIT_SOLUTION_DIR=D:\waqas-dba\Dastarkhwan` passed `832/832` tests: Access `243`, Architecture `98`, Identity `162`, Subscription `10`, Tenant `307`, Integration `12`.
 

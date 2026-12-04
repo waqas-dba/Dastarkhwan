@@ -113,6 +113,32 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Tenant_cannot_submit_a_reference_in_the_reserved_cash_namespace()
+    {
+        // D-035: CASH-<invoice number> is the operator recorder's reference shape (D-029).
+        // A tenant submission using that prefix — in any casing — is rejected before any
+        // payment row exists, so it can never squat the reference and block cash recording.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CASHNS", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        Assert.True(requested.IsSuccess);
+        var invoice = await _service.ListTenantInvoicesAsync(1, 10);
+
+        var reserved = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Items.Single().Id,
+            "Cash", "CASH-DK-20261203-0001", _time.Now.UtcDateTime, 1000m, "Paid", "cash-ns-1"));
+        Assert.False(reserved.IsSuccess);
+        Assert.Equal("subscription.payment_reference_reserved", reserved.Failure!.Code);
+
+        var reservedLower = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Items.Single().Id,
+            "Cash", "cash-DK-20261203-0001", _time.Now.UtcDateTime, 1000m, "Paid", "cash-ns-2"));
+        Assert.False(reservedLower.IsSuccess);
+        Assert.Equal("subscription.payment_reference_reserved", reservedLower.Failure!.Code);
+
+        Assert.False(await _db.Payments.AnyAsync());
+    }
+
+    [Fact]
     public async Task Tenant_specific_override_is_separate_and_effective()
     {
         await AddFeaturesAsync();

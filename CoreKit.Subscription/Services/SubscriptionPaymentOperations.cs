@@ -199,6 +199,10 @@ public sealed partial class SubscriptionService
             && invoice.PeriodEndUtc <= currentStart;
         if (!isStalePeriod)
         {
+            // Captured before the plan-change block below can clear it: the same-plan
+            // version move further down must not run in a settlement that carried a
+            // scheduled change, whether or not that change applied.
+            var hadPendingChange = subscription.PendingPlanVersionId is not null;
             // A scheduled plan change applies when the settled invoice's period reaches the
             // change's effective date — the tenant stays on the old plan until then (D-025).
             // The invoice must also have been issued at or after the change was requested:
@@ -222,6 +226,39 @@ public sealed partial class SubscriptionService
                     subscription.PendingPlanVersionId = null; subscription.PendingBillingCycle = null;
                     subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null;
                     await AddAuditAsync(payment.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
+                }
+            }
+            // Same-plan renewal terms (D-042): when no plan change was scheduled and the
+            // settled invoice is the renewal invoice for the period it opens (its start
+            // is the current period's end — an initial or trial invoice, whose period
+            // starts inside the current period, never qualifies), the row moves to the
+            // plan's current terms here, exactly as the lifecycle rollover would move
+            // it. Without this, a tenant who renews through RenewAsync and pays before
+            // the worker runs would sit on the old version for a whole extra cycle
+            // despite having paid the current price; if the lifecycle already moved the
+            // row, the version check makes this a no-op. The invoice total is the guard:
+            // the move applies only when the invoice was actually priced from the newest
+            // version — or, for a custom agreement, at its negotiated price — so an
+            // invoice priced under older terms (e.g. issued before this rule, or before
+            // a newer version was published) settles for its own amount and leaves the
+            // row's terms to the lifecycle at the next boundary. A custom agreement
+            // keeps its negotiated price and currency; the version identity and the
+            // plan's default grace move, mirroring the lifecycle's re-snapshot.
+            if (!hadPendingChange && invoice.Purpose == "Renewal"
+                && subscription.CurrentPeriodEndsAtUtc is { } periodEnd && invoice.PeriodStartUtc >= periodEnd)
+            {
+                var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct);
+                if (newest is not null && newest.Id != subscription.PlanVersionId)
+                {
+                    var customAgreement = await IsCustomAgreementAsync(subscription, ct);
+                    var expectedTotal = customAgreement ? subscription.AgreedPrice : PriceFor(newest, subscription.BillingCycle);
+                    if (invoice.Total == expectedTotal)
+                    {
+                        subscription.PlanVersionId = newest.Id; subscription.PlanId = newest.PlanId;
+                        subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;
+                        subscription.GracePeriodDays = newest.GracePeriodDays;
+                        if (!customAgreement) { subscription.AgreedPrice = invoice.Total; subscription.Currency = newest.Currency; }
+                    }
                 }
             }
             // Consume-once (D-041, owner's decision after the independent review): a

@@ -69,9 +69,26 @@ public sealed partial class SubscriptionService
             }
 
             var periodStart = row.CurrentPeriodEndsAtUtc!.Value;
-            var targetVersionId = row.PendingPlanVersionId ?? row.PlanVersionId;
+            var changedPlan = row.PendingPlanVersionId.HasValue;
             var targetCycle = row.PendingBillingCycle ?? row.BillingCycle;
-            var version = await _db.PlanVersions.Include(x => x.Plan).FirstOrDefaultAsync(x => x.Id == targetVersionId, ct);
+            SubscriptionPlanVersion? version;
+            if (changedPlan)
+            {
+                version = await _db.PlanVersions.Include(x => x.Plan).FirstOrDefaultAsync(x => x.Id == row.PendingPlanVersionId!.Value, ct);
+            }
+            else
+            {
+                // Renewal terms (Project Owner's rule, D-042): a plain renewal moves the
+                // subscriber to the plan's CURRENT terms — the newest published,
+                // already-effective version of the SAME plan — never the version
+                // originally purchased, so a subscriber does not renew forever at a
+                // superseded price and grace. Nothing changes mid-cycle: published
+                // versions are immutable and the move happens only here, at the period
+                // boundary. Resolution reuses the purchasability semantics of
+                // PublishedVersionAsync (IND-03); a plan with no published effective
+                // version at renewal time falls into the renewal-blocked path below.
+                version = await NewestPublishedVersionAsync(row.PlanId, ct);
+            }
             if (version is null || version.Status != PlanStatus.Published || version.Plan.Status != PlanStatus.Published)
             {
                 row.Status = SubscriptionStatus.PastDue;
@@ -84,7 +101,7 @@ public sealed partial class SubscriptionService
                 continue;
             }
 
-            var changedPlan = row.PendingPlanVersionId.HasValue;
+            string? versionMoveNote = null;
             if (changedPlan)
             {
                 row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
@@ -92,6 +109,24 @@ public sealed partial class SubscriptionService
                 row.Currency = version.Currency; row.GracePeriodDays = version.GracePeriodDays;
                 row.PendingPlanVersionId = null; row.PendingBillingCycle = null; row.PendingChangeAtUtc = null;
                 row.PendingChangeRequestedAtUtc = null;
+            }
+            else if (version.Id != row.PlanVersionId)
+            {
+                // Same-plan version move (D-042): re-snapshot the terms from the newest
+                // version BEFORE the renewal invoice is priced below, so the invoice
+                // carries the current price and the row takes the version's default
+                // grace period. The billing cycle does not change on a same-plan move.
+                // A custom agreement keeps its negotiated price — and the currency that
+                // price is denominated in — while the version identity and the plan's
+                // default grace move like everyone else's (see IsCustomAgreementAsync).
+                // GraceExtensionDays (D-041) is deliberately untouched: the platform
+                // extension is not a plan term and still applies on top of the new
+                // default grace when the next grace episode begins.
+                var customAgreement = await IsCustomAgreementAsync(row, ct);
+                versionMoveNote = $"Plan terms moved from version {row.PlanVersionNumber} to version {version.VersionNumber} at renewal.";
+                row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
+                row.PlanNameSnapshot = version.Name; row.GracePeriodDays = version.GracePeriodDays;
+                if (!customAgreement) { row.AgreedPrice = PriceFor(version, targetCycle); row.Currency = version.Currency; }
             }
 
             var periodEnd = AddCycle(periodStart, row.BillingCycle);
@@ -114,7 +149,7 @@ public sealed partial class SubscriptionService
                 row.GraceEndsAtUtc = graceDays > 0 ? periodStart.AddDays(graceDays) : null;
             }
             await AddAuditAsync(row.TenantId, changedPlan ? "subscription.plan_changed" : "subscription.renewal_invoice_issued",
-                "subscription", row.Id, null, ct);
+                "subscription", row.Id, versionMoveNote, ct);
         }
         await _db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);

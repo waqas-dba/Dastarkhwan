@@ -645,6 +645,223 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Renewal_moves_the_subscriber_to_the_plans_current_terms()
+    {
+        // D-042 (Project Owner's renewal-terms rule): publishing a new version of the
+        // SAME plan changes nothing mid-cycle, but at renewal the subscriber moves to
+        // the plan's current terms — the newest version's price and default grace —
+        // staying on the same plan. The renewal invoice carries the new price.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CURRENT", trialDays: 0);
+        var planId = plan.Value!.Id;
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "current");
+
+        var v2 = await PublishNewVersionAsync(planId, price: 1500m, graceDays: 7);
+
+        _time.Now = _time.Now.AddMonths(1);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(planId, row.PlanId);
+        Assert.Equal(v2, row.PlanVersionId);
+        Assert.Equal(2, row.PlanVersionNumber);
+        Assert.Equal(1500m, row.AgreedPrice);
+        Assert.Equal(7, row.GracePeriodDays);
+        Assert.Equal(SubscriptionStatus.PastDue, row.Status);
+        // Grace runs from the period start with the NEW default grace (D-042), not the
+        // purchased version's 3 days.
+        Assert.Equal(row.CurrentPeriodStartsAtUtc.AddDays(7), row.GraceEndsAtUtc);
+
+        var renewal = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Purpose == "Renewal");
+        Assert.Equal(1500m, renewal.Total);
+        // The audit keeps the renewal action; the version move is noted in its reason.
+        var audit = await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.Operation == "subscription.renewal_invoice_issued").ToListAsync();
+        Assert.Contains(audit, x => x.Reason != null && x.Reason.Contains("version 1 to version 2"));
+    }
+
+    [Fact]
+    public async Task Publishing_a_new_version_does_not_change_a_subscriber_mid_cycle()
+    {
+        // D-042: the other half of the rule — a new version published while a
+        // subscription is running changes nothing about it until its renewal:
+        // price, grace and entitlements stay on the purchased version's snapshot.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("MIDCYCLE", trialDays: 0);
+        var planId = plan.Value!.Id;
+        var v1 = plan.Value.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, v1, "midcycle");
+
+        await PublishNewVersionAsync(planId, price: 1500m, graceDays: 7, staffLimit: 20);
+
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(v1, row.PlanVersionId);
+        Assert.Equal(1000m, row.AgreedPrice);
+        Assert.Equal(3, row.GracePeriodDays);
+        Assert.Equal(10m, await _entitlements.GetNumericLimitAsync(tenantId, "staff_limit"));
+    }
+
+    [Fact]
+    public async Task Renewal_without_a_newer_version_keeps_the_purchased_terms()
+    {
+        // D-042: with no newer version published, the renewal re-snapshot is a no-op —
+        // same version, same price, same grace, invoice at the purchased price.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("STEADY", trialDays: 0);
+        var v1 = plan.Value!.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, v1, "steady");
+
+        _time.Now = _time.Now.AddMonths(1);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(v1, row.PlanVersionId);
+        Assert.Equal(1000m, row.AgreedPrice);
+        Assert.Equal(3, row.GracePeriodDays);
+        var renewal = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Purpose == "Renewal");
+        Assert.Equal(1000m, renewal.Total);
+    }
+
+    [Fact]
+    public async Task Renewal_is_blocked_when_the_plan_has_no_published_effective_version()
+    {
+        // D-042: when the plan has no published effective version at renewal time —
+        // here the plan is deactivated, which (unlike archiving) is allowed with
+        // current subscriptions — the renewal falls into the existing renewal-blocked
+        // outcome: PastDue with grace from the row's EXISTING grace days, no invoice,
+        // no move onto a draft or deactivated version.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("BLOCKED", trialDays: 0);
+        var v1 = plan.Value!.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, v1, "blocked");
+
+        var deactivated = await _service.SetPlanStatusAsync(plan.Value.Id, PlanStatus.Inactive);
+        Assert.True(deactivated.IsSuccess);
+
+        _time.Now = _time.Now.AddMonths(1);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.PastDue, row.Status);
+        Assert.Equal(v1, row.PlanVersionId);
+        Assert.Equal(1000m, row.AgreedPrice);
+        Assert.Equal(row.CurrentPeriodEndsAtUtc!.Value.AddDays(3), row.GraceEndsAtUtc);
+        Assert.False(await _db.Invoices.IgnoreQueryFilters().AnyAsync(x => x.Purpose == "Renewal"));
+        Assert.Contains(await _db.AuditLogs.IgnoreQueryFilters().ToListAsync(),
+            x => x.TenantId == tenantId && x.Operation == "subscription.renewal_blocked");
+    }
+
+    [Fact]
+    public async Task Banked_grace_extension_survives_the_version_move_and_applies_on_the_new_default_grace()
+    {
+        // D-042 + D-041: the renewal re-snapshot replaces GracePeriodDays with the new
+        // version's default, but the platform extension is not a plan term — a grant
+        // banked while Active survives the version move untouched and still applies on
+        // top of the NEW default when grace begins.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("BANKEDEXT", trialDays: 0);
+        var planId = plan.Value!.Id;
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "bankedext");
+
+        var extended = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(5, "Festival season cash-flow cover."));
+        Assert.True(extended.IsSuccess);
+
+        var v2 = await PublishNewVersionAsync(planId, price: 1500m, graceDays: 7);
+
+        _time.Now = _time.Now.AddMonths(1);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(v2, row.PlanVersionId);
+        Assert.Equal(7, row.GracePeriodDays);
+        Assert.Equal(5, row.GraceExtensionDays);
+        Assert.Equal(SubscriptionStatus.PastDue, row.Status);
+        // Period start + new default grace 7 + banked extension 5.
+        Assert.Equal(row.CurrentPeriodStartsAtUtc.AddDays(12), row.GraceEndsAtUtc);
+    }
+
+    [Fact]
+    public async Task Manual_renewal_is_priced_from_current_terms_and_settling_moves_the_row()
+    {
+        // D-042: the tenant-initiated renewal (RenewAsync) is the second renewal entry
+        // point and follows the same rule — its invoice is priced from the plan's
+        // current terms, and when that invoice settles, the settlement moves the row
+        // to the newest version, so paying before the lifecycle worker runs does not
+        // leave the subscriber on the old terms for an extra cycle.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("MANUAL", trialDays: 0);
+        var planId = plan.Value!.Id;
+        var v1 = plan.Value.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, v1, "manual");
+
+        var v2 = await PublishNewVersionAsync(planId, price: 1500m, graceDays: 7);
+
+        var renewal = await _service.RenewAsync();
+        Assert.True(renewal.IsSuccess);
+        Assert.Equal(1500m, renewal.Value!.Total);
+        // The row itself still shows the purchased version until the renewal is paid.
+        Assert.Equal(v1, (await _service.GetCurrentAsync()).Value!.PlanVersionId);
+
+        var pay = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id,
+            "BankTransfer", "REF-MAN-2", _time.Now.UtcDateTime, 1500m, null, "key-man-2"));
+        Assert.True(pay.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(pay.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(v2, current.Value!.PlanVersionId);
+        Assert.Equal(1500m, current.Value.AgreedPrice);
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(7, row.GracePeriodDays);
+    }
+
+    [Fact]
+    public async Task Custom_agreement_keeps_its_negotiated_price_at_renewal_but_takes_the_new_default_grace()
+    {
+        // D-042: a platform custom agreement (Assign with an explicit AgreedPrice) is
+        // exempt from the PRICE re-snapshot — the negotiated price is the agreement,
+        // and the renewal invoice is priced at it — while the version identity and
+        // the plan's default grace still move to the current terms like everyone
+        // else's. The agreement is recognised from the agreement fields themselves:
+        // the stored price differs from the subscribed version's catalogue price.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CUSTOM", trialDays: 0);
+        var planId = plan.Value!.Id;
+        var v1 = plan.Value.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+        var assigned = await _service.AssignAsync(new AssignSubscriptionRequest(tenantId, v1,
+            BillingCycle.Monthly, AgreedPrice: 800m, Reason: "Negotiated launch deal"));
+        Assert.True(assigned.IsSuccess);
+        Assert.Equal(800m, assigned.Value!.AgreedPrice);
+
+        _tenant.Id = tenantId;
+        var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.Equal(800m, invoice1.Total);
+        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id,
+            "BankTransfer", "REF-CUSTOM-1", _time.Now.UtcDateTime, 800m, null, "key-custom-1"));
+        Assert.True(pay1.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+
+        var v2 = await PublishNewVersionAsync(planId, price: 1500m, graceDays: 7);
+
+        _time.Now = _time.Now.AddMonths(1);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(800m, row.AgreedPrice);
+        Assert.Equal(v2, row.PlanVersionId);
+        Assert.Equal(7, row.GracePeriodDays);
+        var renewal = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Purpose == "Renewal");
+        Assert.Equal(800m, renewal.Total);
+    }
+
+    [Fact]
     public async Task Approving_a_stale_invoice_does_not_rewind_the_current_period()
     {
         await AddFeaturesAsync();
@@ -1282,6 +1499,21 @@ public sealed class SubscriptionServiceTests : IDisposable
         var archived = await _service.SetPlanStatusAsync(plan.Value.Id, PlanStatus.Archived);
         Assert.False(archived.IsSuccess);
         Assert.Equal("subscription.plan_in_use", archived.Failure!.Code);
+    }
+
+    // Publishes the next version of an existing plan with the given monthly price and
+    // grace days, effective immediately, and returns the new version's id (D-042 tests).
+    private async Task<Guid> PublishNewVersionAsync(Guid planId, decimal price, int graceDays, decimal staffLimit = 10)
+    {
+        var draft = await _service.CreateNextDraftAsync(planId);
+        Assert.True(draft.IsSuccess);
+        var updated = await _service.UpdateDraftAsync(planId, new UpdateDraftPlanRequest(
+            "Updated plan", null, "Standard", PlanVisibility.Public, 1, false, price, price * 10,
+            "PKR", 0, graceDays, new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: staffLimit) }));
+        Assert.True(updated.IsSuccess);
+        var published = await _service.PublishAsync(planId, new PublishPlanRequest(_time.Now.UtcDateTime));
+        Assert.True(published.IsSuccess);
+        return published.Value!.PublishedVersionId!.Value;
     }
 
     private async Task AddFeaturesAsync()

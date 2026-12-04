@@ -298,6 +298,24 @@ public sealed partial class SubscriptionService
             renewalPrice = PriceFor(pending, renewalCycle);
             changedPlan = true;
         }
+        else
+        {
+            // Renewal terms (Project Owner's rule, D-042): with no plan change scheduled,
+            // the renewal invoice is priced from the plan's CURRENT terms — the newest
+            // published, already-effective version of the same plan — exactly as the
+            // lifecycle rollover prices it, never from the price snapshotted when the
+            // subscription started. (Both paths create the invoice under the same
+            // operation key, so whichever runs first fixes the amount; they must agree.)
+            // A custom agreement keeps its negotiated price. When the plan has no
+            // published effective version left, no renewal invoice is issued at stale
+            // terms — the lifecycle's renewal-blocked outcome, surfaced here as the same
+            // plan-unavailable failure the scheduled-change path above already returns.
+            var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct);
+            if (newest is null)
+                return Fail<InvoiceDto>("subscription.plan_unavailable", "The current plan is no longer available for renewal.", 409);
+            if (!await IsCustomAgreementAsync(subscription, ct))
+                renewalPrice = PriceFor(newest, renewalCycle);
+        }
         var periodEnd = AddCycle(periodStart, renewalCycle);
         var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
         var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct);
@@ -385,6 +403,43 @@ public sealed partial class SubscriptionService
             .Where(x => !_db.PlanVersions.Any(other => other.PlanId == x.PlanId && other.VersionNumber > x.VersionNumber
                 && other.Status == PlanStatus.Published && other.EffectiveAtUtc <= UtcNow))
             .FirstOrDefaultAsync(ct);
+
+    // The newest published, already-effective version of a plan — the plan's current terms
+    // for renewal (D-042). The candidate is picked by version number among the plan's
+    // published, effective versions and then passed through PublishedVersionAsync, so the
+    // determination itself is made by the one purchasability resolution (IND-03) rather
+    // than a second, divergent reading of the same rule. Returns null when the plan has no
+    // published effective version right now (plan deactivated or archived, every version
+    // unpublished, or the newest version not yet effective with no earlier one effective).
+    private async Task<SubscriptionPlanVersion?> NewestPublishedVersionAsync(Guid planId, CancellationToken ct)
+    {
+        var candidateId = await _db.PlanVersions
+            .Where(x => x.PlanId == planId && x.Status == PlanStatus.Published && x.EffectiveAtUtc <= UtcNow)
+            .OrderByDescending(x => x.VersionNumber)
+            .Select(x => (Guid?)x.Id)
+            .FirstOrDefaultAsync(ct);
+        return candidateId is { } id ? await PublishedVersionAsync(id, ct) : null;
+    }
+
+    // Whether the subscription's price is a negotiated custom agreement (platform Assign
+    // with an explicit AgreedPrice — the CustomSubscriptionAgreementRequest surface).
+    // TenantSubscription carries no marker flag for this and its PlanVersionId always
+    // references a real published version, so the subscription is distinguishable only
+    // through the agreement fields themselves: the stored AgreedPrice versus the catalogue
+    // price of the subscribed version for the row's billing cycle. Published versions are
+    // immutable (D-027), and every non-assignment write of AgreedPrice stores exactly
+    // PriceFor(subscribed version, cycle) — self-service purchase, plan change at renewal,
+    // settlement of a plan-change invoice, and the D-042 renewal re-snapshot — so a stored
+    // price that differs from the subscribed version's catalogue price can only have come
+    // from a negotiated assignment. The one case the data cannot express is an operator
+    // who negotiated a price exactly equal to the catalogue price: that row is
+    // indistinguishable from a catalogue subscription and follows the catalogue rule
+    // (recorded in D-042).
+    private async Task<bool> IsCustomAgreementAsync(TenantSubscription row, CancellationToken ct)
+    {
+        var current = await _db.PlanVersions.FirstOrDefaultAsync(x => x.Id == row.PlanVersionId, ct);
+        return current is not null && row.AgreedPrice != PriceFor(current, row.BillingCycle);
+    }
 
     // A business gets one plan-default trial, ever. Any earlier subscription that started a
     // trial — in any status, including Expired or Cancelled — suppresses later default trials

@@ -170,6 +170,27 @@ public sealed class ManualPayment
     public DateTime? VerifiedAtUtc { get; set; }
     public Guid? VerifiedBy { get; set; }
     public string? VerificationReason { get; set; }
+    // The tenant-visible reason recorded when a submission is rejected (D-037), so the
+    // tenant learns why and can correct the resubmission. VerificationReason above is
+    // the operator's review note for either outcome and is not tenant-facing; this one
+    // is set only on rejection and cleared if the payment is ever approved afterwards.
+    public string? RejectionReason { get; set; }
+}
+
+/// <summary>
+/// Platform-owned payment instructions: how tenants pay by each method (the account or
+/// wallet to send to). Global reference data like plans and features — no TenantId —
+/// maintained by the platform and read by every tenant (D-037).
+/// </summary>
+public sealed class PaymentInstruction
+{
+    public Guid Id { get; set; }
+    public string Method { get; set; } = null!;
+    public string AccountTitle { get; set; } = null!;
+    public string AccountNumber { get; set; } = null!;
+    public string? Instructions { get; set; }
+    public bool Active { get; set; }
+    public DateTime UpdatedAtUtc { get; set; }
 }
 
 public sealed class SubscriptionAuditLog

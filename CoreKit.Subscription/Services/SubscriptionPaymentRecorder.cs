@@ -63,7 +63,7 @@ internal sealed class SubscriptionPaymentRecorder
 
     private static ManualPaymentDto ToPaymentDto(ManualPayment row)
         => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
-            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source);
+            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason);
 
     // Cash received in person by a platform operator (D-029): the tenant chose the plan,
     // the operator takes the cash against that plan's open invoice and records it here —
@@ -104,7 +104,7 @@ internal sealed class SubscriptionPaymentRecorder
             // an accidental second recording for the same invoice into a conflict, never
             // a duplicate payment.
             IdempotencyKey = $"platform-cash-{invoice.Id:N}",
-            Amount = request.Amount, Currency = invoice.Currency, Method = "Cash",
+            Amount = request.Amount, Currency = invoice.Currency, Method = PaymentMethod.Cash.ToString(),
             // The system receipt reference for cash: it embeds the unique invoice number,
             // so the reference-uniqueness rule (SUB-04/D-027(c)) can never collide with a
             // payment for another invoice.

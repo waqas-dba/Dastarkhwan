@@ -24,11 +24,14 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly TimeProvider _time;
     private readonly ITenantIdLookup? _tenantLookup;
     private readonly ISubscriptionPermissionChecker? _permissions;
+    private readonly SubscriptionOptions _options;
 
     public SubscriptionService(SubscriptionDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
-        ITenantIdLookup? tenantLookup = null, ISubscriptionPermissionChecker? permissions = null)
+        ITenantIdLookup? tenantLookup = null, ISubscriptionPermissionChecker? permissions = null,
+        SubscriptionOptions? options = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
+        _options = options ?? new SubscriptionOptions();
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -240,6 +243,19 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
 
     private static string NormalizeCurrency(string? currency)
         => (currency ?? "").Trim().ToUpperInvariant();
+
+    // Parses a submitted payment method into the controlled vocabulary (D-037).
+    // Case-insensitive, but the input must BE the enum name in some casing — the
+    // round-trip comparison rejects the numeric spellings Enum.TryParse would
+    // otherwise accept ("1" parsing to JazzCash). Callers store the canonical
+    // parsed.ToString() so every row carries exactly one spelling per method.
+    private static bool TryParsePaymentMethod(string? method, out PaymentMethod parsed)
+    {
+        parsed = default;
+        if (string.IsNullOrWhiteSpace(method)) return false;
+        if (!Enum.TryParse<PaymentMethod>(method.Trim(), ignoreCase: true, out parsed)) return false;
+        return string.Equals(method.Trim(), parsed.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
 
     private static SubscriptionPage<T> Page<T>(IReadOnlyList<T> items, int page, int size, int total)
         => new(items, page, size, total);

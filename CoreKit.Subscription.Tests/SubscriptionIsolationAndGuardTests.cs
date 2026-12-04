@@ -135,7 +135,7 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         // The tenant submits the payment while its tenant context is resolved.
         _tenant.Id = tenantId;
         var submitted = await service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "Bank", "REF-VERIFY-1", _time.Now.UtcDateTime, 1000m, null, "verify-key-1"));
+            invoice.Id, "BankTransfer", "REF-VERIFY-1", _time.Now.UtcDateTime, 1000m, null, "verify-key-1"));
         Assert.True(submitted.IsSuccess);
         Assert.Equal(ManualPaymentStatus.PendingReview, submitted.Value!.Status);
 
@@ -178,7 +178,7 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         Assert.Equal("subscription.forbidden", requestDenied.Failure!.Code);
 
         var submitDenied = await denying.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            Guid.NewGuid(), "Bank", "REF-DENIED", _time.Now.UtcDateTime, 1000m, null, "denied-key"));
+            Guid.NewGuid(), "BankTransfer", "REF-DENIED", _time.Now.UtcDateTime, 1000m, null, "denied-key"));
         Assert.False(submitDenied.IsSuccess);
         Assert.Equal("subscription.forbidden", submitDenied.Failure!.Code);
 
@@ -196,6 +196,24 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         Assert.True(created.IsSuccess);
         var assigned = await allowing.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
         Assert.True(assigned.IsSuccess);
+    }
+
+    [Fact]
+    public async Task Payment_instruction_maintenance_is_denied_without_platform_permission()
+    {
+        // D-037: payment instructions are platform-maintained reference data. The
+        // upsert denies through the standard guard failure, and both list surfaces
+        // fail closed to empty for a caller without the permission — the tenant list
+        // included, since its guard is the tenant view permission.
+        var denying = Service(DenyAll);
+        var denied = await denying.UpsertPaymentInstructionAsync(new UpsertPaymentInstructionRequest(
+            "JazzCash", "Some Title", "0300-1", null));
+        Assert.False(denied.IsSuccess);
+        Assert.Equal("subscription.forbidden", denied.Failure!.Code);
+        Assert.Equal(403, denied.Failure.HttpStatus);
+
+        Assert.Empty(await denying.ListPaymentInstructionsAsync());
+        Assert.Empty(await denying.ListTenantPaymentInstructionsAsync());
     }
 
     [Fact]

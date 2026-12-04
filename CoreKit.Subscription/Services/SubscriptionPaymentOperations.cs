@@ -25,6 +25,17 @@ public sealed partial class SubscriptionService
         // so the operator path is unaffected.
         if (reference!.StartsWith("CASH-", StringComparison.OrdinalIgnoreCase))
             return Fail<ManualPaymentDto>("subscription.payment_reference_reserved", "Payment references starting with CASH- are reserved for operator-recorded cash payments; submit the reference from your own transfer instead.");
+        // Methods are a controlled vocabulary (D-037): a tenant pays by bank transfer,
+        // JazzCash or Easypaisa. Cash is operator-only — it enters through
+        // RecordCashPaymentAsync, never through a tenant submission — and anything
+        // outside the vocabulary is rejected rather than stored as free text, so the
+        // (method, reference) uniqueness rule and the operator queue always see one
+        // canonical spelling per method. (The reserved-prefix check above runs first
+        // on purpose: squatting the operator's reference namespace is the more
+        // specific violation and keeps its dedicated error.)
+        if (!TryParsePaymentMethod(method, out var paymentMethod) || paymentMethod == PaymentMethod.Cash)
+            return Fail<ManualPaymentDto>("subscription.payment_method_not_allowed", "Payments can be submitted by bank transfer, JazzCash or Easypaisa; cash is recorded by the platform operator.");
+        var canonicalMethod = paymentMethod.ToString();
         var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
         if (existing is not null)
         {
@@ -48,18 +59,21 @@ public sealed partial class SubscriptionService
         // by the UX_SUB_ManualPayments_Method_Reference unique index (D-031), which arbitrates
         // truly concurrent submissions; this application-level check exists so the common case
         // returns a clean 409 here instead of surfacing a raw constraint error at save time.
-        var methodKey = method!.ToUpperInvariant(); var referenceKey = reference!.ToUpperInvariant();
+        var methodKey = canonicalMethod.ToUpperInvariant(); var referenceKey = reference!.ToUpperInvariant();
         // Platform/system operation: cross-tenant by design (permission-guarded).
         // The SUB-04 rule is global — one reference pays for exactly one invoice across ALL
         // tenants (D-027(c)) — so this check must bypass the tenant query filter; filtered,
         // it would silently degrade to a per-tenant check.
+        // Rejected and Expired payments release their reference (D-037): neither blocks a
+        // corrected resubmission. Keep this pair in step with the predicate of the
+        // UX_SUB_ManualPayments_Method_Reference index, which arbitrates the same rule.
         if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected, ct))
+                && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, ct))
             return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
         var payment = new ManualPayment
         {
             Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id, IdempotencyKey = key!,
-            Amount = request.Amount, Currency = invoice.Currency, Method = method!, Reference = reference!,
+            Amount = request.Amount, Currency = invoice.Currency, Method = canonicalMethod, Reference = reference!,
             PaidAtUtc = request.PaidAtUtc.Kind == DateTimeKind.Utc ? request.PaidAtUtc : request.PaidAtUtc.ToUniversalTime(),
             Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
             Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
@@ -83,7 +97,7 @@ public sealed partial class SubscriptionService
             // above had seen the winning row.
             if (await _db.Payments.IgnoreQueryFilters().AnyAsync(
                     x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected, ct))
+                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, ct))
                 return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
             // (ii) The idempotency race: a truly concurrent retry of this very request won
             // the (TenantId, IdempotencyKey) index. Mirror the pre-insert idempotency
@@ -120,6 +134,10 @@ public sealed partial class SubscriptionService
         if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Payment invoice was not found.", 409);
         payment.Status = approve ? ManualPaymentStatus.Approved : ManualPaymentStatus.Rejected;
         payment.VerifiedAtUtc = UtcNow; payment.VerifiedBy = ActorId; payment.VerificationReason = CleanReason(request.Reason);
+        // The tenant-visible rejection reason (D-037): set from the operator's reason on
+        // rejection so the tenant can correct the resubmission; an approval clears it,
+        // so a payment that ends Approved never carries a stale rejection explanation.
+        payment.RejectionReason = approve ? null : CleanReason(request.Reason);
         payment.ConcurrencyStamp = Guid.NewGuid();
         if (approve)
         {
@@ -238,7 +256,7 @@ public sealed partial class SubscriptionService
                            join s in _db.Subscriptions.IgnoreQueryFilters().AsNoTracking() on i.SubscriptionId equals s.Id
                            orderby p.SubmittedAtUtc
                            select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
-                               p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot))
+                               p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot, p.RejectionReason))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
@@ -252,12 +270,12 @@ public sealed partial class SubscriptionService
         var query = _db.Payments.AsNoTracking().Where(x => x.TenantId == tenantId);
         var total = await query.CountAsync(ct);
         var items = await query.OrderByDescending(x => x.SubmittedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks, x.Source))
+            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks, x.Source, null, null, null, x.RejectionReason))
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
     }
 
     private static ManualPaymentDto ToPaymentDto(ManualPayment row)
         => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
-            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source);
+            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason);
 }

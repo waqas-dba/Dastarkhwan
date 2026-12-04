@@ -6,7 +6,13 @@ public enum PlanStatus { Draft, Published, Inactive, Archived }
 public enum PlanVisibility { Public, Private }
 public enum EntitlementType { Boolean, Numeric }
 public enum InvoiceStatus { Draft, Issued, Paid, Overdue, Void }
-public enum ManualPaymentStatus { PendingReview, Approved, Rejected }
+public enum ManualPaymentStatus { PendingReview, Approved, Rejected, Expired }
+/// <summary>The controlled vocabulary of payment methods (D-037). Tenants may submit
+/// BankTransfer, JazzCash and Easypaisa; Cash is operator-only — it is recorded by the
+/// platform admin through RecordCashPaymentAsync and can never be tenant-submitted.
+/// The canonical enum name is what gets stored on the payment row, so the (method,
+/// reference) uniqueness rule (D-031) always compares one spelling per method.</summary>
+public enum PaymentMethod { BankTransfer, JazzCash, Easypaisa, Cash }
 /// <summary>How a payment entered the system. Gateway is reserved for future automated
 /// provider confirmations; no gateway path exists yet (D-029).</summary>
 public enum PaymentSource { TenantSubmitted, PlatformRecorded, Gateway }
@@ -62,7 +68,15 @@ public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, Dat
 public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, string Currency, string Method,
     string Reference, DateTime PaidAtUtc, ManualPaymentStatus Status, DateTime SubmittedAtUtc, string? Remarks,
     PaymentSource Source = PaymentSource.TenantSubmitted,
-    Guid? TenantId = null, string? InvoiceNumber = null, string? PlanName = null);
+    Guid? TenantId = null, string? InvoiceNumber = null, string? PlanName = null,
+    string? RejectionReason = null);
+/// <summary>Platform-maintained instructions telling tenants how to pay by a given method
+/// (account title/number for a transfer, wallet number for JazzCash/Easypaisa). One row
+/// per method; Method carries the canonical PaymentMethod name (D-037).</summary>
+public sealed record PaymentInstructionDto(Guid Id, string Method, string AccountTitle, string AccountNumber,
+    string? Instructions, bool Active, DateTime UpdatedAtUtc);
+public sealed record UpsertPaymentInstructionRequest(string Method, string AccountTitle, string AccountNumber,
+    string? Instructions, bool Active = true);
 public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType Type, bool Configured,
     bool Unlimited, bool? BooleanValue, decimal? NumericValue);
 public sealed record SubscriptionPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
@@ -112,6 +126,8 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(UpsertPaymentInstructionRequest request, CancellationToken ct = default);
+    Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
 }
@@ -132,6 +148,7 @@ public interface ITenantSubscriptionService
     Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<IReadOnlyList<PaymentInstructionDto>> ListTenantPaymentInstructionsAsync(CancellationToken ct = default);
 }
 
 /// <summary>

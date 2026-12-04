@@ -26,6 +26,9 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/payments", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListTenantPaymentsAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/payment-instructions", async (ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTenantPaymentInstructionsAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
         group.MapPost("/plans", async (TenantPlanRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RequestPlanAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
@@ -113,6 +116,12 @@ public static class SubscriptionEndpointExtensions
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/{tenantId:guid}/payments/record-cash", async (Guid tenantId, RecordCashPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RecordCashPaymentAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/payment-instructions", async (ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListPaymentInstructionsAsync(ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPut("/payment-instructions", async (UpsertPaymentInstructionRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.UpsertPaymentInstructionAsync(request, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/audit", async (Guid? tenantId, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListAuditAsync(tenantId, page ?? 1, pageSize ?? 100, ct)))

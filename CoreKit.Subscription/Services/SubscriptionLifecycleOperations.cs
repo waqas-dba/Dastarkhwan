@@ -20,9 +20,25 @@ public sealed partial class SubscriptionService
         // Platform/system operation: cross-tenant by design (permission-guarded).
         var overdueInvoices = await _db.Invoices.IgnoreQueryFilters().Where(x => x.Status == InvoiceStatus.Issued && x.DueAtUtc <= now)
             .OrderBy(x => x.DueAtUtc).Take(limit).ToListAsync(ct);
-        if (due.Count == 0 && overdueInvoices.Count == 0) return 0;
+        // Pending-payment expiry (D-037): a submission the operator never reviewed within
+        // the configured window expires, freeing its invoice for a fresh submission and
+        // releasing its reference — an abandoned submission must not block the invoice
+        // forever. The sweep shares this method's batch and transaction so an expiry and
+        // the subscription rollover it unblocks commit or roll back together.
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var expiryCutoff = now.AddDays(-Math.Max(1, _options.PendingPaymentExpiryDays));
+        var expiredPayments = await _db.Payments.IgnoreQueryFilters().Where(x =>
+                x.Status == ManualPaymentStatus.PendingReview && x.SubmittedAtUtc <= expiryCutoff)
+            .OrderBy(x => x.SubmittedAtUtc).Take(limit).ToListAsync(ct);
+        if (due.Count == 0 && overdueInvoices.Count == 0 && expiredPayments.Count == 0) return 0;
 
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        foreach (var payment in expiredPayments)
+        {
+            payment.Status = ManualPaymentStatus.Expired; payment.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(payment.TenantId, "payment.expired", "payment", payment.Id,
+                "Pending payment was not verified within the review window.", ct);
+        }
         foreach (var invoice in overdueInvoices) invoice.Status = InvoiceStatus.Overdue;
         foreach (var row in due)
         {
@@ -90,6 +106,6 @@ public sealed partial class SubscriptionService
         }
         await _db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        return due.Count + overdueInvoices.Count;
+        return due.Count + overdueInvoices.Count + expiredPayments.Count;
     }
 }

@@ -1,0 +1,64 @@
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Subscription.Services;
+
+// Payment instructions live with the payment surface rather than plan operations
+// (D-037): they describe how money reaches the platform for a subscription — the
+// operator maintains one row per payment method, and tenants read the active rows
+// before submitting a payment. The entity is platform-owned global reference data
+// (no TenantId), so reads need no IgnoreQueryFilters; the service guards below are
+// what separate the platform's maintenance view from the tenant's active-only view.
+public sealed partial class SubscriptionService
+{
+    public async Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(
+        UpsertPaymentInstructionRequest request, CancellationToken ct = default)
+    {
+        if (await GuardPlatformAsync<PaymentInstructionDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        // Instructions exist per controlled method (D-037) — including Cash, whose
+        // instructions tell tenants where and how to pay the operator in person.
+        if (!TryParsePaymentMethod(request.Method, out var paymentMethod))
+            return Fail<PaymentInstructionDto>("subscription.payment_method_not_allowed", "Payment instructions can only be maintained for a known payment method (bank transfer, JazzCash, Easypaisa or cash).");
+        var accountTitle = request.AccountTitle?.Trim(); var accountNumber = request.AccountNumber?.Trim();
+        var instructions = string.IsNullOrWhiteSpace(request.Instructions) ? null
+            : request.Instructions.Trim()[..Math.Min(request.Instructions.Trim().Length, 2000)];
+        if (string.IsNullOrWhiteSpace(accountTitle) || accountTitle.Length > 160
+            || string.IsNullOrWhiteSpace(accountNumber) || accountNumber.Length > 64)
+            return Fail<PaymentInstructionDto>("subscription.validation", "An account title (up to 160 characters) and an account number (up to 64 characters) are required.");
+        var canonicalMethod = paymentMethod.ToString();
+        var row = await _db.PaymentInstructions.FirstOrDefaultAsync(x => x.Method == canonicalMethod, ct);
+        if (row is null)
+        {
+            row = new PaymentInstruction { Id = Guid.NewGuid(), Method = canonicalMethod };
+            _db.PaymentInstructions.Add(row);
+        }
+        row.AccountTitle = accountTitle; row.AccountNumber = accountNumber;
+        row.Instructions = instructions; row.Active = request.Active; row.UpdatedAtUtc = UtcNow;
+        await AddAuditAsync(null, "payment_instruction.upserted", "payment_instruction", row.Id, null, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<PaymentInstructionDto>.Success(ToInstructionDto(row));
+    }
+
+    public async Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default)
+    {
+        if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
+            return Array.Empty<PaymentInstructionDto>();
+        return await _db.PaymentInstructions.AsNoTracking().OrderBy(x => x.Method)
+            .Select(x => new PaymentInstructionDto(x.Id, x.Method, x.AccountTitle, x.AccountNumber, x.Instructions, x.Active, x.UpdatedAtUtc))
+            .ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<PaymentInstructionDto>> ListTenantPaymentInstructionsAsync(CancellationToken ct = default)
+    {
+        if (!await GuardTenantListAsync(SubscriptionPermissionNames.View, ct))
+            return Array.Empty<PaymentInstructionDto>();
+        // Tenants see only the methods the platform currently accepts payments through.
+        return await _db.PaymentInstructions.AsNoTracking().Where(x => x.Active).OrderBy(x => x.Method)
+            .Select(x => new PaymentInstructionDto(x.Id, x.Method, x.AccountTitle, x.AccountNumber, x.Instructions, x.Active, x.UpdatedAtUtc))
+            .ToListAsync(ct);
+    }
+
+    private static PaymentInstructionDto ToInstructionDto(PaymentInstruction row)
+        => new(row.Id, row.Method, row.AccountTitle, row.AccountNumber, row.Instructions, row.Active, row.UpdatedAtUtc);
+}

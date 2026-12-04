@@ -41,6 +41,7 @@ public sealed class SubscriptionDbContext : DbContext
     public DbSet<SubscriptionInvoice> Invoices => Set<SubscriptionInvoice>();
     public DbSet<SubscriptionInvoiceLine> InvoiceLines => Set<SubscriptionInvoiceLine>();
     public DbSet<ManualPayment> Payments => Set<ManualPayment>();
+    public DbSet<PaymentInstruction> PaymentInstructions => Set<PaymentInstruction>();
     public DbSet<SubscriptionAuditLog> AuditLogs => Set<SubscriptionAuditLog>();
 
     protected override void OnModelCreating(ModelBuilder b)
@@ -126,6 +127,7 @@ public sealed class SubscriptionDbContext : DbContext
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Method).HasMaxLength(40).IsRequired();
             e.Property(x => x.Reference).HasMaxLength(120).IsRequired(); e.Property(x => x.Remarks).HasMaxLength(1000);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20); e.Property(x => x.VerificationReason).HasMaxLength(500);
+            e.Property(x => x.RejectionReason).HasMaxLength(500);
             e.Property(x => x.Source).HasConversion<string>().HasMaxLength(20);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.Property(x => x.Amount).HasPrecision(18, 2); e.HasIndex(x => new { x.TenantId, x.IdempotencyKey }).IsUnique();
@@ -133,6 +135,17 @@ public sealed class SubscriptionDbContext : DbContext
                 .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Restrict);
             e.HasIndex(x => x.InvoiceId).IsUnique().HasFilter("\"Status\" = 'PendingReview'");
             e.HasIndex(x => new { x.Status, x.SubmittedAtUtc });
+        });
+        b.Entity<PaymentInstruction>(e =>
+        {
+            // Platform-owned global reference data (D-037): like SubscriptionPlan and
+            // SubscriptionFeature it carries no TenantId, so there is deliberately NO
+            // tenant query filter here — the platform maintains one row per payment
+            // method and every tenant reads the active rows to learn how to pay.
+            e.ToTable("SUB_PaymentInstructions"); e.HasKey(x => x.Id); e.Property(x => x.Method).HasMaxLength(40).IsRequired();
+            e.Property(x => x.AccountTitle).HasMaxLength(160).IsRequired(); e.Property(x => x.AccountNumber).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Instructions).HasMaxLength(2000);
+            e.HasIndex(x => x.Method).IsUnique();
         });
         b.Entity<SubscriptionAuditLog>(e =>
         {

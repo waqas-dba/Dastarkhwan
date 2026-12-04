@@ -14,6 +14,11 @@ public static class SubscriptionServiceCollectionExtensions
         if (string.IsNullOrWhiteSpace(connection))
             throw new InvalidOperationException("ConnectionStrings:Default is required for the Subscription module.");
         services.AddHttpContextAccessor();
+        // Bound once and registered as a singleton: SubscriptionService takes the plain
+        // options object (optional constructor parameter), so tests and other direct
+        // compositions keep the defaults without any configuration plumbing.
+        services.AddSingleton(configuration.GetSection(SubscriptionOptions.SectionName).Get<SubscriptionOptions>()
+            ?? new SubscriptionOptions());
         services.AddDbContext<SubscriptionDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(SubscriptionDbContext.MigrationsHistoryTable, SubscriptionDbContext.Schema)));
         services.AddSingleton<TimeProvider>(TimeProvider.System);

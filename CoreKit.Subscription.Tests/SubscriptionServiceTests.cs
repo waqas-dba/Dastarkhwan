@@ -139,6 +139,138 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Tenant_payment_method_is_controlled_and_stored_canonically()
+    {
+        // D-037: methods are a controlled vocabulary, not free text. An unknown method
+        // and Cash (operator-only — it enters through RecordCashPaymentAsync) are both
+        // rejected with the dedicated code, and an accepted method is stored under its
+        // canonical enum spelling whatever casing the tenant typed, so the (method,
+        // reference) uniqueness rule always compares one spelling per method.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("METHODS", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+
+        var unknown = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "Cheque", "REF-M1", _time.Now.UtcDateTime, 1000m, null, "method-key-1"));
+        Assert.False(unknown.IsSuccess);
+        Assert.Equal("subscription.payment_method_not_allowed", unknown.Failure!.Code);
+
+        var cash = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "Cash", "REF-M2", _time.Now.UtcDateTime, 1000m, null, "method-key-2"));
+        Assert.False(cash.IsSuccess);
+        Assert.Equal("subscription.payment_method_not_allowed", cash.Failure!.Code);
+
+        var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "jazzcash", "REF-M3", _time.Now.UtcDateTime, 1000m, null, "method-key-3"));
+        Assert.True(submitted.IsSuccess);
+        Assert.Equal("JazzCash", submitted.Value!.Method);
+        Assert.Equal("JazzCash", await _db.Payments.Select(x => x.Method).SingleAsync());
+    }
+
+    [Fact]
+    public async Task Rejected_payment_shows_the_rejection_reason_to_the_tenant()
+    {
+        // D-037: the operator's rejection reason is tenant-visible on the payment, so
+        // the tenant knows what to correct instead of resubmitting blind.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("REJECTWHY", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "REF-REJ", _time.Now.UtcDateTime, 1000m, null, "reject-key"));
+        Assert.True(submitted.IsSuccess);
+        Assert.Null(submitted.Value!.RejectionReason);
+
+        var rejected = await _service.VerifyPaymentAsync(submitted.Value.Id, approve: false,
+            new VerifyManualPaymentRequest("Reference does not match the bank statement."));
+        Assert.True(rejected.IsSuccess);
+        Assert.Equal(ManualPaymentStatus.Rejected, rejected.Value!.Status);
+        Assert.Equal("Reference does not match the bank statement.", rejected.Value.RejectionReason);
+
+        var mine = await _service.ListTenantPaymentsAsync(1, 10);
+        var item = Assert.Single(mine.Items);
+        Assert.Equal(ManualPaymentStatus.Rejected, item.Status);
+        Assert.Equal("Reference does not match the bank statement.", item.RejectionReason);
+    }
+
+    [Fact]
+    public async Task Pending_payment_expires_and_frees_the_invoice_and_its_reference()
+    {
+        // D-037: a PendingReview payment older than the review window (7 days by
+        // default) expires in the lifecycle sweep. Expiry frees the invoice for a fresh
+        // submission and releases the reference for reuse — the same release a
+        // rejection gives. (The database side of the release is the unique index's
+        // predicate, PostgreSQL-only and untestable in this SQLite harness.)
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("EXPIRE", trialDays: 0);
+        var tenantA = Guid.NewGuid();
+        _tenant.Id = tenantA;
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
+            "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-a"));
+        Assert.True(submitted.IsSuccess);
+
+        // Age the submission past the window by moving its stored timestamp; the
+        // clock itself stays put so no subscription rollover interferes.
+        var row = await _db.Payments.SingleAsync(x => x.Id == submitted.Value!.Id);
+        row.SubmittedAtUtc = _time.Now.AddDays(-8).UtcDateTime;
+        await _db.SaveChangesAsync();
+
+        await _service.ProcessDueAsync(50);
+        var after = await _service.ListTenantPaymentsAsync(1, 10);
+        Assert.Equal(ManualPaymentStatus.Expired, Assert.Single(after.Items).Status);
+        Assert.Contains(await _db.AuditLogs.IgnoreQueryFilters().ToListAsync(), x => x.Operation == "payment.expired");
+
+        // The invoice accepts a fresh submission now that the expired one no longer
+        // occupies its pending slot.
+        var fresh = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
+            "BankTransfer", "EXP-2", _time.Now.UtcDateTime, 1000m, null, "expiry-key-a2"));
+        Assert.True(fresh.IsSuccess);
+
+        // And the expired payment's reference is free for another tenant's invoice —
+        // before expiry this exact submission returns subscription.payment_reference_used.
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
+            "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-b"));
+        Assert.True(reused.IsSuccess);
+    }
+
+    [Fact]
+    public async Task Payment_instructions_are_maintained_by_the_platform_and_listed_for_tenants()
+    {
+        // D-037: the platform maintains one instruction row per payment method;
+        // tenants see only the active ones so they know where to send payment.
+        var upserted = await _service.UpsertPaymentInstructionAsync(new UpsertPaymentInstructionRequest(
+            "jazzcash", "Dastarkhwan (Pvt) Ltd", "0300-1234567", "Send to this wallet and submit the transaction id."));
+        Assert.True(upserted.IsSuccess);
+        Assert.Equal("JazzCash", upserted.Value!.Method);
+
+        var tenantView = await _service.ListTenantPaymentInstructionsAsync();
+        var visible = Assert.Single(tenantView);
+        Assert.Equal("0300-1234567", visible.AccountNumber);
+        Assert.True(visible.Active);
+
+        // Re-upserting the same method updates the one row; it never adds a second.
+        var updated = await _service.UpsertPaymentInstructionAsync(new UpsertPaymentInstructionRequest(
+            "JazzCash", "Dastarkhwan (Pvt) Ltd", "0300-7654321", null, Active: false));
+        Assert.True(updated.IsSuccess);
+        Assert.Equal(upserted.Value.Id, updated.Value!.Id);
+
+        // Deactivated instructions disappear for tenants but stay in the platform list.
+        Assert.Empty(await _service.ListTenantPaymentInstructionsAsync());
+        var platformView = await _service.ListPaymentInstructionsAsync();
+        var all = Assert.Single(platformView);
+        Assert.False(all.Active);
+        Assert.Equal("0300-7654321", all.AccountNumber);
+    }
+
+    [Fact]
     public async Task Tenant_specific_override_is_separate_and_effective()
     {
         await AddFeaturesAsync();

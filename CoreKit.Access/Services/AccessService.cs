@@ -159,6 +159,14 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         return await _assignments.ListUserIdsWithRoleAsync(scope, AccessValidation.NormalizeName(roleName), membershipGeneration, ct);
     }
 
+    public async Task<bool> UserHasRoleAsync(
+        AccessScope scope, Guid userId, string roleName, long? membershipGeneration, CancellationToken ct = default)
+    {
+        if (!scope.IsValid || userId == Guid.Empty || string.IsNullOrWhiteSpace(roleName))
+            return false;
+        return await _assignments.UserHasRoleAsync(scope, userId, AccessValidation.NormalizeName(roleName), membershipGeneration, ct);
+    }
+
     public async Task<IReadOnlyList<AccessRoleDto>> ListRolesAsync(AccessScope scope, CancellationToken ct = default)
     {
         if (!scope.IsValid)

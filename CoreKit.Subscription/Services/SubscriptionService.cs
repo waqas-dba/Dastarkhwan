@@ -17,6 +17,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
 {
     private const decimal MaxSubscriptionPrice = 9999999999999999.99m;
     private const decimal MaxEntitlementValue = 99999999999999.9999m;
+    private const int MaxEntitlementsPerPlanVersion = 100;
     private readonly SubscriptionDbContext _db;
     private readonly ICurrentTenant _tenant;
     private readonly IHttpContextAccessor _http;

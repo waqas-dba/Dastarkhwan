@@ -1,0 +1,196 @@
+using CoreKit.Access.Constants;
+using CoreKit.Access.Contracts;
+using CoreKit.Access.Endpoints;
+using CoreKit.Access.Extensions;
+using CoreKit.Access.Persistence;
+using CoreKit.Access.Rls;
+using CoreKit.Identity.Endpoints;
+using CoreKit.Identity.Extensions;
+using CoreKit.Identity.Outbox;
+using CoreKit.Identity.Persistence;
+using CoreKit.Identity.Seeding;
+using CoreKit.Identity.Services;
+using CoreKit.Subscription.Persistence;
+using CoreKit.Tenant.Extensions;
+using CoreKit.Tenant.Persistence;
+using Dastarkhwan.Integration;
+using Dastarkhwan.Integration.Endpoints;
+using Dastarkhwan.Web.Configuration;
+using Dastarkhwan.Web.Email;
+using Microsoft.AspNetCore.HttpOverrides;
+using System.Threading.RateLimiting;
+
+namespace Dastarkhwan.Web.Composition;
+
+/// <summary>
+/// Service-registration composition for the Web host (D-032). These methods are the
+/// Program.cs registration blocks, moved unchanged and in their original order:
+/// platform services, then the CoreKit modules, then rate limiting, then host
+/// infrastructure, then the product permission catalog. Registration order is
+/// load-bearing (for example AddTenant must precede AddDastarkhwanIntegration) —
+/// do not reorder the calls in Program.cs or inside these methods.
+/// </summary>
+public static class ServiceComposition
+{
+    /// <summary>CORS, HTTPS redirection, HSTS and forwarded-headers configuration.
+    /// Returns the configured CORS origins, which startup validation warns about later.</summary>
+    public static string[] AddWebPlatformServices(this WebApplicationBuilder builder)
+    {
+        var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
+        builder.Services.AddCors(options =>
+        {
+            options.AddPolicy("Default", policy =>
+            {
+                if (builder.Environment.IsDevelopment() && allowedOrigins.Length == 0)
+                {
+                    policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader();
+                }
+                else
+                {
+                    foreach (var origin in allowedOrigins)
+                        policy.WithOrigins(origin);
+                    policy.AllowAnyMethod().AllowAnyHeader();
+                }
+            });
+        });
+
+        builder.Services.AddHttpsRedirection(options =>
+        {
+            options.RedirectStatusCode = StatusCodes.Status307TemporaryRedirect;
+            options.HttpsPort = null;
+        });
+        builder.Services.AddHsts(options =>
+        {
+            options.MaxAge = TimeSpan.FromDays(90);
+            options.IncludeSubDomains = true;
+        });
+
+        var knownProxies = builder.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? Array.Empty<string>();
+        builder.Services.Configure<ForwardedHeadersOptions>(options =>
+        {
+            options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedHost;
+            foreach (var proxy in knownProxies)
+            {
+                if (System.Net.IPAddress.TryParse(proxy, out var address))
+                {
+                    options.KnownProxies.Add(address);
+                }
+                else if (System.Net.IPNetwork.TryParse(proxy, out var network))
+                {
+                    options.KnownIPNetworks.Add(network);
+                }
+            }
+        });
+
+        return allowedOrigins;
+    }
+
+    /// <summary>The CoreKit modules and the Integration composition, in dependency order.</summary>
+    public static WebApplicationBuilder AddCoreKitModules(this WebApplicationBuilder builder)
+    {
+        builder.Services.AddHttpClient();
+        builder.Services.AddIdentity(builder.Configuration);
+        builder.Services.AddIdentityRegistration(builder.Configuration);
+
+        builder.Services.AddProblemDetails();
+
+        builder.Services.AddIdentitySeeding(builder.Configuration);
+        builder.Services.AddHostedService<IdentityTokenRetentionService>();
+        builder.Services.AddIdentityOutboxRetention();
+        builder.Services.AddTenant(builder.Configuration);
+        builder.Services.AddAccess(builder.Configuration);
+
+        // FIX H1: Row-level security is now wired, but it only does anything when Access:Rls:Enabled is true
+        // (default false, so nothing changes until you decide to turn it on).
+        builder.Services.AddAccessRls(builder.Configuration, rls => rls
+            .On<IdentityDbContext>()
+            .On<TenantDbContext>()
+            .On<AccessDbContext>()
+            .On<SubscriptionDbContext>());
+
+        builder.Services.AddDastarkhwanIntegration(builder.Configuration);
+        builder.Services.AddDastarkhwanOnboarding();
+        return builder;
+    }
+
+    /// <summary>Tenant, Access and platform rate limiting.</summary>
+    public static WebApplicationBuilder AddRateLimiting(this WebApplicationBuilder builder)
+    {
+        builder.Services.AddTenantRateLimiting(builder.Configuration);
+        builder.Services.AddAccessRateLimiting();
+        builder.Services.AddRateLimiter(options =>
+        {
+            options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.AddPolicy("platform.auth", context => RateLimitPartition.GetFixedWindowLimiter(
+                $"platform-auth:{context.Connection.RemoteIpAddress?.ToString() ?? "unknown"}", _ => new FixedWindowRateLimiterOptions
+                { PermitLimit = 8, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+            options.AddPolicy("platform.write", context => RateLimitPartition.GetFixedWindowLimiter(
+                $"platform-write:{context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown"}", _ => new FixedWindowRateLimiterOptions
+                { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+        });
+        return builder;
+    }
+
+    /// <summary>Host-level infrastructure: proxy startup check and email delivery.</summary>
+    public static WebApplicationBuilder AddHostInfrastructure(this WebApplicationBuilder builder)
+    {
+        builder.Services.AddHostedService<ForwardedHeadersStartupCheck>();
+        builder.Services.AddEmailSender();
+
+        if (builder.Environment.IsDevelopment())
+        {
+            builder.Services.AddSingleton<DevEmailInbox>();
+        }
+
+        return builder;
+    }
+
+    /// <summary>
+    /// The product permission catalog and role templates the host contributes on top of the
+    /// modules' own permissions (future Orders/Kitchen/Billing permissions are registered
+    /// TenantOnly now so tenant owners can tailor roles ahead of those modules).
+    /// </summary>
+    public static IServiceCollection AddProductPermissions(this IServiceCollection services)
+    {
+        services.AddAccessPermissions(p =>
+        {
+            p.Add("sales.create", "Ring up a sale", AccessPermissionScope.TenantOnly);
+            p.Add("sales.refund", "Refund a sale", AccessPermissionScope.TenantOnly);
+            p.Add("products.view", "See products", AccessPermissionScope.Both, platformAdministratorGrant: true);
+            p.Add("products.manage", "Create and edit products", AccessPermissionScope.TenantOnly);
+            // Operational permissions for the future Orders/Kitchen/Billing modules. They are registered
+            // now (TenantOnly) so tenant owners can tailor roles ahead of those modules; no endpoint
+            // enforces them yet.
+            p.Add("orders.view", "See orders", AccessPermissionScope.TenantOnly);
+            p.Add("orders.create", "Create orders", AccessPermissionScope.TenantOnly);
+            p.Add("orders.update", "Change orders", AccessPermissionScope.TenantOnly);
+            p.Add("kitchen.view", "See the kitchen queue", AccessPermissionScope.TenantOnly);
+            p.Add("kitchen.update", "Update kitchen item status", AccessPermissionScope.TenantOnly);
+            p.Add("tables.view", "See tables", AccessPermissionScope.TenantOnly);
+            p.Add("tables.manage", "Create and edit tables", AccessPermissionScope.TenantOnly);
+            p.Add("billing.view", "See bills and invoices", AccessPermissionScope.TenantOnly);
+            p.Add("discounts.approve", "Approve discounts above the standard limit", AccessPermissionScope.TenantOnly);
+            p.Add("payments.confirm", "Confirm a payment was received", AccessPermissionScope.TenantOnly);
+            p.AddRoleTemplate(
+                "Manager", "Runs the shop day to day",
+                "sales.create", "sales.refund", "products.view", "products.manage",
+                "orders.view", "tables.manage", "discounts.approve",
+                "tenants.members.read", "tenants.settings.read",
+                AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
+            p.AddRoleTemplate("Cashier", "Rings up sales", "sales.create", "products.view", "billing.view", "payments.confirm");
+            p.AddRoleTemplate(
+                "Waiter", "Serves tables and takes orders",
+                "orders.view", "orders.create", "orders.update", "tables.view", "products.view");
+            p.AddRoleTemplate(
+                "Kitchen", "Works the kitchen queue",
+                "kitchen.view", "kitchen.update", "orders.view", "products.view");
+            p.AddRoleTemplate(
+                "Owner", "Tenant owner with full tenant management and business access",
+                "sales.create", "sales.refund", "products.view", "products.manage",
+                AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage,
+                AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage,
+                AccessPermissionNames.AuditRead);
+        });
+        return services;
+    }
+}

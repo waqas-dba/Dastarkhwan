@@ -86,8 +86,9 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantDeleted>, TenantDeletedToAccessCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToTenantCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToAccessCleanup>());
-        services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccessTokenClaimsContributor, TenantClaimsContributor>());
-        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITokenClaimsContributor, AccessTokenClaimsContributorAdapter>());
+        // Single token-claims contract (D-032): contributors implement Identity's
+        // ITokenClaimsContributor directly; the Access-side contract and its adapter are retired.
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITokenClaimsContributor, TenantClaimsContributor>());
 
         services.TryAddScoped<ITenantCurrentUser>(sp =>
             new TenantCurrentUserBridge(sp.GetRequiredService<IAccessCurrentUser>()));

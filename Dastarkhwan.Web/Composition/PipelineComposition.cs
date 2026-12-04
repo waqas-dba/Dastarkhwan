@@ -1,0 +1,250 @@
+using CoreKit.Access.Contracts;
+using CoreKit.Access.Endpoints;
+using CoreKit.Access.Persistence;
+using CoreKit.Access.Rls;
+using CoreKit.Identity.Constants;
+using CoreKit.Identity.Endpoints;
+using CoreKit.Identity.Persistence;
+using CoreKit.Subscription.Persistence;
+using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Endpoints;
+using CoreKit.Tenant.Extensions;
+using CoreKit.Tenant.Persistence;
+using Dastarkhwan.Integration.Endpoints;
+using Dastarkhwan.Web.Email;
+using Dastarkhwan.Web.ErrorHandling;
+using Dastarkhwan.Web.Middleware;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+using System.Net;
+
+namespace Dastarkhwan.Web.Composition;
+
+/// <summary>
+/// Request-pipeline and endpoint composition for the Web host (D-032): health endpoints,
+/// the middleware pipeline, the host-gated platform routes, the module endpoints and the
+/// Development-only endpoints. These are the Program.cs pipeline blocks, moved unchanged;
+/// middleware order and endpoint registration order are load-bearing — do not reorder.
+/// </summary>
+public static class PipelineComposition
+{
+    public static WebApplication MapHealthEndpoints(this WebApplication app)
+    {
+        app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+
+        // FIX (low): unauthenticated and previously made three sequential database round-trips on every call.
+        // The answer is cached briefly (5s when healthy, 1s when unhealthy) and all probes run concurrently,
+        // failing closed to 503 on any database or timeout error instead of throwing 500.
+        app.MapGet("/health/ready", async (
+            IMemoryCache cache,
+            IdentityDbContext identity,
+            TenantDbContext tenant,
+            AccessDbContext access,
+            SubscriptionDbContext subscription,
+            HttpContext httpContext) =>
+        {
+            var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted);
+                timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                try
+                {
+                    var results = await Task.WhenAll(
+                        identity.Database.CanConnectAsync(timeout.Token),
+                        tenant.Database.CanConnectAsync(timeout.Token),
+                        access.Database.CanConnectAsync(timeout.Token),
+                        subscription.Database.CanConnectAsync(timeout.Token));
+                    var ok = results.All(static r => r);
+                    entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
+                    return ok;
+                }
+                catch (OperationCanceledException) when (httpContext.RequestAborted.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(1);
+                    return false;
+                }
+            });
+
+            return reachable ? Results.Ok(new { status = "ready" }) : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        });
+
+        return app;
+    }
+
+    public static WebApplication UseCoreKitPipeline(this WebApplication app)
+    {
+        // Preserve the network peer before trusted forwarded headers replace it with the client address.
+        app.UseMiddleware<PlatformIngressCaptureMiddleware>();
+        app.UseForwardedHeaders();
+        app.UseHsts();
+        // Security headers on every response — applied before CORS to avoid header ordering issues.
+        app.UseSecurityHeaders();
+        app.UseMiddleware<PlatformIngressGuardMiddleware>();
+        // CORS must come BEFORE UseHttpsRedirection so OPTIONS preflights get CORS headers, not 307 redirects.
+        app.UseCors("Default");
+        app.UseHttpsRedirection();
+        app.UsePlatformExceptionHandler();
+        // Authenticate first, log platform traffic, then authorize each route. Rate limiting stays explicit below.
+        app.UseAuthentication();
+        app.Use(async (context, next) =>
+        {
+            if (!context.Request.Path.StartsWithSegments("/platform"))
+            {
+                await next();
+                return;
+            }
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var platformAuth = await context.AuthenticateAsync("PlatformBearer");
+            if (platformAuth.Succeeded && platformAuth.Principal is not null)
+                context.User = platformAuth.Principal;
+            try { await next(); }
+            finally
+            {
+                var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Platform.SecurityAudit");
+                var actor = context.User.FindFirst("sub")?.Value ?? "anonymous";
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                var sensitive = HttpMethods.IsPost(context.Request.Method) || HttpMethods.IsPut(context.Request.Method) ||
+                    HttpMethods.IsPatch(context.Request.Method) || HttpMethods.IsDelete(context.Request.Method);
+                if (sensitive || context.Response.StatusCode >= 400)
+                    logger.LogWarning("Platform request audit: actor={Actor} method={Method} path={Path} status={StatusCode} elapsedMs={ElapsedMs}",
+                        actor, context.Request.Method, context.Request.Path, context.Response.StatusCode, elapsed);
+                else
+                    logger.LogInformation("Platform request audit: actor={Actor} method={Method} path={Path} status={StatusCode} elapsedMs={ElapsedMs}",
+                        actor, context.Request.Method, context.Request.Path, context.Response.StatusCode, elapsed);
+            }
+        });
+        // FIX M1: throttle BEFORE tenant resolution so a flood of requests is turned away before any
+        // tenant or membership lookup runs; authentication has already populated the user/IP partitions.
+        app.UseRateLimiter();
+        app.UseAuthorization();
+        app.UseTenant();
+        // FIX H1: a no-op unless Access:Rls:Enabled is true. Must run after UseTenant so it sees the shop.
+        app.UseRls();
+
+        return app;
+    }
+
+    public static WebApplication MapPlatformRoutes(this WebApplication app)
+    {
+        // Platform host gating (decisions.md D-024): platform administration answers only on
+        // dedicated hosts. Configuration is deliberately flexible about HOW the hosts are named,
+        // but production stays fail-closed — no configured host, no platform routes:
+        //   Platform:Hosts  — array, e.g. ["admin.example.com", "admin.internal:8443"]
+        //   Platform:Host   — legacy single value; comma/semicolon-separated values also work
+        //                     (env: Platform__Host=admin.example.com or Platform__Hosts__0=...)
+        // Development convenience: with nothing configured, Development defaults to "localhost"
+        // (any port, so launchSettings 5000/5001 both work). A host value without a port matches
+        // any port; include a port to pin one. Production requests must also arrive through a configured
+        // trusted proxy that supplies a validated X-Forwarded-Host; the proxy must replace client values.
+        // Every platform route still requires the PlatformBearer scheme, a database permission check,
+        // and (for login) password + TOTP.
+        var platformHosts = ResolvePlatformHosts(app.Configuration, app.Environment);
+        if (platformHosts.Count == 0)
+        {
+            app.Logger.LogWarning(
+                "Platform routes are DISABLED: no platform host is configured. " +
+                "Set Platform__Host=<admin-host> (or Platform__Hosts__0=<admin-host>) for this deployment to enable /platform/*.");
+        }
+        else
+        {
+            app.Logger.LogInformation("Platform routes enabled on host(s): {PlatformHosts}", string.Join(", ", platformHosts));
+            var platform = app.MapGroup("/platform")
+                .WithTags("Platform")
+                .RequireHost(platformHosts.ToArray())
+                .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = "PlatformBearer" })
+                .RequireRateLimiting("platform.write");
+            platform.MapPlatformAccess("/access", "/platform/access");
+            platform.MapPlatformTenants("/tenants", "/platform/tenants");
+            platform.MapPlatformSubscriptions();
+            platform.MapGroup("/users").UsePlatformScope().MapPlatformIdentityUsers("", "/platform/users");
+            platform.MapPlatformAuth("/auth");
+        }
+
+        return app;
+    }
+
+    private static IReadOnlyList<string> ResolvePlatformHosts(IConfiguration configuration, IHostEnvironment environment)
+    {
+        var hosts = new List<string>();
+        void Add(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            foreach (var part in raw.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                if (!hosts.Contains(part, StringComparer.OrdinalIgnoreCase))
+                    hosts.Add(part);
+        }
+
+        foreach (var host in configuration.GetSection("Platform:Hosts").Get<string[]>() ?? Array.Empty<string>())
+            Add(host);
+        Add(configuration["Platform:Host"]);
+
+        if (hosts.Count == 0 && environment.IsDevelopment())
+            hosts.Add("localhost");
+        return hosts;
+    }
+
+    public static WebApplication MapApplicationEndpoints(this WebApplication app)
+    {
+        app.MapIdentity();
+        app.MapIdentityRegistration();
+        app.MapTenants();
+        app.MapSubscription();
+        app.MapOnboarding();
+        app.MapOnboardingBusiness();
+        app.MapAccess();
+
+        return app;
+    }
+
+    public static WebApplication MapDevelopmentEndpoints(this WebApplication app)
+    {
+        if (app.Environment.IsDevelopment())
+        {
+            app.MapGet("/", () => "Identity + Tenant + Access sample host is running.");
+            app.MapGet("/demo/public", () => "Anyone can read this.");
+            app.MapGet("/demo/needs-login", () => "You are signed in.")
+                .RequireAuthorization();
+            app.MapGet("/demo/needs-users-read", async (CoreKit.Access.Contracts.IPermissionChecker checker, CancellationToken ct) =>
+                    await checker.HasPlatformPermissionAsync(IdentityAccessPermissionNames.UsersRead, ct)
+                        ? Results.Ok("You hold the identity.users.read permission.")
+                        : Results.Forbid())
+                .RequireAuthorization();
+            app.MapGet("/demo/needs-tenant", (ICurrentTenant tenant) => $"You are acting inside tenant {tenant.RequiredId}.")
+                .RequireAuthorization()
+                .RequireTenant();
+            app.MapPost("/demo/sale", () => "Sale recorded.")
+                .RequireAuthorization()
+                .RequireTenant()
+                .RequireAccess("sales.create");
+            app.MapPost("/demo/refund", () => "Refund issued.")
+                .RequireAuthorization()
+                .RequireTenant()
+                .RequireAccess("sales.refund");
+        }
+
+        // Test-only endpoints that hand out account tokens: Development + explicit opt-in
+        // (Dev:EnableTokenEndpoints=true) + loopback callers only.
+        if (app.Environment.IsDevelopment() && app.Configuration.GetValue<bool>("Dev:EnableTokenEndpoints"))
+        {
+            var dev = app.MapGroup("/dev");
+            dev.AddEndpointFilter(async (ctx, next) =>
+            {
+                if (ctx.HttpContext.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip))
+                    return await next(ctx);
+                return Results.NotFound();
+            });
+            dev.MapGet("/verification-token", (string email, DevEmailInbox inbox) =>
+                inbox.Get(email) is { } token ? Results.Ok(new { token }) : Results.NotFound());
+            dev.MapGet("/password-reset-token", (string email, DevEmailInbox inbox) =>
+                inbox.GetReset(email) is { } token ? Results.Ok(new { token }) : Results.NotFound());
+        }
+
+        return app;
+    }
+}

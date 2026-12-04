@@ -217,6 +217,9 @@ internal sealed class FakePlatformAdministratorProvider : IPlatformAdministrator
 
     public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
         => Task.FromResult(AdminIds);
+
+    public Task<bool> IsPlatformAdministratorAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult(AdminIds.Contains(userId));
 }
 
 /// <summary>Minimal fake ISessionIssuer for tests: always succeeds, like the unguarded baseline.</summary>

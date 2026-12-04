@@ -60,7 +60,7 @@ public sealed class IntegrationRegistrationTests
         Assert.NotNull(tenantDeletedHandler);
 
         // Verify other integration services
-        var claimsContributor = scope.ServiceProvider.GetService<IAccessTokenClaimsContributor>();
+        var claimsContributor = scope.ServiceProvider.GetService<ITokenClaimsContributor>();
         Assert.NotNull(claimsContributor);
 
         var ownerUserValidator = scope.ServiceProvider.GetService<CoreKit.Tenant.Abstractions.IOwnerUserValidator>();
@@ -319,6 +319,9 @@ public sealed class IntegrationRegistrationTests
         public Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(AccessScope scope, string roleName, long? membershipGeneration, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<Guid>>(new List<Guid>());
 
+        public Task<bool> UserHasRoleAsync(AccessScope scope, Guid userId, string roleName, long? membershipGeneration, CancellationToken ct = default)
+            => Task.FromResult(false);
+
         public Task<IReadOnlyList<AccessRoleDto>> ListRolesAsync(AccessScope scope, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<AccessRoleDto>>(new List<AccessRoleDto>());
 
@@ -330,6 +333,9 @@ public sealed class IntegrationRegistrationTests
     {
         public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<Guid>>(new List<Guid>());
+
+        public Task<bool> IsPlatformAdministratorAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult(false);
     }
 
     private sealed class FakeUserStatusReader : IUserStatusReader

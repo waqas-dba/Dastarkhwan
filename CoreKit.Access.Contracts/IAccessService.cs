@@ -63,6 +63,12 @@ public interface IAccessService
     /// administration to find, for example, the active administrators of the platform.</summary>
     Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(AccessScope scope, string roleName, long? membershipGeneration, CancellationToken ct = default);
 
+    /// <summary>Whether one user holds a role by name in a scope (same membership-generation
+    /// rules as <see cref="ListUserIdsWithRoleAsync"/>). For callers that need a boolean for a
+    /// single user — for example the platform-administrator check on every token issue (D-031) —
+    /// instead of materializing the full holder list.</summary>
+    Task<bool> UserHasRoleAsync(AccessScope scope, Guid userId, string roleName, long? membershipGeneration, CancellationToken ct = default);
+
     /// <summary>All roles of a scope (read-only, unguarded). For callers that have already authorized their
     /// operation, for example Identity user management validating role ids and detecting the Administrator role.</summary>
     Task<IReadOnlyList<AccessRoleDto>> ListRolesAsync(AccessScope scope, CancellationToken ct = default);

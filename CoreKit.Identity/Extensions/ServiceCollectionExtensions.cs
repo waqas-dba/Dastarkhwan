@@ -376,6 +376,9 @@ internal sealed class EmptyPlatformAdministratorProvider : IPlatformAdministrato
 {
     public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
+
+    public Task<bool> IsPlatformAdministratorAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult(false);
 }
 
 internal sealed class AllowUserDeletionGuard : IUserDeletionGuard

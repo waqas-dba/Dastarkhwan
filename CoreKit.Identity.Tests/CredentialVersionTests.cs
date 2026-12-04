@@ -76,6 +76,9 @@ public sealed class CredentialVersionTests : IDisposable
     {
         public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
+
+        public Task<bool> IsPlatformAdministratorAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult(false);
     }
 
     private FakeCurrentUserService OwnerCurrentUser()

@@ -33,9 +33,10 @@ public sealed partial class SubscriptionService
         // One real-world payment (same method + reference) can pay for exactly one invoice, ever:
         // reusing a bank/Easypaisa/JazzCash reference across invoices or tenants is rejected (SUB-04).
         // The comparison is case-insensitive — a reference re-typed in different case is the same
-        // real-world payment (F-02); stored values keep their original casing. Known limitation
-        // (D-028): this remains an application-level check with no database unique index behind
-        // it, so two truly concurrent submissions of the same reference can still both pass.
+        // real-world payment (F-02); stored values keep their original casing. The check is backed
+        // by the UX_SUB_ManualPayments_Method_Reference unique index (D-031), which arbitrates
+        // truly concurrent submissions; this application-level check exists so the common case
+        // returns a clean 409 here instead of surfacing a raw constraint error at save time.
         var methodKey = method!.ToUpperInvariant(); var referenceKey = reference!.ToUpperInvariant();
         // Platform/system operation: cross-tenant by design (permission-guarded).
         // The SUB-04 rule is global — one reference pays for exactly one invoice across ALL
@@ -56,9 +57,20 @@ public sealed partial class SubscriptionService
         _db.Payments.Add(payment);
         await AddAuditAsync(tenantId, "payment.submitted", "payment", payment.Id, null, ct);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex)
         {
             _db.ChangeTracker.Clear();
+            // A PostgreSQL unique violation means a concurrent submission won one of the
+            // insert races (F-07/D-031): the per-invoice pending index, the idempotency
+            // index, or the (method, reference) index. Re-running the reference check
+            // distinguishes the last one — its loser gets the same payment_reference_used
+            // 409 as if the check above had seen the winning row — from the others, which
+            // keep the payment_pending 409. IsUniqueViolation is PostgreSQL-specific; on
+            // other providers (Sqlite in tests) this falls through to payment_pending.
+            if (IsUniqueViolation(ex) && await _db.Payments.IgnoreQueryFilters().AnyAsync(
+                    x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
+                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected, ct))
+                return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
             return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was submitted concurrently for this invoice.", 409);
         }
         return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));

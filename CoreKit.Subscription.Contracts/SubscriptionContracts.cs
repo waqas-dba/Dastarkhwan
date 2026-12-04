@@ -82,8 +82,15 @@ public sealed class SubscriptionResult<T>
         => new(default, new SubscriptionFailure(code, message, httpStatus));
 }
 
-/// <summary>Subscription application operations. Tenant-facing methods derive tenant identity from trusted context.</summary>
-public interface ISubscriptionService
+/// <summary>
+/// Platform-administration subscription operations (D-032): plan and feature management,
+/// assignment and lifecycle control of tenant agreements, payment verification and cash
+/// recording, and the platform listings and audit history. Callers are the platform
+/// endpoints, authorized against the platform scope.
+/// <see cref="ListPlansAsync"/> also serves the anonymous public catalog endpoint with
+/// <c>includePrivate: false</c> — the one deliberately dual-audience operation (D-030).
+/// </summary>
+public interface IPlatformSubscriptionService
 {
     Task<SubscriptionResult<PlanDto>> CreatePlanAsync(CreatePlanRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<PlanDto>> UpdateDraftAsync(Guid planId, UpdateDraftPlanRequest request, CancellationToken ct = default);
@@ -98,24 +105,43 @@ public interface ISubscriptionService
     Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId, IReadOnlyList<EntitlementInput> overrides,
         ChangeSubscriptionRequest request, CancellationToken ct = default);
-    Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default);
-    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default);
-    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default);
-    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> ReactivateAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendTrialAsync(Guid tenantId, int additionalDays, ChangeSubscriptionRequest request, CancellationToken ct = default);
-    Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default);
-    Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default);
-    Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default);
     Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default);
-    Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default);
-    Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Tenant-facing subscription operations (D-032). Tenant identity is derived from trusted
+/// context, never from the request: every method acts on the caller's own subscription,
+/// invoices and payments.
+/// </summary>
+public interface ITenantSubscriptionService
+{
+    Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default);
+    Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default);
+    Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default);
+    Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
+}
+
+/// <summary>
+/// The full subscription application surface: the union of
+/// <see cref="IPlatformSubscriptionService"/> and <see cref="ITenantSubscriptionService"/>
+/// (segregated in D-032). Retained so existing callers, registrations and tests keep
+/// working unchanged; new callers should depend on the narrow interface for their audience.
+/// </summary>
+public interface ISubscriptionService : IPlatformSubscriptionService, ITenantSubscriptionService
+{
 }
 
 /// <summary>The permission names Subscription operations are authorized against. They are the

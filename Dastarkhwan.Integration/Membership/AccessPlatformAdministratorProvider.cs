@@ -17,4 +17,10 @@ public sealed class AccessPlatformAdministratorProvider : IPlatformAdministrator
         var scope = AccessScope.ForPlatform(AccessScope.PlatformId);
         return _access.ListUserIdsWithRoleAsync(scope, "Administrator", null, ct);
     }
+
+    public Task<bool> IsPlatformAdministratorAsync(Guid userId, CancellationToken ct = default)
+    {
+        var scope = AccessScope.ForPlatform(AccessScope.PlatformId);
+        return _access.UserHasRoleAsync(scope, userId, "Administrator", null, ct);
+    }
 }

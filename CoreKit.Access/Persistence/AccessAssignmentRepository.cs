@@ -16,6 +16,12 @@ public interface IAccessAssignmentRepository
     Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(
         AccessScope scope, string normalizedRoleName, long? membershipGeneration, CancellationToken ct = default);
 
+    /// <summary>Read-only. Whether one user holds a role by normalized name in a scope. Same
+    /// membership-generation rules as <see cref="ListUserIdsWithRoleAsync"/>, as an existence
+    /// query for callers that need a boolean for a single user (D-031).</summary>
+    Task<bool> UserHasRoleAsync(
+        AccessScope scope, Guid userId, string normalizedRoleName, long? membershipGeneration, CancellationToken ct = default);
+
     Task<int> CountForRoleAsync(Guid roleId, CancellationToken ct = default);
 
     void Add(AccessAssignment assignment);
@@ -92,6 +98,30 @@ internal sealed class AccessAssignmentRepository : IAccessAssignmentRepository
         }
 
         return await query.Select(a => a.UserId).Distinct().ToListAsync(ct);
+    }
+
+    public async Task<bool> UserHasRoleAsync(
+        AccessScope scope, Guid userId, string normalizedRoleName, long? membershipGeneration, CancellationToken ct = default)
+    {
+        // The ListUserIdsWithRoleAsync query narrowed to one user and answered as an
+        // existence check, so the platform-generation rule (only assignments at a
+        // non-revoked member's current generation count) is identical.
+        var query = _db.Assignments.AsNoTracking()
+            .Where(a => a.ScopeType == scope.Type && a.ScopeId == scope.Id && a.UserId == userId)
+            .Where(a => _db.Roles.Any(r => r.Id == a.RoleId && r.NormalizedName == normalizedRoleName));
+
+        if (scope.Type == AccessScope.PlatformType)
+        {
+            query = query.Where(a => _db.PlatformMembers.Any(m =>
+                m.PlatformId == scope.Id && m.UserId == a.UserId && m.RevokedAt == null &&
+                m.MembershipGeneration == a.MembershipGeneration));
+        }
+        else if (membershipGeneration is { } generation)
+        {
+            query = query.Where(a => a.MembershipGeneration == generation);
+        }
+
+        return await query.AnyAsync(ct);
     }
 
     public void Add(AccessAssignment assignment) => _db.Assignments.Add(assignment);

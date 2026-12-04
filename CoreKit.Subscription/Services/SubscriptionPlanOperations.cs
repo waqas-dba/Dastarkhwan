@@ -215,16 +215,37 @@ public sealed partial class SubscriptionService
             Currency = NormalizeCurrency(currency), TrialDays = trialDays, GracePeriodDays = graceDays,
             Status = PlanStatus.Draft, CreatedAtUtc = UtcNow };
 
+    // Loads every ACTIVE feature referenced by the inputs in ONE query (D-031), keyed by
+    // normalized feature key. The validation loops below then run entirely in memory, in
+    // input order, checking key-required, duplicate, unknown/inactive and value in the
+    // same per-input sequence as the old per-entitlement queries — so the first error
+    // returned for any given input is unchanged; only the round trips are gone.
+    private async Task<Dictionary<string, SubscriptionFeature>> LoadActiveFeaturesAsync(
+        IReadOnlyList<EntitlementInput> inputs, CancellationToken ct)
+    {
+        var keys = inputs
+            .Where(x => x is not null && !string.IsNullOrWhiteSpace(x.FeatureKey))
+            .Select(x => x.FeatureKey.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (keys.Count == 0) return new Dictionary<string, SubscriptionFeature>(StringComparer.Ordinal);
+        var rows = await _db.Features.AsNoTracking().Where(x => keys.Contains(x.Key) && x.Active).ToListAsync(ct);
+        return rows.ToDictionary(x => x.Key, StringComparer.Ordinal);
+    }
+
     private async Task<string?> AddEntitlementsAsync(SubscriptionPlanVersion version, IReadOnlyList<EntitlementInput> inputs, CancellationToken ct)
     {
+        var list = inputs ?? Array.Empty<EntitlementInput>();
+        if (list.Count > MaxEntitlementsPerPlanVersion)
+            return $"A plan version cannot have more than {MaxEntitlementsPerPlanVersion} entitlements.";
+        var features = await LoadActiveFeaturesAsync(list, ct);
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var input in inputs ?? Array.Empty<EntitlementInput>())
+        foreach (var input in list)
         {
             if (input is null || string.IsNullOrWhiteSpace(input.FeatureKey)) return "Entitlement feature key is required.";
             var key = input.FeatureKey.Trim().ToLowerInvariant();
             if (!keys.Add(key)) return $"Duplicate entitlement '{key}'.";
-            var feature = await _db.Features.SingleOrDefaultAsync(x => x.Key == key && x.Active, ct);
-            if (feature is null) return $"Unknown or inactive feature '{key}'.";
+            if (!features.TryGetValue(key, out var feature)) return $"Unknown or inactive feature '{key}'.";
             var invalid = ValidateEntitlementValue(input, feature);
             if (invalid is not null) return invalid;
             version.Entitlements.Add(new PlanEntitlement { PlanVersionId = version.Id, FeatureKey = key,
@@ -236,14 +257,17 @@ public sealed partial class SubscriptionService
     private async Task<string?> ReplaceDraftEntitlementsAsync(SubscriptionPlanVersion version,
         IReadOnlyList<EntitlementInput> inputs, CancellationToken ct)
     {
+        var list = inputs ?? Array.Empty<EntitlementInput>();
+        if (list.Count > MaxEntitlementsPerPlanVersion)
+            return $"A plan version cannot have more than {MaxEntitlementsPerPlanVersion} entitlements.";
+        var features = await LoadActiveFeaturesAsync(list, ct);
         var desired = new Dictionary<string, EntitlementInput>(StringComparer.Ordinal);
-        foreach (var input in inputs ?? Array.Empty<EntitlementInput>())
+        foreach (var input in list)
         {
             if (input is null || string.IsNullOrWhiteSpace(input.FeatureKey)) return "Entitlement feature key is required.";
             var key = input.FeatureKey.Trim().ToLowerInvariant();
             if (!desired.TryAdd(key, input)) return $"Duplicate entitlement '{key}'.";
-            var feature = await _db.Features.SingleOrDefaultAsync(x => x.Key == key && x.Active, ct);
-            if (feature is null) return $"Unknown or inactive feature '{key}'.";
+            if (!features.TryGetValue(key, out var feature)) return $"Unknown or inactive feature '{key}'.";
             var invalid = ValidateEntitlementValue(input, feature);
             if (invalid is not null) return invalid;
         }

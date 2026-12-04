@@ -256,6 +256,9 @@ public sealed class RequireAccessFilterTests
         public Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(AccessScope scope, string roleName, long? membershipGeneration, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
 
+        public Task<bool> UserHasRoleAsync(AccessScope scope, Guid userId, string roleName, long? membershipGeneration, CancellationToken ct = default)
+            => throw new NotSupportedException();
+
         public Task<IReadOnlyList<AccessRoleDto>> ListRolesAsync(AccessScope scope, CancellationToken ct = default)
             => throw new NotSupportedException();
 

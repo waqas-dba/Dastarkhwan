@@ -243,6 +243,46 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Plan_creation_with_batched_entitlement_validation_succeeds_and_unknown_feature_still_fails()
+    {
+        await AddFeaturesAsync();
+        // Several valid entitlements, keys deliberately un-normalized (case/whitespace):
+        // the batched lookup (D-031) must resolve them exactly as the per-key queries did.
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest("BATCHED", "Batched",
+            null, "Standard", PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
+            new[]
+            {
+                new EntitlementInput(" Digital_Menu ", true),
+                new EntitlementInput("STAFF_LIMIT", NumericValue: 25)
+            }));
+        Assert.True(created.IsSuccess);
+        var entitlements = created.Value!.DraftVersion!.Entitlements;
+        Assert.Equal(2, entitlements.Count);
+        Assert.Contains(entitlements, x => x.FeatureKey == "digital_menu" && x.BooleanValue == true);
+        Assert.Contains(entitlements, x => x.FeatureKey == "staff_limit" && x.NumericValue == 25m);
+
+        // An unknown feature returns the same error as before the batching.
+        var unknown = await _service.CreatePlanAsync(new CreatePlanRequest("BATCHBAD", "Batched bad",
+            null, "Standard", PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
+            new[]
+            {
+                new EntitlementInput("digital_menu", true),
+                new EntitlementInput("no_such_feature", true)
+            }));
+        Assert.False(unknown.IsSuccess);
+        Assert.Equal("subscription.invalid_entitlement", unknown.Failure!.Code);
+        Assert.Equal("Unknown or inactive feature 'no_such_feature'.", unknown.Failure.Message);
+        Assert.False(await _db.Plans.AnyAsync(x => x.Code == "BATCHBAD"));
+
+        // The new per-version cap (D-031) rejects more than 100 entitlements up front.
+        var overCap = await _service.CreatePlanAsync(new CreatePlanRequest("OVERCAP", "Over cap",
+            null, "Standard", PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
+            Enumerable.Range(0, 101).Select(i => new EntitlementInput($"feature_{i}", true)).ToArray()));
+        Assert.False(overCap.IsSuccess);
+        Assert.Equal("A plan version cannot have more than 100 entitlements.", overCap.Failure!.Message);
+    }
+
+    [Fact]
     public async Task Superseded_plan_version_cannot_start_a_new_subscription()
     {
         await AddFeaturesAsync();

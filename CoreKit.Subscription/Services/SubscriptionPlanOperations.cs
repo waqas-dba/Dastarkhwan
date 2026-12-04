@@ -8,6 +8,7 @@ public sealed partial class SubscriptionService
 {
     public async Task<SubscriptionResult<PlanDto>> CreatePlanAsync(CreatePlanRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<PlanDto>("subscription.validation", "Plan details are required.");
         if (!Enum.IsDefined(request.Visibility)) return Fail<PlanDto>("subscription.validation", "Plan visibility is invalid.");
         var validation = ValidatePlanInput(request.Code, request.Name, request.Category, request.MonthlyPrice,
@@ -42,6 +43,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<PlanDto>> UpdateDraftAsync(Guid planId, UpdateDraftPlanRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<PlanDto>("subscription.validation", "Plan details are required.");
         if (!Enum.IsDefined(request.Visibility)) return Fail<PlanDto>("subscription.validation", "Plan visibility is invalid.");
         var validation = ValidatePlanInput("valid", request.Name, request.Category, request.MonthlyPrice,
@@ -72,6 +74,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<PlanDto>> CreateNextDraftAsync(Guid planId, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
@@ -91,6 +94,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<PlanDto>> PublishAsync(Guid planId, PublishPlanRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<PlanDto>("subscription.validation", "Publish details are required.");
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
@@ -110,12 +114,14 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<PlanDto>> SetPlanStatusAsync(Guid planId, PlanStatus status, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (!Enum.IsDefined(status)) return Fail<PlanDto>("subscription.validation", "Plan status is invalid.");
         if (status is PlanStatus.Draft or PlanStatus.Published)
             return Fail<PlanDto>("subscription.validation", "Use draft editing and publishing operations to change plan versions.");
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements).FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
-        if (status == PlanStatus.Archived && await _db.Subscriptions.AnyAsync(x => x.PlanId == planId
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        if (status == PlanStatus.Archived && await _db.Subscriptions.IgnoreQueryFilters().AnyAsync(x => x.PlanId == planId
                 && (x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Trialing
                     || x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.PastDue
                     || x.Status == SubscriptionStatus.Suspended), ct))
@@ -128,6 +134,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<FeatureDto>> CreateFeatureAsync(CreateFeatureRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<FeatureDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request?.Feature is not { } input)
             return Fail<FeatureDto>("subscription.validation", "Feature details are required.");
         if (!Enum.IsDefined(input.Type)) return Fail<FeatureDto>("subscription.validation", "Feature type is invalid.");
@@ -148,6 +155,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<FeatureDto>> SetFeatureActiveAsync(string key, bool active, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<FeatureDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (string.IsNullOrWhiteSpace(key)) return Fail<FeatureDto>("subscription.validation", "Feature key is required.");
         var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == key.Trim().ToLowerInvariant(), ct);
         if (row is null) return Fail<FeatureDto>("subscription.not_found", "Feature was not found.", 404);
@@ -161,6 +169,11 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default)
     {
+        // The public listing (includePrivate: false) is anonymous by design — the storefront
+        // catalog and onboarding read it. Only the platform listing of every plan, drafts
+        // included, is permission-guarded (D-030).
+        if (includePrivate && !await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
+            return Page(Array.Empty<PlanDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
         (page, pageSize) = NormalizePage(page, pageSize);
         var query = _db.Plans.AsNoTracking();
         if (!includePrivate)
@@ -175,6 +188,8 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default)
     {
+        if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
+            return Page(Array.Empty<FeatureDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
         (page, pageSize) = NormalizePage(page, pageSize);
         var query = _db.Features.AsNoTracking();
         var total = await query.CountAsync(ct);
@@ -182,6 +197,10 @@ public sealed partial class SubscriptionService
         return Page(rows.Select(ToFeatureDto).ToList(), page, pageSize, total);
     }
 
+    // Deliberately not service-guarded (D-030): plan-version metadata is global (no tenant
+    // data), the platform endpoint enforces platform.subscriptions.manage, and onboarding's
+    // trial auto-start selects the newest effective version through this read as part of its
+    // system composition. Every state-changing plan operation above is guarded.
     public async Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default)
     {
         var versions = await _db.PlanVersions.AsNoTracking().Where(x => x.PlanId == planId)

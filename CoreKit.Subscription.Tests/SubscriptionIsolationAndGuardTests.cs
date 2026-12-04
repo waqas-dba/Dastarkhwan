@@ -1,0 +1,213 @@
+using System.Security.Claims;
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Persistence;
+using CoreKit.Subscription.Services;
+using CoreKit.Tenant.Abstractions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace CoreKit.Subscription.Tests;
+
+/// <summary>
+/// D-030 coverage: the tenant query filters isolate tenants at the DbContext level and fail
+/// closed with no resolved tenant; deliberate platform/system paths still work through
+/// IgnoreQueryFilters; and the service-layer permission guard denies an actor who lacks the
+/// operation's permission (or when no checker is wired), while system composition proceeds.
+/// Same harness as SubscriptionServiceTests: Sqlite in-memory, TestTenant, TestTime.
+/// </summary>
+public sealed class SubscriptionIsolationAndGuardTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly SubscriptionDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
+    private readonly Guid _actor = Guid.NewGuid();
+
+    public SubscriptionIsolationAndGuardTests()
+    {
+        _connection.Open();
+        _db = new SubscriptionDbContext(new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db.Database.EnsureCreated();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+
+    // A service over the shared context/tenant with a chosen checker. withActor mirrors a
+    // request-driven call; the guard keys on the actor, so tests pick it deliberately.
+    private SubscriptionService Service(ISubscriptionPermissionChecker? checker, bool withActor = true)
+    {
+        var accessor = new HttpContextAccessor();
+        if (withActor)
+        {
+            accessor.HttpContext = new DefaultHttpContext();
+            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        }
+        return new SubscriptionService(_db, _tenant, accessor, _time, permissions: checker);
+    }
+
+    private static FakeSubscriptionPermissionChecker AllowAll => new(allowAll: true);
+    private static FakeSubscriptionPermissionChecker DenyAll => new();
+
+    private async Task<PlanDto> CreatePublishedPlanAsync(SubscriptionService service, string code, decimal monthlyPrice = 1000m)
+    {
+        Assert.True((await service.CreateFeatureAsync(new CreateFeatureRequest(
+            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        var created = await service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard",
+            PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
+            new[] { new EntitlementInput("digital_menu", true) }));
+        Assert.True(created.IsSuccess);
+        var published = await service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
+        Assert.True(published.IsSuccess);
+        return published.Value!;
+    }
+
+    [Fact]
+    public async Task Tenant_query_filter_hides_other_tenants_rows_and_fails_closed_without_a_tenant()
+    {
+        var platform = Service(AllowAll);
+        var plan = await CreatePublishedPlanAsync(platform, "ISO");
+        var versionId = plan.PublishedVersionId!.Value;
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+
+        var assignedA = await platform.AssignAsync(new AssignSubscriptionRequest(tenantA, versionId, BillingCycle.Monthly));
+        var assignedB = await platform.AssignAsync(new AssignSubscriptionRequest(tenantB, versionId, BillingCycle.Monthly));
+        Assert.True(assignedA.IsSuccess);
+        Assert.True(assignedB.IsSuccess);
+
+        // Acting as tenant A: direct context queries see A's rows only — B's subscription
+        // and invoice are invisible even when asked for by id.
+        _tenant.Id = tenantA;
+        var visibleSubscriptions = await _db.Subscriptions.ToListAsync();
+        Assert.Single(visibleSubscriptions);
+        Assert.Equal(tenantA, visibleSubscriptions[0].TenantId);
+        Assert.Null(await _db.Subscriptions.FirstOrDefaultAsync(x => x.Id == assignedB.Value!.Id));
+        Assert.NotNull(await _db.Subscriptions.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == assignedB.Value!.Id));
+        var visibleInvoices = await _db.Invoices.ToListAsync();
+        Assert.NotEmpty(visibleInvoices);
+        Assert.All(visibleInvoices, x => Assert.Equal(tenantA, x.TenantId));
+
+        // No resolved tenant: tenant-scoped sets return nothing at all (fail closed).
+        _tenant.Id = null;
+        Assert.Empty(await _db.Subscriptions.ToListAsync());
+        Assert.Empty(await _db.Invoices.ToListAsync());
+        Assert.Empty(await _db.Payments.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Platform_verify_payment_works_with_no_tenant_context()
+    {
+        var service = Service(AllowAll);
+        var plan = await CreatePublishedPlanAsync(service, "VERIFY");
+        var versionId = plan.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+
+        var assigned = await service.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
+        Assert.True(assigned.IsSuccess);
+        var invoices = await service.ListInvoicesAsync(tenantId, 1, 10);
+        var invoice = Assert.Single(invoices.Items);
+        Assert.Equal(InvoiceStatus.Issued, invoice.Status);
+
+        // The tenant submits the payment while its tenant context is resolved.
+        _tenant.Id = tenantId;
+        var submitted = await service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
+            invoice.Id, "Bank", "REF-VERIFY-1", _time.Now.UtcDateTime, 1000m, null, "verify-key-1"));
+        Assert.True(submitted.IsSuccess);
+        Assert.Equal(ManualPaymentStatus.PendingReview, submitted.Value!.Status);
+
+        // The platform operator verifies from the platform host: no tenant context at all.
+        // The IgnoreQueryFilters mapping in the verify/settlement path must still find the
+        // payment, its invoice and the subscription, and settle them.
+        _tenant.Id = null;
+        var verified = await service.VerifyPaymentAsync(submitted.Value!.Id, true, new VerifyManualPaymentRequest());
+        Assert.True(verified.IsSuccess);
+        Assert.Equal(ManualPaymentStatus.Approved, verified.Value!.Status);
+
+        var after = await service.ListInvoicesAsync(tenantId, 1, 10);
+        Assert.Equal(InvoiceStatus.Paid, Assert.Single(after.Items).Status);
+        var subscriptions = await service.ListSubscriptionsAsync(tenantId, null, 1, 10);
+        Assert.Equal(SubscriptionStatus.Active, Assert.Single(subscriptions.Items).Status);
+    }
+
+    [Fact]
+    public async Task Guard_denies_actor_without_permission_and_fails_closed_without_a_checker()
+    {
+        var setup = Service(AllowAll);
+        var plan = await CreatePublishedPlanAsync(setup, "GUARD");
+        var versionId = plan.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+
+        var denying = Service(DenyAll);
+        var createDenied = await denying.CreatePlanAsync(new CreatePlanRequest("DENIED", "Denied", null, "Standard",
+            PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
+        Assert.False(createDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", createDenied.Failure!.Code);
+        Assert.Equal(403, createDenied.Failure.HttpStatus);
+
+        var assignDenied = await denying.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
+        Assert.False(assignDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", assignDenied.Failure!.Code);
+
+        _tenant.Id = tenantId;
+        var requestDenied = await denying.RequestPlanAsync(new TenantPlanRequest(versionId, BillingCycle.Monthly, StartTrial: false));
+        Assert.False(requestDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", requestDenied.Failure!.Code);
+
+        var submitDenied = await denying.SubmitPaymentAsync(new SubmitManualPaymentRequest(
+            Guid.NewGuid(), "Bank", "REF-DENIED", _time.Now.UtcDateTime, 1000m, null, "denied-key"));
+        Assert.False(submitDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", submitDenied.Failure!.Code);
+
+        // Actor present but no checker wired: fail closed, never proceed.
+        var unwired = Service(null);
+        var unwiredDenied = await unwired.CreatePlanAsync(new CreatePlanRequest("UNWIRED", "Unwired", null, "Standard",
+            PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
+        Assert.False(unwiredDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", unwiredDenied.Failure!.Code);
+
+        // The same operations succeed with an allowing checker.
+        var allowing = Service(AllowAll);
+        var created = await allowing.CreatePlanAsync(new CreatePlanRequest("ALLOWED", "Allowed", null, "Standard",
+            PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
+        Assert.True(created.IsSuccess);
+        var assigned = await allowing.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
+        Assert.True(assigned.IsSuccess);
+    }
+
+    [Fact]
+    public async Task System_call_scope_lets_composition_assign_without_platform_permission()
+    {
+        var setup = Service(AllowAll);
+        var plan = await CreatePublishedPlanAsync(setup, "SYSCALL");
+        var versionId = plan.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+
+        // Onboarding's shape (D-026): an actor is ambient (the new business owner) and holds
+        // no platform permission, but the call is the platform's own provisioning. Inside a
+        // SubscriptionSystemCall scope the guard treats it as a system call; outside, the
+        // same call is denied (covered by the guard test above).
+        var denying = Service(DenyAll);
+        using (SubscriptionSystemCall.Begin())
+        {
+            var assigned = await denying.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
+            Assert.True(assigned.IsSuccess);
+        }
+    }
+
+    private sealed class TestTenant : ICurrentTenant
+    {
+        public Guid? Id { get; set; }
+        public bool IsResolved => Id.HasValue;
+        public Guid RequiredId => Id ?? throw new TenantNotResolvedException();
+        public IDisposable Change(Guid? tenantId) { var previous = Id; Id = tenantId; return new Restore(this, previous); }
+        private sealed class Restore(TestTenant tenant, Guid? previous) : IDisposable { public void Dispose() => tenant.Id = previous; }
+    }
+
+    private sealed class TestTime : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+}

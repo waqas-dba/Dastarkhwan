@@ -8,6 +8,7 @@ public sealed partial class SubscriptionService
 {
     public async Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default)
     {
+        if (await GuardTenantAsync<ManualPaymentDto>(SubscriptionPermissionNames.SubmitPayment, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<ManualPaymentDto>("tenant.required", "A resolved tenant is required.", 400);
         var method = request.Method?.Trim(); var reference = request.Reference?.Trim(); var key = request.IdempotencyKey?.Trim();
         if (string.IsNullOrWhiteSpace(method) || method.Length > 40 || string.IsNullOrWhiteSpace(reference) || reference.Length > 120
@@ -36,7 +37,11 @@ public sealed partial class SubscriptionService
         // (D-028): this remains an application-level check with no database unique index behind
         // it, so two truly concurrent submissions of the same reference can still both pass.
         var methodKey = method!.ToUpperInvariant(); var referenceKey = reference!.ToUpperInvariant();
-        if (await _db.Payments.AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // The SUB-04 rule is global — one reference pays for exactly one invoice across ALL
+        // tenants (D-027(c)) — so this check must bypass the tenant query filter; filtered,
+        // it would silently degrade to a per-tenant check.
+        if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
                 && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected, ct))
             return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
         var payment = new ManualPayment
@@ -62,12 +67,15 @@ public sealed partial class SubscriptionService
     public async Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve,
         VerifyManualPaymentRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<ManualPaymentDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
-        var payment = await _db.Payments.FirstOrDefaultAsync(x => x.Id == paymentId, ct);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var payment = await _db.Payments.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == paymentId, ct);
         if (payment is null) return Fail<ManualPaymentDto>("subscription.payment_not_found", "Payment was not found.", 404);
         if (payment.Status != ManualPaymentStatus.PendingReview)
             return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment has already been reviewed.", 409);
-        var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == payment.InvoiceId && x.TenantId == payment.TenantId, ct);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == payment.InvoiceId && x.TenantId == payment.TenantId, ct);
         if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Payment invoice was not found.", 409);
         payment.Status = approve ? ManualPaymentStatus.Approved : ManualPaymentStatus.Rejected;
         payment.VerifiedAtUtc = UtcNow; payment.VerifiedBy = ActorId; payment.VerificationReason = CleanReason(request.Reason);
@@ -96,10 +104,13 @@ public sealed partial class SubscriptionService
     // logic lives in SubscriptionPaymentRecorder — the payment-recording surface a future
     // CoreKit.Payments module would own; this delegation only injects the shared
     // settlement operation so recorded cash settles exactly like an approved submission.
-    public Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId,
+    public async Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId,
         RecordCashPaymentRequest request, CancellationToken ct = default)
-        => new SubscriptionPaymentRecorder(_db, _http, _time)
+    {
+        if (await GuardPlatformAsync<ManualPaymentDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        return await new SubscriptionPaymentRecorder(_db, _http, _time)
             .RecordCashPaymentAsync(tenantId, request, SettleApprovedPaymentAsync, ct);
+    }
 
     // The one settlement path for an approved payment, shared by operator verification of a
     // tenant-submitted payment and by an operator recording cash received in person (D-029);
@@ -116,7 +127,9 @@ public sealed partial class SubscriptionService
         invoice.Paid += payment.Amount;
         invoice.Status = invoice.Paid == invoice.Total ? InvoiceStatus.Paid : InvoiceStatus.Issued;
         invoice.ConcurrencyStamp = Guid.NewGuid();
-        var subscription = await _db.Subscriptions.FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // Settlement only runs from platform actions (verify / record-cash) on another tenant's data.
+        var subscription = await _db.Subscriptions.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
         if (subscription is null) return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
         if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
             return Fail<ManualPaymentDto>("subscription.payment_not_allowed", "A cancelled or suspended subscription cannot be activated by payment review.", 409);
@@ -170,14 +183,18 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
     {
+        if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
+            return Page(Array.Empty<ManualPaymentDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
         (page, pageSize) = NormalizePage(page, pageSize);
-        var query = _db.Payments.AsNoTracking().Where(x => x.Status == ManualPaymentStatus.PendingReview);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // The operator review queue spans every tenant, so all three sets bypass the filter.
+        var query = _db.Payments.IgnoreQueryFilters().AsNoTracking().Where(x => x.Status == ManualPaymentStatus.PendingReview);
         var total = await query.CountAsync(ct);
         // The review queue must identify whose payment it is (G-1): tenant id, invoice
         // number and the plan name snapshot travel with every pending payment.
         var items = await (from p in query
-                           join i in _db.Invoices.AsNoTracking() on p.InvoiceId equals i.Id
-                           join s in _db.Subscriptions.AsNoTracking() on i.SubscriptionId equals s.Id
+                           join i in _db.Invoices.IgnoreQueryFilters().AsNoTracking() on p.InvoiceId equals i.Id
+                           join s in _db.Subscriptions.IgnoreQueryFilters().AsNoTracking() on i.SubscriptionId equals s.Id
                            orderby p.SubmittedAtUtc
                            select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
                                p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot))
@@ -188,6 +205,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
     {
+        if (!await GuardTenantListAsync(SubscriptionPermissionNames.View, ct)) return Page(Array.Empty<ManualPaymentDto>(), 1, 20, 0);
         if (CurrentTenantId is not { } tenantId) return Page(Array.Empty<ManualPaymentDto>(), 1, 20, 0);
         (page, pageSize) = NormalizePage(page, pageSize);
         var query = _db.Payments.AsNoTracking().Where(x => x.TenantId == tenantId);

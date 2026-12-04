@@ -79,7 +79,8 @@ internal sealed class SubscriptionPaymentRecorder
         if (request.Amount <= 0m)
             return Fail<ManualPaymentDto>("subscription.validation", "A positive amount is required.");
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
-        var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
         if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
         var outstanding = invoice.Total - invoice.Paid;
         if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
@@ -88,11 +89,13 @@ internal sealed class SubscriptionPaymentRecorder
             return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; record the exact outstanding amount.");
         // A payment the tenant already submitted must be verified or rejected first —
         // recording cash must never silently bypass the review queue.
-        if (await _db.Payments.AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
             return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review; verify or reject it before recording cash.", 409);
         var note = string.IsNullOrWhiteSpace(request.Note) ? null
             : request.Note.Trim()[..Math.Min(request.Note.Trim().Length, 1000)];
-        var planName = await _db.Subscriptions.Where(x => x.Id == invoice.SubscriptionId)
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var planName = await _db.Subscriptions.IgnoreQueryFilters().Where(x => x.Id == invoice.SubscriptionId)
             .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
         var payment = new ManualPayment
         {

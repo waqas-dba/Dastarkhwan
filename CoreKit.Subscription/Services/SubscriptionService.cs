@@ -22,11 +22,12 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly IHttpContextAccessor _http;
     private readonly TimeProvider _time;
     private readonly ITenantIdLookup? _tenantLookup;
+    private readonly ISubscriptionPermissionChecker? _permissions;
 
     public SubscriptionService(SubscriptionDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
-        ITenantIdLookup? tenantLookup = null)
+        ITenantIdLookup? tenantLookup = null, ISubscriptionPermissionChecker? permissions = null)
     {
-        _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup;
+        _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -42,6 +43,70 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
 
     private SubscriptionResult<T> Fail<T>(string code, string message, int status = 400)
         => SubscriptionResult<T>.Fail(code, message, status);
+
+    // ---------------------------------------------------------------------------
+    // Service-layer authorization (D-030). The endpoints already require these exact
+    // permissions; the service re-checks them so the operations stay safe when reached
+    // through any other composition path (a future module, a background job, a test
+    // harness) instead of only through the HTTP endpoints.
+    //
+    // The rule:
+    //  - No authenticated actor (background lifecycle worker, seeder, direct system
+    //    composition), or an explicit SubscriptionSystemCall scope (onboarding's trial
+    //    auto-start, which runs inside the signup request but is the platform's own
+    //    provisioning): the caller is server code inside the trust boundary — proceed.
+    //  - An authenticated actor outside a system scope: the operation's permission MUST
+    //    be confirmed through ISubscriptionPermissionChecker. A missing checker fails
+    //    closed — an actor-driven call in a composition that never wired the checker
+    //    gets nothing.
+    //  - Platform operations answer against the platform scope; tenant writes use the
+    //    fresh (cache-bypassing) check; tenant reads use the standard check — the same
+    //    choices the Tenant module's services make.
+    // ---------------------------------------------------------------------------
+
+    private const string ForbiddenCode = "subscription.forbidden";
+    private const string ForbiddenMessage = "The current user does not have permission to perform this subscription operation.";
+
+    private bool GuardApplies => ActorId is not null && !SubscriptionSystemCall.IsActive;
+
+    /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
+    private async Task<SubscriptionResult<T>?> GuardPlatformAsync<T>(string permission, CancellationToken ct)
+    {
+        if (!GuardApplies) return null;
+        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        return await _permissions.HasPlatformPermissionAsync(permission, ct)
+            ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
+    private async Task<SubscriptionResult<T>?> GuardTenantAsync<T>(string permission, bool fresh, CancellationToken ct)
+    {
+        if (!GuardApplies) return null;
+        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        var allowed = fresh
+            ? await _permissions.HasFreshPermissionAsync(permission, ct)
+            : await _permissions.HasPermissionAsync(permission, ct);
+        return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    /// <summary>
+    /// The same guard for operations whose return type has no failure channel (paged
+    /// lists): a denied caller sees an empty result — fail closed, nothing leaks.
+    /// </summary>
+    private async Task<bool> GuardPlatformListAsync(string permission, CancellationToken ct)
+    {
+        if (!GuardApplies) return true;
+        if (_permissions is null) return false;
+        return await _permissions.HasPlatformPermissionAsync(permission, ct);
+    }
+
+    /// <summary>Tenant-scope counterpart of <see cref="GuardPlatformListAsync"/> for paged lists.</summary>
+    private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
+    {
+        if (!GuardApplies) return true;
+        if (_permissions is null) return false;
+        return await _permissions.HasPermissionAsync(permission, ct);
+    }
 
     // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
     // race against one of the module's unique indexes; any other database failure must
@@ -134,7 +199,11 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private async Task<SubscriptionInvoice> CreateInvoiceAsync(TenantSubscription subscription, string purpose,
         string operationKey, DateTime periodStart, DateTime periodEnd, decimal amount, CancellationToken ct)
     {
-        var existing = await _db.Invoices.Include(x => x.Lines).FirstOrDefaultAsync(x => x.OperationKey == operationKey, ct);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // The operation key is globally unique and embeds the owning subscription's id, so the
+        // idempotency lookup must find the invoice whichever path (tenant request, platform
+        // assignment, lifecycle worker) created it, independent of the ambient tenant.
+        var existing = await _db.Invoices.IgnoreQueryFilters().Include(x => x.Lines).FirstOrDefaultAsync(x => x.OperationKey == operationKey, ct);
         if (existing is not null) return existing;
         var invoice = new SubscriptionInvoice
         {

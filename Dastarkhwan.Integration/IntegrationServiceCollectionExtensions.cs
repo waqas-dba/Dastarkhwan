@@ -7,6 +7,7 @@ using CoreKit.Identity.Outbox;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Outbox;
+using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Services;
 using Microsoft.Extensions.Configuration;
 using Dastarkhwan.Integration.Authorization;
@@ -92,6 +93,8 @@ public static class IntegrationServiceCollectionExtensions
             new TenantCurrentUserBridge(sp.GetRequiredService<IAccessCurrentUser>()));
         services.TryAddScoped<ITenantPermissionChecker>(sp =>
             new TenantPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        services.TryAddScoped<ISubscriptionPermissionChecker>(sp =>
+            new SubscriptionPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
@@ -115,6 +118,23 @@ public static class IntegrationServiceCollectionExtensions
     {
         private readonly IPermissionChecker _inner;
         public TenantPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPermissionAsync(permission, ct);
+
+        public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasFreshPermissionAsync(permission, ct);
+
+        public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPlatformPermissionAsync(permission, ct);
+    }
+
+    // Same bridge shape as TenantPermissionCheckerBridge: Access's IPermissionChecker is the
+    // one authority; this adapter only gives the Subscription module its own port (D-030).
+    private sealed class SubscriptionPermissionCheckerBridge : ISubscriptionPermissionChecker
+    {
+        private readonly IPermissionChecker _inner;
+        public SubscriptionPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
 
         public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
             => _inner.HasPermissionAsync(permission, ct);

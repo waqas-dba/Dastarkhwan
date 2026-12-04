@@ -10,12 +10,15 @@ public sealed partial class SubscriptionService
     {
         var limit = Math.Clamp(batchSize, 1, 500);
         var now = UtcNow;
-        var due = await _db.Subscriptions.Where(x =>
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // The lifecycle worker runs with no tenant context and processes every tenant's due rows.
+        var due = await _db.Subscriptions.IgnoreQueryFilters().Where(x =>
                 ((x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.Trialing)
                     && x.CurrentPeriodEndsAtUtc != null && x.CurrentPeriodEndsAtUtc <= now)
                 || (x.Status == SubscriptionStatus.PastDue && x.GraceEndsAtUtc != null && x.GraceEndsAtUtc <= now))
             .OrderBy(x => x.CurrentPeriodEndsAtUtc).Take(limit).ToListAsync(ct);
-        var overdueInvoices = await _db.Invoices.Where(x => x.Status == InvoiceStatus.Issued && x.DueAtUtc <= now)
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var overdueInvoices = await _db.Invoices.IgnoreQueryFilters().Where(x => x.Status == InvoiceStatus.Issued && x.DueAtUtc <= now)
             .OrderBy(x => x.DueAtUtc).Take(limit).ToListAsync(ct);
         if (due.Count == 0 && overdueInvoices.Count == 0) return 0;
 

@@ -10,7 +10,11 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
     public async Task<EffectiveEntitlementDto> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
     {
         var key = featureKey.Trim().ToLowerInvariant();
-        var subscription = await db.Subscriptions.AsNoTracking()
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // This reader is called with an explicit tenant id by server-side consumers whose
+        // ambient tenant may differ or be absent; isolation is enforced by the caller's
+        // tenant context, and the explicit TenantId predicate below scopes the read.
+        var subscription = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Status != SubscriptionStatus.Cancelled && x.Status != SubscriptionStatus.Expired && x.Status != SubscriptionStatus.Suspended)
             .OrderByDescending(x => x.StartsAtUtc).FirstOrDefaultAsync(ct);
         if (subscription is null || !IsEntitled(subscription, time.GetUtcNow().UtcDateTime))
@@ -55,7 +59,8 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
     public async Task<SubscriptionStatus?> GetStatusAsync(Guid tenantId, CancellationToken ct = default)
     {
         var now = time.GetUtcNow().UtcDateTime;
-        var row = await db.Subscriptions.AsNoTracking().Where(x => x.TenantId == tenantId)
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var row = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking().Where(x => x.TenantId == tenantId)
             .OrderByDescending(x => x.StartsAtUtc).Select(x => new
             {
                 x.Status, x.StartsAtUtc, x.GraceEndsAtUtc, x.CurrentPeriodEndsAtUtc, x.TrialEndsAtUtc,

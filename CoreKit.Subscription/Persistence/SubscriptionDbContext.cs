@@ -1,14 +1,36 @@
 using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Contracts;
+using CoreKit.Tenant.Abstractions;
 using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Subscription.Persistence;
 
 /// <summary>Subscription owns every table in this context and persists it in the subscription schema.</summary>
-public sealed class SubscriptionDbContext(DbContextOptions<SubscriptionDbContext> options) : DbContext(options)
+public sealed class SubscriptionDbContext : DbContext
 {
     public const string Schema = "subscription";
     public const string MigrationsHistoryTable = "__SubscriptionMigrationsHistory";
+
+    private readonly ICurrentTenant? _currentTenant;
+
+    // The tenant is optional so design-time tooling and tests that never resolve a tenant keep
+    // constructing the context exactly as before; a missing tenant makes the tenant query
+    // filters below match nothing (fail closed), never everything.
+    public SubscriptionDbContext(DbContextOptions<SubscriptionDbContext> options, ICurrentTenant? currentTenant = null)
+        : base(options)
+    {
+        _currentTenant = currentTenant;
+    }
+
+    /// <summary>
+    /// Read by the tenant query filters on every query, so it follows the tenant of the moment.
+    /// Null when no tenant is resolved: tenant-scoped queries then return no rows (fail closed),
+    /// the same contract as CoreKit.Tenant's TenantAwareDbContext. Deliberate cross-tenant work
+    /// (platform administration, the lifecycle worker, onboarding) opts out per query with
+    /// IgnoreQueryFilters() and always names its tenant explicitly (D-030).
+    /// Public because the context is sealed and EF binds the filter to this property.
+    /// </summary>
+    public Guid? CurrentTenantId => _currentTenant?.Id;
 
     public DbSet<SubscriptionPlan> Plans => Set<SubscriptionPlan>();
     public DbSet<SubscriptionPlanVersion> PlanVersions => Set<SubscriptionPlanVersion>();
@@ -59,6 +81,7 @@ public sealed class SubscriptionDbContext(DbContextOptions<SubscriptionDbContext
         });
         b.Entity<TenantSubscription>(e =>
         {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("SUB_Subscriptions"); e.HasKey(x => x.Id); e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
             e.Property(x => x.BillingCycle).HasConversion<string>().HasMaxLength(16); e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.Property(x => x.PlanNameSnapshot).HasMaxLength(160).IsRequired(); e.Property(x => x.TermsReason).HasMaxLength(500);
@@ -79,6 +102,7 @@ public sealed class SubscriptionDbContext(DbContextOptions<SubscriptionDbContext
         });
         b.Entity<SubscriptionInvoice>(e =>
         {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("SUB_Invoices", t => t.HasCheckConstraint("CK_SUB_Invoices_Balance", "\"Total\" >= 0 AND \"Paid\" >= 0 AND \"Paid\" <= \"Total\"")); e.HasKey(x => x.Id); e.Property(x => x.Number).HasMaxLength(48).IsRequired();
             e.Property(x => x.OperationKey).HasMaxLength(160).IsRequired(); e.Property(x => x.Purpose).HasMaxLength(30).IsRequired();
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
@@ -97,6 +121,7 @@ public sealed class SubscriptionDbContext(DbContextOptions<SubscriptionDbContext
         });
         b.Entity<ManualPayment>(e =>
         {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("SUB_ManualPayments", t => t.HasCheckConstraint("CK_SUB_ManualPayments_Amount", "\"Amount\" > 0")); e.HasKey(x => x.Id); e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Method).HasMaxLength(40).IsRequired();
             e.Property(x => x.Reference).HasMaxLength(120).IsRequired(); e.Property(x => x.Remarks).HasMaxLength(1000);
@@ -111,6 +136,7 @@ public sealed class SubscriptionDbContext(DbContextOptions<SubscriptionDbContext
         });
         b.Entity<SubscriptionAuditLog>(e =>
         {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("SUB_AuditLogs"); e.HasKey(x => x.Id); e.Property(x => x.Operation).HasMaxLength(80).IsRequired();
             e.Property(x => x.EntityType).HasMaxLength(80).IsRequired(); e.Property(x => x.EntityId).HasMaxLength(80).IsRequired();
             e.Property(x => x.Reason).HasMaxLength(500); e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });

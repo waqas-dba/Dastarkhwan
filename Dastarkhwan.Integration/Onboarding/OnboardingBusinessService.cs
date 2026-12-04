@@ -1,6 +1,7 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Models;
@@ -171,6 +172,12 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
     {
         var subscriptions = _services.GetService<ISubscriptionService>();
         if (subscriptions is null) return (false, null);
+        // Trial auto-start is the platform's own provisioning (D-026), not a user-driven
+        // subscription operation — but it runs inside the signup request, so the new owner's
+        // actor is ambient. The system-call scope states that intent explicitly so the
+        // Subscription service-layer guard (D-030) treats these calls as a system caller
+        // instead of demanding platform.subscriptions.manage from a tenant user.
+        using var systemCall = SubscriptionSystemCall.Begin();
         try
         {
             var plans = await subscriptions.ListPlansAsync(includePrivate: false, page: 1, pageSize: 100, ct);

@@ -118,6 +118,48 @@ public interface ISubscriptionService
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
 }
 
+/// <summary>The permission names Subscription operations are authorized against. They are the
+/// same names the HTTP endpoints require; the service layer re-checks them (D-030) so a caller
+/// that bypasses the endpoint layer gets nothing for free.</summary>
+public static class SubscriptionPermissionNames
+{
+    /// <summary>Tenant scope: view the current subscription, invoices and payments.</summary>
+    public const string View = "subscription.view";
+    /// <summary>Tenant scope: request a plan, a plan change, a renewal or a cancellation.</summary>
+    public const string Manage = "subscription.manage";
+    /// <summary>Tenant scope: submit a manual payment for review.</summary>
+    public const string SubmitPayment = "subscription.payments.submit";
+    /// <summary>Platform scope: manage plans, features and tenant agreements; verify payments.</summary>
+    public const string PlatformManage = "platform.subscriptions.manage";
+    /// <summary>Platform scope: read the subscription audit history.</summary>
+    public const string PlatformAudit = "platform.subscriptions.audit";
+}
+
+/// <summary>
+/// Checks whether the current user holds a Subscription permission. Access is the authority
+/// for permissions, so the implementation is provided by Access through Integration — the
+/// Subscription module never references Access. Mirrors CoreKit.Tenant's
+/// ITenantPermissionChecker, including the fail-closed contract: no user, no checker answer
+/// or no permission all mean false.
+/// </summary>
+public interface ISubscriptionPermissionChecker
+{
+    Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default);
+
+    /// <summary>
+    /// Fresh permission check that bypasses the effective-access cache. Use for write
+    /// operations so a permission just revoked is not still honored through a remembered copy.
+    /// </summary>
+    Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default);
+
+    /// <summary>
+    /// Checks whether the current user has a platform-level permission. Always answered
+    /// against the fixed platform scope rather than the ambient request scope.
+    /// Fail closed: no user, or no permission, means false.
+    /// </summary>
+    Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default);
+}
+
 /// <summary>Server-side entitlement contract for consuming modules. Missing subscriptions and unknown keys deny access.</summary>
 public interface ISubscriptionEntitlementReader
 {

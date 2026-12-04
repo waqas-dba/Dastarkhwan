@@ -23,11 +23,16 @@ public sealed class SubscriptionServiceTests : IDisposable
     public SubscriptionServiceTests()
     {
         _connection.Open();
-        _db = new SubscriptionDbContext(new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection).Options);
+        // The context gets the same TestTenant the service uses, so the tenant query filters
+        // (D-030) follow the tenant each test sets — exactly as DI wires ICurrentTenant in the host.
+        _db = new SubscriptionDbContext(new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
         var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
         accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
-        _service = new SubscriptionService(_db, _tenant, accessor, _time);
+        // The harness actor is a fully privileged operator: since the service-layer guard
+        // (D-030), an actor-driven call without a checker fails closed, so the harness passes
+        // an allow-all checker. Denial behaviour is covered in SubscriptionIsolationAndGuardTests.
+        _service = new SubscriptionService(_db, _tenant, accessor, _time, permissions: new FakeSubscriptionPermissionChecker(allowAll: true));
         _entitlements = new SubscriptionEntitlementReader(_db, _time);
     }
 

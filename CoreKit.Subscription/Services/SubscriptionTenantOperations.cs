@@ -8,6 +8,7 @@ public sealed partial class SubscriptionService
 {
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Subscription assignment details are required.");
         if (request.TenantId == Guid.Empty) return Fail<SubscriptionSummaryDto>("subscription.validation", "Tenant id is required.");
         if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
@@ -17,13 +18,13 @@ public sealed partial class SubscriptionService
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "Plan version is not available for assignment.", 409);
         if (request.AgreedPrice is < 0m or > MaxSubscriptionPrice)
             return Fail<SubscriptionSummaryDto>("subscription.validation", "Agreed price is outside the supported currency range.");
-        if (await HasCurrentSubscriptionAsync(request.TenantId, ct)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
+        if (await HasCurrentSubscriptionAsync(request.TenantId, ct, crossTenant: true)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         var startsAt = request.StartsAtUtc?.ToUniversalTime() ?? UtcNow;
         var trialDays = request.TrialDays ?? version.TrialDays;
         if (trialDays is < 0 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial duration must be between 0 and 365 days.");
         // The plan's default trial is granted once per tenant (SUB-02). An explicit TrialDays from
         // a platform operator is a deliberate, audited exception and is honoured as given (D-027).
-        if (request.TrialDays is null && trialDays > 0 && await HasUsedTrialAsync(request.TenantId, ct)) trialDays = 0;
+        if (request.TrialDays is null && trialDays > 0 && await HasUsedTrialAsync(request.TenantId, ct, crossTenant: true)) trialDays = 0;
         var row = NewSubscription(request.TenantId, version, request.BillingCycle, startsAt,
             request.AgreedPrice ?? PriceFor(version, request.BillingCycle), trialDays, request.Reason);
         var overrideError = await ApplyOverridesAsync(row, request.Overrides ?? Array.Empty<EntitlementInput>(), ct);
@@ -45,8 +46,10 @@ public sealed partial class SubscriptionService
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId,
         IReadOnlyList<EntitlementInput> overrides, ChangeSubscriptionRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Override change details are required.");
-        var row = await CurrentSubscriptions().Include(x => x.Overrides)
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var row = await CurrentSubscriptions().IgnoreQueryFilters().Include(x => x.Overrides)
             .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
         var desired = overrides ?? Array.Empty<EntitlementInput>();
@@ -76,6 +79,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default)
     {
+        if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.View, fresh: false, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
         var row = await CurrentSubscriptions().AsNoTracking().Include(x => x.Overrides)
             .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
@@ -86,6 +90,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default)
     {
+        if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan selection is required.");
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
         if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
@@ -111,6 +116,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default)
     {
+        if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan change details are required.");
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
         if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
@@ -133,6 +139,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default)
     {
+        if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Cancellation details are required.");
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
         var row = await CurrentSubscriptions().FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
@@ -147,14 +154,21 @@ public sealed partial class SubscriptionService
     }
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
-        => await ChangeStatusAsync(tenantId, SubscriptionStatus.Suspended, request.Reason, ct);
+    {
+        if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        return await ChangeStatusAsync(tenantId, SubscriptionStatus.Suspended, request.Reason, ct);
+    }
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> ReactivateAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
-        => await ChangeStatusAsync(tenantId, SubscriptionStatus.Active, request.Reason, ct);
+    {
+        if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        return await ChangeStatusAsync(tenantId, SubscriptionStatus.Active, request.Reason, ct);
+    }
 
     private async Task<SubscriptionResult<SubscriptionSummaryDto>> ChangeStatusAsync(Guid tenantId, SubscriptionStatus status, string? reason, CancellationToken ct)
     {
-        var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var row = await CurrentSubscriptions().IgnoreQueryFilters().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
         var allowed = status == SubscriptionStatus.Suspended
             ? row.Status is SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Trialing
@@ -169,8 +183,10 @@ public sealed partial class SubscriptionService
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendTrialAsync(Guid tenantId, int additionalDays,
         ChangeSubscriptionRequest request, CancellationToken ct = default)
     {
+        if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (additionalDays is < 1 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial extension must be from 1 to 365 days.");
-        var row = await _db.Subscriptions.Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Status == SubscriptionStatus.Trialing, ct);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var row = await _db.Subscriptions.IgnoreQueryFilters().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Status == SubscriptionStatus.Trialing, ct);
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No active trial was found.", 404);
         row.TrialEndsAtUtc = (row.TrialEndsAtUtc ?? UtcNow).AddDays(additionalDays);
         row.CurrentPeriodEndsAtUtc = row.TrialEndsAtUtc; row.ConcurrencyStamp = Guid.NewGuid();
@@ -181,6 +197,7 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default)
     {
+        if (await GuardTenantAsync<InvoiceDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<InvoiceDto>("tenant.required", "A resolved tenant is required.", 400);
         var subscription = await _db.Subscriptions.OrderByDescending(x => x.StartsAtUtc)
             .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
@@ -220,12 +237,14 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default)
     {
+        if (!await GuardTenantListAsync(SubscriptionPermissionNames.View, ct)) return Page(Array.Empty<InvoiceDto>(), 1, 20, 0);
         if (CurrentTenantId is not { } tenantId) return Page(Array.Empty<InvoiceDto>(), 1, 20, 0);
         return await ListInvoicesCoreAsync(tenantId, page, pageSize, ct);
     }
 
     public async Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default)
     {
+        if (await GuardTenantAsync<InvoiceDto>(SubscriptionPermissionNames.View, fresh: false, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<InvoiceDto>("tenant.required", "A resolved tenant is required.", 400);
         var row = await _db.Invoices.AsNoTracking().Include(x => x.Lines)
             .FirstOrDefaultAsync(x => x.Id == invoiceId && x.TenantId == tenantId, ct);
@@ -233,13 +252,22 @@ public sealed partial class SubscriptionService
             : SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(row));
     }
 
-    public Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default)
-        => ListInvoicesCoreAsync(tenantId, page, pageSize, ct);
+    public async Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default)
+    {
+        if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
+            return Page(Array.Empty<InvoiceDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
+        return await ListInvoicesCoreAsync(tenantId, page, pageSize, ct, crossTenant: true);
+    }
 
-    private async Task<SubscriptionPage<InvoiceDto>> ListInvoicesCoreAsync(Guid tenantId, int page, int pageSize, CancellationToken ct)
+    private async Task<SubscriptionPage<InvoiceDto>> ListInvoicesCoreAsync(Guid tenantId, int page, int pageSize, CancellationToken ct,
+        bool crossTenant = false)
     {
         (page, pageSize) = NormalizePage(page, pageSize);
-        var query = _db.Invoices.AsNoTracking().Where(x => x.TenantId == tenantId);
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // Only the platform caller (ListInvoicesAsync, explicit tenant id) bypasses the tenant
+        // filter; the tenant-facing caller passes its own resolved tenant and stays filtered.
+        IQueryable<SubscriptionInvoice> source = crossTenant ? _db.Invoices.IgnoreQueryFilters() : _db.Invoices;
+        var query = source.AsNoTracking().Where(x => x.TenantId == tenantId);
         var total = await query.CountAsync(ct);
         var rows = await query.OrderByDescending(x => x.IssuedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
             .Include(x => x.Lines).ToListAsync(ct);
@@ -249,8 +277,11 @@ public sealed partial class SubscriptionService
     public async Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status,
         int page, int pageSize, CancellationToken ct = default)
     {
+        if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
+            return Page(Array.Empty<SubscriptionSummaryDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
         (page, pageSize) = NormalizePage(page, pageSize);
-        var query = _db.Subscriptions.AsNoTracking().Include(x => x.Overrides).AsQueryable();
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var query = _db.Subscriptions.IgnoreQueryFilters().AsNoTracking().Include(x => x.Overrides).AsQueryable();
         if (tenantId.HasValue) query = query.Where(x => x.TenantId == tenantId.Value);
         if (status.HasValue) query = query.Where(x => x.Status == status.Value);
         var total = await query.CountAsync(ct);
@@ -261,8 +292,11 @@ public sealed partial class SubscriptionService
 
     public async Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default)
     {
+        if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformAudit, ct))
+            return Page(Array.Empty<SubscriptionAuditDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
         (page, pageSize) = NormalizePage(page, pageSize);
-        var query = _db.AuditLogs.AsNoTracking().AsQueryable();
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var query = _db.AuditLogs.IgnoreQueryFilters().AsNoTracking().AsQueryable();
         if (tenantId.HasValue) query = query.Where(x => x.TenantId == tenantId.Value);
         var total = await query.CountAsync(ct);
         var items = await query.OrderByDescending(x => x.OccurredAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
@@ -286,11 +320,18 @@ public sealed partial class SubscriptionService
     // (SUB-02). The check uses the durable TrialStartedAtUtc marker, never TrialEndsAtUtc:
     // the latter is current state and is cleared when a trial converts to a paid period or
     // the lifecycle worker rolls the period over, which used to defeat this check (F-01).
-    private async Task<bool> HasUsedTrialAsync(Guid tenantId, CancellationToken ct)
-        => await _db.Subscriptions.AnyAsync(x => x.TenantId == tenantId && x.TrialStartedAtUtc != null, ct);
+    // Platform callers (AssignAsync) act on an explicit tenant id with no ambient tenant, so
+    // they bypass the tenant query filter; tenant callers (RequestPlanAsync) pass their own
+    // resolved tenant and stay inside it.
+    private async Task<bool> HasUsedTrialAsync(Guid tenantId, CancellationToken ct, bool crossTenant = false)
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        => await (crossTenant ? _db.Subscriptions.IgnoreQueryFilters() : _db.Subscriptions)
+            .AnyAsync(x => x.TenantId == tenantId && x.TrialStartedAtUtc != null, ct);
 
-    private async Task<bool> HasCurrentSubscriptionAsync(Guid tenantId, CancellationToken ct)
-        => await CurrentSubscriptions().AnyAsync(x => x.TenantId == tenantId, ct);
+    private async Task<bool> HasCurrentSubscriptionAsync(Guid tenantId, CancellationToken ct, bool crossTenant = false)
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        => await (crossTenant ? CurrentSubscriptions().IgnoreQueryFilters() : CurrentSubscriptions())
+            .AnyAsync(x => x.TenantId == tenantId, ct);
 
     private IQueryable<TenantSubscription> CurrentSubscriptions()
         => _db.Subscriptions.Where(x => x.Status == SubscriptionStatus.Pending

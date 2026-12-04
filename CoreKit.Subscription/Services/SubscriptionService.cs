@@ -112,9 +112,21 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
     // race against one of the module's unique indexes; any other database failure must
     // surface instead of being misreported as a conflict (F-07). Mirrors the unit-of-work
-    // constraint checks in Tenant and Access.
+    // constraint checks in Tenant and Access. The whole inner-exception chain is walked
+    // because EF Core may wrap the provider exception (D-036).
+    // Deliberately PostgreSQL-only: production runs on PostgreSQL, and this project must
+    // not take a Microsoft.Data.Sqlite reference just to recognise the test provider's
+    // exception type. The SQLite test harness never reaches the save-time race handling
+    // this guards — sequential duplicates are all rejected by the pre-insert checks — so
+    // under SQLite a constraint failure at save time is treated as an ordinary failure
+    // and surfaces rather than being mapped to a conflict (D-036).
     private static bool IsUniqueViolation(DbUpdateException exception)
-        => exception.InnerException is Npgsql.PostgresException { SqlState: "23505" };
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is Npgsql.PostgresException { SqlState: "23505" })
+                return true;
+        return false;
+    }
 
     private Guid? CurrentTenantId => _tenant.IsResolved ? _tenant.Id : null;
 

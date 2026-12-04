@@ -20,33 +20,37 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
         if (subscription is null || !IsEntitled(subscription, time.GetUtcNow().UtcDateTime))
             return new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null);
 
-        // One combined query for everything else (D-031): the feature's type plus the
-        // plan-entitlement and override values for this subscription, projected together
-        // so a feature check costs two round trips in total instead of four sequential
-        // ones. Semantics are unchanged: a missing/inactive feature yields the default
-        // DTO, an override wins over the plan entitlement, and neither configured yields
-        // the unconfigured DTO carrying the feature's type.
-        var row = await db.Features.AsNoTracking()
+        // Plain single-table lookups only (D-036). D-031 originally projected the feature,
+        // plan entitlement and override in ONE combined query via correlated FirstOrDefault()
+        // subqueries inside a Select; EF Core translates that shape with APPLY/LATERAL,
+        // which the SQLite provider cannot do — the executed suite at c62c274 failed six
+        // entitlement tests on exactly that translation, and provider-dependent SQL in a
+        // core read path is the wrong trade for saving two round trips. Each lookup below
+        // is a single-row indexed query on one table, translatable on every provider.
+        // The cost is four small round trips on a cold path (feature checks are not yet
+        // called per request); request-scoped memoization is the recorded future
+        // optimization if a hot caller appears. Semantics are unchanged: a missing or
+        // inactive feature yields the default DTO, an override wins over the plan
+        // entitlement, and neither configured yields the unconfigured DTO carrying the
+        // feature's type.
+        var featureType = await db.Features.AsNoTracking()
             .Where(x => x.Key == key && x.Active)
-            .Select(f => new
-            {
-                f.Type,
-                Plan = db.PlanEntitlements
-                    .Where(p => p.PlanVersionId == subscription.PlanVersionId && p.FeatureKey == key)
-                    .Select(p => new { p.Unlimited, p.BooleanValue, p.NumericValue })
-                    .FirstOrDefault(),
-                Over = db.Overrides
-                    .Where(o => o.SubscriptionId == subscription.Id && o.FeatureKey == key)
-                    .Select(o => new { o.Unlimited, o.BooleanValue, o.NumericValue })
-                    .FirstOrDefault()
-            })
+            .Select(x => (EntitlementType?)x.Type)
             .FirstOrDefaultAsync(ct);
-        if (row is null) return new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null);
-        if (row.Over is not null)
-            return new EffectiveEntitlementDto(key, row.Type, true, row.Over.Unlimited, row.Over.BooleanValue, row.Over.NumericValue);
-        if (row.Plan is not null)
-            return new EffectiveEntitlementDto(key, row.Type, true, row.Plan.Unlimited, row.Plan.BooleanValue, row.Plan.NumericValue);
-        return new EffectiveEntitlementDto(key, row.Type, false, false, null, null);
+        if (featureType is null) return new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null);
+        var plan = await db.PlanEntitlements.AsNoTracking()
+            .Where(p => p.PlanVersionId == subscription.PlanVersionId && p.FeatureKey == key)
+            .Select(p => new { p.Unlimited, p.BooleanValue, p.NumericValue })
+            .FirstOrDefaultAsync(ct);
+        var over = await db.Overrides.AsNoTracking()
+            .Where(o => o.SubscriptionId == subscription.Id && o.FeatureKey == key)
+            .Select(o => new { o.Unlimited, o.BooleanValue, o.NumericValue })
+            .FirstOrDefaultAsync(ct);
+        if (over is not null)
+            return new EffectiveEntitlementDto(key, featureType.Value, true, over.Unlimited, over.BooleanValue, over.NumericValue);
+        if (plan is not null)
+            return new EffectiveEntitlementDto(key, featureType.Value, true, plan.Unlimited, plan.BooleanValue, plan.NumericValue);
+        return new EffectiveEntitlementDto(key, featureType.Value, false, false, null, null);
     }
 
     public async Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default)

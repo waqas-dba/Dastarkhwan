@@ -71,17 +71,35 @@ public sealed partial class SubscriptionService
         catch (DbUpdateException ex)
         {
             _db.ChangeTracker.Clear();
-            // A PostgreSQL unique violation means a concurrent submission won one of the
-            // insert races (F-07/D-031): the per-invoice pending index, the idempotency
-            // index, or the (method, reference) index. Re-running the reference check
-            // distinguishes the last one — its loser gets the same payment_reference_used
-            // 409 as if the check above had seen the winning row — from the others, which
-            // keep the payment_pending 409. IsUniqueViolation is PostgreSQL-specific; on
-            // other providers (Sqlite in tests) this falls through to payment_pending.
-            if (IsUniqueViolation(ex) && await _db.Payments.IgnoreQueryFilters().AnyAsync(
+            // Only a unique-constraint violation proves a concurrent submission won one of
+            // the insert races this save can lose (F-07/D-031): the (method, reference)
+            // index, the idempotency index, or the per-invoice pending index. Any other
+            // database failure — a dropped connection, a non-constraint integrity error —
+            // is a server failure and must surface as one instead of being masked as an
+            // ordinary payment conflict (D-036).
+            if (!IsUniqueViolation(ex)) throw;
+            // (i) The (method, reference) race: re-running the SUB-04 check distinguishes
+            // its loser, who gets the same payment_reference_used 409 as if the check
+            // above had seen the winning row.
+            if (await _db.Payments.IgnoreQueryFilters().AnyAsync(
                     x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
                         && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected, ct))
                 return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
+            // (ii) The idempotency race: a truly concurrent retry of this very request won
+            // the (TenantId, IdempotencyKey) index. Mirror the pre-insert idempotency
+            // branch exactly — identical details replay the winning payment as a success,
+            // different details are the same idempotency_conflict a sequential retry gets
+            // (D-036; this also closes the DEV P3-2 inconsistency where the race loser
+            // previously fell through to payment_pending).
+            var raced = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
+            if (raced is not null)
+            {
+                if (raced.InvoiceId != request.InvoiceId || raced.Amount != request.Amount || raced.Reference != reference)
+                    return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
+                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(raced));
+            }
+            // (iii) What remains is the per-invoice pending index: another payment for
+            // this invoice reached PendingReview first.
             return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was submitted concurrently for this invoice.", 409);
         }
         return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));

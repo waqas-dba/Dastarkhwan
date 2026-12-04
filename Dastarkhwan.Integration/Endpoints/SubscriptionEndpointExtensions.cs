@@ -1,5 +1,7 @@
 using CoreKit.Access.Endpoints;
+using CoreKit.Identity.Contracts;
 using CoreKit.Subscription.Contracts;
+using CoreKit.Tenant.Abstractions;
 using Dastarkhwan.Integration.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -29,6 +31,15 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/payment-instructions", async (ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListTenantPaymentInstructionsAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/alerts", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTenantAlertsAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/alerts/unread-count", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetUnreadAlertCountAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapPost("/alerts/{alertId:guid}/read", async (Guid alertId, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.MarkAlertReadAsync(alertId, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view").RequireRateLimiting("tenant.write");
         group.MapPost("/plans", async (TenantPlanRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RequestPlanAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
@@ -111,8 +122,10 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/payments/pending", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListPendingPaymentsAsync(page ?? 1, pageSize ?? 50, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
-        group.MapGet("/payments/due", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
-            Results.Ok(await service.ListDuePaymentsAsync(page ?? 1, pageSize ?? 50, ct)))
+        group.MapGet("/payments/due", async (int? page, int? pageSize, ISubscriptionService service,
+                ITenantMembershipQuery membership, IUserContactReader contacts, CancellationToken ct) =>
+            Results.Ok(await DuePaymentShareEnricher.EnrichAsync(
+                await service.ListDuePaymentsAsync(page ?? 1, pageSize ?? 50, ct), membership, contacts, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/payments/{paymentId:guid}/verify", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.VerifyPaymentAsync(paymentId, true, request ?? new VerifyManualPaymentRequest(), ct)))

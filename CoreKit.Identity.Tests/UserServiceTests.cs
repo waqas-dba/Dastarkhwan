@@ -39,14 +39,14 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "newuser@example.com",
             Password = "NewUserPass123!",
-            Mobile = "+15551000010",
+            Mobile = "+923001000010",
             DisplayName = "New User",
             IsActive = true
         });
 
         var dto = ResultAssert.Ok(result);
         Assert.Equal("newuser@example.com", dto.Email);
-        Assert.Equal("+15551000010", dto.Mobile);
+        Assert.Equal("+923001000010", dto.Mobile);
         Assert.Equal("New User", dto.DisplayName);
         Assert.True(dto.IsActive);
     }
@@ -60,7 +60,7 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "OWNER@example.com",
             Password = "DupPass123!",
-            Mobile = "+15551000011",
+            Mobile = "+923001000011",
             DisplayName = "Duplicate"
         });
 
@@ -76,7 +76,7 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "not-an-email",
             Password = "BadEmailPass123!",
-            Mobile = "+15551000012"
+            Mobile = "+923001000012"
         });
 
         ResultAssert.Fails(result, IdentityErrorKind.Validation, "validation.failed");
@@ -91,7 +91,7 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "shortpw@example.com",
             Password = "short",
-            Mobile = "+15551000013"
+            Mobile = "+923001000013"
         });
 
         ResultAssert.Fails(result, IdentityErrorKind.Validation, "validation.failed");
@@ -106,7 +106,7 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "same@example.com",
             Password = "same@example.com",
-            Mobile = "+15551000014"
+            Mobile = "+923001000014"
         });
 
         ResultAssert.Fails(result, IdentityErrorKind.Validation, "validation.failed");
@@ -152,7 +152,7 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "dup-mobile@example.com",
             Password = "DupMobilePass123!",
-            Mobile = "+15551000002"
+            Mobile = "+923001000002"
         });
 
         ResultAssert.Fails(result, IdentityErrorKind.Conflict, "conflict");
@@ -169,8 +169,8 @@ public sealed class UserServiceTests : IDisposable
             Id = Guid.NewGuid(),
             Email = "repo-user-a@example.com",
             NormalizedEmail = IdentityNormalizer.NormalizeEmail("repo-user-a@example.com"),
-            Mobile = "+15551000077",
-            NormalizedMobile = "+15551000077",
+            Mobile = "+923001000077",
+            NormalizedMobile = "+923001000077",
             PasswordHash = _env.Hasher.Hash("Pass123!"),
             IsActive = true,
             CreatedAt = _env.Time.GetUtcNow().UtcDateTime
@@ -183,8 +183,8 @@ public sealed class UserServiceTests : IDisposable
             Id = Guid.NewGuid(),
             Email = "repo-user-b@example.com",
             NormalizedEmail = IdentityNormalizer.NormalizeEmail("repo-user-b@example.com"),
-            Mobile = "+15551000077",
-            NormalizedMobile = "+15551000077",
+            Mobile = "+923001000077",
+            NormalizedMobile = "+923001000077",
             PasswordHash = _env.Hasher.Hash("Pass123!"),
             IsActive = true,
             CreatedAt = _env.Time.GetUtcNow().UtcDateTime
@@ -204,8 +204,8 @@ public sealed class UserServiceTests : IDisposable
             Id = Guid.NewGuid(),
             Email = "repo-email-a@example.com",
             NormalizedEmail = IdentityNormalizer.NormalizeEmail("repo-email-a@example.com"),
-            Mobile = "+15551000080",
-            NormalizedMobile = "+15551000080",
+            Mobile = "+923001000080",
+            NormalizedMobile = "+923001000080",
             PasswordHash = _env.Hasher.Hash("Pass123!"),
             IsActive = true,
             CreatedAt = _env.Time.GetUtcNow().UtcDateTime
@@ -218,8 +218,8 @@ public sealed class UserServiceTests : IDisposable
             Id = Guid.NewGuid(),
             Email = "repo-email-a@example.com",
             NormalizedEmail = IdentityNormalizer.NormalizeEmail("repo-email-a@example.com"),
-            Mobile = "+15551000081",
-            NormalizedMobile = "+15551000081",
+            Mobile = "+923001000081",
+            NormalizedMobile = "+923001000081",
             PasswordHash = _env.Hasher.Hash("Pass123!"),
             IsActive = true,
             CreatedAt = _env.Time.GetUtcNow().UtcDateTime
@@ -267,11 +267,11 @@ public sealed class UserServiceTests : IDisposable
 
         var result = await _env.UserService.UpdateAsync(_env.StaffUserId, new UpdateUserRequest
         {
-            Mobile = "+15551000002"
+            Mobile = "+923001000002"
         });
 
         var dto = ResultAssert.Ok(result);
-        Assert.Equal("+15551000002", dto.Mobile);
+        Assert.Equal("+923001000002", dto.Mobile);
     }
 
     [Fact]
@@ -281,16 +281,18 @@ public sealed class UserServiceTests : IDisposable
 
         var result = await _env.UserService.UpdateAsync(_env.StaffUserId, new UpdateUserRequest
         {
-            Mobile = "+1 555 100 0002"
+            Mobile = "0300 1000002"
         });
 
+        // D-044: the stored mobile is the normalized E.164 form, whichever
+        // accepted spelling was typed.
         var dto = ResultAssert.Ok(result);
-        Assert.Equal("+1 555 100 0002", dto.Mobile);
+        Assert.Equal("+923001000002", dto.Mobile);
 
         using var db = _env.NewContext();
         var user = await db.Users.FindAsync(_env.StaffUserId);
         Assert.NotNull(user);
-        Assert.Equal("+15551000002", user.NormalizedMobile);
+        Assert.Equal("+923001000002", user.NormalizedMobile);
     }
 
     // ---- Get ----
@@ -421,17 +423,17 @@ public sealed class UserServiceTests : IDisposable
 
         var result = await _env.UserService.UpdateAsync(_env.StaffUserId, new UpdateUserRequest
         {
-            Mobile = "+15551000020"
+            Mobile = "+923001000020"
         });
 
         var dto = ResultAssert.Ok(result);
-        Assert.Equal("+15551000020", dto.Mobile);
+        Assert.Equal("+923001000020", dto.Mobile);
 
         using var db = _env.NewContext();
         var user = await db.Users.FindAsync(_env.StaffUserId);
         Assert.NotNull(user);
-        Assert.Equal("+15551000020", user.Mobile);
-        Assert.Equal("+15551000020", user.NormalizedMobile);
+        Assert.Equal("+923001000020", user.Mobile);
+        Assert.Equal("+923001000020", user.NormalizedMobile);
     }
 
     [Fact]
@@ -452,7 +454,7 @@ public sealed class UserServiceTests : IDisposable
 
         ResultAssert.Fails(await _env.UserService.UpdateAsync(_env.StaffUserId, new UpdateUserRequest
         {
-            Mobile = "+15551000001"
+            Mobile = "+923001000001"
         }), IdentityErrorKind.Conflict, "conflict");
     }
 
@@ -494,7 +496,7 @@ public sealed class UserServiceTests : IDisposable
         });
 
         var dto = ResultAssert.Ok(result);
-        Assert.Equal("+15551000002", dto.Mobile);
+        Assert.Equal("+923001000002", dto.Mobile);
     }
 
     [Fact]
@@ -529,7 +531,7 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "newuser@example.com",
             Password = "NewUserPass123!",
-            Mobile = "+15551000016"
+            Mobile = "+923001000016"
         }), IdentityErrorKind.Forbidden, "access.denied");
     }
 
@@ -564,7 +566,7 @@ public sealed class UserServiceTests : IDisposable
         {
             Email = "createonly@example.com",
             Password = "CreateOnlyPass123!",
-            Mobile = "+15551000017",
+            Mobile = "+923001000017",
             DisplayName = "Create Only"
         }));
 

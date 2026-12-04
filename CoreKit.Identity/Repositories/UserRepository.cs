@@ -18,6 +18,11 @@ public sealed class UserRepository : IUserRepository
             .AsNoTracking()
             .FirstOrDefaultAsync(u => u.NormalizedEmail == normalizedEmail, ct);
 
+    public Task<User?> FindByNormalizedMobileAsync(string normalizedMobile, CancellationToken ct = default)
+        => _db.Users
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.NormalizedMobile == normalizedMobile, ct);
+
     public Task<User?> FindForUpdateAsync(Guid id, CancellationToken ct = default)
         => _db.Users
             .FirstOrDefaultAsync(u => u.Id == id, ct);

@@ -77,7 +77,7 @@ public sealed class IdentitySeeder
             Id = Guid.NewGuid(),
             Email = email,
             NormalizedEmail = normalizedEmail,
-            Mobile = mobile,
+            Mobile = normalizedMobile,
             NormalizedMobile = normalizedMobile,
             PasswordHash = _hasher.Hash(password),
             DisplayName = _options.AdminDisplayName,

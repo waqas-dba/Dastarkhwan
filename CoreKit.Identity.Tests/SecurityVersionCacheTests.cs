@@ -110,6 +110,7 @@ public sealed class SecurityVersionCacheTests
             => Task.FromResult<User?>(id == user.Id ? user : null);
 
         public Task<User?> FindByNormalizedEmailAsync(string normalizedEmail, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<User?> FindByNormalizedMobileAsync(string normalizedMobile, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<User?> FindForUpdateAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<Guid?> FindUnconfirmedActiveIdByEmailAsync(string normalizedEmail, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> EmailExistsAsync(string normalizedEmail, Guid? excludingUserId = null, CancellationToken ct = default) => throw new NotSupportedException();

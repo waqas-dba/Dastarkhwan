@@ -1,0 +1,231 @@
+using System.Security.Claims;
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Persistence;
+using CoreKit.Subscription.Services;
+using CoreKit.Tenant.Abstractions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace CoreKit.Subscription.Tests;
+
+/// <summary>
+/// D-044: the tenant portal alert inbox. The lifecycle persists a TenantAlert row
+/// wherever it collects a D-043 alert — the payment-due row inside the lifecycle
+/// transaction, the grace-ending row against the already-committed episode — and
+/// dedupes on the audit entry OR the inbox row itself, so the inbox fills exactly
+/// once per episode even with no alert sender registered (the production state:
+/// no audit entries are ever written then). Tenants list and mark-read only their
+/// own alerts; a foreign alert id is a plain not-found.
+/// </summary>
+public sealed class SubscriptionAlertInboxTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly SubscriptionDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
+    private readonly SubscriptionService _service;
+    private readonly Guid _actor = Guid.NewGuid();
+
+    public SubscriptionAlertInboxTests()
+    {
+        _connection.Open();
+        _db = new SubscriptionDbContext(new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db.Database.EnsureCreated();
+        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
+        accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        // No alert sender: the inbox is the channel (D-044), so these tests also
+        // prove the inbox dedupe never depends on D-043 audit entries existing.
+        _service = new SubscriptionService(_db, _tenant, accessor, _time,
+            permissions: new FakeSubscriptionPermissionChecker(allowAll: true));
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+
+    [Fact]
+    public async Task Payment_due_inbox_row_persists_once_across_repeated_sweeps()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("INBOXDUE", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "inboxdue");
+
+        _time.Now = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero); // period end
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        var renewal = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Purpose == "Renewal");
+        var row = Assert.Single(await _db.TenantAlerts.IgnoreQueryFilters().ToListAsync());
+        Assert.Equal(tenantId, row.TenantId);
+        Assert.Equal(SubscriptionAlertKind.PaymentDue, row.Kind);
+        Assert.Equal(renewal.Id, row.InvoiceId);
+        Assert.Equal(renewal.Number, row.InvoiceNumber);
+        Assert.Equal(1000m, row.AmountDue);
+        Assert.Equal("PKR", row.Currency);
+        Assert.Equal(new DateTime(2027, 1, 5, 10, 0, 0, DateTimeKind.Utc), row.GraceEndsAtUtc);
+        Assert.Equal(3, row.DaysRemaining);
+        Assert.Null(row.ReadAtUtc);
+
+        // Later sweeps (still in grace, then inside the reminder window) never
+        // duplicate the payment-due row for the same invoice.
+        Assert.Equal(0, await _service.ProcessDueAsync(50));
+        _time.Now = new DateTimeOffset(2027, 1, 4, 10, 0, 0, TimeSpan.Zero);
+        Assert.Equal(0, await _service.ProcessDueAsync(50));
+        Assert.Single(await _db.TenantAlerts.IgnoreQueryFilters()
+            .Where(x => x.Kind == SubscriptionAlertKind.PaymentDue).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Grace_ending_inbox_row_persists_once_across_repeated_sweeps()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("INBOXGRACE", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "inboxgrace");
+
+        _time.Now = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero); // period end; grace to Jan 5
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        Assert.DoesNotContain(await _db.TenantAlerts.IgnoreQueryFilters().ToListAsync(),
+            x => x.Kind == SubscriptionAlertKind.GraceEnding);
+
+        _time.Now = new DateTimeOffset(2027, 1, 3, 10, 0, 0, TimeSpan.Zero); // exactly the 2-day lead remains
+        Assert.Equal(0, await _service.ProcessDueAsync(50));
+        var row = Assert.Single(await _db.TenantAlerts.IgnoreQueryFilters().ToListAsync(),
+            x => x.Kind == SubscriptionAlertKind.GraceEnding);
+        Assert.Equal(tenantId, row.TenantId);
+        Assert.Equal(new DateTime(2027, 1, 5, 10, 0, 0, DateTimeKind.Utc), row.GraceEndsAtUtc);
+        Assert.Equal(2, row.DaysRemaining);
+        Assert.NotNull(row.InvoiceId);
+
+        _time.Now = new DateTimeOffset(2027, 1, 4, 10, 0, 0, TimeSpan.Zero); // still in the window
+        Assert.Equal(0, await _service.ProcessDueAsync(50));
+        Assert.Single(await _db.TenantAlerts.IgnoreQueryFilters().ToListAsync(),
+            x => x.Kind == SubscriptionAlertKind.GraceEnding);
+    }
+
+    [Fact]
+    public async Task Tenant_lists_only_own_alerts_with_unread_count()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("INBOXLIST", trialDays: 0);
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantA, plan.Value!.PublishedVersionId!.Value, "inbox-a");
+        await ActivatePaidSubscriptionAsync(tenantB, plan.Value!.PublishedVersionId!.Value, "inbox-b");
+
+        _time.Now = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero); // both periods end
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        Assert.Equal(2, await _db.TenantAlerts.IgnoreQueryFilters().CountAsync());
+
+        _tenant.Id = tenantA;
+        var pageA = await _service.ListTenantAlertsAsync(1, 10);
+        var alertA = Assert.Single(pageA.Items);
+        Assert.Equal(1, pageA.TotalCount);
+        Assert.False(alertA.IsRead);
+        Assert.Equal(1, (await _service.GetUnreadAlertCountAsync()).Value);
+
+        _tenant.Id = tenantB;
+        var pageB = await _service.ListTenantAlertsAsync(1, 10);
+        var alertB = Assert.Single(pageB.Items);
+        Assert.NotEqual(alertA.Id, alertB.Id);
+        Assert.Equal(1, (await _service.GetUnreadAlertCountAsync()).Value);
+    }
+
+    [Fact]
+    public async Task Mark_read_works_and_is_idempotent()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("INBOXREAD", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "inboxread");
+
+        _time.Now = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        _tenant.Id = tenantId;
+        var alert = Assert.Single((await _service.ListTenantAlertsAsync(1, 10)).Items);
+        var marked = await _service.MarkAlertReadAsync(alert.Id);
+        Assert.True(marked.IsSuccess);
+        Assert.True(marked.Value!.IsRead);
+        Assert.NotNull(marked.Value.ReadAtUtc);
+        Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
+
+        var again = await _service.MarkAlertReadAsync(alert.Id);
+        Assert.True(again.IsSuccess);
+        Assert.Equal(marked.Value.ReadAtUtc, again.Value!.ReadAtUtc);
+    }
+
+    [Fact]
+    public async Task Mark_read_for_another_tenants_alert_is_not_found()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("INBOXFOREIGN", trialDays: 0);
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantA, plan.Value!.PublishedVersionId!.Value, "inbox-fa");
+        await ActivatePaidSubscriptionAsync(tenantB, plan.Value!.PublishedVersionId!.Value, "inbox-fb");
+
+        _time.Now = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        _tenant.Id = tenantA;
+        var foreignId = (await _db.TenantAlerts.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantB)).Id;
+        var result = await _service.MarkAlertReadAsync(foreignId);
+        Assert.False(result.IsSuccess);
+        Assert.Equal("subscription.alert_not_found", result.Failure!.Code);
+        Assert.Equal(404, result.Failure.HttpStatus);
+
+        // The other tenant's alert is untouched.
+        var foreign = await _db.TenantAlerts.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantB);
+        Assert.Null(foreign.ReadAtUtc);
+    }
+
+    private async Task PayInvoiceAsync(Guid invoiceId, decimal total, string key)
+    {
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceId,
+            "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, total, null, $"key-{key}"));
+        Assert.True(payment.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+    }
+
+    private async Task ActivatePaidSubscriptionAsync(Guid tenantId, Guid planVersionId, string key)
+    {
+        _tenant.Id = tenantId;
+        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        Assert.True(requested.IsSuccess);
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        await PayInvoiceAsync(invoice.Id, invoice.Total, key);
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(SubscriptionStatus.Active, current.Value!.Status);
+    }
+
+    private async Task AddFeaturesAsync()
+    {
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
+    }
+
+    private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, int trialDays, decimal monthlyPrice = 1000m)
+    {
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard", PlanVisibility.Public,
+            1, false, monthlyPrice, monthlyPrice * 10, "PKR", trialDays, 3,
+            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+        if (!created.IsSuccess) return created;
+        return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
+    }
+
+    private sealed class TestTenant : ICurrentTenant
+    {
+        public Guid? Id { get; set; }
+        public bool IsResolved => Id.HasValue;
+        public Guid RequiredId => Id ?? throw new TenantNotResolvedException();
+        public IDisposable Change(Guid? tenantId) { var previous = Id; Id = tenantId; return new Restore(this, previous); }
+        private sealed class Restore(TestTenant tenant, Guid? previous) : IDisposable { public void Dispose() => tenant.Id = previous; }
+    }
+
+    private sealed class TestTime : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+}

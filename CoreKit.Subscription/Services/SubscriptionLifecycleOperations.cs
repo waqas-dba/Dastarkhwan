@@ -116,7 +116,13 @@ public sealed partial class SubscriptionService
                     // RenewAsync) the alert references it; with no invoice there is nothing
                     // concrete to alert on, so no alert is queued.
                     var blockedInvoice = await LatestOpenInvoiceAsync(row.Id, ct);
-                    if (blockedInvoice is not null) pendingAlerts.Add(PaymentDueAlert(row, blockedInvoice, now));
+                    if (blockedInvoice is not null)
+                    {
+                        var pending = PaymentDueAlert(row, blockedInvoice, now);
+                        pendingAlerts.Add(pending);
+                        // Portal inbox copy (D-044), staged in this transaction.
+                        await StageTenantAlertAsync(pending, blockedInvoice.Id, ct);
+                    }
                     continue;
                 }
 
@@ -173,7 +179,13 @@ public sealed partial class SubscriptionService
                 // A free renewal settles straight back to Active above and never alerts,
                 // and neither does a renewal whose grace is zero (Expired on the spot).
                 if (row.Status == SubscriptionStatus.PastDue && invoice.Paid < invoice.Total)
-                    pendingAlerts.Add(PaymentDueAlert(row, invoice, now));
+                {
+                    var pending = PaymentDueAlert(row, invoice, now);
+                    pendingAlerts.Add(pending);
+                    // Portal inbox copy (D-044), staged in this transaction: it
+                    // commits or rolls back with the renewal that raised it.
+                    await StageTenantAlertAsync(pending, invoice.Id, ct);
+                }
                 await AddAuditAsync(row.TenantId, changedPlan ? "subscription.plan_changed" : "subscription.renewal_invoice_issued",
                     "subscription", row.Id, versionMoveNote, ct);
             }
@@ -187,12 +199,18 @@ public sealed partial class SubscriptionService
             // invoices all settled out of band has nothing to alert on.
             var invoice = await LatestOpenInvoiceAsync(row.Id, ct);
             if (invoice is null) continue;
-            pendingAlerts.Add(new PendingAlert(
+            var pending = new PendingAlert(
                 new SubscriptionAlert(row.TenantId, SubscriptionAlertKind.GraceEnding, row.PlanNameSnapshot,
                     invoice.Number, invoice.Total - invoice.Paid, invoice.Currency,
                     invoice.PeriodStartUtc, invoice.PeriodEndUtc, row.GraceEndsAtUtc!.Value,
                     DaysRemaining(row.GraceEndsAtUtc!.Value, now)),
-                GraceEndingAlertOperation, "subscription", $"{row.Id:N}:{row.GraceEndsAtUtc!.Value.Ticks}"));
+                GraceEndingAlertOperation, "subscription", $"{row.Id:N}:{row.GraceEndsAtUtc!.Value.Ticks}");
+            pendingAlerts.Add(pending);
+            // Portal inbox copy (D-044). The episode this alert counts down to is
+            // already committed state (an earlier sweep put the row in grace), so
+            // the inbox row saves on its own here, after the lifecycle transaction.
+            if (await StageTenantAlertAsync(pending, invoice.Id, ct))
+                await _db.SaveChangesAsync(ct);
         }
         // Alerts fire only after the lifecycle transaction has committed (D-043):
         // billing never waits on — and never fails because of — an email.
@@ -218,6 +236,45 @@ public sealed partial class SubscriptionService
             .Where(x => x.SubscriptionId == subscriptionId
                 && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue) && x.Paid < x.Total)
             .OrderByDescending(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
+    }
+
+    /// <summary>
+    /// Stages the tenant-portal copy of a collected alert (D-044) and reports
+    /// whether a row was staged, so the post-commit grace-ending path can save
+    /// its own row (the in-transaction payment-due paths ride the lifecycle
+    /// save). Dedupe mirrors the D-043 dispatch: the alert counts as already
+    /// raised when its alert-sent audit entry exists for the key, OR when an
+    /// inbox row already exists for the same alert identity — the invoice for a
+    /// payment-due alert; the invoice and the grace end it counts down to for a
+    /// grace-ending alert (a grace extension moves the end, which is a new
+    /// episode and legitimately a new alert, exactly as the D-043 key treats
+    /// it). The inbox check is what keeps repeated sweeps from piling up copies
+    /// while no sender is registered — in that state no audit entries are ever
+    /// written.
+    /// </summary>
+    private async Task<bool> StageTenantAlertAsync(PendingAlert pending, Guid invoiceId, CancellationToken ct)
+    {
+        var alert = pending.Alert;
+        // Platform/system operation: cross-tenant by design (the lifecycle sweep
+        // runs with no tenant context; the rows belong to whichever tenant the
+        // alert concerns).
+        var alreadySent = await _db.AuditLogs.IgnoreQueryFilters().AnyAsync(x =>
+            x.Operation == pending.Operation && x.EntityType == pending.EntityType
+            && x.EntityId == pending.EntityId, ct);
+        if (alreadySent) return false;
+        var raised = _db.TenantAlerts.IgnoreQueryFilters().Where(x =>
+            x.TenantId == alert.TenantId && x.Kind == alert.Kind && x.InvoiceId == invoiceId);
+        if (alert.Kind == SubscriptionAlertKind.GraceEnding)
+            raised = raised.Where(x => x.GraceEndsAtUtc == alert.GraceEndsAtUtc);
+        if (await raised.AnyAsync(ct)) return false;
+        _db.TenantAlerts.Add(new TenantAlert
+        {
+            Id = Guid.NewGuid(), TenantId = alert.TenantId, Kind = alert.Kind, PlanName = alert.PlanName,
+            InvoiceId = invoiceId, InvoiceNumber = alert.InvoiceNumber, AmountDue = alert.AmountDue,
+            Currency = alert.Currency, PeriodStartUtc = alert.PeriodStartUtc, PeriodEndUtc = alert.PeriodEndUtc,
+            GraceEndsAtUtc = alert.GraceEndsAtUtc, DaysRemaining = alert.DaysRemaining, CreatedAtUtc = UtcNow
+        });
+        return true;
     }
 
     /// <summary>An alert the sweep decided on, plus the audit-log key that dedupes it (D-043).</summary>

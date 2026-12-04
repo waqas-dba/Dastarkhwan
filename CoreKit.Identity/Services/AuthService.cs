@@ -62,11 +62,11 @@ public sealed class AuthService : IAuthService
 
     public async Task<IdentityResult<LoginResponse>> LoginAsync(LoginRequest request, CancellationToken ct = default)
     {
-        var rawEmail = request.Email?.Trim() ?? string.Empty;
-        if (rawEmail.Length == 0 || rawEmail.Length > MaxEmailLength)
+        var rawIdentifier = request.Email?.Trim() ?? string.Empty;
+        if (rawIdentifier.Length == 0 || rawIdentifier.Length > MaxEmailLength)
             return IdentityErrors.InvalidCredentials;
 
-        var key = IdentityNormalizer.NormalizeEmail(rawEmail);
+        var key = IdentifierKey(rawIdentifier);
 
         // Captcha only when the attempt looks unusual (or always, if configured).
         var gate = await _risk.CheckAsync(key, request.CaptchaToken, ct);
@@ -81,18 +81,44 @@ public sealed class AuthService : IAuthService
         return result;
     }
 
+    /// <summary>
+    /// The risk-gate bucket for a login identifier (D-044): the normalized email
+    /// for an email identifier, the E.164 form for a phone identifier, and the
+    /// trimmed raw text for anything else — an unparseable identifier still gets
+    /// its own throttle bucket, and its lookup simply finds no account.
+    /// </summary>
+    private static string IdentifierKey(string identifier)
+        => identifier.Contains('@')
+            ? IdentityNormalizer.NormalizeEmail(identifier)
+            : MobileValidator.Normalize(identifier) ?? identifier;
+
     private async Task<IdentityResult<LoginResponse>> LoginCoreAsync(LoginRequest request, CancellationToken ct)
     {
-        var email = request.Email?.Trim() ?? string.Empty;
+        var identifier = request.Email?.Trim() ?? string.Empty;
         var password = request.Password ?? string.Empty;
 
-        if (email.Length == 0 || email.Length > MaxEmailLength ||
+        if (identifier.Length == 0 || identifier.Length > MaxEmailLength ||
             password.Length == 0 || password.Length > PasswordPolicy.MaxLength)
             return IdentityErrors.InvalidCredentials;
 
-        var normalizedEmail = IdentityNormalizer.NormalizeEmail(email);
-
-        var user = await _userRepository.FindByNormalizedEmailAsync(normalizedEmail, ct);
+        // Login identifier (D-044): an email address, or a Pakistani mobile in
+        // any accepted spelling, normalized to the E.164 stored form. An
+        // identifier that is neither resolves to no account and takes the same
+        // dummy-hash path as an unknown email below, so the response never
+        // reveals which identifiers are registered.
+        User? user;
+        if (identifier.Contains('@'))
+        {
+            user = await _userRepository.FindByNormalizedEmailAsync(
+                IdentityNormalizer.NormalizeEmail(identifier), ct);
+        }
+        else
+        {
+            var normalizedMobile = MobileValidator.Normalize(identifier);
+            user = normalizedMobile is null
+                ? null
+                : await _userRepository.FindByNormalizedMobileAsync(normalizedMobile, ct);
+        }
 
         if (user is null)
         {

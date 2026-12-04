@@ -224,6 +224,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IPasswordResetService, PasswordResetService>();
         services.AddScoped<IUserService, UserService>();
         services.TryAddScoped<IUserStatusReader, UserStatusReader>();
+        services.TryAddScoped<IUserContactReader, UserContactReader>();
 
         // Standalone fail-closed / neutral defaults (Integration overrides these when composed).
         services.TryAddScoped<IPlatformAdministratorProvider, EmptyPlatformAdministratorProvider>();

@@ -21,10 +21,19 @@ public sealed class User
 
     public bool EmailConfirmed { get; set; }
 
-    /// <summary>Mobile number as provided by the user (trimmed). A contact channel, not a login identifier.</summary>
+    /// <summary>
+    /// The account's mobile number, stored normalized to E.164 (+92…) by
+    /// MobileValidator at every write path (D-044). Collected mandatorily at
+    /// signup but never verified — verification is by email only. Since D-044
+    /// the mobile is also a login identifier alongside the email.
+    /// </summary>
     public string? Mobile { get; set; }
 
-    /// <summary>Digits-only copy of Mobile (with optional leading '+'), used for uniqueness and lookup.</summary>
+    /// <summary>
+    /// Canonical E.164 copy of Mobile; carries the unique filtered index and is
+    /// the lookup key for phone login and contact reads. Null for legacy rows
+    /// created before a phone was collected.
+    /// </summary>
     public string? NormalizedMobile { get; set; }
 
     public DateTime CreatedAt { get; set; }

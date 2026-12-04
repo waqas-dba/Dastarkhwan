@@ -263,6 +263,9 @@ public sealed class IntegrationRegistrationTests
         public Task<User?> FindByNormalizedEmailAsync(string normalizedEmail, CancellationToken ct = default)
             => Task.FromResult<User?>(null);
 
+        public Task<User?> FindByNormalizedMobileAsync(string normalizedMobile, CancellationToken ct = default)
+            => Task.FromResult<User?>(null);
+
         public Task<User?> FindForUpdateAsync(Guid id, CancellationToken ct = default)
             => Task.FromResult<User?>(null);
 

@@ -86,6 +86,9 @@ internal sealed class GatedUserRepository : IUserRepository
     public Task<User?> FindByNormalizedEmailAsync(string normalizedEmail, CancellationToken ct = default)
         => _inner.FindByNormalizedEmailAsync(normalizedEmail, ct);
 
+    public Task<User?> FindByNormalizedMobileAsync(string normalizedMobile, CancellationToken ct = default)
+        => _inner.FindByNormalizedMobileAsync(normalizedMobile, ct);
+
     public async Task<User?> FindForUpdateAsync(Guid id, CancellationToken ct = default)
     {
         var user = await _inner.FindForUpdateAsync(id, ct);

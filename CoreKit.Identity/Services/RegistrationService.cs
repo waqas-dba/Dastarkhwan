@@ -91,7 +91,7 @@ public sealed class RegistrationService : IRegistrationService
             Id = Guid.NewGuid(),
             Email = email,
             NormalizedEmail = normalizedEmail,
-            Mobile = request.Mobile.Trim(),
+            Mobile = normalizedMobile,
             NormalizedMobile = normalizedMobile,
             PasswordHash = passwordHash,
             DisplayName = displayName,

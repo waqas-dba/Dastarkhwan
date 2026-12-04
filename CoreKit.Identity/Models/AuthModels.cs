@@ -7,6 +7,11 @@ namespace CoreKit.Identity.Models;
 
 public sealed class LoginRequest
 {
+    /// <summary>
+    /// The login identifier: the account's email address, or — since D-044 —
+    /// its Pakistani mobile number in any accepted spelling (03…, 923…, +923…).
+    /// The property keeps its original name for API compatibility.
+    /// </summary>
     public string Email { get; set; } = string.Empty;
 
     public string Password { get; set; } = string.Empty;

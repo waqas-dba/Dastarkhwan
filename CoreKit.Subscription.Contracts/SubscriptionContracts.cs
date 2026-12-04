@@ -72,10 +72,21 @@ public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, Dat
 /// <summary>One open invoice on the platform payments-due report (D-040): what a tenant
 /// still owes the platform, across all tenants, most overdue first. AmountDue is
 /// Total − Paid; IsOverdue and DaysOverdue are evaluated against the due date at query
-/// time (DaysOverdue is 0 when the invoice is not yet due).</summary>
+/// time (DaysOverdue is 0 when the invoice is not yet due). OwnerWhatsAppUrl (D-044)
+/// is the platform owner's one-click manual WhatsApp share for this due — a wa.me
+/// click-to-chat URL with the reminder prefilled — composed by the Integration
+/// endpoint layer from the tenant owner's phone; Subscription itself never resolves
+/// phone numbers and never sets it, so it stays null on the service's own rows.</summary>
 public sealed record DuePaymentDto(Guid TenantId, Guid InvoiceId, string InvoiceNumber, string Purpose,
     DateTime IssuedAtUtc, DateTime DueAtUtc, string Currency, decimal Total, decimal Paid,
-    decimal AmountDue, bool IsOverdue, int DaysOverdue);
+    decimal AmountDue, bool IsOverdue, int DaysOverdue,
+    string? OwnerWhatsAppUrl = null);
+/// <summary>One row of the tenant's portal alert inbox (D-044): the in-portal copy of a
+/// D-043 payment alert, persisted when the alert was raised. DaysRemaining is the value
+/// computed at creation, not a live countdown; IsRead follows ReadAtUtc.</summary>
+public sealed record TenantAlertDto(Guid Id, SubscriptionAlertKind Kind, string PlanName, string? InvoiceNumber,
+    decimal AmountDue, string Currency, DateTime PeriodStartUtc, DateTime PeriodEndUtc,
+    DateTime? GraceEndsAtUtc, int? DaysRemaining, DateTime CreatedAtUtc, bool IsRead, DateTime? ReadAtUtc);
 /// <summary>TenantId, InvoiceNumber and PlanName are populated on operator-facing views
 /// (the pending-review queue, a recorded cash payment) so an operator can tell whose
 /// payment it is (G-1); tenant-facing lists leave them null.</summary>
@@ -165,6 +176,9 @@ public interface ITenantSubscriptionService
     Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<IReadOnlyList<PaymentInstructionDto>> ListTenantPaymentInstructionsAsync(CancellationToken ct = default);
+    Task<SubscriptionPage<TenantAlertDto>> ListTenantAlertsAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionResult<int>> GetUnreadAlertCountAsync(CancellationToken ct = default);
+    Task<SubscriptionResult<TenantAlertDto>> MarkAlertReadAsync(Guid alertId, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -249,14 +263,18 @@ public sealed record SubscriptionAlert(
     int DaysRemaining);
 
 /// <summary>
-/// Delivers a payment alert to a tenant's owner. Mirrors the
-/// <see cref="ISubscriptionPermissionChecker"/> port shape (D-030): the port lives in
-/// Subscription.Contracts and the implementation is supplied by the composition (an
-/// Integration/Web bridge resolves the tenant's owner through Tenant contracts, the
-/// owner's email through Identity contracts, and sends through the host's email
-/// capability) — Subscription itself never resolves an email or talks to a mail
-/// provider. Delivery is best-effort: an implementation reports failure by throwing,
-/// and the lifecycle logs it and moves on; an alert never fails billing.
+/// Delivers a payment alert to a tenant's owner — the FUTURE automation seam
+/// (D-044). Mirrors the <see cref="ISubscriptionPermissionChecker"/> port shape
+/// (D-030): the port lives in Subscription.Contracts and an implementation would be
+/// supplied by the composition (an Integration/Web bridge resolving the tenant's
+/// owner through Tenant contracts and the owner's contact through Identity
+/// contracts) — Subscription itself never resolves a recipient or talks to a
+/// provider. No implementation is registered today by the owner's decision
+/// (D-044): the guaranteed channel is the tenant portal inbox (TenantAlert), and
+/// WhatsApp delivery is a manual share from the platform portal; automated
+/// sending is deferred. Delivery is best-effort: an implementation reports
+/// failure by throwing, and the lifecycle logs it and moves on; an alert never
+/// fails billing.
 /// </summary>
 public interface ISubscriptionAlertSender
 {

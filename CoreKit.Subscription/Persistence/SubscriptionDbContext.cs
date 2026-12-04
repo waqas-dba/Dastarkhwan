@@ -42,6 +42,7 @@ public sealed class SubscriptionDbContext : DbContext
     public DbSet<SubscriptionInvoiceLine> InvoiceLines => Set<SubscriptionInvoiceLine>();
     public DbSet<ManualPayment> Payments => Set<ManualPayment>();
     public DbSet<PaymentInstruction> PaymentInstructions => Set<PaymentInstruction>();
+    public DbSet<TenantAlert> TenantAlerts => Set<TenantAlert>();
     public DbSet<SubscriptionAuditLog> AuditLogs => Set<SubscriptionAuditLog>();
 
     protected override void OnModelCreating(ModelBuilder b)
@@ -146,6 +147,24 @@ public sealed class SubscriptionDbContext : DbContext
             e.Property(x => x.AccountTitle).HasMaxLength(160).IsRequired(); e.Property(x => x.AccountNumber).HasMaxLength(64).IsRequired();
             e.Property(x => x.Instructions).HasMaxLength(2000);
             e.HasIndex(x => x.Method).IsUnique();
+        });
+        b.Entity<TenantAlert>(e =>
+        {
+            // Tenant-owned like the other filtered sets (D-030/D-044): no resolved
+            // tenant, no rows. The composite FK to the invoice's (TenantId, Id)
+            // alternate key keeps an alert bound to an invoice of the SAME tenant;
+            // InvoiceId is nullable in the model (an alert conceptually may outlive
+            // its invoice reference), though every current collection path sets it.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("SUB_TenantAlerts"); e.HasKey(x => x.Id);
+            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.PlanName).HasMaxLength(160).IsRequired();
+            e.Property(x => x.InvoiceNumber).HasMaxLength(48);
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.AmountDue).HasPrecision(18, 2);
+            e.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
+            e.HasOne<SubscriptionInvoice>().WithMany().HasForeignKey(x => new { x.TenantId, x.InvoiceId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<SubscriptionAuditLog>(e =>
         {

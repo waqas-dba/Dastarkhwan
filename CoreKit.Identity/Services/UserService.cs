@@ -133,7 +133,7 @@ public sealed class UserService : IUserService
             Id = Guid.NewGuid(),
             Email = email,
             NormalizedEmail = normalizedEmail,
-            Mobile = mobile,
+            Mobile = normalizedMobile,
             NormalizedMobile = normalizedMobile,
             PasswordHash = _hasher.Hash(request.Password),
             DisplayName = displayName,
@@ -177,7 +177,7 @@ public sealed class UserService : IUserService
             if (await _userRepository.MobileExistsAsync(normalizedMobile, id, ct))
                 return IdentityErrors.Conflict("A user with this mobile number already exists.");
 
-            cleanedMobile = mobile.Trim();
+            cleanedMobile = normalizedMobile;
         }
 
         string? cleanedDisplayName = null;

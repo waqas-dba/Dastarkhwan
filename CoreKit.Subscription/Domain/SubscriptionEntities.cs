@@ -203,6 +203,34 @@ public sealed class PaymentInstruction
     public DateTime UpdatedAtUtc { get; set; }
 }
 
+/// <summary>
+/// The tenant-portal copy of a payment alert (D-044): the inbox row behind the
+/// D-043 alert collection. Persisted where the alert is collected — inside the
+/// lifecycle transaction for a payment-due alert — so an alert can never be
+/// visible for a rolled-back episode. The row doubles as the inbox's
+/// "already raised" record: while no alert sender is registered no D-043
+/// alert-sent audit entries are written, so the sweep dedupes against these
+/// rows as well as the audit log. ReadAtUtc is set when the tenant marks the
+/// alert read; the facts (amount, days remaining) are as computed at creation.
+/// </summary>
+public sealed class TenantAlert
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public SubscriptionAlertKind Kind { get; set; }
+    public string PlanName { get; set; } = null!;
+    public Guid? InvoiceId { get; set; }
+    public string? InvoiceNumber { get; set; }
+    public decimal AmountDue { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public DateTime PeriodStartUtc { get; set; }
+    public DateTime PeriodEndUtc { get; set; }
+    public DateTime? GraceEndsAtUtc { get; set; }
+    public int? DaysRemaining { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime? ReadAtUtc { get; set; }
+}
+
 public sealed class SubscriptionAuditLog
 {
     public Guid Id { get; set; }

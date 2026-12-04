@@ -11,6 +11,9 @@ public interface IUserRepository
     /// <summary>Read-only, without roles.</summary>
     Task<User?> FindByNormalizedEmailAsync(string normalizedEmail, CancellationToken ct = default);
 
+    /// <summary>Read-only, without roles. Lookup by the E.164 normalized mobile (D-044 phone login).</summary>
+    Task<User?> FindByNormalizedMobileAsync(string normalizedMobile, CancellationToken ct = default);
+
     /// <summary>Tracked. Use it when the caller will change the user and call UpdateAsync.</summary>
     Task<User?> FindForUpdateAsync(Guid id, CancellationToken ct = default);
 

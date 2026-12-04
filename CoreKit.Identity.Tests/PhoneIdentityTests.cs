@@ -1,0 +1,203 @@
+using CoreKit.Identity.Tests.Support;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+
+namespace CoreKit.Identity.Tests;
+
+/// <summary>
+/// D-044: the phone is mandatory at signup and stored as the one E.164 form,
+/// and it works as a login identifier next to the email — while verification
+/// stays email-only and every login failure stays the same generic answer, so
+/// the phone path cannot be used to enumerate accounts.
+/// </summary>
+public sealed class PhoneIdentityTests : IDisposable
+{
+    private readonly TestEnv _env;
+    private readonly RegistrationService _registration;
+
+    public PhoneIdentityTests()
+    {
+        _env = new TestEnv();
+        _registration = new RegistrationService(
+            _env.UserRepository, _env.Hasher, new FakeIdentityBackgroundWork(),
+            Options.Create(new IdentityRegistrationOptions()), _env.Time,
+            NullLogger<RegistrationService>.Instance);
+    }
+
+    public void Dispose() => _env.Dispose();
+
+    private static RegisterRequest Signup(string email, string? mobile) => new()
+    {
+        Email = email,
+        Password = "SignupPass123!",
+        DisplayName = "Signup User",
+        Mobile = mobile!
+    };
+
+    // ---- Signup: phone mandatory (D-044 decision 3) ----
+
+    [Fact]
+    public async Task Register_WithoutPhone_IsRejected()
+    {
+        var result = await _registration.RegisterAsync(Signup("no-phone@example.com", ""));
+
+        ResultAssert.Fails(result, IdentityErrorKind.Validation, "validation.failed");
+    }
+
+    [Fact]
+    public async Task Register_WithNonPakistaniPhone_IsRejected()
+    {
+        var result = await _registration.RegisterAsync(Signup("foreign@example.com", "+15551000001"));
+
+        ResultAssert.Fails(result, IdentityErrorKind.Validation, "validation.failed");
+    }
+
+    [Fact]
+    public async Task Register_WithDuplicatePhone_IsRejected_AndCreatesNoAccount()
+    {
+        // The owner's number, typed in its local spelling: normalization makes
+        // it the same phone, so the duplicate is caught.
+        var result = await _registration.RegisterAsync(Signup("second@example.com", "03001000001"));
+
+        ResultAssert.Fails(result, IdentityErrorKind.Conflict, "conflict");
+
+        using var db = _env.NewContext();
+        Assert.False(await db.Users.AnyAsync(
+            u => u.NormalizedEmail == IdentityNormalizer.NormalizeEmail("second@example.com")));
+    }
+
+    [Theory]
+    [InlineData("0300 1234567", "+923001234567")]
+    [InlineData("923009876543", "+923009876543")]
+    [InlineData("+92 345 1234567", "+923451234567")]
+    public async Task Register_StoresTheOneE164Form_ForEverySpelling(string mobile, string expected)
+    {
+        var email = $"user-{Guid.NewGuid():N}@example.com";
+
+        var result = await _registration.RegisterAsync(Signup(email, mobile));
+        ResultAssert.Ok(result);
+
+        using var db = _env.NewContext();
+        var user = await db.Users.SingleAsync(
+            u => u.NormalizedEmail == IdentityNormalizer.NormalizeEmail(email));
+        Assert.Equal(expected, user.Mobile);
+        Assert.Equal(expected, user.NormalizedMobile);
+    }
+
+    // ---- Login: email OR phone (D-044 decision 4) ----
+
+    [Theory]
+    [InlineData("03001000001")]
+    [InlineData("923001000001")]
+    [InlineData("+923001000001")]
+    [InlineData("+92 300 1000001")]
+    public async Task Login_ByPhone_Succeeds_InEverySpelling(string identifier)
+    {
+        var result = await _env.AuthService.LoginAsync(new LoginRequest
+        {
+            Email = identifier,
+            Password = "OwnerPass123!"
+        });
+
+        var response = ResultAssert.Ok(result);
+        Assert.Equal(_env.OwnerUserId, response.User.Id);
+    }
+
+    [Fact]
+    public async Task Login_ByEmail_StillSucceeds()
+    {
+        var result = await _env.AuthService.LoginAsync(new LoginRequest
+        {
+            Email = "owner@example.com",
+            Password = "OwnerPass123!"
+        });
+
+        var response = ResultAssert.Ok(result);
+        Assert.Equal(_env.OwnerUserId, response.User.Id);
+    }
+
+    [Fact]
+    public async Task Login_ByPhone_WithWrongPassword_GivesTheGenericFailure()
+    {
+        var byPhone = await _env.AuthService.LoginAsync(new LoginRequest
+        {
+            Email = "03001000001",
+            Password = "WrongPass123!"
+        });
+
+        var byEmail = await _env.AuthService.LoginAsync(new LoginRequest
+        {
+            Email = "owner@example.com",
+            Password = "WrongPass123!"
+        });
+
+        // Identical kind, code and message: the phone path reveals nothing the
+        // email path does not.
+        ResultAssert.Fails(byPhone, IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        Assert.Equal(byEmail.Error!.Code, byPhone.Error!.Code);
+        Assert.Equal(byEmail.Error.Message, byPhone.Error.Message);
+    }
+
+    [Fact]
+    public async Task Login_WithUnknownPhone_GivesTheGenericFailure()
+    {
+        var result = await _env.AuthService.LoginAsync(new LoginRequest
+        {
+            Email = "03009999999",
+            Password = "WhateverPass123!"
+        });
+
+        ResultAssert.Fails(result, IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+    }
+
+    [Fact]
+    public async Task Login_RequiresConfirmedEmail_ForBothIdentifiers()
+    {
+        // A fresh signup is unconfirmed; with RequireConfirmedEmail on, neither
+        // identifier may sign in until the EMAIL is verified (D-044: the phone
+        // is never verified, and there is no phone shortcut around the gate).
+        ResultAssert.Ok(await _registration.RegisterAsync(Signup("gate@example.com", "03211234567")));
+
+        var strict = new AuthService(
+            _env.UserRepository, _env.RefreshTokenRepository, _env.Hasher,
+            new FakeTokenService(), new FakeSessionIssuer(), _env.CurrentUser,
+            Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = true }),
+            _env.LockoutOptions, _env.Time, new FakeLoginRiskGate(),
+            NullLogger<AuthService>.Instance);
+
+        var byEmail = await strict.LoginAsync(new LoginRequest
+        {
+            Email = "gate@example.com",
+            Password = "SignupPass123!"
+        });
+        ResultAssert.Fails(byEmail, IdentityErrorKind.Validation, "validation.failed");
+
+        var byPhone = await strict.LoginAsync(new LoginRequest
+        {
+            Email = "03211234567",
+            Password = "SignupPass123!"
+        });
+        ResultAssert.Fails(byPhone, IdentityErrorKind.Validation, "validation.failed");
+
+        // Confirm the email (the only verification channel) and the phone login opens.
+        using (var db = _env.NewContext())
+        {
+            var user = await db.Users.SingleAsync(
+                u => u.NormalizedEmail == IdentityNormalizer.NormalizeEmail("gate@example.com"));
+            user.EmailConfirmed = true;
+            await db.SaveChangesAsync();
+        }
+
+        var afterConfirm = await strict.LoginAsync(new LoginRequest
+        {
+            Email = "+923211234567",
+            Password = "SignupPass123!"
+        });
+        ResultAssert.Ok(afterConfirm);
+    }
+
+    private sealed class FakeIdentityBackgroundWork : IIdentityBackgroundWork
+    {
+        public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work) => true;
+    }
+}

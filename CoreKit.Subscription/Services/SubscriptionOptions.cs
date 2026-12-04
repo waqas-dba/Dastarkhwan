@@ -12,4 +12,11 @@ public sealed class SubscriptionOptions
     /// operator never got to — cannot block the invoice forever.
     /// </summary>
     public int PendingPaymentExpiryDays { get; set; } = 7;
+
+    /// <summary>
+    /// How many days before a PastDue subscription's grace window closes the lifecycle
+    /// sends the owner the grace-ending alert (D-043). The alert fires once per grace
+    /// episode, the first time a sweep sees the grace end inside this lead window.
+    /// </summary>
+    public int GraceReminderLeadDays { get; set; } = 2;
 }

@@ -219,6 +219,50 @@ public interface ISubscriptionPermissionChecker
     Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default);
 }
 
+/// <summary>The two lifecycle moments the tenant owner is alerted about (D-043).</summary>
+public enum SubscriptionAlertKind
+{
+    /// <summary>A renewal invoice was issued and the subscription sits PastDue owing it.</summary>
+    PaymentDue,
+
+    /// <summary>A PastDue subscription's grace window closes within the reminder lead window, still unpaid.</summary>
+    GraceEnding
+}
+
+/// <summary>
+/// The facts of one owner payment alert (D-043). Subscription decides WHEN an alert is
+/// due and WHAT it factually says; the <see cref="ISubscriptionAlertSender"/>
+/// implementation decides HOW it reaches the owner. The alert deliberately carries no
+/// recipient address — Subscription never resolves emails — and no link: no tenant
+/// billing page exists yet to link to.
+/// </summary>
+public sealed record SubscriptionAlert(
+    Guid TenantId,
+    SubscriptionAlertKind Kind,
+    string PlanName,
+    string InvoiceNumber,
+    decimal AmountDue,
+    string Currency,
+    DateTime PeriodStartUtc,
+    DateTime PeriodEndUtc,
+    DateTime GraceEndsAtUtc,
+    int DaysRemaining);
+
+/// <summary>
+/// Delivers a payment alert to a tenant's owner. Mirrors the
+/// <see cref="ISubscriptionPermissionChecker"/> port shape (D-030): the port lives in
+/// Subscription.Contracts and the implementation is supplied by the composition (an
+/// Integration/Web bridge resolves the tenant's owner through Tenant contracts, the
+/// owner's email through Identity contracts, and sends through the host's email
+/// capability) — Subscription itself never resolves an email or talks to a mail
+/// provider. Delivery is best-effort: an implementation reports failure by throwing,
+/// and the lifecycle logs it and moves on; an alert never fails billing.
+/// </summary>
+public interface ISubscriptionAlertSender
+{
+    Task SendAsync(SubscriptionAlert alert, CancellationToken ct = default);
+}
+
 /// <summary>Server-side entitlement contract for consuming modules. Missing subscriptions and unknown keys deny access.</summary>
 public interface ISubscriptionEntitlementReader
 {

@@ -5,6 +5,7 @@ using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Subscription.Services;
 
@@ -25,13 +26,17 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly ITenantIdLookup? _tenantLookup;
     private readonly ISubscriptionPermissionChecker? _permissions;
     private readonly SubscriptionOptions _options;
+    private readonly ISubscriptionAlertSender? _alerts;
+    private readonly ILogger<SubscriptionService>? _logger;
 
     public SubscriptionService(SubscriptionDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, ISubscriptionPermissionChecker? permissions = null,
-        SubscriptionOptions? options = null)
+        SubscriptionOptions? options = null, ISubscriptionAlertSender? alerts = null,
+        ILogger<SubscriptionService>? logger = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         _options = options ?? new SubscriptionOptions();
+        _alerts = alerts; _logger = logger;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -136,12 +141,65 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private async Task AddAuditAsync(Guid? tenantId, string operation, string entityType, Guid entityId,
         string? reason = null, CancellationToken ct = default)
     {
+        StageAudit(tenantId, operation, entityType, entityId.ToString("N"), reason);
+        await Task.CompletedTask;
+    }
+
+    private void StageAudit(Guid? tenantId, string operation, string entityType, string entityId, string? reason)
+    {
         _db.AuditLogs.Add(new SubscriptionAuditLog
         {
             Id = Guid.NewGuid(), TenantId = tenantId, Operation = operation, EntityType = entityType,
-            EntityId = entityId.ToString("N"), ActorId = ActorId, Reason = CleanReason(reason), OccurredAtUtc = UtcNow
+            EntityId = entityId, ActorId = ActorId, Reason = CleanReason(reason), OccurredAtUtc = UtcNow
         });
-        await Task.CompletedTask;
+    }
+
+    // Owner payment alerts (D-043): the audit operations double as the dedupe namespace —
+    // an alert is sent only when no alert-sent entry exists for its key (the invoice id
+    // for a payment-due alert; the subscription id + grace-end ticks for a grace-ending
+    // alert), and the entry is written only after a successful send.
+    private const string PaymentDueAlertOperation = "subscription.alert.payment_due";
+    private const string GraceEndingAlertOperation = "subscription.alert.grace_ending";
+
+    /// <summary>
+    /// Delivers the alerts a lifecycle sweep collected, after its transaction committed
+    /// (D-043). Best-effort by design: when no sender is registered the composition has
+    /// not wired delivery yet and dispatch is a no-op; a failing send is logged (alert
+    /// kind and tenant id only — never a recipient address or message content) and
+    /// swallowed, so an alert can never fail billing. Because the alert-sent audit entry
+    /// is written only after a successful send, a failed grace-ending alert is retried
+    /// by a later sweep while a delivered one is never repeated; a payment-due alert is
+    /// collected only at the renewal transition, so a failed send there is not retried —
+    /// the log line is its trace, which is what best-effort means for that alert.
+    /// </summary>
+    private async Task DispatchAlertsAsync(List<PendingAlert> alerts, CancellationToken ct)
+    {
+        if (_alerts is null || alerts.Count == 0) return;
+        foreach (var pending in alerts)
+        {
+            try
+            {
+                // Platform/system operation: cross-tenant by design (the lifecycle sweep
+                // runs with no tenant context; the dedupe record belongs to whichever
+                // tenant the alert concerns).
+                var alreadySent = await _db.AuditLogs.IgnoreQueryFilters().AnyAsync(x =>
+                    x.Operation == pending.Operation && x.EntityType == pending.EntityType
+                    && x.EntityId == pending.EntityId, ct);
+                if (alreadySent) continue;
+                await _alerts.SendAsync(pending.Alert, ct);
+                StageAudit(pending.Alert.TenantId, pending.Operation, pending.EntityType, pending.EntityId,
+                    pending.Alert.Kind == SubscriptionAlertKind.PaymentDue
+                        ? $"Payment-due alert sent for invoice {pending.Alert.InvoiceNumber}."
+                        : $"Grace-ending alert sent with {pending.Alert.DaysRemaining} day(s) remaining.");
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex,
+                    "Subscription {AlertKind} alert for tenant {TenantId} could not be sent.",
+                    pending.Alert.Kind, pending.Alert.TenantId);
+            }
+        }
     }
 
     private static string? CleanReason(string? reason)
@@ -151,8 +209,15 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         return clean.Length <= 500 ? clean : clean[..500];
     }
 
+    // Fixed-day cycles (D-043, Project Owner's direction): a monthly cycle is exactly
+    // 30 days and an annual cycle exactly 365, never calendar months/years. Businesses
+    // start on any day of the month, and calendar arithmetic both varies the period
+    // length (28–31 days) and drifts the anchor day (Jan 31 → Feb 28 → Mar 28). Every
+    // period-length computation in the module funnels through this one helper, and the
+    // change is prospective only: each new period still starts at the previous period's
+    // end, so periods stay contiguous and no existing period is rewritten.
     private static DateTime AddCycle(DateTime start, BillingCycle cycle)
-        => cycle == BillingCycle.Annual ? start.AddYears(1) : start.AddMonths(1);
+        => cycle == BillingCycle.Annual ? start.AddDays(365) : start.AddDays(30);
 
     private static decimal PriceFor(SubscriptionPlanVersion version, BillingCycle cycle)
         => cycle == BillingCycle.Annual ? version.AnnualPrice : version.MonthlyPrice;

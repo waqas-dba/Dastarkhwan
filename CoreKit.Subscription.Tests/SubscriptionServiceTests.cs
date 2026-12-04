@@ -1304,14 +1304,19 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("DUEPART", trialDays: 0);
         var invoice = await CreateInvoiceForTenantAsync(Guid.NewGuid(), plan.Value!.PublishedVersionId!.Value);
-        await SetInvoiceAsync(invoice.Id, _time.Now.UtcDateTime.AddDays(-1), 400m, InvoiceStatus.Overdue);
+        // Partial fixture is Paid=100 of Total=1000 (not 400): EF Core stores SQLite
+        // decimals as TEXT, so the CK_SUB_Invoices_Balance comparison is lexicographic
+        // in this harness — "400" sorts after "1000" and trips the check, while "100"
+        // orders correctly under both text and numeric semantics. On PostgreSQL the
+        // columns are numeric and any partial value is fine (D-047).
+        await SetInvoiceAsync(invoice.Id, _time.Now.UtcDateTime.AddDays(-1), 100m, InvoiceStatus.Overdue);
 
         var due = await _service.ListDuePaymentsAsync(1, 10);
 
         var item = due.Items.Single();
         Assert.Equal(1000m, item.Total);
-        Assert.Equal(400m, item.Paid);
-        Assert.Equal(600m, item.AmountDue);
+        Assert.Equal(100m, item.Paid);
+        Assert.Equal(900m, item.AmountDue);
         Assert.True(item.IsOverdue);
         Assert.Equal(1, item.DaysOverdue);
     }
@@ -1349,20 +1354,20 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.True(await _service.ProcessDueAsync(50) > 0);
         var pastDue = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(SubscriptionStatus.PastDue, pastDue.Status);
-        // Period start 2027-01-03 + the plan's 3 grace days.
-        Assert.Equal(new DateTime(2027, 1, 6, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
+        // Period start 2027-01-02 (D-043 fixed 30-day cycle from 2026-12-03) + the plan's 3 grace days.
+        Assert.Equal(new DateTime(2027, 1, 5, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
 
         var extended = await _service.ExtendGracePeriodAsync(tenantId,
             new ExtendGracePeriodRequest(5, "Owner is travelling; give the store more time."));
         Assert.True(extended.IsSuccess);
         Assert.Equal(5, extended.Value!.GraceExtensionDays);
-        Assert.Equal(new DateTime(2027, 1, 11, 10, 0, 0, DateTimeKind.Utc), extended.Value.GraceEndsAtUtc);
+        Assert.Equal(new DateTime(2027, 1, 10, 10, 0, 0, DateTimeKind.Utc), extended.Value.GraceEndsAtUtc);
 
         var extendedAgain = await _service.ExtendGracePeriodAsync(tenantId,
             new ExtendGracePeriodRequest(2, "Still arranging the transfer."));
         Assert.True(extendedAgain.IsSuccess);
         Assert.Equal(7, extendedAgain.Value!.GraceExtensionDays);
-        Assert.Equal(new DateTime(2027, 1, 13, 10, 0, 0, DateTimeKind.Utc), extendedAgain.Value.GraceEndsAtUtc);
+        Assert.Equal(new DateTime(2027, 1, 12, 10, 0, 0, DateTimeKind.Utc), extendedAgain.Value.GraceEndsAtUtc);
 
         var audit = await _db.AuditLogs.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && x.Operation == "subscription.grace_extended").ToListAsync();
@@ -1390,8 +1395,8 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.True(await _service.ProcessDueAsync(50) > 0);
         var pastDue = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(SubscriptionStatus.PastDue, pastDue.Status);
-        // Period start 2027-01-03 + plan grace 3 + extension 4.
-        Assert.Equal(new DateTime(2027, 1, 10, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
+        // Period start 2027-01-02 (D-043 fixed 30-day cycle) + plan grace 3 + extension 4.
+        Assert.Equal(new DateTime(2027, 1, 9, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
     }
 
     [Fact]
@@ -1486,7 +1491,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var tenantId = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "gracepay");
 
-        _time.Now = _time.Now.AddMonths(1).AddDays(1); // PastDue; grace ends 2027-01-06
+        _time.Now = _time.Now.AddMonths(1).AddDays(1); // PastDue; grace ends 2027-01-05 (D-043 cycle)
         Assert.True(await _service.ProcessDueAsync(50) > 0);
         var extended = await _service.ExtendGracePeriodAsync(tenantId,
             new ExtendGracePeriodRequest(5, "Give the store time to arrange the transfer."));
@@ -1494,8 +1499,10 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(5, extended.Value!.GraceExtensionDays);
 
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single(x => x.Status == InvoiceStatus.Issued);
+        // Distinct reference + idempotency key from the activation payment (D-047):
+        // reusing them on a different invoice is a correct idempotency conflict.
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "REF-GRACEPAY", _time.Now.UtcDateTime, invoice.Total, null, "key-gracepay"));
+            "BankTransfer", "REF-GRACEPAY-RENEWAL", _time.Now.UtcDateTime, invoice.Total, null, "key-gracepay-renewal"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
@@ -1551,21 +1558,22 @@ public sealed class SubscriptionServiceTests : IDisposable
         var renewal = await _service.RenewAsync();
         Assert.True(renewal.IsSuccess);
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value!.Id,
-            "BankTransfer", "REF-GRACEBANK", _time.Now.UtcDateTime, renewal.Value.Total, null, "key-gracebank"));
+            "BankTransfer", "REF-GRACEBANK-RENEWAL", _time.Now.UtcDateTime, renewal.Value.Total, null, "key-gracebank-renewal"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();
         Assert.Equal(SubscriptionStatus.Active, current.Value!.Status);
         Assert.Equal(4, current.Value.GraceExtensionDays); // untouched by the on-time renewal
 
-        // Run past the renewed period's end (2027-02-03) unpaid: the first grace
-        // episode begins and the banked days join the plan's grace days.
+        // Run past the renewed period's end (2027-02-01, D-043 fixed 30-day cycles)
+        // unpaid: the first grace episode begins and the banked days join the
+        // plan's grace days.
         _time.Now = new DateTimeOffset(2027, 2, 4, 10, 0, 0, TimeSpan.Zero);
         Assert.True(await _service.ProcessDueAsync(50) > 0);
         var pastDue = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(SubscriptionStatus.PastDue, pastDue.Status);
-        // Period start 2027-02-03 + plan grace 3 + banked extension 4.
-        Assert.Equal(new DateTime(2027, 2, 10, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
+        // Period start 2027-02-01 + plan grace 3 + banked extension 4.
+        Assert.Equal(new DateTime(2027, 2, 8, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
         Assert.Equal(4, pastDue.GraceExtensionDays); // episode running — not yet consumed
     }
 
@@ -1587,8 +1595,9 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(5, first.Value!.GraceExtensionDays);
 
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single(x => x.Status == InvoiceStatus.Issued);
+        // Distinct reference + idempotency key from the activation payment (D-047).
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "REF-GRACEFRESH", _time.Now.UtcDateTime, invoice.Total, null, "key-gracefresh"));
+            "BankTransfer", "REF-GRACEFRESH-RENEWAL", _time.Now.UtcDateTime, invoice.Total, null, "key-gracefresh-renewal"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var settled = await _service.GetCurrentAsync();

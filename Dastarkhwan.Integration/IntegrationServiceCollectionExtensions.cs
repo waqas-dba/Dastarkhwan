@@ -89,6 +89,11 @@ public static class IntegrationServiceCollectionExtensions
         // Single token-claims contract (D-032): contributors implement Identity's
         // ITokenClaimsContributor directly; the Access-side contract and its adapter are retired.
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITokenClaimsContributor, TenantClaimsContributor>());
+        // Registered per D-034 (owner decision): the platform-admin claim now reaches issued
+        // tokens, so ClaimsAccessScopeContext can resolve platform scope from the claim as it
+        // was designed to. The claim only selects the scope — every permission decision still
+        // reads database effective access per request.
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITokenClaimsContributor, PlatformAdminClaimsContributor>());
 
         services.TryAddScoped<ITenantCurrentUser>(sp =>
             new TenantCurrentUserBridge(sp.GetRequiredService<IAccessCurrentUser>()));

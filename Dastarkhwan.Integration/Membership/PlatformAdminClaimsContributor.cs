@@ -9,9 +9,9 @@ namespace Dastarkhwan.Integration.Membership;
 /// This allows ClaimsAccessScopeContext to determine platform scope without a blocking DB call.
 /// Implements Identity's single token-claims contract directly (D-032); it never used the
 /// roles/permissions parameters of the retired Access-side contract.
-/// NOTE: this contributor is not registered in the composition today (it was not registered
-/// before D-032 either) — registering it would start adding the platform-admin claim to
-/// tokens, a behaviour change that needs its own owner decision.
+/// Registered in the composition per D-034 (owner decision): the claim selects the caller's
+/// scope in ClaimsAccessScopeContext; it grants nothing by itself, because every permission
+/// decision still reads database effective access per request.
 /// </summary>
 public sealed class PlatformAdminClaimsContributor : ITokenClaimsContributor
 {

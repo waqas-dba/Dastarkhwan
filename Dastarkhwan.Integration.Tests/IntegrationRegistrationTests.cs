@@ -60,8 +60,17 @@ public sealed class IntegrationRegistrationTests
         Assert.NotNull(tenantDeletedHandler);
 
         // Verify other integration services
-        var claimsContributor = scope.ServiceProvider.GetService<ITokenClaimsContributor>();
-        Assert.NotNull(claimsContributor);
+        // Both token-claims contributors are registered (D-032, D-034). Assert the registered
+        // set from the service descriptors rather than resolving ITokenClaimsContributor:
+        // a single resolution returns only the last registration, and resolving the enumerable
+        // in this container would need the full Access graph behind the administrator
+        // provider, which this registration test deliberately fakes only in part.
+        var claimsContributorTypes = services
+            .Where(d => d.ServiceType == typeof(ITokenClaimsContributor))
+            .Select(d => d.ImplementationType)
+            .ToList();
+        Assert.Contains(typeof(TenantClaimsContributor), claimsContributorTypes);
+        Assert.Contains(typeof(PlatformAdminClaimsContributor), claimsContributorTypes);
 
         var ownerUserValidator = scope.ServiceProvider.GetService<CoreKit.Tenant.Abstractions.IOwnerUserValidator>();
         Assert.NotNull(ownerUserValidator);

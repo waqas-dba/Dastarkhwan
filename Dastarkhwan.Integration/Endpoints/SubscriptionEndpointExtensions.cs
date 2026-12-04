@@ -108,6 +108,9 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/payments/pending", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListPendingPaymentsAsync(page ?? 1, pageSize ?? 50, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/payments/due", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListDuePaymentsAsync(page ?? 1, pageSize ?? 50, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/payments/{paymentId:guid}/verify", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.VerifyPaymentAsync(paymentId, true, request ?? new VerifyManualPaymentRequest(), ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");

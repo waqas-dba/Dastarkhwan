@@ -262,6 +262,32 @@ public sealed partial class SubscriptionService
         return Page(items, page, pageSize, total);
     }
 
+    public async Task<SubscriptionPage<DuePaymentDto>> ListDuePaymentsAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
+            return Page(Array.Empty<DuePaymentDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
+        (page, pageSize) = NormalizePage(page, pageSize);
+        var now = UtcNow;
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        // The payments-due report (D-040) answers "who owes what" across every tenant,
+        // so the invoice set bypasses the tenant filter. Settled means the Paid status;
+        // Void invoices are dead paper and Draft invoices were never issued — neither is
+        // money due. Issued/Overdue rows with an outstanding balance are due, including
+        // partially paid ones (Paid < Total, also a database check constraint).
+        var query = _db.Invoices.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue) && x.Paid < x.Total);
+        var total = await query.CountAsync(ct);
+        // Most overdue first: the earliest due date heads the operator's collection list.
+        var rows = await query.OrderBy(x => x.DueAtUtc)
+            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new { x.TenantId, x.Id, x.Number, x.Purpose, x.IssuedAtUtc, x.DueAtUtc, x.Currency, x.Total, x.Paid })
+            .ToListAsync(ct);
+        var items = rows.Select(x => new DuePaymentDto(x.TenantId, x.Id, x.Number, x.Purpose,
+            x.IssuedAtUtc, x.DueAtUtc, x.Currency, x.Total, x.Paid, x.Total - x.Paid,
+            x.DueAtUtc < now, x.DueAtUtc < now ? (int)(now - x.DueAtUtc).TotalDays : 0)).ToList();
+        return Page(items, page, pageSize, total);
+    }
+
     public async Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
     {
         if (!await GuardTenantListAsync(SubscriptionPermissionNames.View, ct)) return Page(Array.Empty<ManualPaymentDto>(), 1, 20, 0);

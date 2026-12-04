@@ -217,6 +217,31 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     }
 
     [Fact]
+    public async Task Due_payments_report_is_empty_without_platform_permission()
+    {
+        // D-040: the payments-due report is a platform list, so it follows the paged-list
+        // guard convention — a caller without the platform permission (or with no checker
+        // wired) sees an empty page even though open invoices exist.
+        var setup = Service(AllowAll);
+        var plan = await CreatePublishedPlanAsync(setup, "DUEGUARD");
+        var assigned = await setup.AssignAsync(new AssignSubscriptionRequest(
+            Guid.NewGuid(), plan.PublishedVersionId!.Value, BillingCycle.Monthly));
+        Assert.True(assigned.IsSuccess);
+
+        // Sanity: the privileged operator does see the open invoice as due.
+        var visible = await setup.ListDuePaymentsAsync(1, 10);
+        Assert.Equal(1, visible.TotalCount);
+
+        var denied = await Service(DenyAll).ListDuePaymentsAsync(1, 10);
+        Assert.Equal(0, denied.TotalCount);
+        Assert.Empty(denied.Items);
+
+        var unwired = await Service(null).ListDuePaymentsAsync(1, 10);
+        Assert.Equal(0, unwired.TotalCount);
+        Assert.Empty(unwired.Items);
+    }
+
+    [Fact]
     public async Task System_call_scope_lets_composition_assign_without_platform_permission()
     {
         var setup = Service(AllowAll);

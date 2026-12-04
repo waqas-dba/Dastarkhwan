@@ -848,6 +848,112 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(PaymentSource.TenantSubmitted, item.Source);
     }
 
+    // D-040: the platform payments-due report. Invoices are created through the normal
+    // tenant flow, then their due date / paid amount / status are adjusted directly on
+    // the row so each scenario is exact — the report itself is read-only.
+    private async Task<InvoiceDto> CreateInvoiceForTenantAsync(Guid tenantId, Guid planVersionId)
+    {
+        _tenant.Id = tenantId;
+        var result = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        Assert.True(result.IsSuccess);
+        return (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+    }
+
+    private async Task SetInvoiceAsync(Guid invoiceId, DateTime dueAtUtc, decimal paid, InvoiceStatus status)
+    {
+        var row = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == invoiceId);
+        row.DueAtUtc = dueAtUtc; row.Paid = paid; row.Status = status;
+        await _db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Due_payments_report_lists_open_invoices_across_tenants()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("DUEALL", trialDays: 0);
+        var versionId = plan.Value!.PublishedVersionId!.Value;
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        var invoiceA = await CreateInvoiceForTenantAsync(tenantA, versionId);
+        var invoiceB = await CreateInvoiceForTenantAsync(tenantB, versionId);
+        var now = _time.Now.UtcDateTime;
+        await SetInvoiceAsync(invoiceA.Id, now.AddDays(-5), 0m, InvoiceStatus.Overdue);
+        await SetInvoiceAsync(invoiceB.Id, now.AddDays(3), 0m, InvoiceStatus.Issued);
+
+        var due = await _service.ListDuePaymentsAsync(1, 10);
+
+        Assert.Equal(2, due.TotalCount);
+        var a = due.Items.Single(x => x.TenantId == tenantA);
+        Assert.Equal(invoiceA.Id, a.InvoiceId);
+        Assert.Equal(invoiceA.Number, a.InvoiceNumber);
+        Assert.Equal(1000m, a.Total);
+        Assert.Equal(0m, a.Paid);
+        Assert.Equal(1000m, a.AmountDue);
+        Assert.True(a.IsOverdue);
+        Assert.Equal(5, a.DaysOverdue);
+        var b = due.Items.Single(x => x.TenantId == tenantB);
+        Assert.Equal(1000m, b.AmountDue);
+        Assert.False(b.IsOverdue);
+        Assert.Equal(0, b.DaysOverdue);
+    }
+
+    [Fact]
+    public async Task Due_payments_report_excludes_settled_void_and_draft_invoices()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("DUEEXC", trialDays: 0);
+        var versionId = plan.Value!.PublishedVersionId!.Value;
+        var now = _time.Now.UtcDateTime;
+        var paidInvoice = await CreateInvoiceForTenantAsync(Guid.NewGuid(), versionId);
+        var voidInvoice = await CreateInvoiceForTenantAsync(Guid.NewGuid(), versionId);
+        var draftInvoice = await CreateInvoiceForTenantAsync(Guid.NewGuid(), versionId);
+        await SetInvoiceAsync(paidInvoice.Id, now.AddDays(-2), 1000m, InvoiceStatus.Paid);
+        await SetInvoiceAsync(voidInvoice.Id, now.AddDays(-2), 0m, InvoiceStatus.Void);
+        await SetInvoiceAsync(draftInvoice.Id, now.AddDays(-2), 0m, InvoiceStatus.Draft);
+
+        var due = await _service.ListDuePaymentsAsync(1, 10);
+
+        Assert.Equal(0, due.TotalCount);
+        Assert.Empty(due.Items);
+    }
+
+    [Fact]
+    public async Task Due_payments_report_shows_the_partial_balance_as_amount_due()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("DUEPART", trialDays: 0);
+        var invoice = await CreateInvoiceForTenantAsync(Guid.NewGuid(), plan.Value!.PublishedVersionId!.Value);
+        await SetInvoiceAsync(invoice.Id, _time.Now.UtcDateTime.AddDays(-1), 400m, InvoiceStatus.Overdue);
+
+        var due = await _service.ListDuePaymentsAsync(1, 10);
+
+        var item = due.Items.Single();
+        Assert.Equal(1000m, item.Total);
+        Assert.Equal(400m, item.Paid);
+        Assert.Equal(600m, item.AmountDue);
+        Assert.True(item.IsOverdue);
+        Assert.Equal(1, item.DaysOverdue);
+    }
+
+    [Fact]
+    public async Task Due_payments_report_orders_most_overdue_first()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("DUEORD", trialDays: 0);
+        var versionId = plan.Value!.PublishedVersionId!.Value;
+        var now = _time.Now.UtcDateTime;
+        var latest = await CreateInvoiceForTenantAsync(Guid.NewGuid(), versionId);
+        var earliest = await CreateInvoiceForTenantAsync(Guid.NewGuid(), versionId);
+        var middle = await CreateInvoiceForTenantAsync(Guid.NewGuid(), versionId);
+        await SetInvoiceAsync(latest.Id, now.AddDays(7), 0m, InvoiceStatus.Issued);
+        await SetInvoiceAsync(earliest.Id, now.AddDays(-10), 0m, InvoiceStatus.Overdue);
+        await SetInvoiceAsync(middle.Id, now.AddDays(-2), 0m, InvoiceStatus.Overdue);
+
+        var due = await _service.ListDuePaymentsAsync(1, 10);
+
+        Assert.Equal(new[] { earliest.Id, middle.Id, latest.Id }, due.Items.Select(x => x.InvoiceId).ToArray());
+    }
+
     [Fact]
     public async Task Plan_with_current_subscriptions_cannot_be_archived()
     {

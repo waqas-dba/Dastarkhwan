@@ -62,6 +62,13 @@ public sealed record InvoiceLineDto(string Description, decimal Quantity, decima
 public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, DateTime IssuedAtUtc, DateTime DueAtUtc,
     DateTime PeriodStartUtc, DateTime PeriodEndUtc, string Currency, decimal Subtotal, decimal Total, decimal Paid,
     decimal Outstanding, InvoiceStatus Status, IReadOnlyList<InvoiceLineDto> Lines);
+/// <summary>One open invoice on the platform payments-due report (D-040): what a tenant
+/// still owes the platform, across all tenants, most overdue first. AmountDue is
+/// Total − Paid; IsOverdue and DaysOverdue are evaluated against the due date at query
+/// time (DaysOverdue is 0 when the invoice is not yet due).</summary>
+public sealed record DuePaymentDto(Guid TenantId, Guid InvoiceId, string InvoiceNumber, string Purpose,
+    DateTime IssuedAtUtc, DateTime DueAtUtc, string Currency, decimal Total, decimal Paid,
+    decimal AmountDue, bool IsOverdue, int DaysOverdue);
 /// <summary>TenantId, InvoiceNumber and PlanName are populated on operator-facing views
 /// (the pending-review queue, a recorded cash payment) so an operator can tell whose
 /// payment it is (G-1); tenant-facing lists leave them null.</summary>
@@ -126,6 +133,7 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<SubscriptionPage<DuePaymentDto>> ListDuePaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(UpsertPaymentInstructionRequest request, CancellationToken ct = default);
     Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);

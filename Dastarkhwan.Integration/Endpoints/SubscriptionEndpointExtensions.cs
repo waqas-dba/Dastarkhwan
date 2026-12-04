@@ -99,6 +99,9 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/{tenantId:guid}/extend-trial", async (Guid tenantId, int additionalDays, ChangeSubscriptionRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.ExtendTrialAsync(tenantId, additionalDays, request, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/grace-extension", async (Guid tenantId, ExtendGracePeriodRequest request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.ExtendGracePeriodAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/", async (Guid? tenantId, SubscriptionStatus? status, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListSubscriptionsAsync(tenantId, status, page ?? 1, pageSize ?? 50, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");

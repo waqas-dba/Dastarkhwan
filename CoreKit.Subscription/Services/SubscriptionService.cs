@@ -177,7 +177,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         return new SubscriptionSummaryDto(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
             row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
             row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
-            row.CancelAtUtc, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct));
+            row.GraceExtensionDays, row.CancelAtUtc, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct));
     }
 
     private async Task<IReadOnlyList<SubscriptionSummaryDto>> ToSummariesAsync(
@@ -208,7 +208,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             return new SubscriptionSummaryDto(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
                 row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
                 row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
-                row.CancelAtUtc, values);
+                row.GraceExtensionDays, row.CancelAtUtc, values);
         }).ToArray();
     }
 

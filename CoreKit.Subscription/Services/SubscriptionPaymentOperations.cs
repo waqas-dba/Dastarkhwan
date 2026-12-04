@@ -224,9 +224,17 @@ public sealed partial class SubscriptionService
                     await AddAuditAsync(payment.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
                 }
             }
+            // Consume-once (D-041, owner's decision after the independent review): a
+            // payment that settles a PAST-DUE subscription ends the grace episode that
+            // used the platform extension, so the accumulated days are spent and reset.
+            // The reset is conditioned on the previous status on purpose: a payment that
+            // settles while the subscription is Active (an on-time renewal) never entered
+            // grace and must leave a banked grant untouched for its first episode.
+            var wasPastDue = subscription.Status == SubscriptionStatus.PastDue;
             subscription.Status = SubscriptionStatus.Active; subscription.CurrentPeriodStartsAtUtc = invoice.PeriodStartUtc;
             subscription.CurrentPeriodEndsAtUtc = invoice.PeriodEndUtc; subscription.TrialEndsAtUtc = null;
             subscription.GraceEndsAtUtc = null;
+            if (wasPastDue) subscription.GraceExtensionDays = 0;
             // A scheduled cancellation is revoked only by a payment that covers a period
             // starting at or after the cancellation date; older payments leave it in place.
             if (subscription.CancelAtUtc is { } cancelAt && invoice.PeriodStartUtc >= cancelAt)

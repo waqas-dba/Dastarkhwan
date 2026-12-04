@@ -866,6 +866,22 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _db.SaveChangesAsync();
     }
 
+    // D-041 setup: a paid-up Active subscription for the tenant — plan requested, the
+    // initial invoice submitted and operator-verified (the D-029 activation path).
+    private async Task ActivatePaidSubscriptionAsync(Guid tenantId, Guid planVersionId, string key)
+    {
+        _tenant.Id = tenantId;
+        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        Assert.True(requested.IsSuccess);
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, 1000m, null, $"key-{key}"));
+        Assert.True(payment.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(SubscriptionStatus.Active, current.Value!.Status);
+    }
+
     [Fact]
     public async Task Due_payments_report_lists_open_invoices_across_tenants()
     {
@@ -952,6 +968,306 @@ public sealed class SubscriptionServiceTests : IDisposable
         var due = await _service.ListDuePaymentsAsync(1, 10);
 
         Assert.Equal(new[] { earliest.Id, middle.Id, latest.Id }, due.Items.Select(x => x.InvoiceId).ToArray());
+    }
+
+    [Fact]
+    public async Task Grace_extension_while_past_due_shifts_the_grace_end_and_accumulates()
+    {
+        // D-041: extending a subscription that is already in grace moves its grace end
+        // by the granted days, and repeated grants accumulate on GraceExtensionDays.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEPAST", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "gracepast");
+
+        _time.Now = _time.Now.AddMonths(1).AddDays(1); // 2027-01-04: first period over, unpaid
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var pastDue = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.PastDue, pastDue.Status);
+        // Period start 2027-01-03 + the plan's 3 grace days.
+        Assert.Equal(new DateTime(2027, 1, 6, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
+
+        var extended = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(5, "Owner is travelling; give the store more time."));
+        Assert.True(extended.IsSuccess);
+        Assert.Equal(5, extended.Value!.GraceExtensionDays);
+        Assert.Equal(new DateTime(2027, 1, 11, 10, 0, 0, DateTimeKind.Utc), extended.Value.GraceEndsAtUtc);
+
+        var extendedAgain = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(2, "Still arranging the transfer."));
+        Assert.True(extendedAgain.IsSuccess);
+        Assert.Equal(7, extendedAgain.Value!.GraceExtensionDays);
+        Assert.Equal(new DateTime(2027, 1, 13, 10, 0, 0, DateTimeKind.Utc), extendedAgain.Value.GraceEndsAtUtc);
+
+        var audit = await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.Operation == "subscription.grace_extended").ToListAsync();
+        Assert.Equal(2, audit.Count);
+        Assert.Contains(audit, x => x.Reason != null && x.Reason.Contains("accumulated extension is now 7"));
+    }
+
+    [Fact]
+    public async Task Grace_extension_while_active_applies_when_grace_next_begins()
+    {
+        // D-041: an extension granted while Active has no grace end to shift; the days
+        // wait on the subscription and the lifecycle adds them when grace begins.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEACT", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "graceact");
+
+        var extended = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(4, "Festival season cash-flow cover."));
+        Assert.True(extended.IsSuccess);
+        Assert.Equal(4, extended.Value!.GraceExtensionDays);
+        Assert.Null(extended.Value.GraceEndsAtUtc);
+
+        _time.Now = _time.Now.AddMonths(1).AddDays(1);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var pastDue = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.PastDue, pastDue.Status);
+        // Period start 2027-01-03 + plan grace 3 + extension 4.
+        Assert.Equal(new DateTime(2027, 1, 10, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
+    }
+
+    [Fact]
+    public async Task Entitlement_reader_honours_the_extended_grace()
+    {
+        // D-041: inside the extended window — past the ORIGINAL grace end — the reader
+        // still reports the subscription entitled; past the extended end it does not.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEREAD", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "graceread");
+
+        _time.Now = _time.Now.AddMonths(1).AddDays(1); // PastDue; original grace ends 2027-01-06
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var extended = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(5, "More time granted by the platform."));
+        Assert.True(extended.IsSuccess); // grace now ends 2027-01-11
+
+        _time.Now = new DateTimeOffset(2027, 1, 8, 10, 0, 0, TimeSpan.Zero);
+        Assert.Equal(SubscriptionStatus.PastDue, await _entitlements.GetStatusAsync(tenantId));
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+
+        _time.Now = new DateTimeOffset(2027, 1, 12, 10, 0, 0, TimeSpan.Zero);
+        Assert.Equal(SubscriptionStatus.Expired, await _entitlements.GetStatusAsync(tenantId));
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+    }
+
+    [Fact]
+    public async Task Grace_extension_rejects_a_cancelled_subscription()
+    {
+        // D-041: cancellation is final for this lever — it is the one status that stays
+        // rejected now that expired subscriptions may be extended.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACECXL", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        Assert.True(requested.IsSuccess);
+        var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
+        Assert.True(cancelled.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Cancelled, cancelled.Value!.Status);
+
+        var rejected = await _service.ExtendGracePeriodAsync(_tenant.Id.Value,
+            new ExtendGracePeriodRequest(10, "Please reopen grace."));
+        Assert.False(rejected.IsSuccess);
+        Assert.Equal("subscription.grace_extension_not_allowed", rejected.Failure!.Code);
+        Assert.Equal(409, rejected.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Grace_extension_revives_an_expired_subscription_into_grace()
+    {
+        // D-041 (owner's decision): an extension granted to an EXPIRED subscription
+        // revives it into grace — PastDue with a fresh window of the granted days from
+        // the grant moment — instead of adding days to a grace end that is long past.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEREV", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "gracerev");
+
+        _time.Now = _time.Now.AddMonths(1).AddDays(1); // PastDue; grace ends 2027-01-06
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        _time.Now = new DateTimeOffset(2027, 1, 7, 10, 0, 0, TimeSpan.Zero); // grace over
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var expired = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.Expired, expired.Status);
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+
+        var revived = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(6, "Owner returned; reopen the store's grace."));
+        Assert.True(revived.IsSuccess);
+        Assert.Equal(SubscriptionStatus.PastDue, revived.Value!.Status);
+        Assert.Equal(6, revived.Value.GraceExtensionDays);
+        Assert.Equal(_time.Now.AddDays(6).UtcDateTime, revived.Value.GraceEndsAtUtc);
+
+        // The reader treats the revived subscription as in-grace, and the lifecycle
+        // sweep leaves it alone while the fresh window is running.
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.Equal(0, await _service.ProcessDueAsync(50));
+        var still = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.PastDue, still.Status);
+    }
+
+    [Fact]
+    public async Task Grace_extension_is_consumed_when_a_past_due_subscription_pays()
+    {
+        // D-041 consume-once (owner's decision after the independent review): paying
+        // out of grace ends the episode that used the extension, so the accumulated
+        // days are spent — the counter resets instead of lengthening every future
+        // grace window forever.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEPAY", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "gracepay");
+
+        _time.Now = _time.Now.AddMonths(1).AddDays(1); // PastDue; grace ends 2027-01-06
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var extended = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(5, "Give the store time to arrange the transfer."));
+        Assert.True(extended.IsSuccess);
+        Assert.Equal(5, extended.Value!.GraceExtensionDays);
+
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single(x => x.Status == InvoiceStatus.Issued);
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "REF-GRACEPAY", _time.Now.UtcDateTime, invoice.Total, null, "key-gracepay"));
+        Assert.True(payment.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(SubscriptionStatus.Active, current.Value!.Status);
+        Assert.Equal(0, current.Value.GraceExtensionDays);
+    }
+
+    [Fact]
+    public async Task Revived_grace_lapsing_expires_the_subscription_and_resets_the_extension()
+    {
+        // D-041 consume-once: a revived subscription whose fresh grace window runs out
+        // unpaid is expired by the sweep, and the revival grant is spent with the
+        // episode — the row rests at zero, ready for any future grant to start fresh.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACELAPSE", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "gracelapse");
+
+        _time.Now = _time.Now.AddMonths(1).AddDays(1); // PastDue; grace ends 2027-01-06
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        _time.Now = new DateTimeOffset(2027, 1, 7, 10, 0, 0, TimeSpan.Zero); // grace over
+        Assert.True(await _service.ProcessDueAsync(50) > 0); // Expired
+
+        var revived = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(6, "Owner returned; reopen the store's grace."));
+        Assert.True(revived.IsSuccess);
+        Assert.Equal(6, revived.Value!.GraceExtensionDays); // revived window ends 2027-01-13
+
+        _time.Now = _time.Now.AddDays(7); // 2027-01-14: the revived window has lapsed
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.Expired, row.Status);
+        Assert.Equal(0, row.GraceExtensionDays);
+    }
+
+    [Fact]
+    public async Task Banked_extension_survives_an_on_time_renewal_and_applies_at_the_first_grace()
+    {
+        // D-041 consume-once: a grant banked while Active is NOT spent by an ordinary
+        // renewal that never enters grace (settlement runs with prior status Active);
+        // it persists and is picked up when the first grace episode actually begins.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEBANK", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "gracebank");
+
+        var granted = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(4, "Banked cover for a hard month ahead."));
+        Assert.True(granted.IsSuccess);
+        Assert.Equal(4, granted.Value!.GraceExtensionDays);
+
+        var renewal = await _service.RenewAsync();
+        Assert.True(renewal.IsSuccess);
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value!.Id,
+            "BankTransfer", "REF-GRACEBANK", _time.Now.UtcDateTime, renewal.Value.Total, null, "key-gracebank"));
+        Assert.True(payment.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var current = await _service.GetCurrentAsync();
+        Assert.Equal(SubscriptionStatus.Active, current.Value!.Status);
+        Assert.Equal(4, current.Value.GraceExtensionDays); // untouched by the on-time renewal
+
+        // Run past the renewed period's end (2027-02-03) unpaid: the first grace
+        // episode begins and the banked days join the plan's grace days.
+        _time.Now = new DateTimeOffset(2027, 2, 4, 10, 0, 0, TimeSpan.Zero);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var pastDue = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.PastDue, pastDue.Status);
+        // Period start 2027-02-03 + plan grace 3 + banked extension 4.
+        Assert.Equal(new DateTime(2027, 2, 10, 10, 0, 0, DateTimeKind.Utc), pastDue.GraceEndsAtUtc);
+        Assert.Equal(4, pastDue.GraceExtensionDays); // episode running — not yet consumed
+    }
+
+    [Fact]
+    public async Task New_grant_after_consumption_accumulates_from_zero()
+    {
+        // D-041 consume-once: once an episode has spent a grant, the next grant starts
+        // from zero — it does not stack on top of the consumed total.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEFRESH", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "gracefresh");
+
+        _time.Now = _time.Now.AddMonths(1).AddDays(1); // PastDue
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+        var first = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(5, "First rescue."));
+        Assert.True(first.IsSuccess);
+        Assert.Equal(5, first.Value!.GraceExtensionDays);
+
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single(x => x.Status == InvoiceStatus.Issued);
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "REF-GRACEFRESH", _time.Now.UtcDateTime, invoice.Total, null, "key-gracefresh"));
+        Assert.True(payment.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        var settled = await _service.GetCurrentAsync();
+        Assert.Equal(SubscriptionStatus.Active, settled.Value!.Status);
+        Assert.Equal(0, settled.Value.GraceExtensionDays); // consumed by the ended episode
+
+        var second = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(3, "A second, separate difficulty."));
+        Assert.True(second.IsSuccess);
+        Assert.Equal(3, second.Value!.GraceExtensionDays); // 3, not 5 + 3
+    }
+
+    [Fact]
+    public async Task Grace_extension_validates_days_reason_and_existence()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("GRACEVAL", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "graceval");
+
+        var zero = await _service.ExtendGracePeriodAsync(tenantId, new ExtendGracePeriodRequest(0, "Reason."));
+        Assert.False(zero.IsSuccess);
+        Assert.Equal("subscription.grace_extension_days_invalid", zero.Failure!.Code);
+
+        var tooMany = await _service.ExtendGracePeriodAsync(tenantId, new ExtendGracePeriodRequest(91, "Reason."));
+        Assert.False(tooMany.IsSuccess);
+        Assert.Equal("subscription.grace_extension_days_invalid", tooMany.Failure!.Code);
+
+        var noReason = await _service.ExtendGracePeriodAsync(tenantId, new ExtendGracePeriodRequest(10, "  "));
+        Assert.False(noReason.IsSuccess);
+        Assert.Equal("subscription.grace_extension_reason_required", noReason.Failure!.Code);
+
+        var longReason = await _service.ExtendGracePeriodAsync(tenantId, new ExtendGracePeriodRequest(10, new string('x', 501)));
+        Assert.False(longReason.IsSuccess);
+        Assert.Equal("subscription.grace_extension_reason_required", longReason.Failure!.Code);
+
+        var missing = await _service.ExtendGracePeriodAsync(Guid.NewGuid(), new ExtendGracePeriodRequest(10, "Nobody home."));
+        Assert.False(missing.IsSuccess);
+        Assert.Equal("subscription.not_found", missing.Failure!.Code);
+
+        // None of the rejected calls touched the subscription.
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(0, row.GraceExtensionDays);
+        Assert.Null(row.GraceEndsAtUtc);
     }
 
     [Fact]

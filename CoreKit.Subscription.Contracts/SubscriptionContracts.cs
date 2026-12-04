@@ -39,7 +39,7 @@ public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, Pla
 public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId, Guid PlanVersionId, string PlanName,
     int PlanVersion, SubscriptionStatus Status, BillingCycle BillingCycle, decimal AgreedPrice, string Currency,
     DateTime StartsAtUtc, DateTime? CurrentPeriodEndsAtUtc, DateTime? TrialEndsAtUtc, DateTime? GraceEndsAtUtc,
-    DateTime? CancelAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
+    int GraceExtensionDays, DateTime? CancelAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = true);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
@@ -58,6 +58,13 @@ public sealed record VerifyManualPaymentRequest(string? Reason = null);
 /// invoice (D-029). The method is fixed to Cash by the endpoint; Note is the operator's
 /// optional note, kept on the payment as its remarks.</summary>
 public sealed record RecordCashPaymentRequest(Guid InvoiceId, decimal Amount, string? Note = null);
+/// <summary>Platform owner extending one tenant's subscription grace period (D-041) —
+/// per-store under the one-tenant-one-store model. AdditionalDays (1–90) accumulates on
+/// the subscription and, when the subscription is already in grace, shifts its grace end
+/// by the same amount; granted to an expired subscription it revives the subscription
+/// into grace for the granted days. Reason is required and is recorded on the audit
+/// entry.</summary>
+public sealed record ExtendGracePeriodRequest(int AdditionalDays, string Reason);
 public sealed record InvoiceLineDto(string Description, decimal Quantity, decimal UnitPrice, decimal Amount);
 public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, DateTime IssuedAtUtc, DateTime DueAtUtc,
     DateTime PeriodStartUtc, DateTime PeriodEndUtc, string Currency, decimal Subtotal, decimal Total, decimal Paid,
@@ -129,6 +136,7 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> ReactivateAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendTrialAsync(Guid tenantId, int additionalDays, ChangeSubscriptionRequest request, CancellationToken ct = default);
+    Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendGracePeriodAsync(Guid tenantId, ExtendGracePeriodRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default);

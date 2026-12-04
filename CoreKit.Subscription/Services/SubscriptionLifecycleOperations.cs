@@ -51,7 +51,12 @@ public sealed partial class SubscriptionService
 
             if (row.Status == SubscriptionStatus.PastDue)
             {
-                row.Status = SubscriptionStatus.Expired; row.GraceEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
+                // The grace episode ends here, so the platform extension that lengthened
+                // it is consumed (D-041, owner's consume-once decision after the
+                // independent review): the counter resets, and a later revival starts
+                // from zero — its grant accumulates fresh, it does not inherit these days.
+                row.Status = SubscriptionStatus.Expired; row.GraceEndsAtUtc = null; row.GraceExtensionDays = 0;
+                row.ConcurrencyStamp = Guid.NewGuid();
                 await AddAuditAsync(row.TenantId, "subscription.expired", "subscription", row.Id, "Grace period ended.", ct);
                 continue;
             }
@@ -70,7 +75,9 @@ public sealed partial class SubscriptionService
             if (version is null || version.Status != PlanStatus.Published || version.Plan.Status != PlanStatus.Published)
             {
                 row.Status = SubscriptionStatus.PastDue;
-                row.GraceEndsAtUtc = periodStart.AddDays(row.GracePeriodDays);
+                // The accumulated platform grace extension (D-041) is part of the grace
+                // window wherever it is computed, not just in the renewal path below.
+                row.GraceEndsAtUtc = periodStart.AddDays(row.GracePeriodDays + row.GraceExtensionDays);
                 row.ConcurrencyStamp = Guid.NewGuid();
                 await AddAuditAsync(row.TenantId, "subscription.renewal_blocked", "subscription", row.Id,
                     "Renewal plan is unavailable.", ct);
@@ -98,8 +105,13 @@ public sealed partial class SubscriptionService
             }
             else
             {
-                row.Status = row.GracePeriodDays > 0 ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
-                row.GraceEndsAtUtc = row.GracePeriodDays > 0 ? periodStart.AddDays(row.GracePeriodDays) : null;
+                // The platform-granted extension (D-041) counts toward grace exactly like
+                // the plan's own grace days: a subscription whose plan carries no grace
+                // still enters PastDue while an extension is on record, and its grace end
+                // is the period start plus both.
+                var graceDays = row.GracePeriodDays + row.GraceExtensionDays;
+                row.Status = graceDays > 0 ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
+                row.GraceEndsAtUtc = graceDays > 0 ? periodStart.AddDays(graceDays) : null;
             }
             await AddAuditAsync(row.TenantId, changedPlan ? "subscription.plan_changed" : "subscription.renewal_invoice_issued",
                 "subscription", row.Id, null, ct);

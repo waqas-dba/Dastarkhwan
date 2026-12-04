@@ -78,6 +78,16 @@ public sealed class TenantSubscription
     public string PlanNameSnapshot { get; set; } = null!;
     public int PlanVersionNumber { get; set; }
     public int GracePeriodDays { get; set; }
+    // Accumulated platform-granted grace extension days (D-041). The platform owner adds
+    // days to one tenant's subscription — per-store under the one-tenant-one-store model —
+    // when the business needs more time; the total is added to GracePeriodDays wherever the
+    // lifecycle computes GraceEndsAtUtc on entering PastDue, and shifts an already-running
+    // GraceEndsAtUtc when the extension is granted mid-grace. Granted to an Expired
+    // subscription, the extension revives it into PastDue with a fresh grace window of the
+    // granted days starting at the grant moment. It never decreases and is not a plan term:
+    // a plan change re-snapshots GracePeriodDays from the new version but leaves this
+    // accumulated extension untouched.
+    public int GraceExtensionDays { get; set; }
     public string? TermsReason { get; set; }
     public DateTime StartsAtUtc { get; set; }
     public DateTime CurrentPeriodStartsAtUtc { get; set; }

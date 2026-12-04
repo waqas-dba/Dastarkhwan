@@ -242,6 +242,35 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     }
 
     [Fact]
+    public async Task Grace_extension_is_denied_without_platform_permission()
+    {
+        // D-041: the grace extension is a platform write on another tenant's
+        // subscription, so it denies through the standard guard failure for an actor
+        // without the platform permission — and fails closed with no checker wired —
+        // while the privileged operator succeeds. The zero-price plan makes the
+        // assigned subscription Active, a status the extension accepts.
+        var setup = Service(AllowAll);
+        var plan = await CreatePublishedPlanAsync(setup, "GRACEGUARD", monthlyPrice: 0);
+        var tenantId = Guid.NewGuid();
+        var assigned = await setup.AssignAsync(new AssignSubscriptionRequest(tenantId, plan.PublishedVersionId!.Value, BillingCycle.Monthly));
+        Assert.True(assigned.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Active, assigned.Value!.Status);
+
+        var denied = await Service(DenyAll).ExtendGracePeriodAsync(tenantId, new ExtendGracePeriodRequest(5, "More time."));
+        Assert.False(denied.IsSuccess);
+        Assert.Equal("subscription.forbidden", denied.Failure!.Code);
+        Assert.Equal(403, denied.Failure.HttpStatus);
+
+        var unwired = await Service(null).ExtendGracePeriodAsync(tenantId, new ExtendGracePeriodRequest(5, "More time."));
+        Assert.False(unwired.IsSuccess);
+        Assert.Equal("subscription.forbidden", unwired.Failure!.Code);
+
+        var allowed = await setup.ExtendGracePeriodAsync(tenantId, new ExtendGracePeriodRequest(5, "More time."));
+        Assert.True(allowed.IsSuccess);
+        Assert.Equal(5, allowed.Value!.GraceExtensionDays);
+    }
+
+    [Fact]
     public async Task System_call_scope_lets_composition_assign_without_platform_permission()
     {
         var setup = Service(AllowAll);

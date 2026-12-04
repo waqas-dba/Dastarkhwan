@@ -601,6 +601,9 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<DateTime?>("GraceEndsAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<int>("GraceExtensionDays")
+                        .HasColumnType("integer");
+
                     b.Property<int>("GracePeriodDays")
                         .HasColumnType("integer");
 

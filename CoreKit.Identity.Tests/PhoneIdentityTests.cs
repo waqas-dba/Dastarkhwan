@@ -170,14 +170,14 @@ public sealed class PhoneIdentityTests : IDisposable
             Email = "gate@example.com",
             Password = "SignupPass123!"
         });
-        ResultAssert.Fails(byEmail, IdentityErrorKind.Validation, "validation.failed");
+        ResultAssert.Fails(byEmail, IdentityErrorKind.Forbidden, "auth.email_not_confirmed");
 
         var byPhone = await strict.LoginAsync(new LoginRequest
         {
             Email = "03211234567",
             Password = "SignupPass123!"
         });
-        ResultAssert.Fails(byPhone, IdentityErrorKind.Validation, "validation.failed");
+        ResultAssert.Fails(byPhone, IdentityErrorKind.Forbidden, "auth.email_not_confirmed");
 
         // Confirm the email (the only verification channel) and the phone login opens.
         using (var db = _env.NewContext())

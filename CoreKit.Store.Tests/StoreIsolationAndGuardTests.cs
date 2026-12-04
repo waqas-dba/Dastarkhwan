@@ -1,0 +1,200 @@
+using System.Security.Claims;
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Persistence;
+using CoreKit.Store.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace CoreKit.Store.Tests;
+
+/// <summary>
+/// D-030-pattern coverage for Store (D-048): the tenant query filters isolate tenants at
+/// the DbContext level and fail closed with no resolved tenant; the service-layer guard
+/// denies an actor who lacks the operation's permission (or when no checker is wired),
+/// while system composition without an actor proceeds; and the cross-module resolver
+/// answers by explicit tenant id with no ambient tenant at all.
+/// </summary>
+public sealed class StoreIsolationAndGuardTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly StoreDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
+    private readonly Guid _actor = Guid.NewGuid();
+    private readonly HashSet<Guid> _knownTenants = new();
+
+    public StoreIsolationAndGuardTests()
+    {
+        _connection.Open();
+        _db = new StoreDbContext(new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db.Database.EnsureCreated();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+
+    private StoreService Service(IStorePermissionChecker? checker, bool withActor = true)
+    {
+        var accessor = new HttpContextAccessor();
+        if (withActor)
+        {
+            accessor.HttpContext = new DefaultHttpContext();
+            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        }
+        return new StoreService(_db, _tenant, accessor, _time, new FakeTenantIdLookup(_knownTenants), checker);
+    }
+
+    private static FakeStorePermissionChecker AllowAll => new(allowAll: true);
+    private static FakeStorePermissionChecker DenyAll => new();
+
+    private async Task<StoreDto> CreateStoreAsync(Guid tenantId, string slug)
+    {
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+        var result = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest($"Store {slug}", slug));
+        Assert.True(result.IsSuccess);
+        return result.Value!;
+    }
+
+    [Fact]
+    public async Task Tenant_query_filter_hides_other_tenants_stores_and_fails_closed_without_a_tenant()
+    {
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await CreateStoreAsync(tenantA, "store-a");
+        await CreateStoreAsync(tenantB, "store-b");
+
+        _tenant.Id = tenantA;
+        var visibleToA = await _db.Stores.Select(x => x.Slug).ToListAsync();
+        Assert.Equal(new[] { "store-a" }, visibleToA);
+
+        _tenant.Id = tenantB;
+        var visibleToB = await _db.Stores.Select(x => x.Slug).ToListAsync();
+        Assert.Equal(new[] { "store-b" }, visibleToB);
+
+        // No resolved tenant: the filtered sets return nothing — fail closed, never all rows.
+        _tenant.Id = null;
+        Assert.Empty(await _db.Stores.ToListAsync());
+        Assert.Empty(await _db.AuditLogs.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Get_store_by_id_from_another_tenant_is_not_found()
+    {
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        var storeA = await CreateStoreAsync(tenantA, "store-a");
+        await CreateStoreAsync(tenantB, "store-b");
+
+        _tenant.Id = tenantB;
+        var result = await Service(AllowAll).GetStoreAsync(storeA.Id);
+
+        // Indistinguishable from a store that does not exist at all.
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.not_found", result.Failure!.Code);
+        Assert.Equal(404, result.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Guard_denies_writes_without_the_manage_permission()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId, "store-a");
+        _tenant.Id = tenantId;
+        var viewOnly = Service(new FakeStorePermissionChecker(false, StorePermissionNames.View));
+
+        var update = await viewOnly.UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Renamed", null, null, null, null, null, null, "PKR", "en-PK", true));
+        Assert.False(update.IsSuccess);
+        Assert.Equal("store.forbidden", update.Failure!.Code);
+        Assert.Equal(403, update.Failure.HttpStatus);
+
+        var activate = await viewOnly.ActivateAsync(new ChangeStoreStatusRequest());
+        Assert.False(activate.IsSuccess);
+        Assert.Equal("store.forbidden", activate.Failure!.Code);
+
+        // The read the checker DOES allow still works.
+        var read = await viewOnly.GetCurrentStoreAsync();
+        Assert.True(read.IsSuccess);
+    }
+
+    [Fact]
+    public async Task Guard_denies_a_second_create_without_the_manage_permission()
+    {
+        var tenantId = Guid.NewGuid();
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+
+        var result = await Service(DenyAll).CreateStoreAsync(new CreateStoreRequest("Nope", "nope"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.forbidden", result.Failure!.Code);
+        Assert.Empty(await _db.Stores.IgnoreQueryFilters().ToListAsync());
+    }
+
+    [Fact]
+    public async Task Guard_denies_reads_without_the_view_permission_and_empties_the_audit_list()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId, "store-a");
+        _tenant.Id = tenantId;
+        var denied = Service(DenyAll);
+
+        var read = await denied.GetCurrentStoreAsync();
+        Assert.False(read.IsSuccess);
+        Assert.Equal("store.forbidden", read.Failure!.Code);
+
+        var page = await denied.ListAuditAsync(1, 10);
+        Assert.Equal(0, page.TotalCount);
+        Assert.Empty(page.Items);
+    }
+
+    [Fact]
+    public async Task Guard_fails_closed_for_an_actor_when_no_checker_is_wired()
+    {
+        var tenantId = Guid.NewGuid();
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+
+        var result = await Service(null).CreateStoreAsync(new CreateStoreRequest("Nope", "nope"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.forbidden", result.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task System_composition_without_an_actor_proceeds_without_a_checker()
+    {
+        // Server code inside the trust boundary (seeders, future onboarding) calls with
+        // no authenticated actor: the guard does not apply, exactly as in Subscription.
+        var tenantId = Guid.NewGuid();
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+
+        var result = await Service(null, withActor: false).CreateStoreAsync(new CreateStoreRequest("System Made", "system-made"));
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(StoreStatus.Draft, result.Value!.Status);
+    }
+
+    [Fact]
+    public async Task Resolver_answers_by_tenant_without_a_resolved_tenant()
+    {
+        var tenantId = Guid.NewGuid();
+        var store = await CreateStoreAsync(tenantId, "store-a");
+
+        _tenant.Id = null; // the resolver must not depend on ambient tenant state
+        var resolver = new StoreResolver(_db);
+
+        var summary = await resolver.GetStoreByTenantAsync(tenantId);
+        Assert.NotNull(summary);
+        Assert.Equal(store.Id, summary!.StoreId);
+        Assert.Equal("store-a", summary.Slug);
+        Assert.Equal(StoreStatus.Draft, summary.Status);
+        Assert.Equal(StoreStatus.Draft, await resolver.GetStoreStatusAsync(tenantId));
+
+        Assert.Null(await resolver.GetStoreByTenantAsync(Guid.NewGuid()));
+        Assert.Null(await resolver.GetStoreStatusAsync(Guid.NewGuid()));
+    }
+}

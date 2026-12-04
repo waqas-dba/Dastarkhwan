@@ -7,6 +7,7 @@ using CoreKit.Identity.Outbox;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Outbox;
+using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Services;
 using Microsoft.Extensions.Configuration;
@@ -60,6 +61,13 @@ public static class IntegrationServiceCollectionExtensions
             p.Add("platform.subscriptions.manage", "Manage subscription plans and tenant agreements", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
             p.Add("platform.subscriptions.audit", "View subscription administrative audit history", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
 
+            // Store (D-048): declared here like the subscription permissions; the module
+            // itself is registered first-class by the Web host (AddStore), NOT from this
+            // composition — Integration contributes only these declarations, the
+            // permission bridge below and the endpoint mapping.
+            p.Add("store.view", "View the tenant's store profile and audit history", AccessPermissionScope.Both, platformAdministratorGrant: true);
+            p.Add("store.manage", "Create and manage the tenant's store", AccessPermissionScope.TenantOnly);
+
             // No role templates are defined here (D-045): the "Owner" template is defined
             // ONCE, by the Web host's product catalog (AddProductPermissions), which grants
             // the tenant-management and subscription permissions declared above alongside
@@ -93,6 +101,8 @@ public static class IntegrationServiceCollectionExtensions
             new TenantPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<ISubscriptionPermissionChecker>(sp =>
             new SubscriptionPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        services.TryAddScoped<IStorePermissionChecker>(sp =>
+            new StorePermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
@@ -133,6 +143,23 @@ public static class IntegrationServiceCollectionExtensions
     {
         private readonly IPermissionChecker _inner;
         public SubscriptionPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPermissionAsync(permission, ct);
+
+        public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasFreshPermissionAsync(permission, ct);
+
+        public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPlatformPermissionAsync(permission, ct);
+    }
+
+    // Same bridge shape as SubscriptionPermissionCheckerBridge: Access's IPermissionChecker
+    // is the one authority; this adapter only gives the Store module its own port (D-048).
+    private sealed class StorePermissionCheckerBridge : IStorePermissionChecker
+    {
+        private readonly IPermissionChecker _inner;
+        public StorePermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
 
         public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
             => _inner.HasPermissionAsync(permission, ct);

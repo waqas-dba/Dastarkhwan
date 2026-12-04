@@ -4,6 +4,7 @@ using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Normalization;
 using CoreKit.Identity.Persistence;
 using CoreKit.Identity.Seeding;
+using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -31,6 +32,7 @@ public static class StartupComposition
             await scope.ServiceProvider.GetRequiredService<TenantDbContext>().Database.MigrateAsync();
             await scope.ServiceProvider.GetRequiredService<AccessDbContext>().Database.MigrateAsync();
             await scope.ServiceProvider.GetRequiredService<SubscriptionDbContext>().Database.MigrateAsync();
+            await scope.ServiceProvider.GetRequiredService<StoreDbContext>().Database.MigrateAsync();
         }
         else
         {
@@ -41,7 +43,8 @@ public static class StartupComposition
                 sp.GetRequiredService<IdentityDbContext>(),
                 sp.GetRequiredService<TenantDbContext>(),
                 sp.GetRequiredService<AccessDbContext>(),
-                sp.GetRequiredService<SubscriptionDbContext>()
+                sp.GetRequiredService<SubscriptionDbContext>(),
+                sp.GetRequiredService<StoreDbContext>()
             })
             {
                 if (!await context.Database.CanConnectAsync())

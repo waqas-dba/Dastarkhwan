@@ -195,6 +195,7 @@ public static class PipelineComposition
         app.MapIdentityRegistration();
         app.MapTenants();
         app.MapSubscription();
+        app.MapStore();
         app.MapOnboarding();
         app.MapOnboardingBusiness();
         app.MapAccess();

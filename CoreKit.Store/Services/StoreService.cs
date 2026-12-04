@@ -1,0 +1,460 @@
+using System.Security.Claims;
+using System.Text;
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Domain;
+using CoreKit.Store.Persistence;
+using CoreKit.Tenant.Abstractions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Store.Services;
+
+public sealed class StoreService : IStoreService
+{
+    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+
+    private readonly StoreDbContext _db;
+    private readonly ICurrentTenant _tenant;
+    private readonly IHttpContextAccessor _http;
+    private readonly TimeProvider _time;
+    private readonly ITenantIdLookup? _tenantLookup;
+    private readonly IStorePermissionChecker? _permissions;
+
+    public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
+        ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null)
+    {
+        _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
+    }
+
+    private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
+    private Guid? ActorId
+    {
+        get
+        {
+            var value = _http.HttpContext?.User.FindFirst("sub")?.Value
+                ?? _http.HttpContext?.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            return Guid.TryParse(value, out var id) ? id : null;
+        }
+    }
+
+    private Guid? CurrentTenantId => _tenant.IsResolved ? _tenant.Id : null;
+
+    private static StoreResult<T> Fail<T>(string code, string message, int status = 400)
+        => StoreResult<T>.Fail(code, message, status);
+
+    // ---------------------------------------------------------------------------
+    // Service-layer authorization (D-030 pattern, as in Subscription). The endpoints
+    // already require these exact permissions; the service re-checks them so the
+    // operations stay safe when reached through any other composition path.
+    //  - No authenticated actor (background job, seeder, direct system composition):
+    //    the caller is server code inside the trust boundary — proceed.
+    //  - An authenticated actor: the operation's permission MUST be confirmed through
+    //    IStorePermissionChecker. A missing checker fails closed.
+    //  - Tenant writes use the fresh (cache-bypassing) check; reads the standard one.
+    // ---------------------------------------------------------------------------
+
+    private const string ForbiddenCode = "store.forbidden";
+    private const string ForbiddenMessage = "The current user does not have permission to perform this store operation.";
+
+    private bool GuardApplies => ActorId is not null;
+
+    /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
+    private async Task<StoreResult<T>?> GuardTenantAsync<T>(string permission, bool fresh, CancellationToken ct)
+    {
+        if (!GuardApplies) return null;
+        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        var allowed = fresh
+            ? await _permissions.HasFreshPermissionAsync(permission, ct)
+            : await _permissions.HasPermissionAsync(permission, ct);
+        return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    /// <summary>The same guard for the paged audit list, whose return type has no failure
+    /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
+    private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
+    {
+        if (!GuardApplies) return true;
+        if (_permissions is null) return false;
+        return await _permissions.HasPermissionAsync(permission, ct);
+    }
+
+    // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
+    // race against one of the module's unique indexes; any other database failure must
+    // surface instead of being misreported as a conflict (the D-036 discipline). The whole
+    // inner-exception chain is walked because EF Core may wrap the provider exception.
+    // Deliberately PostgreSQL-only, mirroring Subscription: the SQLite test harness never
+    // reaches the save-time race handling this guards — sequential duplicates are all
+    // rejected by the pre-insert checks inside the creation transaction.
+    internal static bool IsUniqueViolation(DbUpdateException exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is Npgsql.PostgresException { SqlState: "23505" })
+                return true;
+        return false;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Creation — the one-store rule. Runs inside a transaction holding a tenant-scoped
+    // PostgreSQL advisory transaction lock (the AccessUnitOfWork precedent): concurrent
+    // creates for the same tenant serialize on the lock, the existence check and the
+    // insert are atomic, and UNIQUE(TenantId) is the backstop whose violation maps to
+    // the same store.already_exists outcome. On non-PostgreSQL providers (the SQLite
+    // test harness) the lock call is skipped and the unique index alone arbitrates.
+    // ---------------------------------------------------------------------------
+
+    public async Task<StoreResult<StoreDto>> CreateStoreAsync(CreateStoreRequest request, CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
+        if (request is null) return Fail<StoreDto>("store.validation", "Store details are required.");
+        if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (_tenantLookup is not null && !await _tenantLookup.ExistsAsync(tenantId, ct))
+            return Fail<StoreDto>("store.tenant_not_found", "Tenant was not found.", 404);
+
+        var name = CleanText(request.Name);
+        if (name is null || name.Length > 160)
+            return Fail<StoreDto>("store.validation", "A store name of at most 160 characters is required.");
+        var slug = NormalizeSlug(request.Slug ?? name);
+        if (slug is null)
+            return Fail<StoreDto>("store.slug_invalid",
+                "The slug must be 3-80 characters of letters, digits and hyphens; supply an explicit slug if the name does not produce one.");
+        if (ReservedSlugs.Contains(slug))
+            return Fail<StoreDto>("store.slug_reserved", "That slug is reserved for the platform and cannot be used for a store.");
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        try
+        {
+            return await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                if (_db.Database.ProviderName == NpgsqlProviderName)
+                {
+                    // hashtextextended returns bigint -> matches pg_advisory_xact_lock(bigint)
+                    var lockKey = $"store:create:{tenantId:N}";
+                    await _db.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+                }
+
+                if (await _db.Stores.IgnoreQueryFilters().AnyAsync(x => x.TenantId == tenantId, ct))
+                    return Fail<StoreDto>("store.already_exists", "This tenant already has a store; a tenant owns exactly one store.", 409);
+                if (await SlugTakenAsync(slug, excludingStoreId: null, ct))
+                    return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+
+                var row = new Domain.Store
+                {
+                    Id = Guid.NewGuid(), TenantId = tenantId, Name = name, Slug = slug,
+                    DefaultCurrency = "PKR", DefaultLocale = "en-PK", IsPublic = true,
+                    Status = StoreStatus.Draft, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                };
+                _db.Stores.Add(row);
+                StageAudit(row, "store.created", null);
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                return StoreResult<StoreDto>.Success(ToDto(row));
+            });
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // A create that raced past the checks lost to one of the unique indexes;
+            // re-reading distinguishes which rule arbitrated (D-036 catch discipline).
+            _db.ChangeTracker.Clear();
+            if (await _db.Stores.IgnoreQueryFilters().AnyAsync(x => x.TenantId == tenantId, ct))
+                return Fail<StoreDto>("store.already_exists", "This tenant already has a store; a tenant owns exactly one store.", 409);
+            return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+        }
+    }
+
+    public async Task<StoreResult<StoreDto>> GetCurrentStoreAsync(CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<StoreDto>(StorePermissionNames.View, fresh: false, ct) is { } denied) return denied;
+        if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentStoreRowAsync(tenantId, ct);
+        return row is null
+            ? Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404)
+            : StoreResult<StoreDto>.Success(ToDto(row));
+    }
+
+    public async Task<StoreResult<StoreDto>> GetStoreAsync(Guid storeId, CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<StoreDto>(StorePermissionNames.View, fresh: false, ct) is { } denied) return denied;
+        if (CurrentTenantId is null) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        // The tenant query filter scopes this read: another tenant's store is
+        // indistinguishable from a missing one (store.not_found either way).
+        var row = await _db.Stores.FirstOrDefaultAsync(x => x.Id == storeId, ct);
+        return row is null
+            ? Fail<StoreDto>("store.not_found", "Store was not found.", 404)
+            : StoreResult<StoreDto>.Success(ToDto(row));
+    }
+
+    public async Task<StoreResult<StoreDto>> UpdateProfileAsync(UpdateStoreProfileRequest request, CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
+        if (request is null) return Fail<StoreDto>("store.validation", "Store profile details are required.");
+        if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentStoreRowAsync(tenantId, ct);
+        if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
+        if (ValidateProfile(request) is { } error) return Fail<StoreDto>("store.validation", error);
+
+        row.Name = CleanText(request.Name)!;
+        row.DescriptionShort = CleanText(request.DescriptionShort);
+        row.DescriptionFull = CleanText(request.DescriptionFull);
+        row.Phone = CleanText(request.Phone);
+        row.WhatsAppNumber = CleanText(request.WhatsAppNumber);
+        row.Email = CleanText(request.Email);
+        row.WebsiteUrl = CleanText(request.WebsiteUrl);
+        row.DefaultCurrency = NormalizeCurrency(request.DefaultCurrency);
+        row.DefaultLocale = string.IsNullOrWhiteSpace(request.DefaultLocale) ? "en-PK" : request.DefaultLocale.Trim();
+        row.IsPublic = request.IsPublic;
+        Touch(row);
+        StageAudit(row, "store.profile_updated", null);
+        await _db.SaveChangesAsync(ct);
+        return StoreResult<StoreDto>.Success(ToDto(row));
+    }
+
+    public async Task<StoreResult<StoreDto>> UpdateBrandingAsync(UpdateStoreBrandingRequest request, CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
+        if (request is null) return Fail<StoreDto>("store.validation", "Store branding details are required.");
+        if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentStoreRowAsync(tenantId, ct);
+        if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
+        if (!IsAbsoluteHttpUrl(request.LogoUrl) || !IsAbsoluteHttpUrl(request.CoverUrl))
+            return Fail<StoreDto>("store.validation", "Logo and cover must be absolute http or https URLs.");
+
+        row.LogoUrl = CleanText(request.LogoUrl);
+        row.CoverUrl = CleanText(request.CoverUrl);
+        Touch(row);
+        StageAudit(row, "store.branding_updated", null);
+        await _db.SaveChangesAsync(ct);
+        return StoreResult<StoreDto>.Success(ToDto(row));
+    }
+
+    public async Task<StoreResult<StoreDto>> ChangeSlugAsync(ChangeStoreSlugRequest request, CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
+        if (request is null) return Fail<StoreDto>("store.validation", "A new slug is required.");
+        if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentStoreRowAsync(tenantId, ct);
+        if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
+
+        var slug = NormalizeSlug(request.Slug);
+        if (slug is null) return Fail<StoreDto>("store.slug_invalid", "The slug must be 3-80 characters of letters, digits and hyphens.");
+        if (ReservedSlugs.Contains(slug)) return Fail<StoreDto>("store.slug_reserved", "That slug is reserved for the platform and cannot be used for a store.");
+        if (slug == row.Slug) return StoreResult<StoreDto>.Success(ToDto(row)); // no change requested
+        if (await SlugTakenAsync(slug, row.Id, ct))
+            return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+
+        var oldSlug = row.Slug;
+        // Changing back to one of the store's own previous slugs consumes that alias:
+        // it is the live slug again, not a redirect.
+        var ownAlias = await _db.SlugAliases.FirstOrDefaultAsync(x => x.StoreId == row.Id && x.OldSlug == slug, ct);
+        if (ownAlias is not null) _db.SlugAliases.Remove(ownAlias);
+        // The outgoing slug becomes a permanent alias so links and printed QR codes
+        // issued under it keep resolving (resolution itself is the ST-09 surface).
+        if (!await _db.SlugAliases.AnyAsync(x => x.OldSlug == oldSlug, ct))
+            _db.SlugAliases.Add(new StoreSlugAlias { Id = Guid.NewGuid(), StoreId = row.Id, OldSlug = oldSlug, CreatedAtUtc = UtcNow });
+        row.Slug = slug;
+        Touch(row);
+        StageAudit(row, "store.slug_changed", $"Slug changed from '{oldSlug}' to '{slug}'.");
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+        }
+        return StoreResult<StoreDto>.Success(ToDto(row));
+    }
+
+    public Task<StoreResult<StoreDto>> ActivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
+        => ChangeStatusAsync(request, new[] { StoreStatus.Draft }, StoreStatus.Active, "store.activated", ct);
+
+    public Task<StoreResult<StoreDto>> SuspendAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
+        => ChangeStatusAsync(request, new[] { StoreStatus.Active }, StoreStatus.Suspended, "store.suspended", ct);
+
+    public Task<StoreResult<StoreDto>> ReactivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
+        => ChangeStatusAsync(request, new[] { StoreStatus.Suspended }, StoreStatus.Active, "store.reactivated", ct);
+
+    public Task<StoreResult<StoreDto>> CloseAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
+        => ChangeStatusAsync(request, new[] { StoreStatus.Draft, StoreStatus.Active, StoreStatus.Suspended }, StoreStatus.Closed, "store.closed", ct);
+
+    private async Task<StoreResult<StoreDto>> ChangeStatusAsync(ChangeStoreStatusRequest? request,
+        StoreStatus[] allowedFrom, StoreStatus target, string operation, CancellationToken ct)
+    {
+        if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
+        if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentStoreRowAsync(tenantId, ct);
+        if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
+        if (!allowedFrom.Contains(row.Status))
+            return Fail<StoreDto>("store.invalid_transition",
+                $"A {row.Status} store cannot become {target}; the transition is not part of the store lifecycle.", 409);
+
+        row.Status = target;
+        Touch(row);
+        StageAudit(row, operation, request?.Reason);
+        await _db.SaveChangesAsync(ct);
+        return StoreResult<StoreDto>.Success(ToDto(row));
+    }
+
+    public async Task<StorePage<StoreAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
+        if (!await GuardTenantListAsync(StorePermissionNames.View, ct) || CurrentTenantId is null)
+            return new StorePage<StoreAuditDto>(Array.Empty<StoreAuditDto>(), normalizedPage, normalizedSize, 0);
+        var query = _db.AuditLogs.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
+        var total = await query.CountAsync(ct);
+        var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
+        return new StorePage<StoreAuditDto>(
+            rows.Select(x => new StoreAuditDto(x.Id, x.TenantId, x.Operation, x.EntityType, x.EntityId, x.ActorId, x.Reason, x.OccurredAtUtc)).ToArray(),
+            normalizedPage, normalizedSize, total);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------
+
+    private Task<Domain.Store?> CurrentStoreRowAsync(Guid tenantId, CancellationToken ct)
+        => _db.Stores.FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+
+    /// <summary>
+    /// Slug availability in the GLOBAL public namespace: another tenant's live slug and
+    /// every retained alias block reuse, so both reads bypass the tenant query filter
+    /// by design (the same shape as Subscription's global payment-reference check).
+    /// The store's own current slug and own aliases never block the store itself.
+    /// </summary>
+    private async Task<bool> SlugTakenAsync(string slug, Guid? excludingStoreId, CancellationToken ct)
+    {
+        var excludeId = excludingStoreId ?? Guid.Empty;
+        if (await _db.Stores.IgnoreQueryFilters().AnyAsync(x => x.Slug == slug && x.Id != excludeId, ct)) return true;
+        var alias = await _db.SlugAliases.AsNoTracking().FirstOrDefaultAsync(x => x.OldSlug == slug, ct);
+        return alias is not null && alias.StoreId != excludeId;
+    }
+
+    private void Touch(Domain.Store row)
+    {
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    private void StageAudit(Domain.Store row, string operation, string? reason)
+    {
+        _db.AuditLogs.Add(new StoreAuditLog
+        {
+            Id = Guid.NewGuid(), TenantId = row.TenantId, StoreId = row.Id, BranchId = null,
+            Operation = operation, EntityType = "store", EntityId = row.Id.ToString("N"),
+            ActorId = ActorId, Reason = CleanReason(reason), OccurredAtUtc = UtcNow
+        });
+    }
+
+    private static StoreDto ToDto(Domain.Store row) => new(row.Id, row.TenantId, row.Name, row.Slug,
+        row.DescriptionShort, row.DescriptionFull, row.LogoUrl, row.CoverUrl, row.Phone, row.WhatsAppNumber,
+        row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
+        row.CreatedAtUtc, row.UpdatedAtUtc);
+
+    private static string? ValidateProfile(UpdateStoreProfileRequest request)
+    {
+        var name = CleanText(request.Name);
+        if (name is null || name.Length > 160) return "A store name of at most 160 characters is required.";
+        if (CleanText(request.DescriptionShort) is { Length: > 300 }) return "The short description must be at most 300 characters.";
+        if (CleanText(request.DescriptionFull) is { Length: > 2000 }) return "The full description must be at most 2000 characters.";
+        if (!IsPlausibleContactNumber(request.Phone)) return "The contact phone number is not a plausible phone number.";
+        if (!IsPlausibleContactNumber(request.WhatsAppNumber)) return "The WhatsApp number is not a plausible phone number.";
+        if (!IsPlausibleEmail(request.Email)) return "The public email address is not a valid email address.";
+        if (!IsAbsoluteHttpUrl(request.WebsiteUrl)) return "The website must be an absolute http or https URL.";
+        var currency = NormalizeCurrency(request.DefaultCurrency);
+        if (currency.Length != 3 || currency.Any(c => c is < 'A' or > 'Z')) return "The default currency must be a three-letter currency code.";
+        if (CleanText(request.DefaultLocale) is { Length: > 16 }) return "The default locale must be at most 16 characters.";
+        return null;
+    }
+
+    // Contact numbers are public display data, not identifiers: format is checked for
+    // plausibility only, and NO uniqueness applies anywhere (owner's contact-number
+    // model) — the same number may legitimately appear on many stores and branches.
+    private static bool IsPlausibleContactNumber(string? value)
+    {
+        var clean = CleanText(value);
+        if (clean is null) return true;
+        if (clean.Length > 32) return false;
+        var digits = 0;
+        foreach (var ch in clean)
+        {
+            if (char.IsDigit(ch)) digits++;
+            else if (ch is not ('+' or ' ' or '-' or '(' or ')')) return false;
+        }
+        return digits is >= 7 and <= 15;
+    }
+
+    private static bool IsPlausibleEmail(string? value)
+    {
+        var clean = CleanText(value);
+        if (clean is null) return true;
+        if (clean.Length > 256) return false;
+        var at = clean.IndexOf('@');
+        return at > 0 && at == clean.LastIndexOf('@') && at < clean.Length - 1 && !clean.Contains(' ');
+    }
+
+    private static bool IsAbsoluteHttpUrl(string? value)
+    {
+        var clean = CleanText(value);
+        if (clean is null) return true;
+        return clean.Length <= 500
+            && Uri.TryCreate(clean, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+    }
+
+    /// <summary>
+    /// Slug normalization (single source for create, rename and lookup): lowercase,
+    /// every run of non [a-z0-9] characters collapses to one hyphen, hyphens trimmed
+    /// from the ends; the result must be 3–80 characters or the slug is invalid (a name
+    /// with no Latin letters or digits at all produces no slug — the caller supplies
+    /// an explicit one). Reserved platform words are rejected by the callers.
+    /// </summary>
+    internal static string? NormalizeSlug(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var lowered = raw.Trim().ToLowerInvariant();
+        var builder = new StringBuilder(lowered.Length);
+        var lastWasDash = false;
+        foreach (var ch in lowered)
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+            {
+                builder.Append(ch);
+                lastWasDash = false;
+            }
+            else if (!lastWasDash && builder.Length > 0)
+            {
+                builder.Append('-');
+                lastWasDash = true;
+            }
+        }
+        var slug = builder.ToString().TrimEnd('-');
+        return slug.Length is >= 3 and <= 80 ? slug : null;
+    }
+
+    private static readonly HashSet<string> ReservedSlugs = new(StringComparer.Ordinal)
+    {
+        "account", "admin", "api", "app", "assets", "dashboard", "health", "help", "login",
+        "mail", "onboarding", "platform", "public", "qr", "register", "s", "settings",
+        "signup", "static", "store", "stores", "subscription", "subscriptions", "support",
+        "tenants", "users", "www"
+    };
+
+    private static string NormalizeCurrency(string? currency)
+        => string.IsNullOrWhiteSpace(currency) ? "PKR" : currency.Trim().ToUpperInvariant();
+
+    private static string? CleanText(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        return value.Trim();
+    }
+
+    private static string? CleanReason(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) return null;
+        var clean = reason.Trim();
+        return clean.Length <= 500 ? clean : clean[..500];
+    }
+
+    private static (int Page, int Size) NormalizePage(int page, int size)
+        => (Math.Max(1, page), Math.Clamp(size, 1, 100));
+}

@@ -1,0 +1,365 @@
+using System.Security.Claims;
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Persistence;
+using CoreKit.Store.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace CoreKit.Store.Tests;
+
+/// <summary>
+/// ST-01 foundation coverage (D-048): one store per tenant, the profile/branding/slug
+/// surface, the validated lifecycle graph and the tenant-scoped audit list. Same harness
+/// shape as the Subscription suites: SQLite in-memory (EnsureCreated), a settable tenant,
+/// a fixed clock — advanced explicitly where an assertion depends on time ordering.
+/// SQLite cannot prove the PostgreSQL advisory lock; it proves the unique indexes and
+/// every sequential path, which is the standing platform caveat for race arbitration.
+/// </summary>
+public sealed class StoreServiceTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly StoreDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
+    private readonly Guid _actor = Guid.NewGuid();
+    private readonly HashSet<Guid> _knownTenants = new();
+
+    public StoreServiceTests()
+    {
+        _connection.Open();
+        _db = new StoreDbContext(new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db.Database.EnsureCreated();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+
+    private StoreService Service(IStorePermissionChecker? checker, bool withActor = true, bool withLookup = true)
+    {
+        var accessor = new HttpContextAccessor();
+        if (withActor)
+        {
+            accessor.HttpContext = new DefaultHttpContext();
+            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        }
+        return new StoreService(_db, _tenant, accessor, _time,
+            withLookup ? new FakeTenantIdLookup(_knownTenants) : null, checker);
+    }
+
+    private static FakeStorePermissionChecker AllowAll => new(allowAll: true);
+
+    private async Task<StoreDto> CreateStoreAsync(Guid tenantId, string name = "Al Noor Restaurant", string? slug = null)
+    {
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+        var result = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest(name, slug));
+        Assert.True(result.IsSuccess);
+        return result.Value!;
+    }
+
+    private static UpdateStoreProfileRequest Profile(string name, string? phone = null, string? whatsApp = null) => new(
+        name, "Short description", "A longer description of the business", phone, whatsApp,
+        "hello@example.com", "https://example.com", "PKR", "en-PK", IsPublic: true);
+
+    [Fact]
+    public async Task Create_store_derives_a_normalized_slug_and_starts_as_draft()
+    {
+        var tenantId = Guid.NewGuid();
+
+        var store = await CreateStoreAsync(tenantId, "Al Noor Restaurant & Grill!");
+
+        Assert.Equal(tenantId, store.TenantId);
+        Assert.Equal("al-noor-restaurant-grill", store.Slug);
+        Assert.Equal(StoreStatus.Draft, store.Status);
+        Assert.Equal("PKR", store.DefaultCurrency);
+        Assert.Equal("en-PK", store.DefaultLocale);
+        Assert.True(store.IsPublic);
+        Assert.Equal(_time.Now.UtcDateTime, store.CreatedAtUtc);
+        var audit = await _db.AuditLogs.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal("store.created", audit.Operation);
+        Assert.Equal(_actor, audit.ActorId);
+    }
+
+    [Fact]
+    public async Task Create_store_normalizes_an_explicit_slug()
+    {
+        var tenantId = Guid.NewGuid();
+
+        var store = await CreateStoreAsync(tenantId, "Whatever Name", "  My SHOP -- Lahore!! ");
+
+        Assert.Equal("my-shop-lahore", store.Slug);
+    }
+
+    [Fact]
+    public async Task Create_store_twice_for_the_same_tenant_returns_already_exists()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+
+        _tenant.Id = tenantId;
+        var second = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest("Second Store", "second-store"));
+
+        Assert.False(second.IsSuccess);
+        Assert.Equal("store.already_exists", second.Failure!.Code);
+        Assert.Equal(409, second.Failure.HttpStatus);
+        Assert.Equal(1, await _db.Stores.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId));
+    }
+
+    [Fact]
+    public async Task Second_store_row_for_the_same_tenant_violates_the_unique_index()
+    {
+        // The database backstop behind the advisory-locked creation path: even a caller
+        // that bypasses the service cannot persist a second store for one tenant.
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+
+        _db.Stores.Add(new Domain.Store
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, Name = "Smuggled", Slug = "smuggled-store",
+            DefaultCurrency = "PKR", DefaultLocale = "en-PK", Status = StoreStatus.Draft, CreatedAtUtc = _time.Now.UtcDateTime
+        });
+        await Assert.ThrowsAsync<DbUpdateException>(() => _db.SaveChangesAsync());
+
+        _db.ChangeTracker.Clear();
+        Assert.Equal(1, await _db.Stores.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId));
+    }
+
+    [Fact]
+    public async Task Create_store_with_a_slug_owned_by_another_tenant_returns_slug_taken()
+    {
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await CreateStoreAsync(tenantA, "Noor", "noor");
+
+        _knownTenants.Add(tenantB);
+        _tenant.Id = tenantB;
+        var result = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest("Noor Two", "noor"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.slug_taken", result.Failure!.Code);
+        Assert.Equal(409, result.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Create_store_with_a_reserved_slug_is_rejected()
+    {
+        var tenantId = Guid.NewGuid();
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+
+        var result = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest("Admin", "admin"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.slug_reserved", result.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Create_store_without_a_resolved_tenant_fails()
+    {
+        _tenant.Id = null;
+
+        var result = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest("No Tenant"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("tenant.required", result.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Create_store_for_an_unknown_tenant_is_not_found()
+    {
+        var tenantId = Guid.NewGuid(); // deliberately NOT registered with the lookup
+        _tenant.Id = tenantId;
+
+        var result = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest("Ghost"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.tenant_not_found", result.Failure!.Code);
+        Assert.Equal(404, result.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Get_current_store_returns_the_tenants_own_store()
+    {
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        var storeA = await CreateStoreAsync(tenantA, "Store A", "store-a");
+        await CreateStoreAsync(tenantB, "Store B", "store-b");
+
+        _tenant.Id = tenantA;
+        var current = await Service(AllowAll).GetCurrentStoreAsync();
+
+        Assert.True(current.IsSuccess);
+        Assert.Equal(storeA.Id, current.Value!.Id);
+        Assert.Equal("store-a", current.Value.Slug);
+    }
+
+    [Fact]
+    public async Task Update_profile_replaces_fields_and_writes_audit()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+
+        var updated = await service.UpdateProfileAsync(Profile("Al Noor — Revised", phone: "+92 300 1234567", whatsApp: "+92 300 1234567"));
+
+        Assert.True(updated.IsSuccess);
+        Assert.Equal("Al Noor — Revised", updated.Value!.Name);
+        Assert.Equal("+92 300 1234567", updated.Value.Phone);
+        // The store's contact and WhatsApp numbers may be the same number (owner's
+        // contact-number model): no uniqueness applies to either field.
+        Assert.Equal(updated.Value.Phone, updated.Value.WhatsAppNumber);
+        Assert.NotNull(updated.Value.UpdatedAtUtc);
+        var audit = await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.Operation == "store.profile_updated").SingleAsync();
+        Assert.Equal("store", audit.EntityType);
+    }
+
+    [Fact]
+    public async Task Contact_numbers_may_repeat_across_stores()
+    {
+        // Repetition is expected, not an error: two different tenants' stores may publish
+        // the same phone number (e.g. one operator running both businesses).
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await CreateStoreAsync(tenantA, "Store A", "store-a");
+        await CreateStoreAsync(tenantB, "Store B", "store-b");
+        var service = Service(AllowAll);
+
+        _tenant.Id = tenantA;
+        Assert.True((await service.UpdateProfileAsync(Profile("Store A", phone: "0300 1234567"))).IsSuccess);
+        _tenant.Id = tenantB;
+        var other = await service.UpdateProfileAsync(Profile("Store B", phone: "0300 1234567"));
+
+        Assert.True(other.IsSuccess);
+        Assert.Equal("0300 1234567", other.Value!.Phone);
+    }
+
+    [Fact]
+    public async Task Update_profile_rejects_an_implausible_phone_and_a_bad_currency()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+
+        var badPhone = await service.UpdateProfileAsync(Profile("Al Noor", phone: "call-me-maybe"));
+        Assert.False(badPhone.IsSuccess);
+        Assert.Equal("store.validation", badPhone.Failure!.Code);
+
+        var badCurrency = await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Al Noor", null, null, null, null, null, null, "PK", "en-PK", true));
+        Assert.False(badCurrency.IsSuccess);
+        Assert.Equal("store.validation", badCurrency.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Update_branding_rejects_non_http_urls_and_accepts_https()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+
+        var relative = await service.UpdateBrandingAsync(new UpdateStoreBrandingRequest("/images/logo.png", null));
+        Assert.False(relative.IsSuccess);
+        Assert.Equal("store.validation", relative.Failure!.Code);
+
+        var ftp = await service.UpdateBrandingAsync(new UpdateStoreBrandingRequest("ftp://example.com/logo.png", null));
+        Assert.False(ftp.IsSuccess);
+        Assert.Equal("store.validation", ftp.Failure!.Code);
+
+        var ok = await service.UpdateBrandingAsync(new UpdateStoreBrandingRequest(
+            "https://cdn.example.com/logo.png", "https://cdn.example.com/cover.jpg"));
+        Assert.True(ok.IsSuccess);
+        Assert.Equal("https://cdn.example.com/logo.png", ok.Value!.LogoUrl);
+        Assert.Equal("https://cdn.example.com/cover.jpg", ok.Value.CoverUrl);
+    }
+
+    [Fact]
+    public async Task Change_slug_retains_the_old_slug_as_a_permanent_alias()
+    {
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        var store = await CreateStoreAsync(tenantA, "Old Name", "old-name");
+        _tenant.Id = tenantA;
+        var service = Service(AllowAll);
+
+        var changed = await service.ChangeSlugAsync(new ChangeStoreSlugRequest("new-name"));
+        Assert.True(changed.IsSuccess);
+        Assert.Equal("new-name", changed.Value!.Slug);
+
+        var alias = await _db.SlugAliases.SingleAsync(x => x.StoreId == store.Id);
+        Assert.Equal("old-name", alias.OldSlug);
+
+        // The retired slug stays taken for everyone else — links under it are A's forever.
+        _knownTenants.Add(tenantB);
+        _tenant.Id = tenantB;
+        var squatter = await Service(AllowAll).CreateStoreAsync(new CreateStoreRequest("Squatter", "old-name"));
+        Assert.False(squatter.IsSuccess);
+        Assert.Equal("store.slug_taken", squatter.Failure!.Code);
+
+        // Changing back consumes the store's own alias instead of colliding with it.
+        _tenant.Id = tenantA;
+        var back = await service.ChangeSlugAsync(new ChangeStoreSlugRequest("old-name"));
+        Assert.True(back.IsSuccess);
+        Assert.Equal("old-name", back.Value!.Slug);
+        var aliases = await _db.SlugAliases.Where(x => x.StoreId == store.Id).Select(x => x.OldSlug).ToListAsync();
+        Assert.Equal(new[] { "new-name" }, aliases);
+    }
+
+    [Fact]
+    public async Task Lifecycle_transitions_follow_the_validated_graph()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+        var request = new ChangeStoreStatusRequest("operator note");
+
+        // Draft cannot be suspended — it never traded.
+        var invalid = await service.SuspendAsync(request);
+        Assert.False(invalid.IsSuccess);
+        Assert.Equal("store.invalid_transition", invalid.Failure!.Code);
+        Assert.Equal(409, invalid.Failure.HttpStatus);
+
+        Assert.Equal(StoreStatus.Active, (await service.ActivateAsync(request)).Value!.Status);
+        Assert.Equal(StoreStatus.Suspended, (await service.SuspendAsync(request)).Value!.Status);
+        Assert.Equal(StoreStatus.Active, (await service.ReactivateAsync(request)).Value!.Status);
+        Assert.Equal(StoreStatus.Closed, (await service.CloseAsync(request)).Value!.Status);
+
+        // Closed is terminal.
+        var reopen = await service.ActivateAsync(request);
+        Assert.False(reopen.IsSuccess);
+        Assert.Equal("store.invalid_transition", reopen.Failure!.Code);
+
+        var operations = await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).Select(x => x.Operation).ToListAsync();
+        Assert.Equal(
+            new[] { "store.activated", "store.closed", "store.created", "store.reactivated", "store.suspended" },
+            operations.Order());
+    }
+
+    [Fact]
+    public async Task List_audit_returns_the_tenants_entries_newest_first()
+    {
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await CreateStoreAsync(tenantA, "Store A", "store-a");
+        await CreateStoreAsync(tenantB, "Store B", "store-b");
+
+        _tenant.Id = tenantA;
+        var service = Service(AllowAll);
+        _time.Now = _time.Now.AddHours(2); // later than both creations, so ordering is deterministic
+        Assert.True((await service.UpdateProfileAsync(Profile("Store A"))).IsSuccess);
+
+        var page = await service.ListAuditAsync(1, 10);
+
+        Assert.Equal(2, page.TotalCount);
+        Assert.Equal("store.profile_updated", page.Items[0].Operation);
+        Assert.Equal(_time.Now.UtcDateTime, page.Items[0].OccurredAtUtc);
+        Assert.Equal("store.created", page.Items[1].Operation);
+        Assert.All(page.Items, x => Assert.Equal(tenantA, x.TenantId));
+    }
+}

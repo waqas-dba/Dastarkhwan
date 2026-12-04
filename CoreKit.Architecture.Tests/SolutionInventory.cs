@@ -31,6 +31,8 @@ internal static class SolutionInventory
         "CoreKit.Tenant/CoreKit.Tenant.csproj",
         "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
         "CoreKit.Subscription/CoreKit.Subscription.csproj",
+        "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
+        "CoreKit.Store/CoreKit.Store.csproj",
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
 
@@ -47,6 +49,7 @@ internal static class SolutionInventory
         "CoreKit.Access.Tests/CoreKit.Access.Tests.csproj",
         "CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj",
         "CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj",
+        "CoreKit.Store.Tests/CoreKit.Store.Tests.csproj",
         "CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj",
         "Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj",
     };
@@ -62,6 +65,7 @@ internal static class SolutionInventory
             ["CoreKit.Access.Tests/CoreKit.Access.Tests.csproj"] = "CoreKit.Access.Tests",
             ["CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj"] = "CoreKit.Tenant.Tests",
             ["CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj"] = "CoreKit.Subscription.Tests",
+            ["CoreKit.Store.Tests/CoreKit.Store.Tests.csproj"] = "CoreKit.Store.Tests",
             ["CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj"] = "CoreKit.Identity.Tests",
             ["Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj"] = "Dastarkhwan.Integration.Tests",
         };
@@ -81,6 +85,8 @@ internal static class SolutionInventory
             ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = "CoreKit.Tenant",
             ["CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"] = "CoreKit.Subscription.Contracts",
             ["CoreKit.Subscription/CoreKit.Subscription.csproj"] = "CoreKit.Subscription",
+            ["CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj"] = "CoreKit.Store.Contracts",
+            ["CoreKit.Store/CoreKit.Store.csproj"] = "CoreKit.Store",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",
         };
 

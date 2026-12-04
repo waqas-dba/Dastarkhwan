@@ -1,0 +1,33 @@
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+namespace CoreKit.Store.Services;
+
+public static class StoreServiceCollectionExtensions
+{
+    /// <summary>
+    /// Registers the Store module FIRST-CLASS (D-048): the Web host's composition root
+    /// calls this directly, the same way it registers Identity, Tenant and Access —
+    /// Store is deliberately NOT registered from inside Integration (the shape
+    /// Subscription grew into and the Full-App Review flagged). Integration contributes
+    /// only the permission bridge, the catalog declarations and the endpoint mapping.
+    /// </summary>
+    public static IServiceCollection AddStore(this IServiceCollection services, IConfiguration configuration)
+    {
+        var connection = configuration.GetConnectionString("Default");
+        if (string.IsNullOrWhiteSpace(connection))
+            throw new InvalidOperationException("ConnectionStrings:Default is required for the Store module.");
+        services.AddHttpContextAccessor();
+        services.AddDbContext<StoreDbContext>(options => options.UseNpgsql(connection, npgsql =>
+            npgsql.MigrationsHistoryTable(StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema)));
+        services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        services.AddScoped<StoreService>();
+        services.AddScoped<IStoreService>(sp => sp.GetRequiredService<StoreService>());
+        services.AddScoped<IStoreResolver, StoreResolver>();
+        return services;
+    }
+}

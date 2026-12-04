@@ -255,7 +255,9 @@ public sealed class ProductionTemplateCatalogTests
                  .Add("tenants.audit.read", "View the tenant audit log", AccessPermissionScope.Both)
                  .Add("subscription.view", "View subscription plans, current status and billing history", AccessPermissionScope.Both, platformAdministratorGrant: true)
                  .Add("subscription.manage", "Request subscription changes and renewals", AccessPermissionScope.TenantOnly)
-                 .Add("subscription.payments.submit", "Submit a manual subscription payment", AccessPermissionScope.TenantOnly);
+                 .Add("subscription.payments.submit", "Submit a manual subscription payment", AccessPermissionScope.TenantOnly)
+                 .Add("store.view", "View the tenant's store profile and audit history", AccessPermissionScope.Both, platformAdministratorGrant: true)
+                 .Add("store.manage", "Create and manage the tenant's store", AccessPermissionScope.TenantOnly);
 
                 b.AddRoleTemplate(
                     "Manager", "Runs the shop day to day",
@@ -279,7 +281,8 @@ public sealed class ProductionTemplateCatalogTests
                     "tenants.settings.read", "tenants.settings.update",
                     "tenants.members.read", "tenants.members.manage",
                     "tenants.audit.read",
-                    "subscription.view", "subscription.manage", "subscription.payments.submit");
+                    "subscription.view", "subscription.manage", "subscription.payments.submit",
+                    "store.view", "store.manage");
             })
         });
 
@@ -313,6 +316,7 @@ public sealed class ProductionTemplateCatalogTests
                 "access.roles.manage", "access.roles.read",
                 "products.manage", "products.view",
                 "sales.create", "sales.refund",
+                "store.manage", "store.view",
                 "subscription.manage", "subscription.payments.submit", "subscription.view",
                 "tenants.audit.read", "tenants.members.manage", "tenants.members.read",
                 "tenants.read", "tenants.settings.read", "tenants.settings.update", "tenants.update"

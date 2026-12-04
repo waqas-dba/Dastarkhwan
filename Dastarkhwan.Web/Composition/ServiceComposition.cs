@@ -10,6 +10,8 @@ using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Persistence;
 using CoreKit.Identity.Seeding;
 using CoreKit.Identity.Services;
+using CoreKit.Store.Persistence;
+using CoreKit.Store.Services;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Extensions;
@@ -107,10 +109,17 @@ public static class ServiceComposition
             .On<IdentityDbContext>()
             .On<TenantDbContext>()
             .On<AccessDbContext>()
-            .On<SubscriptionDbContext>());
+            .On<SubscriptionDbContext>()
+            .On<StoreDbContext>());
 
         builder.Services.AddDastarkhwanIntegration(builder.Configuration);
         builder.Services.AddDastarkhwanOnboarding();
+
+        // Store registers FIRST-CLASS from the composition root (D-048) — not from
+        // inside Integration, the shape Subscription grew into and the Full-App Review
+        // flagged. Integration contributes Store's permission bridge, catalog
+        // declarations and endpoint mapping only.
+        builder.Services.AddStore(builder.Configuration);
         return builder;
     }
 
@@ -188,8 +197,10 @@ public static class ServiceComposition
             // The ONE canonical "Owner" template (D-045): the full owner set — business
             // permissions, Access role/assignment management, tenant management and the
             // subscription permissions — is defined here and nowhere else. Integration
-            // declares the tenant/subscription permissions but contributes no template,
-            // so the effective template no longer depends on contribution order.
+            // declares the tenant/subscription/store permissions but contributes no
+            // template, so the effective template no longer depends on contribution
+            // order. The store permissions joined the set in the Store round (D-048);
+            // adding permissions affects future provisionings only (D-023).
             p.AddRoleTemplate(
                 "Owner", "Tenant owner with full tenant management and business access",
                 "sales.create", "sales.refund", "products.view", "products.manage",
@@ -200,7 +211,8 @@ public static class ServiceComposition
                 TenantPermissionNames.SettingsRead, TenantPermissionNames.SettingsUpdate,
                 TenantPermissionNames.MembersRead, TenantPermissionNames.MembersManage,
                 TenantPermissionNames.AuditRead,
-                "subscription.view", "subscription.manage", "subscription.payments.submit");
+                "subscription.view", "subscription.manage", "subscription.payments.submit",
+                "store.view", "store.manage");
         });
         return services;
     }

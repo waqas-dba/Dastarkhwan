@@ -12,14 +12,18 @@ using Xunit;
 namespace Dastarkhwan.Integration.Tests;
 
 /// <summary>
-/// Role customization wiring: the Integration registration's Owner template must grant the
-/// tenant owner role management and audit access (on top of the tenants.* set), so an owner
-/// can tailor roles for their own business through the existing Access role endpoints.
+/// Role template ownership (D-045): the "Owner" template has exactly one definition
+/// site — the Web host's product catalog (AddProductPermissions), which is where an
+/// owner granting role management and audit access (on top of the tenants.* set) is
+/// pinned, in CoreKit.Access.Tests' ProductionTemplateCatalogTests. The Integration
+/// registration declares the tenant and subscription permissions that template
+/// grants, but contributes no role template itself, so the effective Owner template
+/// never depends on the order contributions happen to run in.
 /// </summary>
-public sealed class OwnerTemplateRegistrationTests
+public sealed class OwnerTemplateOwnershipTests
 {
     [Fact]
-    public void IntegrationOwnerTemplate_ContainsRolesManage_AuditRead_AndTenantPermissions()
+    public void IntegrationRegistration_DeclaresPermissions_ButDefinesNoRoleTemplates()
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -29,11 +33,16 @@ public sealed class OwnerTemplateRegistrationTests
         using var provider = services.BuildServiceProvider();
         var catalog = provider.GetRequiredService<AccessCatalog>();
 
-        var owner = catalog.RoleTemplates.Single(t => t.Name == "Owner");
-        Assert.Contains(AccessPermissionNames.RolesManage, owner.Permissions);
-        Assert.Contains(AccessPermissionNames.AuditRead, owner.Permissions);
-        Assert.Contains(TenantPermissionNames.MembersManage, owner.Permissions);
-        Assert.Contains(TenantPermissionNames.SettingsUpdate, owner.Permissions);
+        Assert.Empty(catalog.RoleTemplates);
+        // Every permission the canonical Owner template grants is declared here (or
+        // built into Access), so the Web host's single definition resolves.
+        Assert.True(catalog.Contains(AccessPermissionNames.RolesManage));
+        Assert.True(catalog.Contains(AccessPermissionNames.AuditRead));
+        Assert.True(catalog.Contains(TenantPermissionNames.MembersManage));
+        Assert.True(catalog.Contains(TenantPermissionNames.SettingsUpdate));
+        Assert.True(catalog.Contains("subscription.view"));
+        Assert.True(catalog.Contains("subscription.manage"));
+        Assert.True(catalog.Contains("subscription.payments.submit"));
     }
 }
 

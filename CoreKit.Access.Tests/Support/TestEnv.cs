@@ -176,8 +176,10 @@ internal sealed class TestEnv : IDisposable
     /// <summary>
     /// The production tenant "Owner" system role permission set (D-023). An owner is a member who
     /// holds this protected role; it grants role/assignment management and audit read so the owner
-    /// can tailor custom roles, plus the baseline business permissions. Mirrors the Owner template
-    /// registered in Dastarkhwan.Web/Program.cs and pinned by ProductionTemplateCatalogTests.
+    /// can tailor custom roles, plus the baseline business permissions. This is the subset of the
+    /// Owner template (defined once in the Web host's product catalog, D-045, and pinned in full
+    /// by ProductionTemplateCatalogTests) that the Access suite exercises; the template's
+    /// tenants.* and subscription.* grants are not declared in this test catalog.
     /// </summary>
     private static readonly string[] OwnerRolePermissions =
     {

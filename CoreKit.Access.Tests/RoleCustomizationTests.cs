@@ -243,8 +243,19 @@ public sealed class ProductionTemplateCatalogTests
                  .Add("billing.view", "See bills and invoices", AccessPermissionScope.TenantOnly)
                  .Add("discounts.approve", "Approve discounts above the standard limit", AccessPermissionScope.TenantOnly)
                  .Add("payments.confirm", "Confirm a payment was received", AccessPermissionScope.TenantOnly)
+                 // Declared by the Integration contribution in production; declared here
+                 // because the mirrored templates reference them (D-045: the Owner
+                 // template is defined once, in the Web host's catalog below).
+                 .Add("tenants.read", "View tenants", AccessPermissionScope.Both)
+                 .Add("tenants.update", "Edit tenants", AccessPermissionScope.TenantOnly)
+                 .Add("tenants.settings.read", "See tenant settings", AccessPermissionScope.Both)
+                 .Add("tenants.settings.update", "Change tenant settings", AccessPermissionScope.TenantOnly)
                  .Add("tenants.members.read", "See tenant members", AccessPermissionScope.Both)
-                 .Add("tenants.settings.read", "See tenant settings", AccessPermissionScope.Both);
+                 .Add("tenants.members.manage", "Add and remove tenant members", AccessPermissionScope.TenantOnly)
+                 .Add("tenants.audit.read", "View the tenant audit log", AccessPermissionScope.Both)
+                 .Add("subscription.view", "View subscription plans, current status and billing history", AccessPermissionScope.Both, platformAdministratorGrant: true)
+                 .Add("subscription.manage", "Request subscription changes and renewals", AccessPermissionScope.TenantOnly)
+                 .Add("subscription.payments.submit", "Submit a manual subscription payment", AccessPermissionScope.TenantOnly);
 
                 b.AddRoleTemplate(
                     "Manager", "Runs the shop day to day",
@@ -263,7 +274,12 @@ public sealed class ProductionTemplateCatalogTests
                     "sales.create", "sales.refund", "products.view", "products.manage",
                     AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage,
                     AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage,
-                    AccessPermissionNames.AuditRead);
+                    AccessPermissionNames.AuditRead,
+                    "tenants.read", "tenants.update",
+                    "tenants.settings.read", "tenants.settings.update",
+                    "tenants.members.read", "tenants.members.manage",
+                    "tenants.audit.read",
+                    "subscription.view", "subscription.manage", "subscription.payments.submit");
             })
         });
 
@@ -278,6 +294,30 @@ public sealed class ProductionTemplateCatalogTests
         Assert.Contains(AccessPermissionNames.RolesManage, owner.Permissions);
         Assert.Contains(AccessPermissionNames.AuditRead, owner.Permissions);
         Assert.Contains(AccessPermissionNames.AssignmentsManage, owner.Permissions);
+    }
+
+    [Fact]
+    public void ProductionCatalog_DefinesExactlyOneOwnerTemplate_WithTheFullOwnerSet()
+    {
+        // D-045: the Owner template is defined once (the Web host's product catalog,
+        // mirrored above) and carries the whole owner set — business, Access,
+        // tenant-management and subscription permissions — so no second contribution
+        // can silently extend or shrink it by registration order.
+        var catalog = BuildProductionCatalog();
+
+        var owner = Assert.Single(catalog.RoleTemplates, t => t.Name == "Owner");
+        Assert.Equal(
+            new[]
+            {
+                "access.assignments.manage", "access.assignments.read", "access.audit.read",
+                "access.roles.manage", "access.roles.read",
+                "products.manage", "products.view",
+                "sales.create", "sales.refund",
+                "subscription.manage", "subscription.payments.submit", "subscription.view",
+                "tenants.audit.read", "tenants.members.manage", "tenants.members.read",
+                "tenants.read", "tenants.settings.read", "tenants.settings.update", "tenants.update"
+            },
+            owner.Permissions.Order());
     }
 
     [Fact]

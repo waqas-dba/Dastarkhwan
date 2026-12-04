@@ -128,7 +128,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // this guards — sequential duplicates are all rejected by the pre-insert checks — so
     // under SQLite a constraint failure at save time is treated as an ordinary failure
     // and surfaces rather than being mapped to a conflict (D-036).
-    private static bool IsUniqueViolation(DbUpdateException exception)
+    internal static bool IsUniqueViolation(DbUpdateException exception)
     {
         for (Exception? current = exception; current is not null; current = current.InnerException)
             if (current is Npgsql.PostgresException { SqlState: "23505" })

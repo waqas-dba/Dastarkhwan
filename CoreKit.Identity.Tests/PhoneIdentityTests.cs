@@ -196,6 +196,56 @@ public sealed class PhoneIdentityTests : IDisposable
         ResultAssert.Ok(afterConfirm);
     }
 
+    [Fact]
+    public async Task FailedLogins_ByPhoneAndEmail_ShareOneLockout()
+    {
+        // D-045 pin (QA: phone-path lockout keying was unpinned): the lockout is
+        // per-ACCOUNT, not per-identifier — failures through the phone path and the
+        // email path accumulate on the same counter (the harness threshold is 5),
+        // so switching identifiers cannot double a brute-force budget; and once
+        // locked, even the correct password is refused on BOTH identifiers with
+        // the same generic failure.
+        static LoginRequest Wrong(string identifier) => new() { Email = identifier, Password = "WrongPass123!" };
+
+        // Two failures by phone (in two different spellings — the same account)
+        // and two by email: four on the shared counter, no lockout yet.
+        ResultAssert.Fails(await _env.AuthService.LoginAsync(Wrong("03001000001")),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        ResultAssert.Fails(await _env.AuthService.LoginAsync(Wrong("+92 300 1000001")),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        ResultAssert.Fails(await _env.AuthService.LoginAsync(Wrong("owner@example.com")),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        ResultAssert.Fails(await _env.AuthService.LoginAsync(Wrong("owner@example.com")),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+
+        using (var db = _env.NewContext())
+        {
+            var user = await db.Users.SingleAsync(u => u.Id == _env.OwnerUserId);
+            Assert.Equal(4, user.AccessFailedCount);
+            Assert.Null(user.LockoutEnd);
+        }
+
+        // The fifth failure — by phone — trips the one shared lockout.
+        ResultAssert.Fails(await _env.AuthService.LoginAsync(Wrong("03001000001")),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+
+        using (var db = _env.NewContext())
+        {
+            var user = await db.Users.SingleAsync(u => u.Id == _env.OwnerUserId);
+            Assert.Equal(5, user.AccessFailedCount);
+            Assert.NotNull(user.LockoutEnd);
+            Assert.True(user.LockoutEnd > _env.Time.GetUtcNow().UtcDateTime);
+        }
+
+        // Locked: the CORRECT password now fails generically on both identifiers.
+        ResultAssert.Fails(await _env.AuthService.LoginAsync(
+            new LoginRequest { Email = "owner@example.com", Password = "OwnerPass123!" }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        ResultAssert.Fails(await _env.AuthService.LoginAsync(
+            new LoginRequest { Email = "03001000001", Password = "OwnerPass123!" }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+    }
+
     private sealed class FakeIdentityBackgroundWork : IIdentityBackgroundWork
     {
         public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work) => true;

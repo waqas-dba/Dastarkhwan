@@ -11,6 +11,7 @@ using CoreKit.Identity.Persistence;
 using CoreKit.Identity.Seeding;
 using CoreKit.Identity.Services;
 using CoreKit.Subscription.Persistence;
+using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Extensions;
 using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration;
@@ -184,12 +185,22 @@ public static class ServiceComposition
             p.AddRoleTemplate(
                 "Kitchen", "Works the kitchen queue",
                 "kitchen.view", "kitchen.update", "orders.view", "products.view");
+            // The ONE canonical "Owner" template (D-045): the full owner set — business
+            // permissions, Access role/assignment management, tenant management and the
+            // subscription permissions — is defined here and nowhere else. Integration
+            // declares the tenant/subscription permissions but contributes no template,
+            // so the effective template no longer depends on contribution order.
             p.AddRoleTemplate(
                 "Owner", "Tenant owner with full tenant management and business access",
                 "sales.create", "sales.refund", "products.view", "products.manage",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage,
                 AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage,
-                AccessPermissionNames.AuditRead);
+                AccessPermissionNames.AuditRead,
+                TenantPermissionNames.Read, TenantPermissionNames.Update,
+                TenantPermissionNames.SettingsRead, TenantPermissionNames.SettingsUpdate,
+                TenantPermissionNames.MembersRead, TenantPermissionNames.MembersManage,
+                TenantPermissionNames.AuditRead,
+                "subscription.view", "subscription.manage", "subscription.payments.submit");
         });
         return services;
     }

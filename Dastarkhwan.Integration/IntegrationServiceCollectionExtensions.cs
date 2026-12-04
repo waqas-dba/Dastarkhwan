@@ -60,19 +60,11 @@ public static class IntegrationServiceCollectionExtensions
             p.Add("platform.subscriptions.manage", "Manage subscription plans and tenant agreements", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
             p.Add("platform.subscriptions.audit", "View subscription administrative audit history", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
 
-            p.AddRoleTemplate("Owner", "Tenant owner with full tenant management access",
-                CoreKit.Access.Constants.AccessPermissionNames.RolesManage,
-                CoreKit.Access.Constants.AccessPermissionNames.AuditRead,
-                TenantPermissionNames.Read,
-                TenantPermissionNames.Update,
-                TenantPermissionNames.SettingsRead,
-                TenantPermissionNames.SettingsUpdate,
-                TenantPermissionNames.MembersRead,
-                TenantPermissionNames.MembersManage,
-                TenantPermissionNames.AuditRead,
-                "subscription.view",
-                "subscription.manage",
-                "subscription.payments.submit");
+            // No role templates are defined here (D-045): the "Owner" template is defined
+            // ONCE, by the Web host's product catalog (AddProductPermissions), which grants
+            // the tenant-management and subscription permissions declared above alongside
+            // the business permissions. This contribution declares permissions only, so
+            // the effective Owner template is a single definition, not the merge of two.
         });
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, TenantScopeMembershipProvider>());

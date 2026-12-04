@@ -128,18 +128,23 @@ public sealed class PlatformExceptionMiddleware
 
     private static bool IsConstraintViolation(DbUpdateException dbEx)
     {
-        if (dbEx.InnerException is PostgresException postgres)
+        // The whole inner-exception chain is walked because EF Core may wrap the
+        // provider exception (mirrors SubscriptionService.IsUniqueViolation, D-045).
+        for (Exception? current = dbEx; current is not null; current = current.InnerException)
         {
-            return postgres.SqlState switch
+            if (current is PostgresException postgres)
             {
-                "23505" => true,
-                "23514" => true,
-                "23503" => true,
-                "23P01" => true,
-                "40001" => true, // serialization failure
-                "40P01" => true, // deadlock detected
-                _ => false
-            };
+                return postgres.SqlState switch
+                {
+                    "23505" => true,
+                    "23514" => true,
+                    "23503" => true,
+                    "23P01" => true,
+                    "40001" => true, // serialization failure
+                    "40P01" => true, // deadlock detected
+                    _ => false
+                };
+            }
         }
 
         return false;

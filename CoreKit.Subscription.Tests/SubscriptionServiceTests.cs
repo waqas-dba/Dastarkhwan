@@ -289,6 +289,115 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task IsWithinLimit_enforces_the_configured_numeric_limit_and_fails_closed()
+    {
+        // D-045 pin (QA: the entitlement reader's limit semantics were untested —
+        // precisely the API Store will consume for store.max_branches): usage is
+        // within the limit only while strictly below it, and everything that is not
+        // a configured numeric entitlement fails closed.
+        await AddFeaturesAsync();
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
+            new FeatureInput("extra_seats", "Extra seats", null, EntitlementType.Numeric, "seats")))).IsSuccess);
+        var plan = await CreatePublishedPlanAsync("LIMITS", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(_tenant.Id.Value, plan.Value!.PublishedVersionId!.Value, "limits");
+
+        // Plan-configured staff_limit is 10: 9 is within, at-limit and above are not.
+        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", 9));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", 10));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", 11));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", -1));
+
+        // A real feature the plan does not configure is unconfigured, not zero-with-room.
+        var unconfigured = await _entitlements.GetEntitlementAsync(_tenant.Id.Value, "extra_seats");
+        Assert.False(unconfigured.Configured);
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "extra_seats", 0));
+
+        // An unknown key and a boolean feature are not numeric limits either.
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "no_such_feature", 0));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "digital_menu", 0));
+    }
+
+    [Fact]
+    public async Task Unlimited_entitlement_short_circuits_the_limit()
+    {
+        // D-045 pin: Unlimited is a distinct state from any large number — the
+        // entitlement reports Unlimited with no numeric value (GetNumericLimitAsync
+        // therefore returns null, its documented trap), and IsWithinLimitAsync
+        // short-circuits to true at any usage.
+        await AddFeaturesAsync();
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
+            new FeatureInput("branch_limit", "Branch limit", null, EntitlementType.Numeric, "branches", UnlimitedAllowed: true)))).IsSuccess);
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest("BRANCHES", "Plan BRANCHES", null, "Standard",
+            PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
+            new[]
+            {
+                new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10),
+                new EntitlementInput("branch_limit", NumericValue: 2)
+            }));
+        Assert.True(created.IsSuccess);
+        var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
+        Assert.True(published.IsSuccess);
+        _tenant.Id = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(_tenant.Id.Value, published.Value!.PublishedVersionId!.Value, "branches");
+
+        // Configured at 2: the second branch is the last one allowed.
+        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "branch_limit", 1));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "branch_limit", 2));
+
+        var changed = await _service.SetOverridesAsync(_tenant.Id.Value,
+            new[] { new EntitlementInput("branch_limit", Unlimited: true) }, new ChangeSubscriptionRequest("contract"));
+        Assert.True(changed.IsSuccess);
+
+        var entitlement = await _entitlements.GetEntitlementAsync(_tenant.Id.Value, "branch_limit");
+        Assert.True(entitlement.Configured);
+        Assert.True(entitlement.Unlimited);
+        Assert.Null(entitlement.NumericValue);
+        Assert.Null(await _entitlements.GetNumericLimitAsync(_tenant.Id.Value, "branch_limit"));
+        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "branch_limit", 1_000_000));
+    }
+
+    [Fact]
+    public async Task ListAudit_returns_the_requested_tenants_rows_in_the_recorded_shape()
+    {
+        // D-045 pin (QA: ListAuditAsync had no test): the platform audit view is
+        // tenant-scoped when a tenant is given, cross-tenant when it is not, newest
+        // first, paged, and carries the recorded DTO shape.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("AUDITLIST", trialDays: 0);
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantA, plan.Value!.PublishedVersionId!.Value, "audit-a");
+        await ActivatePaidSubscriptionAsync(tenantB, plan.Value!.PublishedVersionId!.Value, "audit-b");
+
+        // One more audited action for tenant A, two hours later, so the newest-first
+        // ordering has a distinct newest row to observe.
+        _time.Now = _time.Now.AddHours(2);
+        _tenant.Id = tenantA;
+        Assert.True((await _service.RenewAsync()).IsSuccess);
+
+        var forA = await _service.ListAuditAsync(tenantA, 1, 100);
+        Assert.NotEmpty(forA.Items);
+        Assert.Equal(forA.TotalCount, forA.Items.Count);
+        Assert.All(forA.Items, x => Assert.Equal(tenantA, x.TenantId));
+        Assert.All(forA.Items, x => Assert.False(string.IsNullOrEmpty(x.Operation)));
+        Assert.Equal(_time.Now.UtcDateTime, forA.Items[0].OccurredAtUtc);
+        Assert.True(forA.Items.Zip(forA.Items.Skip(1)).All(pair => pair.First.OccurredAtUtc >= pair.Second.OccurredAtUtc));
+
+        var firstPage = await _service.ListAuditAsync(tenantA, 1, 1);
+        var secondPage = await _service.ListAuditAsync(tenantA, 2, 1);
+        Assert.Single(firstPage.Items);
+        Assert.Single(secondPage.Items);
+        Assert.Equal(forA.TotalCount, firstPage.TotalCount);
+        Assert.NotEqual(firstPage.Items[0].Id, secondPage.Items[0].Id);
+
+        var all = await _service.ListAuditAsync(null, 1, 100);
+        Assert.Contains(all.Items, x => x.TenantId == tenantA);
+        Assert.Contains(all.Items, x => x.TenantId == tenantB);
+        Assert.True(all.TotalCount > forA.TotalCount);
+    }
+
+    [Fact]
     public async Task Renewal_is_idempotent_and_expiry_worker_is_retry_safe()
     {
         await AddFeaturesAsync();
@@ -819,6 +928,45 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(1500m, current.Value.AgreedPrice);
         var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(7, row.GracePeriodDays);
+    }
+
+    [Fact]
+    public async Task Settling_a_stale_priced_renewal_invoice_does_not_move_the_row()
+    {
+        // D-042 settle guard, the REJECTING branch (pinned in D-045; the guard was
+        // verified in source by two reviews but this branch had no test): the renewal
+        // invoice was issued at the PURCHASED version's price before the newer version
+        // was published. Paying it settles the invoice and advances the period, but
+        // the row must stay on the purchased version's terms — the settle move applies
+        // only when the invoice total equals the current terms' price (1500), and this
+        // invoice carries the stale price (1000).
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("STALEPRICE", trialDays: 0);
+        var planId = plan.Value!.Id;
+        var v1 = plan.Value!.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, v1, "staleprice");
+
+        // Renewal invoice issued now, priced from v1 — the only version that exists.
+        var renewal = await _service.RenewAsync();
+        Assert.True(renewal.IsSuccess);
+        Assert.Equal(1000m, renewal.Value!.Total);
+
+        // The plan's terms move on: v2 at 1500 with 7 default grace days.
+        await PublishNewVersionAsync(planId, price: 1500m, graceDays: 7);
+
+        var pay = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id,
+            "BankTransfer", "REF-STALEPRICE-2", _time.Now.UtcDateTime, 1000m, null, "key-staleprice-2"));
+        Assert.True(pay.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(pay.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+
+        // Settled and Active for the invoice's own period — but still on v1's terms.
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.Active, row.Status);
+        Assert.Equal(renewal.Value.PeriodStartUtc, row.CurrentPeriodStartsAtUtc);
+        Assert.Equal(v1, row.PlanVersionId);
+        Assert.Equal(1000m, row.AgreedPrice);
+        Assert.Equal(3, row.GracePeriodDays);
     }
 
     [Fact]

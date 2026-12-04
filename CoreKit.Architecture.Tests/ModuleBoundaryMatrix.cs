@@ -79,6 +79,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Access/CoreKit.Access.csproj",
                 "CoreKit.Identity/CoreKit.Identity.csproj",
                 "CoreKit.Tenant/CoreKit.Tenant.csproj",
+                "CoreKit.Subscription/CoreKit.Subscription.csproj",
                 "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
                 "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",

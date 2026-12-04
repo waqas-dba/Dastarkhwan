@@ -40,11 +40,6 @@ internal sealed class SubscriptionPaymentRecorder
     private static SubscriptionResult<T> Fail<T>(string code, string message, int status = 400)
         => SubscriptionResult<T>.Fail(code, message, status);
 
-    // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
-    // race against one of the module's unique indexes (mirrors SubscriptionService, F-07).
-    private static bool IsUniqueViolation(DbUpdateException exception)
-        => exception.InnerException is Npgsql.PostgresException { SqlState: "23505" };
-
     private void AddAudit(Guid? tenantId, string operation, string entityType, Guid entityId, string? reason = null)
     {
         _db.AuditLogs.Add(new SubscriptionAuditLog
@@ -129,7 +124,7 @@ internal sealed class SubscriptionPaymentRecorder
             _db.ChangeTracker.Clear();
             return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before recording again.", 409);
         }
-        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        catch (DbUpdateException ex) when (SubscriptionService.IsUniqueViolation(ex))
         {
             await transaction.RollbackAsync(ct);
             _db.ChangeTracker.Clear();

@@ -91,6 +91,13 @@ public static class StoreEndpointExtensions
         group.MapPut("/branches/{branchId:guid}/special-hours", async (Guid branchId, UpdateBranchSpecialHoursRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchSpecialHoursAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Branch channels (ST-07, STR-API-002): the dedicated capability
+        // operation. Enables are entitlement-checked inside the service; the
+        // endpoint adds nothing but the write discipline every branch write
+        // carries.
+        group.MapPut("/branches/{branchId:guid}/channels", async (Guid branchId, UpdateBranchChannelsRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchChannelsAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         return app;
     }
 

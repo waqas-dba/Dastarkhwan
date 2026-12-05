@@ -112,9 +112,11 @@ public sealed class StoreBranch
     /// owner is expected to touch.</summary>
     public string Timezone { get; set; } = "Asia/Karachi";
     /// <summary>Capability CONFIGURATION columns (STR-DB-007): whether the branch is
-    /// configured for each channel. ST-03 stores them (all false at creation); the
-    /// enable/disable operations that check entitlements before flipping them are
-    /// ST-07 (STR-FR-017), so no ST-03 request can set them.</summary>
+    /// configured for each channel. ST-03 stored them (all false at creation);
+    /// since ST-07 they flip only through the dedicated channel operation, which
+    /// checks the channel's entitlement before enabling (STR-FR-017). The columns
+    /// record configuration only — never entitlement or availability, which are
+    /// separate concepts composed at read time (STR-FR-016).</summary>
     public bool DineInEnabled { get; set; }
     /// <summary>See <see cref="DineInEnabled"/>.</summary>
     public bool TakeawayEnabled { get; set; }

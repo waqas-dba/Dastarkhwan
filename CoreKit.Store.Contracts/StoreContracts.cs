@@ -84,9 +84,12 @@ public sealed record StoreBranchAddressDto(string? Country, string? Province, st
 /// ResolvedPhone/ResolvedWhatsAppNumber are the effective public numbers after the
 /// store-level fallback is applied at read time — the branch row itself never
 /// duplicates the store's values. The capability flags are configuration state
-/// (STR-DB-007): ST-03 reports them; the entitlement-checked enable/disable
-/// operations are ST-07. Code is the branch's public identity under the store slug
-/// (D-049) and is immutable — no request record carries it after creation.
+/// (STR-DB-007): reported here as configured; they change only through the
+/// dedicated entitlement-checked channel operation (ST-07, STR-FR-017), and
+/// whether a configured channel can actually trade is the separate eligibility
+/// verdict (see <see cref="BranchChannelEligibilityDto"/>). Code is the branch's
+/// public identity under the store slug (D-049) and is immutable — no request
+/// record carries it after creation.
 /// </summary>
 public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string Name, string Code, bool IsMain,
     string? Phone, string? WhatsAppNumber, string? Email, string? ResolvedPhone, string? ResolvedWhatsAppNumber,
@@ -124,6 +127,34 @@ public sealed record UpdateBranchAddressRequest(StoreBranchAddressDto Address);
 /// both null to clear. A lone coordinate and the (0,0) placeholder are rejected
 /// (STR-FR-011).</summary>
 public sealed record UpdateBranchLocationRequest(decimal? Latitude, decimal? Longitude);
+
+/// <summary>
+/// The branch's channel configuration (ST-07, STR-FR-017): the full desired set of
+/// the four capability flags, carried by their OWN dedicated operation — never a
+/// field on the full-replace profile record (STR-SEC-008). Each flag that flips
+/// false → true is an enable and requires the channel's subscription entitlement
+/// (see <see cref="StoreFeatureKeys"/>); a flag that flips true → false is a
+/// disable and is always allowed. Entitlement loss never rewrites this
+/// configuration: the flags stay as set, and only eligibility (see
+/// <see cref="BranchChannelEligibilityDto"/>) stops honouring them.
+/// </summary>
+public sealed record UpdateBranchChannelsRequest(bool DineInEnabled, bool TakeawayEnabled,
+    bool WhatsAppOrderingEnabled, bool DeliveryEnabled);
+
+/// <summary>
+/// One ordering channel a branch can be configured for (ST-07). The four values are
+/// the fixed, known channel set of STR-FR-017 — channels are columns on the branch
+/// (STR-DB-007), not a plugin registry; a new channel is a spec change, not a
+/// configuration entry. Member order is the fixed evaluation order for
+/// multi-channel enable checks.
+/// </summary>
+public enum BranchChannel
+{
+    DineIn = 0,
+    Takeaway = 1,
+    WhatsAppOrdering = 2,
+    Delivery = 3
+}
 
 /// <summary>Optional operator note recorded on the audit entry of a branch lifecycle transition.</summary>
 public sealed record ChangeBranchStatusRequest(string? Reason = null);
@@ -206,6 +237,28 @@ public sealed record BranchAvailabilityDto(Guid BranchId, bool IsOpen,
     IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc);
 
 /// <summary>
+/// The channel ELIGIBILITY verdict (ST-07, STR-FR-016/STR-SEC-013): the four
+/// concepts, kept separate as legs so a consumer can tell WHY a channel cannot
+/// take an order right now. <see cref="IsEntitled"/> is the tenant's subscription
+/// leg (the plan grants the channel's feature), <see cref="IsConfigured"/> is the
+/// branch's own capability flag, <see cref="IsOpen"/> is the availability verdict
+/// (lifecycle + tenant status + hours, exactly as
+/// <see cref="BranchAvailabilityDto"/> composes it) — and
+/// <see cref="IsEligible"/> is their AND, the only leg an order-accepting surface
+/// may act on. A downgrade is visible here as IsConfigured = true with
+/// IsEntitled = false: the configuration survives, the function stops.
+///
+/// TRUSTED-INTERNAL ONLY: this DTO carries entitlement state, which the public
+/// surface must never expose (§D.10 / STR-SEC-010). Consumers are trusted server
+/// code resolving branches from server-side association (STR-SEC-017); an
+/// outward-facing surface may project <see cref="IsEligible"/> only, never the
+/// legs. Store reports eligibility; order ACCEPTANCE remains Order's own
+/// enforcement at placement time.
+/// </summary>
+public sealed record BranchChannelEligibilityDto(Guid BranchId, BranchChannel Channel,
+    bool IsEntitled, bool IsConfigured, bool IsOpen, bool IsEligible);
+
+/// <summary>
 /// Server-side availability verdicts for other modules (ST-06), on the same terms
 /// as <see cref="IBranchResolver"/>: explicit tenant, trusted server callers only,
 /// a missing branch answers null. The instant is supplied by the caller (the repo's
@@ -216,6 +269,19 @@ public sealed record BranchAvailabilityDto(Guid BranchId, bool IsOpen,
 public interface IStoreAvailability
 {
     Task<BranchAvailabilityDto?> GetBranchAvailabilityAsync(Guid tenantId, Guid branchId, DateTime utcInstant, CancellationToken ct = default);
+
+    /// <summary>
+    /// The composed channel-eligibility verdict (ST-07): entitlement (through the
+    /// ST-02 gate, fail closed) AND branch capability configuration AND the
+    /// availability verdict above, for one channel at one instant. A missing
+    /// branch answers null, on the same terms as the availability verdict; an
+    /// undefined <paramref name="channel"/> value answers all-legs-false rather
+    /// than throwing or silently mapping onto a real channel. Entitlement is
+    /// re-read on every call (STR-SEC-013: use-time re-validation), memoised only
+    /// within the caller's scope.
+    /// </summary>
+    Task<BranchChannelEligibilityDto?> GetBranchChannelEligibilityAsync(Guid tenantId, Guid branchId,
+        BranchChannel channel, DateTime utcInstant, CancellationToken ct = default);
 }
 
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
@@ -277,6 +343,14 @@ public interface IStoreService
     Task<StoreResult<BranchHoursDto>> GetBranchHoursAsync(Guid branchId, CancellationToken ct = default);
     Task<StoreResult<BranchHoursDto>> UpdateBranchHoursAsync(Guid branchId, UpdateBranchHoursRequest request, CancellationToken ct = default);
     Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursAsync(Guid branchId, UpdateBranchSpecialHoursRequest request, CancellationToken ct = default);
+
+    // Branch channels (ST-07, STR-FR-017): the dedicated capability operation.
+    // Every enable (false → true) requires the channel's entitlement through the
+    // ST-02 gate, checked after the fresh-permission guard and before the
+    // Closed-branch freeze; disables are always allowed; any denied enable fails
+    // the whole operation with the configuration unchanged.
+
+    Task<StoreResult<StoreBranchDto>> UpdateBranchChannelsAsync(Guid branchId, UpdateBranchChannelsRequest request, CancellationToken ct = default);
 }
 
 /// <summary>The cross-module read view of a tenant's store: identity and lifecycle only,
@@ -344,6 +418,26 @@ public static class StoreFeatureKeys
     /// S-2, recorded as binding in D-048).
     /// </summary>
     public const string MaxBranches = "store.max_branches";
+
+    /// <summary>
+    /// Boolean feature (ST-07): the tenant's plan grants dine-in ordering, enabled
+    /// per branch through the channel operation. Consumed ONLY through
+    /// StoreEntitlementGate.HasFeatureAsync — Configured + Boolean + true grants;
+    /// every other shape (absent included) denies, fail closed (§D.7).
+    /// </summary>
+    public const string DineIn = "ordering.dine_in";
+
+    /// <summary>Boolean feature (ST-07): the tenant's plan grants takeaway/pickup
+    /// ordering. Same consumption rule as <see cref="DineIn"/>.</summary>
+    public const string Takeaway = "ordering.takeaway";
+
+    /// <summary>Boolean feature (ST-07): the tenant's plan grants WhatsApp
+    /// ordering. Same consumption rule as <see cref="DineIn"/>.</summary>
+    public const string WhatsAppOrdering = "ordering.whatsapp";
+
+    /// <summary>Boolean feature (ST-07): the tenant's plan grants delivery
+    /// ordering. Same consumption rule as <see cref="DineIn"/>.</summary>
+    public const string Delivery = "ordering.delivery";
 }
 
 /// <summary>

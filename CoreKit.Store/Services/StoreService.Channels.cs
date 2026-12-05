@@ -1,0 +1,107 @@
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Domain;
+
+namespace CoreKit.Store.Services;
+
+/// <summary>
+/// Branch channel configuration (ST-07, STR-FR-017): the dedicated operation that
+/// flips the four capability columns on a branch. The four concepts of STR-FR-016
+/// stay separate here — this operation owns CONFIGURATION only. An enable
+/// (false → true) is granted only when the tenant's subscription entitles the
+/// channel, read through the ST-02 gate (the sole entitlement-reader call site);
+/// a disable is always allowed, because turning a channel off creates no
+/// function and must stay possible even while Subscription is unreachable.
+/// Entitlement loss never rewrites these columns: the configuration survives a
+/// downgrade intact and only eligibility (StoreResolver) stops honouring it.
+///
+/// Check order (STR-FR-017, composed with the shared branch-write discipline):
+/// fresh store.manage → tenant context → T-3 → store resolution (a Closed store
+/// freezes all branch writes) → branch resolution (foreign ≡ missing, 404) →
+/// entitlement for each enable, in the fixed channel order → the Closed-branch
+/// freeze → apply. The entitlement leg precedes the branch-status leg exactly as
+/// STR-FR-017 orders them, and the Closed freeze precedes the no-change
+/// shortcut (the ST-06 hours precedent): a no-op request on a Closed branch is
+/// a 409, not a quiet success. Only Closed freezes — a Draft branch must be
+/// configurable before activation, and a Suspended branch's configuration is
+/// harmless while its availability verdict stays closed.
+/// </summary>
+public sealed partial class StoreService
+{
+    /// <summary>One channel's wiring: its entitlement key, the names the denial
+    /// message and the audit reason use, and its column accessors. The array order
+    /// is the fixed evaluation order (the BranchChannel member order): the first
+    /// denied enable in this order is the one reported.</summary>
+    private sealed record ChannelSpec(string FeatureKey, string DisplayName, string AuditToken,
+        Func<StoreBranch, bool> Current, Func<UpdateBranchChannelsRequest, bool> Desired,
+        Action<StoreBranch, bool> Apply);
+
+    private static readonly ChannelSpec[] ChannelSpecs =
+    {
+        new(StoreFeatureKeys.DineIn, "dine-in", "dine-in",
+            row => row.DineInEnabled, request => request.DineInEnabled,
+            (row, value) => row.DineInEnabled = value),
+        new(StoreFeatureKeys.Takeaway, "takeaway", "takeaway",
+            row => row.TakeawayEnabled, request => request.TakeawayEnabled,
+            (row, value) => row.TakeawayEnabled = value),
+        new(StoreFeatureKeys.WhatsAppOrdering, "WhatsApp ordering", "whatsapp",
+            row => row.WhatsAppOrderingEnabled, request => request.WhatsAppOrderingEnabled,
+            (row, value) => row.WhatsAppOrderingEnabled = value),
+        new(StoreFeatureKeys.Delivery, "delivery", "delivery",
+            row => row.DeliveryEnabled, request => request.DeliveryEnabled,
+            (row, value) => row.DeliveryEnabled = value),
+    };
+
+    public async Task<StoreResult<StoreBranchDto>> UpdateBranchChannelsAsync(
+        Guid branchId, UpdateBranchChannelsRequest request, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        if (request is null) return Fail<StoreBranchDto>("store.validation", "Channel configuration is required.");
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+
+        // Transitions are computed against the PERSISTED row, never the request:
+        // a channel already on is not an enable, so a mid-cycle entitlement loss
+        // can never freeze the branch's other channels or block a disable riding
+        // in the same request (STR-FR-017: entitlement loss blocks function,
+        // never configuration management).
+        var flips = ChannelSpecs
+            .Select(spec => (Spec: spec, From: spec.Current(row), To: spec.Desired(request)))
+            .Where(flip => flip.From != flip.To)
+            .ToArray();
+
+        // Entitlement leg: enables only, fixed order, first denial wins. The
+        // denial is one code and one shape for every fail-closed cause
+        // (unconfigured, false, mis-typed, Subscription down) — the gate already
+        // collapses them to a bool, and the message names only the channel the
+        // caller themselves asked for, never plan detail.
+        foreach (var flip in flips.Where(flip => flip.To))
+        {
+            if (!await _entitlements.HasFeatureAsync(tenantId, flip.Spec.FeatureKey, ct))
+                return Fail<StoreBranchDto>("store.channel_not_entitled",
+                    $"The tenant's plan does not include the {flip.Spec.DisplayName} channel.", 403);
+        }
+
+        if (row.Status == StoreBranchStatus.Closed)
+            return Fail<StoreBranchDto>("store.invalid_transition",
+                "A Closed branch's channels can no longer be changed.", 409);
+
+        // No transitions: a pure re-statement of the current configuration —
+        // success with no save and no audit row (the SetMain/hours precedent).
+        if (flips.Length == 0) return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+
+        foreach (var flip in flips) flip.Spec.Apply(row, flip.To);
+        Touch(row);
+        // One audit row for the mutation, its reason recording exactly which
+        // channels flipped and in which direction: a channel flip is the
+        // exercise of a billing entitlement, so the row must later prove which
+        // ones were checked and granted (STR-SEC-016).
+        StageBranchAudit(store!, row, "branch.channels_updated",
+            string.Join("; ", flips.Select(flip =>
+                $"{flip.Spec.AuditToken}:{(flip.From ? "on" : "off")}->{(flip.To ? "on" : "off")}")));
+        if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+        return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+    }
+}

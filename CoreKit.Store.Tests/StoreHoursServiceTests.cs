@@ -62,7 +62,12 @@ public sealed class StoreHoursServiceTests : IDisposable
         checker ?? new FakeStorePermissionChecker(allowAll: true),
         new StoreEntitlementGate(_entitlements), _tenantStatus);
 
-    private IStoreAvailability Availability() => new StoreResolver(_db, _tenantStatus);
+    private IStoreAvailability Availability(StoreEntitlementGate? gate = null) => new StoreResolver(_db, _tenantStatus, gate);
+
+    /// <summary>A gate over the shared fake reader, freshly built per call site:
+    /// gate memoisation is per instance, so a test that re-scripts the reader
+    /// MUST build a new gate (and resolver) to observe the new answer (ST-07).</summary>
+    private StoreEntitlementGate Gate() => new(_entitlements);
 
     /// <summary>Registers a tenant, scripts a branch limit and creates its store
     /// with one Draft branch. The ambient tenant is left on the new tenant.</summary>
@@ -508,5 +513,250 @@ public sealed class StoreHoursServiceTests : IDisposable
         var instant = new DateTime(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc);
         Assert.Null(await Availability().GetBranchAvailabilityAsync(tenantId, Guid.NewGuid(), instant));
         Assert.Null(await Availability().GetBranchAvailabilityAsync(Guid.NewGuid(), branch.Id, instant));
+    }
+
+    // ------------------------------------------------------- channel eligibility
+    // ST-07: the composed verdict — entitlement AND configuration AND the
+    // availability verdict above, each leg reported independently so a falsified
+    // leg is visible as itself, never collapsed into a bare false. Monday
+    // 2026-12-07 05:00Z is 10:00 PKT, inside the Monday 09:00–17:00 schedule;
+    // 13:00Z is 18:00 PKT, after close.
+
+    private static readonly DateTime MondayOpenUtc = new(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime MondayClosedUtc = new(2026, 12, 7, 13, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>Activates store + branch, sets the Monday schedule and enables
+    /// dine-in while entitled, leaving the branch fully eligible at MondayOpenUtc.</summary>
+    private async Task SetupEligibleBranchAsync(StoreBranchDto branch)
+    {
+        var service = Service();
+        await ActivateStoreAndBranchAsync(branch);
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        var enabled = await service.UpdateBranchChannelsAsync(branch.Id,
+            new UpdateBranchChannelsRequest(true, false, false, false));
+        Assert.True(enabled.IsSuccess, enabled.Failure?.Message);
+    }
+
+    [Fact]
+    public async Task Eligibility_is_true_only_when_entitled_configured_and_open()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await SetupEligibleBranchAsync(branch);
+
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(verdict);
+        Assert.True(verdict!.IsEntitled);
+        Assert.True(verdict.IsConfigured);
+        Assert.True(verdict.IsOpen);
+        Assert.True(verdict.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_after_downgrade_keeps_configuration_but_loses_entitlement()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await SetupEligibleBranchAsync(branch);
+        Assert.True((await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc))!.IsEligible);
+
+        _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, false); // plan downgrade
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(verdict);
+        Assert.False(verdict!.IsEntitled);
+        Assert.True(verdict.IsConfigured); // the divergence is the visibility
+        Assert.True(verdict.IsOpen);
+        Assert.False(verdict.IsEligible);
+        // The management view agrees: the stored flag was never rewritten.
+        Assert.True((await Service().GetBranchAsync(branch.Id)).Value!.DineInEnabled);
+    }
+
+    [Fact]
+    public async Task Eligibility_entitled_leg_falsified_by_an_unconfigured_key()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await ActivateStoreAndBranchAsync(branch);
+        Assert.True((await Service().UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        // Configured directly on the row (the service would refuse the enable
+        // without entitlement — that refusal is StoreChannelServiceTests' subject).
+        var row = await _db.Branches.FirstAsync(x => x.Id == branch.Id);
+        row.DineInEnabled = true;
+        await _db.SaveChangesAsync();
+
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(verdict);
+        Assert.False(verdict!.IsEntitled);
+        Assert.True(verdict.IsConfigured);
+        Assert.True(verdict.IsOpen);
+        Assert.False(verdict.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_configured_leg_falsified()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await ActivateStoreAndBranchAsync(branch);
+        Assert.True((await Service().UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true); // entitled, never enabled
+
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(verdict);
+        Assert.True(verdict!.IsEntitled);
+        Assert.False(verdict.IsConfigured);
+        Assert.True(verdict.IsOpen);
+        Assert.False(verdict.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_open_leg_falsified()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await SetupEligibleBranchAsync(branch);
+
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayClosedUtc);
+        Assert.NotNull(verdict);
+        Assert.True(verdict!.IsEntitled);
+        Assert.True(verdict.IsConfigured);
+        Assert.False(verdict.IsOpen);
+        Assert.False(verdict.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_with_gate_unwired_reports_not_entitled()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await SetupEligibleBranchAsync(branch);
+
+        var verdict = await Availability().GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(verdict);
+        Assert.False(verdict!.IsEntitled); // the unwired leg fails closed…
+        Assert.True(verdict.IsConfigured); // …without poisoning the other legs
+        Assert.True(verdict.IsOpen);
+        Assert.False(verdict.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_for_a_draft_branch_is_not_open()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
+            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(verdict); // an existing branch answers a DTO, never null
+        Assert.True(verdict!.IsEntitled);
+        Assert.True(verdict.IsConfigured);
+        Assert.False(verdict.IsOpen);
+        Assert.False(verdict.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_for_a_suspended_tenant_enters_through_the_open_leg_only()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await SetupEligibleBranchAsync(branch);
+
+        // T-3 composes through the availability verdict: the entitlement leg is
+        // an independent fact and still reports the plan's grant.
+        _tenantStatus.NonActive.Add(tenantId);
+        var suspended = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(suspended);
+        Assert.True(suspended!.IsEntitled);
+        Assert.True(suspended.IsConfigured);
+        Assert.False(suspended.IsOpen);
+        Assert.False(suspended.IsEligible);
+
+        _tenantStatus.NonActive.Remove(tenantId);
+        _tenantStatus.ThrowOnCheck = true; // checker failure fails the same leg closed
+        var checkerDown = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.False(checkerDown!.IsOpen);
+        Assert.False(checkerDown.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_with_reader_throwing_reports_not_entitled()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await SetupEligibleBranchAsync(branch);
+        _entitlements.ThrowOnRead = true;
+
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
+        Assert.NotNull(verdict);
+        Assert.False(verdict!.IsEntitled);
+        Assert.True(verdict.IsConfigured);
+        Assert.False(verdict.IsEligible); // no exception escapes the verdict surface
+    }
+
+    [Fact]
+    public async Task Eligibility_for_a_foreign_or_missing_branch_is_null()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        Assert.Null(await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            Guid.NewGuid(), branch.Id, BranchChannel.DineIn, MondayOpenUtc));
+        Assert.Null(await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, Guid.NewGuid(), BranchChannel.DineIn, MondayOpenUtc));
+    }
+
+    [Fact]
+    public async Task Eligibility_for_an_undefined_channel_is_all_false()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await SetupEligibleBranchAsync(branch);
+
+        var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, (BranchChannel)99, MondayOpenUtc);
+        Assert.NotNull(verdict);
+        Assert.False(verdict!.IsEntitled);
+        Assert.False(verdict.IsConfigured);
+        Assert.False(verdict.IsOpen);
+        Assert.False(verdict.IsEligible);
+    }
+
+    [Fact]
+    public async Task Eligibility_reads_each_channels_own_flag_and_key()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await ActivateStoreAndBranchAsync(branch);
+        Assert.True((await Service().UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        // Takeaway and Delivery configured directly on the row; WhatsApp is not.
+        // All three keys entitled: only the CONFIGURED leg can differ per channel,
+        // so a swapped column or key in the resolver's channel switch shows here.
+        var row = await _db.Branches.FirstAsync(x => x.Id == branch.Id);
+        row.TakeawayEnabled = true;
+        row.DeliveryEnabled = true;
+        await _db.SaveChangesAsync();
+        _entitlements.ScriptBoolean(StoreFeatureKeys.Takeaway, true);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.WhatsAppOrdering, true);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.Delivery, true);
+        var availability = Availability(Gate());
+
+        var takeaway = await availability.GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.Takeaway, MondayOpenUtc);
+        Assert.True(takeaway!.IsConfigured);
+        Assert.True(takeaway.IsEligible);
+        var delivery = await availability.GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.Delivery, MondayOpenUtc);
+        Assert.True(delivery!.IsConfigured);
+        Assert.True(delivery.IsEligible);
+        var whatsApp = await availability.GetBranchChannelEligibilityAsync(
+            tenantId, branch.Id, BranchChannel.WhatsAppOrdering, MondayOpenUtc);
+        Assert.True(whatsApp!.IsEntitled);
+        Assert.False(whatsApp.IsConfigured);
+        Assert.False(whatsApp.IsEligible);
     }
 }

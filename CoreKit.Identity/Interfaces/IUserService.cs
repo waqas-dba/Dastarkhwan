@@ -1,17 +1,4 @@
-﻿using CoreKit.Identity.Models;
-
-
-namespace CoreKit.Identity.Interfaces;
-
-public interface IUserService
-{
-    Task<IdentityResult<PagedResult<UserDto>>> ListAsync(UserListQuery query, CancellationToken ct = default);
-
-    Task<IdentityResult<UserDto>> GetAsync(Guid id, CancellationToken ct = default);
-
-    Task<IdentityResult<UserDto>> CreateAsync(CreateUserRequest request, CancellationToken ct = default);
-
-    Task<IdentityResult<UserDto>> UpdateAsync(Guid id, UpdateUserRequest request, CancellationToken ct = default);
-
-    Task<Common.IdentityResult> DeleteAsync(Guid id, CancellationToken ct = default);
-}
+// Moved to CoreKit.Identity.Contracts/IUserService.cs (D-065, ARCH-2 contracts split).
+// This file is an intentional empty stub: the snapshot push route cannot delete
+// files, so the pre-move original is blanked here to avoid duplicate types.
+// Delete this stub on the next true git push.

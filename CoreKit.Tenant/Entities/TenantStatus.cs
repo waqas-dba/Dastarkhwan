@@ -1,14 +1,4 @@
-﻿namespace CoreKit.Tenant.Entities;
-
-public enum TenantStatus
-{
-    /// <summary>Created but not activated yet (for example, waiting for approval).</summary>
-    Pending = 0,
-
-    Active = 1,
-
-    Suspended = 2,
-
-    /// <summary>Closed. Read-only, and the only status from which a tenant can be deleted.</summary>
-    Archived = 3
-}
+// Moved to CoreKit.Tenant.Contracts/TenantStatus.cs (D-065, ARCH-2 contracts split).
+// This file is an intentional empty stub: the snapshot push route cannot delete
+// files, so the pre-move original is blanked here to avoid duplicate types.
+// Delete this stub on the next true git push.

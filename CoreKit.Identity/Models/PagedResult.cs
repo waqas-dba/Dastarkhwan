@@ -1,15 +1,4 @@
-﻿
-namespace CoreKit.Identity.Models;
-
-public sealed class PagedResult<T>
-{
-    public IReadOnlyList<T> Items { get; init; } = Array.Empty<T>();
-
-    public int Page { get; init; }
-
-    public int PageSize { get; init; }
-
-    public int TotalCount { get; init; }
-
-    public int TotalPages => PageSize <= 0 ? 0 : (int)Math.Ceiling(TotalCount / (double)PageSize);
-}
+// Moved to CoreKit.Identity.Contracts/PagedResult.cs (D-065, ARCH-2 contracts split).
+// This file is an intentional empty stub: the snapshot push route cannot delete
+// files, so the pre-move original is blanked here to avoid duplicate types.
+// Delete this stub on the next true git push.

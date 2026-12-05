@@ -1,17 +1,4 @@
-﻿namespace CoreKit.Tenant.Abstractions;
-
-public interface ITenantSettingsService
-{
-    Task<TenantResult<IReadOnlyList<TenantSettingDto>>> ListAsync(Guid tenantId, CancellationToken ct = default);
-
-    Task<TenantResult<TenantSettingDto>> GetAsync(Guid tenantId, string key, CancellationToken ct = default);
-
-    Task<TenantResult<TenantSettingDto>> SetAsync(
-        Guid tenantId, string key, SetTenantSettingRequest request, CancellationToken ct = default);
-
-    /// <summary>All or nothing: either every setting is saved or none is.</summary>
-    Task<TenantResult<IReadOnlyList<TenantSettingDto>>> SetManyAsync(
-        Guid tenantId, SetTenantSettingsRequest request, CancellationToken ct = default);
-
-    Task<TenantResult> RemoveAsync(Guid tenantId, string key, CancellationToken ct = default);
-}
+// Moved to CoreKit.Tenant.Contracts/ITenantSettingsService.cs (D-065, ARCH-2 contracts split).
+// This file is an intentional empty stub: the snapshot push route cannot delete
+// files, so the pre-move original is blanked here to avoid duplicate types.
+// Delete this stub on the next true git push.

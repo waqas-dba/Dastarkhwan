@@ -1,11 +1,4 @@
-using CoreKit.Identity.Models;
-
-namespace CoreKit.Identity.Interfaces;
-
-public interface IPlatformAuthService
-{
-    Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default);
-    Task<IdentityResult<PlatformAuthResponse>> ConfirmMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default);
-    Task<IdentityResult<PlatformAuthResponse>> LoginAsync(PlatformAuthRequest request, CancellationToken ct = default);
-    Task<CoreKit.Identity.Common.IdentityResult> ResetMfaAsync(Guid targetUserId, CancellationToken ct = default);
-}
+// Moved to CoreKit.Identity.Contracts/IPlatformAuthService.cs (D-065, ARCH-2 contracts split).
+// This file is an intentional empty stub: the snapshot push route cannot delete
+// files, so the pre-move original is blanked here to avoid duplicate types.
+// Delete this stub on the next true git push.

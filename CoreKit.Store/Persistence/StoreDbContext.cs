@@ -35,6 +35,9 @@ public sealed class StoreDbContext : DbContext
     public DbSet<StoreBranch> Branches => Set<StoreBranch>();
     public DbSet<BranchHours> BranchHours => Set<BranchHours>();
     public DbSet<BranchSpecialHours> BranchSpecialHours => Set<BranchSpecialHours>();
+    public DbSet<BranchSection> BranchSections => Set<BranchSection>();
+    public DbSet<BranchTable> BranchTables => Set<BranchTable>();
+    public DbSet<BranchTableQr> BranchTableQrs => Set<BranchTableQr>();
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
 
@@ -162,6 +165,77 @@ public sealed class StoreDbContext : DbContext
             // At most one closed marker per (branch, date).
             e.HasIndex(x => new { x.BranchId, x.Date }).IsUnique().HasFilter("\"IsClosed\"");
             e.HasOne(x => x.Branch).WithMany(x => x.SpecialHours).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<BranchSection>(e =>
+        {
+            // No tenant filter — grandchild discipline (STR-SEC-004): sections are
+            // reached through the tenant-filtered branch, and every service read
+            // loads them by a BranchId resolved inside the caller's tenant scope.
+            e.ToTable("STO_BranchSections");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // A section's name is taken within its branch for as long as the
+            // section exists — active or not (STR-DB-004 states this unique
+            // without the active-only qualifier it gives tables; rename frees it).
+            e.HasIndex(x => new { x.BranchId, x.Name }).IsUnique();
+            e.HasOne(x => x.Branch).WithMany(x => x.Sections).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<BranchTable>(e =>
+        {
+            // No tenant filter — same grandchild discipline as sections.
+            e.ToTable("STO_BranchTables", t =>
+            {
+                // Capacity, when asserted, is a real seat count (service-validated
+                // 1–100; this backstop only excludes the nonsense values). A
+                // NULL-only comparison — provider-safe without CAST.
+                t.HasCheckConstraint("CK_STO_BranchTables_CapacityPositive",
+                    "\"Capacity\" IS NULL OR \"Capacity\" >= 1");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.Notes).HasMaxLength(500);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // Unique among ACTIVE tables only (STR-FR-021): deactivation frees
+            // the name for reuse. Bare-boolean filter — the portable form the
+            // ST-06 special-hours marker index already ships.
+            e.HasIndex(x => new { x.BranchId, x.Name }).IsUnique().HasFilter("\"IsActive\"");
+            e.HasIndex(x => new { x.BranchId, x.IsActive });
+            e.HasIndex(x => new { x.BranchId, x.SectionId });
+            e.HasOne(x => x.Branch).WithMany(x => x.Tables).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
+            // Restrict: a section cannot be deleted under its tables. (Sections
+            // are never hard-deleted in the service at all; this is the backstop.)
+            e.HasOne(x => x.Section).WithMany(x => x.Tables).HasForeignKey(x => x.SectionId).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<BranchTableQr>(e =>
+        {
+            // No tenant filter BY DESIGN: QR validation starts from the token,
+            // not from a tenant context — the row's chain (table → branch →
+            // store) is what ESTABLISHES tenancy (see StoreResolver). This is the
+            // third sanctioned filter exception beside slug resolution and the
+            // explicit-tenant resolver contracts (STR-SEC-006, D-052).
+            e.ToTable("STO_BranchTableQrs", t =>
+            {
+                // The status vocabulary and the hash shape as database backstops
+                // (the DayOfWeek IN-list precedent; length() exists on both
+                // PostgreSQL and SQLite).
+                t.HasCheckConstraint("CK_STO_BranchTableQrs_Status",
+                    "\"Status\" IN ('Active','Revoked')");
+                t.HasCheckConstraint("CK_STO_BranchTableQrs_TokenHashLength",
+                    "length(\"TokenHash\") = 64");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.TokenHash).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.RevocationReason).HasMaxLength(80);
+            // The unique index IS the validation hot path (STR-DB-005): one
+            // equality probe answers "was this token ever issued here".
+            e.HasIndex(x => x.TokenHash).IsUnique();
+            // One live code per table, structural (STR-DB-005): the partial
+            // unique makes a second Active row impossible on either provider.
+            e.HasIndex(x => x.TableId).IsUnique().HasFilter("\"Status\" = 'Active'");
+            e.HasIndex(x => x.BranchId);
+            e.HasOne(x => x.Table).WithMany(x => x.Qrs).HasForeignKey(x => x.TableId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<StoreSlugAlias>(e =>
         {

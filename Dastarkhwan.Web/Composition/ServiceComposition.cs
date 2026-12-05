@@ -127,6 +127,7 @@ public static class ServiceComposition
     public static WebApplicationBuilder AddRateLimiting(this WebApplicationBuilder builder)
     {
         builder.Services.AddTenantRateLimiting(builder.Configuration);
+        builder.Services.AddStorePublicRateLimiting(builder.Configuration);
         builder.Services.AddAccessRateLimiting();
         builder.Services.AddRateLimiter(options =>
         {

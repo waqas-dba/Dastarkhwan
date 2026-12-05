@@ -284,6 +284,137 @@ public interface IStoreAvailability
         BranchChannel channel, DateTime utcInstant, CancellationToken ct = default);
 }
 
+/// <summary>
+/// One section of a branch (ST-08, STR-FR-020): a user-defined label and NOTHING
+/// more — a name, a display order and an active flag. A section carries no menu,
+/// no channels, no hours and no service rules; it exists solely so tables can be
+/// grouped under it for display ("Family Hall", "Rooftop"). A branch must work
+/// with zero sections, and a table's section is optional. Deactivating a section
+/// changes nothing about its tables: the label renders inactive, the tables keep
+/// their grouping reference, and table QR validation never consults the section
+/// at all — a grouping tidy-up must not be able to kill live table codes.
+/// </summary>
+public sealed record BranchSectionDto(Guid Id, Guid BranchId, string Name, int DisplayOrder, bool IsActive,
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates a section label under a branch. The name must be free within
+/// the branch — among ALL its sections, active or not (STR-DB-004 states the
+/// sections unique without the active-only qualifier it gives tables): a
+/// deactivated section's name stays taken until the section is renamed.</summary>
+public sealed record CreateBranchSectionRequest(string Name, int DisplayOrder = 0);
+
+/// <summary>Full replace of a section's editable fields (name + display order).
+/// The active flag is NOT in this record: it flips only through the dedicated
+/// activate/deactivate operations (STR-SEC-008).</summary>
+public sealed record UpdateBranchSectionRequest(string Name, int DisplayOrder);
+
+/// <summary>
+/// One table of a branch (ST-08, STR-FR-021): furniture, not a session — Store
+/// records that the table EXISTS, never whether it is occupied (occupancy is the
+/// Order module's state). Name/number is one field, unique among the branch's
+/// ACTIVE tables (a deactivated table's name is free for reuse). SectionId is the
+/// optional dumb-label grouping; SectionName is its display echo. Capacity is
+/// informational metadata only — nothing validates party size against it.
+/// HasActiveQr reports whether a live table QR code currently exists for the
+/// table (metadata only — the token itself is disclosed exactly once, at issue).
+/// Deactivation is the only end-of-life: tables are never hard-deleted, and
+/// deactivating a table revokes its live QR in the same save.
+/// </summary>
+public sealed record BranchTableDto(Guid Id, Guid BranchId, Guid? SectionId, string? SectionName,
+    string Name, int? Capacity, string? Notes, bool IsActive, bool HasActiveQr,
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates a table under a branch. SectionId, when supplied, must name a
+/// section OF THE SAME BRANCH — a foreign section answers exactly like a missing
+/// one (store.not_found), never a validation error that would confirm it exists
+/// elsewhere (STR-SEC-003). No entitlement gates table creation: store.max_tables
+/// is not an adopted key (§D.7), and a takeaway-only branch may hold tables
+/// harmlessly — the zero-table rule is a non-requirement, not a prohibition.</summary>
+public sealed record CreateBranchTableRequest(string Name, Guid? SectionId = null,
+    int? Capacity = null, string? Notes = null);
+
+/// <summary>Full replace of a table's editable fields (name, section, capacity,
+/// notes). A null SectionId un-groups the table. The active flag is NOT in this
+/// record (dedicated operations, STR-SEC-008), and neither is any QR state.</summary>
+public sealed record UpdateBranchTableRequest(string Name, Guid? SectionId = null,
+    int? Capacity = null, string? Notes = null);
+
+/// <summary>The lifecycle of one issued table QR code (ST-08, STR-DB-005): a code
+/// is Active from issue until it is Revoked — rotation is not a third state: a
+/// rotated predecessor is Revoked with RevocationReason "rotated". There is no
+/// expiry: rotation and revocation are the only lifetime controls.</summary>
+public enum BranchTableQrStatus { Active, Revoked }
+
+/// <summary>
+/// The metadata of one table QR code (ST-08). NEVER carries the token or its
+/// hash: the raw token is disclosed exactly once, in
+/// <see cref="IssueBranchTableQrResult"/>, and cannot be re-read — a lost token
+/// is unrecoverable by design and rotation is the recovery (STR-FR-022).
+/// RevocationReason is a closed, server-set value ("rotated", "revoked",
+/// "table_deactivated"), never client input.
+/// </summary>
+public sealed record BranchTableQrDto(Guid Id, Guid TableId, BranchTableQrStatus Status,
+    DateTime CreatedAtUtc, DateTime? RevokedAtUtc, string? RevocationReason);
+
+/// <summary>
+/// The result of issuing (or rotating) a table QR code: the new code's metadata
+/// plus the RAW TOKEN, disclosed here and nowhere else, exactly once. The token
+/// is 256 bits of CSPRNG output, base64url-encoded (43 characters); only its
+/// SHA-256 hash is ever stored. Issue and rotate are ONE operation (STR-API-003's
+/// single POST): with no live code it issues; with a live code it revokes that
+/// code as "rotated" and issues the new one in the same save, so the old token
+/// is invalid the moment the operation commits — there is no grace window.
+/// </summary>
+public sealed record IssueBranchTableQrResult(BranchTableQrDto Qr, string RawToken);
+
+/// <summary>Optional operator note for a QR revocation, recorded on the AUDIT row
+/// only (through the module's reason cleaning). The QR row's own RevocationReason
+/// stays the closed server value "revoked" — client text never lands on it.</summary>
+public sealed record RevokeBranchTableQrRequest(string? Reason = null);
+
+/// <summary>
+/// The verified table context a valid table QR token resolves to (ST-08,
+/// STR-INT-006): the chain slug → store → branch → table, every link checked
+/// against its parent (STR-SEC-003). TRUSTED-INTERNAL ONLY, on the same terms as
+/// the other resolver contracts (STR-SEC-017) with one named, sanctioned
+/// exception: this surface's sole input is the token itself — an opaque
+/// possession credential, not an identifier — so no request data can steer its
+/// scope; the token IS the association. The DTO carries ids and display names
+/// for trusted consumers (Order, storefront composition) and NEVER the token,
+/// its hash, entitlement legs, actor ids, audit data or contact numbers. An
+/// outward-facing surface must project only the display fields it needs (the
+/// anonymous validate endpoint projects names + slug, no ids).
+///
+/// Resolution is CONTEXT ONLY: it answers "where am I" — never "may I order
+/// now". Hours/availability are deliberately NOT a resolution failure (a valid
+/// code scanned at a closed hour still resolves; the consumer composes the
+/// ST-07 eligibility verdict for the open/closed leg). What resolution DOES
+/// require, per STR-FR-022: the code Active, the table active, the branch
+/// Active with dine-in CONFIGURED, the store Active, the tenant Active (T-3),
+/// and the ordering.dine_in entitlement present — every failure answers null,
+/// indistinguishable from an unknown token (no validity oracle, OD-10 (a)).
+/// </summary>
+public sealed record TableContextDto(Guid TenantId, Guid StoreId, string StoreSlug, string StoreName,
+    Guid BranchId, string BranchCode, string BranchName,
+    Guid TableId, string TableName, Guid? SectionId, string? SectionName);
+
+/// <summary>
+/// Table-context resolution for other modules (ST-08): given the raw token from
+/// a scanned table QR code, answer the verified table context or null. EVERY
+/// rejection — malformed token, unknown hash, revoked/rotated code, inactive
+/// table, non-Active branch, non-Active store, suspended tenant, dine-in not
+/// configured, dine-in not entitled — answers the same null, so no caller (and
+/// no attacker behind a caller) can distinguish why a code failed. Checks run
+/// cheap-first (STR-NFR-002): a malformed token costs zero queries, an unknown
+/// token exactly one indexed lookup, the entitlement read comes last. Nothing
+/// is cached in either direction — a cached validation could resurrect a
+/// revoked code inside its TTL.
+/// </summary>
+public interface ITableContextResolver
+{
+    Task<TableContextDto?> ResolveTableContextAsync(string? token, CancellationToken ct = default);
+}
+
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
 public sealed record StoreFailure(string Code, string Message, int HttpStatus);
@@ -351,6 +482,27 @@ public interface IStoreService
     // the whole operation with the configuration unchanged.
 
     Task<StoreResult<StoreBranchDto>> UpdateBranchChannelsAsync(Guid branchId, UpdateBranchChannelsRequest request, CancellationToken ct = default);
+
+    // Sections, tables and table QR codes (ST-08, STR-FR-020/021/022). Every id
+    // is resolved strictly inside the caller's own store and branch: a foreign
+    // section or table is indistinguishable from a missing one (store.not_found).
+    // Sections are dumb labels; tables are furniture (no occupancy, no delete);
+    // QR issue is issue-or-rotate as one operation and the raw token is returned
+    // by that operation only, exactly once.
+
+    Task<StoreResult<IReadOnlyList<BranchSectionDto>>> ListSectionsAsync(Guid branchId, CancellationToken ct = default);
+    Task<StoreResult<BranchSectionDto>> CreateSectionAsync(Guid branchId, CreateBranchSectionRequest request, CancellationToken ct = default);
+    Task<StoreResult<BranchSectionDto>> UpdateSectionAsync(Guid branchId, Guid sectionId, UpdateBranchSectionRequest request, CancellationToken ct = default);
+    Task<StoreResult<BranchSectionDto>> DeactivateSectionAsync(Guid branchId, Guid sectionId, CancellationToken ct = default);
+    Task<StoreResult<BranchSectionDto>> ActivateSectionAsync(Guid branchId, Guid sectionId, CancellationToken ct = default);
+    Task<StoreResult<IReadOnlyList<BranchTableDto>>> ListTablesAsync(Guid branchId, CancellationToken ct = default);
+    Task<StoreResult<BranchTableDto>> CreateTableAsync(Guid branchId, CreateBranchTableRequest request, CancellationToken ct = default);
+    Task<StoreResult<BranchTableDto>> UpdateTableAsync(Guid branchId, Guid tableId, UpdateBranchTableRequest request, CancellationToken ct = default);
+    Task<StoreResult<BranchTableDto>> DeactivateTableAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
+    Task<StoreResult<BranchTableDto>> ActivateTableAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
+    Task<StoreResult<BranchTableQrDto?>> GetTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
+    Task<StoreResult<IssueBranchTableQrResult>> IssueTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
+    Task<StoreResult<BranchTableQrDto>> RevokeTableQrAsync(Guid branchId, Guid tableId, RevokeBranchTableQrRequest request, CancellationToken ct = default);
 }
 
 /// <summary>The cross-module read view of a tenant's store: identity and lifecycle only,

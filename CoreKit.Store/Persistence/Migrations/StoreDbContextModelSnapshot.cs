@@ -54,6 +54,50 @@ namespace CoreKit.Store.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchSection", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("DisplayOrder")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId", "Name")
+                        .IsUnique();
+
+                    b.ToTable("STO_BranchSections", "store");
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.BranchSpecialHours", b =>
                 {
                     b.Property<Guid>("Id")
@@ -91,6 +135,121 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.ToTable("STO_BranchSpecialHours", "store", t =>
                         {
                             t.HasCheckConstraint("CK_STO_BranchSpecialHours_Shape", "(\"IsClosed\" AND \"OpenTime\" IS NULL AND \"CloseTime\" IS NULL) OR (NOT \"IsClosed\" AND \"OpenTime\" IS NOT NULL AND \"CloseTime\" IS NOT NULL)");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchTable", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int?>("Capacity")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<string>("Notes")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid?>("SectionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SectionId");
+
+                    b.HasIndex("BranchId", "IsActive");
+
+                    b.HasIndex("BranchId", "Name")
+                        .IsUnique()
+                        .HasFilter("\"IsActive\"");
+
+                    b.HasIndex("BranchId", "SectionId");
+
+                    b.ToTable("STO_BranchTables", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_BranchTables_CapacityPositive", "\"Capacity\" IS NULL OR \"Capacity\" >= 1");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchTableQr", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RevocationReason")
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("TableId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId");
+
+                    b.HasIndex("TableId")
+                        .IsUnique()
+                        .HasFilter("\"Status\" = 'Active'");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.ToTable("STO_BranchTableQrs", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_BranchTableQrs_Status", "\"Status\" IN ('Active','Revoked')");
+
+                            t.HasCheckConstraint("CK_STO_BranchTableQrs_TokenHashLength", "length(\"TokenHash\") = 64");
                         });
                 });
 
@@ -424,6 +583,17 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Navigation("Branch");
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchSection", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
+                        .WithMany("Sections")
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Branch");
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.BranchSpecialHours", b =>
                 {
                     b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
@@ -433,6 +603,35 @@ namespace CoreKit.Store.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("Branch");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchTable", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
+                        .WithMany("Tables")
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("CoreKit.Store.Domain.BranchSection", "Section")
+                        .WithMany("Tables")
+                        .HasForeignKey("SectionId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("Branch");
+
+                    b.Navigation("Section");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchTableQr", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.BranchTable", "Table")
+                        .WithMany("Qrs")
+                        .HasForeignKey("TableId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Table");
                 });
 
             modelBuilder.Entity("CoreKit.Store.Domain.StoreBranch", b =>
@@ -446,13 +645,6 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Navigation("Store");
                 });
 
-            modelBuilder.Entity("CoreKit.Store.Domain.StoreBranch", b =>
-                {
-                    b.Navigation("Hours");
-
-                    b.Navigation("SpecialHours");
-                });
-
             modelBuilder.Entity("CoreKit.Store.Domain.StoreSlugAlias", b =>
                 {
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
@@ -464,11 +656,32 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Navigation("Store");
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchSection", b =>
+                {
+                    b.Navigation("Tables");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchTable", b =>
+                {
+                    b.Navigation("Qrs");
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.Store", b =>
                 {
                     b.Navigation("Branches");
 
                     b.Navigation("SlugAliases");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreBranch", b =>
+                {
+                    b.Navigation("Hours");
+
+                    b.Navigation("Sections");
+
+                    b.Navigation("SpecialHours");
+
+                    b.Navigation("Tables");
                 });
 #pragma warning restore 612, 618
         }

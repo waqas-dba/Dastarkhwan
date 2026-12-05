@@ -11,7 +11,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -148,6 +148,93 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             .ToListAsync(ct);
         var hours = BranchHoursComposition.Compose(branch.Timezone, weekly, specials);
         return BranchHoursEvaluator.Evaluate(branchId, hours, utcInstant);
+    }
+
+    // Table-context resolution (ST-08, STR-FR-022 / STR-SEC-003/007): the one
+    // resolver surface whose input is a CREDENTIAL, not an identifier — the
+    // token is the association, so no request data can steer its scope (the
+    // named STR-SEC-017 exception recorded in D-052). Every rejection answers
+    // the same null: malformed token, unknown hash, revoked or rotated code,
+    // inactive table, non-Active branch, dine-in not configured, non-Active
+    // store, non-Active tenant, dine-in not entitled are indistinguishable —
+    // there is no validity oracle. Checks run cheap-first (STR-NFR-002): the
+    // syntactic gate costs zero queries, an unknown token exactly one indexed
+    // lookup, the status chain rides the SAME projected join, tenant status
+    // follows, and the entitlement read — the expensive leg — comes last.
+    // Nothing is cached in either direction: a cached success could resurrect
+    // a revoked code inside its TTL, a cached failure could kill a live one.
+    //
+    // What is deliberately NOT checked here: hours/availability (a valid code
+    // scanned at a closed hour still resolves — the consumer composes the
+    // ST-07 eligibility verdict for the open leg; context answers "where am
+    // I", eligibility answers "may I order now"), the section's active flag
+    // (sections are dumb labels, STR-FR-020), and the store's IsPublic flag
+    // (it governs the slug storefront, STR-FR-027 — a printed table code is a
+    // physical-presence artifact, not a web listing).
+
+    public async Task<TableContextDto?> ResolveTableContextAsync(string? token, CancellationToken ct = default)
+    {
+        if (!TableQrToken.IsWellFormed(token)) return null;
+        var tokenHash = TableQrToken.Hash(token!);
+
+        var chain = await (
+            from qr in _db.BranchTableQrs.AsNoTracking()
+            join table in _db.BranchTables.AsNoTracking() on qr.TableId equals table.Id
+            join branch in _db.Branches.IgnoreQueryFilters().AsNoTracking() on table.BranchId equals branch.Id
+            join store in _db.Stores.IgnoreQueryFilters().AsNoTracking() on branch.StoreId equals store.Id
+            join section in _db.BranchSections.AsNoTracking() on table.SectionId equals section.Id into sections
+            from section in sections.DefaultIfEmpty()
+            where qr.TokenHash == tokenHash
+            select new
+            {
+                QrStatus = qr.Status,
+                QrBranchId = qr.BranchId,
+                TableId = table.Id,
+                TableName = table.Name,
+                TableIsActive = table.IsActive,
+                TableBranchId = table.BranchId,
+                SectionId = table.SectionId,
+                SectionName = section != null ? section.Name : null,
+                BranchId = branch.Id,
+                BranchTenantId = branch.TenantId,
+                BranchCode = branch.Code,
+                BranchName = branch.Name,
+                BranchStatus = branch.Status,
+                BranchDineInEnabled = branch.DineInEnabled,
+                StoreId = store.Id,
+                StoreSlug = store.Slug,
+                StoreName = store.Name,
+                StoreStatus = store.Status
+            }).FirstOrDefaultAsync(ct);
+
+        if (chain is null) return null;
+        // The denormalized BranchId stamped on the QR row at issue must agree
+        // with the table's actual branch: a disagreement means the row was
+        // forged or corrupted, and a forged row fails closed like any other
+        // rejection (STR-SEC-003's verified chain).
+        if (chain.QrStatus != BranchTableQrStatus.Active) return null;
+        if (chain.QrBranchId != chain.TableBranchId) return null;
+        if (!chain.TableIsActive) return null;
+        if (chain.BranchStatus != StoreBranchStatus.Active) return null;
+        if (!chain.BranchDineInEnabled) return null;
+        if (chain.StoreStatus != StoreStatus.Active) return null;
+
+        // Tenant status (T-3) on the resolver posture (D-050): unwired checker,
+        // throwing checker and non-Active tenant all fail closed.
+        if (_tenantStatus is null) return null;
+        bool tenantActive;
+        try { tenantActive = await _tenantStatus.IsActiveAsync(chain.BranchTenantId, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        if (!tenantActive) return null;
+
+        // Entitlement LAST (STR-NFR-002): the gate is the sole reader call site
+        // and fails closed on every non-grant shape, an unwired gate included.
+        if (_entitlements is null) return null;
+        if (!await _entitlements.HasFeatureAsync(chain.BranchTenantId, StoreFeatureKeys.DineIn, ct)) return null;
+
+        return new TableContextDto(chain.BranchTenantId, chain.StoreId, chain.StoreSlug, chain.StoreName,
+            chain.BranchId, chain.BranchCode, chain.BranchName,
+            chain.TableId, chain.TableName, chain.SectionId, chain.SectionName);
     }
 
     private static DateOnly LocalDate(string timezone, DateTime utcInstant)

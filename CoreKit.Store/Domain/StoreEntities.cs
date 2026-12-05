@@ -132,6 +132,102 @@ public sealed class StoreBranch
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<BranchHours> Hours { get; set; } = new List<BranchHours>();
     public ICollection<BranchSpecialHours> SpecialHours { get; set; } = new List<BranchSpecialHours>();
+    public ICollection<BranchSection> Sections { get; set; } = new List<BranchSection>();
+    public ICollection<BranchTable> Tables { get; set; } = new List<BranchTable>();
+}
+
+/// <summary>
+/// One section of a branch (ST-08, STR-FR-020): a user-defined LABEL and nothing
+/// more — name, display order, active flag. There is deliberately no capacity,
+/// no hours, no channel or menu linkage on this row: a section exists solely so
+/// tables can be grouped under it for display, and nothing in this schema may
+/// let it grow behaviour without a deliberate redesign. Deactivating a section
+/// touches nothing else — its tables keep the reference and their QR codes keep
+/// validating (validation never consults the section). Grandchild row: no
+/// TenantId and no tenant filter of its own — reached through the
+/// tenant-filtered branch, like the hours rows (STR-SEC-004).
+/// </summary>
+public sealed class BranchSection
+{
+    public Guid Id { get; set; }
+    public Guid BranchId { get; set; }
+    public StoreBranch Branch { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    public int DisplayOrder { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<BranchTable> Tables { get; set; } = new List<BranchTable>();
+}
+
+/// <summary>
+/// One table of a branch (ST-08, STR-FR-021): furniture, not a session. The name
+/// (the table's number — one field) is unique among the branch's ACTIVE tables
+/// via a partial unique index, so a deactivated table's name is free for reuse.
+/// Capacity is informational metadata only; Notes is the operator's own text.
+/// There is no occupancy or reservation state here and there never will be in
+/// Store — that is the Order module's domain. End-of-life is deactivation only
+/// (no hard delete: order history will reference tables), and deactivating a
+/// table revokes its live QR code in the same save. Grandchild row: no TenantId,
+/// no tenant filter — reached through the filtered branch (STR-SEC-004).
+/// </summary>
+public sealed class BranchTable
+{
+    public Guid Id { get; set; }
+    public Guid BranchId { get; set; }
+    public StoreBranch Branch { get; set; } = null!;
+    /// <summary>The optional dumb-label grouping. The FK guarantees the section
+    /// EXISTS and cannot be deleted under a table (Restrict); that it belongs to
+    /// THIS branch is validated by the service under the branch scope, where a
+    /// foreign section answers as store.not_found (STR-SEC-003) — a composite FK
+    /// could only fail as a raw 500, which the non-enumeration rule forbids
+    /// (D-052).</summary>
+    public Guid? SectionId { get; set; }
+    public BranchSection? Section { get; set; }
+    public string Name { get; set; } = null!;
+    public int? Capacity { get; set; }
+    public string? Notes { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<BranchTableQr> Qrs { get; set; } = new List<BranchTableQr>();
+}
+
+/// <summary>
+/// One issued table QR code (ST-08, STR-DB-005), in the append-only mould of
+/// Identity's RefreshToken: issue appends a row, rotation revokes the live row
+/// (RevocationReason "rotated") and appends its successor, revocation closes the
+/// live row — history is never rewritten and a revoked code can never revive
+/// (a reactivated table needs a fresh issue). ONLY the SHA-256 hash of the token
+/// is stored (lowercase hex, 64 chars — the raw 256-bit token exists solely in
+/// the issue response); the UNIQUE(TokenHash) index is the validation hot path.
+/// BranchId is denormalized from the table at issue (a plain value, no FK — the
+/// branch already cascades through the table) and cross-checked against the
+/// table's branch at validation. At most one Active row per table, structurally
+/// (partial unique index). No TenantId, no tenant filter: validation establishes
+/// tenancy FROM this row's chain, it does not start from a tenant context.
+/// </summary>
+public sealed class BranchTableQr
+{
+    public Guid Id { get; set; }
+    public Guid TableId { get; set; }
+    public BranchTable Table { get; set; } = null!;
+    public Guid BranchId { get; set; }
+    public string TokenHash { get; set; } = null!;
+    public BranchTableQrStatus Status { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? RevokedAtUtc { get; set; }
+    /// <summary>Closed, server-set value only: "rotated", "revoked" or
+    /// "table_deactivated". Client text never lands here (an operator's free-text
+    /// note goes to the audit row, never to this column).</summary>
+    public string? RevocationReason { get; set; }
 }
 
 /// <summary>

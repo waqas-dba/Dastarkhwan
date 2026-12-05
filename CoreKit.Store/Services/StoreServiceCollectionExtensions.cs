@@ -35,6 +35,11 @@ public static class StoreServiceCollectionExtensions
         // can be handed only this surface — never the cross-tenant id-based
         // resolvers beside it (STR-SEC-017).
         services.AddScoped<ITableContextResolver>(sp => sp.GetRequiredService<StoreResolver>());
+        // ST-09: the same discipline for the public profile — its own scoped
+        // interface, the only Store surface an anonymous storefront handler
+        // may be handed (its inputs are the public slug/code, its outputs are
+        // the §D.10 allow-listed DTOs).
+        services.AddScoped<IStorePublicProfile>(sp => sp.GetRequiredService<StoreResolver>());
         // ST-02 entitlement gate: SCOPED on purpose — its field-level cache is the
         // request-scoped memoisation STR-NFR-003 permits, so the lifetime is part of
         // the contract. Its ISubscriptionEntitlementReader dependency is optional:

@@ -415,6 +415,109 @@ public interface ITableContextResolver
     Task<TableContextDto?> ResolveTableContextAsync(string? token, CancellationToken ct = default);
 }
 
+/// <summary>
+/// The public availability shape (ST-09): the ST-06 verdict with the branch id
+/// stripped — <see cref="BranchAvailabilityDto"/> is a trusted-internal shape
+/// (it carries the branch Guid), so the public surface projects its own. Same
+/// semantics as the verdict it is projected from: IsOpen at the evaluated
+/// instant, today's branch-local intervals for display, NextOpeningUtc only
+/// while closed, NextClosingUtc only while open.
+/// </summary>
+public sealed record StorePublicAvailabilityDto(bool IsOpen,
+    IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc);
+
+/// <summary>
+/// A branch's public channel picture (ST-09): ELIGIBILITY booleans only — for
+/// each channel, the composed verdict entitled ∧ configured ∧ open, projected
+/// as the single boolean a customer surface may act on (D-051(g)). The legs
+/// never travel: there is no IsEntitled, no IsConfigured, no plan data here,
+/// so a downgrade and a never-configured channel are indistinguishable
+/// publicly — both simply read false.
+/// </summary>
+public sealed record StorePublicChannelsDto(bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery);
+
+/// <summary>
+/// One branch on the public surface (ST-09, §D.10 allow-list): name, public
+/// code (the branch's identity under the store slug, D-049 — a code, not an
+/// id), main flag, the structured public address, the location marker, the
+/// RESOLVED public contacts (the branch's own copies, falling back to the
+/// store's — the D-048 read-time resolution, so a customer always reaches the
+/// best published number; the override-vs-inherited distinction itself is not
+/// projected), the availability projection and the channel eligibility
+/// projection. There is deliberately NO Guid anywhere in this record: no
+/// branch id, no store id, no tenant id.
+/// </summary>
+public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
+    StoreBranchAddressDto Address, decimal? Latitude, decimal? Longitude,
+    string? Phone, string? WhatsAppNumber,
+    StorePublicAvailabilityDto Availability, StorePublicChannelsDto Channels);
+
+/// <summary>
+/// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by
+/// explicit projection from the enumerated allow-list and NOTHING else — the
+/// store's display name, business type, descriptions, logo/cover URL
+/// references, public phone/WhatsApp, website, the canonical slug (an alias
+/// used to reach the profile resolves to the store, and this is the slug the
+/// store answers to now), the digital-menu entitlement projected as one
+/// visibility boolean, and the public branch list (Active branches only,
+/// main first). The allow-list is literal: even fields that are public in
+/// spirit — the store's email, its default currency/locale — are NOT in
+/// §D.10's enumeration and are not projected; adding one means amending the
+/// allow-list and its field-set test together. Never present: tenant/store/
+/// branch Guids, lifecycle state, audit or actor data, entitlement legs or
+/// plan data, token material, the owner's login/billing mobile (the numbers
+/// here are the store's own PUBLIC copies, published deliberately via
+/// IsPublic). The profile carries NO menu data: composition with Catalog
+/// happens above Store (STR-FR-025).
+/// </summary>
+public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusinessType? BusinessType,
+    string? DescriptionShort, string? DescriptionFull, string? LogoUrl, string? CoverUrl,
+    string? Phone, string? WhatsAppNumber, string? WebsiteUrl,
+    bool DigitalMenuEnabled,
+    IReadOnlyList<StorePublicBranchDto> Branches);
+
+/// <summary>
+/// The public profile surface (ST-09, STR-INT-006): the ONE Store contract an
+/// anonymous handler may be handed. Unlike the trusted resolvers beside it
+/// (STR-SEC-017), its inputs are exactly what an anonymous request carries —
+/// a public slug and, for the branch page, a public branch code — and its
+/// outputs are the allow-listed public DTOs above, so no caller of this
+/// surface can reach an internal id, an entitlement leg or another store's
+/// data through it. Registered as its own scoped interface, like
+/// <see cref="ITableContextResolver"/>, so endpoint wiring can hand an
+/// anonymous handler only this.
+///
+/// VISIBILITY (STR-FR-027, the pinned truth table): a store resolves publicly
+/// ONLY when it is Active AND IsPublic AND its tenant is Active (T-3). Every
+/// other state — unknown slug, malformed slug, Draft, Suspended, Closed,
+/// Active-but-not-public, suspended tenant, tenant checker unwired or
+/// throwing — answers the SAME null, so the surface is no existence oracle.
+/// A slug ALIAS resolves to its store on the same terms (printed links
+/// survive a rename, STR-FR-004); an alias of a non-public store answers the
+/// same null as any other hidden state. An Active public store with zero
+/// Active branches still resolves, with an empty branch list (STR-FR-008:
+/// the business has not vanished; it currently has no open branch). The
+/// instant is supplied by the caller, like every resolver contract here.
+/// Nothing is cached (STR-NFR-004): a cached answer could keep serving a
+/// suspended store or a stale open verdict.
+/// </summary>
+public interface IStorePublicProfile
+{
+    /// <summary>The full public profile for a slug (current or alias), or the
+    /// one generic null when the store is not publicly visible.</summary>
+    Task<StorePublicProfileDto?> GetPublicProfileAsync(string? slug, DateTime utcInstant, CancellationToken ct = default);
+
+    /// <summary>The public branch list for a slug: null when the store is not
+    /// publicly visible (the same generic outcome as the profile), otherwise
+    /// the Active branches' public projections — possibly an empty list.</summary>
+    Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default);
+
+    /// <summary>One branch's public projection under a store slug, addressed by
+    /// its public code: null for a non-visible store, an unknown code, a
+    /// malformed code, or a branch that is not Active — indistinguishably.</summary>
+    Task<StorePublicBranchDto?> GetPublicBranchAsync(string? slug, string? branchCode, DateTime utcInstant, CancellationToken ct = default);
+}
+
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
 public sealed record StoreFailure(string Code, string Message, int HttpStatus);
@@ -590,6 +693,21 @@ public static class StoreFeatureKeys
     /// <summary>Boolean feature (ST-07): the tenant's plan grants delivery
     /// ordering. Same consumption rule as <see cref="DineIn"/>.</summary>
     public const string Delivery = "ordering.delivery";
+
+    /// <summary>
+    /// Boolean feature (adopted in ST-09, per §D.7 and D-051(c)): the tenant's
+    /// plan grants the digital menu on the store's public surface. Consumed ONLY
+    /// through <c>StoreEntitlementGate.HasFeatureAsync</c>, fail closed like
+    /// every key. Its enforcement point in this round is exactly one projection
+    /// flag on the public profile (<see cref="StorePublicProfileDto.DigitalMenuEnabled"/>):
+    /// the future storefront module shows or hides its menu entry on that flag.
+    /// Menu CONTENT is Catalog's — no menu data exists in Store, and none is
+    /// projected here. Absent ⇒ false: the basic profile still works, the menu
+    /// is hidden (§D.7). Catalogue data note, same as every key: until the
+    /// platform defines the key on plans via the CreateFeature API, the flag
+    /// reads false by design.
+    /// </summary>
+    public const string DigitalMenu = "store.digital_menu";
 }
 
 /// <summary>

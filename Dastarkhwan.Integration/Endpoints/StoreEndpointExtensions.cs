@@ -224,6 +224,64 @@ public static class StoreEndpointExtensions
         return app;
     }
 
+    /// <summary>
+    /// The public storefront surface (ST-09, STR-API-004): a SEPARATE mapping
+    /// under <c>/s</c>, API data only — the storefront EXPERIENCE (pages, menu
+    /// display, ordering entry) is a future module consuming this surface and
+    /// Catalog (owner decision, 2026-12-05); no HTML is served here and the
+    /// profile never embeds menu data (STR-FR-025). Anonymous is opted into
+    /// PER ENDPOINT; the handlers are handed only IStorePublicProfile — never
+    /// IStoreService (its guards need an authenticated tenant context) and
+    /// never the id-based trusted resolvers (STR-SEC-017: their inputs must
+    /// not be request data, and the slug IS request data). Every route
+    /// carries the "store.public" rate-limit policy (STR-SEC-011; the
+    /// generous 60/min/IP partition — the stricter partition is /qr-scoped).
+    /// No response caching (STR-NFR-004): the surface ships uncached, because
+    /// a stale open/suspended answer is a correctness bug. Every non-visible
+    /// state — unknown or malformed slug, Draft, Suspended, Closed,
+    /// non-public, suspended tenant, unknown or non-Active branch code —
+    /// returns ONE identical 404 Problem (STR-FR-027: no existence oracle),
+    /// produced by the single StorefrontNotFound() shape below.
+    /// </summary>
+    public static IEndpointRouteBuilder MapStorefront(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/s/{slug}", async (string slug, HttpContext http, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var result = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
+            return result is null ? StorefrontNotFound() : Results.Ok(result);
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        app.MapGet("/s/{slug}/branches", async (string slug, HttpContext http, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var result = await profile.GetPublicBranchesAsync(slug, time.GetUtcNow().UtcDateTime, ct);
+            return result is null ? StorefrontNotFound() : Results.Ok(result);
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        app.MapGet("/s/{slug}/branches/{code}", async (string slug, string code, HttpContext http, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var result = await profile.GetPublicBranchAsync(slug, code, time.GetUtcNow().UtcDateTime, ct);
+            return result is null ? StorefrontNotFound() : Results.Ok(result);
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        return app;
+    }
+
+    /// <summary>Pins Cache-Control: no-store on every storefront response,
+    /// 200 and 404 alike (STR-NFR-004 made enforceable at the header level,
+    /// ST-09 security pass): the platform sets no-store only on auth paths
+    /// today, and a browser- or intermediary-cached profile would keep
+    /// serving a store after suspension — a stale suspended answer is exactly
+    /// the correctness bug the uncached rule exists to prevent.</summary>
+    private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
+
+    /// <summary>The one generic storefront failure: identical status, code,
+    /// message and body shape for every non-visible state (STR-FR-027).</summary>
+    private static IResult StorefrontNotFound() => Results.Problem(
+        statusCode: StatusCodes.Status404NotFound,
+        title: "store.not_found",
+        detail: "The store was not found.",
+        extensions: new Dictionary<string, object?> { ["code"] = "store.not_found" });
+
     /// <summary>The one generic validation failure: identical status, code,
     /// message and body shape for every rejection reason (unknown, revoked,
     /// rotated, inactive, suspended, unentitled — and malformed input).</summary>

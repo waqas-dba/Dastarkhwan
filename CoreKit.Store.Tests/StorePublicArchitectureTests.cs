@@ -1,0 +1,271 @@
+using System.Text.Json;
+using CoreKit.Store.Contracts;
+using Xunit;
+
+namespace CoreKit.Store.Tests;
+
+/// <summary>
+/// ST-09 architecture pins (the ST-02/ST-06/ST-07/ST-08 source-scan and
+/// reflection precedent):
+/// (A) every public DTO's property set IS the §D.10 allow-list — adding a
+///     field without updating the allow-list (here) fails the suite
+///     (STR-API-001);
+/// (B) no public DTO carries a Guid anywhere — no tenant/store/branch id can
+///     leak through a future field of an id-shaped type (STR-SEC-010);
+/// (C) the serialized profile JSON contains exactly the allow-listed keys
+///     and none of the forbidden names (ids, entitlement legs, lifecycle,
+///     audit/actor, token material) (STR-API-002);
+/// (D) the alias set — filterless by design — is touched only by the two
+///     anchored files: the service (slug changes, inside the caller's tenant
+///     scope) and the resolver (the sanctioned slug-resolution path);
+/// (E) Integration consumes IStorePublicProfile in exactly one place, the
+///     storefront mapping (STR-SEC-017's grep-audit, brought forward);
+/// (F) the store.digital_menu literal lives only in the contracts constants
+///     (the ST-07 feature-literal pin, extended to the adopted key);
+/// (G) the generic storefront failure shape exists in exactly one place, so
+///     no second 404 shape can grow beside it and split the oracle.
+/// </summary>
+public sealed class StorePublicArchitectureTests
+{
+    private static DirectoryInfo RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null
+               && !(Directory.Exists(Path.Combine(dir.FullName, "CoreKit.Store"))
+                    && Directory.Exists(Path.Combine(dir.FullName, "Dastarkhwan.Integration"))))
+            dir = dir.Parent;
+        Assert.True(dir is not null,
+            $"Could not locate the repo root above '{AppContext.BaseDirectory}'.");
+        return dir!;
+    }
+
+    private static IEnumerable<string> ProductionFiles(string projectDir)
+        => Directory
+            .EnumerateFiles(projectDir, "*.cs", SearchOption.AllDirectories)
+            .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}Migrations{Path.DirectorySeparatorChar}")
+                           && !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")
+                           && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"));
+
+    private static string[] PropertyNames(Type type)
+        => type.GetProperties().Select(p => p.Name).OrderBy(x => x).ToArray();
+
+    [Fact]
+    public void Public_dto_property_sets_are_exactly_the_allow_list()
+    {
+        Assert.Equal(new[]
+        {
+            "BusinessType", "Branches", "CoverUrl", "DescriptionFull", "DescriptionShort",
+            "DigitalMenuEnabled", "LogoUrl", "Name", "Phone", "Slug", "WebsiteUrl", "WhatsAppNumber"
+        }, PropertyNames(typeof(StorePublicProfileDto)));
+
+        Assert.Equal(new[]
+        {
+            "Address", "Availability", "Channels", "Code", "IsMain",
+            "Latitude", "Longitude", "Name", "Phone", "WhatsAppNumber"
+        }, PropertyNames(typeof(StorePublicBranchDto)));
+
+        Assert.Equal(new[]
+        {
+            "IsOpen", "NextClosingUtc", "NextOpeningUtc", "TodayIntervals"
+        }, PropertyNames(typeof(StorePublicAvailabilityDto)));
+
+        Assert.Equal(new[]
+        {
+            "Delivery", "DineIn", "Takeaway", "WhatsAppOrdering"
+        }, PropertyNames(typeof(StorePublicChannelsDto)));
+    }
+
+    [Fact]
+    public void No_public_dto_carries_a_guid_anywhere()
+    {
+        // Recursively walk the public DTO graph: a Guid property (or a
+        // collection of them) anywhere in it is an internal id waiting to
+        // leak. TimeOnly/DateTime in the hours shapes are wall-clock data,
+        // not identifiers, and are fine.
+        var visited = new HashSet<Type>();
+        var offenders = new List<string>();
+        void Walk(Type type, string path)
+        {
+            if (!visited.Add(type)) return;
+            if (type == typeof(Guid) || type == typeof(Guid?))
+            {
+                offenders.Add(path);
+                return;
+            }
+            if (type.IsPrimitive || type.IsEnum || type == typeof(string) || type == typeof(decimal)
+                || type == typeof(DateTime) || type == typeof(DateTime?) || type == typeof(TimeOnly))
+                return;
+            if (type.IsArray) { Walk(type.GetElementType()!, path); return; }
+            if (type.IsGenericType)
+            {
+                // ANY generic wrapper — list, enumerable, dictionary, nullable —
+                // is descended into, so a Guid cannot hide inside a collection
+                // shape this walk does not know by name.
+                foreach (var argument in type.GetGenericArguments()) Walk(argument, path);
+                return;
+            }
+            if (type.Namespace != "CoreKit.Store.Contracts") return;
+            foreach (var property in type.GetProperties())
+                Walk(property.PropertyType, $"{path}.{property.Name}");
+        }
+
+        Walk(typeof(StorePublicProfileDto), nameof(StorePublicProfileDto));
+        Assert.True(offenders.Count == 0,
+            $"Public DTO graph carries Guid-typed members: {string.Join(", ", offenders)}");
+    }
+
+    [Fact]
+    public void Serialized_profile_json_contains_only_allow_listed_keys()
+    {
+        var profile = new StorePublicProfileDto("sample-store", "Sample", StoreBusinessType.Cafe,
+            "short", "full", "https://example.com/logo.png", "https://example.com/cover.png",
+            "03001112222", "03009998888", "https://example.com", true,
+            new[]
+            {
+                new StorePublicBranchDto("Main", "main", true,
+                    new StoreBranchAddressDto("PK", "Punjab", "Lahore", "Lahore", null, "1 Main St", null, null, null),
+                    31.5m, 74.3m, "03001112222", "03009998888",
+                    new StorePublicAvailabilityDto(true,
+                        new[] { new BranchHoursIntervalDto(new TimeOnly(9, 0), new TimeOnly(17, 0)) },
+                        null, new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc)),
+                    new StorePublicChannelsDto(true, false, false, false))
+            });
+
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(profile));
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Collect(JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var property in element.EnumerateObject())
+                    {
+                        keys.Add(property.Name);
+                        Collect(property.Value);
+                    }
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in element.EnumerateArray()) Collect(item);
+                    break;
+            }
+        }
+        Collect(document.RootElement);
+
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            // profile
+            "slug", "name", "businessType", "descriptionShort", "descriptionFull", "logoUrl", "coverUrl",
+            "phone", "whatsAppNumber", "websiteUrl", "digitalMenuEnabled", "branches",
+            // branch
+            "code", "isMain", "address", "latitude", "longitude", "availability", "channels",
+            // address
+            "country", "province", "district", "city", "locality", "street", "building", "landmark", "postalCode",
+            // availability + interval
+            "isOpen", "todayIntervals", "nextOpeningUtc", "nextClosingUtc", "opensAt", "closesAt",
+            // channels
+            "dineIn", "takeaway", "whatsAppOrdering", "delivery"
+        };
+        var unexpected = keys.Where(k => !allowed.Contains(k)).ToArray();
+        Assert.True(unexpected.Length == 0,
+            $"Serialized profile carries non-allow-listed keys: {string.Join(", ", unexpected)}");
+
+        // And the forbidden names explicitly (STR-API-002): none may appear
+        // even if a future allow-list edit gets sloppy.
+        foreach (var forbidden in new[]
+                 {
+                     "id", "tenantId", "storeId", "branchId", "status", "isPublic",
+                     "isEntitled", "isConfigured", "tenant", "audit", "actor",
+                     "token", "hash", "reason", "concurrencyStamp", "createdAtUtc", "updatedAtUtc"
+                 })
+            Assert.DoesNotContain(keys, k => string.Equals(k, forbidden, StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void The_alias_set_is_touched_only_by_the_service_and_the_resolver()
+    {
+        var storeDir = Path.Combine(RepoRoot().FullName, "CoreKit.Store");
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Path.Combine("Services", "StoreService.cs"),
+            Path.Combine("Services", "StoreResolver.cs")
+        };
+        var offenders = ProductionFiles(storeDir)
+            .Where(path => File.ReadAllText(path).Contains(".SlugAliases", StringComparison.Ordinal))
+            .Select(path => Path.GetRelativePath(storeDir, path))
+            .Where(rel => !allowed.Contains(rel))
+            .ToArray();
+        Assert.True(offenders.Length == 0,
+            $"SlugAliases DbSet accessed outside the anchored files: {string.Join(", ", offenders)}");
+    }
+
+    [Fact]
+    public void Integration_consumes_the_public_profile_only_in_the_storefront_mapping()
+    {
+        var integrationDir = Path.Combine(RepoRoot().FullName, "Dastarkhwan.Integration");
+        var consumers = ProductionFiles(integrationDir)
+            .Where(path => File.ReadAllText(path).Contains("IStorePublicProfile", StringComparison.Ordinal))
+            .Select(path => Path.GetRelativePath(integrationDir, path))
+            .ToArray();
+        Assert.Equal(new[] { Path.Combine("Endpoints", "StoreEndpointExtensions.cs") }, consumers);
+    }
+
+    [Fact]
+    public void The_digital_menu_literal_lives_only_in_the_contracts_constants()
+    {
+        var root = RepoRoot().FullName;
+        var offenders = new List<string>();
+        foreach (var project in new[] { "CoreKit.Store", "CoreKit.Store.Contracts", "Dastarkhwan.Integration" })
+        {
+            foreach (var path in ProductionFiles(Path.Combine(root, project)))
+            {
+                if (File.ReadAllText(path).Contains("store.digital_menu", StringComparison.Ordinal)
+                    && !(project == "CoreKit.Store.Contracts" && Path.GetFileName(path) == "StoreContracts.cs"))
+                    offenders.Add(Path.GetRelativePath(root, path));
+            }
+        }
+        Assert.True(offenders.Count == 0,
+            $"store.digital_menu literal outside StoreContracts.cs: {string.Join(", ", offenders)}");
+    }
+
+    [Fact]
+    public void The_storefront_mapping_hands_handlers_only_the_public_profile_and_marks_every_route_anonymous_no_store()
+    {
+        var path = Path.Combine(RepoRoot().FullName, "Dastarkhwan.Integration",
+            "Endpoints", "StoreEndpointExtensions.cs");
+        var source = File.ReadAllText(path);
+        var start = source.IndexOf("public static IEndpointRouteBuilder MapStorefront", StringComparison.Ordinal);
+        var end = source.IndexOf("private static IResult StorefrontNotFound", StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, "MapStorefront / StorefrontNotFound not found in the expected shape.");
+        var region = source[start..end];
+
+        // The handler discipline (STR-SEC-017 / STR-API-004): only the public
+        // profile surface is injected — never the tenant-guarded service and
+        // never the trusted id-based resolvers, whose inputs must not be
+        // request data.
+        Assert.Contains("IStorePublicProfile", region, StringComparison.Ordinal);
+        Assert.DoesNotContain("IStoreService", region, StringComparison.Ordinal);
+        Assert.DoesNotContain("IStoreResolver", region, StringComparison.Ordinal);
+        Assert.DoesNotContain("IBranchResolver", region, StringComparison.Ordinal);
+        Assert.DoesNotContain("IStoreAvailability", region, StringComparison.Ordinal);
+        Assert.DoesNotContain("ITableContextResolver", region, StringComparison.Ordinal);
+        // Anonymous is opted into per endpoint, the public rate-limit policy
+        // rides every route, and no authorization requirement sneaks in.
+        Assert.Equal(3, region.Split(".AllowAnonymous()").Length - 1);
+        Assert.Equal(3, region.Split("RequireRateLimiting(StorePublicPolicy)").Length - 1);
+        Assert.DoesNotContain("RequireAuthorization", region, StringComparison.Ordinal);
+        Assert.DoesNotContain("RequireAccessPermission", region, StringComparison.Ordinal);
+        // The no-store cache posture is pinned on this surface (STR-NFR-004).
+        Assert.Contains("\"no-store\"", region, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_generic_storefront_failure_shape_exists_in_exactly_one_place()
+    {
+        var integrationDir = Path.Combine(RepoRoot().FullName, "Dastarkhwan.Integration");
+        var offenders = ProductionFiles(integrationDir)
+            .Where(path => File.ReadAllText(path).Contains("StorefrontNotFound", StringComparison.Ordinal))
+            .Select(path => Path.GetRelativePath(integrationDir, path))
+            .ToArray();
+        Assert.Equal(new[] { Path.Combine("Endpoints", "StoreEndpointExtensions.cs") }, offenders);
+    }
+}

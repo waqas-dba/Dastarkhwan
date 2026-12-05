@@ -11,7 +11,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStorePublicProfile
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -236,6 +236,174 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             chain.BranchId, chain.BranchCode, chain.BranchName,
             chain.TableId, chain.TableName, chain.SectionId, chain.SectionName);
     }
+
+    // Public profile (ST-09, STR-FR-027 / §D.10): the anonymous slug surface.
+    // Resolution is one of STR-SEC-006's sanctioned IgnoreQueryFilters paths —
+    // an anonymous request has no tenant context, so the tenant filters would
+    // fail closed to empty; every query here predicates on the explicit
+    // resolved key (slug → store → branches), never on ambient state. The
+    // visibility gate is the pinned truth table: Active ∧ IsPublic ∧ tenant
+    // Active (T-3, on the resolver posture — unwired or throwing checker fails
+    // closed), and EVERY other state answers the same null as an unknown
+    // slug, so the surface is no existence oracle. An alias answers with the
+    // store's canonical slug; aliases are permanent as built (D-048) and this
+    // round invents no expiry (OD-03 is the owner's, undecided).
+    //
+    // Query budget (STR-NFR-001): slug (1, +1 on alias miss) → branches (1) →
+    // weekly hours batched by BranchId IN (…) (1) → special hours batched the
+    // same way (1). Availability is composed IN MEMORY from those batched
+    // rows through the pure evaluator — looping GetBranchAvailabilityAsync
+    // per branch would be the forbidden 2+2N shape. The composition is the
+    // ST-06 verdict by construction: the lifecycle legs the verdict checks
+    // (branch Active, store Active, tenant Active) are exactly this surface's
+    // inclusion/gate conditions, so the evaluator over the branch's composed
+    // hours IS its verdict here. Channel eligibility is likewise composed in
+    // memory (entitled ∧ configured ∧ open, D-051(g)) with the entitlement
+    // legs read ONCE per key for the whole profile through the scoped gate
+    // (its memoisation makes them one reader call per key per request,
+    // STR-NFR-003) — only the composed booleans are projected, never the legs.
+    // Nothing is cached (STR-NFR-004).
+
+    public async Task<StorePublicProfileDto?> GetPublicProfileAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)
+    {
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        var branches = await BuildPublicBranchesAsync(store, utcInstant, onlyCode: null, ct);
+        var digitalMenu = _entitlements is not null
+            && await _entitlements.HasFeatureAsync(store.TenantId, StoreFeatureKeys.DigitalMenu, ct);
+        return new StorePublicProfileDto(store.Slug, store.Name, store.BusinessType,
+            store.DescriptionShort, store.DescriptionFull, store.LogoUrl, store.CoverUrl,
+            store.Phone, store.WhatsAppNumber, store.WebsiteUrl,
+            digitalMenu, branches);
+    }
+
+    public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)
+    {
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        return await BuildPublicBranchesAsync(store, utcInstant, onlyCode: null, ct);
+    }
+
+    public async Task<StorePublicBranchDto?> GetPublicBranchAsync(string? slug, string? branchCode, DateTime utcInstant, CancellationToken ct = default)
+    {
+        // The code normalizes with the same single source the write path uses
+        // (codes are stored normalized); a value that cannot normalize names
+        // no branch and answers the generic null at zero query cost.
+        var code = StoreService.NormalizeSlug(branchCode);
+        if (code is null) return null;
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        var branches = await BuildPublicBranchesAsync(store, utcInstant, code, ct);
+        return branches.Count == 0 ? null : branches[0];
+    }
+
+    /// <summary>The visibility gate shared by all three public reads: resolve
+    /// the slug (current, then alias) and apply the STR-FR-027 truth table.
+    /// Returns the store row only when it may be served publicly.</summary>
+    private async Task<Domain.Store?> ResolvePublicStoreAsync(string? slug, CancellationToken ct)
+    {
+        var normalized = StoreService.NormalizeSlug(slug);
+        if (normalized is null) return null;
+
+        var store = await _db.Stores.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Slug == normalized, ct);
+        if (store is null)
+        {
+            // The alias path is ONE joined query (STR-NFR-001 budgets the
+            // alias miss at exactly +1): alias → its store in a single probe,
+            // never an alias read followed by a store read.
+            store = await (
+                from alias in _db.SlugAliases.AsNoTracking()
+                join owner in _db.Stores.IgnoreQueryFilters().AsNoTracking()
+                    on alias.StoreId equals owner.Id
+                where alias.OldSlug == normalized
+                select owner).FirstOrDefaultAsync(ct);
+            if (store is null) return null;
+        }
+
+        if (store.Status != StoreStatus.Active || !store.IsPublic) return null;
+
+        // T-3 at slug resolution (STR-SEC-009): the public surface has no
+        // tenant context of its own, so the tenant leg is checked here, on
+        // the resolver posture — unwired checker, throwing checker and
+        // non-Active tenant all answer the generic null.
+        if (_tenantStatus is null) return null;
+        bool tenantActive;
+        try { tenantActive = await _tenantStatus.IsActiveAsync(store.TenantId, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        return tenantActive ? store : null;
+    }
+
+    /// <summary>Projects the store's Active branches (or the single branch
+    /// named by <paramref name="onlyCode"/>) into the public shape, with hours
+    /// loaded in two batched queries for the whole set — never per branch.</summary>
+    private async Task<IReadOnlyList<StorePublicBranchDto>> BuildPublicBranchesAsync(
+        Domain.Store store, DateTime utcInstant, string? onlyCode, CancellationToken ct)
+    {
+        var query = _db.Branches.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.StoreId == store.Id && x.TenantId == store.TenantId
+                && x.Status == StoreBranchStatus.Active);
+        if (onlyCode is not null) query = query.Where(x => x.Code == onlyCode);
+        var branches = await query
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        if (branches.Count == 0) return Array.Empty<StorePublicBranchDto>();
+
+        var branchIds = branches.Select(x => x.Id).ToArray();
+        var weekly = await _db.BranchHours.AsNoTracking()
+            .Where(x => branchIds.Contains(x.BranchId)).ToListAsync(ct);
+        // The specials window is per branch timezone (the ST-06 −1d…+6d span
+        // around branch-local today); loading the UNION window in one query
+        // is safe because the evaluator selects by exact branch-local date —
+        // a row outside a branch's own window is simply never consulted.
+        var windowStart = branches.Min(x => LocalDate(x.Timezone, utcInstant).AddDays(-1));
+        var windowEnd = branches.Max(x => LocalDate(x.Timezone, utcInstant).AddDays(6));
+        var specials = await _db.BranchSpecialHours.AsNoTracking()
+            .Where(x => branchIds.Contains(x.BranchId) && x.Date >= windowStart && x.Date <= windowEnd)
+            .ToListAsync(ct);
+
+        // Entitlement legs: one gate ask per key for the whole profile (the
+        // gate memoises per (tenant, key) within the scope). An unwired gate
+        // denies every leg, fail closed — configuration and hours still
+        // project, eligibility simply reads false.
+        var entitled = new Dictionary<BranchChannel, bool>();
+        foreach (var (channel, key) in ChannelKeys)
+            entitled[channel] = _entitlements is not null
+                && await _entitlements.HasFeatureAsync(store.TenantId, key, ct);
+
+        var result = new List<StorePublicBranchDto>(branches.Count);
+        foreach (var branch in branches)
+        {
+            var hours = BranchHoursComposition.Compose(branch.Timezone,
+                weekly.Where(x => x.BranchId == branch.Id),
+                specials.Where(x => x.BranchId == branch.Id));
+            var verdict = BranchHoursEvaluator.Evaluate(branch.Id, hours, utcInstant);
+            var channels = new StorePublicChannelsDto(
+                entitled[BranchChannel.DineIn] && branch.DineInEnabled && verdict.IsOpen,
+                entitled[BranchChannel.Takeaway] && branch.TakeawayEnabled && verdict.IsOpen,
+                entitled[BranchChannel.WhatsAppOrdering] && branch.WhatsAppOrderingEnabled && verdict.IsOpen,
+                entitled[BranchChannel.Delivery] && branch.DeliveryEnabled && verdict.IsOpen);
+            result.Add(new StorePublicBranchDto(branch.Name, branch.Code, branch.IsMain,
+                new StoreBranchAddressDto(branch.Country, branch.Province, branch.District, branch.City,
+                    branch.Locality, branch.Street, branch.Building, branch.Landmark, branch.PostalCode),
+                branch.Latitude, branch.Longitude,
+                // Resolved public contacts (D-048): the branch's own copy wins,
+                // an unset override resolves to the store's published number.
+                branch.Phone ?? store.Phone, branch.WhatsAppNumber ?? store.WhatsAppNumber,
+                new StorePublicAvailabilityDto(verdict.IsOpen, verdict.TodayIntervals,
+                    verdict.NextOpeningUtc, verdict.NextClosingUtc),
+                channels));
+        }
+        return result;
+    }
+
+    private static readonly (BranchChannel Channel, string Key)[] ChannelKeys =
+    {
+        (BranchChannel.DineIn, StoreFeatureKeys.DineIn),
+        (BranchChannel.Takeaway, StoreFeatureKeys.Takeaway),
+        (BranchChannel.WhatsAppOrdering, StoreFeatureKeys.WhatsAppOrdering),
+        (BranchChannel.Delivery, StoreFeatureKeys.Delivery)
+    };
 
     private static DateOnly LocalDate(string timezone, DateTime utcInstant)
     {

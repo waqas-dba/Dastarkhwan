@@ -7,11 +7,36 @@ namespace CoreKit.Store.Contracts;
 /// </summary>
 public enum StoreStatus { Draft, Active, Suspended, Closed }
 
+/// <summary>
+/// What kind of food business a store is (STR-BR-002): a controlled application-level
+/// enum — no free text, no admin-managed taxonomy, no multi-select flags. The value is
+/// DESCRIPTIVE ONLY (STR-BR-003): it serves discovery, reporting and overridable
+/// onboarding defaults, and must never grant, deny or force any branch capability —
+/// a restaurant may run takeaway-only and a bakery may deliver. Persisted
+/// string-converted like every other Store enum.
+/// </summary>
+public enum StoreBusinessType
+{
+    Restaurant, Cafe, FastFood, Bakery, DessertShop, PizzaShop, CloudKitchen, TakeawayOutlet, OtherFoodBusiness
+}
+
+/// <summary>
+/// Branch lifecycle (ST-03): the same four-state vocabulary as the store lifecycle —
+/// created as Draft, trades as Active, can be Suspended (blocked, history preserved)
+/// and reactivated, and ends Closed, the only terminal state. This is the
+/// ADMINISTRATIVE axis only: whether a branch is open right now (hours, temporary
+/// closures, manual overrides) is operational availability, computed in ST-06 and
+/// never a lifecycle state (spec §D.4). The spec's fifth "Inactive" state is
+/// deliberately not in this round (D-049): the column is a string, so adding it
+/// later is a code change, not a schema change.
+/// </summary>
+public enum StoreBranchStatus { Draft, Active, Suspended, Closed }
+
 public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
     string? DescriptionShort, string? DescriptionFull, string? LogoUrl, string? CoverUrl,
     string? Phone, string? WhatsAppNumber, string? Email, string? WebsiteUrl,
     string DefaultCurrency, string DefaultLocale, bool IsPublic, StoreStatus Status,
-    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, StoreBusinessType? BusinessType);
 
 /// <summary>Creates the tenant's one store (D-048). Slug is optional: when omitted it is
 /// derived from the name; when supplied it is normalized the same way. The store starts
@@ -24,7 +49,7 @@ public sealed record CreateStoreRequest(string Name, string? Slug = null);
 /// contact-number model, D-048).</summary>
 public sealed record UpdateStoreProfileRequest(string Name, string? DescriptionShort, string? DescriptionFull,
     string? Phone, string? WhatsAppNumber, string? Email, string? WebsiteUrl,
-    string? DefaultCurrency, string? DefaultLocale, bool IsPublic);
+    string? DefaultCurrency, string? DefaultLocale, bool IsPublic, StoreBusinessType? BusinessType = null);
 
 /// <summary>Branding replace: logo/cover are URL references only — the platform has no
 /// file-storage capability (standing gap, shared with payment proofs), so uploads do
@@ -41,6 +66,78 @@ public sealed record ChangeStoreStatusRequest(string? Reason = null);
 
 public sealed record StoreAuditDto(Guid Id, Guid TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
+
+/// <summary>
+/// A branch's structured address (STR-FR-010), shaped for Pakistan/AJK practice:
+/// province/region accepts values like "AJK" / "Azad Jammu &amp; Kashmir" as
+/// first-class data, the landmark is a real navigation element, and the postal code
+/// is optional — never mandatory. When an address is asserted (branch creation with
+/// an address, or the address update), Country, Province, District, City and Street
+/// are required; the rest may be null.
+/// </summary>
+public sealed record StoreBranchAddressDto(string? Country, string? Province, string? District, string? City,
+    string? Locality, string? Street, string? Building, string? Landmark, string? PostalCode);
+
+/// <summary>
+/// One branch of the tenant's store (ST-03). Phone/WhatsAppNumber/Email are the
+/// branch's OWN public contact copies (the override values, null when unset);
+/// ResolvedPhone/ResolvedWhatsAppNumber are the effective public numbers after the
+/// store-level fallback is applied at read time — the branch row itself never
+/// duplicates the store's values. The capability flags are configuration state
+/// (STR-DB-007): ST-03 reports them; the entitlement-checked enable/disable
+/// operations are ST-07. Code is the branch's public identity under the store slug
+/// (D-049) and is immutable — no request record carries it after creation.
+/// </summary>
+public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string Name, string Code, bool IsMain,
+    string? Phone, string? WhatsAppNumber, string? Email, string? ResolvedPhone, string? ResolvedWhatsAppNumber,
+    StoreBranchAddressDto Address, decimal? Latitude, decimal? Longitude, string Timezone,
+    bool DineInEnabled, bool TakeawayEnabled, bool WhatsAppOrderingEnabled, bool DeliveryEnabled,
+    StoreBranchStatus Status, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>
+/// Creates a branch under the tenant's one store. Code is optional: when omitted it
+/// is derived from the name (normalized like a slug); when supplied it is normalized
+/// the same way and must be free within the store. Address, marker and timezone are
+/// all optional at creation — a branch can be created as a bare Draft and located
+/// later; the timezone defaults to Asia/Karachi. Contact numbers are the branch's
+/// own copies; omitting them leaves the branch inheriting the store's numbers.
+/// </summary>
+public sealed record CreateBranchRequest(string Name, string? Code = null, string? Phone = null,
+    string? WhatsAppNumber = null, string? Email = null, StoreBranchAddressDto? Address = null,
+    decimal? Latitude = null, decimal? Longitude = null, string? Timezone = null);
+
+/// <summary>
+/// Full replace (PUT semantics) of a branch's editable scalar fields: name, its own
+/// contact copies and its timezone. A null contact CLEARS the branch's override —
+/// the branch then inherits the store's number again (the values are copies, never
+/// links, so clearing is the only way back to inheritance). Code, address, marker,
+/// status and capability flags are NOT in this record: they change only through
+/// their dedicated operations (STR-SEC-008).
+/// </summary>
+public sealed record UpdateBranchRequest(string Name, string? Phone, string? WhatsAppNumber, string? Email, string? Timezone);
+
+/// <summary>Full replace of the branch's address block; the required set of
+/// STR-FR-010 applies (country, province, district, city, street).</summary>
+public sealed record UpdateBranchAddressRequest(StoreBranchAddressDto Address);
+
+/// <summary>Sets or clears the branch's location marker: both coordinates set, or
+/// both null to clear. A lone coordinate and the (0,0) placeholder are rejected
+/// (STR-FR-011).</summary>
+public sealed record UpdateBranchLocationRequest(decimal? Latitude, decimal? Longitude);
+
+/// <summary>Optional operator note recorded on the audit entry of a branch lifecycle transition.</summary>
+public sealed record ChangeBranchStatusRequest(string? Reason = null);
+
+/// <summary>
+/// A page of branches plus the entitlement picture the owner needs (STR-FR-009):
+/// BranchCount is the number of NON-Closed branches (the counting rule), BranchLimit
+/// the configured limit (null when IsUnlimited), and IsOverLimit is true when a
+/// downgrade has left the store with more live branches than its plan now allows —
+/// existing branches are never deleted or deactivated by a downgrade; only creation
+/// is blocked.
+/// </summary>
+public sealed record StoreBranchListDto(IReadOnlyList<StoreBranchDto> Items, int Page, int PageSize, int TotalCount,
+    int BranchCount, int? BranchLimit, bool IsUnlimited, bool IsOverLimit);
 
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
@@ -75,6 +172,23 @@ public interface IStoreService
     Task<StoreResult<StoreDto>> ReactivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreDto>> CloseAsync(ChangeStoreStatusRequest request, CancellationToken ct = default);
     Task<StorePage<StoreAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default);
+
+    // Branch operations (ST-03). Every branch is resolved strictly inside the
+    // caller's own store: a branch id from another store — or another tenant — is
+    // indistinguishable from a missing one (store.not_found, STR-SEC-002). Creation
+    // additionally requires the store.max_branches entitlement (D-048 fencing).
+
+    Task<StoreResult<StoreBranchDto>> CreateBranchAsync(CreateBranchRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchListDto>> ListBranchesAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> GetBranchAsync(Guid branchId, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> UpdateBranchAsync(Guid branchId, UpdateBranchRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> UpdateBranchAddressAsync(Guid branchId, UpdateBranchAddressRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> UpdateBranchLocationAsync(Guid branchId, UpdateBranchLocationRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> SetMainBranchAsync(Guid branchId, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> ActivateBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> SuspendBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> ReactivateBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreBranchDto>> CloseBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
 }
 
 /// <summary>The cross-module read view of a tenant's store: identity and lifecycle only,
@@ -91,6 +205,26 @@ public interface IStoreResolver
 {
     Task<StoreSummary?> GetStoreByTenantAsync(Guid tenantId, CancellationToken ct = default);
     Task<StoreStatus?> GetStoreStatusAsync(Guid tenantId, CancellationToken ct = default);
+}
+
+/// <summary>The cross-module read view of a branch: identity, public code, main flag
+/// and lifecycle only — no contacts, address or configuration. Consumers (Catalog,
+/// Order, the future public surface) resolve branches through this, never through
+/// Store's DbContext (STR-INT-006).</summary>
+public sealed record StoreBranchSummary(Guid BranchId, Guid StoreId, Guid TenantId, string Code, string Name,
+    StoreBranchStatus Status, bool IsMain);
+
+/// <summary>
+/// Server-side branch resolution for other modules, on the same terms as
+/// <see cref="IStoreResolver"/>: explicit tenant, trusted server callers only, a
+/// missing branch answers null. Resolver inputs must come from server-side
+/// association, never from request data (STR-SEC-017).
+/// </summary>
+public interface IBranchResolver
+{
+    Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default);
+    Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default);
+    Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default);
 }
 
 /// <summary>The permission names Store operations are authorized against. They are the
@@ -122,6 +256,21 @@ public static class StoreFeatureKeys
     /// S-2, recorded as binding in D-048).
     /// </summary>
     public const string MaxBranches = "store.max_branches";
+}
+
+/// <summary>
+/// Answers whether a tenant is Active, for the suspended-tenant fail-closed rule
+/// (T-3, STR-SEC-009): a non-Active tenant's store operations fail with
+/// store.tenant_suspended. Tenant is the authority for tenant status, so the
+/// implementation is provided by Tenant through Integration — the Store module
+/// never references Tenant's implementation or DbContext, only Tenant.Contracts.
+/// The contract is fail-closed by construction: the service treats "not wired"
+/// (for an authenticated actor), "tenant unknown" and a throwing checker exactly
+/// like "not Active".
+/// </summary>
+public interface IStoreTenantStatusChecker
+{
+    Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default);
 }
 
 /// <summary>

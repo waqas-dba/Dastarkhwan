@@ -1,0 +1,527 @@
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Store.Services;
+
+/// <summary>
+/// Branch operations (ST-03), split from StoreService following Subscription's
+/// partial-class pattern so the store-profile surface does not grow into a
+/// monolith. Every operation shares the module's disciplines: the D-030
+/// service-layer guards (fresh permission on writes), the T-3 suspended-tenant
+/// check, store-scoped branch resolution (a branch id from another store or
+/// tenant is indistinguishable from a missing one — STR-SEC-002), one staged
+/// audit row per mutation, and the concurrency-token → 409 mapping on every save.
+/// </summary>
+public sealed partial class StoreService
+{
+    // ---------------------------------------------------------------------------
+    // Shared preamble: permission guard → resolved tenant → tenant Active (T-3).
+    // Store resolution then distinguishes "no store" (404) and, for writes, a
+    // Closed store (frozen: its branches are history and can no longer change).
+    // Reads of a Closed store stay available, mirroring the store surface itself.
+    // ---------------------------------------------------------------------------
+
+    private async Task<(Guid TenantId, StoreResult<T>? Failure)> BranchPreambleAsync<T>(
+        string permission, bool fresh, CancellationToken ct)
+    {
+        if (await GuardTenantAsync<T>(permission, fresh, ct) is { } denied) return (Guid.Empty, denied);
+        if (CurrentTenantId is not { } tenantId)
+            return (Guid.Empty, Fail<T>("tenant.required", "A resolved tenant is required.", 400));
+        if (await GuardTenantActiveAsync<T>(tenantId, ct) is { } suspended) return (Guid.Empty, suspended);
+        return (tenantId, null);
+    }
+
+    private async Task<(Domain.Store? Row, StoreResult<T>? Failure)> BranchStoreAsync<T>(
+        Guid tenantId, bool forWrite, CancellationToken ct)
+    {
+        var store = await CurrentStoreRowAsync(tenantId, ct);
+        if (store is null) return (null, Fail<T>("store.not_found", "This tenant has no store yet.", 404));
+        if (forWrite && store.Status == StoreStatus.Closed)
+            return (null, Fail<T>("store.invalid_transition",
+                "The store is Closed; its branches can no longer be changed.", 409));
+        return (store, null);
+    }
+
+    /// <summary>Store-scoped branch resolution (STR-SEC-002): the branch is loaded
+    /// by (StoreId, BranchId) with StoreId taken from the caller's own store —
+    /// never by branch id alone — so a foreign branch answers exactly like a
+    /// missing one.</summary>
+    private Task<StoreBranch?> BranchRowAsync(Domain.Store store, Guid branchId, CancellationToken ct)
+        => _db.Branches.FirstOrDefaultAsync(x => x.Id == branchId && x.StoreId == store.Id, ct);
+
+    private static StoreResult<T> BranchNotFound<T>()
+        => Fail<T>("store.not_found", "Branch was not found.", 404);
+
+    /// <summary>The per-store advisory lock serializing every operation that changes
+    /// the branch count or the Main landscape (create, SetMain, suspend/close of a
+    /// branch). Callers must already hold a transaction; on non-PostgreSQL
+    /// providers the call is skipped and the unique indexes arbitrate (the
+    /// CreateStoreAsync precedent).</summary>
+    private async Task TakeBranchLockAsync(Guid storeId, CancellationToken ct)
+    {
+        if (_db.Database.ProviderName != NpgsqlProviderName) return;
+        var lockKey = $"store:branches:{storeId:N}";
+        await _db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Creation — permission AND entitlement (D-048 fencing). The entitlement limit
+    // is resolved through the ST-02 gate BEFORE the lock is taken (STR-NFR-006:
+    // the reader runs on Subscription's own DbContext and cannot join this
+    // transaction, so limit+count are not one atomic snapshot — the count check
+    // itself IS atomic, read under the per-store advisory lock, and a downgrade
+    // landing mid-create can admit at most one create under the microseconds-old
+    // limit, which is benign). UNIQUE(StoreId, Code) and the partial Main index
+    // are the database backstops.
+    // ---------------------------------------------------------------------------
+
+    public async Task<StoreResult<StoreBranchDto>> CreateBranchAsync(CreateBranchRequest request, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        if (request is null) return Fail<StoreBranchDto>("store.validation", "Branch details are required.");
+        if (_tenantLookup is not null && !await _tenantLookup.ExistsAsync(tenantId, ct))
+            return Fail<StoreBranchDto>("store.tenant_not_found", "Tenant was not found.", 404);
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+
+        var name = CleanText(request.Name);
+        if (name is null || name.Length > 160)
+            return Fail<StoreBranchDto>("store.validation", "A branch name of at most 160 characters is required.");
+        var code = NormalizeSlug(request.Code ?? name);
+        if (code is null)
+            return Fail<StoreBranchDto>("store.validation",
+                "The branch code must be 3-80 characters of letters, digits and hyphens; supply an explicit code if the name does not produce one.");
+        if (ReservedSlugs.Contains(code))
+            return Fail<StoreBranchDto>("store.branch_code_reserved",
+                "That branch code is reserved for the platform and cannot be used for a branch.");
+        if (ValidateBranchContacts(request.Phone, request.WhatsAppNumber, request.Email) is { } contactError)
+            return Fail<StoreBranchDto>("store.validation", contactError);
+        if (request.Address is not null && ValidateAddress(request.Address) is { } addressError)
+            return Fail<StoreBranchDto>("store.validation", addressError);
+        if (ValidateLocation(request.Latitude, request.Longitude) is { } locationError)
+            return Fail<StoreBranchDto>("store.validation", locationError);
+        var timezone = NormalizeBranchTimezone(request.Timezone);
+        if (timezone is null)
+            return Fail<StoreBranchDto>("store.validation", "The branch timezone is not a recognized IANA timezone.");
+
+        // Entitlement BEFORE the lock (STR-NFR-006). A resolved limit of zero is the
+        // gate's fail-closed answer for unconfigured / mis-typed / unavailable —
+        // the plan grants no branches at all, which is a different signal from a
+        // configured limit that happens to be full (spec §D.11).
+        var limit = await _entitlements.GetBranchLimitAsync(tenantId, ct);
+        if (!limit.IsUnlimited && limit.Limit == 0)
+            return Fail<StoreBranchDto>("store.branches_not_entitled",
+                "The tenant's plan does not include branches (store.max_branches is not configured).", 403);
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        try
+        {
+            return await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                await TakeBranchLockAsync(store!.Id, ct);
+
+                // The STR-FR-009 counting rule: every non-Closed branch counts.
+                var count = await _db.Branches.CountAsync(x => x.StoreId == store.Id && x.Status != StoreBranchStatus.Closed, ct);
+                if (!limit.IsUnlimited && count >= limit.Limit)
+                    return Fail<StoreBranchDto>("store.branch_limit_reached",
+                        $"The plan allows {limit.Limit} branch(es) and the store already has {count}; close a branch or upgrade the plan.", 409);
+                if (await _db.Branches.AnyAsync(x => x.StoreId == store.Id && x.Code == code, ct))
+                    return Fail<StoreBranchDto>("store.branch_code_taken",
+                        "That branch code is already in use within this store.", 409);
+
+                var row = new StoreBranch
+                {
+                    Id = Guid.NewGuid(), TenantId = tenantId, StoreId = store.Id, Name = name, Code = code,
+                    // The first live branch is the Main branch (STR-FR-014): with no
+                    // non-Closed branch in existence there is no Main, so this one is.
+                    IsMain = count == 0,
+                    Phone = CleanText(request.Phone), WhatsAppNumber = CleanText(request.WhatsAppNumber),
+                    Email = CleanText(request.Email),
+                    Latitude = request.Latitude, Longitude = request.Longitude, Timezone = timezone,
+                    Status = StoreBranchStatus.Draft, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                };
+                if (request.Address is not null) ApplyAddress(row, request.Address);
+                _db.Branches.Add(row);
+                StageBranchAudit(store, row, "branch.created", null);
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store));
+            });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict<StoreBranchDto>();
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // A create that raced past the checks lost to a unique index; re-reading
+            // distinguishes the per-store code rule from the Main-index race
+            // (D-036 catch discipline).
+            _db.ChangeTracker.Clear();
+            if (await _db.Branches.IgnoreQueryFilters().AnyAsync(x => x.StoreId == store!.Id && x.Code == code, ct))
+                return Fail<StoreBranchDto>("store.branch_code_taken",
+                    "That branch code is already in use within this store.", 409);
+            return ConcurrencyConflict<StoreBranchDto>();
+        }
+    }
+
+    public async Task<StoreResult<StoreBranchListDto>> ListBranchesAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchListDto>(StorePermissionNames.View, fresh: false, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchListDto>(tenantId, forWrite: false, ct);
+        if (storeFailure is not null) return storeFailure;
+
+        var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
+        // Main first (it is the storefront default), then creation order — a stable,
+        // explainable list for the owner, not an arbitrary database order.
+        var query = _db.Branches.Where(x => x.StoreId == store!.Id)
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id);
+        var total = await query.CountAsync(ct);
+        var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
+        var branchCount = await _db.Branches.CountAsync(
+            x => x.StoreId == store!.Id && x.Status != StoreBranchStatus.Closed, ct);
+        var limit = await _entitlements.GetBranchLimitAsync(tenantId, ct);
+        return StoreResult<StoreBranchListDto>.Success(new StoreBranchListDto(
+            rows.Select(x => ToBranchDto(x, store!)).ToArray(), normalizedPage, normalizedSize, total,
+            branchCount, limit.IsUnlimited ? null : limit.Limit, limit.IsUnlimited,
+            !limit.IsUnlimited && branchCount > limit.Limit));
+    }
+
+    public async Task<StoreResult<StoreBranchDto>> GetBranchAsync(Guid branchId, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.View, fresh: false, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: false, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        return row is null ? BranchNotFound<StoreBranchDto>() : StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+    }
+
+    public async Task<StoreResult<StoreBranchDto>> UpdateBranchAsync(Guid branchId, UpdateBranchRequest request, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        if (request is null) return Fail<StoreBranchDto>("store.validation", "Branch details are required.");
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+
+        var name = CleanText(request.Name);
+        if (name is null || name.Length > 160)
+            return Fail<StoreBranchDto>("store.validation", "A branch name of at most 160 characters is required.");
+        if (ValidateBranchContacts(request.Phone, request.WhatsAppNumber, request.Email) is { } contactError)
+            return Fail<StoreBranchDto>("store.validation", contactError);
+        var timezone = NormalizeBranchTimezone(request.Timezone);
+        if (timezone is null)
+            return Fail<StoreBranchDto>("store.validation", "The branch timezone is not a recognized IANA timezone.");
+
+        // Full replace of the scalar fields (the request record documents it): a
+        // null contact clears the branch's own copy and restores store inheritance.
+        // Code is not in the request — it is immutable in ST-03 (D-049).
+        row.Name = name;
+        row.Phone = CleanText(request.Phone);
+        row.WhatsAppNumber = CleanText(request.WhatsAppNumber);
+        row.Email = CleanText(request.Email);
+        row.Timezone = timezone;
+        Touch(row);
+        StageBranchAudit(store!, row, "branch.updated", null);
+        if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+        return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+    }
+
+    public async Task<StoreResult<StoreBranchDto>> UpdateBranchAddressAsync(Guid branchId, UpdateBranchAddressRequest request, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        if (request?.Address is null) return Fail<StoreBranchDto>("store.validation", "Branch address details are required.");
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (ValidateAddress(request.Address) is { } addressError)
+            return Fail<StoreBranchDto>("store.validation", addressError);
+
+        ApplyAddress(row, request.Address);
+        Touch(row);
+        StageBranchAudit(store!, row, "branch.address_updated", null);
+        if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+        return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+    }
+
+    public async Task<StoreResult<StoreBranchDto>> UpdateBranchLocationAsync(Guid branchId, UpdateBranchLocationRequest request, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        if (request is null) return Fail<StoreBranchDto>("store.validation", "Branch location details are required.");
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (ValidateLocation(request.Latitude, request.Longitude) is { } locationError)
+            return Fail<StoreBranchDto>("store.validation", locationError);
+
+        row.Latitude = request.Latitude;
+        row.Longitude = request.Longitude;
+        Touch(row);
+        StageBranchAudit(store!, row, "branch.location_updated", null);
+        if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+        return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+    }
+
+    // ---------------------------------------------------------------------------
+    // SetMain — an explicit, atomic owner action (STR-FR-014), never a silent
+    // side-effect of another operation. Under the per-store lock the swap is
+    // clear-then-set in two saves: PostgreSQL checks the non-deferrable partial
+    // unique index per row, so the old Main must release the flag before the new
+    // one takes it.
+    // ---------------------------------------------------------------------------
+
+    public async Task<StoreResult<StoreBranchDto>> SetMainBranchAsync(Guid branchId, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (row.Status == StoreBranchStatus.Closed)
+            return Fail<StoreBranchDto>("store.invalid_transition", "A Closed branch cannot be designated the main branch.", 409);
+        if (row.IsMain) return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!)); // already main: no change
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        try
+        {
+            return await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                await TakeBranchLockAsync(store!.Id, ct);
+                // Re-read under the lock: a concurrent SetMain/close may have moved
+                // the landscape since the preamble load.
+                await _db.Entry(row).ReloadAsync(ct);
+                if (row.Status == StoreBranchStatus.Closed)
+                    return Fail<StoreBranchDto>("store.invalid_transition", "A Closed branch cannot be designated the main branch.", 409);
+                if (!row.IsMain)
+                {
+                    var current = await _db.Branches.FirstOrDefaultAsync(
+                        x => x.StoreId == store.Id && x.IsMain && x.Status != StoreBranchStatus.Closed && x.Id != row.Id, ct);
+                    if (current is not null)
+                    {
+                        current.IsMain = false;
+                        Touch(current);
+                        await _db.SaveChangesAsync(ct);
+                    }
+                    row.IsMain = true;
+                    Touch(row);
+                    StageBranchAudit(store, row, "branch.main_changed",
+                        $"Main branch changed from '{current?.Code ?? "none"}' to '{row.Code}'.");
+                    await _db.SaveChangesAsync(ct);
+                }
+                await tx.CommitAsync(ct);
+                return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store));
+            });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict<StoreBranchDto>();
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict<StoreBranchDto>();
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Lifecycle — the store's four-state graph on branches. Suspend and Close run
+    // under the per-store lock because both can touch the Main landscape: the
+    // current Main may only be suspended or closed after a successor has been
+    // designated (STR-FR-014), unless it is the last non-Closed branch. Closing
+    // also releases the Main flag — a Closed branch is history, and the flag
+    // belongs to the living set the partial index guards.
+    // ---------------------------------------------------------------------------
+
+    public Task<StoreResult<StoreBranchDto>> ActivateBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default)
+        => ChangeBranchStatusAsync(branchId, request, new[] { StoreBranchStatus.Draft }, StoreBranchStatus.Active, "branch.activated", ct);
+
+    public Task<StoreResult<StoreBranchDto>> SuspendBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default)
+        => ChangeBranchStatusAsync(branchId, request, new[] { StoreBranchStatus.Active }, StoreBranchStatus.Suspended, "branch.suspended", ct);
+
+    public Task<StoreResult<StoreBranchDto>> ReactivateBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default)
+        => ChangeBranchStatusAsync(branchId, request, new[] { StoreBranchStatus.Suspended }, StoreBranchStatus.Active, "branch.reactivated", ct);
+
+    public Task<StoreResult<StoreBranchDto>> CloseBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default)
+        => ChangeBranchStatusAsync(branchId, request,
+            new[] { StoreBranchStatus.Draft, StoreBranchStatus.Active, StoreBranchStatus.Suspended },
+            StoreBranchStatus.Closed, "branch.closed", ct);
+
+    private async Task<StoreResult<StoreBranchDto>> ChangeBranchStatusAsync(Guid branchId, ChangeBranchStatusRequest? request,
+        StoreBranchStatus[] allowedFrom, StoreBranchStatus target, string operation, CancellationToken ct)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+
+        if (target is not (StoreBranchStatus.Suspended or StoreBranchStatus.Closed))
+        {
+            if (!allowedFrom.Contains(row.Status))
+                return Fail<StoreBranchDto>("store.invalid_transition",
+                    $"A {row.Status} branch cannot become {target}; the transition is not part of the branch lifecycle.", 409);
+            row.Status = target;
+            Touch(row);
+            StageBranchAudit(store!, row, operation, request?.Reason);
+            if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+            return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+        }
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        try
+        {
+            return await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                await TakeBranchLockAsync(store!.Id, ct);
+                await _db.Entry(row).ReloadAsync(ct);
+                if (!allowedFrom.Contains(row.Status))
+                    return Fail<StoreBranchDto>("store.invalid_transition",
+                        $"A {row.Status} branch cannot become {target}; the transition is not part of the branch lifecycle.", 409);
+                if (row.IsMain && await _db.Branches.AnyAsync(
+                        x => x.StoreId == store.Id && x.Status != StoreBranchStatus.Closed && x.Id != row.Id, ct))
+                    return Fail<StoreBranchDto>("store.invalid_transition",
+                        $"Designate another main branch before {(target == StoreBranchStatus.Closed ? "closing" : "suspending")} the current main branch.", 409);
+
+                row.Status = target;
+                if (target == StoreBranchStatus.Closed) row.IsMain = false;
+                Touch(row);
+                StageBranchAudit(store, row, operation, request?.Reason);
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store));
+            });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict<StoreBranchDto>();
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict<StoreBranchDto>();
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Branch helpers
+    // ---------------------------------------------------------------------------
+
+    private void Touch(StoreBranch row)
+    {
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    private void StageBranchAudit(Domain.Store store, StoreBranch branch, string operation, string? reason)
+    {
+        _db.AuditLogs.Add(new StoreAuditLog
+        {
+            Id = Guid.NewGuid(), TenantId = store.TenantId, StoreId = store.Id, BranchId = branch.Id,
+            Operation = operation, EntityType = "branch", EntityId = branch.Id.ToString("N"),
+            ActorId = ActorId, Reason = CleanReason(reason), OccurredAtUtc = UtcNow
+        });
+    }
+
+    private static StoreBranchDto ToBranchDto(StoreBranch row, Domain.Store store) => new(
+        row.Id, row.StoreId, row.TenantId, row.Name, row.Code, row.IsMain,
+        row.Phone, row.WhatsAppNumber, row.Email,
+        // Read-time fallback (D-048 contact model): the branch's own copy wins;
+        // an unset override resolves to the store's number. The store's values are
+        // never written into the branch row.
+        row.Phone ?? store.Phone, row.WhatsAppNumber ?? store.WhatsAppNumber,
+        new StoreBranchAddressDto(row.Country, row.Province, row.District, row.City,
+            row.Locality, row.Street, row.Building, row.Landmark, row.PostalCode),
+        row.Latitude, row.Longitude, row.Timezone,
+        row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled, row.DeliveryEnabled,
+        row.Status, row.CreatedAtUtc, row.UpdatedAtUtc);
+
+    private static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
+    {
+        if (!IsPlausibleContactNumber(phone)) return "The branch contact phone number is not a plausible phone number.";
+        if (!IsPlausibleContactNumber(whatsApp)) return "The branch WhatsApp number is not a plausible phone number.";
+        if (!IsPlausibleEmail(email)) return "The branch email address is not a valid email address.";
+        return null;
+    }
+
+    /// <summary>An asserted address must carry the STR-FR-010 required set
+    /// (country, province/region, district, city, street details); every field is
+    /// length-capped to its column. Country defaults to 'PK' and must be a
+    /// two-letter code — the launch market is Pakistan/AJK, and the shape check
+    /// keeps free text out of a field discovery will later filter on.</summary>
+    private static string? ValidateAddress(StoreBranchAddressDto address)
+    {
+        var country = (CleanText(address.Country) ?? "PK").ToUpperInvariant();
+        if (country.Length != 2 || country.Any(c => c is < 'A' or > 'Z'))
+            return "The address country must be a two-letter country code.";
+        if (CleanText(address.Province) is null) return "The address province or region is required.";
+        if (CleanText(address.Province) is { Length: > 80 }) return "The address province or region must be at most 80 characters.";
+        if (CleanText(address.District) is null) return "The address district is required.";
+        if (CleanText(address.District) is { Length: > 80 }) return "The address district must be at most 80 characters.";
+        if (CleanText(address.City) is null) return "The address city or town is required.";
+        if (CleanText(address.City) is { Length: > 80 }) return "The address city or town must be at most 80 characters.";
+        if (CleanText(address.Street) is null) return "The address street details are required.";
+        if (CleanText(address.Street) is { Length: > 200 }) return "The address street details must be at most 200 characters.";
+        if (CleanText(address.Locality) is { Length: > 120 }) return "The address locality must be at most 120 characters.";
+        if (CleanText(address.Building) is { Length: > 120 }) return "The address building must be at most 120 characters.";
+        if (CleanText(address.Landmark) is { Length: > 160 }) return "The address landmark must be at most 160 characters.";
+        if (CleanText(address.PostalCode) is { Length: > 16 }) return "The address postal code must be at most 16 characters.";
+        return null;
+    }
+
+    private static void ApplyAddress(StoreBranch row, StoreBranchAddressDto address)
+    {
+        row.Country = (CleanText(address.Country) ?? "PK").ToUpperInvariant();
+        row.Province = CleanText(address.Province);
+        row.District = CleanText(address.District);
+        row.City = CleanText(address.City);
+        row.Locality = CleanText(address.Locality);
+        row.Street = CleanText(address.Street);
+        row.Building = CleanText(address.Building);
+        row.Landmark = CleanText(address.Landmark);
+        row.PostalCode = CleanText(address.PostalCode);
+    }
+
+    /// <summary>The marker rules (STR-FR-011): both coordinates or neither, inside
+    /// their ranges, and never the (0,0) placeholder a client sends when it has no
+    /// real fix. The database check constraints are the backstop, not the rule.</summary>
+    private static string? ValidateLocation(decimal? latitude, decimal? longitude)
+    {
+        if (latitude is null && longitude is null) return null;
+        if (latitude is null || longitude is null)
+            return "Latitude and longitude must be supplied together, or both omitted.";
+        if (latitude is < -90m or > 90m) return "Latitude must be between -90 and 90.";
+        if (longitude is < -180m or > 180m) return "Longitude must be between -180 and 180.";
+        if (latitude == 0m && longitude == 0m)
+            return "The location marker cannot be (0, 0); supply the branch's real coordinates or none.";
+        return null;
+    }
+
+    /// <summary>Branch timezone (STR-FR-013): blank means the platform default
+    /// Asia/Karachi; a supplied value must resolve as an IANA id. Returns null for
+    /// an unrecognized id — the caller turns that into store.validation.</summary>
+    private static string? NormalizeBranchTimezone(string? timezone)
+    {
+        var clean = CleanText(timezone) ?? "Asia/Karachi";
+        return TimeZoneInfo.TryFindSystemTimeZoneById(clean, out _) ? clean : null;
+    }
+}

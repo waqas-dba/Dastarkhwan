@@ -50,7 +50,8 @@ public sealed class StoreConcurrencyTests : IDisposable
             }
         };
         return new StoreService(_db, _tenant, accessor, _time,
-            new FakeTenantIdLookup(_knownTenants), new FakeStorePermissionChecker(allowAll: true));
+            new FakeTenantIdLookup(_knownTenants), new FakeStorePermissionChecker(allowAll: true),
+            null, new FakeStoreTenantStatusChecker());
     }
 
     private async Task<Guid> CreateStoreAsync()
@@ -129,6 +130,11 @@ public sealed class StoreConcurrencyTests : IDisposable
     public async Task Lifecycle_transition_returns_409_concurrency_conflict_instead_of_throwing()
     {
         var tenantId = await CreateStoreAsync();
+        // The activation gate (STR-FR-001) runs before the save, so the store must
+        // carry a business type for the concurrency outcome to be what is exercised.
+        var profile = await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Al Noor Restaurant", null, null, null, null, null, null, "PKR", "en-PK", true, StoreBusinessType.Restaurant));
+        Assert.True(profile.IsSuccess);
         await SimulateConcurrentEditAsync(tenantId);
 
         var result = await Service().ActivateAsync(new ChangeStoreStatusRequest("go live"));

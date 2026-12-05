@@ -42,7 +42,8 @@ public sealed class StoreIsolationAndGuardTests : IDisposable
             accessor.HttpContext = new DefaultHttpContext();
             accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
         }
-        return new StoreService(_db, _tenant, accessor, _time, new FakeTenantIdLookup(_knownTenants), checker);
+        return new StoreService(_db, _tenant, accessor, _time, new FakeTenantIdLookup(_knownTenants), checker,
+            null, new FakeStoreTenantStatusChecker());
     }
 
     private static FakeStorePermissionChecker AllowAll => new(allowAll: true);

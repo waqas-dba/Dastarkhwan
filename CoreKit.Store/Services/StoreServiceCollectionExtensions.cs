@@ -27,7 +27,9 @@ public static class StoreServiceCollectionExtensions
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
         services.AddScoped<StoreService>();
         services.AddScoped<IStoreService>(sp => sp.GetRequiredService<StoreService>());
-        services.AddScoped<IStoreResolver, StoreResolver>();
+        services.AddScoped<StoreResolver>();
+        services.AddScoped<IStoreResolver>(sp => sp.GetRequiredService<StoreResolver>());
+        services.AddScoped<IBranchResolver>(sp => sp.GetRequiredService<StoreResolver>());
         // ST-02 entitlement gate: SCOPED on purpose — its field-level cache is the
         // request-scoped memoisation STR-NFR-003 permits, so the lifetime is part of
         // the contract. Its ISubscriptionEntitlementReader dependency is optional:

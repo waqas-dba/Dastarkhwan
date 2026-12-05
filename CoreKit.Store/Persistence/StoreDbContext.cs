@@ -32,6 +32,7 @@ public sealed class StoreDbContext : DbContext
     public Guid? CurrentTenantId => _currentTenant?.Id;
 
     public DbSet<Domain.Store> Stores => Set<Domain.Store>();
+    public DbSet<StoreBranch> Branches => Set<StoreBranch>();
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
 
@@ -43,6 +44,7 @@ public sealed class StoreDbContext : DbContext
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("STO_Stores"); e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.BusinessType).HasConversion<string>().HasMaxLength(24);
             e.Property(x => x.Slug).HasMaxLength(80).IsRequired();
             e.Property(x => x.DescriptionShort).HasMaxLength(300);
             e.Property(x => x.DescriptionFull).HasMaxLength(2000);
@@ -62,6 +64,55 @@ public sealed class StoreDbContext : DbContext
             e.HasIndex(x => x.Slug).IsUnique();
             e.HasIndex(x => x.Status);
             e.HasMany(x => x.SlugAliases).WithOne(x => x.Store).HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
+            e.HasMany(x => x.Branches).WithOne(x => x.Store).HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<StoreBranch>(e =>
+        {
+            // Denormalized TenantId carries the same fail-closed filter as the store
+            // row (STR-SEC-004): no resolved tenant, no branches — never all of them.
+            // Cross-store access is excluded one level up: every branch operation
+            // additionally predicates on the caller's own StoreId (STR-SEC-002).
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("STO_Branches", t =>
+            {
+                // The marker rules the service validates (STR-FR-011), restated as
+                // database backstops: ranges, and both-or-neither pairing.
+                t.HasCheckConstraint("CK_STO_Branches_CoordinatesPaired",
+                    "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" IS NOT NULL AND \"Longitude\" IS NOT NULL)");
+                t.HasCheckConstraint("CK_STO_Branches_LatitudeRange",
+                    "\"Latitude\" IS NULL OR (\"Latitude\" >= -90 AND \"Latitude\" <= 90)");
+                t.HasCheckConstraint("CK_STO_Branches_LongitudeRange",
+                    "\"Longitude\" IS NULL OR (\"Longitude\" >= -180 AND \"Longitude\" <= 180)");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.Code).HasMaxLength(80).IsRequired();
+            e.Property(x => x.Phone).HasMaxLength(32);
+            e.Property(x => x.WhatsAppNumber).HasMaxLength(32);
+            e.Property(x => x.Email).HasMaxLength(256);
+            e.Property(x => x.Country).HasMaxLength(2).IsRequired();
+            e.Property(x => x.Province).HasMaxLength(80);
+            e.Property(x => x.District).HasMaxLength(80);
+            e.Property(x => x.City).HasMaxLength(80);
+            e.Property(x => x.Locality).HasMaxLength(120);
+            e.Property(x => x.Street).HasMaxLength(200);
+            e.Property(x => x.Building).HasMaxLength(120);
+            e.Property(x => x.Landmark).HasMaxLength(160);
+            e.Property(x => x.PostalCode).HasMaxLength(16);
+            e.Property(x => x.Latitude).HasPrecision(8, 6);
+            e.Property(x => x.Longitude).HasPrecision(9, 6);
+            e.Property(x => x.Timezone).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // Branch public identity is unique per store, never global (D-049).
+            e.HasIndex(x => new { x.StoreId, x.Code }).IsUnique();
+            e.HasIndex(x => new { x.StoreId, x.Status });
+            e.HasIndex(x => x.TenantId);
+            // Exactly one Main among non-Closed branches (STR-FR-014): the service
+            // maintains the flag; this partial unique index is the database backstop
+            // that makes a second concurrent Main impossible on PostgreSQL.
+            e.HasIndex(x => x.StoreId).IsUnique()
+                .HasFilter("\"IsMain\" AND \"Status\" <> 'Closed'");
         });
         b.Entity<StoreSlugAlias>(e =>
         {

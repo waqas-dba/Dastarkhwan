@@ -9,7 +9,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Store.Services;
 
-public sealed class StoreService : IStoreService
+public sealed partial class StoreService : IStoreService
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
 
@@ -19,11 +19,18 @@ public sealed class StoreService : IStoreService
     private readonly TimeProvider _time;
     private readonly ITenantIdLookup? _tenantLookup;
     private readonly IStorePermissionChecker? _permissions;
+    private readonly StoreEntitlementGate _entitlements;
+    private readonly IStoreTenantStatusChecker? _tenantStatus;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
-        ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null)
+        ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
+        StoreEntitlementGate? entitlements = null, IStoreTenantStatusChecker? tenantStatus = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
+        // An unwired gate is not an error: the gate with no reader behind it resolves
+        // every question fail-closed (limit 0), which is exactly the ST-02 contract.
+        _entitlements = entitlements ?? new StoreEntitlementGate(null);
+        _tenantStatus = tenantStatus;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -103,13 +110,13 @@ public sealed class StoreService : IStoreService
     private const string ConcurrencyConflictCode = "store.concurrency_conflict";
     private const string ConcurrencyConflictMessage = "The store changed concurrently; reload before saving again.";
 
-    private static StoreResult<StoreDto> ConcurrencyConflict()
-        => Fail<StoreDto>(ConcurrencyConflictCode, ConcurrencyConflictMessage, 409);
+    private static StoreResult<T> ConcurrencyConflict<T>()
+        => Fail<T>(ConcurrencyConflictCode, ConcurrencyConflictMessage, 409);
 
     /// <summary>Saves the pending changes, returning the 409 concurrency failure to
     /// return to the caller, or null when the save succeeded. Callers whose save can
     /// also lose a unique-index race keep their own catch for that case.</summary>
-    private async Task<StoreResult<StoreDto>?> TrySaveAsync(CancellationToken ct)
+    private async Task<StoreResult<T>?> TrySaveAsync<T>(CancellationToken ct)
     {
         try
         {
@@ -119,9 +126,43 @@ public sealed class StoreService : IStoreService
         catch (DbUpdateConcurrencyException)
         {
             _db.ChangeTracker.Clear();
-            return ConcurrencyConflict();
+            return ConcurrencyConflict<T>();
         }
     }
+
+    // ---------------------------------------------------------------------------
+    // Suspended-tenant fail-closed (T-3, STR-SEC-009): a non-Active tenant's store
+    // operations fail with store.tenant_suspended at THIS layer — not only where
+    // tenant-resolution middleware happens to intercept the request — with the
+    // tenant's status read through the IStoreTenantStatusChecker port (Tenant is
+    // the authority; Store never touches Tenant's implementation). The failure
+    // posture mirrors the permission guard exactly: system composition without an
+    // authenticated actor proceeds; an authenticated actor with no checker wired,
+    // an unknown tenant, or a checker that throws all fail CLOSED.
+    // ---------------------------------------------------------------------------
+
+    private const string TenantSuspendedCode = "store.tenant_suspended";
+    private const string TenantSuspendedMessage = "The tenant is not active; store operations are unavailable.";
+
+    private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
+    {
+        if (_tenantStatus is null) return !GuardApplies;
+        try
+        {
+            return await _tenantStatus.IsActiveAsync(tenantId, ct);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Returns the failure to return to the caller when the tenant is not
+    /// Active, or null when the operation may proceed.</summary>
+    private async Task<StoreResult<T>?> GuardTenantActiveAsync<T>(Guid tenantId, CancellationToken ct)
+        => await IsTenantActiveAsync(tenantId, ct)
+            ? null
+            : Fail<T>(TenantSuspendedCode, TenantSuspendedMessage, 403);
 
     // ---------------------------------------------------------------------------
     // Creation — the one-store rule. Runs inside a transaction holding a tenant-scoped
@@ -139,6 +180,7 @@ public sealed class StoreService : IStoreService
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
         if (_tenantLookup is not null && !await _tenantLookup.ExistsAsync(tenantId, ct))
             return Fail<StoreDto>("store.tenant_not_found", "Tenant was not found.", 404);
+        if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
 
         var name = CleanText(request.Name);
         if (name is null || name.Length > 160)
@@ -188,7 +230,7 @@ public sealed class StoreService : IStoreService
             // arbitrator here; mapped anyway so no StoreService save can ever leak the
             // raw exception as a 500 (the standing catch discipline for this module).
             _db.ChangeTracker.Clear();
-            return ConcurrencyConflict();
+            return ConcurrencyConflict<StoreDto>();
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
@@ -205,6 +247,7 @@ public sealed class StoreService : IStoreService
     {
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.View, fresh: false, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         return row is null
             ? Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404)
@@ -214,7 +257,8 @@ public sealed class StoreService : IStoreService
     public async Task<StoreResult<StoreDto>> GetStoreAsync(Guid storeId, CancellationToken ct = default)
     {
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.View, fresh: false, ct) is { } denied) return denied;
-        if (CurrentTenantId is null) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         // The tenant query filter scopes this read: another tenant's store is
         // indistinguishable from a missing one (store.not_found either way).
         var row = await _db.Stores.FirstOrDefaultAsync(x => x.Id == storeId, ct);
@@ -228,6 +272,7 @@ public sealed class StoreService : IStoreService
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<StoreDto>("store.validation", "Store profile details are required.");
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
         if (ValidateProfile(request) is { } error) return Fail<StoreDto>("store.validation", error);
@@ -240,11 +285,12 @@ public sealed class StoreService : IStoreService
         row.Email = CleanText(request.Email);
         row.WebsiteUrl = CleanText(request.WebsiteUrl);
         row.DefaultCurrency = NormalizeCurrency(request.DefaultCurrency);
-        row.DefaultLocale = string.IsNullOrWhiteSpace(request.DefaultLocale) ? "en-PK" : request.DefaultLocale.Trim();
+        row.DefaultLocale = NormalizeLocale(request.DefaultLocale);
+        row.BusinessType = request.BusinessType;
         row.IsPublic = request.IsPublic;
         Touch(row);
         StageAudit(row, "store.profile_updated", null);
-        if (await TrySaveAsync(ct) is { } conflict) return conflict;
+        if (await TrySaveAsync<StoreDto>(ct) is { } conflict) return conflict;
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 
@@ -253,6 +299,7 @@ public sealed class StoreService : IStoreService
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<StoreDto>("store.validation", "Store branding details are required.");
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
         if (!IsAbsoluteHttpUrl(request.LogoUrl) || !IsAbsoluteHttpUrl(request.CoverUrl))
@@ -262,7 +309,7 @@ public sealed class StoreService : IStoreService
         row.CoverUrl = CleanText(request.CoverUrl);
         Touch(row);
         StageAudit(row, "store.branding_updated", null);
-        if (await TrySaveAsync(ct) is { } conflict) return conflict;
+        if (await TrySaveAsync<StoreDto>(ct) is { } conflict) return conflict;
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 
@@ -271,6 +318,7 @@ public sealed class StoreService : IStoreService
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<StoreDto>("store.validation", "A new slug is required.");
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
 
@@ -297,7 +345,7 @@ public sealed class StoreService : IStoreService
         catch (DbUpdateConcurrencyException)
         {
             _db.ChangeTracker.Clear();
-            return ConcurrencyConflict();
+            return ConcurrencyConflict<StoreDto>();
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
@@ -308,39 +356,47 @@ public sealed class StoreService : IStoreService
     }
 
     public Task<StoreResult<StoreDto>> ActivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Draft }, StoreStatus.Active, "store.activated", ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Draft }, StoreStatus.Active, "store.activated", requireBusinessType: true, ct);
 
     public Task<StoreResult<StoreDto>> SuspendAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Active }, StoreStatus.Suspended, "store.suspended", ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Active }, StoreStatus.Suspended, "store.suspended", requireBusinessType: false, ct);
 
     public Task<StoreResult<StoreDto>> ReactivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Suspended }, StoreStatus.Active, "store.reactivated", ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Suspended }, StoreStatus.Active, "store.reactivated", requireBusinessType: false, ct);
 
     public Task<StoreResult<StoreDto>> CloseAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Draft, StoreStatus.Active, StoreStatus.Suspended }, StoreStatus.Closed, "store.closed", ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Draft, StoreStatus.Active, StoreStatus.Suspended }, StoreStatus.Closed, "store.closed", requireBusinessType: false, ct);
 
     private async Task<StoreResult<StoreDto>> ChangeStatusAsync(ChangeStoreStatusRequest? request,
-        StoreStatus[] allowedFrom, StoreStatus target, string operation, CancellationToken ct)
+        StoreStatus[] allowedFrom, StoreStatus target, string operation, bool requireBusinessType, CancellationToken ct)
     {
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
         if (!allowedFrom.Contains(row.Status))
             return Fail<StoreDto>("store.invalid_transition",
                 $"A {row.Status} store cannot become {target}; the transition is not part of the store lifecycle.", 409);
+        // Activation gate (STR-FR-001/028): a store may sit in Draft without a
+        // business type, but it may not go Active until one is recorded — there is
+        // deliberately no silent OtherFoodBusiness default. Reactivation is not
+        // gated: a Suspended store was Active before, so its type is already set.
+        if (requireBusinessType && row.BusinessType is null)
+            return Fail<StoreDto>("store.validation", "Set the store's business type before activating the store.");
 
         row.Status = target;
         Touch(row);
         StageAudit(row, operation, request?.Reason);
-        if (await TrySaveAsync(ct) is { } conflict) return conflict;
+        if (await TrySaveAsync<StoreDto>(ct) is { } conflict) return conflict;
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 
     public async Task<StorePage<StoreAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
-        if (!await GuardTenantListAsync(StorePermissionNames.View, ct) || CurrentTenantId is null)
+        if (!await GuardTenantListAsync(StorePermissionNames.View, ct) || CurrentTenantId is not { } tenantId
+            || !await IsTenantActiveAsync(tenantId, ct))
             return new StorePage<StoreAuditDto>(Array.Empty<StoreAuditDto>(), normalizedPage, normalizedSize, 0);
         var query = _db.AuditLogs.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
         var total = await query.CountAsync(ct);
@@ -391,7 +447,7 @@ public sealed class StoreService : IStoreService
     private static StoreDto ToDto(Domain.Store row) => new(row.Id, row.TenantId, row.Name, row.Slug,
         row.DescriptionShort, row.DescriptionFull, row.LogoUrl, row.CoverUrl, row.Phone, row.WhatsAppNumber,
         row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
-        row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType);
 
     private static string? ValidateProfile(UpdateStoreProfileRequest request)
     {
@@ -405,8 +461,30 @@ public sealed class StoreService : IStoreService
         if (!IsAbsoluteHttpUrl(request.WebsiteUrl)) return "The website must be an absolute http or https URL.";
         var currency = NormalizeCurrency(request.DefaultCurrency);
         if (currency.Length != 3 || currency.Any(c => c is < 'A' or > 'Z')) return "The default currency must be a three-letter currency code.";
-        if (CleanText(request.DefaultLocale) is { Length: > 16 }) return "The default locale must be at most 16 characters.";
+        // STR-FR-032 (elevated to MVP-mandatory by the standards addendum A3): both
+        // values render on public surfaces, so they are validated against the
+        // platform's supported sets, not merely shaped — a value like a plausible
+        // but unsupported currency must not reach a public page. The sets are the
+        // extension point: a currency joins when a plan first sells in it, a locale
+        // when its UI translation ships.
+        if (!SupportedCurrencies.Contains(currency)) return "The default currency is not supported by the platform yet.";
+        if (CleanText(request.DefaultLocale) is { } locale && !SupportedLocales.Contains(locale))
+            return "The default locale is not supported by the platform yet.";
         return null;
+    }
+
+    private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal) { "PKR" };
+
+    private static readonly HashSet<string> SupportedLocales = new(StringComparer.OrdinalIgnoreCase) { "en-PK", "ur-PK" };
+
+    /// <summary>Canonicalizes a requested locale to the supported set's casing;
+    /// blank means the platform default. Callers validate first (ValidateProfile),
+    /// so an unsupported value never reaches this assignment.</summary>
+    private static string NormalizeLocale(string? locale)
+    {
+        var clean = CleanText(locale);
+        if (clean is null) return "en-PK";
+        return SupportedLocales.FirstOrDefault(x => string.Equals(x, clean, StringComparison.OrdinalIgnoreCase)) ?? clean;
     }
 
     // Contact numbers are public display data, not identifiers: format is checked for

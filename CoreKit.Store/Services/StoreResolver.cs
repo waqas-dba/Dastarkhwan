@@ -11,7 +11,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver
+public sealed class StoreResolver : IStoreResolver, IBranchResolver
 {
     private readonly StoreDbContext _db;
 
@@ -28,4 +28,27 @@ public sealed class StoreResolver : IStoreResolver
             .Where(x => x.TenantId == tenantId)
             .Select(x => (StoreStatus?)x.Status)
             .FirstOrDefaultAsync(ct);
+
+    // Branch resolution (ST-03) follows the same discipline: the tenant is always
+    // named explicitly, so a branch id belonging to another tenant answers null —
+    // indistinguishable from a branch that does not exist.
+
+    public async Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
+        => await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Id == branchId)
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .FirstOrDefaultAsync(ct);
+
+    public async Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default)
+        => await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .FirstOrDefaultAsync(ct);
+
+    public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
+        => await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .ToListAsync(ct);
 }

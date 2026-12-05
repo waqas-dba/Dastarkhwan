@@ -15,6 +15,11 @@ public sealed class Store
     /// <summary>Normalized public slug (lowercase, hyphenated). Globally unique: the
     /// public namespace is global even though ownership is per-tenant.</summary>
     public string Slug { get; set; } = null!;
+    /// <summary>What kind of food business this is (STR-BR-002). Descriptive only —
+    /// it never gates a capability (STR-BR-003). Nullable while the store is a Draft;
+    /// activation is blocked until it is set (STR-FR-001), so no silent default can
+    /// poison the reporting the field exists for.</summary>
+    public StoreBusinessType? BusinessType { get; set; }
     public string? DescriptionShort { get; set; }
     public string? DescriptionFull { get; set; }
     /// <summary>URL reference only — the platform has no file storage (D-048).</summary>
@@ -39,6 +44,90 @@ public sealed class Store
     public Guid? UpdatedBy { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<StoreSlugAlias> SlugAliases { get; set; } = new List<StoreSlugAlias>();
+    public ICollection<StoreBranch> Branches { get; set; } = new List<StoreBranch>();
+}
+
+/// <summary>
+/// One physical or operational location of the tenant's store (ST-03). A branch
+/// belongs to exactly one store; TenantId is denormalized onto the row so the
+/// fail-closed tenant query filter applies to branches directly, the same
+/// discipline as the store row itself (STR-SEC-004).
+/// </summary>
+public sealed class StoreBranch
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Store Store { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    /// <summary>
+    /// The branch's public identity UNDER the store's slug (owner ruling D-049,
+    /// resolving spec OD-01): public branch URLs are /s/{store-slug}/b/{code} at the
+    /// data level — there is no branch slug namespace and no global branch slug.
+    /// Normalized exactly like slugs (lowercase [a-z0-9-]) and unique per store via
+    /// UNIQUE(StoreId, Code). Immutable in ST-03: no operation changes it, so printed
+    /// branch links can never be silently repointed.
+    /// </summary>
+    public string Code { get; set; } = null!;
+    /// <summary>Designated main branch (STR-FR-014): exactly one among the store's
+    /// non-Closed branches — enforced by service logic plus the partial unique index
+    /// (StoreId) WHERE IsMain AND Status &lt;&gt; 'Closed'. Main is an administrative
+    /// default (storefront landing, fallback selection), NOT operational
+    /// availability: the main branch can be closed right now while another is open.</summary>
+    public bool IsMain { get; set; }
+    /// <summary>Branch's own public contact phone — an OVERRIDE stored as its own
+    /// copy (owner's contact-number model, D-048): null means "no override", and
+    /// reads resolve to the store's number. Never unique; may repeat the store's
+    /// number and other branches' numbers verbatim.</summary>
+    public string? Phone { get; set; }
+    /// <summary>Branch's own public WhatsApp number; same override/copy rule as
+    /// <see cref="Phone"/>.</summary>
+    public string? WhatsAppNumber { get; set; }
+    public string? Email { get; set; }
+    /// <summary>ISO 3166 alpha-2 country of the branch address; 'PK' is the platform
+    /// default (the whole launch market is Pakistan/AJK).</summary>
+    public string Country { get; set; } = "PK";
+    public string? Province { get; set; }
+    public string? District { get; set; }
+    public string? City { get; set; }
+    public string? Locality { get; set; }
+    public string? Street { get; set; }
+    public string? Building { get; set; }
+    /// <summary>Landmark is a first-class address element in Pakistan/AJK practice
+    /// ("near the old bus adda"), not an afterthought (STR-BR-007).</summary>
+    public string? Landmark { get; set; }
+    /// <summary>Optional by design — postal codes are unreliable in much of the
+    /// launch market and are never mandatory (STR-FR-010).</summary>
+    public string? PostalCode { get; set; }
+    /// <summary>Location marker (STR-FR-011): both coordinates null (no marker) or
+    /// both set, range-validated in the service and by check constraints. Plain
+    /// columns, no PostGIS (DEC-06): in-store nearby search filters by store and
+    /// computes distance in C# over a handful of rows.</summary>
+    public decimal? Latitude { get; set; }
+    /// <summary>See <see cref="Latitude"/>.</summary>
+    public decimal? Longitude { get; set; }
+    /// <summary>IANA timezone id the branch's hours are evaluated in (STR-FR-013).
+    /// System-defaulted to Asia/Karachi — all of Pakistan/AJK is one zone today —
+    /// validated at write time, and deliberately NOT a configuration surface the
+    /// owner is expected to touch.</summary>
+    public string Timezone { get; set; } = "Asia/Karachi";
+    /// <summary>Capability CONFIGURATION columns (STR-DB-007): whether the branch is
+    /// configured for each channel. ST-03 stores them (all false at creation); the
+    /// enable/disable operations that check entitlements before flipping them are
+    /// ST-07 (STR-FR-017), so no ST-03 request can set them.</summary>
+    public bool DineInEnabled { get; set; }
+    /// <summary>See <see cref="DineInEnabled"/>.</summary>
+    public bool TakeawayEnabled { get; set; }
+    /// <summary>See <see cref="DineInEnabled"/>.</summary>
+    public bool WhatsAppOrderingEnabled { get; set; }
+    /// <summary>See <see cref="DineInEnabled"/>.</summary>
+    public bool DeliveryEnabled { get; set; }
+    public StoreBranchStatus Status { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
 }
 
 /// <summary>

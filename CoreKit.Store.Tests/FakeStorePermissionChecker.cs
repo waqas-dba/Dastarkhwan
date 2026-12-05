@@ -63,6 +63,23 @@ public sealed class FakeStorePermissionChecker : IStorePermissionChecker
     }
 }
 
+/// <summary>
+/// Test double for the ST-03 tenant-status port (T-3 / STR-SEC-009). Every tenant
+/// answers Active unless it is placed in <see cref="NonActive"/>, or the checker is
+/// made to throw — mirroring how the Integration bridge fails closed when Tenant
+/// cannot answer.
+/// </summary>
+public sealed class FakeStoreTenantStatusChecker : IStoreTenantStatusChecker
+{
+    public HashSet<Guid> NonActive { get; } = new();
+    public bool ThrowOnCheck { get; set; }
+
+    public Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default)
+        => ThrowOnCheck
+            ? throw new InvalidOperationException("tenant status unavailable")
+            : Task.FromResult(!NonActive.Contains(tenantId));
+}
+
 /// <summary>Test double for Tenant's existence lookup: only the registered ids exist.</summary>
 public sealed class FakeTenantIdLookup : ITenantIdLookup
 {

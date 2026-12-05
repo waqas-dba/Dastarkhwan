@@ -6,6 +6,7 @@ using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Outbox;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
+using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Outbox;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
@@ -103,6 +104,8 @@ public static class IntegrationServiceCollectionExtensions
             new SubscriptionPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<IStorePermissionChecker>(sp =>
             new StorePermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        services.TryAddScoped<IStoreTenantStatusChecker>(sp =>
+            new StoreTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
@@ -152,6 +155,20 @@ public static class IntegrationServiceCollectionExtensions
 
         public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
             => _inner.HasPlatformPermissionAsync(permission, ct);
+    }
+
+    // Tenant is the authority for tenant status; this adapter only gives the Store
+    // module its own port for the T-3 suspended-tenant rule (STR-SEC-009, ST-03).
+    // Fail closed: no provider wired, an unknown tenant, or a non-Active status all
+    // answer "not active" — the Store service treats that as store.tenant_suspended.
+    private sealed class StoreTenantStatusCheckerBridge : IStoreTenantStatusChecker
+    {
+        private readonly ITenantInfoProvider? _tenants;
+        public StoreTenantStatusCheckerBridge(ITenantInfoProvider? tenants) => _tenants = tenants;
+
+        public async Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default)
+            => _tenants is not null
+               && (await _tenants.GetByIdAsync(tenantId, ct))?.Status == TenantStatus.Active;
     }
 
     // Same bridge shape as SubscriptionPermissionCheckerBridge: Access's IPermissionChecker

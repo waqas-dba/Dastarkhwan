@@ -44,7 +44,8 @@ public sealed class StoreServiceTests : IDisposable
             accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
         }
         return new StoreService(_db, _tenant, accessor, _time,
-            withLookup ? new FakeTenantIdLookup(_knownTenants) : null, checker);
+            withLookup ? new FakeTenantIdLookup(_knownTenants) : null, checker,
+            null, new FakeStoreTenantStatusChecker());
     }
 
     private static FakeStorePermissionChecker AllowAll => new(allowAll: true);
@@ -58,9 +59,10 @@ public sealed class StoreServiceTests : IDisposable
         return result.Value!;
     }
 
-    private static UpdateStoreProfileRequest Profile(string name, string? phone = null, string? whatsApp = null) => new(
+    private static UpdateStoreProfileRequest Profile(string name, string? phone = null, string? whatsApp = null,
+        StoreBusinessType? businessType = null) => new(
         name, "Short description", "A longer description of the business", phone, whatsApp,
-        "hello@example.com", "https://example.com", "PKR", "en-PK", IsPublic: true);
+        "hello@example.com", "https://example.com", "PKR", "en-PK", IsPublic: true, BusinessType: businessType);
 
     [Fact]
     public async Task Create_store_derives_a_normalized_slug_and_starts_as_draft()
@@ -318,6 +320,9 @@ public sealed class StoreServiceTests : IDisposable
         var service = Service(AllowAll);
         var request = new ChangeStoreStatusRequest("operator note");
 
+        // The activation gate (STR-FR-001): the store declares its business type first.
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+
         // Draft cannot be suspended — it never traded.
         var invalid = await service.SuspendAsync(request);
         Assert.False(invalid.IsSuccess);
@@ -337,8 +342,55 @@ public sealed class StoreServiceTests : IDisposable
         var operations = await _db.AuditLogs.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId).Select(x => x.Operation).ToListAsync();
         Assert.Equal(
-            new[] { "store.activated", "store.closed", "store.created", "store.reactivated", "store.suspended" },
+            new[] { "store.activated", "store.closed", "store.created", "store.profile_updated", "store.reactivated", "store.suspended" },
             operations.Order());
+    }
+
+    [Fact]
+    public async Task Activation_is_blocked_until_the_business_type_is_set()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+
+        // STR-FR-001: a Draft may exist without a business type; an Active store may not.
+        var blocked = await service.ActivateAsync(new ChangeStoreStatusRequest("go live"));
+        Assert.False(blocked.IsSuccess);
+        Assert.Equal("store.validation", blocked.Failure!.Code);
+        Assert.Equal(400, blocked.Failure.HttpStatus);
+
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        var activated = await service.ActivateAsync(new ChangeStoreStatusRequest("go live"));
+        Assert.True(activated.IsSuccess);
+        Assert.Equal(StoreBusinessType.Restaurant, activated.Value!.BusinessType);
+    }
+
+    [Fact]
+    public async Task Profile_validation_enforces_the_currency_and_locale_allow_lists()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+
+        // STR-FR-032 (addendum A3): only the platform's supported sets are accepted.
+        var usd = await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Karachi Kitchen", null, null, null, null, null, null, "USD", "en-PK", true));
+        Assert.False(usd.IsSuccess);
+        Assert.Equal("store.validation", usd.Failure!.Code);
+
+        var french = await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Karachi Kitchen", null, null, null, null, null, null, "PKR", "fr-FR", true));
+        Assert.False(french.IsSuccess);
+        Assert.Equal("store.validation", french.Failure!.Code);
+
+        // Case-insensitive input is stored in its canonical supported form.
+        var urdu = await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Karachi Kitchen", null, null, null, null, null, null, "pkr", "UR-pk", true));
+        Assert.True(urdu.IsSuccess);
+        Assert.Equal("PKR", urdu.Value!.DefaultCurrency);
+        Assert.Equal("ur-PK", urdu.Value!.DefaultLocale);
     }
 
     [Fact]

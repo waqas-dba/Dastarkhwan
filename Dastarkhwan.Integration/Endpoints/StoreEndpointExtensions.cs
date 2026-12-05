@@ -46,6 +46,43 @@ public static class StoreEndpointExtensions
         group.MapGet("/audit", async (int? page, int? pageSize, IStoreService service, CancellationToken ct) =>
             Results.Ok(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
+
+        // Branch surface (ST-03, STR-API-002): same group, same discipline — reads
+        // require store.view, writes require store.manage plus the tenant.write
+        // rate limit, and the service layer re-checks both (fresh on writes).
+        group.MapPost("/branches", async (CreateBranchRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.CreateBranchAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapGet("/branches", async (int? page, int? pageSize, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ListBranchesAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapGet("/branches/{branchId:guid}", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetBranchAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapPut("/branches/{branchId:guid}", async (Guid branchId, UpdateBranchRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/branches/{branchId:guid}/address", async (Guid branchId, UpdateBranchAddressRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchAddressAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/branches/{branchId:guid}/location", async (Guid branchId, UpdateBranchLocationRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchLocationAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/set-main", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SetMainBranchAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/activate", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ActivateBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/suspend", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SuspendBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/reactivate", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ReactivateBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/close", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.CloseBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         return app;
     }
 

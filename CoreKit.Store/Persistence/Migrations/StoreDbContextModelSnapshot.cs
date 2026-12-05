@@ -309,9 +309,9 @@ namespace CoreKit.Store.Persistence.Migrations
                         {
                             t.HasCheckConstraint("CK_STO_Branches_CoordinatesPaired", "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" IS NOT NULL AND \"Longitude\" IS NOT NULL)");
 
-                            t.HasCheckConstraint("CK_STO_Branches_LatitudeRange", "\"Latitude\" IS NULL OR (\"Latitude\" >= -90 AND \"Latitude\" <= 90)");
+                            t.HasCheckConstraint("CK_STO_Branches_LatitudeRange", "\"Latitude\" IS NULL OR (CAST(\"Latitude\" AS NUMERIC) >= -90 AND CAST(\"Latitude\" AS NUMERIC) <= 90)");
 
-                            t.HasCheckConstraint("CK_STO_Branches_LongitudeRange", "\"Longitude\" IS NULL OR (\"Longitude\" >= -180 AND \"Longitude\" <= 180)");
+                            t.HasCheckConstraint("CK_STO_Branches_LongitudeRange", "\"Longitude\" IS NULL OR (CAST(\"Longitude\" AS NUMERIC) >= -180 AND CAST(\"Longitude\" AS NUMERIC) <= 180)");
                         });
                 });
 

@@ -15,9 +15,11 @@ namespace CoreKit.Store.Tests;
 /// (C) the serialized profile JSON contains exactly the allow-listed keys
 ///     and none of the forbidden names (ids, entitlement legs, lifecycle,
 ///     audit/actor, token material) (STR-API-002);
-/// (D) the alias set — filterless by design — is touched only by the two
-///     anchored files: the service (slug changes, inside the caller's tenant
-///     scope) and the resolver (the sanctioned slug-resolution path);
+/// (D) the alias set — filterless by design — is touched only by the
+///     anchored files: the DbContext (the DbSet declaration and the
+///     relationship configuration — the ST-06/ST-08 scans' convention), the
+///     service (slug changes, inside the caller's tenant scope) and the
+///     resolver (the sanctioned slug-resolution path);
 /// (E) Integration consumes IStorePublicProfile in exactly one place, the
 ///     storefront mapping (STR-SEC-017's grep-audit, brought forward);
 /// (F) the store.digital_menu literal lives only in the contracts constants
@@ -47,14 +49,21 @@ public sealed class StorePublicArchitectureTests
                            && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"));
 
     private static string[] PropertyNames(Type type)
-        => type.GetProperties().Select(p => p.Name).OrderBy(x => x).ToArray();
+        // Ordinal, not the culture-sensitive default comparer (the CI #171
+        // fix): the pin's expected lists are written in ordinal order, and a
+        // culture-aware sort makes the comparison depend on the runner's
+        // locale for no benefit.
+        => type.GetProperties().Select(p => p.Name).OrderBy(x => x, StringComparer.Ordinal).ToArray();
 
     [Fact]
     public void Public_dto_property_sets_are_exactly_the_allow_list()
     {
         Assert.Equal(new[]
         {
-            "BusinessType", "Branches", "CoverUrl", "DescriptionFull", "DescriptionShort",
+            // Ordinal order (the CI #171 fix): "Branches" sorts before
+            // "BusinessType" ('r' < 'u') under any comparer — the list as
+            // originally written had the pair swapped and could never match.
+            "Branches", "BusinessType", "CoverUrl", "DescriptionFull", "DescriptionShort",
             "DigitalMenuEnabled", "LogoUrl", "Name", "Phone", "Slug", "WebsiteUrl", "WhatsAppNumber"
         }, PropertyNames(typeof(StorePublicProfileDto)));
 
@@ -186,6 +195,12 @@ public sealed class StorePublicArchitectureTests
         var storeDir = Path.Combine(RepoRoot().FullName, "CoreKit.Store");
         var allowed = new HashSet<string>(StringComparer.Ordinal)
         {
+            // The DbContext belongs on the list by the ST-06/ST-08 convention
+            // (the CI #171 fix): it declares the DbSet and configures the
+            // relationship (HasMany(x => x.SlugAliases)) — it never queries
+            // the set. The original ST-09 list omitted it and flagged the
+            // declaration file itself as an offender.
+            Path.Combine("Persistence", "StoreDbContext.cs"),
             Path.Combine("Services", "StoreService.cs"),
             Path.Combine("Services", "StoreResolver.cs")
         };

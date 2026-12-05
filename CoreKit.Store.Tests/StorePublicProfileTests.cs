@@ -70,6 +70,56 @@ public sealed class StorePublicProfileTests : IDisposable
 
     private IStorePublicProfile Public() => new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
 
+    // Structural projection equality (the CI #171 fix): the public DTOs are
+    // records whose collection members (Branches, TodayIntervals) are
+    // IReadOnlyList<…>, and record equality compares those members by
+    // REFERENCE — the resolver materializes a fresh list on every call, so
+    // two projections of the same data could never be record-equal even
+    // though every projected value is identical. The claim these tests pin
+    // is indistinguishability of the projected VALUES, so they compare
+    // field by field, with the collections compared element-wise (xUnit's
+    // sequence equality — the interval records themselves carry only
+    // TimeOnly values and ARE value-equal).
+    private static void AssertAvailabilityEqual(StorePublicAvailabilityDto expected, StorePublicAvailabilityDto actual)
+    {
+        Assert.Equal(expected.IsOpen, actual.IsOpen);
+        Assert.Equal(expected.TodayIntervals, actual.TodayIntervals);
+        Assert.Equal(expected.NextOpeningUtc, actual.NextOpeningUtc);
+        Assert.Equal(expected.NextClosingUtc, actual.NextClosingUtc);
+    }
+
+    private static void AssertBranchEqual(StorePublicBranchDto expected, StorePublicBranchDto actual)
+    {
+        Assert.Equal(expected.Name, actual.Name);
+        Assert.Equal(expected.Code, actual.Code);
+        Assert.Equal(expected.IsMain, actual.IsMain);
+        Assert.Equal(expected.Address, actual.Address);
+        Assert.Equal(expected.Latitude, actual.Latitude);
+        Assert.Equal(expected.Longitude, actual.Longitude);
+        Assert.Equal(expected.Phone, actual.Phone);
+        Assert.Equal(expected.WhatsAppNumber, actual.WhatsAppNumber);
+        AssertAvailabilityEqual(expected.Availability, actual.Availability);
+        Assert.Equal(expected.Channels, actual.Channels);
+    }
+
+    private static void AssertProfileEqual(StorePublicProfileDto expected, StorePublicProfileDto actual)
+    {
+        Assert.Equal(expected.Slug, actual.Slug);
+        Assert.Equal(expected.Name, actual.Name);
+        Assert.Equal(expected.BusinessType, actual.BusinessType);
+        Assert.Equal(expected.DescriptionShort, actual.DescriptionShort);
+        Assert.Equal(expected.DescriptionFull, actual.DescriptionFull);
+        Assert.Equal(expected.LogoUrl, actual.LogoUrl);
+        Assert.Equal(expected.CoverUrl, actual.CoverUrl);
+        Assert.Equal(expected.Phone, actual.Phone);
+        Assert.Equal(expected.WhatsAppNumber, actual.WhatsAppNumber);
+        Assert.Equal(expected.WebsiteUrl, actual.WebsiteUrl);
+        Assert.Equal(expected.DigitalMenuEnabled, actual.DigitalMenuEnabled);
+        Assert.Equal(expected.Branches.Count, actual.Branches.Count);
+        for (var i = 0; i < expected.Branches.Count; i++)
+            AssertBranchEqual(expected.Branches[i], actual.Branches[i]);
+    }
+
     /// <summary>Creates a store for a fresh tenant (Draft, not yet public).</summary>
     private async Task<(Guid TenantId, string Slug)> SetupStoreAsync(bool publish = true, bool activate = true)
     {
@@ -585,7 +635,12 @@ public sealed class StorePublicProfileTests : IDisposable
 
     /// <summary>Counts EF commands issued while a delegate runs (the ST-08
     /// interceptor precedent), so the batched-load budget is a test, not a
-    /// comment.</summary>
+    /// comment. BOTH reader paths are overridden, exactly as in
+    /// StoreQrServiceTests: the resolver reads asynchronously, and EF routes
+    /// async reads through ReaderExecutingAsync alone — a sync-only override
+    /// counts zero forever (the CI #171 defect: the budget tests measured a
+    /// disconnected counter, and the branch-count-invariance test passed
+    /// vacuously at 0 == 0).</summary>
     private sealed class CountingInterceptor : DbCommandInterceptor
     {
         public int Commands;
@@ -593,7 +648,15 @@ public sealed class StorePublicProfileTests : IDisposable
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
         {
             Commands++;
-            return base.ReaderExecuting(command, eventData, result);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            Commands++;
+            return ValueTask.FromResult(result);
         }
     }
 
@@ -676,9 +739,11 @@ public sealed class StorePublicProfileTests : IDisposable
 
         var canonical = await Public().GetPublicProfileAsync("chain-c", Instant);
         Assert.NotNull(canonical);
-        // Record equality: an alias fetch is the canonical fetch, byte for byte.
-        Assert.Equal(canonical, await Public().GetPublicProfileAsync(slugA, Instant));
-        Assert.Equal(canonical, await Public().GetPublicProfileAsync("chain-b", Instant));
+        // Structural equality: an alias fetch is the canonical fetch, value
+        // for value (record equality cannot say this — the DTOs carry list
+        // members, which records compare by reference; see AssertProfileEqual).
+        AssertProfileEqual(canonical!, (await Public().GetPublicProfileAsync(slugA, Instant))!);
+        AssertProfileEqual(canonical!, (await Public().GetPublicProfileAsync("chain-b", Instant))!);
         Assert.Equal("chain-c", canonical!.Slug);
     }
 
@@ -755,7 +820,7 @@ public sealed class StorePublicProfileTests : IDisposable
         // The public shapes are identical: the downgrade is not visible
         // (D-051(g)) — the legs never travel, only the composed false.
         Assert.Equal(Assert.Single(b!.Branches).Channels, Assert.Single(a!.Branches).Channels);
-        Assert.Equal(Assert.Single(b.Branches).Availability, Assert.Single(a.Branches).Availability);
+        AssertAvailabilityEqual(Assert.Single(b.Branches).Availability, Assert.Single(a.Branches).Availability);
     }
 
     [Fact]
@@ -768,7 +833,8 @@ public sealed class StorePublicProfileTests : IDisposable
         var profile = await Public().GetPublicProfileAsync(slug, Instant);
         var page = await Public().GetPublicBranchAsync(slug, branch.Code, Instant);
 
-        Assert.Equal(Assert.Single(profile!.Branches), page);
+        Assert.NotNull(page);
+        AssertBranchEqual(Assert.Single(profile!.Branches), page!);
     }
 
     // ------------------------------------------------------- sentinel scan

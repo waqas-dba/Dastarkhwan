@@ -61,88 +61,68 @@ jobs:
       - name: Build
         run: dotnet build Dastarkhwan.slnx --no-restore
 
+      # Every suite writes a TRX and is followed by a minimum-count guard
+      # (.github/scripts/check-test-count.sh): a suite that silently discovers zero or
+      # far fewer tests must fail, never pass vacuously (QA-F6). Floors are set
+      # conservatively below the current executed counts.
+      #
       # COREKIT_REQUIRE_POSTGRES=1 makes the Postgres-backed tests fail loudly instead of
       # silently skipping when Postgres is unreachable (QA-03).
       - name: Run Identity tests
-        run: dotnet test CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj --no-build --verbosity normal
+        run: dotnet test CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=identity.trx" --results-directory TestResults
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Guard Identity test count (floor 150)
+        run: bash .github/scripts/check-test-count.sh TestResults/identity.trx 150
 
       - name: Run Access tests
-        run: dotnet test CoreKit.Access.Tests/CoreKit.Access.Tests.csproj --no-build --verbosity normal
+        run: dotnet test CoreKit.Access.Tests/CoreKit.Access.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=access.trx" --results-directory TestResults
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Guard Access test count (floor 230)
+        run: bash .github/scripts/check-test-count.sh TestResults/access.trx 230
 
       - name: Run Tenant tests
-        run: dotnet test CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj --no-build --verbosity normal
+        run: dotnet test CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=tenant.trx" --results-directory TestResults
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Guard Tenant test count (floor 290)
+        run: bash .github/scripts/check-test-count.sh TestResults/tenant.trx 290
 
       - name: Run Subscription tests
-        run: dotnet test CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj --no-build --verbosity normal
+        run: dotnet test CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=subscription.trx" --results-directory TestResults
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Guard Subscription test count (floor 28)
+        run: bash .github/scripts/check-test-count.sh TestResults/subscription.trx 28
+
+      - name: Run Store tests
+        run: dotnet test CoreKit.Store.Tests/CoreKit.Store.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=store.trx" --results-directory TestResults
+
+      - name: Guard Store test count (floor 20)
+        run: bash .github/scripts/check-test-count.sh TestResults/store.trx 20
 
       - name: Run Architecture tests
-        run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal
+        run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=architecture.trx" --results-directory TestResults
 
+      - name: Guard Architecture test count (floor 90)
+        run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 90
+
+      # The Integration suite is DI-composition tests over the real service registrations
+      # with in-memory fakes: it verifies the composed wiring, and touches no database,
+      # no HTTP and no migrations (QA-F1). It therefore gets no Postgres env. It used to
+      # run a second time in a separate "composed-smoke-test" job; that duplicate run is
+      # removed — this is its only run (D-035).
       - name: Run Integration tests
-        run: dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj --no-build --verbosity normal
-        env:
-          COREKIT_REQUIRE_POSTGRES: "1"
-          ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+        run: dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=integration.trx" --results-directory TestResults
 
-  composed-smoke-test:
-    runs-on: ubuntu-latest
-    needs: build-and-test
-
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          # Service containers cannot read the workflow-level env context, so these are
-          # literals; the password still matches the per-run value in the top-level env
-          # (github context is available here).
-          POSTGRES_USER: dastarkhwan
-          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
-          POSTGRES_DB: dastarkhwan_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      - name: Build solution
-        run: dotnet build Dastarkhwan.slnx
-
-      # The previous step filtered to "ComposedSmokeTest", a name no test carries, so the job
-      # ran zero tests and passed. The composed-system check is the full Integration suite
-      # against real Postgres — no filter (QA-05).
-      - name: Run composed smoke tests (full Integration suite)
-        run: |
-          export Identity__Jwt__SigningKey="$(openssl rand -base64 48)"
-          dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj \
-            --no-build \
-            --verbosity normal
-        env:
-          COREKIT_REQUIRE_POSTGRES: "1"
-          ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
-          Identity__Jwt__Issuer: https://localhost:5000
-          Identity__Jwt__Audience: dastarkhwan
-          Identity__Lockout__Threshold: 5
-          Identity__Lockout__DurationMinutes: 15
-          Access__CacheSeconds: 30
+      - name: Guard Integration test count (floor 14)
+        run: bash .github/scripts/check-test-count.sh TestResults/integration.trx 14

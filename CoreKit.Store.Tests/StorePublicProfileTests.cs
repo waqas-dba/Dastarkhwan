@@ -8,6 +8,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
@@ -18,7 +19,7 @@ namespace CoreKit.Store.Tests;
 /// existence oracle), alias resolution, branch inclusion (Active only),
 /// the availability/eligibility projections composed from ST-06/ST-07, the
 /// resolved public contacts, the store.digital_menu flag (D-051(c)), and
-/// the STR-NFR-001 query budget. SQLite in-memory per test, mirroring
+/// the STR-NFR-001 query budget. Same provider-selectable harness per test (TestDb, D-062), mirroring
 /// StoreQrServiceTests; the resolver is constructed per call so each read
 /// gets a fresh entitlement gate (request-scoped memoisation).
 ///
@@ -30,6 +31,7 @@ public sealed class StorePublicProfileTests : IDisposable
     private static readonly DateTime Instant = new(2026, 12, 5, 7, 0, 0, DateTimeKind.Utc);
 
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly DbContextOptions<StoreDbContext> _options;
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
@@ -43,12 +45,12 @@ public sealed class StorePublicProfileTests : IDisposable
     public StorePublicProfileTests()
     {
         _connection.Open();
-        _options = new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options;
+        _options = _testDb.Builder<StoreDbContext>(_connection).Options;
         _db = new StoreDbContext(_options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private IHttpContextAccessor Accessor()
     {
@@ -663,8 +665,7 @@ public sealed class StorePublicProfileTests : IDisposable
     private (IStorePublicProfile Profile, CountingInterceptor Counter) CountedProfile()
     {
         var interceptor = new CountingInterceptor();
-        var options = new DbContextOptionsBuilder<StoreDbContext>()
-            .UseSqlite(_connection).AddInterceptors(interceptor).Options;
+        var options = _testDb.Builder<StoreDbContext>(_connection).AddInterceptors(interceptor).Options;
         var countingDb = new StoreDbContext(options, _tenant);
         return (new StoreResolver(countingDb, _tenantStatus, new StoreEntitlementGate(_entitlements)), interceptor);
     }

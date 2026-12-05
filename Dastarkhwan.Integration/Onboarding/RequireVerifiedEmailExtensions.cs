@@ -1,5 +1,6 @@
 using CoreKit.Identity.Common;
 using CoreKit.Identity.Interfaces;
+using Dastarkhwan.Integration.Endpoints;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -19,19 +20,19 @@ public static class RequireVerifiedEmailExtensions
             var auth = context.HttpContext.RequestServices.GetRequiredService<IAuthService>();
             var current = await auth.GetCurrentUserAsync(context.HttpContext.RequestAborted);
 
+            // The canonical envelope (D-059, API-2): these are Identity's own
+            // errors (its codes and messages, its canonical titles for
+            // 401/403); only the envelope is now formed the canonical way,
+            // with type and traceId, like every other producer.
             if (current.IsFailure)
-                return Results.Problem(
-                    statusCode: StatusCodes.Status401Unauthorized,
-                    title: "Unauthorized",
-                    detail: IdentityErrors.NotAuthenticated.Message,
-                    extensions: new Dictionary<string, object?> { ["errorCode"] = IdentityErrors.NotAuthenticated.Code });
+                return CanonicalProblem.Create(
+                    "onboarding", IdentityErrors.NotAuthenticated.Code,
+                    IdentityErrors.NotAuthenticated.Message, StatusCodes.Status401Unauthorized);
 
             if (!current.Value.EmailConfirmed)
-                return Results.Problem(
-                    statusCode: StatusCodes.Status403Forbidden,
-                    title: "Forbidden",
-                    detail: IdentityEmailErrors.EmailNotConfirmed.Message,
-                    extensions: new Dictionary<string, object?> { ["errorCode"] = IdentityEmailErrors.EmailNotConfirmed.Code });
+                return CanonicalProblem.Create(
+                    "onboarding", IdentityEmailErrors.EmailNotConfirmed.Code,
+                    IdentityEmailErrors.EmailNotConfirmed.Message, StatusCodes.Status403Forbidden);
 
             return await next(context);
         });

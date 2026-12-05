@@ -20,7 +20,10 @@ public static class TenantResultExtensions
             statusCode: statusCode,
             title: title,
             type: $"urn:corekit:tenant:error:{error.Code}",
-            instance: "/",
+            // No instance (D-059, API-3): this extension used to hard-code
+            // the instance to the root path on every problem — a wrong
+            // value on every route but one. The canonical envelope omits
+            // instance, as Identity and Access do.
             extensions: new Dictionary<string, object?>
             {
                 ["errorCode"] = error.Code,

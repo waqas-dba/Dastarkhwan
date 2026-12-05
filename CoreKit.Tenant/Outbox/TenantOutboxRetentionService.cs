@@ -1,3 +1,4 @@
+using CoreKit.Access.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -21,17 +22,23 @@ public sealed class TenantOutboxRetentionService : BackgroundService
     private readonly TenantOutboxRetentionOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<TenantOutboxRetentionService> _logger;
+    private readonly IRlsSystemScope? _rls;
 
     public TenantOutboxRetentionService(
         IServiceScopeFactory scopes,
         IOptions<TenantOutboxRetentionOptions> options,
         TimeProvider time,
-        ILogger<TenantOutboxRetentionService> logger)
+        ILogger<TenantOutboxRetentionService> logger,
+        IRlsSystemScope? rls = null)
     {
         _scopes = scopes;
         _options = options.Value;
         _time = time;
         _logger = logger;
+        // RLS system scope (RLS plan §5): registered only when
+        // Access:Rls:Enabled is true; while the flag is off this stays null and
+        // the service constructs and runs identically.
+        _rls = rls;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -55,6 +62,8 @@ public sealed class TenantOutboxRetentionService : BackgroundService
 
     private async Task PurgeAsync(CancellationToken ct)
     {
+        // The purge spans tenants (TENANT_OutboxMessages) — system scope (RLS plan §5).
+        using var _ = _rls?.EnterSystem();
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<CoreKit.Tenant.Persistence.TenantDbContext>();
         var now = _time.GetUtcNow().UtcDateTime;

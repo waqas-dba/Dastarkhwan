@@ -92,6 +92,11 @@ public sealed class SubscriptionDbContext : DbContext
             e.HasAlternateKey(x => new { x.TenantId, x.Id }).HasName("AK_SUB_Subscriptions_Tenant_Id");
             e.HasIndex(x => x.TenantId).IsUnique().HasFilter("\"Status\" IN ('Pending','Trialing','Active','PastDue','Suspended')");
             e.HasIndex(x => new { x.Status, x.CurrentPeriodEndsAtUtc });
+            // The lifecycle sweep's PastDue legs (due + grace-ending reminders in
+            // SubscriptionLifecycleOperations.ProcessDueAsync) filter Status == PastDue
+            // and range-scan GraceEndsAtUtc; without this composite that branch scans
+            // the table every sweep (DBA-11).
+            e.HasIndex(x => new { x.Status, x.GraceEndsAtUtc });
             e.HasOne(x => x.PlanVersion).WithMany().HasForeignKey(x => new { x.PlanId, x.PlanVersionId })
                 .HasPrincipalKey(x => new { x.PlanId, x.Id }).OnDelete(DeleteBehavior.Restrict);
             e.HasMany(x => x.Overrides).WithOne(x => x.Subscription).HasForeignKey(x => x.SubscriptionId).OnDelete(DeleteBehavior.Cascade);
@@ -111,6 +116,10 @@ public sealed class SubscriptionDbContext : DbContext
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.Property(x => x.Subtotal).HasPrecision(18, 2); e.Property(x => x.Total).HasPrecision(18, 2); e.Property(x => x.Paid).HasPrecision(18, 2);
             e.HasIndex(x => x.Number).IsUnique(); e.HasIndex(x => x.OperationKey).IsUnique(); e.HasIndex(x => new { x.TenantId, x.IssuedAtUtc });
+            // The lifecycle sweep's overdue scan filters Status == Issued and
+            // range-scans DueAtUtc (SubscriptionLifecycleOperations.ProcessDueAsync);
+            // this composite is its index (DBA-11).
+            e.HasIndex(x => new { x.Status, x.DueAtUtc });
             e.HasAlternateKey(x => new { x.TenantId, x.Id }).HasName("AK_SUB_Invoices_Tenant_Id");
             e.HasOne<TenantSubscription>().WithMany().HasForeignKey(x => new { x.TenantId, x.SubscriptionId })
                 .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Restrict);
@@ -123,6 +132,20 @@ public sealed class SubscriptionDbContext : DbContext
         });
         b.Entity<ManualPayment>(e =>
         {
+            // MIGRATION-ONLY INDEX — deliberately absent from this model (DBA-5, D-055):
+            // migration 20261204120000_AddPaymentReferenceUniqueIndex creates the
+            // PostgreSQL partial unique index UX_SUB_ManualPayments_Method_Reference on
+            // (upper("Method"), upper("Reference")) WHERE "Status" <> 'Rejected' — the
+            // database arbiter that one real-world payment reference pays for exactly
+            // one invoice (D-031). It is an expression index with a predicate, which
+            // EF Core cannot model: a plain HasIndex here would make the snapshot claim
+            // a DIFFERENT (non-expression, non-partial) index and every future scaffold
+            // would fight the raw-SQL one. So the index lives only in that migration,
+            // is intentionally missing from the model and snapshot, and exists only on
+            // PostgreSQL (SQLite test databases approximate the race with the
+            // application-level check in SubmitPaymentAsync). The arrangement is pinned
+            // by PaymentReferenceIndexPinTests in CoreKit.Subscription.Tests; do not
+            // "fix" the apparent omission by adding a modelled index.
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("SUB_ManualPayments", t => t.HasCheckConstraint("CK_SUB_ManualPayments_Amount", "\"Amount\" > 0")); e.HasKey(x => x.Id); e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Method).HasMaxLength(40).IsRequired();

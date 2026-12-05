@@ -30,8 +30,8 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Store.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts" },
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
-            ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts" },
-            ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts" },
+            ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts" },
             ["Dastarkhwan.Integration"] = new[]
             {
@@ -61,11 +61,18 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" },
             ["CoreKit.Identity/CoreKit.Identity.csproj"] = new[] { "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj" },
-            ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = new[] { "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj" },
+            ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = new[]
+            {
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope.
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+            },
             ["CoreKit.Subscription/CoreKit.Subscription.csproj"] = new[]
             {
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
-                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope.
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
             },
             ["CoreKit.Store/CoreKit.Store.csproj"] = new[]
             {
@@ -96,6 +103,11 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                // D-067 (ARCH-8): Web references all five Contracts directly — the
+                // symmetric set; Subscription/Store Contracts no longer arrive
+                // only transitively through their implementation projects.
+                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
+                "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
             },
         };
 

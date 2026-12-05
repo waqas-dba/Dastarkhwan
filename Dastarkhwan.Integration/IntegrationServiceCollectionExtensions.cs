@@ -10,7 +10,6 @@ using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Outbox;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
-using CoreKit.Subscription.Services;
 using Microsoft.Extensions.Configuration;
 using Dastarkhwan.Integration.Authorization;
 using Dastarkhwan.Integration.Identity;
@@ -25,8 +24,14 @@ public static class IntegrationServiceCollectionExtensions
     public static IServiceCollection AddDastarkhwanIntegration(this IServiceCollection services, IConfiguration? configuration = null)
     {
         ArgumentNullException.ThrowIfNull(services);
-        if (configuration is not null) services.AddSubscription(configuration);
 
+        // Subscription is NOT registered here (D-058, ARCH-1): the module registers
+        // first-class from the Web composition root (AddSubscription in
+        // ServiceComposition.AddCoreKitModules), the same shape Store always had.
+        // Integration contributes only Subscription's permission-checker bridge
+        // below, its permission declarations and its endpoint mapping. The
+        // configuration parameter is retained for signature compatibility; this
+        // composition no longer consumes it.
         services.RemoveAll<IIdentityOutboxTransport>();
         services.AddScoped<IIdentityOutboxTransport, IdentityOutboxTransport>();
         services.Configure<IdentityOutboxOptions>(o => o.RequireConfiguredTransport = true);

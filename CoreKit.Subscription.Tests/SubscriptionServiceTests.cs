@@ -7,12 +7,14 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Subscription.Tests.Support;
 
 namespace CoreKit.Subscription.Tests;
 
 public sealed class SubscriptionServiceTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly SubscriptionDbContext _db;
     private readonly TestTenant _tenant = new();
     private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
@@ -25,7 +27,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _connection.Open();
         // The context gets the same TestTenant the service uses, so the tenant query filters
         // (D-030) follow the tenant each test sets — exactly as DI wires ICurrentTenant in the host.
-        _db = new SubscriptionDbContext(new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db = new SubscriptionDbContext(_testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
         var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
         accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
@@ -36,7 +38,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _entitlements = new SubscriptionEntitlementReader(_db, _time);
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     [Fact]
     public async Task Published_plan_versions_are_immutable_and_new_versions_preserve_history()
@@ -66,6 +68,50 @@ public sealed class SubscriptionServiceTests : IDisposable
         var versions = await _service.ListPlanVersionsAsync(planId);
         Assert.Equal(new[] { 2, 1 }, versions.Select(x => x.VersionNumber));
         Assert.All(versions, x => Assert.Equal(PlanStatus.Published, x.Status));
+    }
+
+    // D-058 (ARCH-3): GetCurrentPlanVersionAsync is the single source of the
+    // effective-version resolution rule that onboarding's trial auto-start used
+    // to re-derive by hand. The cases below are exactly the ones the duplicated
+    // copy distinguished: newest published version wins once effective; a
+    // future-dated newest version does NOT shadow the currently effective one
+    // (F-05); a plan that is no longer Published — and an unknown plan — have
+    // no current version.
+    [Fact]
+    public async Task Current_plan_version_is_the_newest_effective_published_version()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CURRENT", trialDays: 0);
+        Assert.True(plan.IsSuccess);
+        var planId = plan.Value!.Id;
+        var v1 = plan.Value.PublishedVersionId!.Value;
+
+        var current = await _service.GetCurrentPlanVersionAsync(planId);
+        Assert.NotNull(current);
+        Assert.Equal(v1, current!.Id);
+        Assert.Equal(1, current.VersionNumber);
+
+        // Publish v2 future-dated: v1 stays current until v2 takes effect.
+        var draft = await _service.CreateNextDraftAsync(planId);
+        Assert.True(draft.IsSuccess);
+        var future = await _service.PublishAsync(planId, new PublishPlanRequest(_time.Now.AddDays(7).UtcDateTime));
+        Assert.True(future.IsSuccess);
+        current = await _service.GetCurrentPlanVersionAsync(planId);
+        Assert.NotNull(current);
+        Assert.Equal(v1, current!.Id);
+
+        // At v2's effective moment, v2 becomes current.
+        _time.Now = _time.Now.AddDays(7);
+        current = await _service.GetCurrentPlanVersionAsync(planId);
+        Assert.NotNull(current);
+        Assert.Equal(2, current!.VersionNumber);
+        Assert.Equal(future.Value!.PublishedVersionId!.Value, current.Id);
+
+        // A deactivated plan has no current version; neither does an unknown id.
+        var deactivated = await _service.SetPlanStatusAsync(planId, PlanStatus.Inactive);
+        Assert.True(deactivated.IsSuccess);
+        Assert.Null(await _service.GetCurrentPlanVersionAsync(planId));
+        Assert.Null(await _service.GetCurrentPlanVersionAsync(Guid.NewGuid()));
     }
 
     [Fact]
@@ -429,6 +475,162 @@ public sealed class SubscriptionServiceTests : IDisposable
         var conflict = await _service.SubmitPaymentAsync(request with { Reference = "REF-B" });
         Assert.False(conflict.IsSuccess);
         Assert.Equal("subscription.idempotency_conflict", conflict.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Payment_idempotency_key_cannot_be_reused_with_a_different_method()
+    {
+        // BL-5 (D-066): the replay comparison covers Method — the same key, same
+        // invoice, same amount and same reference but a DIFFERENT method is a
+        // different payment, not a replay of the first submission.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("IDEMPOTENTMETHOD", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var request = new SubmitManualPaymentRequest(invoice.Id, "BankTransfer", "REF-M", _time.Now.UtcDateTime, 1000m, null, "method-key");
+        var first = await _service.SubmitPaymentAsync(request);
+        Assert.True(first.IsSuccess);
+
+        // An exact replay still returns the original payment.
+        var replay = await _service.SubmitPaymentAsync(request);
+        Assert.True(replay.IsSuccess);
+        Assert.Equal(first.Value!.Id, replay.Value!.Id);
+
+        var conflict = await _service.SubmitPaymentAsync(request with { Method = "JazzCash" });
+        Assert.False(conflict.IsSuccess);
+        Assert.Equal("subscription.idempotency_conflict", conflict.Failure!.Code);
+        Assert.Equal(409, conflict.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Renew_finds_the_renewable_row_behind_a_newer_suspended_row()
+    {
+        // BL-3 (D-066): RenewAsync used to resolve only the single latest row, so
+        // a Suspended latest row masked an older renewable one and the tenant got
+        // subscription.not_found. The resolution now takes the newest row in a
+        // state RenewAsync accepts.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("MASKEDRENEW", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "maskedrenew");
+        var older = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+
+        // The older row expires (its period has run out); a NEWER row exists but
+        // is Suspended — not a state RenewAsync accepts.
+        older.Status = SubscriptionStatus.Expired;
+        _db.Subscriptions.Add(new CoreKit.Subscription.Domain.TenantSubscription
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, PlanId = older.PlanId, PlanVersionId = older.PlanVersionId,
+            Status = SubscriptionStatus.Suspended, BillingCycle = older.BillingCycle,
+            AgreedPrice = older.AgreedPrice, Currency = older.Currency, PlanNameSnapshot = older.PlanNameSnapshot,
+            PlanVersionNumber = older.PlanVersionNumber, GracePeriodDays = older.GracePeriodDays,
+            StartsAtUtc = older.StartsAtUtc.AddDays(1), CurrentPeriodStartsAtUtc = older.StartsAtUtc.AddDays(1),
+            CurrentPeriodEndsAtUtc = older.CurrentPeriodEndsAtUtc!.Value.AddDays(1),
+            CreatedBy = _actor, ConcurrencyStamp = Guid.NewGuid()
+        });
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        _tenant.Id = tenantId;
+        _time.Now = _time.Now.AddDays(31); // past the older row's period end
+        var renewal = await _service.RenewAsync();
+        Assert.True(renewal.IsSuccess);
+        Assert.Equal(older.Id, renewal.Value!.SubscriptionId);
+    }
+
+    [Fact]
+    public async Task Renew_still_reports_not_found_when_no_row_is_renewable()
+    {
+        // BL-3 (D-066) companion: the widened resolution changes nothing when no
+        // row is in an accepted state — a tenant whose only row is Suspended
+        // still gets the same not_found as before the fix.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("ONLYMASKED", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "onlymasked");
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        row.Status = SubscriptionStatus.Suspended;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        _tenant.Id = tenantId;
+        var renewal = await _service.RenewAsync();
+        Assert.False(renewal.IsSuccess);
+        Assert.Equal("subscription.not_found", renewal.Failure!.Code);
+        Assert.Equal(404, renewal.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Platform_reactivate_refuses_an_expired_row_whose_period_has_ended()
+    {
+        // BL-6 (D-066): Expired + past period end must not land on plain Active —
+        // the sweep never assigns Active to an ended period, so the platform
+        // lever refuses with the transition error and the row stays Expired.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("EXPIREDREACT", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "expiredreact");
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        row.Status = SubscriptionStatus.Expired;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        _time.Now = _time.Now.AddDays(31); // the period has ended
+        var reactivated = await _service.ReactivateAsync(tenantId, new ChangeSubscriptionRequest("operator revival"));
+        Assert.False(reactivated.IsSuccess);
+        Assert.Equal("subscription.transition", reactivated.Failure!.Code);
+        Assert.Equal(409, reactivated.Failure.HttpStatus);
+        var after = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.Expired, after.Status);
+    }
+
+    [Fact]
+    public async Task Platform_suspend_and_reactivate_still_work_for_a_live_row()
+    {
+        // BL-6 (D-066) companion: the refusal is scoped to Expired-with-ended-
+        // period; the ordinary Suspended → Active reactivation is unchanged.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("LIVEREACT", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "livereact");
+
+        var suspended = await _service.SuspendAsync(tenantId, new ChangeSubscriptionRequest("operator hold"));
+        Assert.True(suspended.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Suspended, suspended.Value!.Status);
+        var reactivated = await _service.ReactivateAsync(tenantId, new ChangeSubscriptionRequest("operator release"));
+        Assert.True(reactivated.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Active, reactivated.Value!.Status);
+    }
+
+    [Fact]
+    public async Task Banked_grace_extension_extends_entitlement_past_the_period_end_until_it_is_spent()
+    {
+        // BL-4 (D-066): the entitlement reader's not-yet-swept window used to
+        // compute the grace end from the plan's grace days alone, ignoring a
+        // banked GraceExtensionDays — an extended Active tenant read Expired
+        // (and lost entitlement) for the length of the extension until the
+        // lifecycle sweep stamped GraceEndsAtUtc. Plan grace is 3 days; the
+        // platform banks 5 more while the row is Active.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("BANKEDGRACE", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "bankedgrace");
+        var extended = await _service.ExtendGracePeriodAsync(tenantId,
+            new ExtendGracePeriodRequest(5, "Owner asked for more time."));
+        Assert.True(extended.IsSuccess);
+        Assert.Equal(5, extended.Value!.GraceExtensionDays);
+
+        // Period end + 4 days: past the plan's 3 grace days, inside the
+        // extension — still entitled, and the derived status is PastDue.
+        _time.Now = _time.Now.AddDays(34);
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.Equal(SubscriptionStatus.PastDue, await _entitlements.GetStatusAsync(tenantId));
+
+        // Period end + 9 days: past grace + extension (3 + 5) — entitlement gone.
+        _time.Now = _time.Now.AddDays(5);
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.Equal(SubscriptionStatus.Expired, await _entitlements.GetStatusAsync(tenantId));
     }
 
     [Fact]

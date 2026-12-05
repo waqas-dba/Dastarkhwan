@@ -1,6 +1,7 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
 
@@ -334,6 +335,9 @@ public sealed partial class StoreService
                 StageBranchChildAudit(store!, branch, "table.deactivated", "table", fresh.Id, null);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                _logger?.LogInformation(
+                    "Table {TableId} of tenant {TenantId} deactivated; its live QR code was revoked with it: {QrRevoked}.",
+                    fresh.Id, tenantId, liveQr is not null);
                 fresh.Section = await LoadSectionAsync(fresh.SectionId, ct);
                 return StoreResult<BranchTableDto>.Success(ToTableDto(fresh, hasActiveQr: false));
             });
@@ -475,6 +479,10 @@ public sealed partial class StoreService
                     "table_qr", row.Id, null);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                // Operation + table id ONLY (D-060): the raw token and its hash are
+                // secrets for log purposes exactly as they are for the audit rows.
+                _logger?.LogInformation("Table QR {Operation} for table {TableId} of tenant {TenantId}.",
+                    rotated ? "rotated" : "issued", table.Id, tenantId);
                 return StoreResult<IssueBranchTableQrResult>.Success(new IssueBranchTableQrResult(ToQrDto(row), rawToken));
             });
         }
@@ -537,6 +545,7 @@ public sealed partial class StoreService
                 StageBranchChildAudit(store!, branch, "table.qr_revoked", "table_qr", live.Id, request?.Reason);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                _logger?.LogInformation("Table QR revoked for table {TableId} of tenant {TenantId}.", table.Id, tenantId);
                 return StoreResult<BranchTableQrDto>.Success(ToQrDto(live));
             });
         }

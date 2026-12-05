@@ -26,7 +26,21 @@ public sealed class OnboardingBusinessResult
     public int? StatusCode { get; init; }
 }
 
-/// <summary>Service for creating a tenant on behalf of a self-registering user.</summary>
+/// <summary>
+/// Service for creating a tenant on behalf of a self-registering user.
+///
+/// OWNERSHIP (D-058, ARCH-3): Integration owns the onboarding WORKFLOW — the
+/// cross-module orchestration that sequences Identity (who is calling),
+/// Tenant (create the business), Access (provision its roles) and
+/// Subscription (start its trial) for one signup. The business RULES the
+/// workflow applies live in their owning modules and are consumed only
+/// through those modules' contracts: tenant creation rules in Tenant, role
+/// provisioning in Access, and the plan effective-version resolution in
+/// Subscription (<see cref="IPlatformSubscriptionService.GetCurrentPlanVersionAsync"/>).
+/// This service must not re-implement another module's rule — before D-058 it
+/// carried a hand-rolled copy of Subscription's version-resolution rule, and
+/// the two copies could have drifted apart silently.
+/// </summary>
 public interface IOnboardingBusinessService
 {
     /// <summary>
@@ -38,6 +52,11 @@ public interface IOnboardingBusinessService
         string name, CancellationToken ct = default);
 }
 
+/// <summary>
+/// The onboarding workflow (see <see cref="IOnboardingBusinessService"/> for the
+/// ownership statement): pure orchestration across module contracts — no
+/// business rule of another module is implemented in this class.
+/// </summary>
 public sealed class OnboardingBusinessService : IOnboardingBusinessService
 {
     private readonly ITenantService _tenantService;
@@ -85,7 +104,7 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             {
                 IsSuccess = false,
                 Error = "Your account is inactive.",
-                ErrorCode = "account_inactive",
+                ErrorCode = "auth.account_inactive",
                 StatusCode = 403
             };
         }
@@ -181,29 +200,33 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         try
         {
             var plans = await subscriptions.ListPlansAsync(includePrivate: false, page: 1, pageSize: 100, ct);
-            foreach (var plan in plans.Items.Where(x => x.PublishedVersionId is not null)
+            foreach (var plan in plans.Items
                          .OrderByDescending(x => x.Recommended).ThenBy(x => x.DisplayOrder))
             {
-                // Assign from the plan's newest *effective* published version — the same rule
-                // the Subscription service applies (PublishedVersionAsync). PlanDto's
-                // PublishedVersionId is the newest published version even when it is
-                // future-dated; assigning that version is rejected and the trial silently
-                // never started (F-05).
-                var versions = await subscriptions.ListPlanVersionsAsync(plan.Id, ct);
-                var version = versions
-                    .Where(x => x.Status == PlanStatus.Published
-                        && x.EffectiveAtUtc is { } effective && effective <= DateTime.UtcNow)
-                    .OrderByDescending(x => x.VersionNumber).FirstOrDefault();
+                // Assign from the plan's CURRENT version, resolved by Subscription
+                // behind its contract (D-058) — the newest published, already-effective
+                // version. The rule lives only there: PlanDto's PublishedVersionId is
+                // the newest published version even when it is future-dated, and
+                // assigning that version is rejected, so the trial silently never
+                // started (F-05) when onboarding picked the version itself.
+                var version = await subscriptions.GetCurrentPlanVersionAsync(plan.Id, ct);
                 if (version is null) continue;
                 var assigned = await subscriptions.AssignAsync(new AssignSubscriptionRequest(
                     tenantId, version.Id, BillingCycle.Monthly,
                     Reason: "Free trial started automatically at signup."), ct);
                 if (assigned.IsSuccess) return (true, plan.Name);
                 if (assigned.Failure?.Code == "subscription.exists") return (true, null);
+                // BL-8 (D-058): a failed assignment falls through to the NEXT
+                // candidate plan instead of abandoning the trial — one
+                // misconfigured recommended plan must not silently deny the
+                // trial to every new signup. The loop only gives up when every
+                // candidate has failed (the return after the loop); business
+                // creation still succeeds either way, by the best-effort design
+                // recorded above.
                 _logger.LogWarning(
-                    "Trial auto-start failed for tenant {TenantId}: {Code} {Message}",
-                    tenantId, assigned.Failure?.Code, assigned.Failure?.Message);
-                return (false, null);
+                    "Trial auto-start failed for tenant {TenantId} on plan {PlanId}: {Code} {Message}",
+                    tenantId, plan.Id, assigned.Failure?.Code, assigned.Failure?.Message);
+                continue;
             }
             return (false, null);
         }

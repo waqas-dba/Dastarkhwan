@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Subscription.Tests.Support;
 
 namespace CoreKit.Subscription.Tests;
 
@@ -22,6 +23,7 @@ namespace CoreKit.Subscription.Tests;
 public sealed class SubscriptionAlertInboxTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly SubscriptionDbContext _db;
     private readonly TestTenant _tenant = new();
     private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
@@ -31,7 +33,7 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
     public SubscriptionAlertInboxTests()
     {
         _connection.Open();
-        _db = new SubscriptionDbContext(new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db = new SubscriptionDbContext(_testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
         var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
         accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
@@ -41,7 +43,7 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
             permissions: new FakeSubscriptionPermissionChecker(allowAll: true));
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     [Fact]
     public async Task Payment_due_inbox_row_persists_once_across_repeated_sweeps()

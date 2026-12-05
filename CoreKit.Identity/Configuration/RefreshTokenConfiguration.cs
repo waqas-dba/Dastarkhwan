@@ -33,5 +33,10 @@ public sealed class RefreshTokenConfiguration : IEntityTypeConfiguration<Refresh
 
         builder.HasIndex(x => x.UserId);
         builder.HasIndex(x => x.ExpiresAt); // for deleting old tokens
+        // Family-wide probes and revocations (reuse detection: HasActiveTokenInFamilyAsync,
+        // RevokeAllInFamilyAsync and the replay path in RefreshTokenRepository) filter on
+        // FamilyId alone; without this index every refresh/reuse event scans the token
+        // history (DBA-4).
+        builder.HasIndex(x => x.FamilyId);
     }
 }

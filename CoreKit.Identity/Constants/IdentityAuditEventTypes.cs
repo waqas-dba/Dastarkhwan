@@ -1,0 +1,41 @@
+namespace CoreKit.Identity.Constants;
+
+/// <summary>
+/// The closed vocabulary of persisted authentication events (SEC-4), in the same
+/// dotted style as Access's audit actions. Event types are constants, never free
+/// text, so forensic queries can rely on exact values.
+/// </summary>
+public static class IdentityAuditEventTypes
+{
+    /// <summary>A login completed and a session was issued.</summary>
+    public const string LoginSucceeded = "identity.login_succeeded";
+
+    /// <summary>
+    /// A login did not complete: bad credentials (including an identifier that
+    /// resolves to no account — then UserId is null), an inactive account, an
+    /// unconfirmed email where confirmation is required, or a concurrent
+    /// credential change that invalidated the attempt mid-flight.
+    /// </summary>
+    public const string LoginFailed = "identity.login_failed";
+
+    /// <summary>A login attempt was refused because the account was already locked.</summary>
+    public const string LoginLocked = "identity.login_locked";
+
+    /// <summary>A failed attempt established the account's lockout (the counter reached the threshold).</summary>
+    public const string LockoutTriggered = "identity.lockout_triggered";
+
+    /// <summary>
+    /// A password change was rejected: the current password did not match, or the
+    /// account changed concurrently so the guarded update matched no row.
+    /// </summary>
+    public const string CredentialChangeRejected = "identity.credential_change_rejected";
+
+    /// <summary>A password reset completed (the credential update committed).</summary>
+    public const string PasswordResetCompleted = "identity.password_reset_completed";
+
+    /// <summary>
+    /// A revoked refresh token was replayed outside the rotation grace window and
+    /// its whole token family was revoked — the theft signal of the auth system.
+    /// </summary>
+    public const string RefreshTokenReuseDetected = "identity.refresh_token_reuse_detected";
+}

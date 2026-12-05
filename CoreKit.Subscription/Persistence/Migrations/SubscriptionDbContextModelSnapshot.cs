@@ -341,6 +341,8 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.HasIndex("OperationKey")
                         .IsUnique();
 
+                    b.HasIndex("Status", "DueAtUtc");
+
                     b.HasIndex("TenantId", "IssuedAtUtc");
 
                     b.HasIndex("TenantId", "SubscriptionId");
@@ -728,6 +730,8 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.HasIndex("PlanId", "PlanVersionId");
 
                     b.HasIndex("Status", "CurrentPeriodEndsAtUtc");
+
+                    b.HasIndex("Status", "GraceEndsAtUtc");
 
                     b.ToTable("SUB_Subscriptions", "subscription");
                 });

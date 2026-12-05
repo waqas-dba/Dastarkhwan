@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Subscription.Tests.Support;
 
 namespace CoreKit.Subscription.Tests;
 
@@ -15,11 +16,12 @@ namespace CoreKit.Subscription.Tests;
 /// closed with no resolved tenant; deliberate platform/system paths still work through
 /// IgnoreQueryFilters; and the service-layer permission guard denies an actor who lacks the
 /// operation's permission (or when no checker is wired), while system composition proceeds.
-/// Same harness as SubscriptionServiceTests: Sqlite in-memory, TestTenant, TestTime.
+/// Same harness as SubscriptionServiceTests: provider-selectable TestDb (D-062), TestTenant, TestTime.
 /// </summary>
 public sealed class SubscriptionIsolationAndGuardTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly SubscriptionDbContext _db;
     private readonly TestTenant _tenant = new();
     private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
@@ -28,11 +30,11 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     public SubscriptionIsolationAndGuardTests()
     {
         _connection.Open();
-        _db = new SubscriptionDbContext(new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db = new SubscriptionDbContext(_testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     // A service over the shared context/tenant with a chosen checker. withActor mirrors a
     // request-driven call; the guard keys on the actor, so tests pick it deliberately.

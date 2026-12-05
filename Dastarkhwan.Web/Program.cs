@@ -7,6 +7,13 @@ using Dastarkhwan.Web.Configuration;
 // Order is load-bearing at every step — registrations, startup gates, middleware and
 // endpoint mapping all run in exactly the order written here.
 var builder = WebApplication.CreateBuilder(args);
+// API-6 (D-066): a global request-size ceiling for the whole host. No upload
+// endpoints exist today (subscription proof upload is a recorded owner
+// deferral that will set its own route limit when built), and the largest
+// legitimate JSON bodies are far below this — 1 MB is proportionate headroom,
+// not a constraint any real client can feel. The QR validation route keeps
+// its own tighter 4 KB bound.
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 1_048_576);
 builder.Configuration.AddEnvironmentVariableExpansion();
 
 var allowedOrigins = builder.AddWebPlatformServices();

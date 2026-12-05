@@ -13,6 +13,7 @@ public sealed class IdentityDbContext : DbContext
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
     public DbSet<EmailVerificationToken> EmailVerificationTokens => Set<EmailVerificationToken>();
     public DbSet<IdentityOutboxMessage> OutboxMessages => Set<IdentityOutboxMessage>();
+    public DbSet<IdentityAuditLog> IdentityAuditLogs => Set<IdentityAuditLog>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

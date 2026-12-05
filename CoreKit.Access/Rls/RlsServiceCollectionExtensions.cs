@@ -38,7 +38,7 @@ public sealed class RlsBuilder
         _enabled = enabled;
         _connection = new RlsConnectionInterceptor(context);
         _command = new RlsCommandInterceptor(context);
-        _transaction = new RlsTransactionInterceptor();
+        _transaction = new RlsTransactionInterceptor(context);
     }
 
     /// <summary>Attaches the RLS interceptors to a DbContext (requires EF Core 9+ ConfigureDbContext).</summary>
@@ -59,7 +59,14 @@ public static class RlsServiceCollectionExtensions
         var options = configuration.GetSection(RlsOptions.SectionName).Get<RlsOptions>() ?? new RlsOptions();
         var context = new RlsContext();
         if (options.Enabled)
+        {
             services.AddSingleton(context);
+            // Contracts-level seam for background services in modules that may
+            // only reference CoreKit.Access.Contracts (RLS plan §5). Registered
+            // only when enabled, exactly like the context itself, so optional
+            // IRlsSystemScope parameters stay null while the flag is off.
+            services.AddSingleton<CoreKit.Access.Contracts.IRlsSystemScope>(context);
+        }
         configure?.Invoke(new RlsBuilder(services, options.Enabled, context));
         return services;
     }

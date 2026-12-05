@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Npgsql;
 using Xunit;
+using CoreKit.Subscription.Tests.Support;
 
 namespace CoreKit.Subscription.Tests;
 
@@ -25,6 +26,7 @@ namespace CoreKit.Subscription.Tests;
 public sealed class SubscriptionCashRecordingRaceTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly SubscriptionDbContext _db;
     private readonly TestTenant _tenant = new();
     private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
@@ -36,7 +38,7 @@ public sealed class SubscriptionCashRecordingRaceTests : IDisposable
     {
         _connection.Open();
         _db = new SubscriptionDbContext(
-            new DbContextOptionsBuilder<SubscriptionDbContext>().UseSqlite(_connection)
+            _testDb.Builder<SubscriptionDbContext>(_connection)
                 .AddInterceptors(_saveFailure).Options, _tenant);
         _db.Database.EnsureCreated();
         var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
@@ -44,7 +46,7 @@ public sealed class SubscriptionCashRecordingRaceTests : IDisposable
         _service = new SubscriptionService(_db, _tenant, accessor, _time, permissions: new FakeSubscriptionPermissionChecker(allowAll: true));
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     [Fact]
     public async Task Wrapped_unique_violation_on_the_cash_path_maps_to_the_conflict_result()

@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
@@ -20,12 +21,13 @@ namespace CoreKit.Store.Tests;
 /// missing), the concurrency 409 mapping, and the audit discipline (one row per
 /// actual change, its reason recording each flip; none on a denial or a no-op).
 /// Eligibility composition is covered in StoreHoursServiceTests, beside the
-/// availability verdict it composes. SQLite in-memory per test, mirroring
+/// availability verdict it composes. Same provider-selectable harness per test (TestDb, D-062), mirroring
 /// StoreBranchServiceTests.
 /// </summary>
 public sealed class StoreChannelServiceTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly DbContextOptions<StoreDbContext> _options;
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
@@ -39,12 +41,12 @@ public sealed class StoreChannelServiceTests : IDisposable
     public StoreChannelServiceTests()
     {
         _connection.Open();
-        _options = new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options;
+        _options = _testDb.Builder<StoreDbContext>(_connection).Options;
         _db = new StoreDbContext(_options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private IHttpContextAccessor Accessor()
     {

@@ -1,3 +1,4 @@
+using CoreKit.Access.Rls;
 using Microsoft.Extensions.Hosting;
 
 namespace CoreKit.Access.Extensions;
@@ -7,15 +8,21 @@ internal sealed class PlatformAdministratorRoleSyncService : IHostedService
     private readonly IServiceProvider _root;
     private readonly IOptions<AccessOptions> _options;
     private readonly ILogger<PlatformAdministratorRoleSyncService> _logger;
+    private readonly RlsContext? _rls;
 
     public PlatformAdministratorRoleSyncService(
         IServiceProvider root,
         IOptions<AccessOptions> options,
-        ILogger<PlatformAdministratorRoleSyncService> logger)
+        ILogger<PlatformAdministratorRoleSyncService> logger,
+        RlsContext? rls = null)
     {
         _root = root;
         _options = options;
         _logger = logger;
+        // RLS system scope (RLS plan §5), the AccessCacheInvalidationRetentionService
+        // pattern: RlsContext is registered only when Access:Rls:Enabled is true,
+        // so while the flag is off this stays null and the service runs identically.
+        _rls = rls;
     }
 
     public async Task StartAsync(CancellationToken ct)
@@ -23,6 +30,8 @@ internal sealed class PlatformAdministratorRoleSyncService : IHostedService
         if (!_options.Value.SyncAdministratorRoleOnStartup)
             return;
 
+        // The sync writes platform-scope role rows — system scope (RLS plan §5).
+        using var _ = _rls?.EnterSystem();
         using var scope = _root.CreateScope();
         var bootstrap = scope.ServiceProvider.GetRequiredService<IAccessBootstrap>();
         try

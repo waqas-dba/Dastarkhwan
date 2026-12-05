@@ -49,7 +49,7 @@ public sealed class PlatformExceptionMiddleware
             return;
         }
 
-        var (statusCode, title, errorCode, detail, logLevel) = MapException(exception);
+        var (statusCode, errorCode, detail, logLevel) = MapException(exception);
 
         _logger.Log(logLevel, exception,
             "Request failed {ErrorCode} at {Path} (TraceId: {TraceId})",
@@ -63,12 +63,14 @@ public sealed class PlatformExceptionMiddleware
             return;
         }
 
+        // The canonical envelope (D-059, API-2): the factory derives the
+        // generic title from the status and emits no instance — this handler
+        // used to pass the request path as instance and speak its own
+        // snake_case codes; both divergences are gone (see ErrorCodes).
         var result = ProblemDetailsFactory.Create(
             errorCode: errorCode,
-            title: title,
             detail: detail,
             statusCode: statusCode,
-            instance: context.Request.Path.Value,
             traceId: traceId);
 
         await result.ExecuteAsync(context);
@@ -77,49 +79,49 @@ public sealed class PlatformExceptionMiddleware
     // Only exceptions that genuinely describe a client or state problem are mapped to 4xx. Anything else is a
     // server fault: a stray ArgumentException or InvalidOperationException is a bug and must not be reported as
     // a "bad request" (that hid DI, EF and concurrency failures before).
-    private static (int StatusCode, string Title, string ErrorCode, string Detail, LogLevel LogLevel) MapException(Exception exception)
+    private static (int StatusCode, string ErrorCode, string Detail, LogLevel LogLevel) MapException(Exception exception)
     {
         return exception switch
         {
             BadHttpRequestException =>
-                (StatusCodes.Status400BadRequest, "Bad request", ErrorCodes.InvalidRequest,
+                (StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed,
                     "The request body is malformed or invalid.", LogLevel.Warning),
             JsonException =>
-                (StatusCodes.Status400BadRequest, "Bad request", ErrorCodes.InvalidRequest,
+                (StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed,
                     "The request body is malformed or invalid.", LogLevel.Warning),
             TenantNotResolvedException =>
-                (StatusCodes.Status400BadRequest, "Tenant required", ErrorCodes.InvalidRequest,
+                (StatusCodes.Status400BadRequest, ErrorCodes.TenantRequired,
                     "This operation requires a tenant context.", LogLevel.Warning),
             TenantIsolationException =>
-                (StatusCodes.Status403Forbidden, "Forbidden", "forbidden",
+                (StatusCodes.Status403Forbidden, ErrorCodes.Forbidden,
                     "The operation is not permitted for this tenant.", LogLevel.Warning),
             KeyNotFoundException =>
-                (StatusCodes.Status404NotFound, "Not found", ErrorCodes.NotFound,
+                (StatusCodes.Status404NotFound, ErrorCodes.NotFound,
                     "The requested resource was not found.", LogLevel.Warning),
             UnauthorizedAccessException =>
-                (StatusCodes.Status401Unauthorized, "Unauthorized", ErrorCodes.Unauthorized,
+                (StatusCodes.Status401Unauthorized, ErrorCodes.NotAuthenticated,
                     "Authentication is required.", LogLevel.Warning),
             DbUpdateConcurrencyException =>
-                (StatusCodes.Status409Conflict, "Concurrency conflict", ErrorCodes.ConcurrencyFailure,
+                (StatusCodes.Status409Conflict, ErrorCodes.ConcurrencyFailure,
                     "The record was modified by another request. Please reload and try again.", LogLevel.Warning),
             DbUpdateException dbEx when IsConstraintViolation(dbEx) =>
-                (StatusCodes.Status409Conflict, "Conflict", ErrorCodes.Conflict,
+                (StatusCodes.Status409Conflict, ErrorCodes.Conflict,
                     "The request conflicts with an existing record or constraint.", LogLevel.Warning),
             DbUpdateException dbEx when IsTransient(dbEx.InnerException) =>
-                (StatusCodes.Status503ServiceUnavailable, "Service unavailable", ErrorCodes.DatabaseUnavailable,
+                (StatusCodes.Status503ServiceUnavailable, ErrorCodes.DatabaseUnavailable,
                     "The database is temporarily unavailable. Please retry.", LogLevel.Error),
             NpgsqlException npgEx when npgEx.IsTransient =>
-                (StatusCodes.Status503ServiceUnavailable, "Service unavailable", ErrorCodes.DatabaseUnavailable,
+                (StatusCodes.Status503ServiceUnavailable, ErrorCodes.DatabaseUnavailable,
                     "The database is temporarily unavailable. Please retry.", LogLevel.Error),
             DbUpdateException =>
-                (StatusCodes.Status500InternalServerError, "Database error", ErrorCodes.DatabaseUnavailable,
+                (StatusCodes.Status500InternalServerError, ErrorCodes.DatabaseUnavailable,
                     "A database operation failed.", LogLevel.Error),
             OperationCanceledException =>
                 // Not the client: a server-side timeout (HttpClient, command timeout, linked token).
-                (StatusCodes.Status504GatewayTimeout, "Timed out", ErrorCodes.RequestCancelled,
+                (StatusCodes.Status504GatewayTimeout, ErrorCodes.RequestCancelled,
                     "The operation timed out.", LogLevel.Warning),
             _ =>
-                (StatusCodes.Status500InternalServerError, "Internal server error", ErrorCodes.InternalError,
+                (StatusCodes.Status500InternalServerError, ErrorCodes.InternalError,
                     "An unexpected error occurred.", LogLevel.Error)
         };
     }

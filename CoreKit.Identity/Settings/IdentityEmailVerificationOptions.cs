@@ -6,10 +6,12 @@ public sealed class IdentityEmailVerificationOptions
 
     /// <summary>
     /// When true, a user whose email is not confirmed cannot sign in or refresh a session.
-    /// Off by default: turn it on for apps where people register themselves, leave it off
-    /// where an administrator creates the accounts.
+    /// On by default (SEC-6, D-067): the code default now matches the Production
+    /// posture, so a deployment that forgets the setting fails secure instead of
+    /// silently admitting unconfirmed accounts. Turn it off explicitly only where
+    /// an administrator creates the accounts.
     /// </summary>
-    public bool RequireConfirmedEmail { get; set; } = false;
+    public bool RequireConfirmedEmail { get; set; } = true;
 
     /// <summary>How long a verification token stays valid.</summary>
     public int TokenHours { get; set; } = 24;

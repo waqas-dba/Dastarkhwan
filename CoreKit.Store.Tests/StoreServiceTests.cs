@@ -6,20 +6,24 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
 /// <summary>
 /// ST-01 foundation coverage (D-048): one store per tenant, the profile/branding/slug
 /// surface, the validated lifecycle graph and the tenant-scoped audit list. Same harness
-/// shape as the Subscription suites: SQLite in-memory (EnsureCreated), a settable tenant,
-/// a fixed clock — advanced explicitly where an assertion depends on time ordering.
-/// SQLite cannot prove the PostgreSQL advisory lock; it proves the unique indexes and
-/// every sequential path, which is the standing platform caveat for race arbitration.
+/// shape as the Subscription suites: the provider-selectable TestDb harness (D-062) —
+/// SQLite in-memory by default, a per-test PostgreSQL scratch database when
+/// ConnectionStrings__Default is configured (EnsureCreated either way), a settable
+/// tenant, a fixed clock — advanced explicitly where an assertion depends on time
+/// ordering. On SQLite the advisory lock is skipped, so SQLite proves the unique indexes
+/// and every sequential path; the PostgreSQL mode is what executes the lock itself.
 /// </summary>
 public sealed class StoreServiceTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
     private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
@@ -29,11 +33,11 @@ public sealed class StoreServiceTests : IDisposable
     public StoreServiceTests()
     {
         _connection.Open();
-        _db = new StoreDbContext(new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db = new StoreDbContext(_testDb.Builder<StoreDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private StoreService Service(IStorePermissionChecker? checker, bool withActor = true, bool withLookup = true)
     {
@@ -364,6 +368,91 @@ public sealed class StoreServiceTests : IDisposable
         var activated = await service.ActivateAsync(new ChangeStoreStatusRequest("go live"));
         Assert.True(activated.IsSuccess);
         Assert.Equal(StoreBusinessType.Restaurant, activated.Value!.BusinessType);
+    }
+
+    [Fact]
+    public async Task Business_type_cannot_be_cleared_while_active_or_suspended_but_reactivation_stays_gated()
+    {
+        // BL-2 (D-066): the pre-fix bypass — set a type, activate, suspend, clear
+        // the type through the profile update, reactivate ungated — must fail at
+        // BOTH doors, so "Active ⇒ BusinessType set" holds however it is reached.
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+        var request = new ChangeStoreStatusRequest("operator note");
+
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        Assert.True((await service.ActivateAsync(request)).IsSuccess);
+
+        // Door 1 (profile): clearing the type while Active is refused, type intact.
+        var clearWhileActive = await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: null));
+        Assert.False(clearWhileActive.IsSuccess);
+        Assert.Equal("store.validation", clearWhileActive.Failure!.Code);
+        Assert.Equal(StoreBusinessType.Restaurant, (await service.GetCurrentStoreAsync()).Value!.BusinessType);
+
+        Assert.True((await service.SuspendAsync(request)).IsSuccess);
+
+        // Door 1 again, now Suspended: still refused.
+        var clearWhileSuspended = await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: null));
+        Assert.False(clearWhileSuspended.IsSuccess);
+        Assert.Equal("store.validation", clearWhileSuspended.Failure!.Code);
+        Assert.Equal(StoreBusinessType.Restaurant, (await service.GetCurrentStoreAsync()).Value!.BusinessType);
+
+        // Changing (not clearing) the type while Suspended is fine, and the
+        // reactivation gate passes with a type present.
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Cafe))).IsSuccess);
+        var reactivated = await service.ReactivateAsync(request);
+        Assert.True(reactivated.IsSuccess);
+        Assert.Equal(StoreStatus.Active, reactivated.Value!.Status);
+        Assert.Equal(StoreBusinessType.Cafe, reactivated.Value.BusinessType);
+    }
+
+    [Fact]
+    public async Task Reactivation_is_blocked_when_a_suspended_store_has_no_business_type()
+    {
+        // BL-2 (D-066), door 2 in isolation: a Suspended row whose type is missing
+        // (the state legacy data or a pre-fix clear could leave behind, staged
+        // here directly on the row) must not reactivate into Active-with-no-type;
+        // it gets the activation gate's own error.
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+        var request = new ChangeStoreStatusRequest("operator note");
+
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        Assert.True((await service.ActivateAsync(request)).IsSuccess);
+        Assert.True((await service.SuspendAsync(request)).IsSuccess);
+
+        var row = await _db.Stores.SingleAsync(x => x.TenantId == tenantId);
+        row.BusinessType = null;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        var blocked = await service.ReactivateAsync(request);
+        Assert.False(blocked.IsSuccess);
+        Assert.Equal("store.validation", blocked.Failure!.Code);
+        Assert.Equal(400, blocked.Failure.HttpStatus);
+        Assert.Equal(StoreStatus.Suspended, (await service.GetCurrentStoreAsync()).Value!.Status);
+    }
+
+    [Fact]
+    public async Task Business_type_can_still_be_cleared_on_a_draft_store()
+    {
+        // BL-2 (D-066): the profile-side invariant is scoped to Active/Suspended —
+        // a Draft may sit without a type (STR-FR-001), so clearing one there is
+        // not collateral damage of the fix.
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        var cleared = await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: null));
+        Assert.True(cleared.IsSuccess);
+        Assert.Null(cleared.Value!.BusinessType);
+        Assert.Equal(StoreStatus.Draft, cleared.Value.Status);
     }
 
     [Fact]

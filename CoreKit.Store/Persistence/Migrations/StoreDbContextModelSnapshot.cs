@@ -51,6 +51,8 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.ToTable("STO_BranchHours", "store", t =>
                         {
                             t.HasCheckConstraint("CK_STO_BranchHours_DayOfWeek", "\"DayOfWeek\" IN ('Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')");
+
+                            t.HasCheckConstraint("CK_STO_BranchHours_NonZeroLength", "\"OpenTime\" <> \"CloseTime\"");
                         });
                 });
 

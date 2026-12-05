@@ -85,18 +85,25 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             .OrderByDescending(x => x.StartsAtUtc).Select(x => new
             {
                 x.Status, x.StartsAtUtc, x.GraceEndsAtUtc, x.CurrentPeriodEndsAtUtc, x.TrialEndsAtUtc,
-                x.GracePeriodDays, x.CancelAtUtc
+                x.GracePeriodDays, x.GraceExtensionDays, x.CancelAtUtc
             }).FirstOrDefaultAsync(ct);
         if (row is null) return null;
         if (row.StartsAtUtc > now) return SubscriptionStatus.Pending;
         if (row.CancelAtUtc is { } cancelAt && cancelAt <= now) return SubscriptionStatus.Cancelled;
         if (row.Status == SubscriptionStatus.PastDue)
             return row.GraceEndsAtUtc > now ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
+        // BL-4 (D-066): the not-yet-swept window computes the grace end from the
+        // plan's grace days, so it must add the banked platform extension
+        // (D-041) exactly as the lifecycle does when it stamps GraceEndsAtUtc —
+        // otherwise an extended tenant reads Expired (and unentitled, see
+        // IsEntitled) for the length of the extension until the sweep runs.
+        // PastDue rows are NOT adjusted here: their stored GraceEndsAtUtc
+        // already includes the extension.
         if (row.Status == SubscriptionStatus.Trialing && row.TrialEndsAtUtc is { } trialEnd && trialEnd <= now)
-            return row.TrialEndsAtUtc!.Value.AddDays(row.GracePeriodDays) > now
+            return row.TrialEndsAtUtc!.Value.AddDays(row.GracePeriodDays + row.GraceExtensionDays) > now
                 ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
         if (row.Status == SubscriptionStatus.Active && row.CurrentPeriodEndsAtUtc is { } periodEnd && periodEnd <= now)
-            return row.CurrentPeriodEndsAtUtc!.Value.AddDays(row.GracePeriodDays) > now
+            return row.CurrentPeriodEndsAtUtc!.Value.AddDays(row.GracePeriodDays + row.GraceExtensionDays) > now
                 ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
         return row.Status;
     }
@@ -104,12 +111,19 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
     private static bool IsEntitled(TenantSubscription row, DateTime now)
     {
         if (row.StartsAtUtc > now || row.CancelAtUtc is { } cancelAt && cancelAt <= now) return false;
+        // BL-4 (D-066): for Active/Trialing rows the grace end is COMPUTED here
+        // (the row is not yet PastDue, so no stored GraceEndsAtUtc exists), and
+        // the computation includes the banked GraceExtensionDays (D-041) — the
+        // lifecycle adds the same total when it stamps GraceEndsAtUtc on
+        // entering PastDue, so the two readings agree across the sweep. The
+        // PastDue leg below reads the stored value, which already includes the
+        // extension; it is deliberately not extended again.
         return row.Status == SubscriptionStatus.Active && (row.CurrentPeriodEndsAtUtc > now
-                || row.CurrentPeriodEndsAtUtc is { } activeEnd && row.GracePeriodDays > 0
-                    && activeEnd.AddDays(row.GracePeriodDays) > now)
+                || row.CurrentPeriodEndsAtUtc is { } activeEnd && row.GracePeriodDays + row.GraceExtensionDays > 0
+                    && activeEnd.AddDays(row.GracePeriodDays + row.GraceExtensionDays) > now)
             || row.Status == SubscriptionStatus.Trialing && (row.TrialEndsAtUtc > now
-                || row.TrialEndsAtUtc is { } trialEnd && row.GracePeriodDays > 0
-                    && trialEnd.AddDays(row.GracePeriodDays) > now)
+                || row.TrialEndsAtUtc is { } trialEnd && row.GracePeriodDays + row.GraceExtensionDays > 0
+                    && trialEnd.AddDays(row.GracePeriodDays + row.GraceExtensionDays) > now)
             || row.Status == SubscriptionStatus.PastDue && row.GraceEndsAtUtc > now;
     }
 }

@@ -1,6 +1,7 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
 
@@ -113,8 +114,13 @@ public sealed partial class StoreService
         // configured limit that happens to be full (spec §D.11).
         var limit = await _entitlements.GetBranchLimitAsync(tenantId, ct);
         if (!limit.IsUnlimited && limit.Limit == 0)
+        {
+            _logger?.LogWarning(
+                "Branch creation denied for tenant {TenantId} (store {StoreId}): the plan grants no branches (store.max_branches resolved to zero).",
+                tenantId, store!.Id);
             return Fail<StoreBranchDto>("store.branches_not_entitled",
                 "The tenant's plan does not include branches (store.max_branches is not configured).", 403);
+        }
 
         var strategy = _db.Database.CreateExecutionStrategy();
         try
@@ -127,8 +133,13 @@ public sealed partial class StoreService
                 // The STR-FR-009 counting rule: every non-Closed branch counts.
                 var count = await _db.Branches.CountAsync(x => x.StoreId == store.Id && x.Status != StoreBranchStatus.Closed, ct);
                 if (!limit.IsUnlimited && count >= limit.Limit)
+                {
+                    _logger?.LogWarning(
+                        "Branch creation denied for tenant {TenantId} (store {StoreId}): branch limit reached ({CurrentCount} of {Limit}).",
+                        tenantId, store.Id, count, limit.Limit);
                     return Fail<StoreBranchDto>("store.branch_limit_reached",
                         $"The plan allows {limit.Limit} branch(es) and the store already has {count}; close a branch or upgrade the plan.", 409);
+                }
                 if (await _db.Branches.AnyAsync(x => x.StoreId == store.Id && x.Code == code, ct))
                     return Fail<StoreBranchDto>("store.branch_code_taken",
                         "That branch code is already in use within this store.", 409);
@@ -149,6 +160,8 @@ public sealed partial class StoreService
                 StageBranchAudit(store, row, "branch.created", null);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                _logger?.LogInformation("Branch {BranchId} created for store {StoreId} of tenant {TenantId}.",
+                    row.Id, store.Id, tenantId);
                 return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store));
             });
         }
@@ -307,6 +320,7 @@ public sealed partial class StoreService
                 await _db.Entry(row).ReloadAsync(ct);
                 if (row.Status == StoreBranchStatus.Closed)
                     return Fail<StoreBranchDto>("store.invalid_transition", "A Closed branch cannot be designated the main branch.", 409);
+                var mainChanged = false;
                 if (!row.IsMain)
                 {
                     var current = await _db.Branches.FirstOrDefaultAsync(
@@ -322,8 +336,12 @@ public sealed partial class StoreService
                     StageBranchAudit(store, row, "branch.main_changed",
                         $"Main branch changed from '{current?.Code ?? "none"}' to '{row.Code}'.");
                     await _db.SaveChangesAsync(ct);
+                    mainChanged = true;
                 }
                 await tx.CommitAsync(ct);
+                if (mainChanged)
+                    _logger?.LogInformation("Main branch of store {StoreId} (tenant {TenantId}) changed to branch {BranchId}.",
+                        store.Id, tenantId, row.Id);
                 return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store));
             });
         }
@@ -377,10 +395,13 @@ public sealed partial class StoreService
             if (!allowedFrom.Contains(row.Status))
                 return Fail<StoreBranchDto>("store.invalid_transition",
                     $"A {row.Status} branch cannot become {target}; the transition is not part of the branch lifecycle.", 409);
+            var fromStatus = row.Status;
             row.Status = target;
             Touch(row);
             StageBranchAudit(store!, row, operation, request?.Reason);
             if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+            _logger?.LogInformation("Branch {BranchId} of store {StoreId} (tenant {TenantId}) changed status from {FromStatus} to {ToStatus}.",
+                row.Id, store!.Id, tenantId, fromStatus, target);
             return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
         }
 
@@ -400,12 +421,15 @@ public sealed partial class StoreService
                     return Fail<StoreBranchDto>("store.invalid_transition",
                         $"Designate another main branch before {(target == StoreBranchStatus.Closed ? "closing" : "suspending")} the current main branch.", 409);
 
+                var fromStatus = row.Status;
                 row.Status = target;
                 if (target == StoreBranchStatus.Closed) row.IsMain = false;
                 Touch(row);
                 StageBranchAudit(store, row, operation, request?.Reason);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                _logger?.LogInformation("Branch {BranchId} of store {StoreId} (tenant {TenantId}) changed status from {FromStatus} to {ToStatus}.",
+                    row.Id, store.Id, tenantId, fromStatus, target);
                 return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store));
             });
         }

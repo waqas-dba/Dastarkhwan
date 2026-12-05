@@ -16,19 +16,24 @@ public sealed class SessionIssuer : ISessionIssuer
     private readonly TimeProvider _time;
     private readonly IEnumerable<ITokenClaimsContributor> _claimsContributors;
     private readonly JwtOptions _jwt;
+    private readonly IIdentityAuditRecorder _audit;
 
     public SessionIssuer(
         ITokenService tokens,
         IRefreshTokenRepository refreshTokenRepository,
         TimeProvider time,
         IEnumerable<ITokenClaimsContributor> claimsContributors,
-        IOptions<JwtOptions> jwt)
+        IOptions<JwtOptions> jwt,
+        IIdentityAuditRecorder? audit = null)
     {
         _tokens = tokens;
         _refreshTokenRepository = refreshTokenRepository;
         _time = time;
         _claimsContributors = claimsContributors;
         _jwt = jwt.Value;
+        // Optional for hand-built instances; production composition registers the
+        // real recorder. It never throws (D-064).
+        _audit = audit ?? NoOpIdentityAuditRecorder.Instance;
     }
 
     public Task<IdentityResult<LoginResponse>> IssueForLoginAsync(
@@ -129,7 +134,17 @@ public sealed class SessionIssuer : ISessionIssuer
 
         if (issuance != GuardedIssuanceResult.Issued)
         {
-            if (rotation is RotationResult.ReplayDetected or RotationResult.ConcurrentRotation)
+            if (rotation is RotationResult.ReplayDetected)
+            {
+                // The repository has already committed the family revocation inside
+                // its transaction; this forensic row is written after the fact in
+                // the recorder's own unit of work (best-effort, D-064). The benign
+                // ConcurrentRotation race is NOT recorded — it is not reuse.
+                await _audit.RecordAsync(
+                    IdentityAuditEventTypes.RefreshTokenReuseDetected, user.Id, null, ct);
+                return IdentityErrors.InvalidRefreshToken;
+            }
+            if (rotation is RotationResult.ConcurrentRotation)
                 return IdentityErrors.InvalidRefreshToken;
             return failure;
         }

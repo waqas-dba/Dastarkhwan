@@ -154,7 +154,11 @@ public static class StoreEndpointExtensions
     /// <summary>The rate-limit policy every anonymous Store route carries
     /// (STR-SEC-011): IP-partitioned, with a stricter partition for token
     /// validation. ST-09's storefront routes attach this same policy — the name,
-    /// registration and partition scheme are settled here and must not be redone.</summary>
+    /// registration and partition scheme are settled here and must not be redone.
+    /// It is also the ONE shared public policy for anonymous non-Store routes:
+    /// the anonymous subscription catalogue (GET /subscription/plans) attaches
+    /// it too (API-1, Deep Independent Review 2026-12-05; D-056) rather than
+    /// growing a second, divergent public limiter.</summary>
     public const string StorePublicPolicy = "store.public";
 
     /// <summary>
@@ -175,6 +179,13 @@ public static class StoreEndpointExtensions
     {
         app.MapPost("/qr/table/validate", async (HttpContext http, ITableContextResolver resolver, CancellationToken ct) =>
         {
+            // SEC-7 (Deep Independent Review 2026-12-05): the same no-store
+            // posture the /s routes carry (STR-NFR-004), set FIRST so it
+            // rides every return path below — success and the one identical
+            // failure alike. The resolver's design is "nothing is cached"; a
+            // cached validation answer would keep honouring a rotated or
+            // revoked token from an intermediary's cache.
+            NoStore(http);
             // The body is read and parsed BY HAND, defensively (independent
             // review, ST-08 P2-1): framework model binding would answer a
             // malformed or wrong-typed body with its own 400 shape before the
@@ -276,20 +287,14 @@ public static class StoreEndpointExtensions
 
     /// <summary>The one generic storefront failure: identical status, code,
     /// message and body shape for every non-visible state (STR-FR-027).</summary>
-    private static IResult StorefrontNotFound() => Results.Problem(
-        statusCode: StatusCodes.Status404NotFound,
-        title: "store.not_found",
-        detail: "The store was not found.",
-        extensions: new Dictionary<string, object?> { ["code"] = "store.not_found" });
+    private static IResult StorefrontNotFound() => CanonicalProblem.Create(
+        "store", "store.not_found", "The store was not found.", StatusCodes.Status404NotFound);
 
     /// <summary>The one generic validation failure: identical status, code,
     /// message and body shape for every rejection reason (unknown, revoked,
     /// rotated, inactive, suspended, unentitled — and malformed input).</summary>
-    private static IResult QrInvalid() => Results.Problem(
-        statusCode: StatusCodes.Status404NotFound,
-        title: "store.qr_invalid",
-        detail: "The table QR code is not valid.",
-        extensions: new Dictionary<string, object?> { ["code"] = "store.qr_invalid" });
+    private static IResult QrInvalid() => CanonicalProblem.Create(
+        "store", "store.qr_invalid", "The table QR code is not valid.", StatusCodes.Status404NotFound);
 
     /// <summary>Registers the "store.public" policy beside the host's other
     /// rate-limit policies (the AddTenantRateLimiting precedent).</summary>
@@ -323,11 +328,8 @@ public static class StoreEndpointExtensions
     }
 
     private static IResult ToHttp<T>(StoreResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : Results.Problem(
-            statusCode: result.Failure!.HttpStatus,
-            title: result.Failure.Code,
-            detail: result.Failure.Message,
-            extensions: new Dictionary<string, object?> { ["code"] = result.Failure.Code });
+        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
+            "store", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
 }
 
 /// <summary>The validate request body SHAPE: the token, and nothing else — the

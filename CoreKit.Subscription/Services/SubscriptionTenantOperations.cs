@@ -174,6 +174,21 @@ public sealed partial class SubscriptionService
             ? row.Status is SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Trialing
             : row.Status is SubscriptionStatus.Suspended or SubscriptionStatus.Expired;
         if (!allowed) return Fail<SubscriptionSummaryDto>("subscription.transition", "Invalid subscription status transition.", 409);
+        // BL-6 (D-066): reactivating an Expired row whose period already ended
+        // must not land on plain Active — the stored status would claim a live
+        // subscription until the next sweep, and Active is a state the sweep
+        // itself never assigns to an ended period (it renews into PastDue or
+        // expires). The sweep-consistent alternatives were landing on PastDue —
+        // which would require fabricating a GraceEndsAtUtc the row does not
+        // have — or refusing; refusing with the transition error is the smaller
+        // consistent change. The sanctioned revivals stay untouched: the D-041
+        // grace extension revives an Expired row into PastDue, and the tenant's
+        // RenewAsync accepts an Expired row and issues its renewal invoice. An
+        // Expired row whose period has NOT ended (the zero-grace renewal case)
+        // keeps the existing behaviour.
+        if (status == SubscriptionStatus.Active && row.Status == SubscriptionStatus.Expired
+            && row.CurrentPeriodEndsAtUtc is { } periodEnd && periodEnd <= UtcNow)
+            return Fail<SubscriptionSummaryDto>("subscription.transition", "An expired subscription whose period has ended cannot be reactivated directly; extend its grace period or let the tenant renew it.", 409);
         row.Status = status; row.GraceEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(tenantId, status == SubscriptionStatus.Suspended ? "subscription.suspended" : "subscription.reactivated", "subscription", row.Id, reason, ct);
         await _db.SaveChangesAsync(ct);
@@ -270,10 +285,18 @@ public sealed partial class SubscriptionService
     {
         if (await GuardTenantAsync<InvoiceDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<InvoiceDto>("tenant.required", "A resolved tenant is required.", 400);
+        // BL-3 (D-066): resolve the newest row RenewAsync can actually act on, not
+        // simply the newest row — a Suspended (or Cancelled) latest row used to
+        // mask an older renewable row and answer not_found for a tenant who did
+        // have something renewable. The accepted set is exactly the one the
+        // status check below this query used to apply to the single latest row;
+        // when NO row is in it, the answer is the same not_found as before.
         var subscription = await _db.Subscriptions.OrderByDescending(x => x.StartsAtUtc)
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
-        if (subscription is null || subscription.Status is not (SubscriptionStatus.Pending or SubscriptionStatus.Trialing
-            or SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Expired))
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId
+                && (x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Trialing
+                    || x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.PastDue
+                    || x.Status == SubscriptionStatus.Expired), ct);
+        if (subscription is null)
             return Fail<InvoiceDto>("subscription.not_found", "No renewable subscription was found.", 404);
         var openInvoice = await _db.Invoices.Include(x => x.Lines).Where(x => x.TenantId == tenantId
                 && x.SubscriptionId == subscription.Id && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue))
@@ -320,7 +343,22 @@ public sealed partial class SubscriptionService
         var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
         var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct);
         await AddAuditAsync(tenantId, "subscription.renewal_requested", "invoice", invoice.Id, null, ct);
-        await _db.SaveChangesAsync(ct);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // API-5 (D-066): a concurrent renewal (the lifecycle sweep or a second
+            // RenewAsync) won the OperationKey unique index between the pre-insert
+            // lookup in CreateInvoiceAsync and this save — the same race the
+            // payment-submission path already arbitrates. The winning invoice IS
+            // this request's result (same operation key, same terms by
+            // construction), so re-read and return it as the replay instead of
+            // surfacing the platform's generic concurrency 409.
+            _db.ChangeTracker.Clear();
+            var winner = await _db.Invoices.IgnoreQueryFilters().Include(x => x.Lines)
+                .FirstOrDefaultAsync(x => x.OperationKey == key, ct);
+            if (winner is null) throw;
+            return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(winner));
+        }
         return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(invoice));
     }
 
@@ -515,11 +553,15 @@ public sealed partial class SubscriptionService
 
     private async Task CreateInitialInvoiceAsync(TenantSubscription row, CancellationToken ct)
     {
-        var start = row.Status == SubscriptionStatus.Trialing ? row.TrialEndsAtUtc!.Value : row.StartsAtUtc;
-        var end = AddCycle(start, row.BillingCycle);
-        var purpose = row.Status == SubscriptionStatus.Trialing ? "TrialConversion" : "Initial";
+        // BL-9 (D-066): both callers (AssignAsync, RequestPlanAsync) invoke this
+        // only for Pending or Active rows — NewSubscription makes a trialing row
+        // Trialing, and neither call site's guard admits that status — so the
+        // former Trialing/"TrialConversion" branch here was unreachable and has
+        // been removed. Trial-period invoicing belongs to the lifecycle sweep's
+        // renewal path, which prices the first paid period when the trial ends.
+        var end = AddCycle(row.StartsAtUtc, row.BillingCycle);
         var operation = $"initial:{row.Id:N}";
-        await CreateInvoiceAsync(row, purpose, operation, start, end, row.AgreedPrice, ct);
+        await CreateInvoiceAsync(row, "Initial", operation, row.StartsAtUtc, end, row.AgreedPrice, ct);
         if (row.AgreedPrice == 0m) row.Status = SubscriptionStatus.Active;
     }
 

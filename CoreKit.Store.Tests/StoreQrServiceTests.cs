@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
@@ -20,13 +21,14 @@ namespace CoreKit.Store.Tests;
 /// table-context resolution through ITableContextResolver — where EVERY
 /// rejection reason must answer the same null, so no validity oracle exists.
 /// The aggregate pin at the end runs every failure reason and asserts the
-/// outcomes are indistinguishable. SQLite in-memory per test, mirroring
+/// outcomes are indistinguishable. Same provider-selectable harness per test (TestDb, D-062), mirroring
 /// StoreChannelServiceTests; the resolver is constructed per call so each
 /// resolution gets a fresh entitlement gate (request-scoped memoisation).
 /// </summary>
 public sealed class StoreQrServiceTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly DbContextOptions<StoreDbContext> _options;
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
@@ -40,12 +42,12 @@ public sealed class StoreQrServiceTests : IDisposable
     public StoreQrServiceTests()
     {
         _connection.Open();
-        _options = new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options;
+        _options = _testDb.Builder<StoreDbContext>(_connection).Options;
         _db = new StoreDbContext(_options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private IHttpContextAccessor Accessor()
     {
@@ -383,8 +385,7 @@ public sealed class StoreQrServiceTests : IDisposable
         var raw = await IssueAsync(branch.Id, table.Id);
 
         var interceptor = new CountingInterceptor();
-        var interceptedOptions = new DbContextOptionsBuilder<StoreDbContext>()
-            .UseSqlite(_connection).AddInterceptors(interceptor).Options;
+        var interceptedOptions = _testDb.Builder<StoreDbContext>(_connection).AddInterceptors(interceptor).Options;
         using var interceptedDb = new StoreDbContext(interceptedOptions, _tenant);
         ITableContextResolver resolver = new StoreResolver(
             interceptedDb, _tenantStatus, new StoreEntitlementGate(_entitlements));

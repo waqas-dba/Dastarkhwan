@@ -115,12 +115,14 @@ internal sealed class TestEnv : IDisposable
             UserRepository, Db, Authorizer, AdministratorGuard, Hasher, CurrentUser, Time, UserDeletionGuard, EventPublisher);
 
         var emailOptions = Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = false });
+        AuditRecorder = new IdentityAuditRecorder(Db, Time, NullLogger<IdentityAuditRecorder>.Instance);
         AuthService = new AuthService(
             UserRepository, RefreshTokenRepository, Hasher,
             new FakeTokenService(), new FakeSessionIssuer(),
             CurrentUser, emailOptions, LockoutOptions, Time,
             riskGate,
-            NullLogger<AuthService>.Instance);
+            NullLogger<AuthService>.Instance,
+            audit: AuditRecorder);
     }
 
     public IdentityDbContext Db { get; }
@@ -148,6 +150,10 @@ internal sealed class TestEnv : IDisposable
     public IUserService UserService { get; }
 
     public IAuthService AuthService { get; }
+
+    /// <summary>The real SEC-4 audit recorder over the environment's context, so
+    /// login/change tests exercise the persisted trail, not a stub.</summary>
+    public IIdentityAuditRecorder AuditRecorder { get; }
 
     public Guid OwnerUserId { get; }
 

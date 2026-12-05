@@ -1,5 +1,6 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Persistence;
+using CoreKit.Access.Rls;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Normalization;
 using CoreKit.Identity.Persistence;
@@ -97,6 +98,11 @@ public static class StartupComposition
         var seedOptions = app.Configuration.GetSection("Identity:Seed").Get<IdentitySeedOptions>();
         if (seedOptions is { Enabled: true } && !string.IsNullOrWhiteSpace(seedOptions.AdminEmail))
         {
+            // RLS system scope (RLS plan §5): bootstrap writes platform-scope
+            // Access rows. RlsContext is registered only when Access:Rls:Enabled
+            // is true, so GetService returns null while the flag is off and this
+            // path runs identically.
+            using var _ = app.Services.GetService<RlsContext>()?.EnterSystem();
             using var scope = app.Services.CreateScope();
             var bootstrap = scope.ServiceProvider.GetRequiredService<IAccessBootstrap>();
             if (await bootstrap.IsInitialPlatformAdminBootstrapAvailableAsync())

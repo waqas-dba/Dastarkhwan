@@ -63,6 +63,37 @@ namespace CoreKit.Identity.Migrations
                     b.ToTable("Identity_EmailVerificationTokens", "identity");
                 });
 
+            modelBuilder.Entity("CoreKit.Identity.Entities.IdentityAuditLog", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AttemptedIdentifier")
+                        .HasMaxLength(320)
+                        .HasColumnType("character varying(320)");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("EventType")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid?>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreatedAtUtc")
+                        .HasDatabaseName("IX_Identity_AuditLogs_CreatedAtUtc");
+
+                    b.HasIndex("UserId", "CreatedAtUtc")
+                        .HasDatabaseName("IX_Identity_AuditLogs_UserId_CreatedAtUtc");
+
+                    b.ToTable("Identity_AuditLogs", "identity");
+                });
+
             modelBuilder.Entity("CoreKit.Identity.Entities.IdentityOutboxMessage", b =>
                 {
                     b.Property<Guid>("EventId")
@@ -166,6 +197,8 @@ namespace CoreKit.Identity.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("FamilyId");
 
                     b.HasIndex("TokenHash")
                         .IsUnique()

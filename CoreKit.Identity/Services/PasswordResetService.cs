@@ -1,4 +1,5 @@
 using CoreKit.Identity.Common;
+using CoreKit.Identity.Constants;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
 using CoreKit.Identity.Normalization;
@@ -24,6 +25,7 @@ public sealed class PasswordResetService : IPasswordResetService
     private readonly IdentityPasswordResetOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<PasswordResetService> _logger;
+    private readonly IIdentityAuditRecorder _audit;
 
     public PasswordResetService(
         IUserRepository users,
@@ -34,7 +36,8 @@ public sealed class PasswordResetService : IPasswordResetService
         IMemoryCache cache,
         IOptions<IdentityPasswordResetOptions> options,
         TimeProvider time,
-        ILogger<PasswordResetService> logger)
+        ILogger<PasswordResetService> logger,
+        IIdentityAuditRecorder? audit = null)
     {
         _users = users;
         _lockouts = lockouts;
@@ -45,6 +48,9 @@ public sealed class PasswordResetService : IPasswordResetService
         _options = options.Value;
         _time = time;
         _logger = logger;
+        // Optional for hand-built instances; production composition registers the
+        // real recorder. It never throws (D-064).
+        _audit = audit ?? NoOpIdentityAuditRecorder.Instance;
     }
 
     public async Task<Common.IdentityResult> RequestAsync(ForgotPasswordRequest request, CancellationToken ct = default)
@@ -135,6 +141,11 @@ public sealed class PasswordResetService : IPasswordResetService
         }
 
         _logger.LogInformation("Password reset completed for user {UserId}.", user.Id);
+        // Recorded after the credential transaction has committed, in the
+        // recorder's own unit of work: the reset's ExecuteUpdate transaction has
+        // no SaveChanges to stage into, and an in-transaction audit failure must
+        // never roll back a completed reset (D-064).
+        await _audit.RecordAsync(IdentityAuditEventTypes.PasswordResetCompleted, user.Id, null, ct);
         return Common.IdentityResult.Success();
     }
 

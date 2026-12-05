@@ -286,6 +286,60 @@ public sealed class BranchHoursEvaluatorTests
     }
 
     [Fact]
+    public void A_spring_forward_gap_opening_boundary_invalidates_the_interval_instead_of_throwing()
+    {
+        // BL-7 (D-066): America/New_York springs forward on Sunday 2027-03-14 —
+        // 02:00 EST jumps to 03:00 EDT, so a 02:30 opening names a local time
+        // that never occurs. ConvertTimeToUtc used to throw on it, violating the
+        // evaluator's no-throw contract; the interval is now invalid for that
+        // day only, and the SAME interval opens normally the following Sunday.
+        var hours = new BranchHoursDto("America/New_York",
+            new[] { Day(DayOfWeek.Sunday, Iv(2, 30, 5, 0)) }, Array.Empty<BranchSpecialDateHoursDto>());
+        // Sunday 01:30 EST (06:30 UTC) on gap day: closed, no exception, and no
+        // phantom opening inside the gap — the following Sunday's opening is
+        // 7 days out, outside the A2 scan window, so no next opening is reported.
+        var gapDay = BranchHoursEvaluator.Evaluate(BranchId, hours, new DateTime(2027, 3, 14, 6, 30, 0, DateTimeKind.Utc));
+        Assert.False(gapDay.IsOpen);
+        Assert.Null(gapDay.NextOpeningUtc);
+        // The interval itself is not dropped: on the following (ordinary)
+        // Sunday it opens at 02:30 EDT = 06:30 UTC as usual.
+        var nextWeek = BranchHoursEvaluator.Evaluate(BranchId, hours, new DateTime(2027, 3, 21, 6, 0, 0, DateTimeKind.Utc));
+        Assert.False(nextWeek.IsOpen);
+        Assert.Equal(new DateTime(2027, 3, 21, 6, 30, 0, DateTimeKind.Utc), nextWeek.NextOpeningUtc);
+    }
+
+    [Fact]
+    public void A_spring_forward_gap_closing_boundary_ends_no_stint_and_does_not_throw()
+    {
+        // BL-7 (D-066): Saturday 22:00 – Sunday 02:30 overnight, where the 02:30
+        // close falls inside the 2027-03-14 gap. At 01:30 EST on Sunday the
+        // spill leg would compute that closing boundary — pre-fix it threw; now
+        // the interval is treated as not covering and the verdict is closed.
+        var hours = new BranchHoursDto("America/New_York",
+            new[] { Day(DayOfWeek.Saturday, Iv(22, 0, 2, 30)) }, Array.Empty<BranchSpecialDateHoursDto>());
+        var verdict = BranchHoursEvaluator.Evaluate(BranchId, hours, new DateTime(2027, 3, 14, 6, 30, 0, DateTimeKind.Utc));
+        Assert.False(verdict.IsOpen);
+        Assert.Null(verdict.NextClosingUtc);
+    }
+
+    [Fact]
+    public void A_normal_dst_day_still_evaluates_in_the_shifted_offset()
+    {
+        // BL-7 (D-066) companion: gap handling must not disturb ordinary DST-day
+        // evaluation. Sunday 2027-03-14 runs on EDT (UTC-4) after 03:00, so a
+        // 09:00–17:00 interval is 13:00–21:00 UTC.
+        var hours = new BranchHoursDto("America/New_York",
+            new[] { Day(DayOfWeek.Sunday, Iv(9, 0, 17, 0)) }, Array.Empty<BranchSpecialDateHoursDto>());
+        var open = BranchHoursEvaluator.Evaluate(BranchId, hours, new DateTime(2027, 3, 14, 14, 0, 0, DateTimeKind.Utc)); // 10:00 EDT
+        Assert.True(open.IsOpen);
+        Assert.Equal(new DateTime(2027, 3, 14, 21, 0, 0, DateTimeKind.Utc), open.NextClosingUtc);
+        // 08:30 EDT (12:30 UTC): closed, opening at 09:00 EDT = 13:00 UTC.
+        var before = BranchHoursEvaluator.Evaluate(BranchId, hours, new DateTime(2027, 3, 14, 12, 30, 0, DateTimeKind.Utc));
+        Assert.False(before.IsOpen);
+        Assert.Equal(new DateTime(2027, 3, 14, 13, 0, 0, DateTimeKind.Utc), before.NextOpeningUtc);
+    }
+
+    [Fact]
     public void Zero_length_intervals_never_open()
     {
         // Rejected at write time; a hand-built DTO must still not open the branch.

@@ -31,6 +31,10 @@ namespace CoreKit.Store.Contracts;
 ///    still report its reopening), or null when nothing opens within 7 days.
 ///  - An unresolvable timezone id fails CLOSED (no open verdict, no throw): the
 ///    DTO is constructible by any consumer, so its timezone cannot be trusted.
+///  - An interval boundary falling in a spring-forward DST gap (a local time
+///    that never occurs) invalidates that interval for that day instead of
+///    throwing (BL-7): the evaluator never throws for any stored schedule or
+///    timezone.
 /// </summary>
 public static class BranchHoursEvaluator
 {
@@ -74,7 +78,7 @@ public static class BranchHoursEvaluator
                 if (interval.ClosesAt < interval.OpensAt && now < interval.ClosesAt)
                 {
                     closingUtc = LocalToUtc(zone, today, interval.ClosesAt);
-                    break;
+                    if (closingUtc is not null) break;
                 }
             }
         }
@@ -91,8 +95,8 @@ public static class BranchHoursEvaluator
             foreach (var interval in EffectiveSet(hours, date).OrderBy(x => x.OpensAt))
             {
                 var openingUtc = LocalToUtc(zone, date, interval.OpensAt);
-                if (openingUtc > utc)
-                    return new BranchAvailabilityDto(branchId, false, Sorted(todayIntervals), openingUtc, null);
+                if (openingUtc is { } opening && opening > utc)
+                    return new BranchAvailabilityDto(branchId, false, Sorted(todayIntervals), opening, null);
             }
         }
         return new BranchAvailabilityDto(branchId, false, Sorted(todayIntervals), null, null);
@@ -121,6 +125,18 @@ public static class BranchHoursEvaluator
     private static IReadOnlyList<BranchHoursIntervalDto> Sorted(IReadOnlyList<BranchHoursIntervalDto> intervals)
         => intervals.OrderBy(x => x.OpensAt).ToArray();
 
-    private static DateTime LocalToUtc(TimeZoneInfo zone, DateOnly date, TimeOnly time)
-        => TimeZoneInfo.ConvertTimeToUtc(new DateTime(date, time), zone);
+    /// <summary>Converts one interval boundary to UTC, or null when the boundary
+    /// names a branch-local time that never occurs — a spring-forward (DST) gap
+    /// (BL-7, D-066). ConvertTimeToUtc THROWS for such a time, which violated
+    /// this evaluator's fail-closed/no-throw contract for non-PK timezones. A
+    /// boundary inside the gap invalidates its interval for that day: the
+    /// interval is treated as not covering (a closing boundary that never
+    /// happens cannot close a stint, an opening boundary that never happens
+    /// never opens one), and evaluation continues with the remaining intervals
+    /// instead of throwing.</summary>
+    private static DateTime? LocalToUtc(TimeZoneInfo zone, DateOnly date, TimeOnly time)
+    {
+        var local = new DateTime(date, time);
+        return zone.IsInvalidTime(local) ? null : TimeZoneInfo.ConvertTimeToUtc(local, zone);
+    }
 }

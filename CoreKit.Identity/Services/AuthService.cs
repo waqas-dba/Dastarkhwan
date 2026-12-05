@@ -30,6 +30,7 @@ public sealed class AuthService : IAuthService
     private readonly TimeProvider _time;
     private readonly ILoginRiskGate _risk;
     private readonly ILogger<AuthService> _logger;
+    private readonly IIdentityAuditRecorder _audit;
     private readonly IMemoryCache? _cache;
 
     public AuthService(
@@ -44,7 +45,8 @@ public sealed class AuthService : IAuthService
         TimeProvider time,
         ILoginRiskGate risk,
         ILogger<AuthService> logger,
-        IMemoryCache? cache = null)
+        IMemoryCache? cache = null,
+        IIdentityAuditRecorder? audit = null)
     {
         _userRepository = userRepository;
         _refreshTokenRepository = refreshTokenRepository;
@@ -58,6 +60,10 @@ public sealed class AuthService : IAuthService
         _risk = risk;
         _logger = logger;
         _cache = cache;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition registers the real recorder. The recorder never throws, so
+        // no call site needs its own guard (D-064).
+        _audit = audit ?? NoOpIdentityAuditRecorder.Instance;
     }
 
     public async Task<IdentityResult<LoginResponse>> LoginAsync(LoginRequest request, CancellationToken ct = default)
@@ -97,6 +103,10 @@ public sealed class AuthService : IAuthService
         var identifier = request.Email?.Trim() ?? string.Empty;
         var password = request.Password ?? string.Empty;
 
+        // The forensic identifier for every login event below: the normalized form
+        // of what was presented (never the password).
+        var attemptedIdentifier = IdentifierKey(identifier);
+
         if (identifier.Length == 0 || identifier.Length > MaxEmailLength ||
             password.Length == 0 || password.Length > PasswordPolicy.MaxLength)
             return IdentityErrors.InvalidCredentials;
@@ -124,6 +134,8 @@ public sealed class AuthService : IAuthService
         {
             _ = _hasher.Verify(DummyPasswordHash.Value, password);
             _logger.LogInformation("Login failed.");
+            // No user to link: the attempted identifier is the forensic payload.
+            await _audit.RecordAsync(IdentityAuditEventTypes.LoginFailed, null, attemptedIdentifier, ct);
             return IdentityErrors.InvalidCredentials;
         }
 
@@ -143,6 +155,7 @@ public sealed class AuthService : IAuthService
                 await _userRepository.RegisterFailedLoginAttemptAsync(
                     user.Id, now, lockoutEnd: now.AddMinutes(_lockoutOptions.DurationMinutes), threshold: _lockoutOptions.Threshold, ct);
             _logger.LogInformation("Login blocked for user {UserId}: account is locked until {LockoutEnd}.", user.Id, lockoutEnd);
+            await _audit.RecordAsync(IdentityAuditEventTypes.LoginLocked, user.Id, attemptedIdentifier, ct);
             return IdentityErrors.InvalidCredentials;
         }
 
@@ -159,6 +172,7 @@ public sealed class AuthService : IAuthService
                 if (_emailOptions.RequireConfirmedEmail && !user.EmailConfirmed)
                 {
                     _logger.LogInformation("Login blocked for user {UserId}: email not confirmed.", user.Id);
+                    await _audit.RecordAsync(IdentityAuditEventTypes.LoginFailed, user.Id, attemptedIdentifier, ct);
                     return IdentityEmailErrors.EmailNotConfirmed;
                 }
 
@@ -177,9 +191,11 @@ public sealed class AuthService : IAuthService
                 {
                     _logger.LogInformation(
                         "Session issuance refused for user {UserId}: the account changed during login.", user.Id);
+                    await _audit.RecordAsync(IdentityAuditEventTypes.LoginFailed, user.Id, attemptedIdentifier, ct);
                     return IdentityErrors.InvalidCredentials;
                 }
 
+                await _audit.RecordAsync(IdentityAuditEventTypes.LoginSucceeded, user.Id, attemptedIdentifier, ct);
                 return issuance;
             }
 
@@ -188,6 +204,7 @@ public sealed class AuthService : IAuthService
                 // Stale credential: the password or account state moved on after the read. This is
                 // not a wrong password, so it must not be counted as a failed attempt.
                 _logger.LogInformation("Login rejected for user {UserId}: credentials changed during login.", user.Id);
+                await _audit.RecordAsync(IdentityAuditEventTypes.LoginFailed, user.Id, attemptedIdentifier, ct);
                 return IdentityErrors.InvalidCredentials;
             }
 
@@ -196,11 +213,13 @@ public sealed class AuthService : IAuthService
             // Do NOT increment again here.
             _logger.LogInformation("Login failed for user {UserId}: account inactive or locked.", user.Id);
             if (completion == LoginCompletion.Locked)
+            {
+                await _audit.RecordAsync(IdentityAuditEventTypes.LoginLocked, user.Id, attemptedIdentifier, ct);
                 return IdentityErrors.InvalidCredentials;
+            }
 
             // For inactive accounts, record the failed attempt (per lockout policy).
-            await _userRepository.RegisterFailedLoginAttemptAsync(
-                user.Id, now, lockoutEnd: now.AddMinutes(_lockoutOptions.DurationMinutes), threshold: _lockoutOptions.Threshold, ct);
+            await RegisterFailedAttemptWithAuditAsync(user, attemptedIdentifier, now, ct);
             return IdentityErrors.InvalidCredentials;
         }
 
@@ -208,12 +227,42 @@ public sealed class AuthService : IAuthService
         // Every failed request calls this (or the locked-account branch above, when it observed
         // the lockout first), so no increment is lost: PostgreSQL row locks serialize the
         // UPDATEs and each one reads the current counter value.
-        await _userRepository.RegisterFailedLoginAttemptAsync(
-            user.Id, now, lockoutEnd: now.AddMinutes(_lockoutOptions.DurationMinutes), threshold: _lockoutOptions.Threshold, ct);
+        await RegisterFailedAttemptWithAuditAsync(user, attemptedIdentifier, now, ct);
 
         _logger.LogInformation("Login failed for user {UserId}.", user.Id);
 
         return IdentityErrors.InvalidCredentials;
+    }
+
+    /// <summary>
+    /// Registers one failed attempt through the atomic transition, persists the
+    /// LoginFailed event, and — when that transition established the lockout —
+    /// the LockoutTriggered event. The account was not locked when this attempt
+    /// was evaluated, so a lockout that exists on the re-read was established by
+    /// this attempt or a concurrent one landing in the same window; either way
+    /// the transition itself is the forensic fact. The re-read only labels it —
+    /// the counter/lockout decision was already made atomically by the update.
+    /// </summary>
+    private async Task RegisterFailedAttemptWithAuditAsync(
+        User user, string attemptedIdentifier, DateTime now, CancellationToken ct)
+    {
+        await _userRepository.RegisterFailedLoginAttemptAsync(
+            user.Id, now, lockoutEnd: now.AddMinutes(_lockoutOptions.DurationMinutes), threshold: _lockoutOptions.Threshold, ct);
+
+        await _audit.RecordAsync(IdentityAuditEventTypes.LoginFailed, user.Id, attemptedIdentifier, ct);
+
+        // Labelling only: a failure here must not turn the (already failed) login
+        // into an exception, so the re-read is guarded like the recorder itself.
+        try
+        {
+            var current = await _userRepository.FindByIdAsync(user.Id, ct);
+            if (current?.LockoutEnd is { } lockoutEnd && lockoutEnd > now)
+                await _audit.RecordAsync(IdentityAuditEventTypes.LockoutTriggered, user.Id, attemptedIdentifier, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Lockout labelling after a failed login failed for user {UserId}.", user.Id);
+        }
     }
 
     public async Task<IdentityResult<LoginResponse>> RefreshAsync(RefreshTokenRequest request, CancellationToken ct = default)
@@ -325,7 +374,10 @@ public sealed class AuthService : IAuthService
 
         if (currentPassword.Length > PasswordPolicy.MaxLength ||
             _hasher.Verify(user.PasswordHash, currentPassword) == PasswordCheckResult.Failed)
+        {
+            await _audit.RecordAsync(IdentityAuditEventTypes.CredentialChangeRejected, userId, null, ct);
             return IdentityErrors.WrongCurrentPassword;
+        }
 
         var policyError = PasswordPolicy.Validate(request.NewPassword, user.Email);
 
@@ -355,6 +407,7 @@ public sealed class AuthService : IAuthService
         {
             _logger.LogInformation(
                 "Password change for user {UserId} rejected: the account changed concurrently.", userId);
+            await _audit.RecordAsync(IdentityAuditEventTypes.CredentialChangeRejected, userId, null, ct);
             return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
         }
 

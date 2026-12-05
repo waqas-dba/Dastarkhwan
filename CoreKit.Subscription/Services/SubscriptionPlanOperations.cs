@@ -208,6 +208,22 @@ public sealed partial class SubscriptionService
         return versions.Select(ToPlanVersionDto).ToArray();
     }
 
+    // The contract surface of the ONE effective-version resolution (D-058):
+    // NewestPublishedVersionAsync is the same determination the renewal paths
+    // use internally (D-042), and PublishedVersionAsync — which it funnels
+    // through — is the purchasability rule AssignAsync enforces (IND-03).
+    // Deliberately not service-guarded, on the same basis as
+    // ListPlanVersionsAsync above (D-030): plan-version metadata is global
+    // (no tenant data), and onboarding's trial auto-start consumes this read
+    // as part of its system composition. Before D-058, onboarding re-derived
+    // this rule from ListPlanVersionsAsync output and the two copies could
+    // have drifted apart silently (ARCH-3).
+    public async Task<PlanVersionDto?> GetCurrentPlanVersionAsync(Guid planId, CancellationToken ct = default)
+    {
+        var version = await NewestPublishedVersionAsync(planId, ct);
+        return version is null ? null : ToPlanVersionDto(version);
+    }
+
     private SubscriptionPlanVersion CreateVersion(Guid planId, int number, string name, string? description,
         decimal monthly, decimal annual, string currency, int trialDays, int graceDays)
         => new() { Id = Guid.NewGuid(), PlanId = planId, VersionNumber = number, Name = name.Trim(),

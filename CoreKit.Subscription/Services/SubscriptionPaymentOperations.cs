@@ -1,6 +1,7 @@
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Subscription.Services;
 
@@ -39,7 +40,12 @@ public sealed partial class SubscriptionService
         var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
         if (existing is not null)
         {
-            if (existing.InvoiceId != request.InvoiceId || existing.Amount != request.Amount || existing.Reference != reference)
+            // BL-5 (D-066): the replay comparison covers Method too — the same key
+            // resubmitted through a different payment method is a different
+            // payment, not a replay. Stored methods are canonical (parsed enum
+            // names), so the comparison is exact against the canonical spelling.
+            if (existing.InvoiceId != request.InvoiceId || existing.Amount != request.Amount || existing.Reference != reference
+                || existing.Method != canonicalMethod)
                 return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
             return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing));
         }
@@ -108,7 +114,10 @@ public sealed partial class SubscriptionService
             var raced = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
             if (raced is not null)
             {
-                if (raced.InvoiceId != request.InvoiceId || raced.Amount != request.Amount || raced.Reference != reference)
+                // BL-5 (D-066): the race replay mirrors the pre-insert branch
+                // exactly, Method included.
+                if (raced.InvoiceId != request.InvoiceId || raced.Amount != request.Amount || raced.Reference != reference
+                    || raced.Method != canonicalMethod)
                     return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
                 return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(raced));
             }
@@ -154,8 +163,18 @@ public sealed partial class SubscriptionService
         {
             await transaction.RollbackAsync(ct);
             _db.ChangeTracker.Clear();
+            // Corrects the record when a staged settlement line was already emitted
+            // inside the rolled-back transaction (D-060).
+            _logger?.LogWarning("Payment review for payment {PaymentId} rolled back: the payment or invoice changed concurrently.", paymentId);
             return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before reviewing again.", 409);
         }
+        // The review decision (D-060): an approval's outcome is logged by the
+        // settlement itself; a rejection is logged here, after the commit, as the
+        // operator decision it is. Ids and amount only — never the payment
+        // reference or the operator's free-text reason.
+        if (!approve)
+            _logger?.LogInformation("Payment {PaymentId} for tenant {TenantId} rejected at review ({Amount} {Currency}).",
+                payment.Id, payment.TenantId, payment.Amount, payment.Currency);
         return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
     }
 
@@ -167,8 +186,19 @@ public sealed partial class SubscriptionService
         RecordCashPaymentRequest request, CancellationToken ct = default)
     {
         if (await GuardPlatformAsync<ManualPaymentDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
-        return await new SubscriptionPaymentRecorder(_db, _http, _time)
+        var result = await new SubscriptionPaymentRecorder(_db, _http, _time)
             .RecordCashPaymentAsync(tenantId, request, SettleApprovedPaymentAsync, ct);
+        // Cash recording outcome (D-060), logged at this service seam because the
+        // recorder is a logger-less internal helper: success after its commit, or
+        // the failure's code when the recording was refused. The settlement's own
+        // success/failure lines are emitted inside SettleApprovedPaymentAsync.
+        if (result.IsSuccess)
+            _logger?.LogInformation("Cash payment {PaymentId} recorded for tenant {TenantId} against invoice {InvoiceId}: {Amount} {Currency}.",
+                result.Value!.Id, tenantId, result.Value.InvoiceId, result.Value.Amount, result.Value.Currency);
+        else
+            _logger?.LogWarning("Cash payment recording for tenant {TenantId} against invoice {InvoiceId} failed: {ErrorCode}.",
+                tenantId, request.InvoiceId, result.Failure?.Code);
+        return result;
     }
 
     // The one settlement path for an approved payment, shared by operator verification of a
@@ -182,16 +212,30 @@ public sealed partial class SubscriptionService
     {
         var outstanding = invoice.Total - invoice.Paid;
         if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding != payment.Amount)
+        {
+            _logger?.LogWarning(
+                "Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: invoice balance changed (status {InvoiceStatus}, outstanding {Outstanding}, payment amount {Amount}).",
+                payment.Id, invoice.Id, payment.TenantId, invoice.Status, outstanding, payment.Amount);
             return Fail<ManualPaymentDto>("subscription.invoice_balance_changed", "Invoice balance changed and the payment cannot be allocated.", 409);
+        }
         invoice.Paid += payment.Amount;
         invoice.Status = invoice.Paid == invoice.Total ? InvoiceStatus.Paid : InvoiceStatus.Issued;
         invoice.ConcurrencyStamp = Guid.NewGuid();
         // Platform/system operation: cross-tenant by design (permission-guarded).
         // Settlement only runs from platform actions (verify / record-cash) on another tenant's data.
         var subscription = await _db.Subscriptions.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
-        if (subscription is null) return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
+        if (subscription is null)
+        {
+            _logger?.LogWarning("Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: the invoice's subscription was not found.",
+                payment.Id, invoice.Id, payment.TenantId);
+            return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
+        }
         if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
+        {
+            _logger?.LogWarning("Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: subscription {SubscriptionId} is {SubscriptionStatus}.",
+                payment.Id, invoice.Id, payment.TenantId, subscription.Id, subscription.Status);
             return Fail<ManualPaymentDto>("subscription.payment_not_allowed", "A cancelled or suspended subscription cannot be activated by payment review.", 409);
+        }
         // Approving a payment settles the invoice, but it must not rewrite history (IND-05):
         // an invoice whose period already ended before the current period started is stale —
         // it is marked paid and changes nothing about the subscription's current period.
@@ -225,6 +269,8 @@ public sealed partial class SubscriptionService
                     subscription.GracePeriodDays = pending.GracePeriodDays;
                     subscription.PendingPlanVersionId = null; subscription.PendingBillingCycle = null;
                     subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null;
+                    _logger?.LogInformation("Subscription {SubscriptionId} of tenant {TenantId} moved to plan version {PlanVersionNumber} by settlement of payment {PaymentId} (scheduled plan change applied).",
+                        subscription.Id, payment.TenantId, pending.VersionNumber, payment.Id);
                     await AddAuditAsync(payment.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
                 }
             }
@@ -258,6 +304,8 @@ public sealed partial class SubscriptionService
                         subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;
                         subscription.GracePeriodDays = newest.GracePeriodDays;
                         if (!customAgreement) { subscription.AgreedPrice = invoice.Total; subscription.Currency = newest.Currency; }
+                        _logger?.LogInformation("Subscription {SubscriptionId} of tenant {TenantId} re-snapshotted to plan version {PlanVersionNumber} at settlement of payment {PaymentId} (renewal terms, D-042; custom agreement: {CustomAgreement}).",
+                            subscription.Id, payment.TenantId, newest.VersionNumber, payment.Id, customAgreement);
                     }
                 }
             }
@@ -282,6 +330,14 @@ public sealed partial class SubscriptionService
         subscription.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(payment.TenantId, "invoice.settled", "invoice", invoice.Id, null, ct);
         await AddAuditAsync(payment.TenantId, "subscription.payment_activated", "subscription", subscription.Id, null, ct);
+        // The settlement record (D-060): ids, amount and the resulting subscription
+        // state — the line an operator searches for when a tenant reports a payment
+        // that did not activate. The payer reference and remarks are deliberately
+        // absent (they live in the payment row and the audit trail, not the log).
+        _logger?.LogInformation(
+            "Payment {PaymentId} settled invoice {InvoiceId} for tenant {TenantId}: {Amount} {Currency} applied; subscription {SubscriptionId} status is {SubscriptionStatus} (stale period: {IsStalePeriod}).",
+            payment.Id, invoice.Id, payment.TenantId, payment.Amount, payment.Currency,
+            subscription.Id, subscription.Status, isStalePeriod);
         return null;
     }
 

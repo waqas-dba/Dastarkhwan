@@ -6,6 +6,7 @@ using CoreKit.Store.Persistence;
 using CoreKit.Tenant.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
 
@@ -21,16 +22,23 @@ public sealed partial class StoreService : IStoreService
     private readonly IStorePermissionChecker? _permissions;
     private readonly StoreEntitlementGate _entitlements;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
+    private readonly ILogger<StoreService>? _logger;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
-        StoreEntitlementGate? entitlements = null, IStoreTenantStatusChecker? tenantStatus = null)
+        StoreEntitlementGate? entitlements = null, IStoreTenantStatusChecker? tenantStatus = null,
+        ILogger<StoreService>? logger = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
         // every question fail-closed (limit 0), which is exactly the ST-02 contract.
         _entitlements = entitlements ?? new StoreEntitlementGate(null);
         _tenantStatus = tenantStatus;
+        // Optional logger (D-060, Theme G / QA-8): the SubscriptionService precedent —
+        // null in direct test construction, supplied by DI in the host. Logging sits at
+        // lifecycle/mutation decision points only and complements the audit rows; it
+        // never carries contact numbers, tokens or other sensitive values.
+        _logger = logger;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -221,6 +229,7 @@ public sealed partial class StoreService : IStoreService
                 StageAudit(row, "store.created", null);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                _logger?.LogInformation("Store {StoreId} created for tenant {TenantId}.", row.Id, tenantId);
                 return StoreResult<StoreDto>.Success(ToDto(row));
             });
         }
@@ -276,6 +285,14 @@ public sealed partial class StoreService : IStoreService
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
         if (ValidateProfile(request) is { } error) return Fail<StoreDto>("store.validation", error);
+        // Invariant (BL-2, D-066): Active ⇒ BusinessType set, at EVERY door. The
+        // activation gate alone was not enough — clearing the type here while the
+        // store was Suspended and then reactivating produced an Active store with
+        // no type. An Active or Suspended store may change its type but may not
+        // clear it; a Draft (or Closed) store may still sit without one.
+        if (request.BusinessType is null && row.BusinessType is not null
+            && row.Status is StoreStatus.Active or StoreStatus.Suspended)
+            return Fail<StoreDto>("store.validation", "An active or suspended store must keep its business type; choose a business type instead of clearing it.");
 
         row.Name = CleanText(request.Name)!;
         row.DescriptionShort = CleanText(request.DescriptionShort);
@@ -362,7 +379,7 @@ public sealed partial class StoreService : IStoreService
         => ChangeStatusAsync(request, new[] { StoreStatus.Active }, StoreStatus.Suspended, "store.suspended", requireBusinessType: false, ct);
 
     public Task<StoreResult<StoreDto>> ReactivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Suspended }, StoreStatus.Active, "store.reactivated", requireBusinessType: false, ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Suspended }, StoreStatus.Active, "store.reactivated", requireBusinessType: true, ct);
 
     public Task<StoreResult<StoreDto>> CloseAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
         => ChangeStatusAsync(request, new[] { StoreStatus.Draft, StoreStatus.Active, StoreStatus.Suspended }, StoreStatus.Closed, "store.closed", requireBusinessType: false, ct);
@@ -380,15 +397,21 @@ public sealed partial class StoreService : IStoreService
                 $"A {row.Status} store cannot become {target}; the transition is not part of the store lifecycle.", 409);
         // Activation gate (STR-FR-001/028): a store may sit in Draft without a
         // business type, but it may not go Active until one is recorded — there is
-        // deliberately no silent OtherFoodBusiness default. Reactivation is not
-        // gated: a Suspended store was Active before, so its type is already set.
+        // deliberately no silent OtherFoodBusiness default. The gate guards EVERY
+        // entry into Active, first activation and reactivation alike (BL-2,
+        // D-066): a Suspended store's type could have been cleared by paths that
+        // predated the profile-side invariant, so "it was Active before" is not
+        // proof the type is still set.
         if (requireBusinessType && row.BusinessType is null)
             return Fail<StoreDto>("store.validation", "Set the store's business type before activating the store.");
 
+        var fromStatus = row.Status;
         row.Status = target;
         Touch(row);
         StageAudit(row, operation, request?.Reason);
         if (await TrySaveAsync<StoreDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Store {StoreId} of tenant {TenantId} changed status from {FromStatus} to {ToStatus}.",
+            row.Id, tenantId, fromStatus, target);
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 

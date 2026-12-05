@@ -15,8 +15,17 @@ public static class SubscriptionEndpointExtensions
     public static IEndpointRouteBuilder MapSubscription(this IEndpointRouteBuilder app, string prefix = "/subscription")
     {
         var group = app.MapGroup(prefix).WithTags("Subscription");
+        // API-1 (Deep Independent Review 2026-12-05): the ONE anonymous
+        // Subscription route. The catalogue query loads Versions+Entitlements
+        // per plan, so an unlimited anonymous route is an unauthenticated
+        // DB-backed scrape/DoS surface. It carries the shared public
+        // rate-limit policy (StoreEndpointExtensions.StorePublicPolicy — the
+        // one reusable public policy, IP-partitioned fixed window; this path
+        // is not /qr-scoped, so it lands in the generous 60/min/IP partition,
+        // the established public posture of the /s storefront reads).
         group.MapGet("/plans", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
-            Results.Ok(await service.ListPlansAsync(false, page ?? 1, pageSize ?? 20, ct))).AllowAnonymous();
+            Results.Ok(await service.ListPlansAsync(false, page ?? 1, pageSize ?? 20, ct)))
+            .AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         group.MapGet("/current", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.GetCurrentAsync(ct))).RequireAuthorization().RequireAccessPermission("subscription.view");
         group.MapGet("/invoices", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
@@ -149,9 +158,6 @@ public static class SubscriptionEndpointExtensions
     }
 
     private static IResult ToHttp<T>(SubscriptionResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : Results.Problem(
-            statusCode: result.Failure!.HttpStatus,
-            title: result.Failure.Code,
-            detail: result.Failure.Message,
-            extensions: new Dictionary<string, object?> { ["code"] = result.Failure.Code });
+        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
+            "subscription", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
 }

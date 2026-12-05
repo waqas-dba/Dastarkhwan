@@ -137,6 +137,19 @@ public sealed class StoreDbContext : DbContext
                 // (a text comparison — provider-safe, unlike the numeric CAST case).
                 t.HasCheckConstraint("CK_STO_BranchHours_DayOfWeek",
                     "\"DayOfWeek\" IN ('Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')");
+                // The service rejects a zero-length interval (StoreService.Hours
+                // ValidateIntervalSet: OpensAt == ClosesAt has no 24-hour encoding);
+                // this is its database backstop (DBA-9), the sibling shape checks'
+                // missing counterpart. Portability: the check needs only
+                // DISTINCTNESS, never ordering. PostgreSQL stores TimeOnly as a
+                // native time; SQLite stores it as TEXT in EF Core's one canonical
+                // format, so two equal times always store identically and two
+                // different times never collide — a bare <> is exact on both.
+                // (The ST-03 CAST lesson was about RANGE comparisons over
+                // decimal-as-TEXT, where ordering breaks; inequality does not
+                // depend on ordering, so no CAST is needed or wanted here.)
+                t.HasCheckConstraint("CK_STO_BranchHours_NonZeroLength",
+                    "\"OpenTime\" <> \"CloseTime\"");
             });
             e.HasKey(x => x.Id);
             e.Property(x => x.DayOfWeek).HasConversion<string>().HasMaxLength(16);

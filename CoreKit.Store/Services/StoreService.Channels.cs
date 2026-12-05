@@ -1,5 +1,6 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
 
@@ -80,8 +81,13 @@ public sealed partial class StoreService
         foreach (var flip in flips.Where(flip => flip.To))
         {
             if (!await _entitlements.HasFeatureAsync(tenantId, flip.Spec.FeatureKey, ct))
+            {
+                _logger?.LogWarning(
+                    "Channel enable denied for branch {BranchId} of tenant {TenantId}: feature {FeatureKey} is not entitled.",
+                    branchId, tenantId, flip.Spec.FeatureKey);
                 return Fail<StoreBranchDto>("store.channel_not_entitled",
                     $"The tenant's plan does not include the {flip.Spec.DisplayName} channel.", 403);
+            }
         }
 
         if (row.Status == StoreBranchStatus.Closed)
@@ -98,10 +104,12 @@ public sealed partial class StoreService
         // channels flipped and in which direction: a channel flip is the
         // exercise of a billing entitlement, so the row must later prove which
         // ones were checked and granted (STR-SEC-016).
-        StageBranchAudit(store!, row, "branch.channels_updated",
-            string.Join("; ", flips.Select(flip =>
-                $"{flip.Spec.AuditToken}:{(flip.From ? "on" : "off")}->{(flip.To ? "on" : "off")}")));
+        var flipSummary = string.Join("; ", flips.Select(flip =>
+            $"{flip.Spec.AuditToken}:{(flip.From ? "on" : "off")}->{(flip.To ? "on" : "off")}"));
+        StageBranchAudit(store!, row, "branch.channels_updated", flipSummary);
         if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Channels updated for branch {BranchId} of tenant {TenantId}: {Flips}.",
+            row.Id, tenantId, flipSummary);
         return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
     }
 }

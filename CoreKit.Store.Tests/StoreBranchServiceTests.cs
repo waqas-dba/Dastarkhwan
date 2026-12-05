@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
@@ -17,13 +18,15 @@ namespace CoreKit.Store.Tests;
 /// the lifecycle graph, tenant/store isolation at both the service and DbContext
 /// levels, contact override resolution, address/location validation, the T-3
 /// suspended-tenant rule, and the concurrency 409 mapping on branch writes.
-/// SQLite in-memory per test, mirroring StoreServiceTests; the advisory lock is a
-/// no-op off PostgreSQL, so lock-specific behaviour is asserted through its
-/// service-level outcomes (counts, swap atomicity), not the lock itself.
+/// Same provider-selectable harness per test, mirroring StoreServiceTests (D-062);
+/// the advisory lock is a no-op off PostgreSQL, so on SQLite lock-specific behaviour
+/// is asserted through its service-level outcomes (counts, swap atomicity), while the
+/// PostgreSQL mode executes the lock itself.
 /// </summary>
 public sealed class StoreBranchServiceTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly DbContextOptions<StoreDbContext> _options;
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
@@ -37,12 +40,12 @@ public sealed class StoreBranchServiceTests : IDisposable
     public StoreBranchServiceTests()
     {
         _connection.Open();
-        _options = new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options;
+        _options = _testDb.Builder<StoreDbContext>(_connection).Options;
         _db = new StoreDbContext(_options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private IHttpContextAccessor Accessor()
     {

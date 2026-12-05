@@ -45,5 +45,6 @@
     <Project Path="CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj" />
     <Project Path="CoreKit.Store.Tests/CoreKit.Store.Tests.csproj" />
     <Project Path="Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj" />
+    <Project Path="Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj" />
   </Folder>
 </Solution>

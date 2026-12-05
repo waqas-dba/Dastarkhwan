@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
@@ -17,11 +18,12 @@ namespace CoreKit.Store.Tests;
 /// deactivation only, no entitlement gate), the branch-write guard discipline
 /// (fresh store.manage, T-3, Closed freezes), the concurrency 409 mapping, the
 /// raw partial-unique backstop, and exactly-one-audit-row per mutation.
-/// SQLite in-memory per test, mirroring StoreChannelServiceTests.
+/// Same provider-selectable harness per test (TestDb, D-062), mirroring StoreChannelServiceTests.
 /// </summary>
 public sealed class StoreSectionTableServiceTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly DbContextOptions<StoreDbContext> _options;
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
@@ -35,12 +37,12 @@ public sealed class StoreSectionTableServiceTests : IDisposable
     public StoreSectionTableServiceTests()
     {
         _connection.Open();
-        _options = new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options;
+        _options = _testDb.Builder<StoreDbContext>(_connection).Options;
         _db = new StoreDbContext(_options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private IHttpContextAccessor Accessor()
     {

@@ -1,6 +1,7 @@
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Subscription.Services;
 
@@ -43,9 +44,20 @@ public sealed partial class SubscriptionService
         if (due.Count == 0 && overdueInvoices.Count == 0 && expiredPayments.Count == 0 && graceEnding.Count == 0) return 0;
 
         var pendingAlerts = new List<PendingAlert>();
+        // Transition log lines are DEFERRED until after the sweep's transaction
+        // commits (D-060): a rolled-back sweep must not leave log lines claiming
+        // transitions that never persisted — the same discipline DispatchAlerts
+        // follows for alert dispatch.
+        var deferredLogs = new List<Action>();
         if (due.Count > 0 || overdueInvoices.Count > 0 || expiredPayments.Count > 0)
         {
             await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+            if (expiredPayments.Count > 0)
+            {
+                var expiredCount = expiredPayments.Count;
+                deferredLogs.Add(() => _logger?.LogInformation(
+                    "Lifecycle sweep expired {ExpiredPaymentCount} pending payment(s) that were not verified within the review window.", expiredCount));
+            }
             foreach (var payment in expiredPayments)
             {
                 payment.Status = ManualPaymentStatus.Expired; payment.ConcurrencyStamp = Guid.NewGuid();
@@ -58,6 +70,10 @@ public sealed partial class SubscriptionService
                 if (row.CancelAtUtc is { } cancelAt && cancelAt <= now)
                 {
                     row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = now; row.ConcurrencyStamp = Guid.NewGuid();
+                    var cancelledId = row.Id; var cancelledTenant = row.TenantId;
+                    deferredLogs.Add(() => _logger?.LogInformation(
+                        "Subscription {SubscriptionId} of tenant {TenantId} cancelled by the lifecycle sweep (scheduled cancellation reached).",
+                        cancelledId, cancelledTenant));
                     await AddAuditAsync(row.TenantId, "subscription.cancelled", "subscription", row.Id, row.CancellationReason, ct);
                     continue;
                 }
@@ -70,6 +86,10 @@ public sealed partial class SubscriptionService
                     // from zero — its grant accumulates fresh, it does not inherit these days.
                     row.Status = SubscriptionStatus.Expired; row.GraceEndsAtUtc = null; row.GraceExtensionDays = 0;
                     row.ConcurrencyStamp = Guid.NewGuid();
+                    var graceExpiredId = row.Id; var graceExpiredTenant = row.TenantId;
+                    deferredLogs.Add(() => _logger?.LogInformation(
+                        "Subscription {SubscriptionId} of tenant {TenantId} expired by the lifecycle sweep: the grace period ended unpaid.",
+                        graceExpiredId, graceExpiredTenant));
                     await AddAuditAsync(row.TenantId, "subscription.expired", "subscription", row.Id, "Grace period ended.", ct);
                     continue;
                 }
@@ -77,6 +97,10 @@ public sealed partial class SubscriptionService
                 if (row.Status == SubscriptionStatus.Pending)
                 {
                     row.Status = SubscriptionStatus.Expired; row.ConcurrencyStamp = Guid.NewGuid();
+                    var pendingExpiredId = row.Id; var pendingExpiredTenant = row.TenantId;
+                    deferredLogs.Add(() => _logger?.LogInformation(
+                        "Subscription {SubscriptionId} of tenant {TenantId} expired by the lifecycle sweep: the initial payment was not verified in time.",
+                        pendingExpiredId, pendingExpiredTenant));
                     await AddAuditAsync(row.TenantId, "subscription.expired", "subscription", row.Id, "Initial payment was not verified before expiry.", ct);
                     continue;
                 }
@@ -109,6 +133,10 @@ public sealed partial class SubscriptionService
                     // window wherever it is computed, not just in the renewal path below.
                     row.GraceEndsAtUtc = periodStart.AddDays(row.GracePeriodDays + row.GraceExtensionDays);
                     row.ConcurrencyStamp = Guid.NewGuid();
+                    var blockedId = row.Id; var blockedTenant = row.TenantId; var blockedGraceEnds = row.GraceEndsAtUtc;
+                    deferredLogs.Add(() => _logger?.LogWarning(
+                        "Subscription {SubscriptionId} of tenant {TenantId} renewal blocked: no published effective plan version; moved to PastDue with grace until {GraceEndsAtUtc}.",
+                        blockedId, blockedTenant, blockedGraceEnds));
                     await AddAuditAsync(row.TenantId, "subscription.renewal_blocked", "subscription", row.Id,
                         "Renewal plan is unavailable.", ct);
                     // Payment-due alert (D-043): the subscription is PastDue owing money.
@@ -188,9 +216,20 @@ public sealed partial class SubscriptionService
                 }
                 await AddAuditAsync(row.TenantId, changedPlan ? "subscription.plan_changed" : "subscription.renewal_invoice_issued",
                     "subscription", row.Id, versionMoveNote, ct);
+                var renewedId = row.Id; var renewedTenant = row.TenantId;
+                var renewedStatus = row.Status; var renewedPeriodStart = row.CurrentPeriodStartsAtUtc;
+                var renewedVersion = row.PlanVersionNumber; var movedVersion = changedPlan || versionMoveNote is not null;
+                deferredLogs.Add(() => _logger?.LogInformation(
+                    "Subscription {SubscriptionId} of tenant {TenantId} renewed by the lifecycle sweep into the period starting {PeriodStartUtc}: status is {SubscriptionStatus}.",
+                    renewedId, renewedTenant, renewedPeriodStart, renewedStatus));
+                if (movedVersion)
+                    deferredLogs.Add(() => _logger?.LogInformation(
+                        "Subscription {SubscriptionId} of tenant {TenantId} moved to plan version {PlanVersionNumber} at renewal (plan change or D-042 re-snapshot).",
+                        renewedId, renewedTenant, renewedVersion));
             }
             await _db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
+            foreach (var deferredLog in deferredLogs) deferredLog();
         }
 
         foreach (var row in graceEnding)

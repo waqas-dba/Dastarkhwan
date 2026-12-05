@@ -13,6 +13,7 @@ using CoreKit.Identity.Services;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
 using CoreKit.Subscription.Persistence;
+using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Extensions;
 using CoreKit.Tenant.Persistence;
@@ -112,6 +113,16 @@ public static class ServiceComposition
             .On<SubscriptionDbContext>()
             .On<StoreDbContext>());
 
+        // Subscription registers FIRST-CLASS from the composition root (D-058,
+        // ARCH-1) — it previously arrived only as a side effect of
+        // AddDastarkhwanIntegration, and only when a configuration was passed.
+        // Placement: after Tenant and Access (SubscriptionService resolves
+        // Tenant's ICurrentTenant at runtime; its permission checker is the
+        // Access-backed bridge Integration contributes) and immediately before
+        // Integration — the same relative position its registrations occupied
+        // when Integration performed them, so the composed container is
+        // unchanged. This is the ONLY AddSubscription call in production code.
+        builder.Services.AddSubscription(builder.Configuration);
         builder.Services.AddDastarkhwanIntegration(builder.Configuration);
         builder.Services.AddDastarkhwanOnboarding();
 
@@ -135,9 +146,25 @@ public static class ServiceComposition
             options.AddPolicy("platform.auth", context => RateLimitPartition.GetFixedWindowLimiter(
                 $"platform-auth:{context.Connection.RemoteIpAddress?.ToString() ?? "unknown"}", _ => new FixedWindowRateLimiterOptions
                 { PermitLimit = 8, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
-            options.AddPolicy("platform.write", context => RateLimitPartition.GetFixedWindowLimiter(
-                $"platform-write:{context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown"}", _ => new FixedWindowRateLimiterOptions
-                { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+            // API-8(iv) (D-066): the platform group applies this one policy to
+            // EVERY platform route, reads included, so the single 20/min write
+            // ceiling used to throttle ordinary platform browsing too. Rate-limit
+            // metadata is fixed per endpoint at mapping time and the module
+            // mappings own the endpoints, so the separation lives in the
+            // partition: GET/HEAD requests get their own platform-read partition
+            // at a higher limit (120/min per actor), writes keep the
+            // platform-write partition at 20/min.
+            options.AddPolicy("platform.write", context =>
+            {
+                var actor = context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                return HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)
+                    ? RateLimitPartition.GetFixedWindowLimiter(
+                        $"platform-read:{actor}", _ => new FixedWindowRateLimiterOptions
+                        { PermitLimit = 120, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 })
+                    : RateLimitPartition.GetFixedWindowLimiter(
+                        $"platform-write:{actor}", _ => new FixedWindowRateLimiterOptions
+                        { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+            });
         });
         return builder;
     }

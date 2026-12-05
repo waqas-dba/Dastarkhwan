@@ -1,9 +1,15 @@
 using CoreKit.Access.Abstractions;
+using CoreKit.Access.Contracts;
 using Microsoft.AspNetCore.Http;
 
 namespace CoreKit.Access.Rls;
 
-public sealed class RlsContext
+/// <summary>
+/// The ambient RLS session state. Also exposed to other modules as
+/// <see cref="IRlsSystemScope"/> (Access.Contracts) so background services that
+/// may only reference contracts can enter the system scope (§5 of the RLS plan).
+/// </summary>
+public sealed class RlsContext : IRlsSystemScope
 {
     private static readonly AsyncLocal<RlsState> _state = new();
     private static readonly AsyncLocal<HttpContext?> _request = new();

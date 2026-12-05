@@ -38,13 +38,14 @@ public static class OnboardingBusinessEndpointExtensions
                     : Results.Created($"/tenants/{result.TenantId}", payload);
             }
 
-            return Results.Problem(
-                    statusCode: result.StatusCode ?? StatusCodes.Status400BadRequest,
-                    title: "Business creation failed",
-                    detail: result.Error,
-                    extensions: result.ErrorCode is not null
-                        ? new Dictionary<string, object?> { ["errorCode"] = result.ErrorCode }
-                        : null);
+            // The canonical envelope (D-059, API-2): the old shape carried a
+            // constant business-creation title and no type/traceId.
+            // The title is now the canonical one for the status; the code —
+            // borrowed from the owning module (Tenant/Identity) — is unchanged.
+            var statusCode = result.StatusCode ?? StatusCodes.Status400BadRequest;
+            return result.ErrorCode is not null
+                ? CanonicalProblem.Create("onboarding", result.ErrorCode, result.Error!, statusCode)
+                : CanonicalProblem.CreateUncoded(result.Error!, statusCode);
         })
         .RequireAuthorization()
         .RequireVerifiedEmail()

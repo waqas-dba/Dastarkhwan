@@ -140,6 +140,17 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<FeatureDto>> SetFeatureActiveAsync(string key, bool active, CancellationToken ct = default);
     Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default);
     Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default);
+    /// <summary>
+    /// The plan's CURRENT version (D-058): the newest published, already-effective
+    /// version of the plan — the one version that may start a new agreement — or
+    /// null when the plan has none right now (plan not published, every version
+    /// unpublished, or the newest version not yet effective with no earlier one
+    /// effective). This is the single source of the effective-version resolution
+    /// rule: renewal resolves through the same determination internally, and
+    /// cross-module orchestration (onboarding's trial auto-start) consumes it
+    /// here instead of re-deriving it from the version list.
+    /// </summary>
+    Task<PlanVersionDto?> GetCurrentPlanVersionAsync(Guid planId, CancellationToken ct = default);
     Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId, IReadOnlyList<EntitlementInput> overrides,

@@ -1,6 +1,7 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
 
@@ -81,6 +82,7 @@ public sealed partial class StoreService
         Touch(row);
         StageBranchAudit(store!, row, "branch.hours_updated", null);
         if (await TrySaveHoursAsync<BranchHoursDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Weekly hours updated for branch {BranchId} of tenant {TenantId}.", row.Id, tenantId);
         return StoreResult<BranchHoursDto>.Success(await LoadBranchHoursAsync(row, ct));
     }
 
@@ -150,6 +152,8 @@ public sealed partial class StoreService
         StageBranchAudit(store!, row, "branch.special_hours_updated",
             request.IsClosed || desiredIntervals.Count > 0 ? reason : $"Special-hours override cleared for {request.Date:yyyy-MM-dd}.");
         if (await TrySaveHoursAsync<BranchHoursDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Special hours updated for branch {BranchId} of tenant {TenantId} on {Date}.",
+            row.Id, tenantId, request.Date);
         return StoreResult<BranchHoursDto>.Success(await LoadBranchHoursAsync(row, ct));
     }
 

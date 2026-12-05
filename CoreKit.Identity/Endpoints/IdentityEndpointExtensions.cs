@@ -1,5 +1,7 @@
-﻿using CoreKit.Identity.Interfaces;
+﻿using CoreKit.Identity.Contracts;
+using CoreKit.Identity.Interfaces;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CoreKit.Identity.Endpoints;
 
@@ -91,8 +93,16 @@ public static class IdentityEndpointExtensions
 
     private static void MapUsers(RouteGroupBuilder users, string basePath)
     {
-        // Every user-management route requires a signed-in user; the service enforces the specific
-        // identity.* permission through the host's IIdentityAdminAuthorizer.
+        // Endpoint-level authorization (API-4, D-066), mirroring the platform
+        // pattern the other platform mappings use (each platform endpoint
+        // carries its own RequirePlatformScopePermission): the group requires an
+        // authenticated caller, and EVERY endpoint additionally checks its
+        // specific identity.* operation through the host's
+        // IIdentityAdminAuthorizer before the handler runs. The service keeps
+        // its own identical check (defense in depth) — but authorization no
+        // longer rests solely on the host-gated group plus the service, so
+        // mapping these routes anywhere else cannot silently drop the gate.
+        users.RequireAuthorization();
         users.MapGet("/", async (
                 string? search,
                 bool? isActive,
@@ -110,10 +120,11 @@ public static class IdentityEndpointExtensions
             };
 
             return (await s.ListAsync(query, ct)).ToHttpResult();
-        });
+        }).RequireIdentityAdminOperation(IdentityAdminOperation.ReadUsers);
 
         users.MapGet("/{id:guid}", async (Guid id, IUserService s, CancellationToken ct) =>
-                (await s.GetAsync(id, ct)).ToHttpResult());
+                (await s.GetAsync(id, ct)).ToHttpResult())
+            .RequireIdentityAdminOperation(IdentityAdminOperation.ReadUsers);
 
         users.MapPost("/", async (CreateUserRequest r, IUserService s, CancellationToken ct) =>
         {
@@ -122,20 +133,40 @@ public static class IdentityEndpointExtensions
             return result.IsSuccess
                 ? Results.Created($"{basePath}/{result.Value.Id}", result.Value)
                 : result.ToHttpResult();
-        }).RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
+        }).RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
+            .RequireIdentityAdminOperation(IdentityAdminOperation.CreateUsers);
 
         users.MapPut("/{id:guid}", async (Guid id, UpdateUserRequest r, IUserService s, CancellationToken ct) =>
                 (await s.UpdateAsync(id, r, ct)).ToHttpResult())
-            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
+            .RequireIdentityAdminOperation(IdentityAdminOperation.UpdateUsers);
 
         users.MapDelete("/{id:guid}", async (Guid id, IUserService s, CancellationToken ct) =>
                 (await s.DeleteAsync(id, ct)).ToHttpResult())
-            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
+            .RequireIdentityAdminOperation(IdentityAdminOperation.DeleteUsers);
 
         users.MapPost("/{id:guid}/mfa/reset", async (Guid id, IPlatformAuthService s, CancellationToken ct) =>
                 (await s.ResetMfaAsync(id, ct)).ToHttpResult())
-            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy);
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
+            .RequireIdentityAdminOperation(IdentityAdminOperation.UpdateUsers);
     }
+
+    /// <summary>
+    /// The endpoint-level gate behind MapUsers (API-4): resolves the host's
+    /// IIdentityAdminAuthorizer from the request scope and refuses with the
+    /// module's canonical access-denied ProblemDetails when the operation is
+    /// not allowed — the endpoint-layer twin of the check UserService performs.
+    /// </summary>
+    private static RouteHandlerBuilder RequireIdentityAdminOperation(this RouteHandlerBuilder builder, IdentityAdminOperation operation)
+        => builder.AddEndpointFilter(async (context, next) =>
+        {
+            var authorizer = context.HttpContext.RequestServices.GetRequiredService<IIdentityAdminAuthorizer>();
+            if (!await authorizer.IsAllowedAsync(operation, context.HttpContext.RequestAborted))
+                return Common.IdentityResult.Failure(IdentityErrors.AccessDenied(
+                    "You do not have permission to perform this user-management operation.")).ToHttpResult();
+            return await next(context);
+        });
 
     /// <summary>
     /// Normalises a route prefix: "Identity", "/Identity/" and "/Identity" all become "/Identity".

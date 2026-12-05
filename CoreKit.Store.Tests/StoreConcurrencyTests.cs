@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
@@ -14,7 +15,7 @@ namespace CoreKit.Store.Tests;
 /// a live ConcurrencyStamp token, so a write that loses a race against a concurrent
 /// edit must return the module's 409 failure (store.concurrency_conflict) instead of
 /// leaking DbUpdateConcurrencyException as an unhandled 500 — the Subscription
-/// payment-review precedent. Same SQLite harness as StoreServiceTests; the conflict
+/// payment-review precedent. Same provider-selectable harness as StoreServiceTests (D-062); the conflict
 /// is real, not stubbed: the service's context holds the store tracked with its
 /// original stamp while a SECOND context over the same connection rotates the stamp
 /// in the database, so the service's save updates zero rows and EF raises the
@@ -23,6 +24,7 @@ namespace CoreKit.Store.Tests;
 public sealed class StoreConcurrencyTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly DbContextOptions<StoreDbContext> _options;
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
@@ -33,12 +35,12 @@ public sealed class StoreConcurrencyTests : IDisposable
     public StoreConcurrencyTests()
     {
         _connection.Open();
-        _options = new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options;
+        _options = _testDb.Builder<StoreDbContext>(_connection).Options;
         _db = new StoreDbContext(_options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private StoreService Service()
     {

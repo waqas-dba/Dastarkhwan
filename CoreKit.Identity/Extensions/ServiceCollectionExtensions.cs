@@ -205,6 +205,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IUserLockoutRepository, UserLockoutRepository>();
         services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
         services.AddScoped<IEmailVerificationTokenRepository, EmailVerificationTokenRepository>();
+        services.AddScoped<IIdentityAuditRecorder, IdentityAuditRecorder>();
 
         // Focused collaborators.
         services.AddScoped<IAdministratorGuard>(sp => new AdministratorGuard(

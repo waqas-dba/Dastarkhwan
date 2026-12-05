@@ -1,0 +1,76 @@
+using System;
+using System.IO;
+using System.Linq;
+using Xunit;
+
+namespace CoreKit.Architecture.Tests;
+
+/// <summary>
+/// P3 SWEEP-1 (D-066) source pins for the API items whose fix is wiring, not
+/// behaviour a unit suite can execute: API-4 (endpoint-level authorization on
+/// the platform Identity users endpoints), API-6 (the Web host's global
+/// request-size ceiling) and API-8(iv) (platform reads partitioned separately
+/// from platform writes in the rate limiter). Each pin reads the production
+/// source and fails if the wiring is removed or weakened — the ST-02/ST-06
+/// source-scan precedent, at the level these suites can honestly support.
+/// </summary>
+public sealed class SweepOneSourcePinTests
+{
+    private static string ReadProduction(params string[] segments)
+    {
+        var path = Path.Combine(new[] { SolutionInventory.SolutionDir }.Concat(segments).ToArray());
+        Assert.True(File.Exists(path), $"Expected production file is missing: {path}");
+        return File.ReadAllText(path);
+    }
+
+    private static int Count(string source, string needle)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = source.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += needle.Length;
+        }
+        return count;
+    }
+
+    [Fact]
+    public void Platform_identity_users_endpoints_carry_endpoint_level_authorization()
+    {
+        var source = ReadProduction("CoreKit.Identity", "Endpoints", "IdentityEndpointExtensions.cs");
+
+        // The users group requires an authenticated caller at the endpoint layer…
+        Assert.Contains("users.RequireAuthorization()", source, StringComparison.Ordinal);
+        // …and every one of the six endpoints checks its own operation through
+        // the host authorizer: read ×2 (list, get), create ×1, update ×2
+        // (update, MFA reset — the operation ResetMfaAsync itself checks),
+        // delete ×1.
+        Assert.Equal(2, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.ReadUsers)"));
+        Assert.Equal(1, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.CreateUsers)"));
+        Assert.Equal(2, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.UpdateUsers)"));
+        Assert.Equal(1, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.DeleteUsers)"));
+        // The gate resolves the authorizer port, never a concrete host type.
+        Assert.Contains("GetRequiredService<IIdentityAdminAuthorizer>()", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_web_host_sets_a_global_request_size_ceiling()
+    {
+        var source = ReadProduction("Dastarkhwan.Web", "Program.cs");
+        // API-6: 1 MB global Kestrel ceiling (the recorded D-066 value).
+        Assert.Contains("options.Limits.MaxRequestBodySize = 1_048_576", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Platform_reads_are_rate_limited_separately_from_platform_writes()
+    {
+        var source = ReadProduction("Dastarkhwan.Web", "Composition", "ServiceComposition.cs");
+        // API-8(iv): reads partition separately at the higher limit; writes
+        // keep the standing 20/min.
+        Assert.Contains("\"platform-read:{actor}\"", source, StringComparison.Ordinal);
+        Assert.Contains("PermitLimit = 120", source, StringComparison.Ordinal);
+        Assert.Contains("\"platform-write:{actor}\"", source, StringComparison.Ordinal);
+        Assert.Contains("PermitLimit = 20", source, StringComparison.Ordinal);
+    }
+}

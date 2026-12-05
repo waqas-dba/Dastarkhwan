@@ -9,6 +9,10 @@
 <ItemGroup>
    	<FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\CoreKit.Tenant.Contracts\CoreKit.Tenant.Contracts.csproj" />
+    <!-- Contracts-only reference for IRlsSystemScope (RLS plan §5, D-063): background
+         services enter the RLS system scope through Access's public contract, never
+         through the CoreKit.Access implementation project. -->
+    <ProjectReference Include="..\CoreKit.Access.Contracts\CoreKit.Access.Contracts.csproj" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.13" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.13" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Tools" Version="10.0.13">

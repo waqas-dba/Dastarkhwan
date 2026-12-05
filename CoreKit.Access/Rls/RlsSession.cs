@@ -15,15 +15,40 @@ internal static class RlsSession
     {
         public RlsState State;
         public bool Has;
+
+        /// <summary>True when the applied sync was transaction-local (E-8, plan §2.2):
+        /// those values die with the transaction, so they must never justify skipping
+        /// a later session-level sync.</summary>
+        public bool Local;
     }
 
     private static readonly ConditionalWeakTable<DbConnection, Applied> Table = new();
 
-    private const string Sql =
-        "SELECT set_config('app.current_user_id', @u, false), " +
-        "       set_config('app.current_tenant_id', @t, false), " +
-        "       set_config('app.is_platform_admin', @a, false), " +
-        "       set_config('app.is_system', @s, false)";
+    /// <summary>
+    /// The sync statement for one locality (E-8 resolution, RLS plan §2.2): with a
+    /// transaction attached the GUCs are transaction-local (<c>true</c>) so they live
+    /// and die with the transaction and a rollback removes them by construction;
+    /// on a bare connection they are session-level (<c>false</c>).
+    /// </summary>
+    internal static string SqlFor(bool transactionLocal)
+    {
+        var local = transactionLocal ? "true" : "false";
+        return
+            $"SELECT set_config('app.current_user_id', @u, {local}), " +
+            $"       set_config('app.current_tenant_id', @t, {local}), " +
+            $"       set_config('app.is_platform_admin', @a, {local}), " +
+            $"       set_config('app.is_system', @s, {local})";
+    }
+
+    /// <summary>
+    /// Whether an already-applied sync makes a new sync unnecessary. A prior
+    /// transaction-local sync never justifies skipping a session-level sync (the
+    /// local values died with their transaction); every other same-state repeat
+    /// may be skipped. The transaction interceptor also invalidates on every
+    /// transaction end — this rule is the belt-and-braces half (plan §2.2 point 3).
+    /// </summary>
+    internal static bool ShouldSkip(bool has, RlsState applied, bool appliedLocal, RlsState desired, bool nowLocal)
+        => has && applied.Equals(desired) && !(appliedLocal && !nowLocal);
 
     public static bool IsNpgsql(DbConnection c) => c.GetType().FullName == "Npgsql.NpgsqlConnection";
 
@@ -36,22 +61,24 @@ internal static class RlsSession
     {
         if (c is null || !IsNpgsql(c) || c.State != ConnectionState.Open) return;
         var applied = Table.GetOrCreateValue(c);
-        if (applied.Has && applied.State.Equals(desired)) return;
+        if (ShouldSkip(applied.Has, applied.State, applied.Local, desired, transaction is not null)) return;
         await using var cmd = Build(c, desired, transaction);
         await cmd.ExecuteNonQueryAsync(ct);
         applied.State = desired;
         applied.Has = true;
+        applied.Local = transaction is not null;
     }
 
     public static void Sync(DbConnection? c, RlsState desired, DbTransaction? transaction = null)
     {
         if (c is null || !IsNpgsql(c) || c.State != ConnectionState.Open) return;
         var applied = Table.GetOrCreateValue(c);
-        if (applied.Has && applied.State.Equals(desired)) return;
+        if (ShouldSkip(applied.Has, applied.State, applied.Local, desired, transaction is not null)) return;
         using var cmd = Build(c, desired, transaction);
         cmd.ExecuteNonQuery();
         applied.State = desired;
         applied.Has = true;
+        applied.Local = transaction is not null;
     }
 
     /// <summary>Clears the variables before the connection returns to the pool (matters behind PgBouncer).</summary>
@@ -94,7 +121,7 @@ internal static class RlsSession
     {
         var cmd = c.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = Sql;
+        cmd.CommandText = SqlFor(transaction is not null);
         Add(cmd, "u", state.UserId?.ToString("D") ?? string.Empty);
         Add(cmd, "t", state.TenantId?.ToString("D") ?? string.Empty);
         Add(cmd, "a", state.IsPlatformAdmin ? "true" : "false");

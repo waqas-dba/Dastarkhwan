@@ -18,11 +18,13 @@ public sealed class PhoneIdentityTests : IDisposable
     public PhoneIdentityTests()
     {
         _env = new TestEnv();
-        _registration = new RegistrationService(
-            _env.UserRepository, _env.Hasher, new FakeIdentityBackgroundWork(),
-            Options.Create(new IdentityRegistrationOptions()), _env.Time,
-            NullLogger<RegistrationService>.Instance);
+        _registration = CreateRegistration(new IdentityRegistrationOptions());
     }
+
+    private RegistrationService CreateRegistration(IdentityRegistrationOptions options) => new(
+        _env.UserRepository, _env.Hasher, new FakeIdentityBackgroundWork(),
+        Options.Create(options), _env.Time,
+        NullLogger<RegistrationService>.Instance);
 
     public void Dispose() => _env.Dispose();
 
@@ -53,11 +55,53 @@ public sealed class PhoneIdentityTests : IDisposable
     }
 
     [Fact]
-    public async Task Register_WithDuplicatePhone_IsRejected_AndCreatesNoAccount()
+    public void RegistrationOptions_RevealMobileConflict_DefaultsToConcealed()
+    {
+        // SEC-2/BL-1 / owner ruling F-1 (D-054): the shipped default must conceal
+        // a duplicate mobile. Defaulting to reveal made signup a probe for which
+        // mobile numbers are registered.
+        Assert.False(new IdentityRegistrationOptions().RevealMobileConflict);
+    }
+
+    [Fact]
+    public async Task Register_WithDuplicatePhone_ByDefault_IsConcealed_AndCreatesNoAccount()
     {
         // The owner's number, typed in its local spelling: normalization makes
-        // it the same phone, so the duplicate is caught.
+        // it the same phone, so the duplicate is caught — but by default the
+        // caller is NOT told (D-054): the answer is the same silent success a
+        // duplicate e-mail gets, so the response reveals nothing about whether
+        // the number is registered.
         var result = await _registration.RegisterAsync(Signup("second@example.com", "03001000001"));
+
+        ResultAssert.Ok(result);
+
+        using var db = _env.NewContext();
+        Assert.False(await db.Users.AnyAsync(
+            u => u.NormalizedEmail == IdentityNormalizer.NormalizeEmail("second@example.com")));
+    }
+
+    [Fact]
+    public async Task Register_WithDuplicateEmail_IsConcealed_AndCreatesNoAccount()
+    {
+        // The reference posture the duplicate-mobile default must match (D-054):
+        // a duplicate e-mail is silently accepted and creates no account.
+        var result = await _registration.RegisterAsync(Signup("owner@example.com", "03219998887"));
+
+        ResultAssert.Ok(result);
+
+        using var db = _env.NewContext();
+        Assert.False(await db.Users.AnyAsync(
+            u => u.NormalizedMobile == "+923219998887"));
+    }
+
+    [Fact]
+    public async Task Register_WithDuplicatePhone_WhenRevealOptedIn_IsRejected_AndCreatesNoAccount()
+    {
+        // The opt-in is retained (D-054): only an explicit RevealMobileConflict=true
+        // restores the 409 conflict answer for a duplicate mobile.
+        var revealing = CreateRegistration(new IdentityRegistrationOptions { RevealMobileConflict = true });
+
+        var result = await revealing.RegisterAsync(Signup("second@example.com", "03001000001"));
 
         ResultAssert.Fails(result, IdentityErrorKind.Conflict, "conflict");
 

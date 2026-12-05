@@ -1,0 +1,288 @@
+using CoreKit.Access.Persistence;
+using CoreKit.Identity.Persistence;
+using CoreKit.Store.Persistence;
+using CoreKit.Subscription.Persistence;
+using CoreKit.Tenant.Persistence;
+using Dastarkhwan.Integration;
+using Dastarkhwan.Web.Composition;
+using Dastarkhwan.Web.Configuration;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using System.Data.Common;
+using System.Net;
+using System.Net.Sockets;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+namespace Dastarkhwan.WebHttp.Tests;
+
+/// <summary>
+/// Theme C (QA-1, D-061): boots the REAL Web pipeline over real HTTP.
+///
+/// Harness choice — the manual host (brief route (b)), not WebApplicationFactory:
+/// Microsoft.AspNetCore.Mvc.Testing 10.0.0 RESTORES in this environment (verified
+/// against a scratch project), but the factory boots the unmodified Program.cs,
+/// whose startup gate (<c>ValidateDatabaseAsync</c>) MIGRATES every module database
+/// in Development. The module migrations are Npgsql migrations and several carry
+/// raw PostgreSQL SQL (e.g. Subscription's
+/// <c>CREATE UNIQUE INDEX ... ON subscription."SUB_ManualPayments" (upper(...))</c>),
+/// so they cannot execute on the SQLite contexts this suite substitutes; the
+/// non-Development gate instead demands zero pending migrations, which is equally
+/// unreachable without running them. The factory offers no supported seam to skip
+/// or replace that startup step, so route (a) is infeasible for this host.
+///
+/// This host therefore replicates Program.cs's exact sequence against the SAME
+/// public composition methods Program itself calls (D-032), with exactly two
+/// test-only substitutions, both made BEFORE the provider is built:
+///   1. every module DbContext registration is removed and re-registered on
+///      SQLite (one temp file per context — the suites' proven provider), and
+///   2. the Development MigrateAsync gate is replaced by EnsureCreated per
+///      context, the schema path every module suite already proves on SQLite.
+/// Everything else — service registrations and their order, startup steps
+/// (initial-admin seed, tenant-role reconciliation), middleware order, endpoint
+/// mapping, rate-limit policies — is the production composition, unchanged.
+/// No production code was modified for this suite.
+/// </summary>
+public sealed class WebHttpHost : IAsyncDisposable
+{
+    private readonly WebApplication _app;
+    private readonly string _directory;
+
+    private WebHttpHost(WebApplication app, string directory, HttpClient client)
+    {
+        _app = app;
+        _directory = directory;
+        Client = client;
+    }
+
+    public HttpClient Client { get; }
+
+    public IServiceProvider Services => _app.Services;
+
+    /// <param name="configurationOverrides">Optional per-test configuration
+    /// overrides, applied over <see cref="TestConfiguration"/> — for tests that
+    /// need a production value the shared test configuration deliberately
+    /// relaxes (e.g. the identity-auth rate-limit test, N-3/D-068, restores the
+    /// production Identity:RateLimit permit limit on its own host).</param>
+    public static async Task<WebHttpHost> StartAsync(
+        IReadOnlyDictionary<string, string?>? configurationOverrides = null)
+    {
+        var directory = Path.Combine(
+            Path.GetTempPath(), "dastarkhwan-webhttp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            EnvironmentName = Environments.Development,
+            ContentRootPath = FindWebProjectDirectory(),
+            ApplicationName = "Dastarkhwan.Web",
+        });
+        builder.Configuration.AddEnvironmentVariableExpansion();
+        var configuration = TestConfiguration();
+        if (configurationOverrides is not null)
+            foreach (var (key, value) in configurationOverrides)
+                configuration[key] = value;
+        builder.Configuration.AddInMemoryCollection(configuration);
+        // Kestrel cannot bind a dynamic port to "localhost"; reserve one free
+        // loopback port and bind it on both loopback families. The client then
+        // addresses the host as "localhost" — the name the Development platform
+        // host gate (D-024) answers to — on that same port.
+        var port = ReserveLoopbackPort();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}", $"http://[::1]:{port}");
+
+        // Program.cs's registration sequence, verbatim (D-032 composition root).
+        var allowedOrigins = builder.AddWebPlatformServices();
+        builder.AddCoreKitModules();
+        builder.AddRateLimiting();
+        builder.AddHostInfrastructure();
+        builder.Services.AddProductPermissions();
+
+        // Test substitution 1: SQLite contexts (see class remarks).
+        ReplaceModuleDbContextsWithSqlite(builder.Services, directory);
+
+        var app = builder.Build();
+
+        // Test substitution 2: EnsureCreated in place of the Development
+        // MigrateAsync gate (see class remarks). The remaining startup steps
+        // are Program.cs's own, in Program.cs's order.
+        using (var scope = app.Services.CreateScope())
+        {
+            var sp = scope.ServiceProvider;
+            await sp.GetRequiredService<IdentityDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<TenantDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<AccessDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<SubscriptionDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<StoreDbContext>().Database.EnsureCreatedAsync();
+        }
+        app.LogCorsConfigurationWarning(allowedOrigins);
+        await app.SeedInitialAdminAsync();
+        await app.Services.ReconcileTenantRolesAsync();
+
+        // Program.cs's pipeline/mapping sequence, verbatim.
+        app.MapHealthEndpoints();
+        app.UseCoreKitPipeline();
+        app.MapPlatformRoutes();
+        app.MapApplicationEndpoints();
+        app.MapDevelopmentEndpoints();
+
+        await app.StartAsync();
+
+        var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}") };
+        return new WebHttpHost(app, directory, client);
+    }
+
+    private static int ReserveLoopbackPort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try { return ((IPEndPoint)listener.LocalEndpoint).Port; }
+        finally { listener.Stop(); }
+    }
+
+    /// <summary>
+    /// Throwaway test configuration. Development relaxes the startup guards and
+    /// email is the Console sender (tokens land in the host's DevEmailInbox).
+    /// The JWT key is a test-only value that satisfies Identity's strength and
+    /// placeholder rules (32+ bytes, varied, no known placeholder phrase).
+    /// Identity:RateLimit is raised (never disabled) so the seed flow's handful
+    /// of register/verify/login calls cannot trip the per-IP auth limiter by
+    /// construction; the store.public policy under test in the rate-limit suite
+    /// is NOT touched. The platform admin seed uses Program.cs's own opt-in
+    /// seeding path (Identity:Seed) with test-only credentials.
+    /// </summary>
+    private static Dictionary<string, string?> TestConfiguration() => new()
+    {
+        ["Identity:Jwt:SigningKey"] = "webhttp-harness-jwt-key-9f2c7a41e5b83d06a1f4c7e902b5d8a3f6c1e4",
+        ["Identity:PlatformTotp:EncryptionKey"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ["Identity:Seed:Enabled"] = "true",
+        ["Identity:Seed:AdminEmail"] = WebHttpSeed.PlatformAdminEmail,
+        ["Identity:Seed:AdminPassword"] = WebHttpSeed.PlatformAdminPassword,
+        ["Identity:Seed:AdminMobile"] = "03009998887",
+        ["Identity:RateLimit:PermitLimit"] = "100",
+        ["Logging:LogLevel:Default"] = "Warning",
+        ["Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command"] = "Warning",
+    };
+
+    private static void ReplaceModuleDbContextsWithSqlite(IServiceCollection services, string directory)
+    {
+        Replace<IdentityDbContext>(services, Path.Combine(directory, "identity.db"));
+        Replace<TenantDbContext>(services, Path.Combine(directory, "tenant.db"));
+        // AccessDbContext's model carries a CHECK constraint written with
+        // PostgreSQL's chr() (AccessDbContext.cs, CK_ACCESS_AuditEntries_Actor);
+        // SQLite has no chr(). The Access suite's own answer is an interceptor
+        // registering chr as a SQLite function on every opened connection —
+        // the same precedent is applied here, to this context only.
+        Replace<AccessDbContext>(services, Path.Combine(directory, "access.db"),
+            options => options.AddInterceptors(new RegisterSqliteChrFunction()));
+        Replace<SubscriptionDbContext>(services, Path.Combine(directory, "subscription.db"));
+        Replace<StoreDbContext>(services, Path.Combine(directory, "store.db"));
+    }
+
+    /// <summary>The Access.Tests precedent (AccessBackgroundContextTests):
+    /// registers PostgreSQL's chr(int) as a SQLite user function so the Access
+    /// model's CHECK constraint can be created and evaluated on SQLite.</summary>
+    private sealed class RegisterSqliteChrFunction : DbConnectionInterceptor
+    {
+        public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+            => Register(connection);
+
+        public override Task ConnectionOpenedAsync(
+            DbConnection connection, ConnectionEndEventData eventData, CancellationToken cancellationToken = default)
+        {
+            Register(connection);
+            return Task.CompletedTask;
+        }
+
+        private static void Register(DbConnection connection)
+        {
+            if (connection is SqliteConnection sqlite)
+                sqlite.CreateFunction("chr", (int code) => char.ConvertFromUtf32(code), isDeterministic: true);
+        }
+    }
+
+    /// <summary>
+    /// Removes every descriptor the module's own Add* method registered for the
+    /// context and re-registers the context on SQLite. The removal rule is
+    /// deliberately wider than the four obvious service types: AddDbContextPool
+    /// also registers EF-internal per-context services (IDbContextPool&lt;T&gt;,
+    /// IScopedDbContextLease&lt;T&gt;, …) whose singleton lifetimes capture the
+    /// original options registration — leaving them behind makes the provider
+    /// fail validation ("cannot consume scoped DbContextOptions from singleton
+    /// IDbContextPool"). So: the context type itself, plus every EF-namespaced
+    /// generic service keyed by it (its options, pooled factory, pool, lease
+    /// and options configurations). Nothing in production code resolves any of
+    /// these directly (verified by grep), and EF re-registers its internals
+    /// for the replacement registration.
+    /// </summary>
+    private static void Replace<TContext>(
+        IServiceCollection services, string file, Action<DbContextOptionsBuilder>? configure = null)
+        where TContext : DbContext
+    {
+        var doomed = services.Where(d => IsContextService(d.ServiceType, typeof(TContext))).ToList();
+        foreach (var descriptor in doomed)
+            services.Remove(descriptor);
+
+        services.AddDbContext<TContext>(options =>
+        {
+            options.UseSqlite($"Data Source={file}");
+            configure?.Invoke(options);
+        });
+    }
+
+    private static bool IsContextService(Type serviceType, Type contextType)
+    {
+        if (serviceType == contextType)
+            return true;
+        if (!serviceType.IsGenericType || !serviceType.GetGenericArguments().Contains(contextType))
+            return false;
+        return serviceType.Namespace is not null &&
+            serviceType.Namespace.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal);
+    }
+
+    private static string FindWebProjectDirectory()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Dastarkhwan.Web", "Dastarkhwan.Web.csproj")))
+            dir = dir.Parent;
+        if (dir is null)
+            throw new InvalidOperationException(
+                $"Could not locate the repository root above '{AppContext.BaseDirectory}'.");
+        return Path.Combine(dir.FullName, "Dastarkhwan.Web");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Client.Dispose();
+        await _app.StopAsync();
+        await _app.DisposeAsync();
+        try { Directory.Delete(_directory, recursive: true); }
+        catch (IOException) { /* best effort: temp files are per-run and disposable */ }
+        catch (UnauthorizedAccessException) { /* best effort, as above */ }
+    }
+}
+
+/// <summary>The fixed seed identities for the suite. Every value is test-only,
+/// unique to this suite, and never a real credential.</summary>
+public static class WebHttpSeed
+{
+    public const string PlatformAdminEmail = "webhttp.platform@example.com";
+    public const string PlatformAdminPassword = "WebHttp!Platform-2026";
+
+    public const string TenantAEmail = "webhttp.tenant.a@example.com";
+    public const string TenantAPassword = "WebHttp!TenantA-2026";
+    public const string TenantAMobile = "03001110001";
+    public const string TenantABusinessName = "WebHttp Spice House";
+    public const string PublicSlug = "webhttp-spice-house";
+
+    public const string TenantBEmail = "webhttp.tenant.b@example.com";
+    public const string TenantBPassword = "WebHttp!TenantB-2026";
+    public const string TenantBMobile = "03001110002";
+    public const string TenantBBusinessName = "WebHttp Draft Cafe";
+    public const string DraftSlug = "webhttp-draft-cafe";
+
+    public const string UnknownSlug = "webhttp-no-such-store";
+}

@@ -5,6 +5,7 @@ using CoreKit.Access.Rls;
 using CoreKit.Identity.Constants;
 using CoreKit.Identity.Endpoints;
 using CoreKit.Identity.Persistence;
+using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Endpoints;
@@ -43,6 +44,10 @@ public static class PipelineComposition
             TenantDbContext tenant,
             AccessDbContext access,
             SubscriptionDbContext subscription,
+            // QA-6 (Deep Independent Review 2026-12-05): startup migrates
+            // FIVE contexts; readiness must probe all five — a dead Store
+            // database previously still reported "ready".
+            StoreDbContext store,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -55,7 +60,8 @@ public static class PipelineComposition
                         identity.Database.CanConnectAsync(timeout.Token),
                         tenant.Database.CanConnectAsync(timeout.Token),
                         access.Database.CanConnectAsync(timeout.Token),
-                        subscription.Database.CanConnectAsync(timeout.Token));
+                        subscription.Database.CanConnectAsync(timeout.Token),
+                        store.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;

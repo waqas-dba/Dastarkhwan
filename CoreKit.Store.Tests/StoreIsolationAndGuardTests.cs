@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using CoreKit.Store.Tests.Support;
 
 namespace CoreKit.Store.Tests;
 
@@ -19,6 +20,7 @@ namespace CoreKit.Store.Tests;
 public sealed class StoreIsolationAndGuardTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
     private readonly StoreDbContext _db;
     private readonly TestTenant _tenant = new();
     private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
@@ -28,11 +30,11 @@ public sealed class StoreIsolationAndGuardTests : IDisposable
     public StoreIsolationAndGuardTests()
     {
         _connection.Open();
-        _db = new StoreDbContext(new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options, _tenant);
+        _db = new StoreDbContext(_testDb.Builder<StoreDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
     }
 
-    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private StoreService Service(IStorePermissionChecker? checker, bool withActor = true)
     {

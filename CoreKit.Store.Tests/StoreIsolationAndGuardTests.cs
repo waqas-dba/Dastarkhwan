@@ -151,6 +151,49 @@ public sealed class StoreIsolationAndGuardTests : IDisposable
     }
 
     [Fact]
+    public async Task Write_paths_use_the_fresh_permission_check_not_the_standard_one()
+    {
+        // ST-02 fake upgrade (spec §B.3): the checker grants Manage on the STANDARD
+        // check but not on the FRESH one. If the write path consulted the standard
+        // (cache-backed) answer it would proceed; the D-030 rule says writes re-check
+        // fresh, so the update must be denied — and the recording proves which check ran.
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId, "store-a");
+        _tenant.Id = tenantId;
+        var checker = new FakeStorePermissionChecker(false, StorePermissionNames.View, StorePermissionNames.Manage);
+        checker.FreshAllowed.Remove(StorePermissionNames.Manage);
+
+        var update = await Service(checker).UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Renamed", null, null, null, null, null, null, "PKR", "en-PK", true));
+
+        Assert.False(update.IsSuccess);
+        Assert.Equal("store.forbidden", update.Failure!.Code);
+        Assert.Contains(StorePermissionNames.Manage, checker.FreshChecks);
+        Assert.DoesNotContain(StorePermissionNames.Manage, checker.StandardChecks);
+    }
+
+    [Fact]
+    public async Task Write_proceeds_on_a_fresh_allowance_the_standard_check_denies()
+    {
+        // The mirror image: the standard check denies Manage (a stale cached answer
+        // would block the write), the fresh check grants it — the write must succeed,
+        // which is only possible if the service asked the fresh question.
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId, "store-a");
+        _tenant.Id = tenantId;
+        var checker = new FakeStorePermissionChecker(false, StorePermissionNames.View);
+        checker.FreshAllowed.Add(StorePermissionNames.Manage);
+
+        var update = await Service(checker).UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Renamed", null, null, null, null, null, null, "PKR", "en-PK", true));
+
+        Assert.True(update.IsSuccess);
+        Assert.Equal("Renamed", update.Value!.Name);
+        Assert.Contains(StorePermissionNames.Manage, checker.FreshChecks);
+        Assert.DoesNotContain(StorePermissionNames.Manage, checker.StandardChecks);
+    }
+
+    [Fact]
     public async Task Guard_fails_closed_for_an_actor_when_no_checker_is_wired()
     {
         var tenantId = Guid.NewGuid();

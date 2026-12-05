@@ -93,6 +93,36 @@ public sealed class StoreService : IStoreService
         return false;
     }
 
+    // Optimistic-concurrency mapping (the Subscription payment-review precedent): the
+    // Store row carries a live ConcurrencyStamp token, so a save that loses a race
+    // against a concurrent edit throws DbUpdateConcurrencyException. That is a caller
+    // conflict, not a server fault — it maps to the same 409 class as the module's
+    // other state conflicts (store.already_exists, store.invalid_transition) instead
+    // of surfacing as an unhandled 500. The tracker is cleared so the failed unit of
+    // work cannot leak stale state into a later operation on this context.
+    private const string ConcurrencyConflictCode = "store.concurrency_conflict";
+    private const string ConcurrencyConflictMessage = "The store changed concurrently; reload before saving again.";
+
+    private static StoreResult<StoreDto> ConcurrencyConflict()
+        => Fail<StoreDto>(ConcurrencyConflictCode, ConcurrencyConflictMessage, 409);
+
+    /// <summary>Saves the pending changes, returning the 409 concurrency failure to
+    /// return to the caller, or null when the save succeeded. Callers whose save can
+    /// also lose a unique-index race keep their own catch for that case.</summary>
+    private async Task<StoreResult<StoreDto>?> TrySaveAsync(CancellationToken ct)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            return null;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict();
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // Creation — the one-store rule. Runs inside a transaction holding a tenant-scoped
     // PostgreSQL advisory transaction lock (the AccessUnitOfWork precedent): concurrent
@@ -152,6 +182,14 @@ public sealed class StoreService : IStoreService
                 return StoreResult<StoreDto>.Success(ToDto(row));
             });
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Creation only inserts, so the concurrency token cannot normally be the
+            // arbitrator here; mapped anyway so no StoreService save can ever leak the
+            // raw exception as a 500 (the standing catch discipline for this module).
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict();
+        }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
             // A create that raced past the checks lost to one of the unique indexes;
@@ -206,7 +244,7 @@ public sealed class StoreService : IStoreService
         row.IsPublic = request.IsPublic;
         Touch(row);
         StageAudit(row, "store.profile_updated", null);
-        await _db.SaveChangesAsync(ct);
+        if (await TrySaveAsync(ct) is { } conflict) return conflict;
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 
@@ -224,7 +262,7 @@ public sealed class StoreService : IStoreService
         row.CoverUrl = CleanText(request.CoverUrl);
         Touch(row);
         StageAudit(row, "store.branding_updated", null);
-        await _db.SaveChangesAsync(ct);
+        if (await TrySaveAsync(ct) is { } conflict) return conflict;
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 
@@ -256,6 +294,11 @@ public sealed class StoreService : IStoreService
         Touch(row);
         StageAudit(row, "store.slug_changed", $"Slug changed from '{oldSlug}' to '{slug}'.");
         try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict();
+        }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
             _db.ChangeTracker.Clear();
@@ -290,7 +333,7 @@ public sealed class StoreService : IStoreService
         row.Status = target;
         Touch(row);
         StageAudit(row, operation, request?.Reason);
-        await _db.SaveChangesAsync(ct);
+        if (await TrySaveAsync(ct) is { } conflict) return conflict;
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 

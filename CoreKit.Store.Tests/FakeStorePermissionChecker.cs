@@ -5,9 +5,15 @@ namespace CoreKit.Store.Tests;
 
 /// <summary>
 /// Test double for the Store permission port (D-048). Either allows everything
-/// (the privileged-operator harness) or allows only the named permissions; the scope
-/// and freshness variants all answer the same way — denial tests deny across the board.
+/// (the privileged-operator harness) or allows only the named permissions.
 /// Mirrors FakeSubscriptionPermissionChecker.
+///
+/// ST-02 upgrade (spec §G/§B.3 — the #1 fake to upgrade before ST-02): the standard,
+/// fresh and platform variants now answer INDEPENDENTLY and every check is recorded,
+/// so a test can prove a write path used the fresh (cache-bypassing) check rather
+/// than the standard one. By default the fresh and platform sets mirror the standard
+/// set, which preserves the pre-upgrade behaviour of every existing test; a test
+/// diverges them through <see cref="FreshAllowed"/> / <see cref="PlatformAllowed"/>.
 /// </summary>
 public sealed class FakeStorePermissionChecker : IStorePermissionChecker
 {
@@ -18,16 +24,43 @@ public sealed class FakeStorePermissionChecker : IStorePermissionChecker
     {
         _allowAll = allowAll;
         _allowed = new HashSet<string>(allowed, StringComparer.Ordinal);
+        FreshAllowed = new HashSet<string>(_allowed, StringComparer.Ordinal);
+        PlatformAllowed = new HashSet<string>(_allowed, StringComparer.Ordinal);
     }
 
+    /// <summary>Permissions the FRESH check grants. Starts as a copy of the standard
+    /// set; remove or add entries to make the fresh answer diverge from the standard one.</summary>
+    public HashSet<string> FreshAllowed { get; }
+
+    /// <summary>Permissions the PLATFORM check grants. Starts as a copy of the standard set.</summary>
+    public HashSet<string> PlatformAllowed { get; }
+
+    /// <summary>Every permission asked through the standard check, in call order.</summary>
+    public List<string> StandardChecks { get; } = new();
+
+    /// <summary>Every permission asked through the fresh check, in call order.</summary>
+    public List<string> FreshChecks { get; } = new();
+
+    /// <summary>Every permission asked through the platform check, in call order.</summary>
+    public List<string> PlatformChecks { get; } = new();
+
     public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
-        => Task.FromResult(_allowAll || _allowed.Contains(permission));
+    {
+        StandardChecks.Add(permission);
+        return Task.FromResult(_allowAll || _allowed.Contains(permission));
+    }
 
     public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
-        => Task.FromResult(_allowAll || _allowed.Contains(permission));
+    {
+        FreshChecks.Add(permission);
+        return Task.FromResult(_allowAll || FreshAllowed.Contains(permission));
+    }
 
     public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
-        => Task.FromResult(_allowAll || _allowed.Contains(permission));
+    {
+        PlatformChecks.Add(permission);
+        return Task.FromResult(_allowAll || PlatformAllowed.Contains(permission));
+    }
 }
 
 /// <summary>Test double for Tenant's existence lookup: only the registered ids exist.</summary>

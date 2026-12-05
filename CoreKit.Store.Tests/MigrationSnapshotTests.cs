@@ -82,6 +82,11 @@ public sealed class MigrationSnapshotTests
             .UseSqlite("DataSource=:memory:")
             .Options;
         using var db = new StoreDbContext(options);
-        return db.Model;
+        // The design-time model, NOT db.Model: the runtime model is read-optimized and
+        // EF Core strips check-constraint metadata from it — GetCheckConstraints throws
+        // InvalidOperationException on it and directs callers here (this is the failure
+        // CI #176 reported). The design-time model is the same live model in full form,
+        // so the snapshot-parity comparison above is unaffected by the switch.
+        return db.GetService<IDesignTimeModel>().Model;
     }
 }

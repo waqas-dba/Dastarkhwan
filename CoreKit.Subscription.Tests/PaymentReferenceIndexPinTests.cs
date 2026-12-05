@@ -49,9 +49,17 @@ public sealed class PaymentReferenceIndexPinTests
         var source = File.ReadAllText(migrationPath);
         Assert.Contains("CREATE UNIQUE INDEX", source, StringComparison.Ordinal);
         Assert.Contains(IndexName, source, StringComparison.Ordinal);
-        Assert.Contains("upper(\"Method\")", source, StringComparison.Ordinal);
-        Assert.Contains("upper(\"Reference\")", source, StringComparison.Ordinal);
-        Assert.Contains("WHERE \"Status\" <> 'Rejected'", source, StringComparison.Ordinal);
+        // The quote-bearing fragments are asserted in the migration's LITERAL source
+        // representation: the SQL lives inside a C# string literal in the migration,
+        // so each of its double quotes appears in the file text escaped (\" in the
+        // raw bytes). Asserting the unescaped SQL value instead searches for text
+        // the file never contains — that mismatch, not any change to the migration,
+        // is what CI run #175 caught (D-069). The fragments below therefore carry
+        // the backslashes the file carries; the pinned content is unchanged: both
+        // upper() expressions and the Rejected-exclusion predicate.
+        Assert.Contains("upper(\\\"Method\\\")", source, StringComparison.Ordinal);
+        Assert.Contains("upper(\\\"Reference\\\")", source, StringComparison.Ordinal);
+        Assert.Contains("WHERE \\\"Status\\\" <> 'Rejected'", source, StringComparison.Ordinal);
     }
 
     [Fact]

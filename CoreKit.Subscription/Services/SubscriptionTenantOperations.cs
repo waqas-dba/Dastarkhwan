@@ -169,6 +169,23 @@ public sealed partial class SubscriptionService
     {
         // Platform/system operation: cross-tenant by design (permission-guarded).
         var row = await CurrentSubscriptions().IgnoreQueryFilters().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null && status == SubscriptionStatus.Active)
+        {
+            // D-069: Expired sits OUTSIDE CurrentSubscriptions() (the current set is
+            // Pending/Trialing/Active/PastDue/Suspended), yet the reactivation
+            // transition table below admits Expired — so resolving only inside the
+            // current set answered not_found for an existing Expired row, and the
+            // transition checks (including the BL-6 period-ended refusal) could
+            // never fire for exactly the rows they govern. The fallback mirrors
+            // ExtendGracePeriodAsync's no-current-row resolution (newest row by
+            // start), narrowed to the one non-current status reactivation admits.
+            // Suspend needs no fallback — its whole accepted set is current — and
+            // a tenant with no Expired row either keeps the not_found below, so
+            // the missing/foreign-tenant semantics are unchanged.
+            row = await _db.Subscriptions.IgnoreQueryFilters().Include(x => x.Overrides)
+                .OrderByDescending(x => x.StartsAtUtc)
+                .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Status == SubscriptionStatus.Expired, ct);
+        }
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
         var allowed = status == SubscriptionStatus.Suspended
             ? row.Status is SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Trialing

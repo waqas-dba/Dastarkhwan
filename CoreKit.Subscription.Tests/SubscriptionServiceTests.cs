@@ -604,6 +604,62 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Platform_reactivate_succeeds_for_an_expired_row_whose_period_is_still_live()
+    {
+        // D-069 regression: Expired sits outside the current-subscription set the
+        // platform status change resolves in, so before the fallback existed this
+        // row answered not_found and NO Expired row could ever be reactivated —
+        // the BL-6 refusal above was unreachable for the same reason. Here the
+        // period has NOT ended (the zero-grace case the BL-6 comment sanctions),
+        // so resolution must admit the row and reactivation must succeed.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("LIVEEXPIRED", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "liveexpired");
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        row.Status = SubscriptionStatus.Expired;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        var reactivated = await _service.ReactivateAsync(tenantId, new ChangeSubscriptionRequest("operator revival"));
+        Assert.True(reactivated.IsSuccess);
+        Assert.Equal(SubscriptionStatus.Active, reactivated.Value!.Status);
+    }
+
+    [Fact]
+    public async Task Platform_reactivate_reports_not_found_when_the_tenant_has_no_subscription()
+    {
+        // D-069 companion: the Expired fallback changed nothing for a tenant with
+        // no subscription row at all — the answer stays the plain not_found.
+        var reactivated = await _service.ReactivateAsync(Guid.NewGuid(), new ChangeSubscriptionRequest("operator revival"));
+        Assert.False(reactivated.IsSuccess);
+        Assert.Equal("subscription.not_found", reactivated.Failure!.Code);
+        Assert.Equal(404, reactivated.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Platform_reactivate_reports_not_found_for_a_cancelled_row()
+    {
+        // D-069 companion: the fallback is narrowed to Expired, the one
+        // non-current status the reactivation transition table admits. A
+        // Cancelled row is final and keeps answering not_found, exactly as
+        // before the fallback existed.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("CANCELLEDREACT", trialDays: 0);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "cancelledreact");
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        row.Status = SubscriptionStatus.Cancelled;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        var reactivated = await _service.ReactivateAsync(tenantId, new ChangeSubscriptionRequest("operator revival"));
+        Assert.False(reactivated.IsSuccess);
+        Assert.Equal("subscription.not_found", reactivated.Failure!.Code);
+        Assert.Equal(404, reactivated.Failure.HttpStatus);
+    }
+
+    [Fact]
     public async Task Banked_grace_extension_extends_entitlement_past_the_period_end_until_it_is_spent()
     {
         // BL-4 (D-066): the entitlement reader's not-yet-swept window used to

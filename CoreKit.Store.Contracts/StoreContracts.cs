@@ -139,6 +139,85 @@ public sealed record ChangeBranchStatusRequest(string? Reason = null);
 public sealed record StoreBranchListDto(IReadOnlyList<StoreBranchDto> Items, int Page, int PageSize, int TotalCount,
     int BranchCount, int? BranchLimit, bool IsUnlimited, bool IsOverLimit);
 
+/// <summary>
+/// One open interval of a branch day, in branch-local wall time (ST-06, STR-FR-018).
+/// The interval is open-inclusive / close-exclusive: the branch is open at OpensAt
+/// and closed at ClosesAt. ClosesAt earlier than OpensAt is an OVERNIGHT interval —
+/// it closes after local midnight (18:00–02:00 is the canonical late-night food
+/// pattern). OpensAt equal to ClosesAt is not a valid interval and is rejected at
+/// write time: it cannot be distinguished from a zero-length data-entry error, and
+/// there is deliberately no "24-hour" encoding (D-050).
+/// </summary>
+public sealed record BranchHoursIntervalDto(TimeOnly OpensAt, TimeOnly ClosesAt);
+
+/// <summary>The weekly schedule for one weekday: zero or more intervals (an absent
+/// day, or a day with an empty list, is a closed day — there is no IsClosed flag on
+/// weekly hours, because a flag plus rows would invite contradiction, STR-DB-003).</summary>
+public sealed record BranchDayHoursDto(DayOfWeek Day, IReadOnlyList<BranchHoursIntervalDto> Intervals);
+
+/// <summary>
+/// One special date's override SET (standards addendum A1): either the date is
+/// closed all day (IsClosed, no intervals — Eid, a renovation day), or it carries
+/// its own interval list that REPLACES the weekly schedule for that date entirely
+/// (a Ramadan date with a sehri window and an iftar-to-close window is the named
+/// two-interval case). Temporary closures are expressed as closed special dates,
+/// never as lifecycle states.
+/// </summary>
+public sealed record BranchSpecialDateHoursDto(DateOnly Date, bool IsClosed,
+    IReadOnlyList<BranchHoursIntervalDto> Intervals, string? Reason = null);
+
+/// <summary>
+/// A branch's complete hours picture: the IANA timezone every wall time is read in,
+/// the weekly schedule and the special-date overrides. This is the evaluator's
+/// input shape (see <see cref="BranchHoursEvaluator"/>) and the management read-back
+/// of the hours operations — the raw rule rows travel only inside this management
+/// shape, never to availability consumers, who receive the verdict instead
+/// (STR-FR-019).
+/// </summary>
+public sealed record BranchHoursDto(string Timezone, IReadOnlyList<BranchDayHoursDto> Weekly,
+    IReadOnlyList<BranchSpecialDateHoursDto> SpecialDates);
+
+/// <summary>Full replace (PUT semantics) of a branch's WEEKLY schedule: the request
+/// carries the whole week; days omitted from the list become closed days. At most
+/// one entry per weekday and at most four intervals per day; intervals must not
+/// overlap once overnight spill is accounted for (D-050).</summary>
+public sealed record UpdateBranchHoursRequest(IReadOnlyList<BranchDayHoursDto> Days);
+
+/// <summary>
+/// Replaces ONE special date's override set (A1): IsClosed with no intervals stores
+/// the closed-all-day marker; intervals store that date's replacement schedule;
+/// IsClosed = false with NO intervals CLEARS the date's override, reverting it to
+/// the weekly schedule. Reason is an optional operator note (Eid, Ramadan,
+/// renovation) stored with the set.
+/// </summary>
+public sealed record UpdateBranchSpecialHoursRequest(DateOnly Date, bool IsClosed,
+    IReadOnlyList<BranchHoursIntervalDto> Intervals, string? Reason = null);
+
+/// <summary>
+/// The availability VERDICT (STR-FR-019): a computed answer, never raw rule rows,
+/// so no consumer can re-implement timezone/overnight/special-date logic and
+/// diverge. TodayIntervals are branch-local wall-time pairs for display.
+/// NextOpeningUtc is set only while closed (while open it would be ambiguous);
+/// NextClosingUtc is set only while open. Both are UTC instants. A branch whose
+/// lifecycle is not Active, or whose store is not Active, verdicts closed with no
+/// intervals and no next opening — closed, never an error.
+/// </summary>
+public sealed record BranchAvailabilityDto(Guid BranchId, bool IsOpen,
+    IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc);
+
+/// <summary>
+/// Server-side availability verdicts for other modules (ST-06), on the same terms
+/// as <see cref="IBranchResolver"/>: explicit tenant, trusted server callers only,
+/// a missing branch answers null. The instant is supplied by the caller (the repo's
+/// TimeProvider discipline stays at call sites); evaluation happens in the branch's
+/// own timezone. Resolver inputs must come from server-side association, never from
+/// request data (STR-SEC-017).
+/// </summary>
+public interface IStoreAvailability
+{
+    Task<BranchAvailabilityDto?> GetBranchAvailabilityAsync(Guid tenantId, Guid branchId, DateTime utcInstant, CancellationToken ct = default);
+}
+
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
 public sealed record StoreFailure(string Code, string Message, int HttpStatus);
@@ -189,6 +268,15 @@ public interface IStoreService
     Task<StoreResult<StoreBranchDto>> SuspendBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> ReactivateBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> CloseBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
+
+    // Branch hours (ST-06, STR-FR-018): the weekly schedule and the special-date
+    // override sets. Writes are full replaces inside the caller's own store, on the
+    // same guard discipline as every branch write; the read returns the complete
+    // BranchHoursDto (weekly + special dates + timezone) for management use.
+
+    Task<StoreResult<BranchHoursDto>> GetBranchHoursAsync(Guid branchId, CancellationToken ct = default);
+    Task<StoreResult<BranchHoursDto>> UpdateBranchHoursAsync(Guid branchId, UpdateBranchHoursRequest request, CancellationToken ct = default);
+    Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursAsync(Guid branchId, UpdateBranchSpecialHoursRequest request, CancellationToken ct = default);
 }
 
 /// <summary>The cross-module read view of a tenant's store: identity and lifecycle only,

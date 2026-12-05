@@ -23,6 +23,77 @@ namespace CoreKit.Store.Persistence.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchHours", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<TimeOnly>("CloseTime")
+                        .HasColumnType("time without time zone");
+
+                    b.Property<string>("DayOfWeek")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<TimeOnly>("OpenTime")
+                        .HasColumnType("time without time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId", "DayOfWeek", "OpenTime")
+                        .IsUnique();
+
+                    b.ToTable("STO_BranchHours", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_BranchHours_DayOfWeek", "\"DayOfWeek\" IN ('Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchSpecialHours", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<TimeOnly?>("CloseTime")
+                        .HasColumnType("time without time zone");
+
+                    b.Property<DateOnly>("Date")
+                        .HasColumnType("date");
+
+                    b.Property<bool>("IsClosed")
+                        .HasColumnType("boolean");
+
+                    b.Property<TimeOnly?>("OpenTime")
+                        .HasColumnType("time without time zone");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId", "Date")
+                        .IsUnique()
+                        .HasFilter("\"IsClosed\"");
+
+                    b.HasIndex("BranchId", "Date", "OpenTime")
+                        .IsUnique();
+
+                    b.ToTable("STO_BranchSpecialHours", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_BranchSpecialHours_Shape", "(\"IsClosed\" AND \"OpenTime\" IS NULL AND \"CloseTime\" IS NULL) OR (NOT \"IsClosed\" AND \"OpenTime\" IS NOT NULL AND \"CloseTime\" IS NOT NULL)");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.Store", b =>
                 {
                     b.Property<Guid>("Id")
@@ -342,6 +413,28 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.ToTable("STO_StoreSlugAliases", "store");
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchHours", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
+                        .WithMany("Hours")
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Branch");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchSpecialHours", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
+                        .WithMany("SpecialHours")
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Branch");
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.StoreBranch", b =>
                 {
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
@@ -351,6 +444,13 @@ namespace CoreKit.Store.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("Store");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreBranch", b =>
+                {
+                    b.Navigation("Hours");
+
+                    b.Navigation("SpecialHours");
                 });
 
             modelBuilder.Entity("CoreKit.Store.Domain.StoreSlugAlias", b =>

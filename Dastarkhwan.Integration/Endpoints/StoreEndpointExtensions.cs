@@ -83,6 +83,14 @@ public static class StoreEndpointExtensions
         group.MapPost("/branches/{branchId:guid}/close", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.CloseBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Branch hours (ST-06, STR-API-002): the weekly schedule and the
+        // special-date override sets, same write discipline as every branch write.
+        group.MapPut("/branches/{branchId:guid}/hours", async (Guid branchId, UpdateBranchHoursRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchHoursAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/branches/{branchId:guid}/special-hours", async (Guid branchId, UpdateBranchSpecialHoursRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchSpecialHoursAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         return app;
     }
 

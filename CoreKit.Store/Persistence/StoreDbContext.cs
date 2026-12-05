@@ -33,6 +33,8 @@ public sealed class StoreDbContext : DbContext
 
     public DbSet<Domain.Store> Stores => Set<Domain.Store>();
     public DbSet<StoreBranch> Branches => Set<StoreBranch>();
+    public DbSet<BranchHours> BranchHours => Set<BranchHours>();
+    public DbSet<BranchSpecialHours> BranchSpecialHours => Set<BranchSpecialHours>();
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
 
@@ -118,6 +120,48 @@ public sealed class StoreDbContext : DbContext
             // that makes a second concurrent Main impossible on PostgreSQL.
             e.HasIndex(x => x.StoreId).IsUnique()
                 .HasFilter("\"IsMain\" AND \"Status\" <> 'Closed'");
+        });
+        b.Entity<BranchHours>(e =>
+        {
+            // No tenant filter: hours are grandchild rows reached through the
+            // tenant-filtered branch (STR-DB-003; the Subscription invoice-lines
+            // precedent). Every read in the service and resolver loads them by a
+            // BranchId that was itself resolved inside the caller's tenant scope.
+            e.ToTable("STO_BranchHours", t =>
+            {
+                // The weekday is a string column (STR-DB-001 enum convention); the
+                // IN-list is the portable form of STR-DB-003's "check-constrained"
+                // (a text comparison — provider-safe, unlike the numeric CAST case).
+                t.HasCheckConstraint("CK_STO_BranchHours_DayOfWeek",
+                    "\"DayOfWeek\" IN ('Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.DayOfWeek).HasConversion<string>().HasMaxLength(16);
+            // One interval may not start twice on the same weekday (STR-DB-003);
+            // split shifts are multiple rows with distinct starts.
+            e.HasIndex(x => new { x.BranchId, x.DayOfWeek, x.OpenTime }).IsUnique();
+            e.HasOne(x => x.Branch).WithMany(x => x.Hours).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<BranchSpecialHours>(e =>
+        {
+            // No tenant filter — same grandchild discipline as BranchHours.
+            e.ToTable("STO_BranchSpecialHours", t =>
+            {
+                // The override-set shape (addendum A1) as a database backstop: a
+                // row is either the closed-all-day marker (no times) or an
+                // interval (both times). NULL-only comparisons — portable.
+                t.HasCheckConstraint("CK_STO_BranchSpecialHours_Shape",
+                    "(\"IsClosed\" AND \"OpenTime\" IS NULL AND \"CloseTime\" IS NULL) OR (NOT \"IsClosed\" AND \"OpenTime\" IS NOT NULL AND \"CloseTime\" IS NOT NULL)");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Reason).HasMaxLength(160);
+            // A1 uniqueness: one interval may not start twice on the same date.
+            // The marker's NULL OpenTime is distinct under unique-index semantics
+            // on both providers, so marker exclusivity needs its own backstop:
+            e.HasIndex(x => new { x.BranchId, x.Date, x.OpenTime }).IsUnique();
+            // At most one closed marker per (branch, date).
+            e.HasIndex(x => new { x.BranchId, x.Date }).IsUnique().HasFilter("\"IsClosed\"");
+            e.HasOne(x => x.Branch).WithMany(x => x.SpecialHours).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<StoreSlugAlias>(e =>
         {

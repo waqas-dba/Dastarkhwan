@@ -128,6 +128,55 @@ public sealed class StoreBranch
     public DateTime? UpdatedAtUtc { get; set; }
     public Guid? UpdatedBy { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<BranchHours> Hours { get; set; } = new List<BranchHours>();
+    public ICollection<BranchSpecialHours> SpecialHours { get; set; } = new List<BranchSpecialHours>();
+}
+
+/// <summary>
+/// One weekly opening interval of a branch (ST-06, STR-DB-003): hours are ROWS,
+/// never a JSONB blob — the schedule is relational data with a uniqueness rule
+/// (one interval may not start twice on the same weekday), and a weekday with no
+/// rows is a closed day (there is deliberately no IsClosed flag: a flag plus rows
+/// would invite contradiction). Times are branch-local wall times; ClosesAt
+/// earlier than OpensAt is an overnight interval closing after midnight. These
+/// are grandchild rows reached through the tenant-filtered branch — like
+/// Subscription's invoice lines they carry no tenant filter or TenantId of their
+/// own. The manual availability override named in STR-FR-018 is NOT part of
+/// ST-06 (deferred in D-050): temporary closure is expressed as special dates.
+/// </summary>
+public sealed class BranchHours
+{
+    public Guid Id { get; set; }
+    public Guid BranchId { get; set; }
+    public StoreBranch Branch { get; set; } = null!;
+    public DayOfWeek DayOfWeek { get; set; }
+    public TimeOnly OpenTime { get; set; }
+    public TimeOnly CloseTime { get; set; }
+}
+
+/// <summary>
+/// One row of a special date's override SET (ST-06, standards addendum A1): a
+/// date's override is either a single closed-all-day marker row
+/// (<see cref="IsClosed"/> with no times — Eid, a renovation day) or one or more
+/// interval rows that replace the weekly schedule for that date entirely (the
+/// Ramadan sehri + iftar pattern needs two). Uniqueness is (BranchId, Date,
+/// OpenTime); a partial unique index additionally guarantees at most one marker
+/// per date. Marker-versus-interval exclusivity within a date is enforced by the
+/// service, which always replaces a date's whole set in one save. Grandchild row:
+/// no tenant filter, reached via the filtered branch.
+/// </summary>
+public sealed class BranchSpecialHours
+{
+    public Guid Id { get; set; }
+    public Guid BranchId { get; set; }
+    public StoreBranch Branch { get; set; } = null!;
+    public DateOnly Date { get; set; }
+    public bool IsClosed { get; set; }
+    public TimeOnly? OpenTime { get; set; }
+    public TimeOnly? CloseTime { get; set; }
+    /// <summary>Optional operator note stored with the date's set (Eid, Ramadan,
+    /// renovation) — display data only, never evaluated.</summary>
+    public string? Reason { get; set; }
 }
 
 /// <summary>

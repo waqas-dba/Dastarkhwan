@@ -1,0 +1,512 @@
+using System.Security.Claims;
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Persistence;
+using CoreKit.Store.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace CoreKit.Store.Tests;
+
+/// <summary>
+/// ST-06 service coverage (spec §G acceptance list, §C.8 H-group): the weekly
+/// schedule and special-date override writes (full-replace PUT semantics, the
+/// validation rules of spec §D.12 workflow 8 — no zero-length intervals, no
+/// overlaps after overnight normalization including the next-day spill check,
+/// the four-interval cap), the audit discipline (one row per actual change, an
+/// identical replace is a no-op), the branch-write guard discipline applied to
+/// hours (fresh store.manage, T-3, Closed-store freeze, Closed branch, foreign
+/// branch not found), and the IStoreAvailability verdict composition (lifecycle
+/// first, tenant status composed, checker failure fails closed).
+/// SQLite in-memory per test, mirroring StoreBranchServiceTests.
+/// </summary>
+public sealed class StoreHoursServiceTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly DbContextOptions<StoreDbContext> _options;
+    private readonly StoreDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 5, 9, 0, 0, TimeSpan.Zero) };
+    private readonly Guid _actor = Guid.NewGuid();
+    private readonly HashSet<Guid> _knownTenants = new();
+    private readonly FakeSubscriptionEntitlementReader _entitlements = new();
+    private readonly FakeStoreTenantStatusChecker _tenantStatus = new();
+    private int _setupCount;
+
+    public StoreHoursServiceTests()
+    {
+        _connection.Open();
+        _options = new DbContextOptionsBuilder<StoreDbContext>().UseSqlite(_connection).Options;
+        _db = new StoreDbContext(_options, _tenant);
+        _db.Database.EnsureCreated();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+
+    private IHttpContextAccessor Accessor()
+    {
+        var accessor = new HttpContextAccessor
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(new ClaimsIdentity(
+                    new[] { new Claim("sub", _actor.ToString()) }, "test"))
+            }
+        };
+        return accessor;
+    }
+
+    private StoreService Service(IStorePermissionChecker? checker = null) => new(
+        _db, _tenant, Accessor(), _time, new FakeTenantIdLookup(_knownTenants),
+        checker ?? new FakeStorePermissionChecker(allowAll: true),
+        new StoreEntitlementGate(_entitlements), _tenantStatus);
+
+    private IStoreAvailability Availability() => new StoreResolver(_db, _tenantStatus);
+
+    /// <summary>Registers a tenant, scripts a branch limit and creates its store
+    /// with one Draft branch. The ambient tenant is left on the new tenant.</summary>
+    private async Task<(Guid TenantId, StoreBranchDto Branch)> SetupAsync()
+    {
+        var tenantId = Guid.NewGuid();
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+        _entitlements.ScriptNumeric("store.max_branches", 5);
+        var store = await Service().CreateStoreAsync(
+            new CreateStoreRequest("Karachi Kitchen", $"karachi-kitchen-{++_setupCount}"));
+        Assert.True(store.IsSuccess);
+        var branch = await Service().CreateBranchAsync(new CreateBranchRequest("Main Branch"));
+        Assert.True(branch.IsSuccess, branch.Failure?.Message);
+        return (tenantId, branch.Value!);
+    }
+
+    private async Task ActivateStoreAndBranchAsync(StoreBranchDto branch)
+    {
+        var service = Service();
+        Assert.True((await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Karachi Kitchen", null, null, null, null, null, null, "PKR", "en-PK", true,
+            StoreBusinessType.Restaurant))).IsSuccess);
+        Assert.True((await service.ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
+        Assert.True((await service.ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+    }
+
+    private static BranchHoursIntervalDto Iv(int openH, int openM, int closeH, int closeM)
+        => new(new TimeOnly(openH, openM), new TimeOnly(closeH, closeM));
+
+    private static BranchDayHoursDto Day(DayOfWeek day, params BranchHoursIntervalDto[] intervals)
+        => new(day, intervals);
+
+    private static UpdateBranchHoursRequest Week(params BranchDayHoursDto[] days) => new(days);
+
+    private async Task<int> AuditCountAsync(Guid branchId, string operation)
+        => await _db.AuditLogs.IgnoreQueryFilters()
+            .CountAsync(x => x.BranchId == branchId && x.Operation == operation);
+
+    // ------------------------------------------------------------------ weekly
+
+    [Fact]
+    public async Task Weekly_hours_roundtrip_and_audit_once_per_change()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        var week = Week(
+            Day(DayOfWeek.Monday, Iv(9, 0, 17, 0)), Day(DayOfWeek.Tuesday, Iv(9, 0, 17, 0)),
+            Day(DayOfWeek.Saturday, Iv(10, 0, 14, 0), Iv(18, 0, 23, 0)));
+
+        var put = await service.UpdateBranchHoursAsync(branch.Id, week);
+        Assert.True(put.IsSuccess, put.Failure?.Message);
+        Assert.Equal("Asia/Karachi", put.Value!.Timezone);
+        Assert.Equal(3, put.Value.Weekly.Count);
+        var saturday = Assert.Single(put.Value.Weekly, d => d.Day == DayOfWeek.Saturday);
+        Assert.Equal(new[] { Iv(10, 0, 14, 0), Iv(18, 0, 23, 0) }, saturday.Intervals);
+        Assert.Equal(1, await AuditCountAsync(branch.Id, "branch.hours_updated"));
+
+        // An identical replace changes nothing: no write, no second audit row.
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id, week)).IsSuccess);
+        Assert.Equal(1, await AuditCountAsync(branch.Id, "branch.hours_updated"));
+
+        // A changed replace lands and audits again; omitted days become closed.
+        var changed = await service.UpdateBranchHoursAsync(branch.Id, Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))));
+        Assert.True(changed.IsSuccess);
+        Assert.Single(changed.Value!.Weekly);
+        Assert.Equal(2, await AuditCountAsync(branch.Id, "branch.hours_updated"));
+    }
+
+    [Fact]
+    public async Task Weekly_hours_reject_invalid_interval_sets()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+
+        // Zero-length interval: no 24-hour encoding exists (D-050).
+        var zero = await service.UpdateBranchHoursAsync(branch.Id, Week(Day(DayOfWeek.Monday, Iv(9, 0, 9, 0))));
+        Assert.Equal("store.validation", zero.Failure!.Code);
+        // Overlapping intervals on one day.
+        var overlap = await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 13, 0), Iv(12, 0, 17, 0))));
+        Assert.Equal("store.validation", overlap.Failure!.Code);
+        // Two intervals starting at the same time.
+        var sameStart = await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 12, 0), Iv(9, 0, 17, 0))));
+        Assert.Equal("store.validation", sameStart.Failure!.Code);
+        // Five intervals exceed the per-day cap.
+        var tooMany = await service.UpdateBranchHoursAsync(branch.Id, Week(Day(DayOfWeek.Monday,
+            Iv(6, 0, 7, 0), Iv(8, 0, 9, 0), Iv(10, 0, 11, 0), Iv(12, 0, 13, 0), Iv(14, 0, 15, 0))));
+        Assert.Equal("store.validation", tooMany.Failure!.Code);
+        // The same weekday listed twice.
+        var dupDay = await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 12, 0)), Day(DayOfWeek.Monday, Iv(13, 0, 17, 0))));
+        Assert.Equal("store.validation", dupDay.Failure!.Code);
+        Assert.Equal(400, dupDay.Failure.HttpStatus);
+        // Nothing was ever written — no rows, and no audit rows either.
+        var read = await service.GetBranchHoursAsync(branch.Id);
+        Assert.Empty(read.Value!.Weekly);
+        Assert.Equal(0, await AuditCountAsync(branch.Id, "branch.hours_updated"));
+    }
+
+    [Fact]
+    public async Task An_empty_weekly_put_is_valid_and_means_closed_all_week()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        var emptied = await service.UpdateBranchHoursAsync(branch.Id, Week());
+        Assert.True(emptied.IsSuccess, emptied.Failure?.Message);
+        Assert.Empty(emptied.Value!.Weekly);
+    }
+
+    [Fact]
+    public async Task Hours_writes_use_the_fresh_permission_check()
+    {
+        var (_, branch) = await SetupAsync();
+        var checker = new FakeStorePermissionChecker(allowAll: true);
+        Assert.True((await Service(checker).UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        // The write's authority came through the FRESH (cache-bypassing) check.
+        Assert.Contains(StorePermissionNames.Manage, checker.FreshChecks);
+    }
+
+    [Fact]
+    public async Task Weekly_hours_reject_an_undefined_weekday()
+    {
+        var (_, branch) = await SetupAsync();
+        // A numeric enum value off the wire: (DayOfWeek)99 is not a weekday, and
+        // must answer store.validation — never reach the database check
+        // constraint as an unmapped 500 (independent-review P2-2).
+        var bad = await Service().UpdateBranchHoursAsync(branch.Id,
+            Week(Day((DayOfWeek)99, Iv(9, 0, 17, 0))));
+        Assert.Equal("store.validation", bad.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Special_hours_may_not_collide_with_neighbouring_spill()
+    {
+        // Cross-set spill consistency (independent-review P2-1): the no-overlap
+        // rule applies to EFFECTIVE sets, so special dates are checked against
+        // the weekly spill on both sides, and weekly replaces against stored
+        // specials. December 2026: the 11th is a Friday, the 12th a Saturday.
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        var friday = new DateOnly(2026, 12, 11);
+        var saturday = new DateOnly(2026, 12, 12);
+
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id, Week(
+            Day(DayOfWeek.Friday, Iv(18, 0, 2, 0)), Day(DayOfWeek.Saturday, Iv(10, 0, 14, 0))))).IsSuccess);
+        // (a) Friday's weekly spill occupies Saturday until 02:00 — a special
+        // Saturday set opening 01:00 collides with it.
+        var intoSpill = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(saturday, false, new[] { Iv(1, 0, 5, 0) }));
+        Assert.Equal("store.validation", intoSpill.Failure!.Code);
+        // (c) Opening at 03:00, after the spill closes, is fine.
+        Assert.True((await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(saturday, false, new[] { Iv(3, 0, 5, 0) }))).IsSuccess);
+        // Re-shape the week (no Friday overnight; Saturday opens 01:00) and
+        // clear the Saturday special back to the weekly set.
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Saturday, Iv(1, 0, 5, 0))))).IsSuccess);
+        Assert.True((await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(saturday, false, Array.Empty<BranchHoursIntervalDto>()))).IsSuccess);
+        // (b) A special Friday overnight (20:00–03:00) would spill into the
+        // weekly Saturday 01:00 opening — rejected from the other direction.
+        var outOfSpill = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(friday, false, new[] { Iv(20, 0, 3, 0) }));
+        Assert.Equal("store.validation", outOfSpill.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Overnight_spill_may_not_overlap_the_next_days_early_interval()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        // Friday 18:00–02:00 occupies Saturday until 02:00 — a 01:00 Saturday
+        // opening overlaps the spill and is rejected...
+        var clash = await service.UpdateBranchHoursAsync(branch.Id, Week(
+            Day(DayOfWeek.Friday, Iv(18, 0, 2, 0)), Day(DayOfWeek.Saturday, Iv(1, 0, 5, 0))));
+        Assert.Equal("store.validation", clash.Failure!.Code);
+        // ...while a Saturday opening at the spill's close (02:00) or later is fine.
+        var ok = await service.UpdateBranchHoursAsync(branch.Id, Week(
+            Day(DayOfWeek.Friday, Iv(18, 0, 2, 0)), Day(DayOfWeek.Saturday, Iv(10, 0, 14, 0))));
+        Assert.True(ok.IsSuccess, ok.Failure?.Message);
+    }
+
+    // ----------------------------------------------------------------- special
+
+    [Fact]
+    public async Task Special_hours_marker_intervals_and_clear_roundtrip()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        var eid = new DateOnly(2026, 12, 25);
+
+        // The closed-all-day marker, with its operator reason.
+        var marker = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(eid, true, Array.Empty<BranchHoursIntervalDto>(), "Eid"));
+        Assert.True(marker.IsSuccess, marker.Failure?.Message);
+        var entry = Assert.Single(marker.Value!.SpecialDates);
+        Assert.True(entry.IsClosed);
+        Assert.Equal("Eid", entry.Reason);
+        Assert.Equal(1, await AuditCountAsync(branch.Id, "branch.special_hours_updated"));
+
+        // Replaced by a two-interval Ramadan-style set for another date.
+        var ramadan = new DateOnly(2027, 2, 18);
+        var set = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(ramadan, false, new[] { Iv(5, 0, 6, 30), Iv(18, 0, 23, 0) }, "Ramadan"));
+        Assert.True(set.IsSuccess, set.Failure?.Message);
+        Assert.Equal(2, set.Value!.SpecialDates.Count);
+
+        // An identical re-PUT of the marker changes nothing: no second audit row.
+        Assert.True((await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(eid, true, Array.Empty<BranchHoursIntervalDto>(), "Eid"))).IsSuccess);
+        Assert.Equal(2, await AuditCountAsync(branch.Id, "branch.special_hours_updated"));
+
+        // Clearing (not closed, no intervals) removes the override entirely.
+        var cleared = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(eid, false, Array.Empty<BranchHoursIntervalDto>()));
+        Assert.True(cleared.IsSuccess);
+        Assert.DoesNotContain(cleared.Value!.SpecialDates, d => d.Date == eid);
+
+        // Clearing a date that has no override is a successful no-op.
+        var noopClear = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(new DateOnly(2026, 12, 31), false, Array.Empty<BranchHoursIntervalDto>()));
+        Assert.True(noopClear.IsSuccess);
+    }
+
+    [Fact]
+    public async Task Special_hours_reject_contradictory_and_invalid_sets()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        var date = new DateOnly(2026, 12, 25);
+        // A closed marker WITH intervals is a contradiction (A1: marker OR set).
+        var both = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(date, true, new[] { Iv(9, 0, 17, 0) }));
+        Assert.Equal("store.validation", both.Failure!.Code);
+        // Overlapping intervals inside the set.
+        var overlap = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(date, false, new[] { Iv(9, 0, 13, 0), Iv(12, 0, 17, 0) }));
+        Assert.Equal("store.validation", overlap.Failure!.Code);
+        // An over-long reason.
+        var longReason = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(date, true, Array.Empty<BranchHoursIntervalDto>(), new string('x', 161)));
+        Assert.Equal("store.validation", longReason.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Special_dates_are_bounded_to_yesterday_through_a_year_ahead()
+    {
+        // The harness clock stands at 2026-12-05 (branch-local, Asia/Karachi).
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        var closed = new[] { Iv(9, 0, 17, 0) };
+        // Deep past: rejected — history is not rewritable through this surface.
+        var past = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(new DateOnly(2026, 11, 1), false, closed));
+        Assert.Equal("store.validation", past.Failure!.Code);
+        // More than 366 days out: rejected.
+        var far = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(new DateOnly(2027, 12, 31), false, closed));
+        Assert.Equal("store.validation", far.Failure!.Code);
+        // Yesterday stays writable: its overnight spill may still be live.
+        var yesterday = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(new DateOnly(2026, 12, 4), true, Array.Empty<BranchHoursIntervalDto>(), "One-off closure"));
+        Assert.True(yesterday.IsSuccess, yesterday.Failure?.Message);
+    }
+
+    // ------------------------------------------------------------------ guards
+
+    [Fact]
+    public async Task Hours_writes_require_fresh_manage_and_reads_require_view()
+    {
+        var (_, branch) = await SetupAsync();
+        var viewOnly = new FakeStorePermissionChecker(allowed: new[] { StorePermissionNames.View });
+        // The read passes on store.view...
+        Assert.True((await Service(viewOnly).GetBranchHoursAsync(branch.Id)).IsSuccess);
+        // ...the write is refused (fresh store.manage is missing).
+        var write = await Service(viewOnly).UpdateBranchHoursAsync(branch.Id, Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))));
+        Assert.Equal("store.forbidden", write.Failure!.Code);
+        // No permission at all refuses the read too.
+        var none = await Service(new FakeStorePermissionChecker()).GetBranchHoursAsync(branch.Id);
+        Assert.Equal("store.forbidden", none.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Hours_for_a_foreign_or_unknown_branch_are_not_found()
+    {
+        var (_, firstBranch) = await SetupAsync();
+        await SetupAsync(); // a second tenant; the ambient tenant is now the second
+        // The first tenant's branch is invisible inside the second tenant's store.
+        var foreign = await Service().GetBranchHoursAsync(firstBranch.Id);
+        Assert.Equal("store.not_found", foreign.Failure!.Code);
+        var unknown = await Service().UpdateBranchHoursAsync(Guid.NewGuid(), Week());
+        Assert.Equal("store.not_found", unknown.Failure!.Code);
+        // The special-hours PUT answers the foreign branch identically (BOLA
+        // per operation: no existence signal distinguishes foreign from unknown).
+        var foreignSpecial = await Service().UpdateBranchSpecialHoursAsync(firstBranch.Id,
+            new UpdateBranchSpecialHoursRequest(new DateOnly(2026, 12, 25), true, Array.Empty<BranchHoursIntervalDto>()));
+        Assert.Equal("store.not_found", foreignSpecial.Failure!.Code);
+        Assert.Equal(unknown.Failure.HttpStatus, foreignSpecial.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Hours_writes_are_blocked_for_a_suspended_tenant()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        _tenantStatus.NonActive.Add(tenantId);
+        var write = await Service().UpdateBranchHoursAsync(branch.Id, Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))));
+        Assert.Equal("store.tenant_suspended", write.Failure!.Code);
+        Assert.Equal(403, write.Failure.HttpStatus);
+        // An unanswerable tenant status fails closed the same way.
+        _tenantStatus.NonActive.Remove(tenantId);
+        _tenantStatus.ThrowOnCheck = true;
+        var unanswerable = await Service().UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(new DateOnly(2026, 12, 25), true, Array.Empty<BranchHoursIntervalDto>()));
+        Assert.Equal("store.tenant_suspended", unanswerable.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Hours_writes_are_blocked_on_a_closed_branch_and_a_closed_store()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        // A second branch takes over as Main so the first may close.
+        var second = await service.CreateBranchAsync(new CreateBranchRequest("Second Branch"));
+        Assert.True(second.IsSuccess);
+        Assert.True((await service.SetMainBranchAsync(second.Value!.Id)).IsSuccess);
+        Assert.True((await service.CloseBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        var onClosedBranch = await service.UpdateBranchHoursAsync(branch.Id, Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))));
+        Assert.Equal("store.invalid_transition", onClosedBranch.Failure!.Code);
+        Assert.Equal(409, onClosedBranch.Failure.HttpStatus);
+        var specialOnClosedBranch = await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(new DateOnly(2026, 12, 25), true, Array.Empty<BranchHoursIntervalDto>()));
+        Assert.Equal("store.invalid_transition", specialOnClosedBranch.Failure!.Code);
+
+        // Closing the store freezes the remaining branch's hours too.
+        Assert.True((await service.CloseAsync(new ChangeStoreStatusRequest())).IsSuccess);
+        var onClosedStore = await service.UpdateBranchHoursAsync(second.Value.Id, Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))));
+        Assert.False(onClosedStore.IsSuccess);
+        Assert.Equal(409, onClosedStore.Failure!.HttpStatus);
+    }
+
+    // ------------------------------------------------------------- availability
+
+    [Fact]
+    public async Task Availability_follows_the_schedule_for_an_active_branch()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        var service = Service();
+        await ActivateStoreAndBranchAsync(branch);
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0)), Day(DayOfWeek.Tuesday, Iv(9, 0, 17, 0))))).IsSuccess);
+
+        // Monday 10:00 PKT (05:00 UTC): open until 17:00 PKT = 12:00 UTC.
+        var open = await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, new DateTime(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc));
+        Assert.NotNull(open);
+        Assert.True(open!.IsOpen);
+        Assert.Equal(new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc), open.NextClosingUtc);
+        Assert.Equal(new[] { Iv(9, 0, 17, 0) }, open.TodayIntervals);
+        // Monday 18:00 PKT (13:00 UTC): closed; next opening Tuesday 09:00 PKT.
+        var closed = await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, new DateTime(2026, 12, 7, 13, 0, 0, DateTimeKind.Utc));
+        Assert.False(closed!.IsOpen);
+        Assert.Equal(new DateTime(2026, 12, 8, 4, 0, 0, DateTimeKind.Utc), closed.NextOpeningUtc);
+    }
+
+    [Fact]
+    public async Task Availability_is_closed_for_non_active_lifecycles_without_advertising_a_schedule()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        var service = Service();
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        var mondayTenPkt = new DateTime(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc);
+
+        // Draft branch under a Draft store: closed, and no next opening is
+        // advertised for a schedule that may never take effect.
+        var draft = await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt);
+        Assert.NotNull(draft);
+        Assert.False(draft!.IsOpen);
+        Assert.Null(draft.NextOpeningUtc);
+        Assert.Empty(draft.TodayIntervals);
+
+        await ActivateStoreAndBranchAsync(branch);
+        Assert.True((await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt))!.IsOpen);
+
+        // Suspended branch: closed regardless of schedule (STR-FR-019).
+        Assert.True((await service.SuspendBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        Assert.False((await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt))!.IsOpen);
+        Assert.True((await service.ReactivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+
+        // Suspended store: closed regardless of schedule.
+        Assert.True((await service.SuspendAsync(new ChangeStoreStatusRequest())).IsSuccess);
+        Assert.False((await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt))!.IsOpen);
+        Assert.True((await service.ReactivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
+
+        // Closed branch: closed regardless of schedule (a successor takes Main
+        // first, per the ST-03 rule).
+        var second = await service.CreateBranchAsync(new CreateBranchRequest("Second Branch"));
+        Assert.True(second.IsSuccess);
+        Assert.True((await service.SetMainBranchAsync(second.Value!.Id)).IsSuccess);
+        Assert.True((await service.CloseBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        Assert.False((await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt))!.IsOpen);
+    }
+
+    [Fact]
+    public async Task Availability_for_a_branch_with_no_hours_is_closed_with_no_next_opening()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        await ActivateStoreAndBranchAsync(branch);
+        var verdict = await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id,
+            new DateTime(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc));
+        Assert.NotNull(verdict);
+        Assert.False(verdict!.IsOpen);
+        Assert.Null(verdict.NextOpeningUtc);
+        Assert.Empty(verdict.TodayIntervals);
+    }
+
+    [Fact]
+    public async Task Availability_composes_tenant_status_and_fails_closed_when_the_checker_throws()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        var service = Service();
+        await ActivateStoreAndBranchAsync(branch);
+        Assert.True((await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
+        var mondayTenPkt = new DateTime(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc);
+        Assert.True((await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt))!.IsOpen);
+
+        _tenantStatus.NonActive.Add(tenantId);
+        Assert.False((await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt))!.IsOpen);
+        _tenantStatus.NonActive.Remove(tenantId);
+        _tenantStatus.ThrowOnCheck = true;
+        Assert.False((await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id, mondayTenPkt))!.IsOpen);
+    }
+
+    [Fact]
+    public async Task Availability_for_a_missing_or_foreign_branch_is_null()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        var instant = new DateTime(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc);
+        Assert.Null(await Availability().GetBranchAvailabilityAsync(tenantId, Guid.NewGuid(), instant));
+        Assert.Null(await Availability().GetBranchAvailabilityAsync(Guid.NewGuid(), branch.Id, instant));
+    }
+}

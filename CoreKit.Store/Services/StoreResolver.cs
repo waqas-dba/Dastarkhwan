@@ -11,11 +11,16 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability
 {
     private readonly StoreDbContext _db;
+    private readonly IStoreTenantStatusChecker? _tenantStatus;
 
-    public StoreResolver(StoreDbContext db) => _db = db;
+    public StoreResolver(StoreDbContext db, IStoreTenantStatusChecker? tenantStatus = null)
+    {
+        _db = db;
+        _tenantStatus = tenantStatus;
+    }
 
     public async Task<StoreSummary?> GetStoreByTenantAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Stores.IgnoreQueryFilters().AsNoTracking()
@@ -51,4 +56,59 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
             .ToListAsync(ct);
+
+    // Availability (ST-06, STR-FR-019): the verdict composes LIFECYCLE first and
+    // schedule second — a branch that is not Active, under a store that is not
+    // Active, verdicts closed with no intervals and no next opening (closed,
+    // never an error; a schedule that may never take effect is not advertised).
+    // Tenant status (T-3, STR-SEC-009) is composed on the GuardTenantActiveAsync
+    // posture: a non-Active tenant, a checker that throws, OR NO CHECKER WIRED
+    // all verdict closed — the resolver has no anonymous system caller, so there
+    // is no composition in which skipping the tenant check is safe. Production
+    // wiring always registers the bridge (Integration); a composition without it
+    // gets closed verdicts, visibly, rather than open ones, silently (D-050).
+
+    public async Task<BranchAvailabilityDto?> GetBranchAvailabilityAsync(Guid tenantId, Guid branchId, DateTime utcInstant, CancellationToken ct = default)
+    {
+        var branch = await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Id == branchId)
+            .Select(x => new { x.Id, x.StoreId, x.Status, x.Timezone })
+            .FirstOrDefaultAsync(ct);
+        if (branch is null) return null;
+
+        var closed = new BranchAvailabilityDto(branchId, false, Array.Empty<BranchHoursIntervalDto>(), null, null);
+        if (branch.Status != StoreBranchStatus.Active) return closed;
+        var storeStatus = await _db.Stores.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.Id == branch.StoreId && x.TenantId == tenantId)
+            .Select(x => (StoreStatus?)x.Status)
+            .FirstOrDefaultAsync(ct);
+        if (storeStatus != StoreStatus.Active) return closed;
+        if (_tenantStatus is null) return closed;
+        bool tenantActive;
+        try { tenantActive = await _tenantStatus.IsActiveAsync(tenantId, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return closed; }
+        if (!tenantActive) return closed;
+
+        var weekly = await _db.BranchHours.AsNoTracking().Where(x => x.BranchId == branchId).ToListAsync(ct);
+        // The evaluator only ever looks at branch-local yesterday through
+        // today+6 (the A2 window), so the special-date load is windowed to the
+        // same span — a branch's special-date history must not grow the hot
+        // path. When the timezone cannot be resolved the evaluator fails closed
+        // anyway; the window then falls back to the UTC date.
+        var windowStart = LocalDate(branch.Timezone, utcInstant).AddDays(-1);
+        var windowEnd = windowStart.AddDays(7);
+        var specials = await _db.BranchSpecialHours.AsNoTracking()
+            .Where(x => x.BranchId == branchId && x.Date >= windowStart && x.Date <= windowEnd)
+            .ToListAsync(ct);
+        var hours = BranchHoursComposition.Compose(branch.Timezone, weekly, specials);
+        return BranchHoursEvaluator.Evaluate(branchId, hours, utcInstant);
+    }
+
+    private static DateOnly LocalDate(string timezone, DateTime utcInstant)
+    {
+        var utc = DateTime.SpecifyKind(utcInstant, DateTimeKind.Utc);
+        return TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out var zone)
+            ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(utc, zone))
+            : DateOnly.FromDateTime(utc);
+    }
 }

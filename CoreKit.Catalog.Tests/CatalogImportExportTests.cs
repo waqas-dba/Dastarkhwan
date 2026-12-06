@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text;
+using System.Xml.Linq;
 using ClosedXML.Excel;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Persistence;
@@ -177,7 +178,12 @@ public sealed class CatalogImportExportTests : IDisposable
 
     /// <summary>Rewrites one numeric cell of the first worksheet into a formula
     /// cell carrying the given cached value, by patching the sheet XML inside
-    /// the .xlsx ZIP — the on-disk shape Excel itself produces.</summary>
+    /// the .xlsx ZIP — the on-disk shape Excel itself produces. The cell is
+    /// located by PARSING the sheet XML and matching on the cell element's
+    /// r attribute, never by substring matching: ClosedXML serializes every
+    /// element under the spreadsheetml namespace prefix, so the cell element
+    /// is &lt;x:c r="B2" s="0"&gt; and a literal "&lt;c r=…" needle can never
+    /// match it (D-077).</summary>
     private static byte[] InjectFormula(byte[] xlsx, string cellRef, string formula, string cachedValue)
     {
         using var stream = new MemoryStream();
@@ -189,17 +195,32 @@ public sealed class CatalogImportExportTests : IDisposable
             var entry = zip.Entries.Single(e => e.FullName.EndsWith("worksheets/sheet1.xml", StringComparison.Ordinal));
             string xml;
             using (var reader = new StreamReader(entry.Open())) xml = reader.ReadToEnd();
-            var needle = $"<c r=\"{cellRef}\"";
-            var start = xml.IndexOf(needle, StringComparison.Ordinal);
-            Assert.True(start >= 0, "cell not found in sheet xml");
-            var valueTag = $"<v>{cachedValue}</v>";
-            var valueAt = xml.IndexOf(valueTag, start, StringComparison.Ordinal);
-            Assert.True(valueAt > start, "cached value not found in cell xml");
-            xml = xml.Insert(valueAt, $"<f>{formula}</f>");
+
+            var document = XDocument.Parse(xml);
+            // Match on local name so the lookup holds for both ClosedXML's
+            // prefixed serialization and Excel's default-namespace files.
+            var cell = document.Descendants().SingleOrDefault(
+                e => e.Name.LocalName == "c" && (string?)e.Attribute("r") == cellRef);
+            Assert.True(cell is not null, "cell not found in sheet xml");
+            // A formula cell with a numeric cached value carries no t
+            // attribute ("s"/"str" would change how readers interpret <v>).
+            cell!.Attribute("t")?.Remove();
+            var ns = cell.Name.Namespace;
+            cell.ReplaceNodes(
+                new XElement(ns + "f", formula),
+                new XElement(ns + "v", cachedValue));
+
+            byte[] patched;
+            using (var buffer = new MemoryStream())
+            {
+                document.Save(buffer);
+                patched = buffer.ToArray();
+            }
+            var fullName = entry.FullName;
             entry.Delete();
-            var replacement = zip.CreateEntry(entry.FullName);
-            using var writer = new StreamWriter(replacement.Open());
-            writer.Write(xml);
+            var replacement = zip.CreateEntry(fullName);
+            using var entryStream = replacement.Open();
+            entryStream.Write(patched, 0, patched.Length);
         }
         return stream.ToArray();
     }

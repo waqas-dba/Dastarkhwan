@@ -24,7 +24,10 @@ public sealed class TenantAuditRepository : ITenantAuditRepository
             ((long)page - 1) * pageSize,
             int.MaxValue);
 
-        var query = _db.AuditEntries.AsNoTracking().Where(a => a.TenantId == tenantId);
+        // Registry primitive (D-081): the tenant is named explicitly and the caller is
+        // authorized by TenantAccessGuard, so the query bypasses the context's fail-closed
+        // filter explicitly; the filter remains the backstop for un-parameterized access.
+        var query = _db.AuditEntries.IgnoreQueryFilters().AsNoTracking().Where(a => a.TenantId == tenantId);
 
         var totalCount = await query.CountAsync(ct);
 

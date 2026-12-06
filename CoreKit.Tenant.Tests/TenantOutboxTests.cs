@@ -20,7 +20,7 @@ public sealed class TenantOutboxTests : IDisposable
     public void Dispose() => _env.Dispose();
 
     private List<TenantOutboxMessage> Outbox() =>
-        _env.Read(db => db.OutboxMessages.AsNoTracking().OrderBy(m => m.Sequence).ToList());
+        _env.Read(db => db.OutboxMessages.IgnoreQueryFilters().AsNoTracking().OrderBy(m => m.Sequence).ToList());
 
     [Fact]
     public async Task AddMember_WritesOneOutboxMessage_InTheSameCommit()

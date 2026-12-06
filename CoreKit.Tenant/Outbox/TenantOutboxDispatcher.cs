@@ -16,6 +16,10 @@ namespace CoreKit.Tenant.Outbox;
 /// delivered one at a time in sequence order. A dead-lettered message blocks later events of that tenant.
 /// Multiple instances: a claim is a conditional UPDATE, so only one instance wins a message.
 /// Crashes: a crashed claim expires after the lease and is claimed again; the consumer deduplicates.
+///
+/// The dispatcher is a system-scope primitive (RLS plan §5): it works across all tenants with no
+/// tenant resolved, so every query bypasses the context's fail-closed tenant filter explicitly
+/// (D-081) and carries its own status/lease predicates.
 /// </summary>
 public sealed class TenantOutboxDispatcher
 {
@@ -64,9 +68,9 @@ public sealed class TenantOutboxDispatcher
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TenantDbContext>();
 
-        var pending = await db.OutboxMessages.CountAsync(m => m.Status == TenantOutboxStatus.Pending, ct);
-        var dead = await db.OutboxMessages.CountAsync(m => m.Status == TenantOutboxStatus.DeadLettered, ct);
-        var oldest = await db.OutboxMessages
+        var pending = await db.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.Status == TenantOutboxStatus.Pending, ct);
+        var dead = await db.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.Status == TenantOutboxStatus.DeadLettered, ct);
+        var oldest = await db.OutboxMessages.IgnoreQueryFilters()
             .Where(m => m.Status == TenantOutboxStatus.Pending)
             .OrderBy(m => m.CreatedAt)
             .Select(m => (DateTime?)m.CreatedAt)
@@ -83,11 +87,11 @@ public sealed class TenantOutboxDispatcher
         var now = Now();
         var leaseUntil = now + _options.LeaseDuration;
 
-        var candidateIds = await db.OutboxMessages.AsNoTracking()
+        var candidateIds = await db.OutboxMessages.IgnoreQueryFilters().AsNoTracking()
             .Where(m => m.Status == TenantOutboxStatus.Pending
                 && m.NextAttemptAt <= now
                 && (m.LeaseExpiresAt == null || m.LeaseExpiresAt <= now)
-                && !db.OutboxMessages.Any(p => p.TenantId == m.TenantId
+                && !db.OutboxMessages.IgnoreQueryFilters().Any(p => p.TenantId == m.TenantId
                     && p.Sequence < m.Sequence
                     && p.Status != TenantOutboxStatus.Delivered))
             .OrderBy(m => m.CreatedAt).ThenBy(m => m.Sequence)
@@ -99,7 +103,7 @@ public sealed class TenantOutboxDispatcher
             return Array.Empty<TenantOutboxEnvelope>();
 
         // One conditional bulk UPDATE claims all unleased candidates atomically.
-        var claimedRows = await db.OutboxMessages
+        var claimedRows = await db.OutboxMessages.IgnoreQueryFilters()
             .Where(m => candidateIds.Contains(m.EventId)
                         && m.Status == TenantOutboxStatus.Pending
                         && (m.LeaseExpiresAt == null || m.LeaseExpiresAt <= now))
@@ -112,7 +116,7 @@ public sealed class TenantOutboxDispatcher
         if (claimedRows == 0)
             return Array.Empty<TenantOutboxEnvelope>();
 
-        var messages = await db.OutboxMessages.AsNoTracking()
+        var messages = await db.OutboxMessages.IgnoreQueryFilters().AsNoTracking()
             .Where(m => candidateIds.Contains(m.EventId)
                         && m.LeaseOwner == _owner
                         && m.Status == TenantOutboxStatus.Pending)
@@ -171,7 +175,7 @@ public sealed class TenantOutboxDispatcher
 
         // Only the current lease holder may acknowledge. If the lease was lost, the message is simply
         // delivered again later; that is safe because the consumer deduplicates on EventId.
-        var rows = await db.OutboxMessages
+        var rows = await db.OutboxMessages.IgnoreQueryFilters()
             .Where(m => m.EventId == envelope.EventId
                         && m.LeaseOwner == _owner
                         && m.Status == TenantOutboxStatus.Pending)
@@ -200,7 +204,7 @@ public sealed class TenantOutboxDispatcher
         var now = Now();
         var text = Truncate(error);
 
-        var query = db.OutboxMessages.Where(m => m.EventId == envelope.EventId
+        var query = db.OutboxMessages.IgnoreQueryFilters().Where(m => m.EventId == envelope.EventId
                                                   && m.LeaseOwner == _owner
                                                   && m.Status == TenantOutboxStatus.Pending);
 

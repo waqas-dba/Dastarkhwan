@@ -63,7 +63,7 @@ public sealed class TenantServiceCreateTests : IDisposable
 
         var dto = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme", OwnerUserId = owner }));
 
-        var member = _env.Read(db => db.Members.AsNoTracking().Single(m => m.TenantId == dto.Id));
+        var member = _env.Read(db => db.Members.IgnoreQueryFilters().AsNoTracking().Single(m => m.TenantId == dto.Id));
         Assert.Equal(owner, member.UserId);
         Assert.True(member.IsOwner);
         Assert.True(member.IsDefault);
@@ -78,7 +78,7 @@ public sealed class TenantServiceCreateTests : IDisposable
 
         var second = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Second", OwnerUserId = owner }));
 
-        var members = _env.Read(db => db.Members.AsNoTracking().Where(m => m.UserId == owner).ToList());
+        var members = _env.Read(db => db.Members.IgnoreQueryFilters().AsNoTracking().Where(m => m.UserId == owner).ToList());
         Assert.True(members.Single(m => m.TenantId == first.Id).IsDefault);
         Assert.False(members.Single(m => m.TenantId == second.Id).IsDefault);
     }
@@ -118,7 +118,7 @@ public sealed class TenantServiceCreateTests : IDisposable
 
         var dto = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme" }));
 
-        var entry = _env.Read(db => db.AuditEntries.AsNoTracking().Single(a => a.TenantId == dto.Id));
+        var entry = _env.Read(db => db.AuditEntries.IgnoreQueryFilters().AsNoTracking().Single(a => a.TenantId == dto.Id));
         Assert.Equal(TenantAuditActions.Created, entry.Action);
         Assert.Equal(actor, entry.ActorUserId);
         Assert.Equal(_env.UtcNow, entry.OccurredAt);
@@ -133,7 +133,7 @@ public sealed class TenantServiceCreateTests : IDisposable
         await Svc.CreateAsync(new CreateTenantRequest { Name = "" });
 
         Assert.Empty(_env.EventsOf<TenantCreatedEvent>());
-        Assert.Empty(_env.Read(db => db.AuditEntries.ToList()));
+        Assert.Empty(_env.Read(db => db.AuditEntries.IgnoreQueryFilters().ToList()));
     }
 }
 
@@ -233,7 +233,7 @@ public sealed class TenantServiceUpdateTests : IDisposable
             tenant.Id, new UpdateTenantRequest { Name = "Acme" }));
 
         Assert.Null(dto.UpdatedAt);
-        Assert.Empty(_env.Read(db => db.AuditEntries.ToList()));
+        Assert.Empty(_env.Read(db => db.AuditEntries.IgnoreQueryFilters().ToList()));
         Assert.Empty(_env.EventsOf<TenantUpdatedEvent>());
     }
 
@@ -244,7 +244,7 @@ public sealed class TenantServiceUpdateTests : IDisposable
 
         await Svc.UpdateAsync(tenant.Id, new UpdateTenantRequest { Name = "Acme Ltd" });
 
-        var entry = _env.Read(db => db.AuditEntries.Single(a => a.Action == TenantAuditActions.Updated));
+        var entry = _env.Read(db => db.AuditEntries.IgnoreQueryFilters().Single(a => a.Action == TenantAuditActions.Updated));
         Assert.Contains("Acme -> Acme Ltd", entry.Details);
     }
 
@@ -280,7 +280,7 @@ public sealed class TenantServiceStatusTests : IDisposable
         Assert.Equal("unpaid", dto.StatusReason);
         Assert.Equal(_env.UtcNow, dto.StatusChangedAt);
 
-        var entry = _env.Read(db => db.AuditEntries.Single(a => a.Action == TenantAuditActions.Suspended));
+        var entry = _env.Read(db => db.AuditEntries.IgnoreQueryFilters().Single(a => a.Action == TenantAuditActions.Suspended));
         Assert.Contains("Active -> Suspended", entry.Details);
         Assert.Contains("unpaid", entry.Details);
 
@@ -325,7 +325,7 @@ public sealed class TenantServiceStatusTests : IDisposable
         var dto = ResultAssert.Ok(await Svc.RestoreAsync(tenant.Id));
 
         Assert.Equal(TenantStatus.Suspended, dto.Status);
-        Assert.Contains(_env.Read(db => db.AuditEntries.ToList()), a => a.Action == TenantAuditActions.Restored);
+        Assert.Contains(_env.Read(db => db.AuditEntries.IgnoreQueryFilters().ToList()), a => a.Action == TenantAuditActions.Restored);
     }
 
     [Theory]
@@ -352,7 +352,7 @@ public sealed class TenantServiceStatusTests : IDisposable
         ResultAssert.Fails(await Svc.ArchiveAsync(archived.Id, new ChangeTenantStatusRequest()), TenantErrorKind.Conflict);
         ResultAssert.Fails(await Svc.ActivateAsync(archived.Id), TenantErrorKind.Conflict);
 
-        Assert.Empty(_env.Read(db => db.AuditEntries.ToList()));
+        Assert.Empty(_env.Read(db => db.AuditEntries.IgnoreQueryFilters().ToList()));
         Assert.Empty(_env.Published);
     }
 
@@ -414,10 +414,10 @@ public sealed class TenantServiceStatusTests : IDisposable
         ResultAssert.Ok(await Svc.DeleteAsync(tenant.Id));
 
         Assert.Empty(_env.Read(db => db.Tenants.ToList()));
-        Assert.Empty(_env.Read(db => db.Settings.ToList()));
-        Assert.Empty(_env.Read(db => db.Members.ToList()));
+        Assert.Empty(_env.Read(db => db.Settings.IgnoreQueryFilters().ToList()));
+        Assert.Empty(_env.Read(db => db.Members.IgnoreQueryFilters().ToList()));
 
-        var actions = _env.Read(db => db.AuditEntries.Where(a => a.TenantId == tenant.Id).Select(a => a.Action).ToList());
+        var actions = _env.Read(db => db.AuditEntries.IgnoreQueryFilters().Where(a => a.TenantId == tenant.Id).Select(a => a.Action).ToList());
         Assert.Contains("earlier", actions);
         Assert.Contains(TenantAuditActions.Deleted, actions);
 

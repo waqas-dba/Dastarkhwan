@@ -7,7 +7,13 @@ public sealed class TenantSettingsServiceTests : IDisposable
     private readonly TestEnv _env = new();
     private readonly TenantEntity _tenant;
 
-    public TenantSettingsServiceTests() => _tenant = _env.AddTenant("Acme", "acme");
+    // The env's contexts are bound to _tenant so this class's direct table reads see the
+    // tenant's rows under the D-081 fail-closed filters (the repositories bypass them).
+    public TenantSettingsServiceTests()
+    {
+        _tenant = _env.AddTenant("Acme", "acme");
+        _env.CurrentTenant.Set(_tenant.Id);
+    }
 
     public void Dispose() => _env.Dispose();
 
@@ -231,7 +237,12 @@ public sealed class TenantMembershipServiceTests : IDisposable
     private readonly TestEnv _env = new();
     private readonly TenantEntity _tenant;
 
-    public TenantMembershipServiceTests() => _tenant = _env.AddTenant("Acme", "acme");
+    // See TenantSettingsServiceTests: bind the env's contexts to _tenant for direct reads.
+    public TenantMembershipServiceTests()
+    {
+        _tenant = _env.AddTenant("Acme", "acme");
+        _env.CurrentTenant.Set(_tenant.Id);
+    }
 
     public void Dispose() => _env.Dispose();
 
@@ -363,7 +374,7 @@ public sealed class TenantMembershipServiceTests : IDisposable
 
         ResultAssert.Ok(await Svc.RemoveMemberAsync(_tenant.Id, user));
 
-        var remaining = _env.Read(db => db.Members.AsNoTracking().Single(m => m.UserId == user));
+        var remaining = _env.Read(db => db.Members.IgnoreQueryFilters().AsNoTracking().Single(m => m.UserId == user && m.RemovedAt == null));
         Assert.Equal(other.Id, remaining.TenantId);
         Assert.True(remaining.IsDefault);
     }
@@ -454,7 +465,7 @@ public sealed class TenantMembershipServiceTests : IDisposable
 
         ResultAssert.Ok(await Svc.SetDefaultTenantAsync(user, other.Id));
 
-        var members = _env.Read(db => db.Members.AsNoTracking().Where(m => m.UserId == user).ToList());
+        var members = _env.Read(db => db.Members.IgnoreQueryFilters().AsNoTracking().Where(m => m.UserId == user).ToList());
         Assert.True(members.Single(m => m.TenantId == other.Id).IsDefault);
         Assert.False(members.Single(m => m.TenantId == _tenant.Id).IsDefault);
     }

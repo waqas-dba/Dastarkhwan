@@ -14,7 +14,7 @@ public sealed class TenantLifecycleOutboxTests : IDisposable
     public void Dispose() => _env.Dispose();
 
     private List<TenantOutboxMessage> Outbox(Guid tenantId) => _env.Read(db =>
-        db.OutboxMessages.AsNoTracking().Where(m => m.TenantId == tenantId).OrderBy(m => m.Sequence).ToList());
+        db.OutboxMessages.IgnoreQueryFilters().AsNoTracking().Where(m => m.TenantId == tenantId).OrderBy(m => m.Sequence).ToList());
 
     [Fact]
     public async Task CreatingATenantWithAnOwner_WritesTheCreatedAndOwnerEvents_InOneCommit()

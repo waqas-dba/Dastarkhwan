@@ -311,7 +311,7 @@ public sealed class TenantResolutionMiddlewareTests : IDisposable
         // Add then remove the member
         _env.AddMember(tenant.Id, user);
         _env.Seed(db => db.Members.Remove(
-            db.Members.FirstOrDefault(m => m.TenantId == tenant.Id && m.UserId == user)!));
+            db.Members.IgnoreQueryFilters().FirstOrDefault(m => m.TenantId == tenant.Id && m.UserId == user)!));
 
         var run = await RunAsync(Request(claim: tenant.Id, userId: user));
 

@@ -79,7 +79,7 @@ public sealed class TenantOutboxDispatcherTests : IDisposable
     {
         using var scope = _provider.CreateScope();
         return scope.ServiceProvider.GetRequiredService<TenantDbContext>()
-            .OutboxMessages.AsNoTracking().OrderBy(m => m.TenantId).ThenBy(m => m.Sequence).ToList();
+            .OutboxMessages.IgnoreQueryFilters().AsNoTracking().OrderBy(m => m.TenantId).ThenBy(m => m.Sequence).ToList();
     }
 
     [Fact]
@@ -209,7 +209,7 @@ public sealed class TenantOutboxDispatcherTests : IDisposable
             // Another publisher takes over the message while this delivery is in flight.
             using var scope = _provider.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TenantDbContext>();
-            db.OutboxMessages.Where(m => m.EventId == e.EventId)
+            db.OutboxMessages.IgnoreQueryFilters().Where(m => m.EventId == e.EventId)
                 .ExecuteUpdate(s => s.SetProperty(m => m.LeaseOwner, "other-publisher"));
             return TenantOutboxDeliveryResult.Accepted();
         };

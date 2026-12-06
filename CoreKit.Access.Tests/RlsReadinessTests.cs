@@ -111,4 +111,32 @@ public sealed class RlsReadinessTests
         Assert.NotNull(context);
         Assert.Same(context, provider.GetService<IRlsSystemScope>());
     }
+
+    [Fact]
+    public void TransactionInterceptor_HasNoContextLessConstructor()
+    {
+        // Audit F-18: a parameterless RlsTransactionInterceptor would silently
+        // skip the transaction-start sync (its _context was null). The type must
+        // be constructible only with the RlsContext it syncs from.
+        Assert.Null(typeof(RlsTransactionInterceptor).GetConstructor(Type.EmptyTypes));
+        Assert.NotNull(typeof(RlsTransactionInterceptor)
+            .GetConstructor(new[] { typeof(RlsContext) }));
+    }
+
+    [Fact]
+    public void TransactionInterceptor_InvalidatesOnSavepointRollback()
+    {
+        // Audit F-09: ROLLBACK TO SAVEPOINT reverts transaction-local GUCs set
+        // after the savepoint, so the interceptor must invalidate the applied
+        // state there too (sync + async). The behavioural proof over a real
+        // connection is the PostgreSQL suite's scenario 19; this pin keeps the
+        // overrides from being dropped in a refactor.
+        var sync = typeof(RlsTransactionInterceptor).GetMethod("RolledBackToSavepoint");
+        var async = typeof(RlsTransactionInterceptor).GetMethod("RolledBackToSavepointAsync");
+
+        Assert.NotNull(sync);
+        Assert.NotNull(async);
+        Assert.Equal(typeof(RlsTransactionInterceptor), sync!.DeclaringType);
+        Assert.Equal(typeof(RlsTransactionInterceptor), async!.DeclaringType);
+    }
 }

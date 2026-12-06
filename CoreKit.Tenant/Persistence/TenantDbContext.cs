@@ -5,13 +5,26 @@ namespace CoreKit.Tenant.Persistence;
 
 /// <summary>
 /// The tenant registry: tenants, their settings and members, and the audit trail.
-/// It is a platform-level store, so it is not filtered by tenant. The services enforce the tenant boundary.
+/// The registry row itself (<see cref="Tenants"/>) is platform-level and unfiltered. The four
+/// tenant-owned sets carry the D-030 fail-closed query filters (audit F-07, D-081): a query that
+/// reaches them without a resolved tenant — or for another tenant — sees nothing. Tenant's own
+/// repositories are registry primitives authorized by <c>TenantAccessGuard</c> on an explicit
+/// tenant id (a platform administrator legitimately acts with no tenant resolved), so they bypass
+/// the filters explicitly with <c>IgnoreQueryFilters()</c> and their own predicates; the filters
+/// are the backstop for every other, un-parameterized path (direct set access, navigations,
+/// future code), exactly as in Subscription, Store and Catalog.
 /// </summary>
 public sealed class TenantDbContext : DbContext
 {
-    public TenantDbContext(DbContextOptions<TenantDbContext> options) : base(options)
+    private readonly ICurrentTenant? _currentTenant;
+
+    public TenantDbContext(DbContextOptions<TenantDbContext> options, ICurrentTenant? currentTenant = null)
+        : base(options)
     {
+        _currentTenant = currentTenant;
     }
+
+    public Guid? CurrentTenantId => _currentTenant?.Id;
 
     public DbSet<TenantEntity> Tenants => Set<TenantEntity>();
 
@@ -55,6 +68,7 @@ public sealed class TenantDbContext : DbContext
             b.HasKey(x => new { x.TenantId, x.Key });
             b.Property(x => x.Key).IsRequired().HasMaxLength(100);
             b.Property(x => x.Value).IsRequired().HasMaxLength(4000);
+            b.HasQueryFilter(x => x.TenantId == CurrentTenantId);
         });
 
         modelBuilder.Entity<TenantMember>(b =>
@@ -65,7 +79,9 @@ public sealed class TenantDbContext : DbContext
 
             // Soft-deleted members are excluded from every query: a removal must end membership
             // even though the row (and its generation) is kept for Access generation enforcement.
-            b.HasQueryFilter(m => m.RemovedAt == null);
+            // The tenant leg is combined into this single filter (a second HasQueryFilter call
+            // would replace the soft-delete leg, not add to it).
+            b.HasQueryFilter(m => m.RemovedAt == null && m.TenantId == CurrentTenantId);
         });
 
         modelBuilder.Entity<TenantAuditEntry>(b =>
@@ -76,6 +92,7 @@ public sealed class TenantDbContext : DbContext
             b.Property(x => x.Action).IsRequired().HasMaxLength(100);
             b.Property(x => x.Details).HasMaxLength(2000);
             b.HasIndex(x => new { x.TenantId, x.OccurredAt });
+            b.HasQueryFilter(x => x.TenantId == CurrentTenantId);
         });
 
         modelBuilder.Entity<TenantOutboxMessage>(b =>
@@ -96,6 +113,8 @@ public sealed class TenantDbContext : DbContext
             // The publisher's claim scan.
             b.HasIndex(x => new { x.Status, x.NextAttemptAt })
                 .HasDatabaseName("IX_TENANT_OutboxMessages_Status_NextAttempt");
+
+            b.HasQueryFilter(x => x.TenantId == CurrentTenantId);
         });
     }
 }

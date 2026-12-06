@@ -63,6 +63,8 @@ public sealed class TenantOutboxRetentionService : BackgroundService
     private async Task PurgeAsync(CancellationToken ct)
     {
         // The purge spans tenants (TENANT_OutboxMessages) — system scope (RLS plan §5).
+        // The EF-filter analogue (D-081): the deletes bypass the context's fail-closed
+        // tenant filter explicitly and carry their own status/cutoff predicates.
         using var _ = _rls?.EnterSystem();
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<CoreKit.Tenant.Persistence.TenantDbContext>();
@@ -74,7 +76,7 @@ public sealed class TenantOutboxRetentionService : BackgroundService
         int deleted;
         do
         {
-            deleted = await db.OutboxMessages
+            deleted = await db.OutboxMessages.IgnoreQueryFilters()
                 .Where(m => m.Status == CoreKit.Tenant.Entities.TenantOutboxStatus.Delivered
                          && m.DeliveredAt != null && m.DeliveredAt < deliveredCutoff)
                 .OrderBy(m => m.DeliveredAt)
@@ -86,7 +88,7 @@ public sealed class TenantOutboxRetentionService : BackgroundService
         var totalDead = 0;
         do
         {
-            deleted = await db.OutboxMessages
+            deleted = await db.OutboxMessages.IgnoreQueryFilters()
                 .Where(m => m.Status == CoreKit.Tenant.Entities.TenantOutboxStatus.DeadLettered
                          && m.DeadLetteredAt != null && m.DeadLetteredAt < deadCutoff)
                 .OrderBy(m => m.DeadLetteredAt)

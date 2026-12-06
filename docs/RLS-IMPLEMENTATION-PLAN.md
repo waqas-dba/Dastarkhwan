@@ -1,23 +1,35 @@
 # Dastarkhwan — RLS Implementation Plan (Go-Live Gate D-033)
 
-**Status:** Readiness refreshed 2026-12-05 (Theme K, D-063) — **activation is
-owner-gated**. The classification (§2.3), the app-role script (§4/§6), the E-8
-plumbing (§2.2) and the background-service system-scope wraps (§5) are landed and
-inert while `Access:Rls:Enabled` stays `false`. **No `CREATE POLICY`, no
-`ENABLE ROW LEVEL SECURITY`, and no enabled flag exist in the repository.**
-Nothing in this document is activated until the owner runs the Activation
-Checklist (§9) at go-live.
+**Status:** Readiness refreshed 2026-12-05 (Theme K, D-063); **gate package
+completed 2026-12-06 (D-079)** — **activation is owner-gated**. The
+classification (§2.3) now covers all **50 tables across six schemas** (Catalog's
+13 added — audit F-02), the five policy migrations (§6) are **written** and sit
+unapplied in the modules' migration streams, the app-role script (§4/§6) covers
+six schemas with least-privilege tightening (audit F-08), the E-8 plumbing
+(§2.2) and the background-service system-scope wraps (§5) are landed. All of it
+remains inert while `Access:Rls:Enabled` stays `false` in shipped
+configuration: the policy migrations have not been applied to any database,
+the role script has not been run, and no enabled flag exists in any shipped
+non-Development configuration (the Development file is the §4 parity
+exception, carved out in §2.1). Nothing in this document is activated until the owner runs the
+Activation Checklist (§9) at go-live.
 **Gate:** `decisions.md` D-033 — no production deployment carrying real tenant data until
 this plan is executed and its verification suite (§7) is green.
 **Baseline:** master `aee902a` (2026-12-04); classification refreshed against
-`342d17f` (2026-12-05), the review-remediation branch head at refresh time.
-**Scope:** the five module schemas (`identity`, `tenant`, `access`, `subscription`,
-`store`) in the single PostgreSQL database `dastarkhwan_db`, the runtime/migration
+`342d17f` (2026-12-05), the review-remediation branch head at refresh time;
+Catalog classification and the policy migrations added against `b210c62`
+(2026-12-06, D-079).
+**Scope:** the six module schemas (`identity`, `tenant`, `access`, `subscription`,
+`store`, `catalog`) in the single PostgreSQL database `dastarkhwan_db`, the runtime/migration
 role split, and every background path that touches tenant tables.
 **Findings closed (readiness only):** DBA-1 (role script now exists, §4/§6),
 DBA-2 (E-8 resolved, §2.2), DBA-3 (classification + worker inventory refreshed,
 §2.3/§5), SEC-3 (the DB backstop is now an executable gate, §9 — not an open design
-note).
+note). **Gate-package completion (D-079):** audit F-01 (policy migrations now
+exist as real migration SQL), F-02 (Catalog classified, granted and migrated),
+F-08 (grant tightening), F-09 (savepoint-rollback invalidation), F-17
+(default-privilege constraint documented), F-18 (context-less interceptor
+constructor removed).
 
 **Ground rules for the implementing task**
 
@@ -68,15 +80,20 @@ All of this is in `CoreKit.Access/Rls/` today and needs no redesign:
 | `RlsConnectionInterceptor` | On open: invalidate + sync. On close: reset GUCs. |
 | `RlsTransactionInterceptor` | On transaction start: re-sync with the transaction attached (transaction-local GUCs, §2.2). On rollback, commit, or transaction failure: invalidate the connection's applied state, forcing a re-sync before the next command. |
 | `RlsCommandInterceptor` | Before every reader/non-query/scalar command: re-sync if `RlsContext.Current` changed since the connection was opened. |
-| Registration | `AddAccessRls` registers the `RlsContext` singleton (and its `IRlsSystemScope` mapping) and the interceptors **only when `Access:Rls:Enabled` is true** (default `false`). Since Theme K the section is explicit in the shipped `Dastarkhwan.Web/appsettings.json` as `"Access": { "Rls": { "Enabled": false } }` — visible, and off. `Dastarkhwan.Web/Composition/ServiceComposition.cs` attaches the interceptors to all five DbContexts (`.On<IdentityDbContext>().On<TenantDbContext>().On<AccessDbContext>().On<SubscriptionDbContext>().On<StoreDbContext>()`). |
+| Registration | `AddAccessRls` registers the `RlsContext` singleton (and its `IRlsSystemScope` mapping) and the interceptors **only when `Access:Rls:Enabled` is true** (default `false`). Since Theme K the section is explicit in the shipped `Dastarkhwan.Web/appsettings.json` as `"Access": { "Rls": { "Enabled": false } }` — visible, and off. `Dastarkhwan.Web/Composition/ServiceComposition.cs` attaches the interceptors to all six DbContexts (`.On<IdentityDbContext>().On<TenantDbContext>().On<AccessDbContext>().On<SubscriptionDbContext>().On<StoreDbContext>().On<CatalogDbContext>()`). |
 
-What does **not** exist: any `CREATE POLICY`, `ENABLE ROW LEVEL SECURITY`, or
-`FORCE ROW LEVEL SECURITY` anywhere in the repository, and any second database role
-(the role script exists — `docs/sql/create-app-role.sql` — but has **not** been run;
-§4). `Access:Rls:Enabled` must stay `false` until the policy migrations exist — with the flag
-on and no policies, nothing is enforced; with policies present and the flag off, no GUCs
-are set and the fail-closed policies return no rows (§3). The two halves land together
-or not at all.
+What does **not** exist yet: any **applied** policy — the five
+`AddRowLevelSecurityPolicies` migrations (§6) are written (D-079) but have not
+been run against any database — and any second database role in use (the role
+script exists — `docs/sql/create-app-role.sql`, extended to six schemas in
+D-079 — but has **not** been run; §4). `Access:Rls:Enabled` must stay `false`
+in shipped configuration until the owner activates the gate — with the flag
+on and no policies applied, nothing is enforced; with policies applied and
+the flag off, no GUCs are set and the fail-closed policies return no rows
+(§3). The two halves are activated together or not at all. (Development is
+the one deliberate exception: `appsettings.Development.json` sets the flag
+`true` for local parity per §4, because a policy-bearing local database with
+the flag off is the unsupported combination.)
 
 One interaction to be aware of: `RlsContext.Current` also derives `IsPlatformAdmin`
 from the `PlatformScope` request item set for platform-host requests, so platform routes
@@ -129,8 +146,9 @@ the rollback and the next re-sync would run under the pre-rollback values.
 
 ### 2.3 Table inventory — what carries tenant data (refreshed 2026-12-05, DBA-3)
 
-Derived from each module's DbContext model at `342d17f` — **every table in all five
-DbContexts is listed; none is missing.** Each table carries exactly one
+Derived from each module's DbContext model at `342d17f` (five schemas) and
+extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
+**every table in all six DbContexts is listed; none is missing.** Each table carries exactly one
 **classification**:
 
 - **(a) Tenant-scoped direct** — the row itself carries the tenant key (a `TenantId`
@@ -146,7 +164,10 @@ DbContexts is listed; none is missing.** Each table carries exactly one
 - **(d) Excluded** — no policy in this gate, with the reason stated. Per D-033 the
   Identity schema is excluded.
 
-**Counts: (a) 16 · (b) 9 · (c) 6 · (d) 6 · total 37 tables.**
+**Counts: (a) 21 · (b) 17 · (c) 6 · (d) 6 · total 50 tables.**
+(Policy-bearing: the 21 (a) + 17 (b) + `ACCESS_PlatformMembers` via template
+(d) = 39 tables; the five (c) catalog/reference tables and the six (d) tables
+carry no policy.)
 
 **Schema `identity`** (`IdentityDbContext`) — no tenant column exists; a user is a
 global identity that can belong to many tenants. Per D-033 the whole schema is
@@ -224,6 +245,32 @@ grandchild sets carry none and are reached through the tenant-filtered branch, a
 | `STO_BranchTableQrs` | none — `BranchId` FK + `TableId` FK | **(b)** child via parent: `BranchId` → `STO_Branches.Id`. Note: QR validation is anonymous and establishes tenancy *from* the row's chain (D-052) — at activation it runs under the system branch or a dedicated resolver scope, never a tenant GUC (§7 proof 4 must cover this table explicitly) |
 | `STO_StoreSlugAliases` | none — `StoreId` FK | **(b)** child via parent: `StoreId` → `STO_Stores.Id` (store carries `TenantId`). Slug resolution itself is global by design; the policy governs row visibility, the resolver's system/platform path is §5 |
 
+**Schema `catalog`** (`CatalogDbContext`) — added 2026-12-06 (D-079, closing
+audit F-02; classification derived by the audit, §D.6, and verified against the
+model at `b210c62`). The module's own discipline mirrors Store's: the five
+direct tables carry `TenantId` with fail-closed query filters; children carry
+none and are reached through filtered parents. Two children are **two-hop**:
+their tenant chain composes two parent joins, and the policy predicate must
+compose both hops. `BranchId` on `CAT_BranchItemOverrides`/`CAT_MenuBranches`
+is a cross-schema value with **no FK** — the tenant chain runs through the
+menu side only.
+
+| Table | Tenant key | Class |
+|---|---|---|
+| `CAT_Products` | `TenantId` | (a) |
+| `CAT_Menus` | `TenantId` | (a) |
+| `CAT_PublishedMenus` | `TenantId` | (a) — public reads chase the snapshot pointer from a store-scoped menu; at activation the anonymous resolver runs under the system branch (§5), never a tenant GUC |
+| `CAT_ImportSessions` | `TenantId` | (a) |
+| `CAT_AuditLogs` | `TenantId` (non-nullable — no NULL-row case, unlike `SUB_AuditLogs`) | (a) |
+| `CAT_MenuSections` | none — `MenuId` FK | **(b)** child via parent: `MenuId` → `CAT_Menus.Id` |
+| `CAT_MenuItems` | none — `MenuId` FK | **(b)** child via parent: `MenuId` → `CAT_Menus.Id` (authoritative chain; the secondary `ProductId` FK is same-tenant by app-layer construction and is not the policy chain) |
+| `CAT_MenuBranches` | none — `MenuId` FK | **(b)** child via parent: `MenuId` → `CAT_Menus.Id` |
+| `CAT_ProductVariants` | none — `ProductId` FK | **(b)** child via parent: `ProductId` → `CAT_Products.Id` |
+| `CAT_ModifierGroups` | none — `ProductId` FK | **(b)** child via parent: `ProductId` → `CAT_Products.Id` |
+| `CAT_Modifiers` | none — `GroupId` FK | **(b)** child via **two hops**: `GroupId` → `CAT_ModifierGroups.Id`, then `ProductId` → `CAT_Products.Id` |
+| `CAT_BranchItemOverrides` | none — `MenuItemId` FK | **(b)** child via **two hops**: `MenuItemId` → `CAT_MenuItems.Id`, then `MenuId` → `CAT_Menus.Id` |
+| `CAT_ImportRows` | none — `SessionId` FK | **(b)** child via parent: `SessionId` → `CAT_ImportSessions.Id` |
+
 ---
 
 ## 3. Policy pattern
@@ -262,8 +309,14 @@ CREATE POLICY tenant_isolation ON subscription."SUB_Subscriptions"
 ```
 
 `FOR ALL` + `WITH CHECK` covers writes as well as reads: a tenant session cannot insert
-or move a row stamped with another tenant's id. This is the database counterpart of the
-EF-side write enforcement in `TenantAwareDbContext` and D-030.
+or move a row stamped with another tenant's id. **Accuracy note (audit F-05,
+corrected in D-079):** no production DbContext derives from
+`TenantAwareDbContext` — its only subclass is a test-support context — so
+there is **no** EF-side write enforcement in the running system today.
+Production write-side tenant protection is the D-030 service-layer guards;
+reads are backstopped by the D-030 query filters. The `WITH CHECK` half of
+these policies is therefore the first database-layer write enforcement, not
+a counterpart to an existing EF layer.
 
 **NULL note (`SUB_AuditLogs`):** tenant-less audit rows (`TenantId IS NULL`) match only
 the system/platform branches — the tenant branch compares by equality and `NULL` never
@@ -343,8 +396,8 @@ halves: `FORCE` on every policy table (§3) **and** a runtime role that is not t
 
 | Role | Used by | Properties |
 |---|---|---|
-| `dastarkhwan` (existing) | Migrations only (`docs/DEPLOYMENT.md` §3 step) and operator DDL | Owner of the five schemas and their tables. Never used by the running application after this pass. |
-| `dastarkhwan_app` (new) | The web application at runtime | `LOGIN`, no superuser / createdb / createrole, **no `BYPASSRLS`**, owns nothing. `USAGE` on the five schemas (`identity`, `tenant`, `access`, `subscription`, `store`); `SELECT, INSERT, UPDATE, DELETE` on all tables; `USAGE, SELECT` on all sequences (defensive — keys are client-generated Guids today). `ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan` so tables created by future owner-run migrations receive the same grants automatically. |
+| `dastarkhwan` (existing) | Migrations only (`docs/DEPLOYMENT.md` §3 step) and operator DDL | Owner of the six schemas and their tables. Never used by the running application after this pass. |
+| `dastarkhwan_app` (new) | The web application at runtime | `LOGIN`, no superuser / createdb / createrole, **no `BYPASSRLS`**, owns nothing. `USAGE` on the six schemas (`identity`, `tenant`, `access`, `subscription`, `store`, `catalog`); `SELECT, INSERT, UPDATE, DELETE` on all tables, **tightened** per audit F-08 (D-079): audit tables are `SELECT, INSERT` only and the six migrations-history tables are `SELECT` only at runtime; `SUB_Plans`/`SUB_PlanVersions`/`SUB_Features`/`SUB_PaymentInstructions` lose `DELETE` (no hard-delete workflow — verified; `SUB_PlanEntitlements` and `TENANT_Tenants` keep it because entitlement re-sync and archived-tenant deletion use it). `USAGE, SELECT` on all sequences (defensive — keys are client-generated Guids today). `ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan` so tables created by future owner-run migrations receive the same grants automatically — note the grants attach to the **creating** role, so migrations must run as `dastarkhwan` (audit F-17). |
 
 **Readiness (DBA-1 residue, landed 2026-12-05):** the role definition now exists as
 `docs/sql/create-app-role.sql` — an idempotent script (role creation inside a `DO`
@@ -425,7 +478,8 @@ in production code, grepped across all modules:
 | `ForwardedHeadersStartupCheck` | Web | No DB work — configuration check | Not wrapped |
 | `ValidateDatabaseAsync` (startup path, `StartupComposition`) | Web | DDL/connectivity only — migrations and pending-migration checks are never policy-bound | Not wrapped |
 
-No Store or Integration hosted service exists today. If one is added, the standing
+No Store, Catalog or Integration hosted service exists today (Catalog verified
+service-free by the 2026-12-06 audit). If one is added, the standing
 rule above applies and this inventory must be extended in the same change.
 
 *Not the same scope:* `SubscriptionSystemCall` (D-030) bypasses the **service-layer
@@ -451,11 +505,22 @@ separately (the processor takes the former; the worker now enters the latter).
   - Store: policies for `STO_Stores`, `STO_Branches`, `STO_StoreAuditLogs`,
     `STO_BranchHours`, `STO_BranchSpecialHours`, `STO_BranchSections`,
     `STO_BranchTables`, `STO_BranchTableQrs`, `STO_StoreSlugAliases`.
+  - Catalog: policies for `CAT_Products`, `CAT_Menus`, `CAT_PublishedMenus`,
+    `CAT_ImportSessions`, `CAT_AuditLogs`, `CAT_MenuSections`, `CAT_MenuItems`,
+    `CAT_MenuBranches`, `CAT_ProductVariants`, `CAT_ModifierGroups`,
+    `CAT_Modifiers` (two-hop), `CAT_BranchItemOverrides` (two-hop),
+    `CAT_ImportRows`.
   - Identity: **no migration** — no policy tables (§2.3, class (d)).
-  - *(None of these migrations exists yet — creating them is activation work, §9.
-  This readiness pass deliberately creates no policy SQL.)*
+  - **Written 2026-12-06 (D-079)** — the five migrations now exist in the
+    modules' migration streams, unapplied: Tenant `20261206130832`, Access
+    `20261206130841`, Subscription `20261206130849`, Store `20261206130857`,
+    Catalog `20261206130816`, each named `AddRowLevelSecurityPolicies`.
+    Writing them was gate-package completion, not activation: no database has
+    them applied, and the shipped flag stays `false` (§9 still governs the
+    activation act itself).
 - Each migration's `Up` runs, per table: `ENABLE` → `FORCE` → `CREATE POLICY`.
-  `Down` runs the reverse: `DROP POLICY` → `DISABLE ROW LEVEL SECURITY`. Policies are
+  `Down` runs the reverse: `DROP POLICY` → `NO FORCE` → `DISABLE ROW LEVEL
+  SECURITY`. Policies are
   not EF-modeled (the same situation as the D-030 query filters and the D-031 index),
   so the model snapshot does not change — the implementation report must record
   `dotnet ef migrations has-pending-model-changes` staying clean for all policy
@@ -478,10 +543,25 @@ separately (the processor takes the former; the worker now enters the latter).
 
 Policies can only be verified against real PostgreSQL — Sqlite has no RLS engine, and
 the existing Sqlite suites (which use `EnsureCreated` and never see these migrations)
-remain the application-logic suites, untouched. Add a PostgreSQL-only test class in
-`Dastarkhwan.Integration.Tests`, gated on a live database the same way the existing
-`COREKIT_REQUIRE_POSTGRES` tests are, connecting as `dastarkhwan_app` and driving the
-session variables the way `RlsSession` does. Required proofs:
+remain the application-logic suites, untouched. **Landed (D-082, 2026-12-06):** the
+suite lives in its own project, `CoreKit.PostgresSecurity.Tests` (31 facts), rather
+than as a class inside `Dastarkhwan.Integration.Tests` — it needs project references
+to all six module persistence assemblies plus the Access RLS stack, which the
+Integration suite does not carry. Each test class creates an isolated scratch
+database, applies the REAL migrations of all six contexts (`MigrateAsync`, never
+`EnsureCreated` — the audit's exact complaint about the pre-existing PG suites), then
+applies `docs/sql/create-app-role.sql` to it; the tenant scenarios then run AS
+`dastarkhwan_app`, driving the session variables the way `RlsSession` does (raw
+`set_config` for the policy scenarios, the real interceptor stack for the hygiene
+scenarios). Gating follows the D-062 pattern: `COREKIT_REQUIRE_POSTGRES=1` with no
+reachable server fails loudly; unset with no connection string soft-skips locally.
+The eight proofs below are covered, and the suite adds: the 39-policy inventory and
+FORCE flags read back from `pg_policies`/`pg_class`; cross-tenant INSERT/UPDATE-move/
+DELETE rejection; child-table parent ownership including Catalog's two two-hop
+chains; the public surface exposing only published snapshots; the runtime role's
+least-privilege grant pins and no-DDL/no-BYPASSRLS checks; savepoint-rollback
+context integrity (audit scenario 19, the F-09 proof); and startup with
+`Access:Rls:Enabled=true` under the app role across all six contexts. Required proofs:
 
 1. **Cross-tenant read (EF):** under tenant A's context, queries for tenant B's
    subscriptions, invoices and payments return nothing.
@@ -509,7 +589,11 @@ session variables the way `RlsSession` does. Required proofs:
    application connecting as `dastarkhwan_app` and `Access:Rls:Enabled=true`.
 
 The suite is a gate criterion (§1): all eight proofs green in CI, where the PostgreSQL
-service container is available.
+service container is available. The CI step + guard floor (31) is prepared as a
+standalone snippet for the owner's web-editor pass (workflow files cannot be pushed
+by the agent integration): `~/workspace/Dastarkhwan-PostgresSecurity-CI-Addition-2026-12-06.md`.
+Until that step lands and runs green, the suite is authored and compile-verified
+only — no executed result is claimed.
 
 ---
 
@@ -523,7 +607,7 @@ keeps the operational notes around it.
 1. Take a backup of the target database (`docs/DEPLOYMENT.md` §5).
 2. Rehearse steps 3–7 on the staging stack with production-shaped dummy data; the §7
    suite must be green there first.
-3. Apply the four policy migrations (DEPLOYMENT §3 procedure, owner connection).
+3. Apply the five policy migrations (DEPLOYMENT §3 procedure, owner connection).
 4. Run `docs/sql/create-app-role.sql` as the owner; store the app password in the
    secrets manager.
 5. Update the production `.env`: web connection string → `dastarkhwan_app`,
@@ -585,23 +669,42 @@ not be started without the owner's explicit go-ahead:
    `docs/sql/create-app-role.sql` once, supplying the app password out-of-band
    (`psql -v app_password=...`); store that password in the secrets manager only.
    Verify: `\du dastarkhwan_app` shows `LOGIN`, no superuser/createdb/createrole,
-   no `BYPASSRLS`.
-3. **Write the policy migrations** — one `<timestamp>_AddRowLevelSecurityPolicies`
-   per §6 (Tenant, Access, Subscription, Store; none for Identity), using the §3
-   templates for exactly the policy-bearing tables of §2.3: class (a) → template
-   (a)/(b), class (b) → template (c), `ACCESS_PlatformMembers` → template (d);
-   class (c) catalog/reference and class (d) tables get no policy. Record
-   `dotnet ef migrations has-pending-model-changes` staying clean for every context.
-4. **Rehearse on staging** — backup (§8), apply the four migrations as the owner on
+   no `BYPASSRLS`. Then verify the grants landed on **all six** schemas —
+   including the `FOR ROLE dastarkhwan` default-privilege caveat (audit F-17:
+   grants attach to the creating role, so migrations must have run as
+   `dastarkhwan`):
+   ```sql
+   SELECT n.nspname AS schema,
+          has_schema_privilege('dastarkhwan_app', n.oid, 'USAGE') AS usage,
+          (SELECT count(*) FROM pg_tables t WHERE t.schemaname = n.nspname
+             AND has_table_privilege('dastarkhwan_app', quote_ident(t.schemaname) || '.' || quote_ident(t.tablename), 'SELECT')) AS selectable_tables,
+          (SELECT count(*) FROM pg_tables t WHERE t.schemaname = n.nspname) AS total_tables
+   FROM pg_namespace n
+   WHERE n.nspname IN ('identity','tenant','access','subscription','store','catalog');
+   -- every row: usage = true and selectable_tables = total_tables.
+   ```
+3. **Policy migrations — DONE (D-079, 2026-12-06).** The five
+   `<timestamp>_AddRowLevelSecurityPolicies` migrations per §6 (Tenant, Access,
+   Subscription, Store, Catalog; none for Identity) are written and sit
+   unapplied in the migration streams, using the §3 templates for exactly the
+   39 policy-bearing tables of §2.3: class (a) → template (a)/(b), class (b) →
+   template (c) (two-hop chains composed for `CAT_Modifiers` and
+   `CAT_BranchItemOverrides`), `ACCESS_PlatformMembers` → template (d);
+   class (c) catalog/reference and class (d) tables get no policy.
+   `dotnet ef migrations has-pending-model-changes` was recorded clean for
+   every context at writing time. Nothing in this step remains except
+   **applying** them, which happens in steps 4 and 6 below.
+4. **Rehearse on staging** — backup (§8), apply the five migrations as the owner on
    the staging stack loaded with production-shaped dummy data, point the staging web
    app at `dastarkhwan_app`, set `Access:Rls:Enabled=true` (and
-   `appsettings.Development.json` per §4 for local parity).
-5. **Verify (§7 suite green)** — all eight proofs pass in CI against PostgreSQL,
-   including proof 7 (rollback/pool hygiene, the E-8 proof) and proof 4 covering
-   every child table; plus the DEPLOYMENT §4 spot check (runtime role, no GUCs →
-   zero rows; tenant GUC → that tenant's rows only; system GUC → worker flows
-   complete).
-6. **Apply to production** — backup; apply the four migrations (owner); confirm the
+   `appsettings.Development.json` per §4 for local parity — already set, D-079).
+5. **Verify (§7 suite green)** — the `CoreKit.PostgresSecurity.Tests` suite (D-082)
+   passes in CI against PostgreSQL: all eight proofs, including proof 7
+   (rollback/pool hygiene, the E-8 proof) and proof 4 covering every child table,
+   plus the savepoint-integrity and least-privilege scenarios; plus the DEPLOYMENT
+   §4 spot check (runtime role, no GUCs → zero rows; tenant GUC → that tenant's rows
+   only; system GUC → worker flows complete).
+6. **Apply to production** — backup; apply the five migrations (owner); confirm the
    app role from step 2; update the production `.env` (web connection string →
    `Username=dastarkhwan_app`, `Access__Rls__Enabled=true`); restart the web
    container; `/health/ready` green.

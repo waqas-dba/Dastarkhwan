@@ -1,0 +1,176 @@
+using CoreKit.Access.Persistence;
+using CoreKit.Access.Rls;
+using CoreKit.Catalog.Persistence;
+using CoreKit.Identity.Persistence;
+using CoreKit.PostgresSecurity.Tests.Support;
+using CoreKit.Store.Persistence;
+using CoreKit.Subscription.Persistence;
+using CoreKit.Tenant.Persistence;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace CoreKit.PostgresSecurity.Tests;
+
+/// <summary>
+/// Audit §K scenarios 12, 17 and 18: the policy inventory matches the classification,
+/// the runtime role cannot bypass RLS or run DDL and holds exactly the least-privilege
+/// grants, and the composed application starts cleanly with the gate enabled under the
+/// runtime role — including a Catalog flow.
+/// </summary>
+public sealed class RoleAndStartupTests : PgSecurityTestBase
+{
+    [Fact]
+    public async Task PolicyInventory_MatchesTheClassification_AndEveryPolicyTableIsForced()
+    {
+        if (!Available) return;
+
+        await using var owner = await Db!.OpenOwnerAsync();
+
+        await using (var counts = new NpgsqlCommand(
+            "SELECT schemaname, count(*) FROM pg_policies GROUP BY schemaname", owner))
+        await using (var reader = await counts.ExecuteReaderAsync())
+        {
+            var bySchema = new Dictionary<string, long>();
+            while (await reader.ReadAsync())
+                bySchema[reader.GetString(0)] = reader.GetInt64(1);
+
+            Assert.Equal(4, bySchema["tenant"]);
+            Assert.Equal(6, bySchema["access"]);
+            Assert.Equal(7, bySchema["subscription"]);
+            Assert.Equal(9, bySchema["store"]);
+            Assert.Equal(13, bySchema["catalog"]);
+        }
+
+        // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
+        await using var forced = new NpgsqlCommand("""
+            SELECT count(*) FROM pg_class cl
+            JOIN pg_namespace n ON n.oid = cl.relnamespace
+            WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
+              AND n.nspname IN ('tenant','access','subscription','store','catalog')
+            """, owner);
+        Assert.Equal(39L, (long)(await forced.ExecuteScalarAsync())!);
+    }
+
+    [Fact]
+    public async Task AppRole_IsNotSuperuser_CannotBypassRls_AndCannotRunDdl()
+    {
+        if (!Available) return;
+
+        await using var owner = await Db!.OpenOwnerAsync();
+        await using (var roles = new NpgsqlCommand(
+            "SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = 'dastarkhwan_app'", owner))
+        await using (var reader = await roles.ExecuteReaderAsync())
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.False(reader.GetBoolean(0), "dastarkhwan_app must not be a superuser");
+            Assert.False(reader.GetBoolean(1), "dastarkhwan_app must not bypass RLS");
+            Assert.False(reader.GetBoolean(2), "dastarkhwan_app must not create databases");
+            Assert.False(reader.GetBoolean(3), "dastarkhwan_app must not create roles");
+        }
+
+        var ex = await Assert.ThrowsAsync<PostgresException>(async () =>
+        {
+            await using var app = await Db.OpenAppAsync();
+            await using var ddl = new NpgsqlCommand("""CREATE TABLE store."Evil" ("Id" int)""", app);
+            await ddl.ExecuteNonQueryAsync();
+        });
+        Assert.Equal("42501", ex.SqlState);
+    }
+
+    [Fact]
+    public async Task AppRole_GrantsMatchTheLeastPrivilegeMatrix()
+    {
+        if (!Available) return;
+
+        await using var owner = await Db!.OpenOwnerAsync();
+
+        async Task<bool> Has(string table, string privilege)
+        {
+            await using var command = new NpgsqlCommand(
+                $"SELECT has_table_privilege('dastarkhwan_app', '{table}', '{privilege}')", owner);
+            return (bool)(await command.ExecuteScalarAsync())!;
+        }
+
+        // Operational DML where the workflows need it.
+        Assert.True(await Has("catalog.\"CAT_Products\"", "SELECT"));
+        Assert.True(await Has("subscription.\"SUB_PlanEntitlements\"", "DELETE")); // entitlement re-sync
+        Assert.True(await Has("tenant.\"TENANT_Tenants\"", "DELETE"));               // archived-tenant deletion
+
+        // Audit tables are append-only for the runtime role (F-08 tightening).
+        Assert.True(await Has("identity.\"Identity_AuditLogs\"", "INSERT"));
+        Assert.False(await Has("identity.\"Identity_AuditLogs\"", "UPDATE"));
+        Assert.False(await Has("catalog.\"CAT_AuditLogs\"", "DELETE"));
+
+        // Migrations-history tables are read-only for the runtime role.
+        Assert.True(await Has("tenant.\"__TenantMigrationsHistory\"", "SELECT"));
+        Assert.False(await Has("tenant.\"__TenantMigrationsHistory\"", "INSERT"));
+        Assert.False(await Has("catalog.\"__CatalogMigrationsHistory\"", "UPDATE"));
+
+        // Reference data with no hard-delete workflow lost DELETE.
+        Assert.False(await Has("subscription.\"SUB_Plans\"", "DELETE"));
+        Assert.False(await Has("subscription.\"SUB_Features\"", "DELETE"));
+    }
+
+    [Fact]
+    public async Task Startup_WithRlsEnabled_AsAppRole_AllContextsReady_AndCatalogFlows()
+    {
+        if (!Available) return;
+
+        // The Web host's composition shape (ServiceComposition): the six contexts over
+        // the runtime role's connection, AddAccessRls enabled, interceptors attached
+        // to every context through the builder.
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Access:Rls:Enabled"] = "true",
+            })
+            .Build();
+
+        var appConnectionString = Db!.AppConnectionString;
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDbContext<IdentityDbContext>(o => o.UseNpgsql(appConnectionString));
+        services.AddDbContext<TenantDbContext>(o => o.UseNpgsql(appConnectionString));
+        services.AddDbContext<AccessDbContext>(o => o.UseNpgsql(appConnectionString));
+        services.AddDbContext<SubscriptionDbContext>(o => o.UseNpgsql(appConnectionString));
+        services.AddDbContext<StoreDbContext>(o => o.UseNpgsql(appConnectionString));
+        services.AddDbContext<CatalogDbContext>(o => o.UseNpgsql(appConnectionString));
+        services.AddAccessRls(configuration, rls => rls
+            .On<IdentityDbContext>()
+            .On<TenantDbContext>()
+            .On<AccessDbContext>()
+            .On<SubscriptionDbContext>()
+            .On<StoreDbContext>()
+            .On<CatalogDbContext>());
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var sp = scope.ServiceProvider;
+
+        // The startup pending-migration gate, per context, as the runtime role: the
+        // history tables are readable (SELECT grant) and nothing is pending.
+        Assert.Empty(await sp.GetRequiredService<IdentityDbContext>().Database.GetPendingMigrationsAsync());
+        Assert.Empty(await sp.GetRequiredService<TenantDbContext>().Database.GetPendingMigrationsAsync());
+        Assert.Empty(await sp.GetRequiredService<AccessDbContext>().Database.GetPendingMigrationsAsync());
+        Assert.Empty(await sp.GetRequiredService<SubscriptionDbContext>().Database.GetPendingMigrationsAsync());
+        Assert.Empty(await sp.GetRequiredService<StoreDbContext>().Database.GetPendingMigrationsAsync());
+        Assert.Empty(await sp.GetRequiredService<CatalogDbContext>().Database.GetPendingMigrationsAsync());
+
+        // A Catalog flow under the gate: tenant A's product is visible in A's scope and
+        // invisible in B's, with EF filters bypassed so RLS alone draws the line.
+        var rls = sp.GetRequiredService<RlsContext>();
+        var catalog = sp.GetRequiredService<CatalogDbContext>();
+
+        using (rls.Enter(null, SeedData.TenantA, isPlatformAdmin: false))
+        {
+            var products = await catalog.Products.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+            Assert.Equal(new[] { SeedData.ProductA }, products.Select(p => p.Id));
+        }
+
+        using (rls.Enter(null, SeedData.TenantB, isPlatformAdmin: false))
+        {
+            var products = await catalog.Products.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+            Assert.Equal(new[] { SeedData.ProductB }, products.Select(p => p.Id));
+        }
+    }
+}

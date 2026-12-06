@@ -6,9 +6,10 @@ audit items OPS-04 (no deployment assets) and OPS-06 (no backup/restore procedur
 It assumes the operator works from a clean checkout of this repository.
 
 **Architecture in one paragraph:** one container runs the web host; one container runs
-PostgreSQL 15. All four modules (Identity, Access, Tenant, Subscription) share that
+PostgreSQL 15. All six modules (Identity, Access, Tenant, Subscription, Store,
+Catalog) share that
 single database (`dastarkhwan_db`), each in its own schema (`identity`, `access`,
-`tenant`, `subscription`) with its own EF Core migrations history table. There is no
+`tenant`, `subscription`, `store`, `catalog`) with its own EF Core migrations history table. There is no
 separate database per module and nothing else to deploy.
 
 ---
@@ -30,7 +31,10 @@ secret in `docker-compose.yml` or any appsettings file.** The compose file fails
 | `WEB_PORT` | No (default `8080`) | Host port mapped to the web container | Change only to avoid a clash or to sit behind a proxy |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | For email | Expand the `${SMTP_USERNAME}` / `${SMTP_PASSWORD}` placeholders in `appsettings.Production.json` (Email provider is `Smtp` in Production) | From the mail provider; also override `Email__Smtp__Host` / `Email__Smtp__Port` via environment if the provider is not the placeholder host |
 
-Example `.env` (values are placeholders — replace before use):
+Example `.env` (values are placeholders — replace before use). The same five
+variables ship as a ready-to-copy template in `docker-compose.env.example`
+beside `docker-compose.yml` (audit F-13; the repository-root `.env.example` is
+the separate development/user-secrets template and is not the compose file):
 
 ```dotenv
 POSTGRES_PASSWORD=<generated>
@@ -61,7 +65,7 @@ Then apply migrations (§3) — **the web app will not start until this is done*
 ```bash
 docker compose up -d
 curl -f http://localhost:8080/health/live    # {"status":"live"}
-curl -f http://localhost:8080/health/ready   # {"status":"ready"} = all four schemas reachable
+curl -f http://localhost:8080/health/ready   # {"status":"ready"} = all six schemas reachable
 ```
 
 `/health/ready` returning 503 means at least one module database is unreachable; check
@@ -100,8 +104,15 @@ module database and refuses to start when:
 - any module has pending migrations ("Apply migrations as a deployment step before
   starting the application").
 
-(In Development only, the host auto-migrates all four contexts on startup — never rely
+(In Development only, the host auto-migrates all six contexts on startup — never rely
 on that in a deployed environment.)
+
+**Run migrations as the owner role `dastarkhwan`** (as the commands below do).
+This matters beyond tidiness: the runtime role's default-privilege grants
+attach to the role that creates each table (RLS plan §4, audit F-17), so a
+table created by any other role silently receives no `dastarkhwan_app` grants.
+After creating the app role at activation, verify the grants with the query in
+the plan's Activation Checklist §9 step 2.
 
 Apply migrations as an explicit deployment step, before `docker compose up -d web`,
 using a one-off SDK container joined to the stack's network (the database is not
@@ -119,11 +130,13 @@ docker run --rm --network dastarkhwan-net -v "$PWD":/src -w /src \
     dotnet ef database update --project CoreKit.Identity/CoreKit.Identity.csproj         --startup-project CoreKit.Identity/CoreKit.Identity.csproj         --context IdentityDbContext &&
     dotnet ef database update --project CoreKit.Access/CoreKit.Access.csproj             --startup-project CoreKit.Access/CoreKit.Access.csproj             --context AccessDbContext &&
     dotnet ef database update --project CoreKit.Tenant/CoreKit.Tenant.csproj             --startup-project CoreKit.Tenant/CoreKit.Tenant.csproj             --context TenantDbContext &&
-    dotnet ef database update --project CoreKit.Subscription/CoreKit.Subscription.csproj --startup-project CoreKit.Subscription/CoreKit.Subscription.csproj --context SubscriptionDbContext'
+    dotnet ef database update --project CoreKit.Subscription/CoreKit.Subscription.csproj --startup-project CoreKit.Subscription/CoreKit.Subscription.csproj --context SubscriptionDbContext &&
+    dotnet ef database update --project CoreKit.Store/CoreKit.Store.csproj               --startup-project CoreKit.Store/CoreKit.Store.csproj               --context StoreDbContext &&
+    dotnet ef database update --project CoreKit.Catalog/CoreKit.Catalog.csproj           --startup-project CoreKit.Catalog/CoreKit.Catalog.csproj           --context CatalogDbContext'
 ```
 
 Each module project is its own startup project because each ships an
-`IDesignTimeDbContextFactory` (see `commands.txt` §1). All four commands must succeed
+`IDesignTimeDbContextFactory` (see `commands.txt` §1). All six commands must succeed
 before the web container will pass its gate.
 
 ---
@@ -260,7 +273,7 @@ stack or a throwaway compose project (`docker compose -p drill up -d db`):
 2. Restore it per §6 into the empty drill database.
 3. Start the web container against the drill database with the **same** `.env` secrets.
 4. Verify: `/health/ready` is green, a known tenant can sign in, plan/invoice counts
-   match the source (`SELECT count(*) FROM subscription.invoices;` on both sides).
+   match the source (`SELECT count(*) FROM subscription."SUB_Invoices";` on both sides).
 5. Record the drill: date, dump file, who ran it, result — one line in the operations
    log. A failed drill is a P1 incident against the backup policy, not a footnote.
 
@@ -274,5 +287,7 @@ stack or a throwaway compose project (`docker compose -p drill up -d db`):
   application logs are the containers' stdout (`docker compose logs`).
 - Row-level security stays off in this stack (`Access:Rls:Enabled`, default off)
   until the D-033 go-live gate is executed — see the go-live gates in §4 and
-  `docs/RLS-IMPLEMENTATION-PLAN.md`. Turning the flag on before the policy
-  migrations exist is not a supported state.
+  `docs/RLS-IMPLEMENTATION-PLAN.md`. The policy migrations now exist (D-079);
+  turning the flag on before they are **applied**, the app role is created, and
+  the connection string points at it is not a supported state — activation is
+  the plan's §9 checklist, in order, not a flag flip.

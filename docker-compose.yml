@@ -1,7 +1,8 @@
 # Dastarkhwan — single-host deployment stack (see docs/DEPLOYMENT.md).
 #
 # Secrets are NEVER written in this file. Provide them through the shell environment
-# or an uncommitted .env file next to this file (docker compose reads .env automatically):
+# or an uncommitted .env file next to this file (docker compose reads .env automatically;
+# a ready-to-copy template ships as docker-compose.env.example beside this file):
 #
 #   POSTGRES_PASSWORD   password for the PostgreSQL role below
 #   JWT_SIGNING_KEY     Identity JWT signing key (32+ random bytes)
@@ -13,7 +14,7 @@
 
 services:
   db:
-    image: postgres:18
+    image: postgres:15
     restart: unless-stopped
     environment:
       POSTGRES_DB: dastarkhwan_db
@@ -41,7 +42,7 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_HTTP_PORTS: "8080"
-      # One database, four module schemas (identity, access, tenant, subscription).
+      # One database, six module schemas (identity, access, tenant, subscription, store, catalog).
       ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=<redacted>"
       Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docs/DEPLOYMENT.md}
       # Required outside Development (Program.cs refuses to start without it, IDN-01):

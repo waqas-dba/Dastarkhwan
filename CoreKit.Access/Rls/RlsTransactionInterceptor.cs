@@ -10,23 +10,24 @@ namespace CoreKit.Access.Rls;
 /// transaction end — rollback, commit, or failure — it invalidates the
 /// connection's applied state: a rollback reverts session-level values set inside
 /// it, and a commit ends the transaction-local values, so in both cases the next
-/// command must re-sync rather than trust what was applied.
+/// command must re-sync rather than trust what was applied. A savepoint rollback
+/// gets the same invalidation (audit F-09): ROLLBACK TO SAVEPOINT reverts any
+/// transaction-local values set after the savepoint, so the applied state can no
+/// longer be trusted either; invalidating is always safe because a re-sync is
+/// idempotent. The only constructor takes the <see cref="RlsContext"/> — a
+/// context-less instance would silently skip the transaction-start sync
+/// (audit F-18), so it no longer exists.
 /// </summary>
 public sealed class RlsTransactionInterceptor : DbTransactionInterceptor
 {
-    private readonly RlsContext? _context;
-
-    public RlsTransactionInterceptor()
-    {
-    }
+    private readonly RlsContext _context;
 
     public RlsTransactionInterceptor(RlsContext context) => _context = context;
 
     public override DbTransaction TransactionStarted(
         DbConnection connection, TransactionEndEventData eventData, DbTransaction result)
     {
-        if (_context is not null)
-            RlsSession.Sync(connection, _context.Current, result);
+        RlsSession.Sync(connection, _context.Current, result);
         return result;
     }
 
@@ -34,8 +35,7 @@ public sealed class RlsTransactionInterceptor : DbTransactionInterceptor
         DbConnection connection, TransactionEndEventData eventData, DbTransaction result,
         CancellationToken cancellationToken = default)
     {
-        if (_context is not null)
-            await RlsSession.SyncAsync(connection, _context.Current, cancellationToken, result);
+        await RlsSession.SyncAsync(connection, _context.Current, cancellationToken, result);
         return result;
     }
 
@@ -64,6 +64,16 @@ public sealed class RlsTransactionInterceptor : DbTransactionInterceptor
 
     public override Task TransactionFailedAsync(
         DbTransaction transaction, TransactionErrorEventData eventData, CancellationToken cancellationToken = default)
+    {
+        RlsSession.Invalidate(transaction.Connection);
+        return Task.CompletedTask;
+    }
+
+    public override void RolledBackToSavepoint(DbTransaction transaction, TransactionEventData eventData)
+        => RlsSession.Invalidate(transaction.Connection);
+
+    public override Task RolledBackToSavepointAsync(
+        DbTransaction transaction, TransactionEventData eventData, CancellationToken cancellationToken = default)
     {
         RlsSession.Invalidate(transaction.Connection);
         return Task.CompletedTask;

@@ -41,6 +41,11 @@ public static class AccessEndpointFilterExtensions
     /// <summary>
     /// Establishes fixed platform scope for an endpoint whose service performs its own platform
     /// permission check. Use only inside a host-restricted, PlatformBearer-protected route group.
+    /// Contract (audit F-06, D-081): because the scope is established before the service runs,
+    /// the service's FIRST Access query must be its own platform-permission check
+    /// (AccessGuard.RequirePlatformScopePermissionAsync) — no other Access query may run
+    /// before it. Prefer <see cref="RequirePlatformScopePermission{TBuilder}"/> wherever the
+    /// permission is known at the route; it establishes scope only after the check passes.
     /// </summary>
     public static TBuilder UsePlatformScope<TBuilder>(this TBuilder builder)
         where TBuilder : IEndpointConventionBuilder
@@ -72,14 +77,21 @@ internal sealed class RequirePlatformScopePermissionFilter : IEndpointFilter
 
     public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {
+        // The platform-scope item is established only AFTER the guard authorizes (audit
+        // F-06, D-081): while the check runs, scope resolution must still see the
+        // pre-authorization state, or any Access query the check triggers would take the
+        // platform branch — privilege asserted before it is proven. The guard itself
+        // needs no item: it passes the platform scope explicitly. A failed check
+        // therefore never establishes platform scope at all.
+        var result = await _guard.RequirePlatformScopePermissionAsync(_permission, context.HttpContext.RequestAborted);
+        if (result.IsFailure)
+            return result.Error!.ToHttpResult();
+
         var items = context.HttpContext.Items;
         var hadPrevious = items.TryGetValue(AccessScopeContextItemKeys.PlatformScope, out var previous);
         items[AccessScopeContextItemKeys.PlatformScope] = true;
         try
         {
-            var result = await _guard.RequirePlatformScopePermissionAsync(_permission, context.HttpContext.RequestAborted);
-            if (result.IsFailure)
-                return result.Error!.ToHttpResult();
             return await next(context);
         }
         finally

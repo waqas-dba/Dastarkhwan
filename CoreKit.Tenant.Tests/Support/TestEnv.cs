@@ -97,7 +97,20 @@ public sealed class TestEnv : IDisposable
 
     public DateTime UtcNow => Time.GetUtcNow().UtcDateTime;
 
-    public TenantDbContext NewContext() => new(_dbOptions);
+    public TenantDbContext NewContext() => new(_dbOptions, CurrentTenant);
+
+    /// <summary>
+    /// A context bound to a specific tenant (or to none, when null) for query-filter tests:
+    /// the fail-closed filters (D-081) key on the tenant the context was constructed with,
+    /// so filter behaviour is exercised by constructing contexts, not by mutating this env.
+    /// </summary>
+    public TenantDbContext NewContextFor(Guid? tenantId)
+    {
+        var current = new CurrentTenant();
+        if (tenantId is { } id)
+            current.Set(id);
+        return new TenantDbContext(_dbOptions, current);
+    }
 
     public List<T> EventsOf<T>() where T : ITenantEvent => Published.OfType<T>().ToList();
 

@@ -34,7 +34,11 @@ public static class TenantServiceCollectionExtensions
             .Validate(o => o.CommandTimeoutSeconds is null or > 0, "Database:CommandTimeoutSeconds must be positive when set.")
             .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.");
 
-        services.AddDbContextPool<TenantDbContext>((sp, options) =>
+        // NOT pooled (D-081): TenantDbContext captures the scoped ICurrentTenant for its
+        // fail-closed query filters, and a pooled context would keep the first scope's
+        // tenant for every later renter. Subscription, Store and Catalog register their
+        // contexts unpooled for the same reason.
+        services.AddDbContext<TenantDbContext>((sp, options) =>
         {
             if (configureDatabase is not null)
             {

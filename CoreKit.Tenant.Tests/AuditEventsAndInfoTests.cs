@@ -76,7 +76,7 @@ public sealed class TenantAuditLogTests : IDisposable
         _env.Audit.Record(tenant.Id, "custom", new string('x', 5000));
         await _env.UnitOfWork.SaveAsync();
 
-        var entry = _env.Read(db => db.AuditEntries.Single());
+        var entry = _env.Read(db => db.AuditEntries.IgnoreQueryFilters().Single());
         Assert.Equal(2000, entry.Details!.Length);
     }
 
@@ -88,7 +88,7 @@ public sealed class TenantAuditLogTests : IDisposable
         _env.Audit.Record(tenant.Id, "custom");
         await _env.UnitOfWork.SaveAsync();
 
-        Assert.Null(_env.Read(db => db.AuditEntries.Single()).ActorUserId);
+        Assert.Null(_env.Read(db => db.AuditEntries.IgnoreQueryFilters().Single()).ActorUserId);
     }
 
     [Fact]
@@ -99,7 +99,7 @@ public sealed class TenantAuditLogTests : IDisposable
         // The second create fails validation, so its audit entry must not exist either.
         await _env.NewScopeService().CreateAsync(new CreateTenantRequest { Name = "" });
 
-        Assert.Empty(_env.Read(db => db.AuditEntries.ToList()));
+        Assert.Empty(_env.Read(db => db.AuditEntries.IgnoreQueryFilters().ToList()));
     }
 }
 

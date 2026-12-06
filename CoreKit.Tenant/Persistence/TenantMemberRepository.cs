@@ -43,31 +43,40 @@ public sealed class TenantMemberRepository : ITenantMemberRepository
 
     public TenantMemberRepository(TenantDbContext db) => _db = db;
 
+    // Registry primitives (D-081): membership resolution is the source of truth for every
+    // module and runs before a tenant is resolved (middleware), for other tenants (platform
+    // scope), and for users with no current tenant at all. Every query below therefore
+    // bypasses the context's fail-closed filter explicitly and carries its full predicate —
+    // including the RemovedAt leg the filter used to supply — while TenantAccessGuard
+    // authorizes the caller. The filter remains the backstop for un-parameterized access.
+
     public Task<TenantMember?> FindAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
-        => _db.Members.AsNoTracking().FirstOrDefaultAsync(m => m.TenantId == tenantId && m.UserId == userId, ct);
+        => _db.Members.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(m => m.TenantId == tenantId && m.UserId == userId && m.RemovedAt == null, ct);
 
     public Task<TenantMember?> FindForUpdateAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
-        => _db.Members.FirstOrDefaultAsync(m => m.TenantId == tenantId && m.UserId == userId, ct);
+        => _db.Members.IgnoreQueryFilters()
+            .FirstOrDefaultAsync(m => m.TenantId == tenantId && m.UserId == userId && m.RemovedAt == null, ct);
 
     public Task<TenantMember?> FindIncludingRemovedAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
         => _db.Members.IgnoreQueryFilters().FirstOrDefaultAsync(m => m.TenantId == tenantId && m.UserId == userId, ct);
 
     public async Task<IReadOnlyList<TenantMember>> ListAsync(Guid tenantId, CancellationToken ct = default)
-        => await _db.Members.AsNoTracking()
-            .Where(m => m.TenantId == tenantId)
+        => await _db.Members.IgnoreQueryFilters().AsNoTracking()
+            .Where(m => m.TenantId == tenantId && m.RemovedAt == null)
             .OrderBy(m => m.JoinedAt).ThenBy(m => m.UserId)
             .ToListAsync(ct);
 
     public async Task<IReadOnlyList<TenantMember>> ListForUserAsync(Guid userId, CancellationToken ct = default)
-        => await _db.Members.AsNoTracking()
+        => await _db.Members.IgnoreQueryFilters().AsNoTracking()
             .Include(m => m.Tenant)
-            .Where(m => m.UserId == userId)
+            .Where(m => m.UserId == userId && m.RemovedAt == null)
             .OrderBy(m => m.JoinedAt).ThenBy(m => m.TenantId)
             .ToListAsync(ct);
 
     public async Task<IReadOnlyList<TenantMember>> ListForUserForUpdateAsync(Guid userId, CancellationToken ct = default)
-        => await _db.Members
-            .Where(m => m.UserId == userId)
+        => await _db.Members.IgnoreQueryFilters()
+            .Where(m => m.UserId == userId && m.RemovedAt == null)
             .OrderBy(m => m.JoinedAt).ThenBy(m => m.TenantId)
             .ToListAsync(ct);
 
@@ -79,19 +88,21 @@ public sealed class TenantMemberRepository : ITenantMemberRepository
             .ToListAsync(ct);
 
     public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)
-        => _db.Members.CountAsync(m => m.TenantId == tenantId && m.IsOwner, ct);
+        => _db.Members.IgnoreQueryFilters()
+            .CountAsync(m => m.TenantId == tenantId && m.IsOwner && m.RemovedAt == null, ct);
 
     public Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default)
-        => _db.Members.AsNoTracking()
-            .Where(m => m.UserId == userId && m.IsOwner && m.Tenant.Status != TenantStatus.Archived)
-            .AnyAsync(m => _db.Members.Count(o => o.TenantId == m.TenantId && o.IsOwner) <= 1, ct);
+        => _db.Members.IgnoreQueryFilters().AsNoTracking()
+            .Where(m => m.UserId == userId && m.IsOwner && m.RemovedAt == null && m.Tenant.Status != TenantStatus.Archived)
+            .AnyAsync(m => _db.Members.IgnoreQueryFilters().Count(o => o.TenantId == m.TenantId && o.IsOwner && o.RemovedAt == null) <= 1, ct);
 
     public Task<bool> HasDefaultAsync(Guid userId, CancellationToken ct = default)
-        => _db.Members.AnyAsync(m => m.UserId == userId && m.IsDefault, ct);
+        => _db.Members.IgnoreQueryFilters()
+            .AnyAsync(m => m.UserId == userId && m.IsDefault && m.RemovedAt == null, ct);
 
     public Task<Guid?> FindPreferredTenantIdAsync(Guid userId, CancellationToken ct = default)
-        => _db.Members.AsNoTracking()
-            .Where(m => m.UserId == userId && m.Tenant.Status == TenantStatus.Active)
+        => _db.Members.IgnoreQueryFilters().AsNoTracking()
+            .Where(m => m.UserId == userId && m.RemovedAt == null && m.Tenant.Status == TenantStatus.Active)
             .OrderByDescending(m => m.IsDefault).ThenBy(m => m.JoinedAt).ThenBy(m => m.TenantId)
             .Select(m => (Guid?)m.TenantId)
             .FirstOrDefaultAsync(ct);

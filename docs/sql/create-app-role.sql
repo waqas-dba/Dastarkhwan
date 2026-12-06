@@ -9,9 +9,31 @@
 --
 -- What it creates: the LOGIN role `dastarkhwan_app` used by the web application
 -- at runtime — no superuser, no createdb, no createrole, NO BYPASSRLS, owns
--- nothing — with USAGE on the five module schemas and DML on their tables and
--- sequences, plus ALTER DEFAULT PRIVILEGES so tables created by future
--- owner-run migrations receive the same grants automatically.
+-- nothing — with USAGE on the six module schemas and least-privilege DML on
+-- their tables and sequences, plus ALTER DEFAULT PRIVILEGES so tables created
+-- by future owner-run migrations receive the same grants automatically.
+-- Least-privilege tightening (audit F-08): audit tables are append-only for
+-- the runtime role (SELECT, INSERT — no code path updates or deletes audit
+-- rows), and the six EF migrations-history tables are SELECT-only at runtime
+-- (the startup pending-migration check reads them; the owner writes them).
+-- Four platform reference tables (SUB_Plans, SUB_PlanVersions, SUB_Features,
+-- SUB_PaymentInstructions) lose DELETE: no workflow hard-deletes them (plans
+-- and versions are status-archived; features and instructions are upserted).
+-- DELETE is deliberately KEPT where a workflow uses it: SUB_PlanEntitlements
+-- (entitlement re-sync removes rows), TENANT_Tenants (archived-tenant
+-- deletion), and all operational tenant tables.
+--
+-- PRECONDITIONS AND CONSTRAINTS:
+-- * Run against a database in which all six schemas are fully migrated —
+--   the per-table REVOKEs below name tables that must already exist.
+-- * Migrations MUST run as the owner role `dastarkhwan`. The
+--   ALTER DEFAULT PRIVILEGES statements are FOR ROLE dastarkhwan: default
+--   privileges attach to the role that CREATES a table, so a table created
+--   by any other role (a DBA superuser, a future CI role) silently receives
+--   NO grants from this script (audit F-17). If that ever happens, re-run
+--   this script and add matching ALTER DEFAULT PRIVILEGES FOR ROLE <creator>
+--   — and verify with the grant-check query in the plan's Activation
+--   Checklist (§9) before blaming the application.
 --
 -- How to run (activation day only), as the owner role `dastarkhwan`:
 --   psql -v app_password='<password-from-secrets-manager>' \
@@ -50,21 +72,57 @@ ALTER ROLE dastarkhwan_app WITH
     NOBYPASSRLS
     PASSWORD :'app_password';
 
--- Schema access for the five module schemas.
-GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store
+-- Schema access for the six module schemas.
+GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog
     TO dastarkhwan_app;
 
 -- DML on all current tables in those schemas (no DDL, no ownership, no TRUNCATE).
 GRANT SELECT, INSERT, UPDATE, DELETE
-    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store
+    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog
     TO dastarkhwan_app;
 
 -- Sequences: defensive — keys are client-generated Guids today (plan §4).
 GRANT USAGE, SELECT
-    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store
+    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog
     TO dastarkhwan_app;
 
--- Future tables/sequences created by owner-run migrations get the same grants.
+-- ---------------------------------------------------------------------------
+-- Least-privilege tightening (audit F-08). The blanket grant above is the
+-- operational default; the classes below never need the full set at runtime.
+-- ---------------------------------------------------------------------------
+
+-- Audit tables are append-only at runtime: SELECT, INSERT only.
+REVOKE UPDATE, DELETE ON identity."Identity_AuditLogs" FROM dastarkhwan_app;
+REVOKE UPDATE, DELETE ON tenant."TENANT_AuditEntries" FROM dastarkhwan_app;
+REVOKE UPDATE, DELETE ON access."ACCESS_AuditEntries" FROM dastarkhwan_app;
+REVOKE UPDATE, DELETE ON subscription."SUB_AuditLogs" FROM dastarkhwan_app;
+REVOKE UPDATE, DELETE ON store."STO_StoreAuditLogs" FROM dastarkhwan_app;
+REVOKE UPDATE, DELETE ON catalog."CAT_AuditLogs" FROM dastarkhwan_app;
+
+-- Migrations-history tables: the runtime only reads them (startup
+-- pending-migration check); the owner writes them during migrations.
+REVOKE INSERT, UPDATE, DELETE ON identity."__IdentityMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON tenant."__TenantMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON access."__AccessMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON subscription."__SubscriptionMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON store."__StoreMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON catalog."__CatalogMigrationsHistory" FROM dastarkhwan_app;
+
+-- Platform reference data with no hard-delete workflow (verified against the
+-- services, audit §F.2 as confirmed at remediation): status-archived or
+-- upserted only. SUB_PlanEntitlements and TENANT_Tenants intentionally keep
+-- DELETE — entitlement re-sync and archived-tenant deletion use it.
+REVOKE DELETE ON subscription."SUB_Plans" FROM dastarkhwan_app;
+REVOKE DELETE ON subscription."SUB_PlanVersions" FROM dastarkhwan_app;
+REVOKE DELETE ON subscription."SUB_Features" FROM dastarkhwan_app;
+REVOKE DELETE ON subscription."SUB_PaymentInstructions" FROM dastarkhwan_app;
+
+-- Future tables/sequences created by owner-run migrations get the same
+-- operational grants automatically. NOTE (audit F-17): these attach to the
+-- CREATING role — they only fire for objects created by `dastarkhwan`.
+-- A future audit- or history-shaped table created by a migration receives
+-- the operational set by default; add its tightening REVOKE above in the
+-- same change that introduces the table.
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA identity
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA tenant
@@ -74,6 +132,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA access
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA subscription
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA store
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA catalog
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA identity
@@ -85,4 +145,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA access
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA subscription
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA store
+    GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA catalog
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;

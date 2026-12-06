@@ -1,12 +1,12 @@
 # Dastarkhwan — Deployment & Backup/Restore Runbook
 
-**Scope:** single-host deployment of `Dastarkhwan.Web` + PostgreSQL 15 using the
+**Scope:** single-host deployment of `Dastarkhwan.Web` + PostgreSQL 18 using the
 `Dockerfile` and `docker-compose.yml` at the repository root. This runbook closes
 audit items OPS-04 (no deployment assets) and OPS-06 (no backup/restore procedure).
 It assumes the operator works from a clean checkout of this repository.
 
 **Architecture in one paragraph:** one container runs the web host; one container runs
-PostgreSQL 15. All six modules (Identity, Access, Tenant, Subscription, Store,
+PostgreSQL 18. All six modules (Identity, Access, Tenant, Subscription, Store,
 Catalog) share that
 single database (`dastarkhwan_db`), each in its own schema (`identity`, `access`,
 `tenant`, `subscription`, `store`, `catalog`) with its own EF Core migrations history table. There is no
@@ -23,7 +23,8 @@ secret in `docker-compose.yml` or any appsettings file.** The compose file fails
 
 | Variable | Required | Purpose | How to generate / choose |
 |---|---|---|---|
-| `POSTGRES_PASSWORD` | Yes | Password of the `dastarkhwan` PostgreSQL role; also embedded in the web app's connection string by compose | `openssl rand -base64 24` |
+| `POSTGRES_PASSWORD` | Yes | Password of the `dastarkhwan` PostgreSQL owner role (migrations); also embedded in the web app's connection string by compose pre-activation | `openssl rand -base64 24` |
+| `POSTGRES_APP_PASSWORD` | Yes (at activation) | Password of the `dastarkhwan_app` PostgreSQL runtime role; used by the web app post-activation (RLS gate D-033) | `openssl rand -base64 24` |
 | `JWT_SIGNING_KEY` | Yes | `Identity:Jwt:SigningKey` — signs all access/refresh tokens. Startup fails outside Development if it is missing or still a placeholder | `openssl rand -base64 48` (32+ bytes) |
 | `TOTP_ENCRYPTION_KEY` | Yes | `Identity:PlatformTotp:EncryptionKey` — encrypts platform-admin TOTP seeds. Must be a **dedicated** key, never the JWT key (IDN-01); startup refuses to run outside Development without it | `openssl rand -base64 32` (exactly 32 bytes, base64) |
 | `PLATFORM_HOST` | Yes | `Platform:Host` — the only host name on which `/platform/*` answers (D-024, fail-closed). A value without a port matches any port | The admin host name for this deployment, e.g. `admin.example.com`; for a local smoke test, `localhost` |
@@ -31,13 +32,14 @@ secret in `docker-compose.yml` or any appsettings file.** The compose file fails
 | `WEB_PORT` | No (default `8080`) | Host port mapped to the web container | Change only to avoid a clash or to sit behind a proxy |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | For email | Expand the `${SMTP_USERNAME}` / `${SMTP_PASSWORD}` placeholders in `appsettings.Production.json` (Email provider is `Smtp` in Production) | From the mail provider; also override `Email__Smtp__Host` / `Email__Smtp__Port` via environment if the provider is not the placeholder host |
 
-Example `.env` (values are placeholders — replace before use). The same five
+Example `.env` (values are placeholders — replace before use). The same six
 variables ship as a ready-to-copy template in `docker-compose.env.example`
 beside `docker-compose.yml` (audit F-13; the repository-root `.env.example` is
 the separate development/user-secrets template and is not the compose file):
 
 ```dotenv
 POSTGRES_PASSWORD=<generated>
+POSTGRES_APP_PASSWORD=<generated>
 JWT_SIGNING_KEY=<generated>
 TOTP_ENCRYPTION_KEY=<generated>
 PLATFORM_HOST=admin.example.com
@@ -119,7 +121,7 @@ using a one-off SDK container joined to the stack's network (the database is not
 published on a host port, by design). Run from the repository root:
 
 ```bash
-export ConnectionStrings__Default="Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=<redacted>"
+export ConnectionStrings__Default="Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=${POSTGRES_PASSWORD}"
 
 docker run --rm --network dastarkhwan-net -v "$PWD":/src -w /src \
   -e ConnectionStrings__Default \
@@ -178,7 +180,7 @@ Development and staging with non-production data are never gated.
       suite is green in CI, and a spot check as the runtime role with no session
       variables set returns zero rows from a tenant table.
 - [ ] **Secrets rotated.** The live `JWT_SIGNING_KEY`, `TOTP_ENCRYPTION_KEY`,
-      `POSTGRES_PASSWORD`, and the bootstrap seed-admin password are fresh values
+      `POSTGRES_PASSWORD`, `POSTGRES_APP_PASSWORD`, and the bootstrap seed-admin password are fresh values
       generated for production (§1) — not any value that has ever appeared in the
       Git history, which must be treated as compromised. *Verify:* each value was
       generated at go-live time per §1, the seed variables were removed after the
@@ -281,7 +283,7 @@ stack or a throwaway compose project (`docker compose -p drill up -d db`):
 
 ## 8. Known limits of this minimum stack
 
-- Single host, single PostgreSQL container: no failover, no point-in-time recovery
+- Single host, single PostgreSQL 18 container: no failover, no point-in-time recovery
   (PITR/WAL archiving is future work — the RPO above is the accepted trade-off).
 - TLS, proxying, and log shipping are the operator's reverse-proxy concern (§4);
   application logs are the containers' stdout (`docker compose logs`).

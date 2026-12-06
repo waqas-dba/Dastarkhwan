@@ -260,11 +260,11 @@ taskkill /PID <pid> /F
 
 ## Quick Start Checklist (Home PC) — With Verification Steps
 
-- [ ] Install PostgreSQL 16+ → Verify: `psql --version`
+- [ ] Install PostgreSQL 18 → Verify: `psql --version`
 - [ ] Create database `dastarkhwan_home` and user `dastarkhwan_runtime` → Verify: `\l` and `\du` in psql
 - [ ] Create `Dastarkhwan.Web/appsettings.Development.json` with your connection string → Verify: `cat appsettings.Development.json` (no placeholder values)
 - [ ] Generate and add unique JWT `SigningKey` → Verify: key is 44+ chars, base64, no "your-super-secret"
-- [ ] Run migrations for Identity, Tenant, Access → Verify: `dotnet ef migrations list` shows all applied
+- [ ] Run migrations for Identity, Tenant, Access, Subscription, Store, Catalog → Verify: `dotnet ef migrations list` shows all applied
 - [ ] Verify `dotnet build Dastarkhwan.slnx` succeeds → Verify: 0 errors (warnings OK)
 - [ ] Run `dotnet test` to confirm test compilation → Verify: all test projects compile (some tests may fail due to SQLite vs PG differences)
 
@@ -362,10 +362,13 @@ Identity migration `AddPlatformTotp` must be applied through the normal deployme
 │  ├── appsettings.Production.json (template for CI/CD)          │
 │  └── appsettings.SaaS.json (optional overlay)                  │
 ├─────────────────────────────────────────────────────────────────┤
-│  CoreKit.Identity  → IdentityDbContext → identity schema       │
-│  CoreKit.Tenant    → TenantDbContext   → tenant schema         │
-│  CoreKit.Access    → AccessDbContext   → access schema         │
-│  Dastarkhwan.Integration (composes all three)                  │
+│  CoreKit.Identity      → IdentityDbContext      → identity schema      │
+│  CoreKit.Tenant        → TenantDbContext        → tenant schema        │
+│  CoreKit.Access        → AccessDbContext        → access schema        │
+│  CoreKit.Subscription  → SubscriptionDbContext  → subscription schema  │
+│  Dastarkhwan.Store     → StoreDbContext         → store schema         │
+│  Dastarkhwan.Catalog   → CatalogDbContext       → catalog schema       │
+│  Dastarkhwan.Integration (composes all six)                  │
 └─────────────────────────────────────────────────────────────────┘
 ```
 

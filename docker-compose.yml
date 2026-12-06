@@ -4,17 +4,18 @@
 # or an uncommitted .env file next to this file (docker compose reads .env automatically;
 # a ready-to-copy template ships as docker-compose.env.example beside this file):
 #
-#   POSTGRES_PASSWORD   password for the PostgreSQL role below
-#   JWT_SIGNING_KEY     Identity JWT signing key (32+ random bytes)
-#   TOTP_ENCRYPTION_KEY dedicated base64 32-byte key for platform TOTP seed encryption
-#   PLATFORM_HOST       host name on which /platform/* answers (e.g. admin.example.com)
+#   POSTGRES_PASSWORD       password for the PostgreSQL owner role (migrations)
+#   POSTGRES_APP_PASSWORD   password for the runtime role dastarkhwan_app (post-activation)
+#   JWT_SIGNING_KEY         Identity JWT signing key (32+ random bytes)
+#   TOTP_ENCRYPTION_KEY     dedicated base64 32-byte key for platform TOTP seed encryption
+#   PLATFORM_HOST           host name on which /platform/* answers (e.g. admin.example.com)
 #
 # The ${VAR:?…} syntax makes `docker compose up` fail fast with a clear message
 # when a required secret has not been supplied.
 
 services:
   db:
-    image: postgres:15
+    image: postgres:18
     restart: unless-stopped
     environment:
       POSTGRES_DB: dastarkhwan_db
@@ -43,7 +44,11 @@ services:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_HTTP_PORTS: "8080"
       # One database, six module schemas (identity, access, tenant, subscription, store, catalog).
-      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=<redacted>"
+      # Pre-activation: connects as owner role 'dastarkhwan' (migrations).
+      # Post-activation (RLS gate D-033): connects as runtime role 'dastarkhwan_app'.
+      # The compose file uses POSTGRES_PASSWORD (owner) by default; at activation,
+      # the operator switches ConnectionStrings__Default to use POSTGRES_APP_PASSWORD.
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/DEPLOYMENT.md}"
       Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docs/DEPLOYMENT.md}
       # Required outside Development (Program.cs refuses to start without it, IDN-01):
       # platform MFA secrets must not fall back to a key derived from the JWT key.

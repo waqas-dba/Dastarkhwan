@@ -13,9 +13,9 @@ These are responsibilities, not a requirement to create every project immediatel
 | Identity | Accounts, authentication, credentials, sessions/tokens, lockout, recovery | Business roles/permissions policy |
 | Access | Roles, permissions, assignments, authorization contracts/policy/enforcement | Identity credentials or Identity private tables |
 | Tenant | SaaS tenant lifecycle, tenant context/resolution contracts, tenant settings | Store/catalog/order rules; Identity implementation |
-| Domain | Hostname ownership verification and hostname-to-tenant/site routing | Authorization or tenant membership policy |
+| Subscription | Plans, feature catalogue, tenant subscriptions, overrides, invoices, manual payments, audit rows, lifecycle processing | Catalog pricing, orders, payments |
 | Store | Store profile, status, settings, branding, store ownership | Catalog pricing, orders, payments |
-| Catalog | Products, categories, availability | Checkout totals/payment state |
+| Catalog | Products, categories, attributes, availability | Checkout totals/payment state |
 | Cart & Checkout | Cart, checkout validation and calculation | Payment settlement |
 | Orders | Order lifecycle, order lines, immutable price/currency snapshots | Provider internals or fulfillment execution |
 | Payments | Payment attempts/state, provider adapters, callback validation | Catalog management |
@@ -71,9 +71,11 @@ D-019's Option B outbox/projection runtime machinery (event consumer, snapshot i
   - `CoreKit.Access` → `CoreKit.Access.Contracts` only.
   - `CoreKit.Tenant` → `CoreKit.Tenant.Contracts` only.
   - `CoreKit.Subscription` → `CoreKit.Subscription.Contracts` and `CoreKit.Tenant.Contracts` only.
+  - `Dastarkhwan.Store` → `Dastarkhwan.Store.Contracts` only.
+  - `Dastarkhwan.Catalog` → `Dastarkhwan.Catalog.Contracts` only.
   - `Dastarkhwan.Integration` → module implementations and the corresponding `*.Contracts` assemblies.
   - `Dastarkhwan.Web` → composition host (`CoreKit.SampleHost` removed).
-- **Four module-owned `*.Contracts` assemblies are active:** Identity, Access, Tenant, and Subscription. `CoreKit.Access.Contracts` exposes Access authorization and maintenance interfaces; `CoreKit.Tenant.Contracts` exposes tenant membership/context contracts; `CoreKit.Subscription.Contracts` exposes subscription operations and the entitlement reader. Modules do not depend on another module's implementation.
+- **Six module-owned `*.Contracts` assemblies are active:** Identity, Access, Tenant, Subscription, Store, and Catalog. `CoreKit.Access.Contracts` exposes Access authorization and maintenance interfaces; `CoreKit.Tenant.Contracts` exposes tenant membership/context contracts; `CoreKit.Subscription.Contracts` exposes subscription operations and the entitlement reader; `Dastarkhwan.Store.Contracts` exposes store operations; `Dastarkhwan.Catalog.Contracts` exposes catalog operations. Modules do not depend on another module's implementation.
 - **Membership, owner semantics, and cache invalidation:**
   - `TenantScopeMembershipProvider` returns `AccessMember(IsOwner: false, MembershipGeneration)` for valid active tenants/members; a Tenant owner does **not** implicitly become an Access full-permission owner (`IsOwner` is always `false`). Instead, `Dastarkhwan.Integration` registers an `"Owner"` role template (provisioned by `TenantCreatedToAccessProvision`), and `TenantMemberOwnershipChangedToAccessMaintenance` invalidates the user's Access cache whenever ownership changes.
   - `TenantMemberRemovedToAccessMaintenance` invokes `IAccessMaintenance.RemoveUserAsync` to remove user role assignments and invalidate cache both locally (`_cache.InvalidateUser`) and cross-instance (`AccessCacheInvalidations`).
@@ -88,14 +90,15 @@ D-019's Option B outbox/projection runtime machinery (event consumer, snapshot i
 
 ## 7. Integration layer (`Dastarkhwan.Integration`)
 
-- References `CoreKit.Identity`, `CoreKit.Access`, `CoreKit.Tenant`, and `CoreKit.Subscription` plus their public `*.Contracts` assemblies; coordinates them through public contracts and integration events.
+- References `CoreKit.Identity`, `CoreKit.Access`, `CoreKit.Tenant`, `CoreKit.Subscription`, `Dastarkhwan.Store`, and `Dastarkhwan.Catalog` plus their public `*.Contracts` assemblies; coordinates them through public contracts and integration events.
 - Registers scope and authority providers: `TenantScopeMembershipProvider` (`IScopeMembershipProvider`), `PlatformSensitiveAuthorityContributor` (`IAuthorityPolicyContributor`).
 - Registers event handlers and claims/user bridges: `TenantCreatedToAccessProvision`, `TenantMemberRemovedToAccessMaintenance`, `TenantMemberAddedToAccessMaintenance`, `TenantMemberOwnershipChangedToAccessMaintenance`, `TenantActivatedToAccessMaintenance`, `TenantDeletedToAccessCleanup`, `IdentityUserDeletedToTenantCleanup`, `IdentityUserDeletedToAccessCleanup`, `TenantClaimsContributor`, `PlatformAdminClaimsContributor`, `IdentityOwnerUserValidator`, `IdentityAccessUserDirectory`, `UserDeletionGuard`, `PermissionBasedIdentityAdminAuthorizer`, `AccessPlatformAdministratorProvider`, and `ITenantCurrentUser`/`ITenantPermissionChecker` bridges.
 - Registers outbox transports and hosted loops: `IdentityOutboxTransport` (`IIdentityOutboxTransport`) and `TenantOutboxTransport` (`ITenantOutboxTransport`) plus `AddTenantOutboxPublisher()` and `AddTenantOutboxRetention()`.
 - Registers onboarding (`AddDastarkhwanOnboarding()`), tenant/onboarding HTTP endpoints (`MapTenants`, `MapOnboarding`, `MapOnboardingBusiness`), and startup role reconciliation (`ReconcileTenantRolesAsync`, bulk-checking existing scopes via `IAccessMaintenance.ProvisionMissingScopesAsync`).
 - Registers Subscription persistence, entitlement reader, and the retry-safe lifecycle service; maps tenant subscription endpoints with tenant Access permissions and maps platform administration endpoints inside the existing host-restricted `PlatformBearer` group. Subscription owns its `subscription` schema and migration history; it reads tenant context only through `ICurrentTenant` and does not access Tenant tables.
+- Registers Store and Catalog persistence, services, and endpoints with tenant Access permissions.
 - Does NOT register `ITenantProjectionGateway` or host an Access membership-event consumer (superseded by D-020/D-021).
-- Single composition host is `Dastarkhwan.Web` (`Program.cs`): runs authentication, platform security-event logging, authorization, and rate limiting before `UseTenant()`, maps platform endpoints only for configured hosts, and in non-Development environments accepts `/platform/*` only through a configured trusted proxy supplying `X-Forwarded-Host`. The proxy must replace client-supplied forwarded-host values; `RequireHost` then matches the forwarded host. `AddAccessRls` can attach session-context interceptors to all four `DbContext`s (Identity, Tenant, Access, Subscription), but there are currently no PostgreSQL RLS policy migrations and it remains disabled. The host schedules retention workers (`IdentityTokenRetentionService`, `IdentityOutboxRetentionService`, and `AccessCacheInvalidationRetentionService`) and exposes `/health/live` plus cached concurrent `/health/ready` (`503` fail-closed). `CoreKit.SampleHost` is removed.
+- Single composition host is `Dastarkhwan.Web` (`Program.cs`): runs authentication, platform security-event logging, authorization, and rate limiting before `UseTenant()`, maps platform endpoints only for configured hosts, and in non-Development environments accepts `/platform/*` only through a configured trusted proxy supplying `X-Forwarded-Host`. The proxy must replace client-supplied forwarded-host values; `RequireHost` then matches the forwarded host. `AddAccessRls` can attach session-context interceptors to all six `DbContext`s (Identity, Tenant, Access, Subscription, Store, Catalog), but there are currently no PostgreSQL RLS policy migrations and it remains disabled. The host schedules retention workers (`IdentityTokenRetentionService`, `IdentityOutboxRetentionService`, and `AccessCacheInvalidationRetentionService`) and exposes `/health/live` plus cached concurrent `/health/ready` (`503` fail-closed). `CoreKit.SampleHost` is removed.
 - No SharedKernel. No cross-module adopter/plugin implementation pattern.
 
 ## 7.1 Subscription module (M6)

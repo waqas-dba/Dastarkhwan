@@ -51,7 +51,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:15
+        image: postgres:18
         env:
           # Service containers cannot read the workflow-level env context, so these are
           # literals; the password still matches the per-run value in the top-level env

@@ -134,6 +134,15 @@ jobs:
       - name: Guard Store test count (floor 272)
         run: bash .github/scripts/check-test-count.sh TestResults/store.trx 272
 
+      - name: Run Catalog tests
+        run: dotnet test CoreKit.Catalog.Tests/CoreKit.Catalog.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=catalog.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
+        env:
+          COREKIT_REQUIRE_POSTGRES: "1"
+          ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Guard Catalog test count (floor 77)
+        run: bash .github/scripts/check-test-count.sh TestResults/catalog.trx 77
+
       - name: Run Architecture tests
         run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=architecture.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
 

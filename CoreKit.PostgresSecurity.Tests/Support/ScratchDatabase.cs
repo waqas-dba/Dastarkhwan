@@ -12,7 +12,7 @@ namespace CoreKit.PostgresSecurity.Tests.Support;
 /// D-082): created on the server named by <c>ConnectionStrings__Default</c>, migrated with
 /// the REAL EF migrations of all six modules (never EnsureCreated — that was the audit's
 /// §K complaint about the existing PG suites), then given the runtime role by applying the
-/// repository's own <c>docs/sql/create-app-role.sql</c>. Dropped on disposal.
+/// repository's own <c>docs/database/sql/create-app-role.sql</c>. Dropped on disposal.
 ///
 /// Gate (D-062 convention): when <c>COREKIT_REQUIRE_POSTGRES=1</c> is set, an unavailable
 /// server is a loud failure, never a silent skip. When it is unset and no connection string
@@ -148,7 +148,7 @@ public sealed class ScratchDatabase : IAsyncDisposable
     }
 
     /// <summary>
-    /// Applies docs/sql/create-app-role.sql to this scratch database as the owner. The script
+    /// Applies docs/database/sql/create-app-role.sql to this scratch database as the owner. The script
     /// is written for psql, so the harness performs exactly the substitutions an operator's
     /// psql run would: psql meta-command lines (the \if guard, \echo, \quit) are dropped and
     /// the :'app_password' variable is replaced with the fixture password. Everything else —
@@ -156,7 +156,7 @@ public sealed class ScratchDatabase : IAsyncDisposable
     /// </summary>
     private async Task ApplyRoleScriptAsync()
     {
-        var scriptPath = Path.Combine(FindSolutionDirectory(), "docs", "sql", "create-app-role.sql");
+        var scriptPath = Path.Combine(FindSolutionDirectory(), "docs", "database", "sql", "create-app-role.sql");
         var lines = await File.ReadAllLinesAsync(scriptPath);
         var sql = string.Join(Environment.NewLine, lines
             .Where(line => !line.TrimStart().StartsWith('\\'))

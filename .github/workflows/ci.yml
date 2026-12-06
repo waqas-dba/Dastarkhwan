@@ -143,6 +143,15 @@ jobs:
       - name: Guard Catalog test count (floor 86)
         run: bash .github/scripts/check-test-count.sh TestResults/catalog.trx 86
 
+      - name: Run PostgresSecurity tests
+        run: dotnet test CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=postgres-security.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
+        env:
+          COREKIT_REQUIRE_POSTGRES: "1"
+          ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+
+      - name: Guard PostgresSecurity test count (floor 31)
+        run: bash .github/scripts/check-test-count.sh TestResults/postgres-security.trx 31
+
       - name: Run Architecture tests
         run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=architecture.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
 

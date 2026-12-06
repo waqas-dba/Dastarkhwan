@@ -81,6 +81,10 @@ public sealed class TenantDbContext : DbContext
             // even though the row (and its generation) is kept for Access generation enforcement.
             // The tenant leg is combined into this single filter (a second HasQueryFilter call
             // would replace the soft-delete leg, not add to it).
+            // EF Core does not serialize query filters into migration snapshots (verified by
+            // scaffold probes, D-083), so this filter lives only here and in the live model -
+            // do not hand-restore a HasQueryFilter line into the snapshot as a04b927 once did;
+            // MigrationSnapshotTests pins both legs on the live model instead.
             b.HasQueryFilter(m => m.RemovedAt == null && m.TenantId == CurrentTenantId);
         });
 

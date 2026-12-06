@@ -7,17 +7,23 @@ namespace CoreKit.Tenant.Tests;
 
 /// <summary>
 /// What this protects: the committed Tenant migration snapshot stays faithful to the live TenantDbContext model
-/// for the metadata a migration cannot show - the TenantMember soft-delete query filter - and the transactional
-/// outbox is actually mapped (table, columns, primary key, indexes) with no foreign key to the tenant.
+/// for everything a snapshot can show, the transactional outbox is actually mapped (table, columns, primary
+/// key, indexes) with no foreign key to the tenant, and the live model keeps the TenantMember query filter
+/// that excludes soft-deleted members.
 /// Why it matters: the outbox model shipped before its migration. If the snapshot and the live model disagree,
 /// the next generated migration would contain changes nobody asked for (or silently miss the outbox table), and
 /// a foreign key to TENANT_Tenants would delete a tenant's undelivered events with the tenant row. A query
-/// filter is runtime EF query behavior, not a schema object, so dropping it from the snapshot never shows up as
-/// a pending model change yet changes the model every later migration is generated from.
+/// filter is runtime EF query behavior, not a schema object, so its loss never shows up as a pending model
+/// change. EF Core does not serialize query filters into migration snapshots at all (verified by scaffold
+/// probes against every filter shape - combined, named and plain - D-083): the snapshot line a04b927 once
+/// hand-restored came from an older EF generation and D-079's regeneration dropped it for good. The filter
+/// guarantee is therefore pinned where it actually lives - the live model's effective filter (both legs),
+/// backed behaviorally by TenantQueryFilterTests - and the snapshot side asserts the mapping precondition
+/// the filter depends on: TenantMember is mapped with a nullable RemovedAt.
 /// The rule under test (see TenantDbContext.OnModelCreating, TenantOutboxMessage and the
 /// 20261116100911_AddTenantOutboxSchema migration): TENANT_OutboxMessages carries every TenantOutboxMessage
 /// property, its primary key is EventId, the per-tenant sequence index is unique, there is no tenant FK, and
-/// TenantMember keeps its RemovedAt == null filter in both the live model and the committed snapshot.
+/// TenantMember keeps its combined RemovedAt == null + current-tenant filter in the live model.
 /// </summary>
 public sealed class MigrationSnapshotTests
 {
@@ -82,14 +88,15 @@ public sealed class MigrationSnapshotTests
     }
 
     /// <summary>
-    /// A query filter is runtime query behavior, so its loss never appears as a pending model change. Both the
-    /// committed snapshot and the live model must keep excluding soft-deleted members.
+    /// A query filter is runtime query behavior, so its loss never appears as a pending model change. The live
+    /// model must keep excluding soft-deleted members (and other tenants' members); the committed snapshot
+    /// cannot carry a query filter under EF Core (D-083), so its side asserts the mapping the filter needs.
     /// </summary>
     [Fact]
     public void TenantMember_KeepsTheSoftDeleteQueryFilter()
     {
-        AssertSoftDeleteFilter(BuildSnapshotModel());
-        AssertSoftDeleteFilter(BuildLiveModel());
+        AssertSnapshotMemberMapping(BuildSnapshotModel());
+        AssertEffectiveMemberFilter(BuildLiveModel());
     }
 
     [Fact]
@@ -128,11 +135,27 @@ public sealed class MigrationSnapshotTests
     }
 
     /// <summary>
-    /// Accepts both EF-generated shapes of "not removed": the live model's <c>m =&gt; m.RemovedAt == null</c>
-    /// and the snapshot's <c>!EF.Property&lt;DateTime?&gt;(__filteredEntity, "RemovedAt").HasValue</c>. Either
-    /// shape must mention RemovedAt and test it against null; a filter meaning "removed" fails.
+    /// The snapshot side of the filter guarantee: TenantMember must stay mapped with a nullable RemovedAt,
+    /// the precondition the live soft-delete leg depends on. EF Core writes no query filter into a snapshot
+    /// (D-083), so a declared filter is neither expected nor asserted here.
     /// </summary>
-    private static void AssertSoftDeleteFilter(IModel model)
+    private static void AssertSnapshotMemberMapping(IModel model)
+    {
+        var member = model.FindEntityType(MemberEntityName);
+        Assert.NotNull(member);
+
+        var removedAt = member!.FindProperty("RemovedAt");
+        Assert.NotNull(removedAt);
+        Assert.True(removedAt!.IsNullable, "RemovedAt must stay nullable for the soft-delete filter to work.");
+    }
+
+    /// <summary>
+    /// The live model's effective TenantMember filter must contain BOTH legs D-081 composed into it: the
+    /// soft-delete leg (RemovedAt tested against null; a filter meaning "removed" fails) and the tenant leg
+    /// (TenantId compared to the context's CurrentTenantId). Losing either leg - by a replacing second
+    /// HasQueryFilter call or an edit - fails here even though no schema change would ever surface it.
+    /// </summary>
+    private static void AssertEffectiveMemberFilter(IModel model)
     {
         var member = model.FindEntityType(MemberEntityName);
         Assert.NotNull(member);
@@ -144,17 +167,17 @@ public sealed class MigrationSnapshotTests
         var filters = member.GetDeclaredQueryFilters();
         Assert.NotEmpty(filters);
 
-        var expression = filters.Single().Expression!.ToString();
+        var expression = string.Join(" ", filters.Select(f => f.Expression!.ToString()));
+
         Assert.Contains("RemovedAt", expression, StringComparison.Ordinal);
-
-        var testsNull = expression.Contains("== null", StringComparison.Ordinal)
-            || (expression.Contains("\"RemovedAt\"", StringComparison.Ordinal)
-                && expression.Contains("HasValue", StringComparison.Ordinal)
-                && (expression.Contains('!') || expression.Contains("Not(", StringComparison.Ordinal)));
-
         Assert.True(
-            testsNull,
+            expression.Contains("== null", StringComparison.Ordinal),
             $"The TenantMember query filter must exclude soft-deleted rows (RemovedAt == null). Actual: {expression}");
+
+        Assert.Contains("TenantId", expression, StringComparison.Ordinal);
+        Assert.True(
+            expression.Contains("CurrentTenantId", StringComparison.Ordinal),
+            $"The TenantMember query filter must keep the fail-closed tenant leg (TenantId == CurrentTenantId). Actual: {expression}");
     }
 
     private static void AssertLastEventSequence(IModel model)

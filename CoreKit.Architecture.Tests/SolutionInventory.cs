@@ -52,6 +52,8 @@ internal static class SolutionInventory
         "CoreKit.Store.Tests/CoreKit.Store.Tests.csproj",
         "CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj",
         "Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj",
+        // D-071: added by D-061 (QA-1) to the solution but never classified; CI #177 caught the drift.
+        "Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj",
     };
 
     /// <summary>
@@ -68,6 +70,7 @@ internal static class SolutionInventory
             ["CoreKit.Store.Tests/CoreKit.Store.Tests.csproj"] = "CoreKit.Store.Tests",
             ["CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj"] = "CoreKit.Identity.Tests",
             ["Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj"] = "Dastarkhwan.Integration.Tests",
+            ["Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj"] = "Dastarkhwan.WebHttp.Tests",
         };
 
     /// <summary>

@@ -5,8 +5,8 @@
 #
 # Guard floors: every suite's test-count floor below EQUALS the count that
 # suite actually executed in the last fully-green CI verdict (run #178:
-# Identity 203, Access 252, Tenant 309, Subscription 101, Store 272,
-# Architecture 134, Integration 36, Web HTTP 10 - total 1,317; D-072). A floor set below the
+# Identity 216, Access 252, Tenant 309, Subscription 101, Store 272,
+# Architecture 134, Integration 36, Web HTTP 10 - total 1,330; D-072, Identity floor raised 203 -> 212 by D-073 and 212 -> 216 by D-074). A floor set below the
 # executed count lets a suite silently lose tests and still pass (QA-3:
 # the Subscription floor of 28 against 80 executed would have hidden a 65%
 # test loss, money-settlement tests included). Whenever a suite grows,
@@ -95,8 +95,8 @@ jobs:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
-      - name: Guard Identity test count (floor 203)
-        run: bash .github/scripts/check-test-count.sh TestResults/identity.trx 203
+      - name: Guard Identity test count (floor 216)
+        run: bash .github/scripts/check-test-count.sh TestResults/identity.trx 216
 
       - name: Run Access tests
         run: dotnet test CoreKit.Access.Tests/CoreKit.Access.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=access.trx" --results-directory TestResults --collect:"XPlat Code Coverage"

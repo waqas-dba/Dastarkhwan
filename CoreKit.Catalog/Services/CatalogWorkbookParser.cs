@@ -28,6 +28,9 @@ internal sealed record ParsedWorkbook(IReadOnlyList<ParsedImportRow>? Rows, stri
 /// is the worksheet-per-category layout (sheet name = section; columns are
 /// positional name/price/description). Merged cells read from the top-left of
 /// their range, and a section value is forward-filled down its merged span.
+/// Category HEADING rows (Layout B: a row whose only content is a single text
+/// cell in the name column, optionally merged across) set the current section
+/// for the rows that follow and never stage as products (D-078/F-4).
 /// </summary>
 internal static class CatalogWorkbookParser
 {
@@ -130,23 +133,20 @@ internal static class CatalogWorkbookParser
         var startRow = headerRow >= 0 ? headerRow + 1 : firstRow;
         for (var r = startRow; r < firstRow + rowCount; r++)
         {
-            var name = headerRow >= 0 ? TextOf(sheet.Cell(r, nameCol)) : TextOf(sheet.Cell(r, firstColumn));
+            var nameCell = headerRow >= 0 ? sheet.Cell(r, nameCol) : sheet.Cell(r, firstColumn);
+            var name = TextOf(nameCell);
             var priceCell = headerRow >= 0
                 ? (priceCol > 0 ? sheet.Cell(r, priceCol) : null)
                 : sheet.Cell(r, firstColumn + 1);
             string? priceError = null;
             var price = priceCell is null ? null : NumberOf(priceCell, out priceError);
             var isFormula = priceCell?.HasFormula ?? false;
-            var urdu = headerRow >= 0 && urduCol > 0 ? TextOf(sheet.Cell(r, urduCol))
-                : null;
-            var description = headerRow >= 0
-                ? (descCol > 0 ? TextOf(sheet.Cell(r, descCol)) : null)
-                : TextOf(sheet.Cell(r, firstColumn + 2));
-            if (headerRow >= 0 && sectionCol > 0)
-            {
-                var section = TextOf(sheet.Cell(r, sectionCol));
-                if (!string.IsNullOrWhiteSpace(section)) currentSection = section.Trim();
-            }
+            var urduCell = headerRow >= 0 && urduCol > 0 ? sheet.Cell(r, urduCol) : null;
+            var urdu = urduCell is null ? null : TextOf(urduCell);
+            var descCell = headerRow >= 0
+                ? (descCol > 0 ? sheet.Cell(r, descCol) : null)
+                : sheet.Cell(r, firstColumn + 2);
+            var description = descCell is null ? null : TextOf(descCell);
 
             var candidates = new List<CatalogImportVariantCandidateDto>();
             foreach (var (column, header) in candidateCols)
@@ -156,6 +156,26 @@ internal static class CatalogWorkbookParser
             }
 
             var trimmedName = name?.Trim();
+
+            // Layout B (spec §10.4, D-078/F-4): a category HEADING row — the
+            // name cell carries the row's ONLY meaningful content — names the
+            // section for the product rows that follow it (until the next
+            // heading) and never stages as a product itself. Without this, a
+            // headed sheet staged phantom price-less products named after its
+            // categories ("Burgers", "Drinks").
+            if (IsHeadingRow(sheet, r, firstColumn, columnCount, nameCell, trimmedName,
+                    price, priceError, priceCell, urduCell, urdu, descCell, description,
+                    candidates.Count))
+            {
+                currentSection = trimmedName;
+                continue;
+            }
+
+            if (headerRow >= 0 && sectionCol > 0)
+            {
+                var section = TextOf(sheet.Cell(r, sectionCol));
+                if (!string.IsNullOrWhiteSpace(section)) currentSection = section.Trim();
+            }
             var anyContent = !string.IsNullOrWhiteSpace(trimmedName) || price is not null
                 || !string.IsNullOrWhiteSpace(description) || candidates.Count > 0;
             if (!anyContent) continue;
@@ -171,6 +191,67 @@ internal static class CatalogWorkbookParser
                 NullIfBlank(urdu), NullIfBlank(description), price, isFormula, candidates, error));
         }
         return null;
+    }
+
+    /// <summary>
+    /// Layout B heading detection (D-078/F-4): the row is a category heading
+    /// when the name text is its only meaningful content — no price (a price
+    /// ERROR also disqualifies: the row tried to carry a price and is a broken
+    /// product row, not a heading), no Urdu text, no description, no variant
+    /// candidate values, and no other cell in the row holding a value of its
+    /// own. A heading MERGED across columns still qualifies: the cells inside
+    /// its span hold no values of their own, and a mapped cell resolving to
+    /// the name cell's merged anchor (the price cell of a heading merged into
+    /// the price column, whose "price" text is the heading itself) reads the
+    /// heading's own text — its span, not other content.
+    /// </summary>
+    private static bool IsHeadingRow(
+        IXLWorksheet sheet, int rowNumber, int firstColumn, int columnCount,
+        IXLCell nameCell, string? trimmedName, decimal? price, string? priceError,
+        IXLCell? priceCell, IXLCell? urduCell, string? urdu,
+        IXLCell? descCell, string? description, int candidateCount)
+    {
+        if (string.IsNullOrWhiteSpace(trimmedName)) return false;
+        if (price is not null || candidateCount > 0) return false;
+        var nameAnchor = AnchorOf(nameCell);
+        if (priceError is not null
+            && !(priceCell is not null && SameCell(AnchorOf(priceCell), nameAnchor)))
+            return false;
+        if (!IsBlankOrOwnSpan(urduCell, urdu, nameAnchor)) return false;
+        if (!IsBlankOrOwnSpan(descCell, description, nameAnchor)) return false;
+        for (var c = firstColumn; c < firstColumn + columnCount; c++)
+        {
+            var cell = sheet.Cell(rowNumber, c);
+            if (SameCell(AnchorOf(cell), nameAnchor)) continue;
+            if (HasOwnValue(cell)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>A mapped cell reads blank for heading purposes when its text
+    /// is blank — or when the text it shows IS the heading's own, reached
+    /// because the cell sits inside the heading's merged span.</summary>
+    private static bool IsBlankOrOwnSpan(IXLCell? cell, string? text, IXLCell nameAnchor)
+        => string.IsNullOrWhiteSpace(text)
+            || (cell is not null && SameCell(AnchorOf(cell), nameAnchor));
+
+    /// <summary>The cell that carries a cell's value: the cell itself, or the
+    /// top-left (anchor) cell of its merged range.</summary>
+    private static IXLCell AnchorOf(IXLCell cell)
+        => cell.IsMerged() ? cell.MergedRange().FirstCell() : cell;
+
+    private static bool SameCell(IXLCell a, IXLCell b)
+        => a.Address.RowNumber == b.Address.RowNumber
+            && a.Address.ColumnNumber == b.Address.ColumnNumber;
+
+    /// <summary>Whether a cell carries a value of its OWN. A merged range's
+    /// non-anchor cells hold none — the value they display is the anchor's —
+    /// so a heading merged across a row does not disqualify itself.</summary>
+    private static bool HasOwnValue(IXLCell cell)
+    {
+        var value = cell.Value;
+        if (value.IsBlank) return false;
+        return value.Type != XLDataType.Text || !string.IsNullOrWhiteSpace(value.GetText());
     }
 
     /// <summary>Reads a cell's text, resolving merged ranges to their top-left

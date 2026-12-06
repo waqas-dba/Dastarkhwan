@@ -1,4 +1,5 @@
 using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Domain;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
 using CoreKit.Store.Contracts;
@@ -87,6 +88,104 @@ public sealed class CatalogPublicMenuTests : IDisposable
         Assert.Equal(500m, burger.Price);
         var fries = Assert.Single(Assert.Single(menu.Sections, s => s.Name is null).Items);
         Assert.Equal(500m, fries.Price);
+    }
+
+    [Fact]
+    public async Task A_variant_only_priced_item_appears_with_its_variant_prices_and_from_price()
+    {
+        // F-1 (D-078): the sized-drink pattern — the product carries NO base
+        // price and the placement no price; the item is priced ONLY by its
+        // variants. Publish validation accepts that leg and the order
+        // validator can sell it, so the public menu must SHOW it (before the
+        // fix, the projection dropped it silently because no BASE price
+        // resolved).
+        var scenario = await BuildAsync(publish: false);
+        var service = scenario.Service;
+        var drink = (await service.CreateProductAsync(
+            new CreateCatalogProductRequest("Mint Margarita", BasePrice: null))).Value!;
+        var small = (await service.CreateVariantAsync(drink.Id,
+            new CreateCatalogVariantRequest("Small", Price: 250m))).Value!;
+        var large = (await service.CreateVariantAsync(drink.Id,
+            new CreateCatalogVariantRequest("Large", Price: 400m))).Value!;
+        var item = (await service.AddMenuItemAsync(scenario.MenuId,
+            new CreateCatalogMenuItemRequest(drink.Id))).Value!;
+
+        var content = new CatalogPublishedContent(1,
+            Array.Empty<CatalogPublishedSection>(),
+            new[]
+            {
+                new CatalogPublishedItem(
+                    item.Id, drink.Id, "Mint Margarita", null, null, null, null,
+                    ItemPrice: null, ProductBasePrice: null, Currency: "PKR",
+                    IsAvailable: true, DineIn: true, Takeaway: true,
+                    WhatsAppOrdering: true, Delivery: true,
+                    Variants: new[]
+                    {
+                        new CatalogPublishedVariant(small.Id, "Small", null, 250m),
+                        new CatalogPublishedVariant(large.Id, "Large", null, 400m)
+                    },
+                    ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
+                    BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
+            },
+            Array.Empty<Guid>());
+        await CatalogSeed.SeedSnapshotAsync(_db, scenario.TenantId, scenario.StoreId,
+            scenario.MenuId, content, _time, _actor);
+
+        var menu = await Resolver().GetPublicMenuAsync("al-noor");
+
+        Assert.NotNull(menu);
+        var projected = Assert.Single(Assert.Single(menu!.Sections).Items);
+        Assert.Equal("Mint Margarita", projected.Name);
+        // The display price is the LOWEST variant price (the "from" price)…
+        Assert.Equal(250m, projected.Price);
+        // …and every variant leg is exposed at its own exact price.
+        Assert.Equal(new[] { 250m, 400m },
+            projected.Variants.Select(v => v.Price).ToArray());
+    }
+
+    [Fact]
+    public async Task An_item_with_no_price_leg_at_all_is_absent_while_a_base_priced_sibling_shows()
+    {
+        // The other half of the F-1 rule: visibility requires at least one
+        // price leg. An item with no base price, no placement price and no
+        // variants stays excluded; a base-priced sibling is unaffected.
+        var scenario = await BuildAsync(publish: false);
+        var service = scenario.Service;
+        var priced = (await service.CreateProductAsync(
+            new CreateCatalogProductRequest("Loaded Fries", BasePrice: 200m))).Value!;
+        var unpriced = (await service.CreateProductAsync(
+            new CreateCatalogProductRequest("Mystery Dish", BasePrice: null))).Value!;
+        var pricedItem = (await service.AddMenuItemAsync(scenario.MenuId,
+            new CreateCatalogMenuItemRequest(priced.Id))).Value!;
+        var unpricedItem = (await service.AddMenuItemAsync(scenario.MenuId,
+            new CreateCatalogMenuItemRequest(unpriced.Id))).Value!;
+
+        static CatalogPublishedItem Frozen(Guid itemId, Guid productId, string name, decimal? basePrice)
+            => new(itemId, productId, name, null, null, null, null,
+                ItemPrice: null, ProductBasePrice: basePrice, Currency: "PKR",
+                IsAvailable: true, DineIn: true, Takeaway: true,
+                WhatsAppOrdering: true, Delivery: true,
+                Variants: Array.Empty<CatalogPublishedVariant>(),
+                ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
+                BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>());
+
+        var content = new CatalogPublishedContent(1,
+            Array.Empty<CatalogPublishedSection>(),
+            new[]
+            {
+                Frozen(pricedItem.Id, priced.Id, "Loaded Fries", 200m),
+                Frozen(unpricedItem.Id, unpriced.Id, "Mystery Dish", null)
+            },
+            Array.Empty<Guid>());
+        await CatalogSeed.SeedSnapshotAsync(_db, scenario.TenantId, scenario.StoreId,
+            scenario.MenuId, content, _time, _actor);
+
+        var menu = await Resolver().GetPublicMenuAsync("al-noor");
+
+        Assert.NotNull(menu);
+        var shown = Assert.Single(Assert.Single(menu!.Sections).Items);
+        Assert.Equal("Loaded Fries", shown.Name);
+        Assert.Equal(200m, shown.Price);
     }
 
     [Fact]

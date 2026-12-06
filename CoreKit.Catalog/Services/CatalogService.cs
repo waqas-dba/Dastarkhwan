@@ -399,8 +399,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var rows = await query.OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
             .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
-        var result = new List<CatalogMenuDto>(rows.Count);
-        foreach (var row in rows) result.Add(await ToDtoAsync(row, ct));
+        // The page's snapshot source versions load in ONE batched query
+        // (design §8's batched-loads promise, D-078/F-5): projecting each row
+        // through the single-menu path instead would issue one snapshot query
+        // per published menu on the page — an N+1 on the admin list.
+        var sourceVersions = await PublishedSourceVersionsAsync(
+            rows.Where(x => x.PublishedSnapshotId is not null)
+                .Select(x => x.PublishedSnapshotId!.Value), ct);
+        var result = rows.Select(row => ToDto(row, sourceVersions)).ToArray();
         return new CatalogPage<CatalogMenuDto>(result, normalizedPage, normalizedSize, total);
     }
 
@@ -556,24 +562,47 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     {
         // HasUnpublishedChanges derives from the draft revision vs the revision
         // the current snapshot captured (D-076 decision 5) — one indexed read,
-        // only for menus that have ever published.
+        // only for menus that have ever published. Single-menu callers load
+        // just their own snapshot's version; the list path batches the whole
+        // page through the same lookup (PublishedSourceVersionsAsync).
+        IReadOnlyDictionary<Guid, int> sourceVersions = row.PublishedSnapshotId is { } snapshotId
+            ? await PublishedSourceVersionsAsync(new[] { snapshotId }, ct)
+            : EmptySourceVersions;
+        return ToDto(row, sourceVersions);
+    }
+
+    private static readonly IReadOnlyDictionary<Guid, int> EmptySourceVersions
+        = new Dictionary<Guid, int>();
+
+    /// <summary>The pure projection shared by the single-menu and list paths, so
+    /// both derive every field — HasUnpublishedChanges included — identically.
+    /// A snapshot id missing from the map (the row is gone) reads exactly as
+    /// the single-row lookup's null did: no unpublished-changes signal.</summary>
+    private static CatalogMenuDto ToDto(
+        CatalogMenu row, IReadOnlyDictionary<Guid, int> sourceVersions)
+    {
         var hasUnpublished = false;
-        if (row.PublishedSnapshotId is { } snapshotId)
-        {
-            var source = await PublishedSourceVersionAsync(snapshotId, ct);
-            hasUnpublished = source is not null && source.Value != row.Version;
-        }
+        if (row.PublishedSnapshotId is { } snapshotId
+            && sourceVersions.TryGetValue(snapshotId, out var source))
+            hasUnpublished = source != row.Version;
         return new CatalogMenuDto(row.Id, row.TenantId, row.StoreId, row.Name, row.NameUrdu, row.Description,
             row.DisplayOrder, row.IsDefault, row.Status,
             row.PublishedSnapshotId is not null, row.PublishedVersion, row.PublishedAtUtc, hasUnpublished,
             row.CreatedAtUtc, row.UpdatedAtUtc);
     }
 
-    /// <summary>The draft revision a published snapshot captured, read from the
-    /// snapshot row (tenant-filtered: an admin read names its own tenant).</summary>
-    private async Task<int?> PublishedSourceVersionAsync(Guid snapshotId, CancellationToken ct)
-        => await _db.PublishedMenus.AsNoTracking().Where(x => x.Id == snapshotId)
-            .Select(x => (int?)x.SourceDraftVersion).FirstOrDefaultAsync(ct);
+    /// <summary>The draft revisions the given snapshots captured, in ONE query
+    /// for the whole id set (tenant-filtered: an admin read names its own
+    /// tenant). Missing ids are simply absent from the result.</summary>
+    private async Task<IReadOnlyDictionary<Guid, int>> PublishedSourceVersionsAsync(
+        IEnumerable<Guid> snapshotIds, CancellationToken ct)
+    {
+        var ids = snapshotIds.Distinct().ToArray();
+        if (ids.Length == 0) return EmptySourceVersions;
+        return await _db.PublishedMenus.AsNoTracking().Where(x => ids.Contains(x.Id))
+            .Select(x => new { x.Id, x.SourceDraftVersion })
+            .ToDictionaryAsync(x => x.Id, x => x.SourceDraftVersion, ct);
+    }
 
     private static CatalogProductDto ToDto(CatalogProduct row) => new(row.Id, row.TenantId, row.StoreId,
         row.Name, row.NameUrdu, row.Description, row.DescriptionUrdu, row.ImageUrl, row.BasePrice, row.Currency,

@@ -97,6 +97,83 @@ public sealed class CatalogPublishingTests : IDisposable
     }
 
     [Fact]
+    public async Task A_variant_only_priced_menu_publishes_and_every_surface_agrees()
+    {
+        // F-1 (D-078) end-to-end through the REAL publish: a product priced
+        // ONLY by its variants (no base price, no placement price) publishes
+        // (validation counts the variant leg), APPEARS on the public menu
+        // (the projection shows it at its lowest variant price), and sells
+        // through the order validator at the variant's price — one visibility
+        // rule across all three surfaces.
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        var store = _stores.AddStore(tenantId);
+        _lookup.AddStore(tenantId, store.StoreId, "al-noor", "Al Noor");
+        _entitlements.GrantBoolean(tenantId, StoreFeatureKeys.DigitalMenu);
+        var service = Service();
+        var drink = (await service.CreateProductAsync(
+            new CreateCatalogProductRequest("Mint Margarita", BasePrice: null))).Value!;
+        var regular = (await service.CreateVariantAsync(drink.Id,
+            new CreateCatalogVariantRequest("Regular", Price: 300m))).Value!;
+        await service.CreateVariantAsync(drink.Id,
+            new CreateCatalogVariantRequest("Large", Price: 450m));
+        var menu = (await service.GetDefaultMenuAsync()).Value!;
+        var item = (await service.AddMenuItemAsync(menu.Id,
+            new CreateCatalogMenuItemRequest(drink.Id))).Value!;
+
+        var published = await service.PublishMenuAsync(menu.Id);
+        Assert.True(published.IsSuccess);
+
+        var publicMenu = await Resolver().GetPublicMenuAsync("al-noor");
+        Assert.NotNull(publicMenu);
+        var projected = Assert.Single(Assert.Single(publicMenu!.Sections).Items);
+        Assert.Equal("Mint Margarita", projected.Name);
+        Assert.Equal(300m, projected.Price);
+        Assert.Equal(2, projected.Variants.Count);
+
+        var validation = await Resolver().ValidateAsync(new CatalogOrderValidationRequest(
+            tenantId, store.StoreId, null, CatalogChannel.DineIn,
+            new[] { new CatalogOrderLineRequest(item.Id, regular.Id, Array.Empty<Guid>(), 2) }));
+        Assert.True(validation.IsValid);
+        Assert.Equal(300m, Assert.Single(validation.Lines).UnitPrice);
+        Assert.Equal(600m, validation.Total);
+    }
+
+    [Fact]
+    public async Task List_menus_reports_publication_state_for_the_whole_page()
+    {
+        // F-5 parity (D-078): the list path batch-loads the page's snapshot
+        // source versions in one query — its DTOs must derive IsPublished and
+        // HasUnpublishedChanges exactly as the single-menu path does, for
+        // every row on the page.
+        var (_, menu, product) = await SetupAsync();
+        var service = Service();
+        var second = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast"))).Value!;
+        var fries = (await service.CreateProductAsync(
+            new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
+        await service.AddMenuItemAsync(second.Id, new CreateCatalogMenuItemRequest(fries.Id));
+
+        await service.PublishMenuAsync(menu.Id);
+        await service.PublishMenuAsync(second.Id);
+        // Edit the first menu's product AFTER publishing: unpublished changes
+        // on that menu only.
+        await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
+            "Chicken Burger", null, null, null, null, 475m, "PKR"));
+
+        var page = await service.ListMenusAsync(1, 20);
+        Assert.Equal(2, page.TotalCount);
+        var first = page.Items.Single(m => m.Id == menu.Id);
+        Assert.True(first.IsPublished);
+        Assert.True(first.HasUnpublishedChanges);
+        var other = page.Items.Single(m => m.Id == second.Id);
+        Assert.True(other.IsPublished);
+        Assert.False(other.HasUnpublishedChanges);
+        // The single-menu read agrees with the list row.
+        var single = await service.GetMenuAsync(menu.Id);
+        Assert.Equal(first.HasUnpublishedChanges, single.Value!.Menu.HasUnpublishedChanges);
+    }
+
+    [Fact]
     public async Task Draft_edits_after_publish_are_unpublished_changes_until_republished()
     {
         var (_, menu, product) = await SetupAsync();

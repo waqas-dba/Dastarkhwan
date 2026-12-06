@@ -304,6 +304,12 @@ public sealed class CatalogPublishedMenu
 /// One uploaded workbook staged for review (CAT-13): the import's unit of
 /// idempotency — confirming a session applies its rows exactly once, and a
 /// second confirm answers the recorded outcome without re-applying.
+/// Exactly-once is enforced, not just observed (D-078/F-3): a confirm CLAIMS
+/// the session by setting ConfirmationKey with a conditional update inside
+/// its own transaction (only a Staged, unclaimed session can be claimed), so
+/// two concurrent confirms cannot both apply — the claim, the apply and the
+/// Confirmed close-out commit or roll back together, and a rolled-back
+/// confirm leaves no claim behind: the session is Staged and retryable.
 /// Tenant-owned (fail-closed filter applies).
 /// </summary>
 public sealed class CatalogImportSession
@@ -313,6 +319,11 @@ public sealed class CatalogImportSession
     public Guid StoreId { get; set; }
     public string FileName { get; set; } = null!;
     public CatalogImportStatus Status { get; set; } = CatalogImportStatus.Staged;
+    /// <summary>The confirm claim (design §3.1's idempotency key): the token of
+    /// the one confirm that owns/owned this session's application. Null while
+    /// no confirm has claimed the session; set atomically at confirm start and
+    /// kept after confirmation as the record of which confirm applied it.</summary>
+    public Guid? ConfirmationKey { get; set; }
     /// <summary>The menu the confirm applied into (draft only), once confirmed.</summary>
     public Guid? TargetMenuId { get; set; }
     /// <summary>Rows applied by the confirm — the idempotent outcome record.</summary>

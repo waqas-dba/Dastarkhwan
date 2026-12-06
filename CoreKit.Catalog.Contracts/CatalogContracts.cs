@@ -379,6 +379,30 @@ public static class CatalogPricing
         foreach (var delta in modifierDeltas) unit += delta;
         return unit;
     }
+
+    /// <summary>
+    /// The DISPLAY price for a public read — and, by its null-ness, the item's
+    /// public visibility (D-078, closing review finding F-1). One rule, shared
+    /// by every surface: an item is publicly visible iff it has at least one
+    /// valid price leg — a resolved base price OR at least one active priced
+    /// variant (the same legs publish validation accepts and the order
+    /// validator can sell). The display value is the resolved base price when
+    /// a base leg exists; for an item priced ONLY by its variants (the normal
+    /// sized-food pattern: Small/Large, no base price) it is the LOWEST
+    /// variant price — the "from" price — while the variant list itself
+    /// carries every leg's exact price. Null means no price leg at all: the
+    /// item is not publicly visible and not orderable.
+    /// </summary>
+    public static decimal? ResolveDisplayPrice(decimal? branchOverridePrice, decimal? menuItemPrice,
+        decimal? productBasePrice, IEnumerable<decimal> variantPrices)
+    {
+        var basePrice = ResolveBasePrice(branchOverridePrice, menuItemPrice, productBasePrice);
+        if (basePrice is not null) return basePrice;
+        decimal? lowest = null;
+        foreach (var price in variantPrices)
+            lowest = lowest is null || price < lowest.Value ? price : lowest;
+        return lowest;
+    }
 }
 
 /// <summary>Replaces a menu's branch assignment (CAT-10): the full set of branch
@@ -432,8 +456,12 @@ public sealed record UpdateCatalogImportRowRequest(string? SectionName, string P
 /// that reports the original outcome.</summary>
 public sealed record ConfirmCatalogImportRequest(Guid? TargetMenuId = null);
 
-/// <summary>What a confirm did: rows applied, rows skipped by resolution, rows
-/// that failed (validation errors or vanished matches).</summary>
+/// <summary>What a successful confirm did: rows applied and rows skipped by
+/// resolution. Failed is always 0 on a returned result — confirm is atomic
+/// (D-078/F-2): a confirm that cannot apply in full fails as a whole
+/// (catalog.import_rows_invalid before anything is written, or
+/// catalog.import_confirm_failed with a full rollback) and applies nothing,
+/// leaving the session staged for a corrected retry.</summary>
 public sealed record CatalogImportConfirmResultDto(Guid SessionId, int Applied, int Skipped, int Failed);
 
 /// <summary>A generated file (export): content bytes, download name, media type.</summary>
@@ -480,11 +508,15 @@ public sealed record CatalogPublicModifierGroupDto(string Name, string? NameUrdu
 
 /// <summary>
 /// One orderable item on the public menu: the product's display identity, the
-/// resolved price FOR THIS READ (branch context applied — decision 3), currency,
-/// and the sellable configuration (variants, modifier groups). An item appears
-/// only when it is orderable in this context: every availability leg composed
-/// server-side passed and a price resolved (decision 4). No product/menu/item
-/// Guids — the snapshot's own ordering is the address.
+/// display price FOR THIS READ (branch context applied — decision 3), currency,
+/// and the sellable configuration (variants, modifier groups). Price is the
+/// resolved DISPLAY price (CatalogPricing.ResolveDisplayPrice): the resolved
+/// base price when a base leg exists, otherwise — for an item priced only by
+/// its variants — the lowest variant price as the "from" price, with every
+/// variant's exact price carried in Variants. An item appears only when it is
+/// orderable in this context: every availability leg composed server-side
+/// passed and at least one price leg exists (decision 4, D-078/F-1). No
+/// product/menu/item Guids — the snapshot's own ordering is the address.
 /// </summary>
 public sealed record CatalogPublicMenuItemDto(string Name, string? NameUrdu, string? Description,
     string? DescriptionUrdu, string? ImageUrl, decimal Price, string Currency,

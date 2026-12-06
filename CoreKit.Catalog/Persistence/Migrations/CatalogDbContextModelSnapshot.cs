@@ -187,6 +187,9 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.Property<int>("AppliedCount")
                         .HasColumnType("integer");
 
+                    b.Property<Guid?>("ConfirmationKey")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTime?>("ConfirmedAtUtc")
                         .HasColumnType("timestamp with time zone");
 

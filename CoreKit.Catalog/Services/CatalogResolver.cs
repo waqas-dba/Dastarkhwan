@@ -136,9 +136,15 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// The availability + price composition for a public read (decision 4):
     /// an item is projected only when its item-level leg is available, the
     /// branch leg (when a branch context and an override exist) is available,
-    /// and a price resolves for this context. Channel applicability is NOT
-    /// filtered here — the store-wide public menu is channel-agnostic display;
-    /// channel composition happens in order validation, where a channel exists.
+    /// and the item has at least one price leg for this context — the resolved
+    /// base price OR an active priced variant (CatalogPricing.ResolveDisplayPrice,
+    /// D-078/F-1). A variant-only-priced item therefore APPEARS, carrying its
+    /// variant prices and the lowest of them as its display ("from") price —
+    /// exactly the set publish validation accepts and the order validator can
+    /// sell; an item with no price leg at all stays excluded. Channel
+    /// applicability is NOT filtered here — the store-wide public menu is
+    /// channel-agnostic display; channel composition happens in order
+    /// validation, where a channel exists.
     /// </summary>
     private static IReadOnlyList<CatalogPublicMenuItemDto> ProjectItems(
         IReadOnlyList<CatalogPublishedItem> items, Guid? branchId)
@@ -151,8 +157,9 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                 : null;
             if (branchOverride is { IsAvailable: false }) continue;
-            var price = CatalogPricing.ResolveBasePrice(
-                branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
+            var price = CatalogPricing.ResolveDisplayPrice(
+                branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
+                item.Variants.Select(v => v.Price));
             if (price is null) continue;
             result.Add(new CatalogPublicMenuItemDto(
                 item.Name, item.NameUrdu, item.Description, item.DescriptionUrdu, item.ImageUrl,

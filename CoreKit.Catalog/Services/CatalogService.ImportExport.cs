@@ -13,9 +13,13 @@ namespace CoreKit.Catalog.Services;
 /// STAGED workflow: the workbook is sniffed, bounded and parsed into staged
 /// rows the merchant reviews and edits; confirm applies the rows THROUGH the
 /// module's own service operations (products, variants, sections, placements —
-/// with their validations and audit) into a DRAFT menu, exactly once. Nothing
-/// here publishes, and duplicates are never silently overwritten: a name match
-/// is a visible UpdateMatched resolution the merchant can change to Skip.
+/// with their validations and audit) into a DRAFT menu, exactly once and
+/// ATOMICALLY: the claim, every row's application and the session's Confirmed
+/// close-out commit in ONE transaction or not at all (D-078/F-2 + F-3), so a
+/// failed confirm applies nothing and leaves the session staged for a retry.
+/// Nothing here publishes, and duplicates are never silently overwritten: a
+/// name match is a visible UpdateMatched resolution the merchant can change
+/// to Skip.
 /// </summary>
 public sealed partial class CatalogService
 {
@@ -186,6 +190,15 @@ public sealed partial class CatalogService
     // Confirm / discard
     // ---------------------------------------------------------------------------
 
+    /// <summary>Sentinel: the confirm's atomic claim matched nothing — another
+    /// confirm owns (or owned) the session. The transaction rolls back and the
+    /// caller answers from the session's committed state.</summary>
+    private sealed class ImportClaimLostException : Exception { }
+
+    /// <summary>Sentinel: a row failed mid-apply. The transaction rolls back so
+    /// NOTHING is applied and the session stays Staged for a retry.</summary>
+    private sealed class ImportApplyFailedException : Exception { }
+
     public async Task<CatalogResult<CatalogImportConfirmResultDto>> ConfirmImportAsync(
         Guid sessionId, ConfirmCatalogImportRequest request, CancellationToken ct = default)
     {
@@ -203,8 +216,27 @@ public sealed partial class CatalogService
             return Fail<CatalogImportConfirmResultDto>("catalog.import_not_staged",
                 "This import was discarded and cannot be confirmed.", 409);
 
+        // The rows this confirm would apply, in application order. A row the
+        // merchant resolved Skip never applies — a staged error on it is moot.
+        // Every OTHER row carrying a staged error blocks the confirm up front:
+        // confirm is all-or-nothing (below), so a row already known to be
+        // unapplyable is answered before anything is written, not discovered
+        // halfway through.
+        var rows = session.Rows.OrderBy(x => x.SheetName, StringComparer.Ordinal)
+            .ThenBy(x => x.RowNumber).ToArray();
+        var blocked = rows.Count(row => row.Error is not null
+            && EffectiveResolution(row) != CatalogImportRowResolution.Skip);
+        if (blocked > 0)
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_rows_invalid",
+                $"{blocked} staged row{(blocked == 1 ? " has" : "s have")} errors; fix or skip "
+                + "them before confirming — nothing was imported and the session is still staged.", 422);
+
         // Target menu: the named one, or the lazily ensured default. Draft only —
-        // imports NEVER publish.
+        // imports NEVER publish. Resolved BEFORE the confirm transaction:
+        // EnsureDefaultMenuAsync runs its own strategy transaction (the two
+        // must not nest), and a default menu created by a confirm that later
+        // rolls back is harmless — it is the same infrastructure any first
+        // Catalog call would create.
         CatalogMenu target;
         if (request?.TargetMenuId is { } targetId)
         {
@@ -220,49 +252,119 @@ public sealed partial class CatalogService
                     "The default menu is archived and cannot receive an import.", 409);
         }
 
-        var applied = 0; var skipped = 0; var failed = 0;
-        var sectionCache = new Dictionary<string, Guid?>(StringComparer.OrdinalIgnoreCase);
-        // Products created by THIS confirm, by normalized name: a second row in
-        // the same file naming the same new product applies as an update of the
-        // product the first row just created — never as a duplicate product.
-        var createdByName = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in session.Rows.OrderBy(x => x.SheetName, StringComparer.Ordinal)
-                     .ThenBy(x => x.RowNumber).ToArray())
+        // THE CONFIRM TRANSACTION (D-078/F-2 + F-3 — design §8's "confirm
+        // applies in one transaction", and exactly-once enforced): claim, apply
+        // and close-out commit or roll back TOGETHER.
+        //  - The CLAIM is a conditional update inside the transaction: it
+        //    matches only a Staged session carrying no ConfirmationKey, so two
+        //    concurrent confirms cannot both hold it — the second blocks on
+        //    the row until the first transaction ends, then re-evaluates
+        //    against the committed state and matches nothing.
+        //  - Every nested service save joins this transaction (same context),
+        //    so a row failing mid-apply aborts the whole confirm: nothing is
+        //    applied, the claim rolls back with it, and the session is Staged
+        //    and retryable — never half-applied, never closed over a failure.
+        var claimKey = Guid.NewGuid();
+        var applied = 0; var skipped = 0;
+        var strategy = _db.Database.CreateExecutionStrategy();
+        try
         {
-            if (row.Error is not null) { failed++; continue; }
-            var resolution = row.Resolution == CatalogImportRowResolution.Undecided
-                ? (row.MatchedProductId is not null
-                    ? CatalogImportRowResolution.UpdateMatched
-                    : CatalogImportRowResolution.AddNew)
-                : row.Resolution;
-            if (resolution == CatalogImportRowResolution.Skip) { skipped++; continue; }
-            if (resolution == CatalogImportRowResolution.AddNew
-                && createdByName.TryGetValue(NormalizeMatchKey(row.ProductName), out var createdId))
+            return await strategy.ExecuteAsync(async () =>
             {
-                row.MatchedProductId = createdId;
-                resolution = CatalogImportRowResolution.UpdateMatched;
-            }
-            var ok = resolution == CatalogImportRowResolution.UpdateMatched
-                ? await ApplyUpdateMatchedAsync(scope!, target, row, sectionCache, ct)
-                : await ApplyAddNewAsync(scope!, target, row, sectionCache, createdByName, ct);
-            if (ok) applied++; else failed++;
-        }
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                var claimed = await _db.ImportSessions
+                    .Where(x => x.Id == session.Id && x.StoreId == scope!.Store.StoreId
+                        && x.Status == CatalogImportStatus.Staged && x.ConfirmationKey == null)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.ConfirmationKey, claimKey), ct);
+                if (claimed != 1) throw new ImportClaimLostException();
 
-        // M-2 hardening: a nested operation's failure path may have cleared the
-        // change tracker mid-confirm, detaching the session instance — the
-        // close-out therefore re-resolves the session through the context, so
-        // the Confirmed mark can never become a silent no-op save.
-        var toClose = await _db.ImportSessions.SingleAsync(x => x.Id == session.Id, ct);
-        toClose.Status = CatalogImportStatus.Confirmed;
-        toClose.ConfirmedAtUtc = UtcNow;
-        toClose.AppliedCount = applied;
-        toClose.TargetMenuId = target.Id;
-        StageAudit(scope!.Store.StoreId, "catalog.import_confirmed", "import_session", session.Id,
-            $"applied {applied}, skipped {skipped}, failed {failed}");
-        if (await TrySaveAsync<CatalogImportConfirmResultDto>(ct) is { } conflict) return conflict;
-        return CatalogResult<CatalogImportConfirmResultDto>.Success(
-            new CatalogImportConfirmResultDto(session.Id, applied, skipped, failed));
+                var sectionCache = new Dictionary<string, Guid?>(StringComparer.OrdinalIgnoreCase);
+                // Products created by THIS confirm, by normalized name: a second
+                // row in the same file naming the same new product applies as an
+                // update of the product the first row just created — never as a
+                // duplicate product.
+                var createdByName = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+                foreach (var row in rows)
+                {
+                    var resolution = EffectiveResolution(row);
+                    if (resolution == CatalogImportRowResolution.Skip) { skipped++; continue; }
+                    if (resolution == CatalogImportRowResolution.AddNew
+                        && createdByName.TryGetValue(NormalizeMatchKey(row.ProductName), out var createdId))
+                    {
+                        row.MatchedProductId = createdId;
+                        resolution = CatalogImportRowResolution.UpdateMatched;
+                    }
+                    var ok = resolution == CatalogImportRowResolution.UpdateMatched
+                        ? await ApplyUpdateMatchedAsync(scope!, target, row, sectionCache, ct)
+                        : await ApplyAddNewAsync(scope!, target, row, sectionCache, createdByName, ct);
+                    if (!ok) throw new ImportApplyFailedException();
+                    applied++;
+                }
+
+                // Close-out, inside the same transaction: the session flips to
+                // Confirmed with its outcome, under the claim that owns it.
+                // Re-resolved through the context (the M-2 discipline), so the
+                // Confirmed mark can never become a silent no-op save.
+                var toClose = await _db.ImportSessions.SingleAsync(x => x.Id == session.Id, ct);
+                toClose.Status = CatalogImportStatus.Confirmed;
+                toClose.ConfirmedAtUtc = UtcNow;
+                toClose.AppliedCount = applied;
+                toClose.TargetMenuId = target.Id;
+                toClose.ConfirmationKey = claimKey;
+                StageAudit(scope!.Store.StoreId, "catalog.import_confirmed", "import_session", session.Id,
+                    $"applied {applied}, skipped {skipped}");
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                return CatalogResult<CatalogImportConfirmResultDto>.Success(
+                    new CatalogImportConfirmResultDto(session.Id, applied, skipped, 0));
+            });
+        }
+        catch (ImportClaimLostException)
+        {
+            // Another confirm owns (or owned) this session. Answer from the
+            // committed state, freshly read: confirmed → its recorded outcome
+            // (the idempotent answer); discarded → the closed-session answer;
+            // still staged under a live claim → the in-progress answer. Never
+            // a second application.
+            _db.ChangeTracker.Clear();
+            var current = await _db.ImportSessions.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == session.Id, ct);
+            if (current?.Status == CatalogImportStatus.Confirmed)
+                return CatalogResult<CatalogImportConfirmResultDto>.Success(
+                    new CatalogImportConfirmResultDto(session.Id, current.AppliedCount, 0, 0));
+            if (current?.Status == CatalogImportStatus.Discarded)
+                return Fail<CatalogImportConfirmResultDto>("catalog.import_not_staged",
+                    "This import was discarded and cannot be confirmed.", 409);
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_confirm_in_progress",
+                "Another confirm of this import is already in progress.", 409);
+        }
+        catch (ImportApplyFailedException)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_confirm_failed",
+                "A row could not be applied, so the import was rolled back: nothing was "
+                + "imported and the session is still staged — fix the problem and confirm again.", 409);
+        }
+        catch (DbUpdateException)
+        {
+            // A database failure inside the confirm transaction: the strategy
+            // has already rolled everything back — the same retryable answer.
+            _db.ChangeTracker.Clear();
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_confirm_failed",
+                "The import could not be applied and was rolled back: nothing was "
+                + "imported and the session is still staged — confirm again to retry.", 409);
+        }
     }
+
+    /// <summary>The resolution a row applies under: the merchant's explicit
+    /// choice, or the staged suggestion for an undecided row (a name match
+    /// updates the matched product; anything else is a new product).</summary>
+    private static CatalogImportRowResolution EffectiveResolution(CatalogImportRow row)
+        => row.Resolution == CatalogImportRowResolution.Undecided
+            ? (row.MatchedProductId is not null
+                ? CatalogImportRowResolution.UpdateMatched
+                : CatalogImportRowResolution.AddNew)
+            : row.Resolution;
 
     private async Task<bool> ApplyAddNewAsync(
         Scope scope, CatalogMenu target, CatalogImportRow row,

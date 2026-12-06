@@ -143,7 +143,11 @@ public sealed partial class CatalogService
 
             // Priceability: some leg prices the item — a branch override counts
             // only for its branch, so the store-level legs or a variant must
-            // carry a price for the item to be sellable at all.
+            // carry a price for the item to be sellable at all. Deliberate
+            // divergence (D-078/N-1): an item priced ONLY by a branch override
+            // can never publish, even though the resolver would price it for
+            // that branch — publish is the gate, and it requires a store-level
+            // leg or a variant; the failure direction is closed, never open.
             var hasPrice = item.Price is not null || product.BasePrice is not null
                 || productVariants.Count > 0;
             if (!hasPrice)

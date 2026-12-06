@@ -418,6 +418,192 @@ public sealed class CatalogImportExportTests : IDisposable
     }
 
     [Fact]
+    public async Task Staging_detects_category_heading_rows_in_a_header_sheet()
+    {
+        // Layout B (D-078/F-4): in a headed sheet, a row whose only content
+        // is a single text cell in the name column is a category HEADING —
+        // it sections the products that follow it and never stages as a
+        // phantom price-less product.
+        SetupTenant();
+        var service = Service();
+        var bytes = Workbook(wb =>
+        {
+            var sheet = wb.Worksheets.Add("Menu");
+            sheet.Cell(1, 1).Value = "Product";
+            sheet.Cell(1, 2).Value = "Price";
+            sheet.Cell(2, 1).Value = "Burgers";
+            sheet.Cell(3, 1).Value = "Chicken Burger";
+            sheet.Cell(3, 2).Value = 450;
+            sheet.Cell(4, 1).Value = "Beef Burger";
+            sheet.Cell(4, 2).Value = 550;
+            // A heading merged across both columns (the common styling).
+            sheet.Cell(5, 1).Value = "Drinks";
+            sheet.Range(5, 1, 5, 2).Merge();
+            sheet.Cell(6, 1).Value = "Cola";
+            sheet.Cell(6, 2).Value = 60;
+        });
+
+        var staged = await service.StageImportAsync(new MemoryStream(bytes), "menu.xlsx");
+
+        Assert.True(staged.IsSuccess);
+        Assert.Equal(3, staged.Value!.Rows.Count);
+        Assert.DoesNotContain(staged.Value.Rows, r => r.ProductName is "Burgers" or "Drinks");
+        var burger = staged.Value.Rows.Single(r => r.ProductName == "Chicken Burger");
+        Assert.Equal("Burgers", burger.SectionName);
+        Assert.Equal(450m, burger.Price);
+        Assert.Equal("Burgers",
+            staged.Value.Rows.Single(r => r.ProductName == "Beef Burger").SectionName);
+        Assert.Equal("Drinks",
+            staged.Value.Rows.Single(r => r.ProductName == "Cola").SectionName);
+    }
+
+    [Fact]
+    public async Task Staging_detects_category_heading_rows_in_a_headerless_sheet()
+    {
+        // Layout B without a header row: headings replace the sheet-name
+        // section for the rows that follow them.
+        SetupTenant();
+        var service = Service();
+        var bytes = Workbook(wb =>
+        {
+            var sheet = wb.Worksheets.Add("Food");
+            sheet.Cell(1, 1).Value = "Burgers";
+            sheet.Cell(2, 1).Value = "Chicken Burger";
+            sheet.Cell(2, 2).Value = 450;
+            sheet.Cell(3, 1).Value = "Drinks";
+            sheet.Cell(4, 1).Value = "Cola";
+            sheet.Cell(4, 2).Value = 60;
+        });
+
+        var staged = await service.StageImportAsync(new MemoryStream(bytes), "menu.xlsx");
+
+        Assert.True(staged.IsSuccess);
+        Assert.Equal(2, staged.Value!.Rows.Count);
+        Assert.Equal("Burgers",
+            staged.Value.Rows.Single(r => r.ProductName == "Chicken Burger").SectionName);
+        Assert.Equal("Drinks",
+            staged.Value.Rows.Single(r => r.ProductName == "Cola").SectionName);
+    }
+
+    [Fact]
+    public async Task A_priceless_row_with_a_description_still_stages_as_a_product_not_a_heading()
+    {
+        // The heading rule's boundary: a price-less row carrying OTHER
+        // content (a description) is a product with no price yet — not a
+        // heading.
+        SetupTenant();
+        var service = Service();
+        var bytes = Workbook(wb =>
+        {
+            var sheet = wb.Worksheets.Add("Menu");
+            sheet.Cell(1, 1).Value = "Product";
+            sheet.Cell(1, 2).Value = "Description";
+            sheet.Cell(1, 3).Value = "Price";
+            sheet.Cell(2, 1).Value = "Chef Special";
+            sheet.Cell(2, 2).Value = "Ask for today's price";
+        });
+
+        var staged = await service.StageImportAsync(new MemoryStream(bytes), "menu.xlsx");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal("Chef Special", row.ProductName);
+        Assert.Null(row.Price);
+        Assert.Equal("Ask for today's price", row.Description);
+    }
+
+    [Fact]
+    public async Task Confirm_is_atomic_a_mid_confirm_failure_applies_nothing_and_the_session_stays_retryable()
+    {
+        // F-2 (D-078): confirm applies in ONE transaction. A row failing
+        // PARTWAY through rolls the whole confirm back — even the rows that
+        // applied cleanly before it — and the session stays Staged so the
+        // merchant can fix the problem and confirm again.
+        SetupTenant();
+        var service = Service();
+        var bytes = Workbook(wb =>
+        {
+            var sheet = wb.Worksheets.Add("Menu");
+            sheet.Cell(1, 1).Value = "Product";
+            sheet.Cell(1, 2).Value = "Price";
+            sheet.Cell(2, 1).Value = "Fries";
+            sheet.Cell(2, 2).Value = 200;
+            sheet.Cell(3, 1).Value = "Ghost Dish";
+            sheet.Cell(3, 2).Value = 150;
+        });
+        var staged = await service.StageImportAsync(new MemoryStream(bytes), "menu.xlsx");
+        Assert.True(staged.IsSuccess);
+        var sessionId = staged.Value!.Session.Id;
+
+        // Inject the mid-confirm failure: the second row is re-pointed at a
+        // product that does not exist, as an explicit UpdateMatched — the
+        // first row applies cleanly, the second fails partway through.
+        var ghost = _db.ImportRows.Single(
+            r => r.SessionId == sessionId && r.ProductName == "Ghost Dish");
+        ghost.MatchedProductId = Guid.NewGuid();
+        ghost.Resolution = CatalogImportRowResolution.UpdateMatched;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        var failed = await service.ConfirmImportAsync(sessionId, new ConfirmCatalogImportRequest());
+        Assert.False(failed.IsSuccess);
+        Assert.Equal("catalog.import_confirm_failed", failed.Failure!.Code);
+
+        // NOTHING was applied — not even the clean first row — and the
+        // session is still Staged, its claim rolled back with the rest.
+        Assert.Equal(0, (await service.ListProductsAsync(1, 20, null)).TotalCount);
+        var session = await service.GetImportSessionAsync(sessionId);
+        Assert.Equal(CatalogImportStatus.Staged, session.Value!.Session.Status);
+
+        // Retryable through the merchant's own path: fix the row in review
+        // (make it a new product) and confirm again — now everything applies.
+        var ghostRow = session.Value.Rows.Single(r => r.ProductName == "Ghost Dish");
+        var fixedRow = await service.UpdateImportRowAsync(sessionId, ghostRow.Id,
+            new UpdateCatalogImportRowRequest(null, "Ghost Dish", null, null, 150m,
+                CatalogImportRowResolution.AddNew, false));
+        Assert.True(fixedRow.IsSuccess);
+        var confirmed = await service.ConfirmImportAsync(sessionId, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(2, confirmed.Value!.Applied);
+        Assert.Equal(2, (await service.ListProductsAsync(1, 20, null)).TotalCount);
+    }
+
+    [Fact]
+    public async Task A_session_claimed_by_another_confirm_answers_in_progress_and_applies_nothing()
+    {
+        // F-3 (D-078): the confirm claim is atomic. A session another confirm
+        // has claimed (its ConfirmationKey is set, its transaction not yet
+        // committed) cannot be applied by this confirm — exactly one confirm
+        // ever applies a session. (Sequential proxy for the concurrent race,
+        // per the harness's limits: two live transactions cannot interleave
+        // on one in-memory connection, so the claim state is set directly.)
+        SetupTenant();
+        var service = Service();
+        var staged = await service.StageImportAsync(new MemoryStream(HeaderWorkbook()), "menu.xlsx");
+        Assert.True(staged.IsSuccess);
+        var sessionId = staged.Value!.Session.Id;
+
+        var sessionRow = _db.ImportSessions.Single(x => x.Id == sessionId);
+        sessionRow.ConfirmationKey = Guid.NewGuid();
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        var confirm = await service.ConfirmImportAsync(sessionId, new ConfirmCatalogImportRequest());
+        Assert.False(confirm.IsSuccess);
+        Assert.Equal("catalog.import_confirm_in_progress", confirm.Failure!.Code);
+        Assert.Equal(0, (await service.ListProductsAsync(1, 20, null)).TotalCount);
+
+        // The other claim is untouched (not stolen, not cleared) and the
+        // session is still staged: a further confirm attempt answers the
+        // same way.
+        var after = await service.GetImportSessionAsync(sessionId);
+        Assert.Equal(CatalogImportStatus.Staged, after.Value!.Session.Status);
+        var again = await service.ConfirmImportAsync(sessionId, new ConfirmCatalogImportRequest());
+        Assert.False(again.IsSuccess);
+        Assert.Equal("catalog.import_confirm_in_progress", again.Failure!.Code);
+    }
+
+    [Fact]
     public async Task Export_round_trips_through_staging_and_csv_escapes_formula_cells()
     {
         SetupTenant();

@@ -1,10 +1,17 @@
 namespace CoreKit.Identity.Outbox;
 
+/// <summary>
+/// Identity outbox tuning. Sizing rule (D-074): the whole claimed batch must fit
+/// inside one lease — BatchSize × DeliveryTimeout (default 5 × 30 s = 2.5 min)
+/// must be shorter than LeaseDuration (default 5 min). The invariant is enforced
+/// by startup validation in AddIdentityOutbox, so configuration alone cannot
+/// reintroduce a mid-batch lease expiry.
+/// </summary>
 public sealed class IdentityOutboxOptions
 {
-    public int BatchSize { get; set; } = 20;
+    public int BatchSize { get; set; } = 5;
 
-    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
 
     public TimeSpan DeliveryTimeout { get; set; } = TimeSpan.FromSeconds(30);
 

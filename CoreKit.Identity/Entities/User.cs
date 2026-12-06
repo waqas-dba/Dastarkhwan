@@ -51,8 +51,12 @@ public sealed class User
     /// change, an administrator password reset and an account deactivation; read together with
     /// the password hash at login and with the user row at refresh and session issuance, so a
     /// stale credential cannot create a session. Not incremented for password rehashing or email
-    /// confirmation. Access-token (JWT) validation of this version is a separate, not yet
-    /// implemented task: existing access tokens stay valid until expiry.
+    /// confirmation. Access tokens carry this version as the `secver` claim, and it is
+    /// validated on every request (D-03): a token whose `secver` no longer matches the
+    /// current version, or whose user is inactive, is rejected. The current
+    /// (SecurityVersion, IsActive) pair is cached for SecurityVersionCacheSeconds
+    /// (30 seconds by default), so a bump invalidates outstanding access tokens within
+    /// that TTL rather than at expiry.
     /// </summary>
     public int SecurityVersion { get; set; }
     /// <summary>AES-GCM encrypted TOTP seed for platform-only login; the plaintext seed is never persisted.</summary>

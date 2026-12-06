@@ -124,11 +124,29 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     }
 
     [Fact]
-    public async Task ChildInsert_WithNonexistentParent_IsAForeignKeyViolation_NotAnRlsOne()
+    public async Task ChildInsert_WithNonexistentParent_IsAnRlsDenial_AndTheUnchainedFkStillSurfaces()
     {
         if (!Available) return;
 
-        var ex = await Assert.ThrowsAsync<PostgresException>(() => AsAppAsync(async (c, t) =>
+        // The original form of this fact (audit scenario 13) expected a nonexistent
+        // parent to surface as 23503 (foreign_key_violation). CI #196 proved that
+        // premise unimplementable for the CHAINED leg, and the corrected semantics are
+        // pinned here instead (D-087):
+        //
+        // PostgreSQL evaluates an INSERT's WITH CHECK as the new tuple is checked
+        // against the policy — before the AFTER ROW referential-integrity trigger
+        // that would raise the FK violation. CAT_MenuItems' policy is template (c):
+        // WITH CHECK is EXISTS over the parent CAT_Menus row, additionally requiring
+        // the parent's TenantId to match the session tenant. A parent that does not
+        // exist makes EXISTS false in exactly the same way as a parent owned by
+        // another tenant (compare ChildInsert_WithAnotherTenantsParent_IsRejected),
+        // so the two cases are indistinguishable BY DESIGN — the policy is an
+        // oracle-free existence boundary (D-079 classification) — and the denial is
+        // 42501. The MenuId FK is unreachable whenever the policy denies, so 23503
+        // can never surface on the chained leg; no scope rescues it either, because
+        // the scope flags only relax the tenant predicate INSIDE the EXISTS — they
+        // do not conjure the missing parent row.
+        var chained = await Assert.ThrowsAsync<PostgresException>(() => AsAppAsync(async (c, t) =>
         {
             await ExecAsync(c, t, $"""
                 INSERT INTO catalog."CAT_MenuItems" ("Id","MenuId","ProductId","Price","IsAvailable","DisplayOrder","DineIn","Takeaway","Delivery","WhatsAppOrdering","CreatedAtUtc","ConcurrencyStamp")
@@ -137,6 +155,25 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
             return 0;
         }, tenant: SeedData.TenantA));
 
-        Assert.Equal("23503", ex.SqlState);
+        Assert.Equal("42501", chained.SqlState);
+
+        // The FK-vs-RLS distinction IS decidable on the leg the policy does not chain
+        // through: ProductId is deliberately outside CAT_MenuItems' tenant chain
+        // (decided semantics — see
+        // ChildInsert_WithOwnParent_AndAnotherTenantsProduct_IsBoundByTheMenuChain).
+        // Under tenant A's own menu the policy ADMITS the row, and only then does the
+        // referential-integrity trigger run — so a nonexistent product surfaces as a
+        // genuine 23503, proving foreign keys are alive and unmasked wherever RLS
+        // admits the row. That is the property scenario 13 actually exists to prove.
+        var unchained = await Assert.ThrowsAsync<PostgresException>(() => AsAppAsync(async (c, t) =>
+        {
+            await ExecAsync(c, t, $"""
+                INSERT INTO catalog."CAT_MenuItems" ("Id","MenuId","ProductId","Price","IsAvailable","DisplayOrder","DineIn","Takeaway","Delivery","WhatsAppOrdering","CreatedAtUtc","ConcurrencyStamp")
+                VALUES (gen_random_uuid(), '{SeedData.MenuA}', gen_random_uuid(), 100, true, 0, true, true, false, false, now(), gen_random_uuid())
+                """);
+            return 0;
+        }, tenant: SeedData.TenantA));
+
+        Assert.Equal("23503", unchained.SqlState);
     }
 }

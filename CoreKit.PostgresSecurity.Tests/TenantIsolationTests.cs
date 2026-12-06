@@ -144,14 +144,34 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             await cmd.ExecuteNonQueryAsync();
         }
 
-        // An unqualified DELETE as tenant A must be bounded by the policy to A's rows.
-        var deleted = await AsAppAsync((c, t) => ExecAsync(c, t,
-            """DELETE FROM catalog."CAT_Products" """), tenant: SeedData.TenantA);
-        Assert.Equal(2, deleted); // the seeded product A + the throwaway
+        // FK reality of the seeded graph (D-087): the seeded CAT_MenuItems row
+        // references product A through FK_CAT_MenuItems_CAT_Products_ProductId,
+        // whose delete action is RESTRICT, so an unqualified product DELETE is
+        // blocked by the foreign key (CI #196: 23001) before it can demonstrate
+        // anything about RLS. The fact therefore walks the graph children-first,
+        // in the reverse of the seed's dependency order — every DELETE still
+        // unqualified and policy-bounded to tenant A:
+        //   CAT_MenuItems (RESTRICT child of CAT_Products; its own child
+        //     CAT_BranchItemOverrides cascades from it, and the remaining
+        //     CAT_Products children — CAT_ModifierGroups, CAT_ProductVariants —
+        //     are CASCADE, so no other seeded row can block the product delete).
+        var (itemsDeleted, productsDeleted) = await AsAppAsync(async (c, t) =>
+        {
+            var items = await ExecAsync(c, t, """DELETE FROM catalog."CAT_MenuItems" """);
+            var products = await ExecAsync(c, t, """DELETE FROM catalog."CAT_Products" """);
+            return (items, products);
+        }, tenant: SeedData.TenantA);
+        Assert.Equal(1, itemsDeleted); // tenant A's seeded menu item only
+        Assert.Equal(2, productsDeleted); // the seeded product A + the throwaway
 
         await using var verify = await Db.OpenOwnerAsync();
         await using var check = new NpgsqlCommand(
             """SELECT count(*) FROM catalog."CAT_Products" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", verify);
         Assert.Equal(1L, (long)(await check.ExecuteScalarAsync())!);
+
+        // Tenant B's menu item likewise survived A's policy-bounded child delete.
+        await using var checkItems = new NpgsqlCommand(
+            $"""SELECT count(*) FROM catalog."CAT_MenuItems" WHERE "Id" = '{SeedData.MenuItemB}'""", verify);
+        Assert.Equal(1L, (long)(await checkItems.ExecuteScalarAsync())!);
     }
 }

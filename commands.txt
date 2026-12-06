@@ -1,6 +1,6 @@
 # CoreKit — Development, EF Core, Database, and Git Commands
 
-Reference for the approved/standardized development workflow (see `ai-tasks.md`, `CLAUDE.md`, `AGENTS.md`, and accepted `decisions.md` D-017/D-007/D-008). Use placeholders for all secrets. Never print, log, commit, or report passwords, connection strings, tokens, or other credentials.
+Reference for the approved/standardized development workflow (see `ai-tasks.md`, `ENGINEERING-GUIDELINES.md`, `AGENTS.md`, and accepted `decisions.md` D-017/D-007/D-008). Use placeholders for all secrets. Never print, log, commit, or report passwords, connection strings, tokens, or other credentials.
 
 ## 0. Scope, safety, and automation boundaries
 

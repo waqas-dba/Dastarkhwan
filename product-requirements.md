@@ -1,6 +1,6 @@
 # Dastarkhwan Product Requirements
 
-Authoritative product requirements baseline. See CLAUDE.md, roadmap.md, current-state.md, decisions.md, architecture.md.
+Authoritative product requirements baseline. See ENGINEERING-GUIDELINES.md, roadmap.md, current-state.md, decisions.md, architecture.md.
 
 ## 1. Product definition
 
@@ -88,6 +88,6 @@ Modular monolith first; .NET 10; EF Core 10; PostgreSQL; React/TS/Vite/Tailwind/
 Phase 1 SaaS foundation; 2 Business/menu; 3 Public storefront/domain; 4 Cart/central ordering; 5 Takeaway/delivery; 6 Dine-in/service; 7 Billing/payments; 8 Staff/customers/reports; 9 Later capabilities; 10 Automation/expansion. Proposed sequence; inspect dependencies before changing status.
 
 ## 20. Decision conflicts
-- Dine-in: CLAUDE.md excludes dine-in; new baseline includes dine-in. Existing accepted decision must be preserved unless Project Owner approves amendment; record proposed decision pending.
+- Dine-in: ENGINEERING-GUIDELINES.md excludes dine-in; new baseline includes dine-in. Existing accepted decision must be preserved unless Project Owner approves amendment; record proposed decision pending.
 - Parcel: restaurant/food operations primary; parcel pickup/delivery separate future workflow reusing SaaS foundation; do not distort initial architecture.
 - Other conflicts (verticals, backend-first, frontend timing, custom domains, entitlements, module ownership, DB architecture, shared contracts, outbox, WhatsApp, payment providers, security/MFA, multi-branch) classify as accepted/consistent, doc inconsistency, new proposed requirement, pending decision, or requires architecture assessment. Do not silently overwrite accepted decisions.

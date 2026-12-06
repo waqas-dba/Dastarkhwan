@@ -36,7 +36,7 @@
     <File Path="decisions.md" />
   </Folder>
   <Folder Name="/Solution Items/">
-    <File Path="CLAUDE.md" />
+    <File Path="ENGINEERING-GUIDELINES.md" />
     <File Path="roadmap.md" />
   </Folder>
   <Folder Name="/Tests/">

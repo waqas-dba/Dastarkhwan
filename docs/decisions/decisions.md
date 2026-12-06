@@ -1,5 +1,7 @@
 # Architecture and Product Decisions
 
+> Historical snapshot retained for its decision context. The authoritative decision log is the repository-root [decisions.md](../../decisions.md), which includes later decisions and supersessions. Do not use this snapshot as the current decision state.
+
 Use this log for decisions affecting product behavior, security, data, compatibility, or module boundaries. Never silently turn an assumption into an accepted decision. An accepted decision is not proof that code has implemented it.
 
 **Statuses:** Proposed, Accepted, Rejected, Superseded. Dates below record the decision context available in the project conversation; retain/update them only if confirmed by the repository owner.

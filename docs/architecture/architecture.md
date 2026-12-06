@@ -1,5 +1,7 @@
 # Architecture — Dastarkhwan / CoreKit
 
+> Historical snapshot retained for its design notes. The current architecture and implementation status are maintained in the repository-root [architecture.md](../../architecture.md) and [current-state.md](../../current-state.md). Do not use this snapshot to infer current module ownership or implementation status.
+
 ## 1. Direction
 Use a modular monolith initially. Split deployment only when measured performance, reliability, team ownership, or deployment needs justify it. Initial product scope is food-item delivery and parcel pickup/delivery in Pakistan. Backend development is the first priority; frontend work follows stable backend contracts.
 

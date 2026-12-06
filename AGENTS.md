@@ -23,7 +23,7 @@ Full responsibilities and coordination rules are defined in `ai-tasks.md`.
 
 ## 2. Read first
 
-1. `CLAUDE.md` — engineering instructions, architecture constraints, security rules, and prohibitions.
+1. `ENGINEERING-GUIDELINES.md` — engineering instructions, architecture constraints, security rules, and prohibitions.
 2. `ai-tasks.md` — roles, handovers, task templates, review process, the mandatory nine-part task briefing and owner actions (§13), the mandatory documentation, code-comment and explainability standard (§14), and Git guidance.
 3. `current-state.md` — implementation status and supporting evidence.
 4. `roadmap.md` — milestone order and acceptance criteria.
@@ -64,7 +64,7 @@ Preserve the approved modular monolith architecture and module ownership/contrac
 
 ## 6. OpenCode and Kilo (implementation agents)
 
-When assigned as implementation owner, verify baseline/working-tree state, follow approved scope, perform authorized implementation/validation/EF Core dev-DB steps as applicable, and deliver exact diffs with a complete factual report per `ai-tasks.md` and `CLAUDE.md`. Stop on mismatch, unexpected/unrelated changes, or protected operations requiring separate approval.
+When assigned as implementation owner, verify baseline/working-tree state, follow approved scope, perform authorized implementation/validation/EF Core dev-DB steps as applicable, and deliver exact diffs with a complete factual report per `ai-tasks.md` and `ENGINEERING-GUIDELINES.md`. Stop on mismatch, unexpected/unrelated changes, or protected operations requiring separate approval.
 
 ## 7. ChatGPT Account 2
 
@@ -74,4 +74,4 @@ Performs independent read-only review against the same baseline and acceptance c
 
 Use only approved project statuses (Completed verified, Reported complete not independently verified, In progress, Pending, Under review, Blocked). Agent reports do not constitute final acceptance; the Project Owner makes the final decision.
 
-For full procedures, consult `ai-tasks.md` and `CLAUDE.md`.
+For full procedures, consult `ai-tasks.md` and `ENGINEERING-GUIDELINES.md`.

@@ -1,6 +1,6 @@
 # Dastarkhwan.Web — multi-stage build (.NET 10).
 # Build from the repository root:  docker build -t dastarkhwan-web .
-# Runtime configuration is injected by environment variables only (see docs/DEPLOYMENT.md);
+# Runtime configuration is injected by environment variables only (see docs/deployment/DEPLOYMENT.md);
 # no secret is baked into this image.
 
 # ---- Build stage ----

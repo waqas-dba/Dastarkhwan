@@ -21,7 +21,7 @@ The user is the final authority. AI agents coordinate and recommend; they do not
 
 Use the following repository documents:
 
-- `CLAUDE.md` — engineering rules and restrictions.
+- `ENGINEERING-GUIDELINES.md` — engineering rules and restrictions.
 - `AGENTS.md` — short entry point for all agents.
 - `roadmap.md` — milestones and priorities.
 - `current-state.md` — implementation status and evidence.
@@ -195,7 +195,7 @@ Before using this template, complete the mandatory briefing standard in §13, in
 - Disallowed Git/DB operations (see safeguards).
 
 ## Constraints
-- Follow CLAUDE.md, ai-tasks.md, and accepted decisions (including D-017/D-007/D-008 automation boundaries).
+- Follow ENGINEERING-GUIDELINES.md, ai-tasks.md, and accepted decisions (including D-017/D-007/D-008 automation boundaries).
 - Inspect existing implementation before changing it. Keep smallest compatible change.
 - Stop on baseline mismatch, unexpected/unrelated changes, or uncertain/destructive DB target.
 - Never expose secrets; report exact commands/results/failures/skips and non-secret migration/DB metadata.
@@ -216,7 +216,7 @@ Before using this template, complete the mandatory briefing standard in §13, in
 
 ```markdown
 Review this focused implementation against the approved task,
-CLAUDE.md, architecture.md, and accepted decisions.
+ENGINEERING-GUIDELINES.md, architecture.md, and accepted decisions.
 
 Baseline commit: [hash]
 

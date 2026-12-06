@@ -1,4 +1,4 @@
-# Dastarkhwan — single-host deployment stack (see docs/DEPLOYMENT.md).
+# Dastarkhwan — single-host deployment stack (see docs/deployment/DEPLOYMENT.md).
 #
 # Secrets are NEVER written in this file. Provide them through the shell environment
 # or an uncommitted .env file next to this file (docker compose reads .env automatically;
@@ -20,7 +20,7 @@ services:
     environment:
       POSTGRES_DB: dastarkhwan_db
       POSTGRES_USER: dastarkhwan
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/DEPLOYMENT.md}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/deployment/DEPLOYMENT.md}
     volumes:
       - db-data:/var/lib/postgresql/data
     healthcheck:
@@ -48,13 +48,13 @@ services:
       # Post-activation (RLS gate D-033): connects as runtime role 'dastarkhwan_app'.
       # The compose file uses POSTGRES_PASSWORD (owner) by default; at activation,
       # the operator switches ConnectionStrings__Default to use POSTGRES_APP_PASSWORD.
-      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/DEPLOYMENT.md}"
-      Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docs/DEPLOYMENT.md}
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/deployment/DEPLOYMENT.md}"
+      Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docs/deployment/DEPLOYMENT.md}
       # Required outside Development (Program.cs refuses to start without it, IDN-01):
       # platform MFA secrets must not fall back to a key derived from the JWT key.
-      Identity__PlatformTotp__EncryptionKey: ${TOTP_ENCRYPTION_KEY:?Set TOTP_ENCRYPTION_KEY - see docs/DEPLOYMENT.md}
+      Identity__PlatformTotp__EncryptionKey: ${TOTP_ENCRYPTION_KEY:?Set TOTP_ENCRYPTION_KEY - see docs/deployment/DEPLOYMENT.md}
       # Platform administration answers only on this host; empty means disabled (fail-closed, D-024).
-      Platform__Host: ${PLATFORM_HOST:?Set PLATFORM_HOST - see docs/DEPLOYMENT.md}
+      Platform__Host: ${PLATFORM_HOST:?Set PLATFORM_HOST - see docs/deployment/DEPLOYMENT.md}
       # First browser origin allowed by CORS; add more as Cors__AllowedOrigins__1, __2, …
       Cors__AllowedOrigins__0: ${CORS_ORIGIN:-https://app.example.com}
     healthcheck:
@@ -68,7 +68,7 @@ volumes:
   db-data:
 
 networks:
-  # A fixed network name lets the one-off migration container in docs/DEPLOYMENT.md
+  # A fixed network name lets the one-off migration container in docs/deployment/DEPLOYMENT.md
   # join the stack deterministically (docker run --network dastarkhwan-net …).
   default:
     name: dastarkhwan-net

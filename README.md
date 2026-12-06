@@ -30,7 +30,7 @@ Dastarkhwan follows a **modular monolith** architecture (decision D-001) with si
 - Docker (optional, for containerized deployment)
 
 ### Development Setup
-See [docs/development/DEVELOPMENT_SETUP.md](docs/development/DEVELOPMENT_SETUP.md) for detailed instructions.
+See [DEVELOPMENT_SETUP.md](DEVELOPMENT_SETUP.md) for detailed instructions.
 
 ```bash
 # Clone and navigate
@@ -61,33 +61,29 @@ See [docs/deployment/DEPLOYMENT.md](docs/deployment/DEPLOYMENT.md) for productio
 
 ```bash
 # Configure environment
-cp docker-compose.env.example docker-compose.env
-# Edit docker-compose.env with your secrets
+cp docker-compose.env.example .env
+# Edit .env with your secrets
 
 # Deploy
-docker-compose up -d
+docker compose up -d
 ```
 
 ## Documentation
 
-All documentation is organized under [`docs/`](docs/):
+Project guidance is kept at the repository root; supporting architecture and operational guides are under [`docs/`](docs/):
 
 | Category | Contents |
 |----------|----------|
-| [Architecture](docs/architecture/) | System architecture, module boundaries, workflows |
-| [Development](docs/development/) | Local setup, environment configuration, debugging |
-| [Deployment](docs/deployment/) | Production deployment, Docker, CI/CD, runbooks |
-| [Database](docs/database/) | RLS implementation plan, migrations, SQL scripts |
-| [Security](docs/security/) | Authentication, authorization, platform admin |
-| [API](docs/api/) | API contracts, endpoints, integration guides |
-| [Testing](docs/testing/) | Test strategies, E2E scenarios, quality gates |
-| [Operations](docs/operations/) | Monitoring, backup/restore, troubleshooting |
-| [Project](docs/project/) | Roadmap, current state, product requirements, decisions |
-| [Decisions](docs/decisions/) | Architecture decision records (D-XXX) |
+| [Architecture](architecture.md) | Target architecture and module boundaries |
+| [Development setup](DEVELOPMENT_SETUP.md) | Local development instructions |
+| [Deployment](docs/deployment/DEPLOYMENT.md) | Docker deployment and operational runbook |
+| [Database RLS gate](docs/database/RLS-IMPLEMENTATION-PLAN.md) | Database role and row-level security readiness |
+| [Technical guides](docs/) | Additional architecture and database documentation |
+| [Project guidance](AGENTS.md) | Engineering instructions, roadmap, current state, requirements and decisions |
 
 ## Project Status
 
-See [docs/project/current-state.md](docs/project/current-state.md) for implementation status and supporting evidence.
+See [current-state.md](current-state.md) for implementation status and supporting evidence.
 
 ## License
 

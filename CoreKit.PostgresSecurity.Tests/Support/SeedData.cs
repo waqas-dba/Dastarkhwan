@@ -91,6 +91,14 @@ public static class SeedData
         INSERT INTO catalog."CAT_BranchItemOverrides" ("Id","MenuItemId","BranchId","Price","IsAvailable","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{OverrideA}','{MenuItemA}','{BranchA}',450,true,{Now},'{Stamp}');
 
+        -- SUB_Features is the catalogue root for the whole Subscription FK graph:
+        -- SUB_PlanEntitlements."FeatureKey" and SUB_Overrides."FeatureKey" both reference
+        -- it, and no migration seeds it (features are created by the platform through the
+        -- CreateFeature API), so the fixture must create the row its override below
+        -- references -- 'store.max_branches', the Numeric branch limit (unlimited plans
+        -- are a designed case for this key, hence "UnlimitedAllowed").
+        INSERT INTO subscription."SUB_Features" ("Key","Name","Type","Unit","Active","PubliclyDisplayed","UnlimitedAllowed","CreatedAtUtc") VALUES
+          ('store.max_branches','Maximum branches','Numeric','branches',true,true,true,{Now});
         INSERT INTO subscription."SUB_Plans" ("Id","Code","Name","Category","Status","Visibility","DisplayOrder","Recommended","CreatedAtUtc") VALUES
           ('{Plan}','standard','Standard','Core','Active','Public',0,true,{Now});
         INSERT INTO subscription."SUB_PlanVersions" ("Id","PlanId","VersionNumber","Name","Status","MonthlyPrice","AnnualPrice","Currency","GracePeriodDays","TrialDays","CreatedAtUtc","ConcurrencyStamp") VALUES

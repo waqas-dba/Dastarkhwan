@@ -21,6 +21,8 @@
     <Project Path="CoreKit.Subscription/CoreKit.Subscription.csproj" />
     <Project Path="CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj" />
     <Project Path="CoreKit.Store/CoreKit.Store.csproj" />
+    <Project Path="CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj" />
+    <Project Path="CoreKit.Catalog/CoreKit.Catalog.csproj" />
   </Folder>
   <Folder Name="/Dastarkhwan/">
     <Project Path="Dastarkhwan.Integration/Dastarkhwan.Integration.csproj" />
@@ -44,6 +46,7 @@
     <Project Path="CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj" />
     <Project Path="CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj" />
     <Project Path="CoreKit.Store.Tests/CoreKit.Store.Tests.csproj" />
+    <Project Path="CoreKit.Catalog.Tests/CoreKit.Catalog.Tests.csproj" />
     <Project Path="Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj" />
     <Project Path="Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj" />
   </Folder>

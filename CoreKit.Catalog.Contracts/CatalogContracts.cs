@@ -1,0 +1,588 @@
+namespace CoreKit.Catalog.Contracts;
+
+/// <summary>
+/// The working-copy lifecycle of a menu (D-076 decision 5): a menu is edited as a
+/// Draft and may be Archived (retired; serves nothing, accepts no edits). "Published"
+/// is deliberately NOT a state of this enum — publication is the presence of a
+/// published snapshot the menu points at (see <see cref="CatalogMenuDto.IsPublished"/>),
+/// so a menu can be simultaneously published AND have newer unpublished draft edits,
+/// which is the normal state of a live restaurant menu.
+/// </summary>
+public enum CatalogMenuStatus { Draft, Archived }
+
+/// <summary>
+/// One ordering channel, mirroring Store's fixed channel set (BranchChannel in
+/// Store.Contracts carries the same four values in the same order). Catalog.Contracts
+/// references no other Contracts project (the module boundary matrix), so the set is
+/// declared here for Catalog's own contracts — item channel applicability and the
+/// order-validation channel. A new channel is a spec change in both modules, never
+/// a configuration entry.
+/// </summary>
+public enum CatalogChannel
+{
+    DineIn = 0,
+    Takeaway = 1,
+    WhatsAppOrdering = 2,
+    Delivery = 3
+}
+
+/// <summary>
+/// A reusable food or drink definition (spec §7.1): identity is independent of any
+/// menu placement — the same product appears on many menus and in many sections
+/// without duplication. English name is required; the Urdu name and both descriptions
+/// are optional Unicode. ImageUrl is a URL reference only (D-076 decision 8: the
+/// platform has no file storage; uploads are deferred, as with Store's logo/cover).
+/// BasePrice is the LAST price fallback (D-076 decision 3): a product may carry no
+/// base price when every placement prices it. There is no SKU, no barcode and no
+/// internal reference — none is mandatory in a food-service catalog.
+/// </summary>
+public sealed record CatalogProductDto(Guid Id, Guid TenantId, Guid StoreId, string Name, string? NameUrdu,
+    string? Description, string? DescriptionUrdu, string? ImageUrl, decimal? BasePrice, string Currency,
+    bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates a product in the tenant's store. Currency defaults to PKR (the
+/// platform's one supported currency today, the Store STR-FR-032 set).</summary>
+public sealed record CreateCatalogProductRequest(string Name, string? NameUrdu = null, string? Description = null,
+    string? DescriptionUrdu = null, string? ImageUrl = null, decimal? BasePrice = null, string? Currency = null);
+
+/// <summary>Full profile replace (PUT semantics). The active flag is NOT in this
+/// record: it flips only through the dedicated activate/deactivate operations
+/// (the Store STR-SEC-008 discipline).</summary>
+public sealed record UpdateCatalogProductRequest(string Name, string? NameUrdu, string? Description,
+    string? DescriptionUrdu, string? ImageUrl, decimal? BasePrice, string? Currency);
+
+/// <summary>
+/// A menu: a collection of items offered to customers (spec §7.3). IsPublished /
+/// PublishedVersion / PublishedAtUtc describe the published snapshot the menu
+/// currently points at (D-076 decision 5); HasUnpublishedChanges is true when the
+/// draft has been edited since that snapshot was taken. IsDefault marks the store's
+/// lazily-initialized default draft menu (decision 6). (Publishing lands in
+/// Phase 5 of the Catalog build; until then no menu has a snapshot and the
+/// publication fields read as never-published.)
+/// </summary>
+public sealed record CatalogMenuDto(Guid Id, Guid TenantId, Guid StoreId, string Name, string? NameUrdu,
+    string? Description, int DisplayOrder, bool IsDefault, CatalogMenuStatus Status,
+    bool IsPublished, int PublishedVersion, DateTime? PublishedAtUtc, bool HasUnpublishedChanges,
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates an additional menu. The merchant never needs this during
+/// onboarding — the default menu already exists by the time any Catalog call
+/// returns (lazy initialization, D-076 decision 6).</summary>
+public sealed record CreateCatalogMenuRequest(string Name, string? NameUrdu = null, string? Description = null,
+    int DisplayOrder = 0);
+
+/// <summary>Full replace of a menu's editable fields. Status, the default flag and
+/// the published pointer are NOT in this record — they change only through their
+/// dedicated operations.</summary>
+public sealed record UpdateCatalogMenuRequest(string Name, string? NameUrdu, string? Description, int DisplayOrder);
+
+/// <summary>
+/// One section of a menu (D-076 decision 1): the menu's own organization — "Burgers",
+/// "Breakfast", "Drinks" — a name, an optional Urdu name, a display order and an
+/// active flag, and nothing more. There is no separate product-classification
+/// Category system; a product is organized by its section placement on each menu.
+/// This is NOT Store's BranchSection (a physical seating label): the two concepts
+/// share no data. Deactivating a section excludes it (and its items) from the next
+/// published snapshot; sections are never hard-deleted.
+/// </summary>
+public sealed record CatalogMenuSectionDto(Guid Id, Guid MenuId, string Name, string? NameUrdu,
+    int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates a section on a menu. The name must be free within the menu,
+/// among all its sections, active or not.</summary>
+public sealed record CreateCatalogMenuSectionRequest(string Name, string? NameUrdu = null, int DisplayOrder = 0);
+
+/// <summary>Full replace of a section's editable fields; the active flag flips only
+/// through the dedicated operations.</summary>
+public sealed record UpdateCatalogMenuSectionRequest(string Name, string? NameUrdu, int DisplayOrder);
+
+/// <summary>
+/// The placement of a product on a menu (spec §7.4): the product reference, the
+/// optional section, display order, the placement's own optional price and
+/// descriptions, its availability flag and its channel applicability. Placement
+/// data never overwrites the shared product identity. ResolvedPrice is the price
+/// decision 3 resolves for the placement WITHOUT a branch context (item price,
+/// else product base price); null means the item is not orderable until priced
+/// (or given a branch override). ProductName/ProductNameUrdu/ProductIsActive echo
+/// the product so a menu read is one round trip for the Menu Builder and the
+/// preview.
+/// </summary>
+public sealed record CatalogMenuItemDto(Guid Id, Guid MenuId, Guid? SectionId, Guid ProductId,
+    string ProductName, string? ProductNameUrdu, bool ProductIsActive,
+    int DisplayOrder, decimal? Price, decimal? ResolvedPrice, string Currency,
+    string? Description, string? DescriptionUrdu, bool IsAvailable,
+    bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Places a product on a menu. The product must belong to the caller's
+/// store; the section, when supplied, must belong to the same menu — a foreign id
+/// answers exactly like a missing one (catalog.not_found). The same product may
+/// appear in several sections of one menu, but never twice in the same section.</summary>
+public sealed record CreateCatalogMenuItemRequest(Guid ProductId, Guid? SectionId = null, decimal? Price = null,
+    string? Description = null, string? DescriptionUrdu = null, int DisplayOrder = 0, bool IsAvailable = true,
+    bool DineIn = true, bool Takeaway = true, bool WhatsAppOrdering = true, bool Delivery = true);
+
+/// <summary>Full replace of a placement's editable fields. The product is NOT in
+/// this record: changing which product a placement sells is remove + add, so a
+/// placement's product identity can never be silently repointed.</summary>
+public sealed record UpdateCatalogMenuItemRequest(Guid? SectionId, decimal? Price, string? Description,
+    string? DescriptionUrdu, int DisplayOrder, bool IsAvailable,
+    bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery);
+
+/// <summary>
+/// A menu with its full draft content: the sections, the items (with resolved
+/// prices) and the branch assignment (Phase 4). This read IS the merchant preview
+/// of the draft (spec §9): what the Menu Builder edits and what a publish would
+/// snapshot, before any publication happens.
+/// </summary>
+public sealed record CatalogMenuDetailDto(CatalogMenuDto Menu, IReadOnlyList<CatalogMenuSectionDto> Sections,
+    IReadOnlyList<CatalogMenuItemDto> Items, IReadOnlyList<Guid> BranchIds);
+
+public sealed record CatalogAuditDto(Guid Id, Guid TenantId, string Operation, string EntityType,
+    string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
+
+public sealed record CatalogPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
+
+public sealed record CatalogFailure(string Code, string Message, int HttpStatus);
+
+public sealed class CatalogResult<T>
+{
+    private CatalogResult(T? value, CatalogFailure? failure) { Value = value; Failure = failure; }
+    public bool IsSuccess => Failure is null;
+    public T? Value { get; }
+    public CatalogFailure? Failure { get; }
+    public static CatalogResult<T> Success(T value) => new(value, null);
+    public static CatalogResult<T> Fail(string code, string message, int httpStatus = 400)
+        => new(default, new CatalogFailure(code, message, httpStatus));
+}
+
+/// <summary>
+/// Tenant-facing Catalog operations (spec §12). Tenant identity is derived from
+/// trusted context, never from the request: every method acts on the catalog of
+/// the caller's own store — the exactly-one store the tenant owns (D-048). Every
+/// operation first ensures the store's default draft menu exists (lazy
+/// initialization, D-076 decision 6) where a menu surface is involved.
+/// </summary>
+public interface ICatalogService
+{
+    // Products -------------------------------------------------------------
+
+    Task<CatalogResult<CatalogProductDto>> CreateProductAsync(CreateCatalogProductRequest request, CancellationToken ct = default);
+    Task<CatalogPage<CatalogProductDto>> ListProductsAsync(int page, int pageSize, string? search, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductDto>> GetProductAsync(Guid productId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductDto>> UpdateProductAsync(Guid productId, UpdateCatalogProductRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductDto>> DeactivateProductAsync(Guid productId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductDto>> ActivateProductAsync(Guid productId, CancellationToken ct = default);
+
+    // Menus ----------------------------------------------------------------
+
+    /// <summary>The store's default draft menu, created lazily and idempotently on
+    /// first use (D-076 decision 6): the merchant never performs a Create-Menu step
+    /// during onboarding.</summary>
+    Task<CatalogResult<CatalogMenuDto>> GetDefaultMenuAsync(CancellationToken ct = default);
+    Task<CatalogPage<CatalogMenuDto>> ListMenusAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuDto>> CreateMenuAsync(CreateCatalogMenuRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuDetailDto>> GetMenuAsync(Guid menuId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuDto>> UpdateMenuAsync(Guid menuId, UpdateCatalogMenuRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuDto>> ArchiveMenuAsync(Guid menuId, CancellationToken ct = default);
+
+    /// <summary>Publishes the menu's draft (CAT-12): validates the composed menu,
+    /// then ATOMICALLY writes the immutable snapshot and flips the menu's
+    /// published pointer. No auto-publish ever happens on edit — this explicit
+    /// operation is the only way draft content reaches customers.</summary>
+    Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(Guid menuId, CancellationToken ct = default);
+
+    // Sections -------------------------------------------------------------
+
+    Task<CatalogResult<CatalogMenuSectionDto>> CreateSectionAsync(Guid menuId, CreateCatalogMenuSectionRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuSectionDto>> UpdateSectionAsync(Guid menuId, Guid sectionId, UpdateCatalogMenuSectionRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuSectionDto>> DeactivateSectionAsync(Guid menuId, Guid sectionId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuSectionDto>> ActivateSectionAsync(Guid menuId, Guid sectionId, CancellationToken ct = default);
+
+    // Menu items -----------------------------------------------------------
+
+    Task<CatalogResult<CatalogMenuItemDto>> AddMenuItemAsync(Guid menuId, CreateCatalogMenuItemRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuItemDto>> UpdateMenuItemAsync(Guid menuId, Guid itemId, UpdateCatalogMenuItemRequest request, CancellationToken ct = default);
+    Task<CatalogResult<bool>> RemoveMenuItemAsync(Guid menuId, Guid itemId, CancellationToken ct = default);
+
+    // Variants (Phase 3) -----------------------------------------------------
+
+    Task<CatalogResult<CatalogProductDetailDto>> GetProductDetailAsync(Guid productId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductVariantDto>> CreateVariantAsync(Guid productId, CreateCatalogVariantRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductVariantDto>> UpdateVariantAsync(Guid productId, Guid variantId, UpdateCatalogVariantRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductVariantDto>> DeactivateVariantAsync(Guid productId, Guid variantId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogProductVariantDto>> ActivateVariantAsync(Guid productId, Guid variantId, CancellationToken ct = default);
+
+    // Modifier groups and modifiers (Phase 3) --------------------------------
+
+    Task<CatalogResult<CatalogModifierGroupDto>> CreateModifierGroupAsync(Guid productId, CreateCatalogModifierGroupRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierGroupDto>> UpdateModifierGroupAsync(Guid productId, Guid groupId, UpdateCatalogModifierGroupRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierGroupDto>> DeactivateModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierGroupDto>> ActivateModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> CreateModifierAsync(Guid productId, Guid groupId, CreateCatalogModifierRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> UpdateModifierAsync(Guid productId, Guid groupId, Guid modifierId, UpdateCatalogModifierRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> DeactivateModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> ActivateModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
+
+    // Branch assignment (Phase 4) ----------------------------------------------
+
+    Task<CatalogResult<CatalogMenuDto>> SetMenuBranchesAsync(Guid menuId, SetCatalogMenuBranchesRequest request, CancellationToken ct = default);
+
+    // Branch item overrides (Phase 3) -----------------------------------------
+
+    Task<CatalogResult<IReadOnlyList<CatalogBranchItemOverrideDto>>> ListBranchOverridesAsync(Guid menuId, Guid itemId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogBranchItemOverrideDto>> SetBranchOverrideAsync(Guid menuId, Guid itemId, Guid branchId, SetCatalogBranchOverrideRequest request, CancellationToken ct = default);
+    Task<CatalogResult<bool>> ClearBranchOverrideAsync(Guid menuId, Guid itemId, Guid branchId, CancellationToken ct = default);
+
+    // Audit ----------------------------------------------------------------
+
+    Task<CatalogPage<CatalogAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default);
+}
+
+/// <summary>The permission names Catalog operations are authorized against. They are
+/// the same names the HTTP endpoints require; the service layer re-checks them (the
+/// D-030 pattern) so a caller that bypasses the endpoint layer gets nothing for free.</summary>
+public static class CatalogPermissionNames
+{
+    /// <summary>Tenant scope: view the tenant's products, menus and audit history.</summary>
+    public const string View = "catalog.view";
+    /// <summary>Tenant scope: manage products, menus, prices, variants, modifiers,
+    /// publication and import/export (D-076 decision 9: publish and import/export
+    /// fold under manage for the MVP).</summary>
+    public const string Manage = "catalog.manage";
+}
+
+/// <summary>
+/// Answers whether a tenant is Active, for the suspended-tenant fail-closed rule
+/// (T-3): a non-Active tenant's catalog operations fail with
+/// catalog.tenant_suspended. Tenant is the authority for tenant status, so the
+/// implementation is provided by Tenant through Integration — the Catalog module
+/// never references Tenant's implementation or DbContext, only Tenant.Contracts.
+/// The contract is fail-closed by construction: the service treats "not wired"
+/// (for an authenticated actor), "tenant unknown" and a throwing checker exactly
+/// like "not Active". Mirrors IStoreTenantStatusChecker.
+/// </summary>
+public interface ICatalogTenantStatusChecker
+{
+    Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Checks whether the current user holds a Catalog permission. Access is the
+/// authority for permissions, so the implementation is provided by Access through
+/// Integration — the Catalog module never references Access. Mirrors
+/// IStorePermissionChecker, including the fail-closed contract: no user, no
+/// checker answer or no permission all mean false.
+/// </summary>
+public interface ICatalogPermissionChecker
+{
+    Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default);
+
+    /// <summary>
+    /// Fresh permission check that bypasses the effective-access cache. Use for write
+    /// operations so a permission just revoked is not still honored through a remembered copy.
+    /// </summary>
+    Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default);
+
+    /// <summary>
+    /// Checks whether the current user has a platform-level permission. Always answered
+    /// against the fixed platform scope rather than the ambient request scope.
+    /// Fail closed: no user, or no permission, means false.
+    /// </summary>
+    Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default);
+}
+
+/// <summary>
+/// A selectable version of a product (spec §7.5): Small / Regular / Large. Price is
+/// ABSOLUTE (D-076 decision 2): selecting the variant replaces the resolved item
+/// price entirely. No SKU is carried or required.
+/// </summary>
+public sealed record CatalogProductVariantDto(Guid Id, Guid ProductId, string Name, string? NameUrdu,
+    decimal Price, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates a variant on a product. The name must be free within the product.</summary>
+public sealed record CreateCatalogVariantRequest(string Name, string? NameUrdu = null, decimal Price = 0m, int DisplayOrder = 0);
+
+/// <summary>Full replace of a variant's editable fields; the active flag flips only
+/// through the dedicated operations.</summary>
+public sealed record UpdateCatalogVariantRequest(string Name, string? NameUrdu, decimal Price, int DisplayOrder);
+
+/// <summary>
+/// One choice inside a modifier group (spec §7.6). PriceDelta is ADDED to the line
+/// when the modifier is selected (≥ 0) — additive, unlike variant pricing.
+/// </summary>
+public sealed record CatalogModifierDto(Guid Id, Guid GroupId, string Name, string? NameUrdu,
+    decimal PriceDelta, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates a modifier in a group. The name must be free within the group.</summary>
+public sealed record CreateCatalogModifierRequest(string Name, string? NameUrdu = null, decimal PriceDelta = 0m, int DisplayOrder = 0);
+
+/// <summary>Full replace of a modifier's editable fields.</summary>
+public sealed record UpdateCatalogModifierRequest(string Name, string? NameUrdu, decimal PriceDelta, int DisplayOrder);
+
+/// <summary>
+/// A set of related customer choices on a product (spec §7.6), with its modifiers.
+/// The selection rules are enforced server-side at configuration time and again
+/// against every order line by the order-validation contract: IsRequired implies
+/// MinSelections ≥ 1, and MinSelections ≤ MaxSelections always.
+/// </summary>
+public sealed record CatalogModifierGroupDto(Guid Id, Guid ProductId, string Name, string? NameUrdu,
+    bool IsRequired, int MinSelections, int MaxSelections, int DisplayOrder, bool IsActive,
+    IReadOnlyList<CatalogModifierDto> Modifiers, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Creates a modifier group on a product. The name must be free within the product.</summary>
+public sealed record CreateCatalogModifierGroupRequest(string Name, string? NameUrdu, bool IsRequired,
+    int MinSelections, int MaxSelections, int DisplayOrder = 0);
+
+/// <summary>Full replace of a modifier group's editable fields (its modifiers are
+/// managed through their own operations).</summary>
+public sealed record UpdateCatalogModifierGroupRequest(string Name, string? NameUrdu, bool IsRequired,
+    int MinSelections, int MaxSelections, int DisplayOrder);
+
+/// <summary>A product with its full sellable configuration: variants and modifier
+/// groups (with their modifiers) — the Menu Builder's product editor read.</summary>
+public sealed record CatalogProductDetailDto(CatalogProductDto Product,
+    IReadOnlyList<CatalogProductVariantDto> Variants, IReadOnlyList<CatalogModifierGroupDto> ModifierGroups);
+
+/// <summary>
+/// A branch's override of one menu item (spec §8): the branch-specific price
+/// (null = no price override — never "unavailable") and the branch-specific
+/// availability leg, kept as separate concepts (D-076 decisions 3 and 4).
+/// </summary>
+public sealed record CatalogBranchItemOverrideDto(Guid Id, Guid MenuItemId, Guid BranchId,
+    decimal? Price, bool IsAvailable, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+/// <summary>Sets (creates or replaces) a branch's override for one menu item.</summary>
+public sealed record SetCatalogBranchOverrideRequest(decimal? Price, bool IsAvailable = true);
+
+/// <summary>
+/// THE price rules (D-076 decisions 2 and 3), as pure functions every Catalog
+/// surface composes identically — the admin preview, the published menu and the
+/// order validator can never diverge on what an item costs (the BranchHoursEvaluator
+/// precedent: one evaluator, many consumers).
+/// </summary>
+public static class CatalogPricing
+{
+    /// <summary>Base price resolution: branch override → menu-item price → product
+    /// base price; first non-null wins. Null means NOT ORDERABLE — the item has no
+    /// price anywhere (order validation answers catalog.price_missing).</summary>
+    public static decimal? ResolveBasePrice(decimal? branchOverridePrice, decimal? menuItemPrice, decimal? productBasePrice)
+        => branchOverridePrice ?? menuItemPrice ?? productBasePrice;
+
+    /// <summary>Unit price for a line: a selected variant's ABSOLUTE price replaces
+    /// the resolved base price entirely; each selected modifier's delta then adds.</summary>
+    public static decimal? ComposeUnitPrice(decimal? resolvedBasePrice, decimal? variantPrice,
+        IEnumerable<decimal> modifierDeltas)
+    {
+        var unit = variantPrice ?? resolvedBasePrice;
+        if (unit is null) return null;
+        foreach (var delta in modifierDeltas) unit += delta;
+        return unit;
+    }
+}
+
+/// <summary>Replaces a menu's branch assignment (CAT-10): the full set of branch
+/// ids the menu is assigned to. An EMPTY set means the menu applies to ALL of the
+/// store's branches (decision 4) — assignment narrows, never widens.</summary>
+public sealed record SetCatalogMenuBranchesRequest(IReadOnlyList<Guid> BranchIds);
+
+/// <summary>The lifecycle of an Excel import session (CAT-13): Staged (uploaded,
+/// parsed, awaiting the merchant's review) → Confirmed (applied into a DRAFT
+/// menu — never published by import) or Discarded.</summary>
+public enum CatalogImportStatus { Staged, Confirmed, Discarded }
+
+/// <summary>How one staged import row will be applied at confirm. Undecided rows
+/// take the suggested resolution at confirm: UpdateMatched when the product name
+/// already exists in the store, AddNew otherwise. Duplicates are NEVER silently
+/// overwritten — UpdateMatched is an explicit, visible resolution.</summary>
+public enum CatalogImportRowResolution { Undecided, AddNew, UpdateMatched, Skip }
+
+/// <summary>One extra price column found in a spreadsheet (a "Large" or "Family"
+/// column beside the main price): staged as a candidate variant for the row's
+/// product, created only when the merchant accepts variants for that row —
+/// multiple price columns are ambiguous, so the file's guess is never trusted
+/// silently (spec §10.4).</summary>
+public sealed record CatalogImportVariantCandidateDto(string ColumnName, decimal? Price);
+
+/// <summary>One staged import row: the normalized product data read from the
+/// sheet, the row-level validation error when the row cannot apply as-is, and
+/// the merchant's resolution. A price read from a FORMULA cell is flagged
+/// (PriceIsFormula) — its cached value is shown for review, never trusted
+/// blindly.</summary>
+public sealed record CatalogImportRowDto(Guid Id, string SheetName, int RowNumber, string? SectionName,
+    string ProductName, string? NameUrdu, string? Description, decimal? Price, bool PriceIsFormula,
+    IReadOnlyList<CatalogImportVariantCandidateDto> VariantCandidates,
+    CatalogImportRowResolution Resolution, Guid? MatchedProductId, bool AcceptVariants, string? Error);
+
+/// <summary>An import session: one uploaded workbook, staged for review.</summary>
+public sealed record CatalogImportSessionDto(Guid Id, string FileName, CatalogImportStatus Status,
+    Guid? TargetMenuId, int RowCount, int AppliedCount, DateTime CreatedAtUtc, DateTime? ConfirmedAtUtc);
+
+/// <summary>A session with its staged rows — the review screen's read.</summary>
+public sealed record CatalogImportSessionDetailDto(CatalogImportSessionDto Session,
+    IReadOnlyList<CatalogImportRowDto> Rows);
+
+/// <summary>The merchant's edit of one staged row before confirming.</summary>
+public sealed record UpdateCatalogImportRowRequest(string? SectionName, string ProductName, string? NameUrdu,
+    string? Description, decimal? Price, CatalogImportRowResolution Resolution, bool AcceptVariants);
+
+/// <summary>Confirms an import into a target menu (null = the store's default
+/// menu). Imports land in DRAFT only — publishing stays the explicit publish
+/// operation. Confirming an already-confirmed session is an idempotent no-op
+/// that reports the original outcome.</summary>
+public sealed record ConfirmCatalogImportRequest(Guid? TargetMenuId = null);
+
+/// <summary>What a confirm did: rows applied, rows skipped by resolution, rows
+/// that failed (validation errors or vanished matches).</summary>
+public sealed record CatalogImportConfirmResultDto(Guid SessionId, int Applied, int Skipped, int Failed);
+
+/// <summary>A generated file (export): content bytes, download name, media type.</summary>
+public sealed record CatalogFileDto(byte[] Content, string FileName, string ContentType);
+
+/// <summary>
+/// Excel import/export (CAT-13/CAT-14, D-076 decision 10): ClosedXML, .xlsx
+/// only. Import is a staged workflow — upload → inspect → the merchant reviews
+/// and edits staged rows → confirm applies them through the Catalog services
+/// into a DRAFT menu. Security limits (spec §10.7): 5 MB per file, 20 sheets,
+/// 5,000 rows per sheet, 50 columns, 10,000 staged rows per session; the file
+/// is content-sniffed (ZIP magic) beyond its extension; macros and formulas are
+/// never executed (a formula price is staged as its cached value, flagged).
+/// </summary>
+public interface ICatalogExcelService
+{
+    Task<CatalogResult<CatalogImportSessionDetailDto>> StageImportAsync(Stream content, string? fileName, CancellationToken ct = default);
+    Task<CatalogResult<CatalogImportSessionDetailDto>> GetImportSessionAsync(Guid sessionId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogImportRowDto>> UpdateImportRowAsync(Guid sessionId, Guid rowId, UpdateCatalogImportRowRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogImportConfirmResultDto>> ConfirmImportAsync(Guid sessionId, ConfirmCatalogImportRequest request, CancellationToken ct = default);
+    Task<CatalogResult<bool>> DiscardImportAsync(Guid sessionId, CancellationToken ct = default);
+    /// <summary>Exports a menu (null = default) as .xlsx; with a branch, prices
+    /// resolve through that branch's overrides.</summary>
+    Task<CatalogResult<CatalogFileDto>> ExportMenuXlsxAsync(Guid? menuId, Guid? branchId, CancellationToken ct = default);
+    /// <summary>Exports a menu (null = default) as CSV with formula-injection
+    /// escaping on every cell.</summary>
+    Task<CatalogResult<CatalogFileDto>> ExportMenuCsvAsync(Guid? menuId, CancellationToken ct = default);
+}
+
+/// <summary>
+/// One variant on the public menu: name (both languages), its ABSOLUTE price and
+/// currency. No id — the public surface addresses sellable options by their
+/// position in the published snapshot (ST-09 discipline: no internal Guids).
+/// </summary>
+public sealed record CatalogPublicVariantDto(string Name, string? NameUrdu, decimal Price);
+
+/// <summary>One modifier on the public menu: name and the delta it ADDS when selected.</summary>
+public sealed record CatalogPublicModifierDto(string Name, string? NameUrdu, decimal PriceDelta);
+
+/// <summary>One modifier group on the public menu, with its selection rules —
+/// customers (and the future storefront) render the choice UI from these.</summary>
+public sealed record CatalogPublicModifierGroupDto(string Name, string? NameUrdu, bool IsRequired,
+    int MinSelections, int MaxSelections, IReadOnlyList<CatalogPublicModifierDto> Modifiers);
+
+/// <summary>
+/// One orderable item on the public menu: the product's display identity, the
+/// resolved price FOR THIS READ (branch context applied — decision 3), currency,
+/// and the sellable configuration (variants, modifier groups). An item appears
+/// only when it is orderable in this context: every availability leg composed
+/// server-side passed and a price resolved (decision 4). No product/menu/item
+/// Guids — the snapshot's own ordering is the address.
+/// </summary>
+public sealed record CatalogPublicMenuItemDto(string Name, string? NameUrdu, string? Description,
+    string? DescriptionUrdu, string? ImageUrl, decimal Price, string Currency,
+    IReadOnlyList<CatalogPublicVariantDto> Variants, IReadOnlyList<CatalogPublicModifierGroupDto> ModifierGroups);
+
+/// <summary>One section of the public menu with its orderable items. A section
+/// with no orderable items in this context does not appear. The leading section
+/// carrying the menu's UNSECTIONED items has a null name (and null Urdu name).</summary>
+public sealed record CatalogPublicMenuSectionDto(string? Name, string? NameUrdu,
+    IReadOnlyList<CatalogPublicMenuItemDto> Items);
+
+/// <summary>
+/// The published menu a customer sees (CAT-09): the store's display name, the
+/// branch context the prices were resolved for (null = store-wide read), the
+/// publication time and version, and the sections with their orderable items.
+/// Served ONLY from the immutable published snapshot — never from draft rows —
+/// and only while the store is publicly visible and entitled to the digital
+/// menu (store.digital_menu). Items not orderable in this context are absent;
+/// unsectioned items appear in a leading section with a null name.
+/// </summary>
+public sealed record CatalogPublicMenuDto(string StoreName, string? BranchCode, string? BranchName,
+    DateTime PublishedAtUtc, int PublishedVersion, IReadOnlyList<CatalogPublicMenuSectionDto> Sections);
+
+/// <summary>
+/// The anonymous published-menu surface (CAT-09). Inputs are exactly what an
+/// anonymous request carries — the public slug and optionally a branch code —
+/// and every non-servable state answers the SAME null: unknown or hidden store,
+/// digital menu not entitled, no published menu, menu not assigned to that
+/// branch, unknown branch. No existence oracle, no internal ids in or out.
+/// </summary>
+public interface ICatalogPublicMenu
+{
+    /// <summary>The store-wide published menu for a slug (prices resolved
+    /// without a branch context), or the generic null.</summary>
+    Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CancellationToken ct = default);
+
+    /// <summary>The published menu for one branch of the store behind a slug,
+    /// prices resolved with that branch's overrides, or the generic null.</summary>
+    Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(string? slug, string? branchCode, CancellationToken ct = default);
+}
+
+/// <summary>One line an order wants to buy: the placement (menu item) it refers
+/// to, the chosen variant (optional) and the chosen modifiers, with a quantity.</summary>
+public sealed record CatalogOrderLineRequest(Guid MenuItemId, Guid? VariantId,
+    IReadOnlyList<Guid> ModifierIds, int Quantity);
+
+/// <summary>A whole order-validation request (CAT-11): the store and branch the
+/// order belongs to, the channel it arrives on, and its lines. Tenant and store
+/// identity come from the caller's own resolution — never from a public slug.</summary>
+public sealed record CatalogOrderValidationRequest(Guid TenantId, Guid StoreId, Guid? BranchId,
+    CatalogChannel Channel, IReadOnlyList<CatalogOrderLineRequest> Lines);
+
+/// <summary>One validated line: the server-computed unit price and line total.
+/// The server's price is the only price an order may carry — a client-supplied
+/// price is never an input to this contract.</summary>
+public sealed record CatalogValidatedLine(Guid MenuItemId, Guid? VariantId, decimal UnitPrice,
+    int Quantity, decimal LineTotal, string Currency);
+
+/// <summary>
+/// The outcome of order validation: either every line validated with
+/// server-computed prices (IsValid, Lines, Total), or the FIRST failure with a
+/// catalog.* code (branch_not_found, item_not_found, item_unavailable,
+/// variant_required, variant_invalid, modifier_invalid, selection_rules,
+/// price_missing, channel_not_offered, menu_not_published, menu_not_assigned,
+/// empty_order, invalid_quantity, mixed_currency). Validation runs against the
+/// PUBLISHED snapshot — the same content customers see — never the draft.
+/// </summary>
+public sealed record CatalogOrderValidationResult(bool IsValid, string? FailureCode,
+    IReadOnlyList<CatalogValidatedLine> Lines, decimal Total, string? Currency)
+{
+    public static CatalogOrderValidationResult Valid(IReadOnlyList<CatalogValidatedLine> lines, string? currency)
+        => new(true, null, lines, lines.Sum(x => x.LineTotal), currency);
+
+    public static CatalogOrderValidationResult Invalid(string failureCode)
+        => new(false, failureCode, Array.Empty<CatalogValidatedLine>(), 0m, null);
+}
+
+/// <summary>
+/// The Order module's validation contract (CAT-11): Catalog is the authority for
+/// whether a line can be sold and what it costs. Existence, ownership (the
+/// tenant/store/branch named in the request — a named branch is re-verified
+/// through Store's branch resolver), published state, availability composition,
+/// variant/modifier validity, selection rules, channel applicability and the
+/// CURRENT published price are all checked here, against the published
+/// snapshot. No Order module exists yet; this contract is its integration
+/// seam, implemented and tested now so the Order build consumes a proven
+/// surface.
+///
+/// TWO RECORDED LIMITS of the MVP implementation: (1) like the public surface,
+/// validation considers the store's PRIMARY published menu (the default menu
+/// first, then display order) — a store serving several published menus at
+/// once is a later extension, and a line naming an item of a non-primary menu
+/// answers item_not_found; (2) the channel leg composed here is the ITEM's
+/// channel applicability only — the branch's own channel configuration and
+/// open/closed state are Store legs (ST-06/ST-07) that the Order module
+/// composes through Store's eligibility surface, not through Catalog.
+/// </summary>
+public interface ICatalogOrderValidator
+{
+    Task<CatalogOrderValidationResult> ValidateAsync(CatalogOrderValidationRequest request, CancellationToken ct = default);
+}

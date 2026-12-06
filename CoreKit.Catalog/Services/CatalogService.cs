@@ -1,0 +1,696 @@
+using System.Security.Claims;
+using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Domain;
+using CoreKit.Catalog.Persistence;
+using CoreKit.Store.Contracts;
+using CoreKit.Tenant.Abstractions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+
+namespace CoreKit.Catalog.Services;
+
+public sealed partial class CatalogService : ICatalogService, ICatalogExcelService
+{
+    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+
+    private readonly CatalogDbContext _db;
+    private readonly ICurrentTenant _tenant;
+    private readonly IHttpContextAccessor _http;
+    private readonly TimeProvider _time;
+    private readonly IStoreResolver? _stores;
+    private readonly ICatalogPermissionChecker? _permissions;
+    private readonly ICatalogTenantStatusChecker? _tenantStatus;
+    private readonly ILogger<CatalogService>? _logger;
+    private readonly IBranchResolver? _branches;
+
+    public CatalogService(CatalogDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
+        IStoreResolver? stores = null, ICatalogPermissionChecker? permissions = null,
+        ICatalogTenantStatusChecker? tenantStatus = null, ILogger<CatalogService>? logger = null,
+        IBranchResolver? branches = null)
+    {
+        _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
+        _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
+        // Optional logger (the Store/Subscription precedent): null in direct test
+        // construction, supplied by DI in the host. Logging sits at lifecycle and
+        // mutation decision points only and never carries sensitive values.
+        _logger = logger;
+    }
+
+    private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
+    private Guid? ActorId
+    {
+        get
+        {
+            var value = _http.HttpContext?.User.FindFirst("sub")?.Value
+                ?? _http.HttpContext?.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            return Guid.TryParse(value, out var id) ? id : null;
+        }
+    }
+
+    private Guid? CurrentTenantId => _tenant.IsResolved ? _tenant.Id : null;
+
+    private static CatalogResult<T> Fail<T>(string code, string message, int status = 400)
+        => CatalogResult<T>.Fail(code, message, status);
+
+    // ---------------------------------------------------------------------------
+    // Service-layer authorization (D-030 pattern, as in Store/Subscription). The
+    // endpoints already require these exact permissions; the service re-checks them
+    // so the operations stay safe when reached through any other composition path.
+    //  - No authenticated actor (background job, seeder, direct system composition):
+    //    the caller is server code inside the trust boundary — proceed.
+    //  - An authenticated actor: the operation's permission MUST be confirmed through
+    //    ICatalogPermissionChecker. A missing checker fails closed.
+    //  - Tenant writes use the fresh (cache-bypassing) check; reads the standard one.
+    // ---------------------------------------------------------------------------
+
+    private const string ForbiddenCode = "catalog.forbidden";
+    private const string ForbiddenMessage = "The current user does not have permission to perform this catalog operation.";
+
+    private bool GuardApplies => ActorId is not null;
+
+    /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
+    private async Task<CatalogResult<T>?> GuardTenantAsync<T>(string permission, bool fresh, CancellationToken ct)
+    {
+        if (!GuardApplies) return null;
+        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        var allowed = fresh
+            ? await _permissions.HasFreshPermissionAsync(permission, ct)
+            : await _permissions.HasPermissionAsync(permission, ct);
+        return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    /// <summary>The same guard for the paged lists, whose return type has no failure
+    /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
+    private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
+    {
+        if (!GuardApplies) return true;
+        if (_permissions is null) return false;
+        return await _permissions.HasPermissionAsync(permission, ct);
+    }
+
+    // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
+    // race against one of the module's unique indexes; any other database failure must
+    // surface instead of being misreported as a conflict (the D-036 discipline). The whole
+    // inner-exception chain is walked because EF Core may wrap the provider exception.
+    // Deliberately PostgreSQL-only, mirroring Store: the SQLite test harness never
+    // reaches the save-time race handling this guards — sequential duplicates are all
+    // rejected by the pre-insert checks inside the operation.
+    internal static bool IsUniqueViolation(DbUpdateException exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is Npgsql.PostgresException { SqlState: "23505" })
+                return true;
+        return false;
+    }
+
+    // Optimistic-concurrency mapping (the Store precedent): every mutable Catalog row
+    // carries a live ConcurrencyStamp token, so a save that loses a race against a
+    // concurrent edit throws DbUpdateConcurrencyException. That is a caller conflict,
+    // not a server fault — it maps to 409 instead of surfacing as an unhandled 500.
+    // The tracker is cleared so the failed unit of work cannot leak stale state into
+    // a later operation on this context.
+    private const string ConcurrencyConflictCode = "catalog.concurrency_conflict";
+    private const string ConcurrencyConflictMessage = "The catalog changed concurrently; reload before saving again.";
+
+    private static CatalogResult<T> ConcurrencyConflict<T>()
+        => Fail<T>(ConcurrencyConflictCode, ConcurrencyConflictMessage, 409);
+
+    /// <summary>Saves the pending changes, returning the 409 concurrency failure to
+    /// return to the caller, or null when the save succeeded. Callers whose save can
+    /// also lose a unique-index race keep their own catch for that case.</summary>
+    private async Task<CatalogResult<T>?> TrySaveAsync<T>(CancellationToken ct)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            return null;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict<T>();
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Suspended-tenant fail-closed (T-3, STR-SEC-009, applied to Catalog exactly as
+    // to Store): a non-Active tenant's catalog operations fail with
+    // catalog.tenant_suspended at THIS layer, with the tenant's status read through
+    // the ICatalogTenantStatusChecker port (Tenant is the authority; Catalog never
+    // touches Tenant's implementation). The failure posture mirrors the permission
+    // guard exactly: system composition without an authenticated actor proceeds; an
+    // authenticated actor with no checker wired, an unknown tenant, or a checker
+    // that throws all fail CLOSED.
+    // ---------------------------------------------------------------------------
+
+    private const string TenantSuspendedCode = "catalog.tenant_suspended";
+    private const string TenantSuspendedMessage = "The tenant is not active; catalog operations are unavailable.";
+
+    private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
+    {
+        if (_tenantStatus is null) return !GuardApplies;
+        try
+        {
+            return await _tenantStatus.IsActiveAsync(tenantId, ct);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Returns the failure to return to the caller when the tenant is not
+    /// Active, or null when the operation may proceed.</summary>
+    private async Task<CatalogResult<T>?> GuardTenantActiveAsync<T>(Guid tenantId, CancellationToken ct)
+        => await IsTenantActiveAsync(tenantId, ct)
+            ? null
+            : Fail<T>(TenantSuspendedCode, TenantSuspendedMessage, 403);
+
+    // ---------------------------------------------------------------------------
+    // Scope resolution: every tenant-plane operation runs the same preamble —
+    // permission guard, tenant resolved, tenant Active (T-3), and the caller's own
+    // store resolved through Store's resolver contract (Catalog never reads Store's
+    // tables). A tenant with no store has no catalog: catalog.store_not_found.
+    // ---------------------------------------------------------------------------
+
+    private sealed record Scope(Guid TenantId, StoreSummary Store);
+
+    private async Task<(CatalogResult<T>? Failure, Scope? Scope)> ResolveScopeAsync<T>(
+        string permission, bool fresh, CancellationToken ct)
+    {
+        if (await GuardTenantAsync<T>(permission, fresh, ct) is { } denied) return (denied, null);
+        if (CurrentTenantId is not { } tenantId)
+            return (Fail<T>("tenant.required", "A resolved tenant is required.", 400), null);
+        if (await GuardTenantActiveAsync<T>(tenantId, ct) is { } suspended) return (suspended, null);
+        var store = _stores is null ? null : await _stores.GetStoreByTenantAsync(tenantId, ct);
+        if (store is null)
+            return (Fail<T>("catalog.store_not_found", "This tenant has no store; a catalog belongs to a store.", 404), null);
+        return (null, new Scope(tenantId, store));
+    }
+
+    /// <summary>The preamble for the paged lists (no failure channel): null when the
+    /// call may not proceed — the caller answers an empty page.</summary>
+    private async Task<Scope?> ResolveListScopeAsync(string permission, CancellationToken ct)
+    {
+        if (!await GuardTenantListAsync(permission, ct)) return null;
+        if (CurrentTenantId is not { } tenantId) return null;
+        if (!await IsTenantActiveAsync(tenantId, ct)) return null;
+        var store = _stores is null ? null : await _stores.GetStoreByTenantAsync(tenantId, ct);
+        return store is null ? null : new Scope(tenantId, store);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Lazy default-menu initialization (D-076 decision 6): the first Catalog call
+    // for a store ensures exactly one default draft menu exists. DELIBERATE
+    // EXCEPTION to the fresh-check-on-writes discipline (recorded in D-076's
+    // Phase 2 addendum): initialization is infrastructure, not a user write —
+    // it runs on whichever menu surface call comes first (reads included, under
+    // their standard checks), because the merchant's first screen IS a read and
+    // the default menu must exist by the time it answers. The permission and
+    // tenant-active guards still run first; only the freshness rule is relaxed,
+    // and only for this one-time creation. Race-safe the
+    // Store way: a tenant-scoped PostgreSQL advisory transaction lock serializes
+    // concurrent first calls, the existence check and the insert are atomic, and
+    // the partial unique index (StoreId) WHERE IsDefault is the backstop whose
+    // violation resolves to the now-existing default. On non-PostgreSQL providers
+    // (the SQLite test harness) the lock call is skipped and the unique index
+    // alone arbitrates.
+    // ---------------------------------------------------------------------------
+
+    private async Task<CatalogMenu> EnsureDefaultMenuAsync(Scope scope, CancellationToken ct)
+    {
+        var existing = await _db.Menus.FirstOrDefaultAsync(
+            x => x.StoreId == scope.Store.StoreId && x.IsDefault, ct);
+        if (existing is not null) return existing;
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        try
+        {
+            return await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                if (_db.Database.ProviderName == NpgsqlProviderName)
+                {
+                    var lockKey = $"catalog:default-menu:{scope.TenantId:N}";
+                    await _db.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+                }
+
+                var row = await _db.Menus.FirstOrDefaultAsync(
+                    x => x.StoreId == scope.Store.StoreId && x.IsDefault, ct);
+                if (row is null)
+                {
+                    row = new CatalogMenu
+                    {
+                        Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
+                        Name = "Menu", IsDefault = true, Status = CatalogMenuStatus.Draft,
+                        CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                    };
+                    _db.Menus.Add(row);
+                    StageAudit(scope.Store.StoreId, "catalog.default_menu_created", "menu", row.Id, null);
+                    await _db.SaveChangesAsync(ct);
+                }
+                await tx.CommitAsync(ct);
+                return row;
+            });
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // A first call that raced past the lock lost to the partial unique
+            // index; the winner's default menu is the answer (D-036 discipline).
+            _db.ChangeTracker.Clear();
+            return await _db.Menus.FirstAsync(
+                x => x.StoreId == scope.Store.StoreId && x.IsDefault, ct);
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Products
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogProductDto>> CreateProductAsync(CreateCatalogProductRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductDto>(CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
+        if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
+                request.ImageUrl, request.BasePrice, request.Currency) is { } error)
+            return Fail<CatalogProductDto>("catalog.validation", error);
+
+        var row = new CatalogProduct
+        {
+            Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
+            Name = CleanText(request.Name)!, NameUrdu = CleanText(request.NameUrdu),
+            Description = CleanText(request.Description), DescriptionUrdu = CleanText(request.DescriptionUrdu),
+            ImageUrl = CleanText(request.ImageUrl), BasePrice = request.BasePrice,
+            Currency = NormalizeCurrency(request.Currency), IsActive = true,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.Products.Add(row);
+        StageAudit(scope.Store.StoreId, "catalog.product_created", "product", row.Id, null);
+        if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Catalog product {ProductId} created in store {StoreId}.", row.Id, scope.Store.StoreId);
+        return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+    }
+
+    public async Task<CatalogPage<CatalogProductDto>> ListProductsAsync(int page, int pageSize, string? search, CancellationToken ct = default)
+    {
+        var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
+        var scope = await ResolveListScopeAsync(CatalogPermissionNames.View, ct);
+        if (scope is null)
+            return new CatalogPage<CatalogProductDto>(Array.Empty<CatalogProductDto>(), normalizedPage, normalizedSize, 0);
+        var query = _db.Products.AsNoTracking().Where(x => x.StoreId == scope.Store.StoreId);
+        var term = CleanText(search);
+        if (term is not null)
+            query = query.Where(x => x.Name.Contains(term) || (x.NameUrdu != null && x.NameUrdu.Contains(term)));
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderBy(x => x.Name).ThenBy(x => x.Id)
+            .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
+        return new CatalogPage<CatalogProductDto>(rows.Select(ToDto).ToArray(), normalizedPage, normalizedSize, total);
+    }
+
+    public async Task<CatalogResult<CatalogProductDto>> GetProductAsync(Guid productId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductDto>(CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var row = await ProductRowAsync(scope!, productId, ct);
+        return row is null
+            ? Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404)
+            : CatalogResult<CatalogProductDto>.Success(ToDto(row));
+    }
+
+    public async Task<CatalogResult<CatalogProductDto>> UpdateProductAsync(Guid productId, UpdateCatalogProductRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductDto>(CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
+        var row = await ProductRowAsync(scope!, productId, ct);
+        if (row is null) return Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404);
+        if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
+                request.ImageUrl, request.BasePrice, request.Currency) is { } error)
+            return Fail<CatalogProductDto>("catalog.validation", error);
+
+        // A price-bearing change is audited distinctly (spec §16): the audit trail
+        // must show WHEN a product's base price moved, not merely that it was edited.
+        var priceChanged = row.BasePrice != request.BasePrice || row.Currency != NormalizeCurrency(request.Currency);
+        row.Name = CleanText(request.Name)!;
+        row.NameUrdu = CleanText(request.NameUrdu);
+        row.Description = CleanText(request.Description);
+        row.DescriptionUrdu = CleanText(request.DescriptionUrdu);
+        row.ImageUrl = CleanText(request.ImageUrl);
+        row.BasePrice = request.BasePrice;
+        row.Currency = NormalizeCurrency(request.Currency);
+        Touch(row);
+        await BumpMenusContainingProductAsync(row.Id, ct);
+        StageAudit(scope!.Store.StoreId, priceChanged ? "catalog.product_price_changed" : "catalog.product_updated",
+            "product", row.Id, null);
+        if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+    }
+
+    public Task<CatalogResult<CatalogProductDto>> DeactivateProductAsync(Guid productId, CancellationToken ct = default)
+        => SetProductActiveAsync(productId, active: false, "catalog.product_deactivated", ct);
+
+    public Task<CatalogResult<CatalogProductDto>> ActivateProductAsync(Guid productId, CancellationToken ct = default)
+        => SetProductActiveAsync(productId, active: true, "catalog.product_activated", ct);
+
+    private async Task<CatalogResult<CatalogProductDto>> SetProductActiveAsync(
+        Guid productId, bool active, string operation, CancellationToken ct)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductDto>(CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var row = await ProductRowAsync(scope!, productId, ct);
+        if (row is null) return Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404);
+        // The active flag is idempotent (a boolean, not a lifecycle): setting the
+        // state the product already holds is a no-op success, not a conflict.
+        if (row.IsActive == active) return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+        row.IsActive = active;
+        Touch(row);
+        await BumpMenusContainingProductAsync(row.Id, ct);
+        StageAudit(scope!.Store.StoreId, operation, "product", row.Id, null);
+        if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Menus
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogMenuDto>> GetDefaultMenuAsync(CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var menu = await EnsureDefaultMenuAsync(scope!, ct);
+        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
+    }
+
+    public async Task<CatalogPage<CatalogMenuDto>> ListMenusAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
+        var scope = await ResolveListScopeAsync(CatalogPermissionNames.View, ct);
+        if (scope is null)
+            return new CatalogPage<CatalogMenuDto>(Array.Empty<CatalogMenuDto>(), normalizedPage, normalizedSize, 0);
+        // Listing menus is a first-call surface: the default draft menu exists by
+        // the time the list answers (D-076 decision 6).
+        await EnsureDefaultMenuAsync(scope, ct);
+        var query = _db.Menus.AsNoTracking().Where(x => x.StoreId == scope.Store.StoreId);
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
+        var result = new List<CatalogMenuDto>(rows.Count);
+        foreach (var row in rows) result.Add(await ToDtoAsync(row, ct));
+        return new CatalogPage<CatalogMenuDto>(result, normalizedPage, normalizedSize, total);
+    }
+
+    public async Task<CatalogResult<CatalogMenuDto>> CreateMenuAsync(CreateCatalogMenuRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null) return Fail<CatalogMenuDto>("catalog.validation", "Menu details are required.");
+        if (ValidateMenu(request.Name, request.NameUrdu, request.Description) is { } error)
+            return Fail<CatalogMenuDto>("catalog.validation", error);
+        await EnsureDefaultMenuAsync(scope!, ct);
+
+        var row = new CatalogMenu
+        {
+            Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
+            Name = CleanText(request.Name)!, NameUrdu = CleanText(request.NameUrdu),
+            Description = CleanText(request.Description), DisplayOrder = request.DisplayOrder,
+            IsDefault = false, Status = CatalogMenuStatus.Draft,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.Menus.Add(row);
+        StageAudit(scope.Store.StoreId, "catalog.menu_created", "menu", row.Id, null);
+        if (await TrySaveAsync<CatalogMenuDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(row, ct));
+    }
+
+    public async Task<CatalogResult<CatalogMenuDetailDto>> GetMenuAsync(Guid menuId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogMenuDetailDto>(CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var menu = await MenuRowAsync(scope!, menuId, ct);
+        if (menu is null) return Fail<CatalogMenuDetailDto>("catalog.not_found", "Menu was not found.", 404);
+        return CatalogResult<CatalogMenuDetailDto>.Success(await BuildDetailAsync(menu, ct));
+    }
+
+    public async Task<CatalogResult<CatalogMenuDto>> UpdateMenuAsync(Guid menuId, UpdateCatalogMenuRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null) return Fail<CatalogMenuDto>("catalog.validation", "Menu details are required.");
+        var menu = await MenuRowAsync(scope!, menuId, ct);
+        if (menu is null) return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
+        if (menu.Status == CatalogMenuStatus.Archived)
+            return Fail<CatalogMenuDto>("catalog.menu_archived", "An archived menu cannot be edited.", 409);
+        if (ValidateMenu(request.Name, request.NameUrdu, request.Description) is { } error)
+            return Fail<CatalogMenuDto>("catalog.validation", error);
+
+        menu.Name = CleanText(request.Name)!;
+        menu.NameUrdu = CleanText(request.NameUrdu);
+        menu.Description = CleanText(request.Description);
+        menu.DisplayOrder = request.DisplayOrder;
+        TouchMenu(menu);
+        StageAudit(scope!.Store.StoreId, "catalog.menu_updated", "menu", menu.Id, null);
+        if (await TrySaveAsync<CatalogMenuDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
+    }
+
+    public async Task<CatalogResult<CatalogMenuDto>> ArchiveMenuAsync(Guid menuId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var menu = await MenuRowAsync(scope!, menuId, ct);
+        if (menu is null) return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
+        if (menu.Status == CatalogMenuStatus.Archived)
+            return Fail<CatalogMenuDto>("catalog.invalid_transition", "The menu is already archived.", 409);
+        // The default menu is never archivable (D-076 decision 6): lazy init
+        // guarantees exactly one default DRAFT menu per store, and an archived
+        // default would deadlock the catalog — lazy init counts it as existing
+        // (it is the default), while every content operation refuses an archived
+        // menu. There is deliberately no unarchive operation to escape through.
+        if (menu.IsDefault)
+            return Fail<CatalogMenuDto>("catalog.invalid_transition",
+                "The default menu cannot be archived; it is the store's always-available working menu.", 409);
+        menu.Status = CatalogMenuStatus.Archived;
+        TouchMenu(menu);
+        StageAudit(scope!.Store.StoreId, "catalog.menu_archived", "menu", menu.Id, null);
+        if (await TrySaveAsync<CatalogMenuDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Catalog menu {MenuId} archived in store {StoreId}.", menu.Id, scope!.Store.StoreId);
+        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Audit
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogPage<CatalogAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
+        if (!await GuardTenantListAsync(CatalogPermissionNames.View, ct) || CurrentTenantId is not { } tenantId
+            || !await IsTenantActiveAsync(tenantId, ct))
+            return new CatalogPage<CatalogAuditDto>(Array.Empty<CatalogAuditDto>(), normalizedPage, normalizedSize, 0);
+        var query = _db.AuditLogs.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
+        var total = await query.CountAsync(ct);
+        var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
+        return new CatalogPage<CatalogAuditDto>(
+            rows.Select(x => new CatalogAuditDto(x.Id, x.TenantId, x.Operation, x.EntityType, x.EntityId, x.ActorId, x.Reason, x.OccurredAtUtc)).ToArray(),
+            normalizedPage, normalizedSize, total);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Row resolution — every read is scoped to the caller's own store on top of the
+    // tenant query filter: a product or menu of another store of the same tenant
+    // (impossible today — one store per tenant — but the predicate is the rule) or
+    // of another tenant is indistinguishable from a missing one (catalog.not_found).
+    // ---------------------------------------------------------------------------
+
+    private Task<CatalogProduct?> ProductRowAsync(Scope scope, Guid productId, CancellationToken ct)
+        => _db.Products.FirstOrDefaultAsync(x => x.Id == productId && x.StoreId == scope.Store.StoreId, ct);
+
+    private Task<CatalogMenu?> MenuRowAsync(Scope scope, Guid menuId, CancellationToken ct)
+        => _db.Menus.FirstOrDefaultAsync(x => x.Id == menuId && x.StoreId == scope.Store.StoreId, ct);
+
+    /// <summary>Loads a menu inside the caller's scope or returns the failure to
+    /// return to the caller — the shared gate for every menu-content operation,
+    /// including the archived freeze (an archived menu accepts no edits).</summary>
+    private async Task<(CatalogResult<T>? Failure, CatalogMenu? Menu)> LoadEditableMenuAsync<T>(
+        Scope scope, Guid menuId, CancellationToken ct)
+    {
+        var menu = await MenuRowAsync(scope, menuId, ct);
+        if (menu is null) return (Fail<T>("catalog.not_found", "Menu was not found.", 404), null);
+        if (menu.Status == CatalogMenuStatus.Archived)
+            return (Fail<T>("catalog.menu_archived", "An archived menu cannot be edited.", 409), null);
+        return (null, menu);
+    }
+
+    private async Task<CatalogMenuDetailDto> BuildDetailAsync(CatalogMenu menu, CancellationToken ct)
+    {
+        var sections = await _db.MenuSections.AsNoTracking().Where(x => x.MenuId == menu.Id)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
+        var items = await _db.MenuItems.AsNoTracking().Where(x => x.MenuId == menu.Id)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id).ToListAsync(ct);
+        var productIds = items.Select(x => x.ProductId).Distinct().ToArray();
+        var products = await _db.Products.AsNoTracking()
+            .Where(x => productIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
+        var itemDtos = items
+            .Select(x => ToDto(x, products.TryGetValue(x.ProductId, out var p) ? p : null))
+            .ToArray();
+        return new CatalogMenuDetailDto(await ToDtoAsync(menu, ct),
+            sections.Select(ToDto).ToArray(), itemDtos, await MenuBranchIdsAsync(menu.Id, ct));
+    }
+
+    /// <summary>The menu's branch assignment (CAT-10): the stored set, or empty —
+    /// and an empty set means the menu applies to ALL branches (decision 4).</summary>
+    private async Task<IReadOnlyList<Guid>> MenuBranchIdsAsync(Guid menuId, CancellationToken ct)
+        => await _db.MenuBranches.AsNoTracking().Where(x => x.MenuId == menuId)
+            .OrderBy(x => x.BranchId).Select(x => x.BranchId).ToListAsync(ct);
+
+    // ---------------------------------------------------------------------------
+    // Mapping + validation helpers
+    // ---------------------------------------------------------------------------
+
+    private async Task<CatalogMenuDto> ToDtoAsync(CatalogMenu row, CancellationToken ct)
+    {
+        // HasUnpublishedChanges derives from the draft revision vs the revision
+        // the current snapshot captured (D-076 decision 5) — one indexed read,
+        // only for menus that have ever published.
+        var hasUnpublished = false;
+        if (row.PublishedSnapshotId is { } snapshotId)
+        {
+            var source = await PublishedSourceVersionAsync(snapshotId, ct);
+            hasUnpublished = source is not null && source.Value != row.Version;
+        }
+        return new CatalogMenuDto(row.Id, row.TenantId, row.StoreId, row.Name, row.NameUrdu, row.Description,
+            row.DisplayOrder, row.IsDefault, row.Status,
+            row.PublishedSnapshotId is not null, row.PublishedVersion, row.PublishedAtUtc, hasUnpublished,
+            row.CreatedAtUtc, row.UpdatedAtUtc);
+    }
+
+    /// <summary>The draft revision a published snapshot captured, read from the
+    /// snapshot row (tenant-filtered: an admin read names its own tenant).</summary>
+    private async Task<int?> PublishedSourceVersionAsync(Guid snapshotId, CancellationToken ct)
+        => await _db.PublishedMenus.AsNoTracking().Where(x => x.Id == snapshotId)
+            .Select(x => (int?)x.SourceDraftVersion).FirstOrDefaultAsync(ct);
+
+    private static CatalogProductDto ToDto(CatalogProduct row) => new(row.Id, row.TenantId, row.StoreId,
+        row.Name, row.NameUrdu, row.Description, row.DescriptionUrdu, row.ImageUrl, row.BasePrice, row.Currency,
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+
+    private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
+        row.NameUrdu, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+
+    private static CatalogMenuItemDto ToDto(CatalogMenuItem row, CatalogProduct? product) => new(row.Id, row.MenuId,
+        row.SectionId, row.ProductId,
+        product?.Name ?? string.Empty, product?.NameUrdu, product?.IsActive ?? false,
+        row.DisplayOrder, row.Price, row.Price ?? product?.BasePrice, product?.Currency ?? "PKR",
+        row.Description, row.DescriptionUrdu, row.IsAvailable,
+        row.DineIn, row.Takeaway, row.WhatsAppOrdering, row.Delivery,
+        row.CreatedAtUtc, row.UpdatedAtUtc);
+
+    private static string? ValidateProduct(string? name, string? nameUrdu, string? description,
+        string? descriptionUrdu, string? imageUrl, decimal? basePrice, string? currency)
+    {
+        var cleanName = CleanText(name);
+        if (cleanName is null || cleanName.Length > 160) return "A product name of at most 160 characters is required.";
+        if (CleanText(nameUrdu) is { Length: > 160 }) return "The Urdu name must be at most 160 characters.";
+        if (CleanText(description) is { Length: > 2000 }) return "The description must be at most 2000 characters.";
+        if (CleanText(descriptionUrdu) is { Length: > 2000 }) return "The Urdu description must be at most 2000 characters.";
+        if (!IsAbsoluteHttpUrl(imageUrl)) return "The product image must be an absolute http or https URL.";
+        if (basePrice is < 0) return "The base price cannot be negative.";
+        var normalized = NormalizeCurrency(currency);
+        if (normalized.Length != 3 || normalized.Any(c => c is < 'A' or > 'Z'))
+            return "The currency must be a three-letter currency code.";
+        // The platform's supported set (the Store STR-FR-032 discipline): a
+        // plausible but unsupported currency must not reach a public price.
+        if (!SupportedCurrencies.Contains(normalized)) return "That currency is not supported by the platform yet.";
+        return null;
+    }
+
+    private static string? ValidateMenu(string? name, string? nameUrdu, string? description)
+    {
+        var cleanName = CleanText(name);
+        if (cleanName is null || cleanName.Length > 160) return "A menu name of at most 160 characters is required.";
+        if (CleanText(nameUrdu) is { Length: > 160 }) return "The Urdu name must be at most 160 characters.";
+        if (CleanText(description) is { Length: > 1000 }) return "The description must be at most 1000 characters.";
+        return null;
+    }
+
+    private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal) { "PKR" };
+
+    private static string NormalizeCurrency(string? currency)
+        => string.IsNullOrWhiteSpace(currency) ? "PKR" : currency.Trim().ToUpperInvariant();
+
+    private static bool IsAbsoluteHttpUrl(string? value)
+    {
+        var clean = CleanText(value);
+        if (clean is null) return true;
+        return clean.Length <= 500
+            && Uri.TryCreate(clean, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+    }
+
+    private void Touch(CatalogProduct row)
+    {
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    /// <summary>
+    /// A product-level change (profile, price, active state, variants, modifiers)
+    /// changes what the NEXT publish of every menu placing that product would
+    /// produce — so each such menu's draft revision moves too, and its
+    /// HasUnpublishedChanges verdict stays truthful even though the menu's own
+    /// rows were not edited (D-076 decision 5). Menus are loaded through the
+    /// tenant-filtered set; the caller's save persists the bumps with the change
+    /// itself.
+    /// </summary>
+    private async Task BumpMenusContainingProductAsync(Guid productId, CancellationToken ct)
+    {
+        var menuIds = await _db.MenuItems.Where(x => x.ProductId == productId)
+            .Select(x => x.MenuId).Distinct().ToListAsync(ct);
+        if (menuIds.Count == 0) return;
+        var menus = await _db.Menus.Where(x => menuIds.Contains(x.Id)).ToListAsync(ct);
+        foreach (var menu in menus) TouchMenu(menu);
+    }
+
+    /// <summary>Every menu-content mutation routes through here: the draft revision
+    /// increments (that is what makes a later publish differ from the live
+    /// snapshot) alongside the standard touch.</summary>
+    private void TouchMenu(CatalogMenu row)
+    {
+        row.Version++;
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    private void StageAudit(Guid storeId, string operation, string entityType, Guid entityId, string? reason)
+    {
+        _db.AuditLogs.Add(new CatalogAuditLog
+        {
+            Id = Guid.NewGuid(), TenantId = CurrentTenantId ?? Guid.Empty, StoreId = storeId,
+            Operation = operation, EntityType = entityType, EntityId = entityId.ToString("N"),
+            ActorId = ActorId, Reason = CleanReason(reason), OccurredAtUtc = UtcNow
+        });
+    }
+
+    private static string? CleanText(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        return value.Trim();
+    }
+
+    private static string? CleanReason(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) return null;
+        var clean = reason.Trim();
+        return clean.Length <= 500 ? clean : clean[..500];
+    }
+
+    private static (int Page, int Size) NormalizePage(int page, int size)
+        => (Math.Max(1, page), Math.Clamp(size, 1, 100));
+}

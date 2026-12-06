@@ -1,4 +1,5 @@
 using CoreKit.Access.Persistence;
+using CoreKit.Catalog.Persistence;
 using CoreKit.Identity.Persistence;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
@@ -117,6 +118,7 @@ public sealed class WebHttpHost : IAsyncDisposable
             await sp.GetRequiredService<AccessDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<SubscriptionDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<StoreDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<CatalogDbContext>().Database.EnsureCreatedAsync();
         }
         app.LogCorsConfigurationWarning(allowedOrigins);
         await app.SeedInitialAdminAsync();
@@ -180,6 +182,7 @@ public sealed class WebHttpHost : IAsyncDisposable
             options => options.AddInterceptors(new RegisterSqliteChrFunction()));
         Replace<SubscriptionDbContext>(services, Path.Combine(directory, "subscription.db"));
         Replace<StoreDbContext>(services, Path.Combine(directory, "store.db"));
+        Replace<CatalogDbContext>(services, Path.Combine(directory, "catalog.db"));
     }
 
     /// <summary>The Access.Tests precedent (AccessBackgroundContextTests):

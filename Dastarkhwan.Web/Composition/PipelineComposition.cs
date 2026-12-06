@@ -2,6 +2,7 @@ using CoreKit.Access.Contracts;
 using CoreKit.Access.Endpoints;
 using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
+using CoreKit.Catalog.Persistence;
 using CoreKit.Identity.Constants;
 using CoreKit.Identity.Endpoints;
 using CoreKit.Identity.Persistence;
@@ -48,6 +49,9 @@ public static class PipelineComposition
             // FIVE contexts; readiness must probe all five — a dead Store
             // database previously still reported "ready".
             StoreDbContext store,
+            // D-076: startup migrates six contexts; readiness probes all six — a
+            // dead Catalog database must not report "ready" (the QA-6 rule).
+            CatalogDbContext catalog,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -61,7 +65,8 @@ public static class PipelineComposition
                         tenant.Database.CanConnectAsync(timeout.Token),
                         access.Database.CanConnectAsync(timeout.Token),
                         subscription.Database.CanConnectAsync(timeout.Token),
-                        store.Database.CanConnectAsync(timeout.Token));
+                        store.Database.CanConnectAsync(timeout.Token),
+                        catalog.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;
@@ -204,6 +209,7 @@ public static class PipelineComposition
         app.MapStore();
         app.MapStoreQrValidation();
         app.MapStorefront();
+        app.MapCatalog();
         app.MapOnboarding();
         app.MapOnboardingBusiness();
         app.MapAccess();

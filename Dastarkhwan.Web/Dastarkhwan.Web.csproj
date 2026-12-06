@@ -22,12 +22,14 @@
     <ProjectReference Include="..\CoreKit.Tenant\CoreKit.Tenant.csproj" />
     <ProjectReference Include="..\CoreKit.Subscription\CoreKit.Subscription.csproj" />
     <ProjectReference Include="..\CoreKit.Store\CoreKit.Store.csproj" />
+    <ProjectReference Include="..\CoreKit.Catalog\CoreKit.Catalog.csproj" />
     <ProjectReference Include="..\Dastarkhwan.Integration\Dastarkhwan.Integration.csproj" />
     <ProjectReference Include="..\CoreKit.Identity.Contracts\CoreKit.Identity.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Access.Contracts\CoreKit.Access.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Tenant.Contracts\CoreKit.Tenant.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Subscription.Contracts\CoreKit.Subscription.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Store.Contracts\CoreKit.Store.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.Catalog.Contracts\CoreKit.Catalog.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

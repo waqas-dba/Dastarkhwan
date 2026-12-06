@@ -1,0 +1,575 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using ClosedXML.Excel;
+using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Catalog.Services;
+
+/// <summary>
+/// CatalogService — Excel import/export (Phase 6, CAT-13/CAT-14). Import is a
+/// STAGED workflow: the workbook is sniffed, bounded and parsed into staged
+/// rows the merchant reviews and edits; confirm applies the rows THROUGH the
+/// module's own service operations (products, variants, sections, placements —
+/// with their validations and audit) into a DRAFT menu, exactly once. Nothing
+/// here publishes, and duplicates are never silently overwritten: a name match
+/// is a visible UpdateMatched resolution the merchant can change to Skip.
+/// </summary>
+public sealed partial class CatalogService
+{
+    private const long MaxImportBytes = 5L * 1024 * 1024;
+    private const string XlsxContentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+    // ---------------------------------------------------------------------------
+    // Staging
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogImportSessionDetailDto>> StageImportAsync(
+        Stream content, string? fileName, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogImportSessionDetailDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        ArgumentNullException.ThrowIfNull(content);
+        var name = CleanText(fileName) ?? "import.xlsx";
+        if (!name.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
+            return Fail<CatalogImportSessionDetailDto>("catalog.import_unsupported_file",
+                "Only .xlsx workbooks are supported (.xls is not).", 400);
+
+        // Bounded read: one byte past the limit is enough to reject the file.
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = await content.ReadAsync(chunk, ct)) > 0)
+        {
+            buffer.Write(chunk, 0, read);
+            if (buffer.Length > MaxImportBytes)
+                return Fail<CatalogImportSessionDetailDto>("catalog.import_too_large",
+                    "The workbook is larger than the 5 MB import limit.", 400);
+        }
+        var bytes = buffer.ToArray();
+        // Content sniffing beyond the extension (spec §10.7): a real .xlsx is a
+        // ZIP package — its first four bytes are the ZIP local-header magic.
+        if (bytes.Length < 4 || bytes[0] != 0x50 || bytes[1] != 0x4B || bytes[2] != 0x03 || bytes[3] != 0x04)
+            return Fail<CatalogImportSessionDetailDto>("catalog.import_unsupported_file",
+                "The file is not an .xlsx workbook (its content is not a ZIP package).", 400);
+        // Decompression guard: the 5 MB cap bounds the COMPRESSED bytes, but the
+        // parser materializes the expanded XML — a hostile workbook can expand
+        // orders of magnitude past its package size. The uncompressed total is
+        // summed from the ZIP directory BEFORE the parser ever runs.
+        try
+        {
+            using var zip = new System.IO.Compression.ZipArchive(
+                new MemoryStream(bytes), System.IO.Compression.ZipArchiveMode.Read);
+            long expanded = 0;
+            foreach (var entry in zip.Entries)
+            {
+                expanded += entry.Length;
+                if (expanded > 50L * 1024 * 1024)
+                    return Fail<CatalogImportSessionDetailDto>("catalog.import_too_large",
+                        "The workbook's expanded content exceeds the import limit.", 400);
+            }
+        }
+        catch (System.IO.InvalidDataException)
+        {
+            return Fail<CatalogImportSessionDetailDto>("catalog.import_unsupported_file",
+                "The file is not a readable .xlsx workbook.", 400);
+        }
+
+        var parsed = CatalogWorkbookParser.Parse(bytes);
+        if (parsed.FailureCode is not null)
+            return Fail<CatalogImportSessionDetailDto>(parsed.FailureCode,
+                parsed.FailureCode == "catalog.import_too_large"
+                    ? "The workbook exceeds the import limits (20 sheets, 5,000 rows per sheet, 50 columns, 10,000 staged rows)."
+                    : "The workbook could not be read as an .xlsx file.", 400);
+
+        // Name matching at staging time: a row whose product name already
+        // exists in the store is SUGGESTED UpdateMatched — visible to the
+        // merchant, never silently applied.
+        var existing = await _db.Products.AsNoTracking()
+            .Where(x => x.StoreId == scope!.Store.StoreId)
+            .Select(x => new { x.Id, x.Name }).ToListAsync(ct);
+        var byName = existing.GroupBy(x => NormalizeMatchKey(x.Name))
+            .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.OrdinalIgnoreCase);
+
+        var session = new CatalogImportSession
+        {
+            Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
+            FileName = name.Length <= 260 ? name : name[..260],
+            Status = CatalogImportStatus.Staged,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        foreach (var row in parsed.Rows!)
+        {
+            session.Rows.Add(new CatalogImportRow
+            {
+                Id = Guid.NewGuid(), SessionId = session.Id,
+                SheetName = row.SheetName, RowNumber = row.RowNumber,
+                SectionName = row.SectionName, ProductName = row.ProductName,
+                NameUrdu = row.NameUrdu, Description = row.Description,
+                Price = row.Price, PriceIsFormula = row.PriceIsFormula,
+                VariantCandidatesJson = row.VariantCandidates.Count == 0 ? null
+                    : JsonSerializer.Serialize(row.VariantCandidates),
+                MatchedProductId = row.ProductName.Length > 0
+                    && byName.TryGetValue(NormalizeMatchKey(row.ProductName), out var matched)
+                    ? matched : null,
+                Error = row.Error
+            });
+        }
+        _db.ImportSessions.Add(session);
+        StageAudit(scope.Store.StoreId, "catalog.import_staged", "import_session", session.Id,
+            $"{session.Rows.Count} rows from {name}");
+        if (await TrySaveAsync<CatalogImportSessionDetailDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogImportSessionDetailDto>.Success(ToSessionDetailDto(session));
+    }
+
+    public async Task<CatalogResult<CatalogImportSessionDetailDto>> GetImportSessionAsync(
+        Guid sessionId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogImportSessionDetailDto>(
+            CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var session = await SessionRowAsync(scope!, sessionId, ct);
+        if (session is null)
+            return Fail<CatalogImportSessionDetailDto>("catalog.not_found", "Import session was not found.", 404);
+        return CatalogResult<CatalogImportSessionDetailDto>.Success(ToSessionDetailDto(session));
+    }
+
+    public async Task<CatalogResult<CatalogImportRowDto>> UpdateImportRowAsync(
+        Guid sessionId, Guid rowId, UpdateCatalogImportRowRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogImportRowDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogImportRowDto>("catalog.validation", "Row details are required.");
+        var session = await SessionRowAsync(scope!, sessionId, ct);
+        if (session is null)
+            return Fail<CatalogImportRowDto>("catalog.not_found", "Import session was not found.", 404);
+        if (session.Status != CatalogImportStatus.Staged)
+            return Fail<CatalogImportRowDto>("catalog.import_not_staged",
+                "Only a staged import can be edited; this session is already closed.", 409);
+        var row = session.Rows.FirstOrDefault(x => x.Id == rowId);
+        if (row is null)
+            return Fail<CatalogImportRowDto>("catalog.not_found", "Import row was not found.", 404);
+
+        row.SectionName = CleanText(request.SectionName);
+        row.ProductName = CleanText(request.ProductName) ?? string.Empty;
+        row.NameUrdu = CleanText(request.NameUrdu);
+        row.Description = CleanText(request.Description);
+        if (request.Price != row.Price)
+            // A merchant-entered price replaces the staged one: it is no longer
+            // a formula's cached value, so the flag clears with it.
+            row.PriceIsFormula = false;
+        row.Price = request.Price;
+        row.Resolution = request.Resolution;
+        row.AcceptVariants = request.AcceptVariants;
+        // The match follows the EDITED name: renaming the row re-resolves which
+        // existing product (if any) an UpdateMatched would apply to.
+        row.MatchedProductId = row.ProductName.Length == 0 ? null
+            : await _db.Products.AsNoTracking()
+                .Where(x => x.StoreId == scope!.Store.StoreId)
+                .Select(x => new { x.Id, x.Name })
+                .FirstOrDefaultAsync(x => x.Name == row.ProductName, ct) is { } exact
+                ? exact.Id
+                : await MatchByNormalizedNameAsync(scope!.Store.StoreId, row.ProductName, ct);
+        // The merchant's edit re-validates the row: the error is recomputed
+        // from the edited values, so fixing the row clears it.
+        row.Error = ValidateImportRow(row.ProductName, row.Price);
+        if (await TrySaveAsync<CatalogImportRowDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogImportRowDto>.Success(ToRowDto(row));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Confirm / discard
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogImportConfirmResultDto>> ConfirmImportAsync(
+        Guid sessionId, ConfirmCatalogImportRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogImportConfirmResultDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var session = await SessionRowAsync(scope!, sessionId, ct);
+        if (session is null)
+            return Fail<CatalogImportConfirmResultDto>("catalog.not_found", "Import session was not found.", 404);
+        if (session.Status == CatalogImportStatus.Confirmed)
+            // Idempotent confirm: the recorded outcome, nothing re-applied.
+            return CatalogResult<CatalogImportConfirmResultDto>.Success(
+                new CatalogImportConfirmResultDto(session.Id, session.AppliedCount, 0, 0));
+        if (session.Status == CatalogImportStatus.Discarded)
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_not_staged",
+                "This import was discarded and cannot be confirmed.", 409);
+
+        // Target menu: the named one, or the lazily ensured default. Draft only —
+        // imports NEVER publish.
+        CatalogMenu target;
+        if (request?.TargetMenuId is { } targetId)
+        {
+            var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogImportConfirmResultDto>(scope!, targetId, ct);
+            if (menuFailure is not null) return menuFailure;
+            target = menu!;
+        }
+        else
+        {
+            target = await EnsureDefaultMenuAsync(scope!, ct);
+            if (target.Status == CatalogMenuStatus.Archived)
+                return Fail<CatalogImportConfirmResultDto>("catalog.menu_archived",
+                    "The default menu is archived and cannot receive an import.", 409);
+        }
+
+        var applied = 0; var skipped = 0; var failed = 0;
+        var sectionCache = new Dictionary<string, Guid?>(StringComparer.OrdinalIgnoreCase);
+        // Products created by THIS confirm, by normalized name: a second row in
+        // the same file naming the same new product applies as an update of the
+        // product the first row just created — never as a duplicate product.
+        var createdByName = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in session.Rows.OrderBy(x => x.SheetName, StringComparer.Ordinal)
+                     .ThenBy(x => x.RowNumber).ToArray())
+        {
+            if (row.Error is not null) { failed++; continue; }
+            var resolution = row.Resolution == CatalogImportRowResolution.Undecided
+                ? (row.MatchedProductId is not null
+                    ? CatalogImportRowResolution.UpdateMatched
+                    : CatalogImportRowResolution.AddNew)
+                : row.Resolution;
+            if (resolution == CatalogImportRowResolution.Skip) { skipped++; continue; }
+            if (resolution == CatalogImportRowResolution.AddNew
+                && createdByName.TryGetValue(NormalizeMatchKey(row.ProductName), out var createdId))
+            {
+                row.MatchedProductId = createdId;
+                resolution = CatalogImportRowResolution.UpdateMatched;
+            }
+            var ok = resolution == CatalogImportRowResolution.UpdateMatched
+                ? await ApplyUpdateMatchedAsync(scope!, target, row, sectionCache, ct)
+                : await ApplyAddNewAsync(scope!, target, row, sectionCache, createdByName, ct);
+            if (ok) applied++; else failed++;
+        }
+
+        // M-2 hardening: a nested operation's failure path may have cleared the
+        // change tracker mid-confirm, detaching the session instance — the
+        // close-out therefore re-resolves the session through the context, so
+        // the Confirmed mark can never become a silent no-op save.
+        var toClose = await _db.ImportSessions.SingleAsync(x => x.Id == session.Id, ct);
+        toClose.Status = CatalogImportStatus.Confirmed;
+        toClose.ConfirmedAtUtc = UtcNow;
+        toClose.AppliedCount = applied;
+        toClose.TargetMenuId = target.Id;
+        StageAudit(scope!.Store.StoreId, "catalog.import_confirmed", "import_session", session.Id,
+            $"applied {applied}, skipped {skipped}, failed {failed}");
+        if (await TrySaveAsync<CatalogImportConfirmResultDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogImportConfirmResultDto>.Success(
+            new CatalogImportConfirmResultDto(session.Id, applied, skipped, failed));
+    }
+
+    private async Task<bool> ApplyAddNewAsync(
+        Scope scope, CatalogMenu target, CatalogImportRow row,
+        Dictionary<string, Guid?> sectionCache, Dictionary<string, Guid> createdByName,
+        CancellationToken ct)
+    {
+        var created = await CreateProductAsync(new CreateCatalogProductRequest(
+            row.ProductName, row.NameUrdu, row.Description, null, null, row.Price), ct);
+        if (!created.IsSuccess) return false;
+        var product = created.Value!;
+        createdByName[NormalizeMatchKey(row.ProductName)] = product.Id;
+        await ApplyVariantsAsync(product.Id, row, ct);
+        return await PlaceOnMenuAsync(scope, target, product.Id, row, sectionCache,
+            updatePlacementPrice: false, ct);
+    }
+
+    private async Task<bool> ApplyUpdateMatchedAsync(
+        Scope scope, CatalogMenu target, CatalogImportRow row,
+        Dictionary<string, Guid?> sectionCache, CancellationToken ct)
+    {
+        if (row.MatchedProductId is not { } productId) return false;
+        var existing = await GetProductAsync(productId, ct);
+        if (!existing.IsSuccess) return false;
+        var current = existing.Value!;
+        var updated = await UpdateProductAsync(productId, new UpdateCatalogProductRequest(
+            row.ProductName,
+            row.NameUrdu ?? current.NameUrdu,
+            row.Description ?? current.Description,
+            current.DescriptionUrdu, current.ImageUrl,
+            row.Price ?? current.BasePrice, current.Currency), ct);
+        if (!updated.IsSuccess) return false;
+        await ApplyVariantsAsync(productId, row, ct);
+        return await PlaceOnMenuAsync(scope, target, productId, row, sectionCache,
+            updatePlacementPrice: true, ct);
+    }
+
+    /// <summary>Accepted variant candidates become variants of the product —
+    /// best-effort per candidate: a duplicate name is skipped, never fatal.</summary>
+    private async Task ApplyVariantsAsync(Guid productId, CatalogImportRow row, CancellationToken ct)
+    {
+        if (!row.AcceptVariants) return;
+        foreach (var candidate in ReadCandidates(row))
+        {
+            if (candidate.Price is null) continue;
+            await CreateVariantAsync(productId,
+                new CreateCatalogVariantRequest(candidate.ColumnName, Price: candidate.Price.Value), ct);
+        }
+    }
+
+    /// <summary>
+    /// Places the product on the target menu under the row's section (created on
+    /// first use). An already-placed product is not an error and is never
+    /// duplicated: for a matched update with a staged price, the existing
+    /// placement's price is updated to the staged price; otherwise the existing
+    /// placement is left exactly as it was.
+    /// </summary>
+    private async Task<bool> PlaceOnMenuAsync(
+        Scope scope, CatalogMenu target, Guid productId, CatalogImportRow row,
+        Dictionary<string, Guid?> sectionCache, bool updatePlacementPrice, CancellationToken ct)
+    {
+        Guid? sectionId = null;
+        var sectionName = CleanText(row.SectionName);
+        if (sectionName is not null)
+        {
+            if (!sectionCache.TryGetValue(sectionName, out sectionId))
+            {
+                // Section identity is case-insensitive for the merchant (the
+                // cache already is); the lookup compares the same way, in
+                // memory — a menu's section set is small.
+                var menuSections = await _db.MenuSections.AsNoTracking()
+                    .Where(x => x.MenuId == target.Id).ToListAsync(ct);
+                var existingSection = menuSections.FirstOrDefault(
+                    x => string.Equals(x.Name, sectionName, StringComparison.OrdinalIgnoreCase));
+                if (existingSection is not null) sectionId = existingSection.Id;
+                else
+                {
+                    var createdSection = await CreateSectionAsync(target.Id,
+                        new CreateCatalogMenuSectionRequest(sectionName), ct);
+                    // A section that cannot be created FAILS the row — the
+                    // product is never silently placed unsectioned instead.
+                    if (!createdSection.IsSuccess) return false;
+                    sectionId = createdSection.Value!.Id;
+                }
+                sectionCache[sectionName] = sectionId;
+            }
+        }
+
+        var existingItem = await _db.MenuItems.AsNoTracking().FirstOrDefaultAsync(
+            x => x.MenuId == target.Id && x.ProductId == productId && x.SectionId == sectionId, ct);
+        if (existingItem is not null)
+        {
+            if (updatePlacementPrice && row.Price is not null)
+            {
+                var item = await _db.MenuItems.FirstAsync(x => x.Id == existingItem.Id, ct);
+                var updated = await UpdateMenuItemAsync(target.Id, item.Id, new UpdateCatalogMenuItemRequest(
+                    item.SectionId, row.Price, item.Description, item.DescriptionUrdu,
+                    item.DisplayOrder, item.IsAvailable, item.DineIn, item.Takeaway,
+                    item.WhatsAppOrdering, item.Delivery), ct);
+                return updated.IsSuccess;
+            }
+            return true;
+        }
+        var added = await AddMenuItemAsync(target.Id,
+            new CreateCatalogMenuItemRequest(productId, sectionId), ct);
+        return added.IsSuccess;
+    }
+
+    public async Task<CatalogResult<bool>> DiscardImportAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<bool>(CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var session = await SessionRowAsync(scope!, sessionId, ct);
+        if (session is null)
+            return Fail<bool>("catalog.not_found", "Import session was not found.", 404);
+        if (session.Status == CatalogImportStatus.Confirmed)
+            return Fail<bool>("catalog.import_not_staged",
+                "A confirmed import cannot be discarded; its changes are already in the draft.", 409);
+        if (session.Status == CatalogImportStatus.Discarded)
+            return CatalogResult<bool>.Success(true);
+        session.Status = CatalogImportStatus.Discarded;
+        StageAudit(scope!.Store.StoreId, "catalog.import_discarded", "import_session", session.Id, null);
+        if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
+        return CatalogResult<bool>.Success(true);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Export
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogFileDto>> ExportMenuXlsxAsync(
+        Guid? menuId, Guid? branchId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogFileDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var data = await BuildExportAsync(scope!, menuId, branchId, ct);
+        if (!data.IsSuccess)
+            return Fail<CatalogFileDto>(data.Failure!.Code, data.Failure.Message, data.Failure.HttpStatus);
+
+        var (menuName, columns, rows) = data.Value;
+        using var workbook = new XLWorkbook();
+        var sheet = workbook.Worksheets.Add("Menu");
+        for (var c = 0; c < columns.Count; c++)
+            sheet.Cell(1, c + 1).Value = columns[c];
+        for (var r = 0; r < rows.Count; r++)
+            for (var c = 0; c < columns.Count; c++)
+            {
+                var cell = sheet.Cell(r + 2, c + 1);
+                var value = rows[r][c];
+                if (value is decimal number) cell.Value = number;
+                else if (value is not null) cell.Value = value.ToString();
+            }
+        sheet.Columns().AdjustToContents();
+        using var stream = new MemoryStream();
+        workbook.SaveAs(stream);
+        return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
+            stream.ToArray(), $"{menuName}-menu.xlsx", XlsxContentType));
+    }
+
+    public async Task<CatalogResult<CatalogFileDto>> ExportMenuCsvAsync(
+        Guid? menuId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogFileDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var data = await BuildExportAsync(scope!, menuId, branchId: null, ct);
+        if (!data.IsSuccess)
+            return Fail<CatalogFileDto>(data.Failure!.Code, data.Failure.Message, data.Failure.HttpStatus);
+
+        var (menuName, columns, rows) = data.Value;
+        var csv = new StringBuilder();
+        csv.AppendLine(string.Join(",", columns.Select(EscapeCsv)));
+        foreach (var row in rows)
+            csv.AppendLine(string.Join(",", row.Select(v => EscapeCsv(FormatCsvValue(v)))));
+        return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
+            Encoding.UTF8.GetBytes(csv.ToString()), $"{menuName}-menu.csv", "text/csv"));
+    }
+
+    /// <summary>The shared export projection: one row per placement (section,
+    /// product, Urdu name, description, resolved price, currency) plus one
+    /// column per distinct variant name carrying that variant's absolute price —
+    /// the shape the importer reads back (extra price columns stage as variant
+    /// candidates), so an export → import round trip preserves the catalog.</summary>
+    private async Task<CatalogResult<(string MenuName, IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<object?>> Rows)>>
+        BuildExportAsync(Scope scope, Guid? menuId, Guid? branchId, CancellationToken ct)
+    {
+        var menu = menuId is { } id
+            ? await MenuRowAsync(scope, id, ct)
+            : await EnsureDefaultMenuAsync(scope, ct);
+        if (menu is null)
+            return Fail<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>)>(
+                "catalog.not_found", "Menu was not found.", 404);
+        if (branchId is { } exportBranch
+            && await ResolveOwnBranchAsync(scope, exportBranch, ct) is null)
+            return Fail<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>)>(
+                "catalog.not_found", "Branch was not found.", 404);
+        var detail = await BuildDetailAsync(menu, ct);
+        var productIds = detail.Items.Select(i => i.ProductId).Distinct().ToArray();
+        var variants = await _db.ProductVariants.AsNoTracking()
+            .Where(x => productIds.Contains(x.ProductId) && x.IsActive)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ToListAsync(ct);
+        var variantNames = variants.Select(v => v.Name).Distinct(StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        var overrides = branchId is { } bid
+            ? await _db.BranchItemOverrides.AsNoTracking()
+                .Where(x => x.BranchId == bid).ToDictionaryAsync(x => x.MenuItemId, ct)
+            : new Dictionary<Guid, CatalogBranchItemOverride>();
+        var sectionNames = detail.Sections.ToDictionary(s => s.Id, s => s.Name);
+
+        var columns = new List<string> { "Section", "Product", "Urdu Name", "Description", "Price", "Currency" };
+        columns.AddRange(variantNames);
+        var rows = new List<IReadOnlyList<object?>>();
+        foreach (var item in detail.Items.OrderBy(i => i.DisplayOrder))
+        {
+            // The detail DTO's ResolvedPrice already composed item ?? product
+            // base; a branch override price outranks both (decision 3).
+            var resolved = overrides.TryGetValue(item.Id, out var ov) && ov.Price is not null
+                ? ov.Price : item.ResolvedPrice;
+            var cells = new List<object?>
+            {
+                item.SectionId is { } sid ? sectionNames.GetValueOrDefault(sid) : null,
+                item.ProductName, item.ProductNameUrdu,
+                item.Description, resolved, item.Currency
+            };
+            foreach (var variantName in variantNames)
+                cells.Add(variants.FirstOrDefault(v => v.ProductId == item.ProductId && v.Name == variantName)?.Price);
+            rows.Add(cells);
+        }
+        var slug = menu.Name.ToLowerInvariant().Replace(' ', '-');
+        return CatalogResult<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>)>
+            .Success((slug, columns, rows));
+    }
+
+    /// <summary>CSV formula-injection defense: a cell whose text begins with
+    /// =, +, -, @ (or a control character before one of those) is prefixed with
+    /// a single quote so spreadsheet applications render it as text, never as
+    /// a formula — the export must not become an attack on the merchant's own
+    /// spreadsheet, or anyone they share it with.</summary>
+    private static string EscapeCsv(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        var v = value;
+        var probeStart = 0;
+        while (probeStart < v.Length && (char.IsWhiteSpace(v[probeStart]) || char.IsControl(v[probeStart])))
+            probeStart++;
+        var probe = v[probeStart..];
+        if (probe.Length > 0 && probe[0] is '=' or '+' or '-' or '@')
+            v = "'" + v;
+        if (v.Contains(',') || v.Contains('"') || v.Contains('\n') || v.Contains('\r'))
+            v = "\"" + v.Replace("\"", "\"\"") + "\"";
+        return v;
+    }
+
+    private static string? FormatCsvValue(object? value) => value switch
+    {
+        null => null,
+        decimal d => d.ToString(CultureInfo.InvariantCulture),
+        _ => value.ToString()
+    };
+
+    // ---------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------
+
+    private async Task<CatalogImportSession?> SessionRowAsync(Scope scope, Guid sessionId, CancellationToken ct)
+        => await _db.ImportSessions.Include(x => x.Rows)
+            .FirstOrDefaultAsync(x => x.Id == sessionId && x.StoreId == scope.Store.StoreId, ct);
+
+    private static string NormalizeMatchKey(string name) => name.Trim().ToLowerInvariant();
+
+    private async Task<Guid?> MatchByNormalizedNameAsync(Guid storeId, string productName, CancellationToken ct)
+    {
+        var key = NormalizeMatchKey(productName);
+        var candidates = await _db.Products.AsNoTracking()
+            .Where(x => x.StoreId == storeId).Select(x => new { x.Id, x.Name }).ToListAsync(ct);
+        return candidates.FirstOrDefault(x => NormalizeMatchKey(x.Name) == key)?.Id;
+    }
+
+    private static string? ValidateImportRow(string productName, decimal? price)
+    {
+        if (string.IsNullOrWhiteSpace(productName)) return "The product name is missing.";
+        if (productName.Trim().Length > 160) return "The product name is longer than 160 characters.";
+        if (price is < 0) return "The price is negative.";
+        return null;
+    }
+
+    private static IReadOnlyList<CatalogImportVariantCandidateDto> ReadCandidates(CatalogImportRow row)
+    {
+        if (string.IsNullOrWhiteSpace(row.VariantCandidatesJson)) return Array.Empty<CatalogImportVariantCandidateDto>();
+        try
+        {
+            return JsonSerializer.Deserialize<List<CatalogImportVariantCandidateDto>>(row.VariantCandidatesJson)
+                ?? (IReadOnlyList<CatalogImportVariantCandidateDto>)Array.Empty<CatalogImportVariantCandidateDto>();
+        }
+        catch (JsonException)
+        {
+            return Array.Empty<CatalogImportVariantCandidateDto>();
+        }
+    }
+
+    private static CatalogImportSessionDetailDto ToSessionDetailDto(CatalogImportSession session) => new(
+        new CatalogImportSessionDto(session.Id, session.FileName, session.Status, session.TargetMenuId,
+            session.Rows.Count, session.AppliedCount, session.CreatedAtUtc, session.ConfirmedAtUtc),
+        session.Rows.OrderBy(x => x.SheetName, StringComparer.Ordinal).ThenBy(x => x.RowNumber)
+            .Select(ToRowDto).ToArray());
+
+    private static CatalogImportRowDto ToRowDto(CatalogImportRow row) => new(
+        row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.NameUrdu,
+        row.Description, row.Price, row.PriceIsFormula, ReadCandidates(row), row.Resolution,
+        row.MatchedProductId, row.AcceptVariants, row.Error);
+}

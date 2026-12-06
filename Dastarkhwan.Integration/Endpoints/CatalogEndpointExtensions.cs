@@ -1,0 +1,199 @@
+using CoreKit.Access.Endpoints;
+using CoreKit.Catalog.Contracts;
+using Dastarkhwan.Integration.Authorization;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+
+namespace Dastarkhwan.Integration.Endpoints;
+
+/// <summary>Composes Catalog use cases with the host's Access permissions; the module never depends on Access.</summary>
+public static class CatalogEndpointExtensions
+{
+    public static IEndpointRouteBuilder MapCatalog(this IEndpointRouteBuilder app, string prefix = "/catalog")
+    {
+        var group = app.MapGroup(prefix).WithTags("Catalog");
+
+        // Products: reads require catalog.view, writes require catalog.manage plus
+        // the tenant.write rate limit, and the service layer re-checks both (fresh
+        // on writes) — the Store endpoint discipline verbatim.
+        group.MapPost("/products", async (CreateCatalogProductRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CreateProductAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapGet("/products", async (int? page, int? pageSize, string? search, ICatalogService service, CancellationToken ct) =>
+            Results.Ok(await service.ListProductsAsync(page ?? 1, pageSize ?? 20, search, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapGet("/products/{productId:guid}", async (Guid productId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.GetProductAsync(productId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapPut("/products/{productId:guid}", async (Guid productId, UpdateCatalogProductRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateProductAsync(productId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/deactivate", async (Guid productId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeactivateProductAsync(productId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/activate", async (Guid productId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ActivateProductAsync(productId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Menus: the default menu read is the lazy-initialization surface (D-076
+        // decision 6) — the first Catalog call for a store ensures it exists.
+        group.MapGet("/menus/default", async (ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.GetDefaultMenuAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapGet("/menus", async (int? page, int? pageSize, ICatalogService service, CancellationToken ct) =>
+            Results.Ok(await service.ListMenusAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapPost("/menus", async (CreateCatalogMenuRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CreateMenuAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapGet("/menus/{menuId:guid}", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.GetMenuAsync(menuId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapPut("/menus/{menuId:guid}", async (Guid menuId, UpdateCatalogMenuRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateMenuAsync(menuId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/menus/{menuId:guid}/archive", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ArchiveMenuAsync(menuId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // Publish (Phase 5): the explicit, atomic snapshot flip — the only way
+        // draft content reaches the public menu. Folds under catalog.manage
+        // (D-076 decision 9).
+        group.MapPost("/menus/{menuId:guid}/publish", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.PublishMenuAsync(menuId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Sections: dumb organization labels on the menu, same write discipline.
+        group.MapPost("/menus/{menuId:guid}/sections", async (Guid menuId, CreateCatalogMenuSectionRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CreateSectionAsync(menuId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/menus/{menuId:guid}/sections/{sectionId:guid}", async (Guid menuId, Guid sectionId, UpdateCatalogMenuSectionRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateSectionAsync(menuId, sectionId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/menus/{menuId:guid}/sections/{sectionId:guid}/deactivate", async (Guid menuId, Guid sectionId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeactivateSectionAsync(menuId, sectionId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/menus/{menuId:guid}/sections/{sectionId:guid}/activate", async (Guid menuId, Guid sectionId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ActivateSectionAsync(menuId, sectionId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Menu items: placements of products on the menu.
+        group.MapPost("/menus/{menuId:guid}/items", async (Guid menuId, CreateCatalogMenuItemRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.AddMenuItemAsync(menuId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/menus/{menuId:guid}/items/{itemId:guid}", async (Guid menuId, Guid itemId, UpdateCatalogMenuItemRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateMenuItemAsync(menuId, itemId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/menus/{menuId:guid}/items/{itemId:guid}", async (Guid menuId, Guid itemId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.RemoveMenuItemAsync(menuId, itemId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Product detail: the product with its variants and modifier groups —
+        // the Menu Builder's product editor read (Phase 3).
+        group.MapGet("/products/{productId:guid}/detail", async (Guid productId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.GetProductDetailAsync(productId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+
+        // Variants: absolute-priced versions of a product (Phase 3).
+        group.MapPost("/products/{productId:guid}/variants", async (Guid productId, CreateCatalogVariantRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CreateVariantAsync(productId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/products/{productId:guid}/variants/{variantId:guid}", async (Guid productId, Guid variantId, UpdateCatalogVariantRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateVariantAsync(productId, variantId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/variants/{variantId:guid}/deactivate", async (Guid productId, Guid variantId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeactivateVariantAsync(productId, variantId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/variants/{variantId:guid}/activate", async (Guid productId, Guid variantId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ActivateVariantAsync(productId, variantId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Modifier groups and their modifiers (Phase 3).
+        group.MapPost("/products/{productId:guid}/modifier-groups", async (Guid productId, CreateCatalogModifierGroupRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CreateModifierGroupAsync(productId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/products/{productId:guid}/modifier-groups/{groupId:guid}", async (Guid productId, Guid groupId, UpdateCatalogModifierGroupRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateModifierGroupAsync(productId, groupId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/deactivate", async (Guid productId, Guid groupId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeactivateModifierGroupAsync(productId, groupId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/activate", async (Guid productId, Guid groupId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ActivateModifierGroupAsync(productId, groupId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/modifiers", async (Guid productId, Guid groupId, CreateCatalogModifierRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CreateModifierAsync(productId, groupId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/products/{productId:guid}/modifier-groups/{groupId:guid}/modifiers/{modifierId:guid}", async (Guid productId, Guid groupId, Guid modifierId, UpdateCatalogModifierRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateModifierAsync(productId, groupId, modifierId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/modifiers/{modifierId:guid}/deactivate", async (Guid productId, Guid groupId, Guid modifierId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeactivateModifierAsync(productId, groupId, modifierId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/modifiers/{modifierId:guid}/activate", async (Guid productId, Guid groupId, Guid modifierId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ActivateModifierAsync(productId, groupId, modifierId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Menu branch assignment: replace-set; empty = all branches (Phase 4).
+        group.MapPut("/menus/{menuId:guid}/branches", async (Guid menuId, SetCatalogMenuBranchesRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.SetMenuBranchesAsync(menuId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Branch item overrides: per-branch price and availability (Phase 3).
+        group.MapGet("/menus/{menuId:guid}/items/{itemId:guid}/branch-overrides", async (Guid menuId, Guid itemId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ListBranchOverridesAsync(menuId, itemId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapPut("/menus/{menuId:guid}/items/{itemId:guid}/branch-overrides/{branchId:guid}", async (Guid menuId, Guid itemId, Guid branchId, SetCatalogBranchOverrideRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.SetBranchOverrideAsync(menuId, itemId, branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/menus/{menuId:guid}/items/{itemId:guid}/branch-overrides/{branchId:guid}", async (Guid menuId, Guid itemId, Guid branchId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ClearBranchOverrideAsync(menuId, itemId, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
+        // Excel import/export (Phase 6): the staged workflow — upload, review,
+        // confirm — plus menu exports. Import/export fold under catalog.manage
+        // (D-076 decision 9); the upload is a multipart form post, so
+        // antiforgery is disabled for that route (the API's JSON posture: the
+        // request is authenticated and permission-gated, and the service
+        // enforces the size limit while reading the stream).
+        group.MapPost("/import", async (IFormFile file, ICatalogExcelService service, CancellationToken ct) =>
+        {
+            await using var stream = file.OpenReadStream();
+            return ToHttp(await service.StageImportAsync(stream, file.FileName, ct));
+        }).RequireAuthorization().RequireAccessPermission("catalog.manage")
+            .RequireRateLimiting("tenant.write").DisableAntiforgery();
+        group.MapGet("/import/{sessionId:guid}", async (Guid sessionId, ICatalogExcelService service, CancellationToken ct) =>
+            ToHttp(await service.GetImportSessionAsync(sessionId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapPut("/import/{sessionId:guid}/rows/{rowId:guid}", async (Guid sessionId, Guid rowId, UpdateCatalogImportRowRequest request, ICatalogExcelService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateImportRowAsync(sessionId, rowId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/import/{sessionId:guid}/confirm", async (Guid sessionId, ConfirmCatalogImportRequest? request, ICatalogExcelService service, CancellationToken ct) =>
+            ToHttp(await service.ConfirmImportAsync(sessionId, request ?? new ConfirmCatalogImportRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/import/{sessionId:guid}", async (Guid sessionId, ICatalogExcelService service, CancellationToken ct) =>
+            ToHttp(await service.DiscardImportAsync(sessionId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapGet("/export.xlsx", async (Guid? menuId, Guid? branchId, ICatalogExcelService service, CancellationToken ct) =>
+            ToFile(await service.ExportMenuXlsxAsync(menuId, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage");
+        group.MapGet("/export.csv", async (Guid? menuId, ICatalogExcelService service, CancellationToken ct) =>
+            ToFile(await service.ExportMenuCsvAsync(menuId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage");
+
+        group.MapGet("/audit", async (int? page, int? pageSize, ICatalogService service, CancellationToken ct) =>
+            Results.Ok(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        return app;
+    }
+
+    private static IResult ToHttp<T>(CatalogResult<T> result)
+        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
+            "catalog", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+
+    private static IResult ToFile(CatalogResult<CatalogFileDto> result)
+        => result.IsSuccess
+            ? Results.File(result.Value!.Content, result.Value.ContentType, result.Value.FileName)
+            : CanonicalProblem.Create(
+                "catalog", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+}

@@ -1,0 +1,528 @@
+using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Catalog.Services;
+
+/// <summary>
+/// CatalogService — variants and modifiers (Phase 3, CAT-07). Both are
+/// product-scoped configuration: they ride every menu placement of the product,
+/// so every mutation bumps the draft revision of each menu placing the product
+/// (the next publish then differs from the live snapshot — decision 5).
+/// Name uniqueness within the parent is pre-checked and database-backstopped by
+/// unique indexes, mirroring the product and section discipline.
+/// </summary>
+public sealed partial class CatalogService
+{
+    // ---------------------------------------------------------------------------
+    // Product detail
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogProductDetailDto>> GetProductDetailAsync(
+        Guid productId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductDetailDto>(
+            CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogProductDetailDto>("catalog.not_found", "Product was not found.", 404);
+        return CatalogResult<CatalogProductDetailDto>.Success(
+            await BuildProductDetailAsync(product, ct));
+    }
+
+    private async Task<CatalogProductDetailDto> BuildProductDetailAsync(
+        CatalogProduct product, CancellationToken ct)
+    {
+        var variants = await _db.ProductVariants.AsNoTracking()
+            .Where(x => x.ProductId == product.Id)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        var groups = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => x.ProductId == product.Id)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
+            .Include(x => x.Modifiers)
+            .ToListAsync(ct);
+        return new CatalogProductDetailDto(
+            ToDto(product),
+            variants.Select(ToVariantDto).ToArray(),
+            groups.Select(ToGroupDto).ToArray());
+    }
+
+    // ---------------------------------------------------------------------------
+    // Variants
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogProductVariantDto>> CreateVariantAsync(
+        Guid productId, CreateCatalogVariantRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductVariantDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogProductVariantDto>("catalog.validation", "Variant details are required.");
+        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.Price) is { } error)
+            return Fail<CatalogProductVariantDto>("catalog.validation", error);
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogProductVariantDto>("catalog.not_found", "Product was not found.", 404);
+
+        var name = CleanText(request.Name)!;
+        if (await _db.ProductVariants.AnyAsync(x => x.ProductId == productId && x.Name == name, ct))
+            return DuplicateVariantName();
+
+        var row = new CatalogProductVariant
+        {
+            Id = Guid.NewGuid(), ProductId = productId, Name = name,
+            NameUrdu = CleanText(request.NameUrdu), Price = request.Price,
+            DisplayOrder = request.DisplayOrder, IsActive = true,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.ProductVariants.Add(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.variant_created", "variant", row.Id, null);
+        try
+        {
+            if (await TrySaveAsync<CatalogProductVariantDto>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return DuplicateVariantName();
+        }
+        return CatalogResult<CatalogProductVariantDto>.Success(ToVariantDto(row));
+    }
+
+    public async Task<CatalogResult<CatalogProductVariantDto>> UpdateVariantAsync(
+        Guid productId, Guid variantId, UpdateCatalogVariantRequest request,
+        CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductVariantDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogProductVariantDto>("catalog.validation", "Variant details are required.");
+        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.Price) is { } error)
+            return Fail<CatalogProductVariantDto>("catalog.validation", error);
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogProductVariantDto>("catalog.not_found", "Product was not found.", 404);
+        var row = await VariantRowAsync(productId, variantId, ct);
+        if (row is null)
+            return Fail<CatalogProductVariantDto>("catalog.not_found", "Variant was not found.", 404);
+
+        var name = CleanText(request.Name)!;
+        if (!string.Equals(row.Name, name, StringComparison.Ordinal)
+            && await _db.ProductVariants.AnyAsync(
+                x => x.ProductId == productId && x.Name == name && x.Id != row.Id, ct))
+            return DuplicateVariantName();
+
+        var priceChanged = row.Price != request.Price;
+        row.Name = name;
+        row.NameUrdu = CleanText(request.NameUrdu);
+        row.Price = request.Price;
+        row.DisplayOrder = request.DisplayOrder;
+        Touch(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId,
+            priceChanged ? "catalog.variant_price_changed" : "catalog.variant_updated",
+            "variant", row.Id, null);
+        try
+        {
+            if (await TrySaveAsync<CatalogProductVariantDto>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return DuplicateVariantName();
+        }
+        return CatalogResult<CatalogProductVariantDto>.Success(ToVariantDto(row));
+    }
+
+    public Task<CatalogResult<CatalogProductVariantDto>> DeactivateVariantAsync(
+        Guid productId, Guid variantId, CancellationToken ct = default)
+        => SetVariantActiveAsync(productId, variantId, false, "catalog.variant_deactivated", ct);
+
+    public Task<CatalogResult<CatalogProductVariantDto>> ActivateVariantAsync(
+        Guid productId, Guid variantId, CancellationToken ct = default)
+        => SetVariantActiveAsync(productId, variantId, true, "catalog.variant_activated", ct);
+
+    private async Task<CatalogResult<CatalogProductVariantDto>> SetVariantActiveAsync(
+        Guid productId, Guid variantId, bool active, string operation, CancellationToken ct)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogProductVariantDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogProductVariantDto>("catalog.not_found", "Product was not found.", 404);
+        var row = await VariantRowAsync(productId, variantId, ct);
+        if (row is null)
+            return Fail<CatalogProductVariantDto>("catalog.not_found", "Variant was not found.", 404);
+        if (row.IsActive == active)
+            return CatalogResult<CatalogProductVariantDto>.Success(ToVariantDto(row));
+        row.IsActive = active;
+        Touch(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, operation, "variant", row.Id, null);
+        if (await TrySaveAsync<CatalogProductVariantDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogProductVariantDto>.Success(ToVariantDto(row));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Modifier groups
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogModifierGroupDto>> CreateModifierGroupAsync(
+        Guid productId, CreateCatalogModifierGroupRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogModifierGroupDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogModifierGroupDto>("catalog.validation", "Modifier group details are required.");
+        if (ValidateGroup(request.Name, request.NameUrdu, request.IsRequired,
+                request.MinSelections, request.MaxSelections) is { } error)
+            return Fail<CatalogModifierGroupDto>("catalog.validation", error);
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogModifierGroupDto>("catalog.not_found", "Product was not found.", 404);
+
+        var name = CleanText(request.Name)!;
+        if (await _db.ModifierGroups.AnyAsync(x => x.ProductId == productId && x.Name == name, ct))
+            return DuplicateGroupName();
+
+        var row = new CatalogModifierGroup
+        {
+            Id = Guid.NewGuid(), ProductId = productId, Name = name,
+            NameUrdu = CleanText(request.NameUrdu), IsRequired = request.IsRequired,
+            MinSelections = request.MinSelections, MaxSelections = request.MaxSelections,
+            DisplayOrder = request.DisplayOrder, IsActive = true,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.ModifierGroups.Add(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.modifier_group_created", "modifier_group", row.Id, null);
+        try
+        {
+            if (await TrySaveAsync<CatalogModifierGroupDto>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return DuplicateGroupName();
+        }
+        return CatalogResult<CatalogModifierGroupDto>.Success(ToGroupDto(row));
+    }
+
+    public async Task<CatalogResult<CatalogModifierGroupDto>> UpdateModifierGroupAsync(
+        Guid productId, Guid groupId, UpdateCatalogModifierGroupRequest request,
+        CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogModifierGroupDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogModifierGroupDto>("catalog.validation", "Modifier group details are required.");
+        if (ValidateGroup(request.Name, request.NameUrdu, request.IsRequired,
+                request.MinSelections, request.MaxSelections) is { } error)
+            return Fail<CatalogModifierGroupDto>("catalog.validation", error);
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogModifierGroupDto>("catalog.not_found", "Product was not found.", 404);
+        var row = await GroupRowAsync(productId, groupId, ct);
+        if (row is null)
+            return Fail<CatalogModifierGroupDto>("catalog.not_found", "Modifier group was not found.", 404);
+
+        var name = CleanText(request.Name)!;
+        if (!string.Equals(row.Name, name, StringComparison.Ordinal)
+            && await _db.ModifierGroups.AnyAsync(
+                x => x.ProductId == productId && x.Name == name && x.Id != row.Id, ct))
+            return DuplicateGroupName();
+
+        row.Name = name;
+        row.NameUrdu = CleanText(request.NameUrdu);
+        row.IsRequired = request.IsRequired;
+        row.MinSelections = request.MinSelections;
+        row.MaxSelections = request.MaxSelections;
+        row.DisplayOrder = request.DisplayOrder;
+        Touch(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.modifier_group_updated", "modifier_group", row.Id, null);
+        try
+        {
+            if (await TrySaveAsync<CatalogModifierGroupDto>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return DuplicateGroupName();
+        }
+        return CatalogResult<CatalogModifierGroupDto>.Success(await ReloadGroupDtoAsync(row.Id, ct));
+    }
+
+    public Task<CatalogResult<CatalogModifierGroupDto>> DeactivateModifierGroupAsync(
+        Guid productId, Guid groupId, CancellationToken ct = default)
+        => SetGroupActiveAsync(productId, groupId, false, "catalog.modifier_group_deactivated", ct);
+
+    public Task<CatalogResult<CatalogModifierGroupDto>> ActivateModifierGroupAsync(
+        Guid productId, Guid groupId, CancellationToken ct = default)
+        => SetGroupActiveAsync(productId, groupId, true, "catalog.modifier_group_activated", ct);
+
+    private async Task<CatalogResult<CatalogModifierGroupDto>> SetGroupActiveAsync(
+        Guid productId, Guid groupId, bool active, string operation, CancellationToken ct)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogModifierGroupDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogModifierGroupDto>("catalog.not_found", "Product was not found.", 404);
+        var row = await GroupRowAsync(productId, groupId, ct);
+        if (row is null)
+            return Fail<CatalogModifierGroupDto>("catalog.not_found", "Modifier group was not found.", 404);
+        if (row.IsActive == active)
+            return CatalogResult<CatalogModifierGroupDto>.Success(await ReloadGroupDtoAsync(row.Id, ct));
+        row.IsActive = active;
+        Touch(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, operation, "modifier_group", row.Id, null);
+        if (await TrySaveAsync<CatalogModifierGroupDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogModifierGroupDto>.Success(await ReloadGroupDtoAsync(row.Id, ct));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Modifiers
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<CatalogModifierDto>> CreateModifierAsync(
+        Guid productId, Guid groupId, CreateCatalogModifierRequest request,
+        CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogModifierDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogModifierDto>("catalog.validation", "Modifier details are required.");
+        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.PriceDelta) is { } error)
+            return Fail<CatalogModifierDto>("catalog.validation", error);
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Product was not found.", 404);
+        var group = await GroupRowAsync(productId, groupId, ct);
+        if (group is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Modifier group was not found.", 404);
+
+        var name = CleanText(request.Name)!;
+        if (await _db.Modifiers.AnyAsync(x => x.GroupId == groupId && x.Name == name, ct))
+            return DuplicateModifierName();
+
+        var row = new CatalogModifier
+        {
+            Id = Guid.NewGuid(), GroupId = groupId, Name = name,
+            NameUrdu = CleanText(request.NameUrdu), PriceDelta = request.PriceDelta,
+            DisplayOrder = request.DisplayOrder, IsActive = true,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.Modifiers.Add(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.modifier_created", "modifier", row.Id, null);
+        try
+        {
+            if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return DuplicateModifierName();
+        }
+        return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
+    }
+
+    public async Task<CatalogResult<CatalogModifierDto>> UpdateModifierAsync(
+        Guid productId, Guid groupId, Guid modifierId, UpdateCatalogModifierRequest request,
+        CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogModifierDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogModifierDto>("catalog.validation", "Modifier details are required.");
+        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.PriceDelta) is { } error)
+            return Fail<CatalogModifierDto>("catalog.validation", error);
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Product was not found.", 404);
+        var group = await GroupRowAsync(productId, groupId, ct);
+        if (group is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Modifier group was not found.", 404);
+        var row = await ModifierRowAsync(groupId, modifierId, ct);
+        if (row is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Modifier was not found.", 404);
+
+        var name = CleanText(request.Name)!;
+        if (!string.Equals(row.Name, name, StringComparison.Ordinal)
+            && await _db.Modifiers.AnyAsync(
+                x => x.GroupId == groupId && x.Name == name && x.Id != row.Id, ct))
+            return DuplicateModifierName();
+
+        var priceChanged = row.PriceDelta != request.PriceDelta;
+        row.Name = name;
+        row.NameUrdu = CleanText(request.NameUrdu);
+        row.PriceDelta = request.PriceDelta;
+        row.DisplayOrder = request.DisplayOrder;
+        Touch(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId,
+            priceChanged ? "catalog.modifier_price_changed" : "catalog.modifier_updated",
+            "modifier", row.Id, null);
+        try
+        {
+            if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return DuplicateModifierName();
+        }
+        return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
+    }
+
+    public Task<CatalogResult<CatalogModifierDto>> DeactivateModifierAsync(
+        Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default)
+        => SetModifierActiveAsync(productId, groupId, modifierId, false,
+            "catalog.modifier_deactivated", ct);
+
+    public Task<CatalogResult<CatalogModifierDto>> ActivateModifierAsync(
+        Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default)
+        => SetModifierActiveAsync(productId, groupId, modifierId, true,
+            "catalog.modifier_activated", ct);
+
+    private async Task<CatalogResult<CatalogModifierDto>> SetModifierActiveAsync(
+        Guid productId, Guid groupId, Guid modifierId, bool active, string operation,
+        CancellationToken ct)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogModifierDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Product was not found.", 404);
+        var group = await GroupRowAsync(productId, groupId, ct);
+        if (group is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Modifier group was not found.", 404);
+        var row = await ModifierRowAsync(groupId, modifierId, ct);
+        if (row is null)
+            return Fail<CatalogModifierDto>("catalog.not_found", "Modifier was not found.", 404);
+        if (row.IsActive == active)
+            return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
+        row.IsActive = active;
+        Touch(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, operation, "modifier", row.Id, null);
+        if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;
+        return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------
+
+    private static string? ValidateNamedPrice(string? name, string? nameUrdu, decimal price)
+    {
+        var cleanName = CleanText(name);
+        if (cleanName is null || cleanName.Length > 120)
+            return "A name of at most 120 characters is required.";
+        if (CleanText(nameUrdu) is { Length: > 160 })
+            return "The Urdu name must be at most 160 characters.";
+        if (price < 0) return "The price cannot be negative.";
+        return null;
+    }
+
+    private static string? ValidateGroup(
+        string? name, string? nameUrdu, bool isRequired, int min, int max)
+    {
+        var cleanName = CleanText(name);
+        if (cleanName is null || cleanName.Length > 120)
+            return "A group name of at most 120 characters is required.";
+        if (CleanText(nameUrdu) is { Length: > 160 })
+            return "The Urdu name must be at most 160 characters.";
+        // The modifier selection rules (spec §7.6): bounds must be sane, and a
+        // required group must force at least one selection. The database check
+        // constraint CK_CAT_ModifierGroups_SelectionRules backstops this.
+        if (min < 0 || max < 1 || min > max || (isRequired && min < 1))
+            return "Selection rules are invalid: minimum cannot be negative, maximum must be at least one, minimum cannot exceed maximum, and a required group needs a minimum of at least one.";
+        return null;
+    }
+
+    private static CatalogResult<CatalogProductVariantDto> DuplicateVariantName()
+        => Fail<CatalogProductVariantDto>("catalog.duplicate_variant_name",
+            "A variant with that name already exists on this product.", 409);
+
+    private static CatalogResult<CatalogModifierGroupDto> DuplicateGroupName()
+        => Fail<CatalogModifierGroupDto>("catalog.duplicate_modifier_group_name",
+            "A modifier group with that name already exists on this product.", 409);
+
+    private static CatalogResult<CatalogModifierDto> DuplicateModifierName()
+        => Fail<CatalogModifierDto>("catalog.duplicate_modifier_name",
+            "A modifier with that name already exists in this group.", 409);
+
+    private Task<CatalogProductVariant?> VariantRowAsync(
+        Guid productId, Guid variantId, CancellationToken ct)
+        => _db.ProductVariants.FirstOrDefaultAsync(
+            x => x.Id == variantId && x.ProductId == productId, ct);
+
+    private Task<CatalogModifierGroup?> GroupRowAsync(
+        Guid productId, Guid groupId, CancellationToken ct)
+        => _db.ModifierGroups.FirstOrDefaultAsync(
+            x => x.Id == groupId && x.ProductId == productId, ct);
+
+    private Task<CatalogModifier?> ModifierRowAsync(
+        Guid groupId, Guid modifierId, CancellationToken ct)
+        => _db.Modifiers.FirstOrDefaultAsync(
+            x => x.Id == modifierId && x.GroupId == groupId, ct);
+
+    private async Task<CatalogModifierGroupDto> ReloadGroupDtoAsync(Guid groupId, CancellationToken ct)
+    {
+        var group = await _db.ModifierGroups.AsNoTracking()
+            .Include(x => x.Modifiers)
+            .SingleAsync(x => x.Id == groupId, ct);
+        return ToGroupDto(group);
+    }
+
+    private void Touch(CatalogProductVariant row)
+    {
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    private void Touch(CatalogModifierGroup row)
+    {
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    private void Touch(CatalogModifier row)
+    {
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    private static CatalogProductVariantDto ToVariantDto(CatalogProductVariant row) => new(
+        row.Id, row.ProductId, row.Name, row.NameUrdu, row.Price, row.DisplayOrder,
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+
+    private static CatalogModifierDto ToModifierDto(CatalogModifier row) => new(
+        row.Id, row.GroupId, row.Name, row.NameUrdu, row.PriceDelta, row.DisplayOrder,
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+
+    private static CatalogModifierGroupDto ToGroupDto(CatalogModifierGroup row) => new(
+        row.Id, row.ProductId, row.Name, row.NameUrdu, row.IsRequired,
+        row.MinSelections, row.MaxSelections, row.DisplayOrder, row.IsActive,
+        row.Modifiers.OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id)
+            .Select(ToModifierDto).ToArray(),
+        row.CreatedAtUtc, row.UpdatedAtUtc);
+}

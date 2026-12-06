@@ -1,0 +1,86 @@
+using System.Text.Json;
+
+namespace CoreKit.Catalog.Domain;
+
+/// <summary>
+/// The published snapshot's content model (D-076 decision 5): the composed menu,
+/// frozen at publish time as ONE JSONB document. This is the ONLY shape the
+/// public menu and the order validator ever read — draft edits cannot leak into
+/// it, and later product/variant/modifier changes cannot rewrite history. The
+/// branch overrides are frozen per item (branch id → price/availability) so a
+/// branch read is a lookup in the document, never a draft join. Availability
+/// legs that depend on the READ context (the branch's own channel configuration
+/// and open state) are deliberately NOT frozen — Store composes those at read.
+/// </summary>
+public sealed record CatalogPublishedContent(
+    int SourceDraftVersion,
+    IReadOnlyList<CatalogPublishedSection> Sections,
+    IReadOnlyList<CatalogPublishedItem> UnsectionedItems,
+    IReadOnlyList<Guid> BranchIds);
+
+/// <summary>One frozen section. Inactive sections never reach the snapshot.</summary>
+public sealed record CatalogPublishedSection(
+    Guid SectionId, string Name, string? NameUrdu, int DisplayOrder,
+    IReadOnlyList<CatalogPublishedItem> Items);
+
+/// <summary>
+/// One frozen placement: everything a public read or an order validation needs,
+/// denormalized at publish — product display identity, the placement's price
+/// legs, channel applicability, the ACTIVE variants and modifier groups (with
+/// their active modifiers), and the branch overrides in force at publish time.
+/// Items whose product was inactive at publish are excluded by the publisher,
+/// not carried dead.
+/// </summary>
+public sealed record CatalogPublishedItem(
+    Guid MenuItemId, Guid ProductId, string Name, string? NameUrdu,
+    string? Description, string? DescriptionUrdu, string? ImageUrl,
+    decimal? ItemPrice, decimal? ProductBasePrice, string Currency,
+    bool IsAvailable, bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
+    IReadOnlyList<CatalogPublishedVariant> Variants,
+    IReadOnlyList<CatalogPublishedModifierGroup> ModifierGroups,
+    IReadOnlyList<CatalogPublishedBranchOverride> BranchOverrides);
+
+/// <summary>One frozen variant: id (order lines reference it), display identity, absolute price.</summary>
+public sealed record CatalogPublishedVariant(Guid VariantId, string Name, string? NameUrdu, decimal Price);
+
+/// <summary>One frozen modifier group with its selection rules and active modifiers.</summary>
+public sealed record CatalogPublishedModifierGroup(
+    Guid GroupId, string Name, string? NameUrdu, bool IsRequired, int MinSelections, int MaxSelections,
+    IReadOnlyList<CatalogPublishedModifier> Modifiers);
+
+/// <summary>One frozen modifier: id, display identity, additive delta.</summary>
+public sealed record CatalogPublishedModifier(Guid ModifierId, string Name, string? NameUrdu, decimal PriceDelta);
+
+/// <summary>One frozen branch override: the branch's price leg (null = fall
+/// through) and its availability leg, kept separate (decisions 3 and 4).</summary>
+public sealed record CatalogPublishedBranchOverride(Guid BranchId, decimal? Price, bool IsAvailable);
+
+/// <summary>Snapshot (de)serialization: System.Text.Json, web defaults — the one
+/// serializer for the snapshot document, used by the publisher (Phase 5) and by
+/// every reader, so the frozen shape can never drift between write and read.
+/// Deserialize NEVER throws: a malformed or structurally incomplete document
+/// (corruption, tampering) answers null, and readers treat null as "no usable
+/// snapshot" — the generic failure, never a 500.</summary>
+public static class CatalogPublishedContentSerializer
+{
+    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web);
+
+    public static string Serialize(CatalogPublishedContent content) => JsonSerializer.Serialize(content, Options);
+
+    public static CatalogPublishedContent? Deserialize(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            var content = JsonSerializer.Deserialize<CatalogPublishedContent>(json, Options);
+            // A "{}" document deserializes with null collections: structurally
+            // incomplete snapshots are unusable, not partially readable.
+            return content is { Sections: not null, UnsectionedItems: not null, BranchIds: not null }
+                ? content : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+}

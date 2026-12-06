@@ -518,6 +518,43 @@ public interface IStorePublicProfile
     Task<StorePublicBranchDto?> GetPublicBranchAsync(string? slug, string? branchCode, DateTime utcInstant, CancellationToken ct = default);
 }
 
+/// <summary>
+/// The internal identity of a publicly visible store, for composition code
+/// (Catalog's public menu): ids and tenant — deliberately NOT part of the
+/// anonymous DTO surface (the ST-09 DTOs carry no Guids by design). Reachable
+/// only through <see cref="IStorePublicLookup"/>, which applies the STR-FR-027
+/// visibility truth table before answering, so an id handed out here always
+/// names a store that may be served publicly right now.
+/// </summary>
+public sealed record StorePublicIdentity(Guid StoreId, Guid TenantId, string Slug, string Name);
+
+/// <summary>The internal identity of one Active branch of a publicly visible
+/// store, addressed by its public code under the store's slug.</summary>
+public sealed record StorePublicBranchIdentity(Guid BranchId, string Code, string Name, bool IsMain, string Timezone);
+
+/// <summary>
+/// The composition lookup beside <see cref="IStorePublicProfile"/> (Catalog
+/// Phase 4, CAT-09): the public DTOs carry no ids by design, yet composition
+/// code serving a slug-addressed surface needs the store's and branch's
+/// identities to read its OWN module's data. This contract supplies exactly
+/// that, under the same visibility discipline: the store resolves ONLY when
+/// Active AND IsPublic AND its tenant is Active (STR-FR-027), and every other
+/// state answers the same null — no existence oracle. Callers are trusted
+/// server code (Integration endpoints, Catalog's resolver); the identities
+/// returned must never be projected into an anonymous response.
+/// </summary>
+public interface IStorePublicLookup
+{
+    /// <summary>The identity of the publicly visible store behind a slug
+    /// (current or alias), or null when the store is not publicly visible.</summary>
+    Task<StorePublicIdentity?> GetPublicStoreAsync(string? slug, CancellationToken ct = default);
+
+    /// <summary>The identity of one Active branch of the publicly visible store
+    /// behind a slug, addressed by its public code; null indistinguishably for
+    /// a hidden store, an unknown or malformed code, or a non-Active branch.</summary>
+    Task<StorePublicBranchIdentity?> GetPublicBranchIdentityAsync(string? slug, string? branchCode, CancellationToken ct = default);
+}
+
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
 public sealed record StoreFailure(string Code, string Message, int HttpStatus);

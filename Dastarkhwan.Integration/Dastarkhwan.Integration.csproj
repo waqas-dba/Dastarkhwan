@@ -17,6 +17,7 @@
     <ProjectReference Include="..\CoreKit.Tenant.Contracts\CoreKit.Tenant.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Subscription.Contracts\CoreKit.Subscription.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Store.Contracts\CoreKit.Store.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.Catalog.Contracts\CoreKit.Catalog.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

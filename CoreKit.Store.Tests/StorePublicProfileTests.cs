@@ -871,4 +871,54 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.DoesNotContain("IsConfigured", json);
         Assert.DoesNotContain("TokenHash", json);
     }
+
+    // ------------------------------------------- IStorePublicLookup (Catalog P4)
+
+    private IStorePublicLookup Lookup() => new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
+
+    [Fact]
+    public async Task Public_lookup_answers_the_identity_of_a_visible_store_and_its_active_branch()
+    {
+        var (tenantId, slug) = await SetupStoreAsync();
+        var branch = await AddBranchAsync("Main Branch");
+
+        var store = await Lookup().GetPublicStoreAsync(slug);
+        Assert.NotNull(store);
+        Assert.Equal(tenantId, store!.TenantId);
+        Assert.Equal(slug, store.Slug);
+
+        var identity = await Lookup().GetPublicBranchIdentityAsync(slug, branch.Code);
+        Assert.NotNull(identity);
+        Assert.Equal(branch.Id, identity!.BranchId);
+        Assert.Equal(branch.Code, identity.Code);
+        Assert.True(identity.IsMain);
+        Assert.Equal("Asia/Karachi", identity.Timezone);
+    }
+
+    [Fact]
+    public async Task Public_lookup_answers_the_same_null_for_hidden_stores_and_unknown_codes()
+    {
+        var (_, slug) = await SetupStoreAsync();
+        await AddBranchAsync("Main Branch");
+
+        Assert.Null(await Lookup().GetPublicStoreAsync("no-such-store"));
+        Assert.Null(await Lookup().GetPublicBranchIdentityAsync(slug, "no-such-code"));
+        Assert.Null(await Lookup().GetPublicBranchIdentityAsync("no-such-store", "main"));
+        Assert.Null(await Lookup().GetPublicBranchIdentityAsync(slug, "!!bad code!!"));
+
+        // A store that was never published (IsPublic false) is invisible here too.
+        var (_, draftSlug) = await SetupStoreAsync(publish: false);
+        Assert.Null(await Lookup().GetPublicStoreAsync(draftSlug));
+    }
+
+    [Fact]
+    public async Task Public_lookup_hides_a_store_whose_tenant_is_not_active()
+    {
+        var (tenantId, slug) = await SetupStoreAsync();
+        var branch = await AddBranchAsync("Main Branch");
+        _tenantStatus.NonActive.Add(tenantId);
+
+        Assert.Null(await Lookup().GetPublicStoreAsync(slug));
+        Assert.Null(await Lookup().GetPublicBranchIdentityAsync(slug, branch.Code));
+    }
 }

@@ -33,6 +33,8 @@ internal static class SolutionInventory
         "CoreKit.Subscription/CoreKit.Subscription.csproj",
         "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
         "CoreKit.Store/CoreKit.Store.csproj",
+        "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
+        "CoreKit.Catalog/CoreKit.Catalog.csproj",
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
 
@@ -50,6 +52,7 @@ internal static class SolutionInventory
         "CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj",
         "CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj",
         "CoreKit.Store.Tests/CoreKit.Store.Tests.csproj",
+        "CoreKit.Catalog.Tests/CoreKit.Catalog.Tests.csproj",
         "CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj",
         "Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj",
         // D-071: added by D-061 (QA-1) to the solution but never classified; CI #177 caught the drift.
@@ -68,6 +71,7 @@ internal static class SolutionInventory
             ["CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj"] = "CoreKit.Tenant.Tests",
             ["CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj"] = "CoreKit.Subscription.Tests",
             ["CoreKit.Store.Tests/CoreKit.Store.Tests.csproj"] = "CoreKit.Store.Tests",
+            ["CoreKit.Catalog.Tests/CoreKit.Catalog.Tests.csproj"] = "CoreKit.Catalog.Tests",
             ["CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj"] = "CoreKit.Identity.Tests",
             ["Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj"] = "Dastarkhwan.Integration.Tests",
             ["Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj"] = "Dastarkhwan.WebHttp.Tests",
@@ -90,6 +94,8 @@ internal static class SolutionInventory
             ["CoreKit.Subscription/CoreKit.Subscription.csproj"] = "CoreKit.Subscription",
             ["CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj"] = "CoreKit.Store.Contracts",
             ["CoreKit.Store/CoreKit.Store.csproj"] = "CoreKit.Store",
+            ["CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj"] = "CoreKit.Catalog.Contracts",
+            ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = "CoreKit.Catalog",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",
         };
 

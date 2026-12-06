@@ -45,6 +45,8 @@ public sealed class OwnerTemplateOwnershipTests
         Assert.True(catalog.Contains("subscription.payments.submit"));
         Assert.True(catalog.Contains("store.view"));
         Assert.True(catalog.Contains("store.manage"));
+        Assert.True(catalog.Contains("catalog.view"));
+        Assert.True(catalog.Contains("catalog.manage"));
     }
 }
 

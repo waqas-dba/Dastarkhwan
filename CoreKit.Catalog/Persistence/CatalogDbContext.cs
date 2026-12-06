@@ -1,0 +1,246 @@
+using CoreKit.Catalog.Domain;
+using CoreKit.Tenant.Abstractions;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Catalog.Persistence;
+
+/// <summary>Catalog owns every table in this context and persists it in the catalog schema.</summary>
+public sealed class CatalogDbContext : DbContext
+{
+    public const string Schema = "catalog";
+    public const string MigrationsHistoryTable = "__CatalogMigrationsHistory";
+
+    private readonly ICurrentTenant? _currentTenant;
+
+    // The tenant is optional so design-time tooling and tests that never resolve a tenant keep
+    // constructing the context exactly as before; a missing tenant makes the tenant query
+    // filters below match nothing (fail closed), never everything.
+    public CatalogDbContext(DbContextOptions<CatalogDbContext> options, ICurrentTenant? currentTenant = null)
+        : base(options)
+    {
+        _currentTenant = currentTenant;
+    }
+
+    /// <summary>
+    /// Read by the tenant query filters on every query, so it follows the tenant of the moment.
+    /// Null when no tenant is resolved: tenant-scoped queries then return no rows (fail closed),
+    /// the same contract as the Store and Subscription contexts (D-030). Deliberate cross-tenant
+    /// work (the public-menu and order-validation resolvers) opts out per query with
+    /// IgnoreQueryFilters() and always names its tenant explicitly.
+    /// Public because the context is sealed and EF binds the filter to this property.
+    /// </summary>
+    public Guid? CurrentTenantId => _currentTenant?.Id;
+
+    public DbSet<CatalogProduct> Products => Set<CatalogProduct>();
+    public DbSet<CatalogMenu> Menus => Set<CatalogMenu>();
+    public DbSet<CatalogMenuSection> MenuSections => Set<CatalogMenuSection>();
+    public DbSet<CatalogMenuItem> MenuItems => Set<CatalogMenuItem>();
+    public DbSet<CatalogProductVariant> ProductVariants => Set<CatalogProductVariant>();
+    public DbSet<CatalogModifierGroup> ModifierGroups => Set<CatalogModifierGroup>();
+    public DbSet<CatalogModifier> Modifiers => Set<CatalogModifier>();
+    public DbSet<CatalogBranchItemOverride> BranchItemOverrides => Set<CatalogBranchItemOverride>();
+    public DbSet<CatalogMenuBranch> MenuBranches => Set<CatalogMenuBranch>();
+    public DbSet<CatalogPublishedMenu> PublishedMenus => Set<CatalogPublishedMenu>();
+    public DbSet<CatalogImportSession> ImportSessions => Set<CatalogImportSession>();
+    public DbSet<CatalogImportRow> ImportRows => Set<CatalogImportRow>();
+    public DbSet<CatalogAuditLog> AuditLogs => Set<CatalogAuditLog>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.HasDefaultSchema(Schema);
+        b.Entity<CatalogProduct>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_Products"); e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.NameUrdu).HasMaxLength(160);
+            e.Property(x => x.Description).HasMaxLength(2000);
+            e.Property(x => x.DescriptionUrdu).HasMaxLength(2000);
+            e.Property(x => x.ImageUrl).HasMaxLength(500);
+            // Money (D-076): decimal(18,2). NO range check constraint on a decimal
+            // column — SQLite stores decimal as TEXT, where a bare range comparison
+            // misbehaves (the Store ST-03 CAST lesson); non-negativity is enforced
+            // by the service and pinned by tests instead.
+            e.Property(x => x.BasePrice).HasPrecision(18, 2);
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.TenantId, x.StoreId });
+            e.HasIndex(x => new { x.StoreId, x.IsActive });
+        });
+        b.Entity<CatalogMenu>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_Menus"); e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.NameUrdu).HasMaxLength(160);
+            e.Property(x => x.Description).HasMaxLength(1000);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.TenantId, x.StoreId });
+            e.HasIndex(x => new { x.StoreId, x.DisplayOrder });
+            // Exactly one default menu per store (D-076 decision 6): the service's
+            // advisory-locked lazy initialization maintains it; this partial unique
+            // index is the database backstop that makes a second concurrent default
+            // impossible on PostgreSQL (the Store IsMain partial-index precedent).
+            e.HasIndex(x => x.StoreId).IsUnique().HasFilter("\"IsDefault\"");
+            e.HasMany(x => x.Sections).WithOne(x => x.Menu).HasForeignKey(x => x.MenuId).OnDelete(DeleteBehavior.Cascade);
+            e.HasMany(x => x.Items).WithOne(x => x.Menu).HasForeignKey(x => x.MenuId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogMenuSection>(e =>
+        {
+            // No tenant filter: sections are grandchild rows reached through the
+            // tenant-filtered menu (the Store grandchild discipline, STR-SEC-004).
+            // Every read loads them by a MenuId resolved inside the caller's scope.
+            e.ToTable("CAT_MenuSections"); e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(120).IsRequired();
+            e.Property(x => x.NameUrdu).HasMaxLength(160);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // A section's name is taken within its menu for as long as the section
+            // exists — active or not (the Store branch-section rule).
+            e.HasIndex(x => new { x.MenuId, x.Name }).IsUnique();
+            e.HasIndex(x => new { x.MenuId, x.DisplayOrder });
+        });
+        b.Entity<CatalogMenuItem>(e =>
+        {
+            // No tenant filter — same grandchild discipline as sections.
+            e.ToTable("CAT_MenuItems"); e.HasKey(x => x.Id);
+            e.Property(x => x.Price).HasPrecision(18, 2);
+            e.Property(x => x.Description).HasMaxLength(1000);
+            e.Property(x => x.DescriptionUrdu).HasMaxLength(1000);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.MenuId, x.SectionId, x.DisplayOrder });
+            // The duplicate-placement rule's database backstop (the service's
+            // pre-insert check is the friendly path; these are the arbitrators a
+            // concurrent insert cannot both pass). A single unique index cannot
+            // express the rule: NULL SectionId values are distinct under unique
+            // semantics on both providers, so the sectioned and unsectioned
+            // buckets each get their own partial unique index (the Store
+            // partial-index precedent). Explicit names — the property sets
+            // overlap the plain index above, whose default name would collide.
+            e.HasIndex(x => new { x.MenuId, x.ProductId, x.SectionId }).IsUnique()
+                .HasFilter("\"SectionId\" IS NOT NULL")
+                .HasDatabaseName("IX_CAT_MenuItems_MenuId_ProductId_SectionId_Unique");
+            e.HasIndex(x => new { x.MenuId, x.ProductId }).IsUnique()
+                .HasFilter("\"SectionId\" IS NULL")
+                .HasDatabaseName("IX_CAT_MenuItems_MenuId_ProductId_Unsectioned_Unique");
+            // Restrict: a product placed on a menu cannot be deleted under the
+            // placement (products are never hard-deleted at all; this is the
+            // backstop), and a section cannot be deleted under its items
+            // (sections are never hard-deleted either — deactivation only).
+            e.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
+            e.HasOne(x => x.Section).WithMany(x => x.Items).HasForeignKey(x => x.SectionId).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<CatalogProductVariant>(e =>
+        {
+            // No tenant filter — grandchild discipline: variants are reached
+            // through the tenant-filtered product.
+            e.ToTable("CAT_ProductVariants"); e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(120).IsRequired();
+            e.Property(x => x.NameUrdu).HasMaxLength(160);
+            e.Property(x => x.Price).HasPrecision(18, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.ProductId, x.Name }).IsUnique();
+            e.HasIndex(x => new { x.ProductId, x.DisplayOrder });
+            e.HasOne(x => x.Product).WithMany(x => x.Variants).HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogModifierGroup>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through the product.
+            e.ToTable("CAT_ModifierGroups", t =>
+            {
+                // The selection rules the service validates (spec §7.6), restated
+                // as a database backstop. INTEGER comparisons only — provider-safe
+                // on PostgreSQL and SQLite alike (no decimal-as-TEXT hazard).
+                t.HasCheckConstraint("CK_CAT_ModifierGroups_SelectionRules",
+                    "\"MinSelections\" >= 0 AND \"MaxSelections\" >= 1 AND \"MinSelections\" <= \"MaxSelections\" AND (NOT \"IsRequired\" OR \"MinSelections\" >= 1)");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(120).IsRequired();
+            e.Property(x => x.NameUrdu).HasMaxLength(160);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.ProductId, x.Name }).IsUnique();
+            e.HasIndex(x => new { x.ProductId, x.DisplayOrder });
+            e.HasOne(x => x.Product).WithMany(x => x.ModifierGroups).HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogModifier>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through its group.
+            e.ToTable("CAT_Modifiers"); e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(120).IsRequired();
+            e.Property(x => x.NameUrdu).HasMaxLength(160);
+            e.Property(x => x.PriceDelta).HasPrecision(18, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.GroupId, x.Name }).IsUnique();
+            e.HasIndex(x => new { x.GroupId, x.DisplayOrder });
+            e.HasOne(x => x.Group).WithMany(x => x.Modifiers).HasForeignKey(x => x.GroupId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogBranchItemOverride>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through the
+            // filtered menu's item. BranchId is a plain value (Store-owned; no
+            // cross-schema FK), validated through IBranchResolver at write time.
+            e.ToTable("CAT_BranchItemOverrides"); e.HasKey(x => x.Id);
+            e.Property(x => x.Price).HasPrecision(18, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.MenuItemId, x.BranchId }).IsUnique();
+            e.HasIndex(x => x.BranchId);
+            e.HasOne(x => x.MenuItem).WithMany(x => x.BranchOverrides).HasForeignKey(x => x.MenuItemId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogMenuBranch>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through the
+            // filtered menu. One row per (menu, branch): the assignment is a set.
+            e.ToTable("CAT_MenuBranches"); e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.MenuId, x.BranchId }).IsUnique();
+            e.HasIndex(x => x.BranchId);
+            e.HasOne(x => x.Menu).WithMany().HasForeignKey(x => x.MenuId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogPublishedMenu>(e =>
+        {
+            // Tenant-owned: the fail-closed filter applies (the public resolver
+            // opts out per query with IgnoreQueryFilters and names its tenant —
+            // the Store resolver posture).
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_PublishedMenus"); e.HasKey(x => x.Id);
+            e.Property(x => x.Content).HasColumnType("jsonb").IsRequired();
+            e.HasIndex(x => new { x.TenantId, x.StoreId });
+            e.HasIndex(x => new { x.MenuId, x.PublishedVersion }).IsUnique();
+        });
+        b.Entity<CatalogImportSession>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_ImportSessions"); e.HasKey(x => x.Id);
+            e.Property(x => x.FileName).HasMaxLength(260).IsRequired();
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.HasIndex(x => new { x.TenantId, x.StoreId });
+            e.HasMany(x => x.Rows).WithOne(x => x.Session).HasForeignKey(x => x.SessionId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogImportRow>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through the
+            // tenant-filtered session.
+            e.ToTable("CAT_ImportRows"); e.HasKey(x => x.Id);
+            e.Property(x => x.SheetName).HasMaxLength(120).IsRequired();
+            e.Property(x => x.SectionName).HasMaxLength(120);
+            e.Property(x => x.ProductName).HasMaxLength(160).IsRequired();
+            e.Property(x => x.NameUrdu).HasMaxLength(160);
+            e.Property(x => x.Description).HasMaxLength(2000);
+            e.Property(x => x.Price).HasPrecision(18, 2);
+            e.Property(x => x.Resolution).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Error).HasMaxLength(500);
+            e.HasIndex(x => new { x.SessionId, x.SheetName, x.RowNumber });
+        });
+        b.Entity<CatalogAuditLog>(e =>
+        {
+            // The explicit CurrentTenantId != null term keeps the audit set fail-closed
+            // exactly like Store's and Subscription's (D-035): no resolved tenant, no rows.
+            e.HasQueryFilter(x => CurrentTenantId != null && x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_AuditLogs"); e.HasKey(x => x.Id);
+            e.Property(x => x.Operation).HasMaxLength(80).IsRequired();
+            e.Property(x => x.EntityType).HasMaxLength(80).IsRequired();
+            e.Property(x => x.EntityId).HasMaxLength(80).IsRequired();
+            e.Property(x => x.Reason).HasMaxLength(500);
+            e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });
+        });
+    }
+}

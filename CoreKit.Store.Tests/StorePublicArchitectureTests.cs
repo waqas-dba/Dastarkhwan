@@ -265,8 +265,11 @@ public sealed class StorePublicArchitectureTests
         Assert.DoesNotContain("ITableContextResolver", region, StringComparison.Ordinal);
         // Anonymous is opted into per endpoint, the public rate-limit policy
         // rides every route, and no authorization requirement sneaks in.
-        Assert.Equal(3, region.Split(".AllowAnonymous()").Length - 1);
-        Assert.Equal(3, region.Split("RequireRateLimiting(StorePublicPolicy)").Length - 1);
+        // (Five routes since Catalog CAT-09: the three ST-09 profile routes
+        // plus the two published-menu routes, which ride the same discipline
+        // and are handed only ICatalogPublicMenu.)
+        Assert.Equal(5, region.Split(".AllowAnonymous()").Length - 1);
+        Assert.Equal(5, region.Split("RequireRateLimiting(StorePublicPolicy)").Length - 1);
         Assert.DoesNotContain("RequireAuthorization", region, StringComparison.Ordinal);
         Assert.DoesNotContain("RequireAccessPermission", region, StringComparison.Ordinal);
         // The no-store cache posture is pinned on this surface (STR-NFR-004).

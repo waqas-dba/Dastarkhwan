@@ -1,0 +1,305 @@
+using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Domain;
+using CoreKit.Catalog.Persistence;
+using CoreKit.Store.Contracts;
+using CoreKit.Subscription.Contracts;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Catalog.Services;
+
+/// <summary>
+/// Catalog's resolver surface (Phase 4, CAT-09/CAT-11): the anonymous published
+/// menu and the Order module's validation contract. Both read ONLY the published
+/// snapshot the menu points at — never draft rows — and both follow the resolver
+/// posture: queries bypass the tenant query filter with IgnoreQueryFilters and
+/// always name their tenant/store explicitly, because these callers have no
+/// ambient tenant of their own.
+///
+/// Public-menu visibility composes THREE authorities, each fail-closed:
+/// Store's public lookup (the store is Active ∧ public ∧ tenant Active,
+/// STR-FR-027), Subscription's entitlement reader (store.digital_menu via
+/// GetEntitlementAsync — never the numeric-limit reader, whose null is
+/// ambiguous), and Catalog's own snapshot. Any leg failing answers the one
+/// generic null, so the surface is no existence oracle (ST-09 discipline).
+/// </summary>
+public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
+{
+    private readonly CatalogDbContext _db;
+    private readonly IStorePublicLookup? _lookup;
+    private readonly ISubscriptionEntitlementReader? _entitlements;
+    private readonly IBranchResolver? _branches;
+
+    public CatalogResolver(CatalogDbContext db, IStorePublicLookup? lookup = null,
+        ISubscriptionEntitlementReader? entitlements = null, IBranchResolver? branches = null)
+    {
+        _db = db;
+        _lookup = lookup;
+        _entitlements = entitlements;
+        _branches = branches;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Public menu (CAT-09)
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CancellationToken ct = default)
+    {
+        var store = await ResolveVisibleStoreAsync(slug, ct);
+        if (store is null) return null;
+        var published = await LoadPublishedAsync(store, branch: null, ct);
+        if (published is null) return null;
+        var (menu, content) = published.Value;
+        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null);
+    }
+
+    public async Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(
+        string? slug, string? branchCode, CancellationToken ct = default)
+    {
+        if (_lookup is null) return null;
+        var store = await ResolveVisibleStoreAsync(slug, ct);
+        if (store is null) return null;
+        var branch = await _lookup.GetPublicBranchIdentityAsync(slug, branchCode, ct);
+        if (branch is null) return null;
+        var published = await LoadPublishedAsync(store, branch, ct);
+        if (published is null) return null;
+        var (menu, content) = published.Value;
+        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId);
+    }
+
+    /// <summary>Store visibility + the digital-menu entitlement: both legs must
+    /// pass, either failing answers null. The entitlement is read through
+    /// GetEntitlementAsync and must be Configured ∧ Boolean ∧ true — an
+    /// unconfigured key fails closed (decision 11).</summary>
+    private async Task<StorePublicIdentity?> ResolveVisibleStoreAsync(string? slug, CancellationToken ct)
+    {
+        if (_lookup is null || _entitlements is null) return null;
+        var store = await _lookup.GetPublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        var entitlement = await _entitlements.GetEntitlementAsync(
+            store.TenantId, StoreFeatureKeys.DigitalMenu, ct);
+        return entitlement.Configured && entitlement.Type == EntitlementType.Boolean
+            && entitlement.BooleanValue == true ? store : null;
+    }
+
+    /// <summary>
+    /// Finds the store's servable published menu for this read: among the
+    /// store's menus that HAVE a published snapshot, the default menu wins,
+    /// then display order (the MVP serves one menu publicly — the store's
+    /// primary published menu). A branch read additionally requires the menu
+    /// to be assigned to that branch (empty assignment = all branches). The
+    /// snapshot row is loaded by the menu's pointer — one query for the menu,
+    /// one for its snapshot; nothing is cached (a cached answer could keep
+    /// serving a menu the merchant just unpublished by re-publishing).
+    /// </summary>
+    private async Task<(CatalogMenu Menu, CatalogPublishedContent Content)?> LoadPublishedAsync(
+        StorePublicIdentity store, StorePublicBranchIdentity? branch, CancellationToken ct)
+    {
+        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.StoreId == store.StoreId && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        foreach (var menu in menus)
+        {
+            var snapshot = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == menu.PublishedSnapshotId, ct);
+            if (snapshot is null) continue;
+            var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+            if (content is null) continue;
+            if (branch is not null && content.BranchIds.Count > 0
+                && !content.BranchIds.Contains(branch.BranchId))
+                continue;
+            return (menu, content);
+        }
+        return null;
+    }
+
+    private static CatalogPublicMenuDto ProjectPublicMenu(
+        string storeName, string? branchCode, string? branchName,
+        CatalogMenu menu, CatalogPublishedContent content, Guid? branchId)
+    {
+        var sections = new List<CatalogPublicMenuSectionDto>();
+        var unsectioned = ProjectItems(content.UnsectionedItems, branchId);
+        if (unsectioned.Count > 0)
+            sections.Add(new CatalogPublicMenuSectionDto(null, null, unsectioned));
+        foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
+        {
+            var items = ProjectItems(section.Items, branchId);
+            if (items.Count > 0)
+                sections.Add(new CatalogPublicMenuSectionDto(section.Name, section.NameUrdu, items));
+        }
+        return new CatalogPublicMenuDto(storeName, branchCode, branchName,
+            menu.PublishedAtUtc ?? DateTime.MinValue, menu.PublishedVersion, sections);
+    }
+
+    /// <summary>
+    /// The availability + price composition for a public read (decision 4):
+    /// an item is projected only when its item-level leg is available, the
+    /// branch leg (when a branch context and an override exist) is available,
+    /// and a price resolves for this context. Channel applicability is NOT
+    /// filtered here — the store-wide public menu is channel-agnostic display;
+    /// channel composition happens in order validation, where a channel exists.
+    /// </summary>
+    private static IReadOnlyList<CatalogPublicMenuItemDto> ProjectItems(
+        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId)
+    {
+        var result = new List<CatalogPublicMenuItemDto>();
+        foreach (var item in items)
+        {
+            if (!item.IsAvailable) continue;
+            CatalogPublishedBranchOverride? branchOverride = branchId is { } id
+                ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
+                : null;
+            if (branchOverride is { IsAvailable: false }) continue;
+            var price = CatalogPricing.ResolveBasePrice(
+                branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
+            if (price is null) continue;
+            result.Add(new CatalogPublicMenuItemDto(
+                item.Name, item.NameUrdu, item.Description, item.DescriptionUrdu, item.ImageUrl,
+                price.Value, item.Currency,
+                item.Variants.Select(v => new CatalogPublicVariantDto(v.Name, v.NameUrdu, v.Price)).ToArray(),
+                item.ModifierGroups.Select(g => new CatalogPublicModifierGroupDto(
+                    g.Name, g.NameUrdu, g.IsRequired, g.MinSelections, g.MaxSelections,
+                    g.Modifiers.Select(m => new CatalogPublicModifierDto(m.Name, m.NameUrdu, m.PriceDelta)).ToArray())).ToArray()));
+        }
+        return result;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Order validation (CAT-11)
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogOrderValidationResult> ValidateAsync(
+        CatalogOrderValidationRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Lines is null || request.Lines.Count == 0)
+            return CatalogOrderValidationResult.Invalid("catalog.empty_order");
+
+        // Branch ownership: a named branch must BE a branch of this tenant and
+        // store, proven through Store's resolver — a fabricated id, another
+        // store's branch, or an unwired resolver all fail closed. Without this
+        // check a caller could price an order through any branch's overrides
+        // by naming its id.
+        if (request.BranchId is { } namedBranch)
+        {
+            var branch = _branches is null ? null
+                : await _branches.GetBranchAsync(request.TenantId, namedBranch, ct);
+            if (branch is null || branch.StoreId != request.StoreId)
+                return CatalogOrderValidationResult.Invalid("catalog.branch_not_found");
+        }
+
+        // The published menu for THIS store (and branch, when named): the same
+        // selection the public surface makes, minus the public-visibility legs —
+        // an order is a trusted server-side call, so storefront publicity and
+        // the digital-menu entitlement do not gate it; ownership, publication
+        // and assignment do.
+        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == request.TenantId && x.StoreId == request.StoreId
+                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        CatalogPublishedContent? content = null;
+        var anyUsableSnapshot = false;
+        foreach (var menu in menus)
+        {
+            var snapshot = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == menu.PublishedSnapshotId, ct);
+            var parsed = snapshot is null ? null
+                : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+            if (parsed is null) continue;
+            anyUsableSnapshot = true;
+            if (request.BranchId is { } branchId && parsed.BranchIds.Count > 0
+                && !parsed.BranchIds.Contains(branchId))
+                continue;
+            content = parsed;
+            break;
+        }
+        if (content is null)
+            return CatalogOrderValidationResult.Invalid(
+                anyUsableSnapshot ? "catalog.menu_not_assigned" : "catalog.menu_not_published");
+
+        var itemsById = content.Sections.SelectMany(s => s.Items)
+            .Concat(content.UnsectionedItems)
+            .GroupBy(i => i.MenuItemId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        var lines = new List<CatalogValidatedLine>();
+        string? currency = null;
+        foreach (var line in request.Lines)
+        {
+            if (line is null || line.Quantity < 1)
+                return CatalogOrderValidationResult.Invalid("catalog.invalid_quantity");
+            if (!itemsById.TryGetValue(line.MenuItemId, out var item))
+                return CatalogOrderValidationResult.Invalid("catalog.item_not_found");
+            if (currency is null) currency = item.Currency;
+            else if (!string.Equals(currency, item.Currency, StringComparison.Ordinal))
+                return CatalogOrderValidationResult.Invalid("catalog.mixed_currency");
+
+            // Availability composition (decision 4): item leg, branch leg,
+            // channel leg — each is a distinct failure so the Order module can
+            // tell the customer precisely what cannot be sold and why.
+            if (!item.IsAvailable)
+                return CatalogOrderValidationResult.Invalid("catalog.item_unavailable");
+            CatalogPublishedBranchOverride? branchOverride = request.BranchId is { } bid
+                ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == bid)
+                : null;
+            if (branchOverride is { IsAvailable: false })
+                return CatalogOrderValidationResult.Invalid("catalog.item_unavailable");
+            var channelOffered = request.Channel switch
+            {
+                CatalogChannel.DineIn => item.DineIn,
+                CatalogChannel.Takeaway => item.Takeaway,
+                CatalogChannel.WhatsAppOrdering => item.WhatsAppOrdering,
+                CatalogChannel.Delivery => item.Delivery,
+                _ => false
+            };
+            if (!channelOffered)
+                return CatalogOrderValidationResult.Invalid("catalog.channel_not_offered");
+
+            // Variant validity: a product WITH variants requires one; the chosen
+            // variant must be one of the item's published variants.
+            CatalogPublishedVariant? variant = null;
+            if (line.VariantId is { } variantId)
+            {
+                variant = item.Variants.FirstOrDefault(v => v.VariantId == variantId);
+                if (variant is null)
+                    return CatalogOrderValidationResult.Invalid("catalog.variant_invalid");
+            }
+            else if (item.Variants.Count > 0)
+                return CatalogOrderValidationResult.Invalid("catalog.variant_required");
+
+            // Modifier validity + selection rules, per group: every chosen id
+            // must belong to a group of THIS item, no id twice, and each group's
+            // chosen count must satisfy its frozen rules.
+            var chosenIds = (line.ModifierIds ?? Array.Empty<Guid>()).ToArray();
+            if (chosenIds.Length != chosenIds.Distinct().Count())
+                return CatalogOrderValidationResult.Invalid("catalog.modifier_invalid");
+            var deltas = new List<decimal>();
+            foreach (var group in item.ModifierGroups)
+            {
+                var inGroup = group.Modifiers
+                    .Where(m => chosenIds.Contains(m.ModifierId)).ToArray();
+                if (inGroup.Length < group.MinSelections || inGroup.Length > group.MaxSelections)
+                    return CatalogOrderValidationResult.Invalid("catalog.selection_rules");
+                deltas.AddRange(inGroup.Select(m => m.PriceDelta));
+            }
+            var knownModifierIds = item.ModifierGroups
+                .SelectMany(g => g.Modifiers).Select(m => m.ModifierId).ToHashSet();
+            if (chosenIds.Any(id => !knownModifierIds.Contains(id)))
+                return CatalogOrderValidationResult.Invalid("catalog.modifier_invalid");
+
+            // THE price (decision 3): resolved from the frozen legs, variant
+            // replaces, deltas add — the server's number, never the client's.
+            var basePrice = CatalogPricing.ResolveBasePrice(
+                branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
+            var unit = CatalogPricing.ComposeUnitPrice(basePrice, variant?.Price, deltas);
+            if (unit is null)
+                return CatalogOrderValidationResult.Invalid("catalog.price_missing");
+            lines.Add(new CatalogValidatedLine(item.MenuItemId, variant?.VariantId,
+                unit.Value, line.Quantity, unit.Value * line.Quantity, item.Currency));
+        }
+        return CatalogOrderValidationResult.Valid(lines, currency);
+    }
+}

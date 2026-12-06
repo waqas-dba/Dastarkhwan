@@ -28,11 +28,13 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Tenant.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Subscription.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Store.Contracts"] = Array.Empty<string>(),
+            ["CoreKit.Catalog.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts" },
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
             ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts" },
+            ["CoreKit.Catalog"] = new[] { "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts" },
             ["Dastarkhwan.Integration"] = new[]
             {
                 "CoreKit.Identity",
@@ -44,6 +46,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Tenant.Contracts",
                 "CoreKit.Subscription.Contracts",
                 "CoreKit.Store.Contracts",
+                "CoreKit.Catalog.Contracts",
             },
         };
 
@@ -59,6 +62,7 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" },
             ["CoreKit.Identity/CoreKit.Identity.csproj"] = new[] { "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj" },
             ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = new[]
@@ -80,6 +84,13 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"
             },
+            ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = new[]
+            {
+                "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
+                "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
+                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"
+            },
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = new[]
             {
                 "CoreKit.Identity/CoreKit.Identity.csproj",
@@ -91,6 +102,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
+                "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
             },
             ["Dastarkhwan.Web/Dastarkhwan.Web.csproj"] = new[]
             {
@@ -99,6 +111,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Tenant/CoreKit.Tenant.csproj",
                 "CoreKit.Subscription/CoreKit.Subscription.csproj",
                 "CoreKit.Store/CoreKit.Store.csproj",
+                "CoreKit.Catalog/CoreKit.Catalog.csproj",
                 "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
                 "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
@@ -108,6 +121,7 @@ internal static class ModuleBoundaryMatrix
                 // only transitively through their implementation projects.
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
+                "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
             },
         };
 
@@ -135,6 +149,8 @@ internal static class ModuleBoundaryMatrix
             "CoreKit.Subscription",
             "CoreKit.Store.Contracts",
             "CoreKit.Store",
+            "CoreKit.Catalog.Contracts",
+            "CoreKit.Catalog",
             "Dastarkhwan.Integration",
         };
 

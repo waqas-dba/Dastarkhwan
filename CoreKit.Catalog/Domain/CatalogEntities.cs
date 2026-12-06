@@ -1,0 +1,372 @@
+using CoreKit.Catalog.Contracts;
+
+namespace CoreKit.Catalog.Domain;
+
+/// <summary>
+/// A reusable food or drink definition (spec §7.1, D-076): the tenant-store's
+/// product identity, independent of every menu placement. TenantId and StoreId are
+/// carried on the row so the fail-closed tenant query filter applies directly (the
+/// Store discipline). Products are never hard-deleted — end-of-life is
+/// deactivation — because published snapshots and future order history refer to
+/// them by id.
+/// </summary>
+public sealed class CatalogProduct
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public string Name { get; set; } = null!;
+    /// <summary>Optional Urdu name (Unicode). English is the required name; Urdu is
+    /// display enrichment for the storefront, never an identifier.</summary>
+    public string? NameUrdu { get; set; }
+    public string? Description { get; set; }
+    public string? DescriptionUrdu { get; set; }
+    /// <summary>URL reference only — the platform has no file storage (D-076
+    /// decision 8, the Store logo/cover precedent).</summary>
+    public string? ImageUrl { get; set; }
+    /// <summary>The LAST price fallback (D-076 decision 3): menu-item price and
+    /// branch override both outrank it. Null is legitimate — a product priced only
+    /// by its placements (or only by variants) carries no base price.</summary>
+    public decimal? BasePrice { get; set; }
+    /// <summary>ISO 4217 currency code the product's prices are denominated in.
+    /// Validated against the platform's supported set (today: PKR only, the Store
+    /// STR-FR-032 set); the set is the extension point.</summary>
+    public string Currency { get; set; } = "PKR";
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<CatalogProductVariant> Variants { get; set; } = new List<CatalogProductVariant>();
+    public ICollection<CatalogModifierGroup> ModifierGroups { get; set; } = new List<CatalogModifierGroup>();
+}
+
+/// <summary>
+/// A menu: a named collection of placements offered to customers (spec §7.3).
+/// The row is the DRAFT working copy; publication writes an immutable snapshot
+/// (CatalogPublishedMenu, Phase 5) and flips the pointer fields below — the draft
+/// keeps evolving without ever touching what customers see (D-076 decision 5).
+/// Version is the draft revision counter: every content mutation increments it,
+/// and a snapshot records the revision it captured, which is how
+/// "has unpublished changes" is derived without a second copy of the menu.
+/// </summary>
+public sealed class CatalogMenu
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public string Name { get; set; } = null!;
+    public string? NameUrdu { get; set; }
+    public string? Description { get; set; }
+    public int DisplayOrder { get; set; }
+    /// <summary>The store's lazily-initialized default menu (D-076 decision 6):
+    /// exactly one per store, backstopped by the partial unique index
+    /// (StoreId) WHERE IsDefault.</summary>
+    public bool IsDefault { get; set; }
+    public CatalogMenuStatus Status { get; set; } = CatalogMenuStatus.Draft;
+    /// <summary>Draft revision: incremented by every mutation of the menu or its
+    /// content (sections, items, assignments, overrides).</summary>
+    public int Version { get; set; }
+    /// <summary>The current published snapshot, or null when the menu has never
+    /// been published. Written only by the publish operation, atomically with the
+    /// snapshot row itself.</summary>
+    public Guid? PublishedSnapshotId { get; set; }
+    /// <summary>Monotonic publication counter (0 = never published); the snapshot
+    /// row carries the same number.</summary>
+    public int PublishedVersion { get; set; }
+    public DateTime? PublishedAtUtc { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<CatalogMenuSection> Sections { get; set; } = new List<CatalogMenuSection>();
+    public ICollection<CatalogMenuItem> Items { get; set; } = new List<CatalogMenuItem>();
+}
+
+/// <summary>
+/// One section of a menu (D-076 decision 1): a name, an optional Urdu name, a
+/// display order and an active flag — the menu's own organization, nothing more.
+/// NOT Store's BranchSection (physical seating labels share no data with menu
+/// organization). Grandchild row: no TenantId and no tenant filter of its own —
+/// reached through the tenant-filtered menu (the Store grandchild discipline).
+/// Sections are never hard-deleted (deactivation only), so a placement's section
+/// reference can never dangle.
+/// </summary>
+public sealed class CatalogMenuSection
+{
+    public Guid Id { get; set; }
+    public Guid MenuId { get; set; }
+    public CatalogMenu Menu { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    public string? NameUrdu { get; set; }
+    public int DisplayOrder { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<CatalogMenuItem> Items { get; set; } = new List<CatalogMenuItem>();
+}
+
+/// <summary>
+/// The placement of a product on a menu (spec §7.4): menu-specific display data
+/// and price live here, never on the shared product. SectionId is optional (an
+/// unsectioned placement renders in the menu's default group); when set, the
+/// service validates the section belongs to THIS menu — a foreign section
+/// answers as catalog.not_found, never a validation error that would confirm it
+/// exists elsewhere (the Store STR-SEC-003 discipline). The channel booleans are
+/// the item's channel APPLICABILITY (configuration): whether the item is offered
+/// on dine-in / takeaway / WhatsApp / delivery menus — a separate leg from the
+/// branch's channel configuration and entitlement, composed at read (D-076
+/// decision 4). Grandchild row, reached through the filtered menu.
+/// </summary>
+public sealed class CatalogMenuItem
+{
+    public Guid Id { get; set; }
+    public Guid MenuId { get; set; }
+    public CatalogMenu Menu { get; set; } = null!;
+    public Guid? SectionId { get; set; }
+    public CatalogMenuSection? Section { get; set; }
+    public Guid ProductId { get; set; }
+    public CatalogProduct Product { get; set; } = null!;
+    public int DisplayOrder { get; set; }
+    /// <summary>The placement's own price: outranks the product base price, is
+    /// outranked by a branch override (D-076 decision 3). Null = fall through.</summary>
+    public decimal? Price { get; set; }
+    /// <summary>Optional menu-specific description override; null renders the
+    /// product's own description.</summary>
+    public string? Description { get; set; }
+    public string? DescriptionUrdu { get; set; }
+    /// <summary>The item-level availability leg: false = temporarily unavailable
+    /// (sold out today) — distinct from the product's active state, the section's
+    /// active state and any branch override (D-076 decision 4).</summary>
+    public bool IsAvailable { get; set; } = true;
+    public bool DineIn { get; set; } = true;
+    public bool Takeaway { get; set; } = true;
+    public bool WhatsAppOrdering { get; set; } = true;
+    public bool Delivery { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<CatalogBranchItemOverride> BranchOverrides { get; set; } = new List<CatalogBranchItemOverride>();
+}
+
+/// <summary>
+/// A selectable version of a product (spec §7.5): Small / Regular / Large, Single /
+/// Double. Carries its own ABSOLUTE price (D-076 decision 2) — selecting a variant
+/// replaces the resolved item price entirely; there is no adjustment arithmetic
+/// to disagree about. Grandchild row, reached through the tenant-filtered product.
+/// </summary>
+public sealed class CatalogProductVariant
+{
+    public Guid Id { get; set; }
+    public Guid ProductId { get; set; }
+    public CatalogProduct Product { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    public string? NameUrdu { get; set; }
+    public decimal Price { get; set; }
+    public int DisplayOrder { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
+/// A set of related customer choices attached to a product (spec §7.6): "Extra
+/// toppings", "Choose a drink". The selection rules (IsRequired, MinSelections,
+/// MaxSelections) are validated server-side at configuration time AND re-validated
+/// against every order line by the order-validation contract — a frontend hint is
+/// never the authority. Product-scoped: the group rides every menu placement of
+/// the product. Grandchild row, reached through the filtered product.
+/// </summary>
+public sealed class CatalogModifierGroup
+{
+    public Guid Id { get; set; }
+    public Guid ProductId { get; set; }
+    public CatalogProduct Product { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    public string? NameUrdu { get; set; }
+    /// <summary>Whether the customer must make a selection from this group.
+    /// Required implies MinSelections ≥ 1 — enforced by the service and
+    /// backstopped by a check constraint.</summary>
+    public bool IsRequired { get; set; }
+    public int MinSelections { get; set; }
+    public int MaxSelections { get; set; } = 1;
+    public int DisplayOrder { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<CatalogModifier> Modifiers { get; set; } = new List<CatalogModifier>();
+}
+
+/// <summary>
+/// One choice inside a modifier group (spec §7.6): "Extra Cheese", "No Onion".
+/// PriceDelta is the amount ADDED to the line when this modifier is selected
+/// (≥ 0; free choices carry 0). Modifier pricing is additive by definition —
+/// unlike variants, which replace the price (D-076 decision 2). Grandchild row,
+/// reached through its group and product.
+/// </summary>
+public sealed class CatalogModifier
+{
+    public Guid Id { get; set; }
+    public Guid GroupId { get; set; }
+    public CatalogModifierGroup Group { get; set; } = null!;
+    public string Name { get; set; } = null!;
+    public string? NameUrdu { get; set; }
+    public decimal PriceDelta { get; set; }
+    public int DisplayOrder { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
+/// A branch's override of one menu item (spec §8): a branch-specific price and/or
+/// a branch-specific availability flag. Price is the FIRST price fallback
+/// (D-076 decision 3) — null means "no price override", never "unavailable"; the
+/// availability leg is separate (IsAvailable). BranchId is a plain value
+/// validated through IBranchResolver at write time (no cross-schema FK).
+/// Grandchild row, reached through the filtered menu's item.
+/// </summary>
+public sealed class CatalogBranchItemOverride
+{
+    public Guid Id { get; set; }
+    public Guid MenuItemId { get; set; }
+    public CatalogMenuItem MenuItem { get; set; } = null!;
+    public Guid BranchId { get; set; }
+    public decimal? Price { get; set; }
+    public bool IsAvailable { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
+/// One row of a menu's branch assignment (CAT-10): the menu is offered at this
+/// branch. The assignment is a SET with set semantics — an EMPTY set for a menu
+/// means "all branches of the store" (D-076 decision 4), so assignment only ever
+/// narrows. BranchId is a plain value validated through IBranchResolver at write
+/// time (no cross-schema FK). Grandchild row, reached through the filtered menu.
+/// </summary>
+public sealed class CatalogMenuBranch
+{
+    public Guid Id { get; set; }
+    public Guid MenuId { get; set; }
+    public CatalogMenu Menu { get; set; } = null!;
+    public Guid BranchId { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+}
+
+/// <summary>
+/// An immutable published snapshot of a menu (D-076 decision 5): the composed
+/// menu frozen as one JSONB document (see CatalogPublishedContent) at publish
+/// time. Rows are never updated after creation — a re-publish writes a NEW row
+/// and flips the menu's pointer. Public reads and order validation serve ONLY
+/// the snapshot the menu currently points at. The storage lands with the Phase 4
+/// read surfaces that consume it; the publish OPERATION lands in Phase 5.
+/// Tenant-owned (TenantId/StoreId on the row, fail-closed filter applies).
+/// </summary>
+public sealed class CatalogPublishedMenu
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Guid MenuId { get; set; }
+    /// <summary>The menu's monotonic publication counter at this snapshot (1 = first publish).</summary>
+    public int PublishedVersion { get; set; }
+    /// <summary>The draft revision this snapshot captured — compared against the
+    /// menu's current Version to derive HasUnpublishedChanges.</summary>
+    public int SourceDraftVersion { get; set; }
+    /// <summary>The frozen menu document (JSONB on PostgreSQL).</summary>
+    public string Content { get; set; } = null!;
+    public DateTime PublishedAtUtc { get; set; }
+    public Guid? PublishedBy { get; set; }
+}
+
+/// <summary>
+/// One uploaded workbook staged for review (CAT-13): the import's unit of
+/// idempotency — confirming a session applies its rows exactly once, and a
+/// second confirm answers the recorded outcome without re-applying.
+/// Tenant-owned (fail-closed filter applies).
+/// </summary>
+public sealed class CatalogImportSession
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public string FileName { get; set; } = null!;
+    public CatalogImportStatus Status { get; set; } = CatalogImportStatus.Staged;
+    /// <summary>The menu the confirm applied into (draft only), once confirmed.</summary>
+    public Guid? TargetMenuId { get; set; }
+    /// <summary>Rows applied by the confirm — the idempotent outcome record.</summary>
+    public int AppliedCount { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? ConfirmedAtUtc { get; set; }
+    public ICollection<CatalogImportRow> Rows { get; set; } = new List<CatalogImportRow>();
+}
+
+/// <summary>
+/// One normalized staged row (CAT-13): what the parser read, what the merchant
+/// edited it into, and how it will resolve at confirm. Grandchild row, reached
+/// through the tenant-filtered session. VariantCandidatesJson carries the extra
+/// price columns as [{name, price}] — created as variants only when the row's
+/// AcceptVariants is set at confirm.
+/// </summary>
+public sealed class CatalogImportRow
+{
+    public Guid Id { get; set; }
+    public Guid SessionId { get; set; }
+    public CatalogImportSession Session { get; set; } = null!;
+    public string SheetName { get; set; } = null!;
+    public int RowNumber { get; set; }
+    public string? SectionName { get; set; }
+    public string ProductName { get; set; } = null!;
+    public string? NameUrdu { get; set; }
+    public string? Description { get; set; }
+    public decimal? Price { get; set; }
+    /// <summary>The price cell held a formula: the staged value is the cell's
+    /// cached result, flagged for the merchant's review — never trusted.</summary>
+    public bool PriceIsFormula { get; set; }
+    public string? VariantCandidatesJson { get; set; }
+    public CatalogImportRowResolution Resolution { get; set; } = CatalogImportRowResolution.Undecided;
+    /// <summary>The existing product this row's name matched at staging time
+    /// (the UpdateMatched target), or null for a genuinely new product.</summary>
+    public Guid? MatchedProductId { get; set; }
+    public bool AcceptVariants { get; set; }
+    /// <summary>Row-level validation error; a row carrying one cannot apply
+    /// until the merchant edits it clean.</summary>
+    public string? Error { get; set; }
+}
+
+/// <summary>Catalog audit entry, mirroring Store's audit shape. StoreId is carried
+/// so catalog operations audit into one table across the module's rounds.</summary>
+public sealed class CatalogAuditLog
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public string Operation { get; set; } = null!;
+    public string EntityType { get; set; } = null!;
+    public string EntityId { get; set; } = null!;
+    public Guid? ActorId { get; set; }
+    public string? Reason { get; set; }
+    public DateTime OccurredAtUtc { get; set; }
+}

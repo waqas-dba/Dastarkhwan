@@ -8,6 +8,8 @@ using CoreKit.Identity.Endpoints;
 using CoreKit.Identity.Extensions;
 using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Persistence;
+using CoreKit.Catalog.Persistence;
+using CoreKit.Catalog.Services;
 using CoreKit.Identity.Seeding;
 using CoreKit.Identity.Services;
 using CoreKit.Store.Persistence;
@@ -111,7 +113,8 @@ public static class ServiceComposition
             .On<TenantDbContext>()
             .On<AccessDbContext>()
             .On<SubscriptionDbContext>()
-            .On<StoreDbContext>());
+            .On<StoreDbContext>()
+            .On<CatalogDbContext>());
 
         // Subscription registers FIRST-CLASS from the composition root (D-058,
         // ARCH-1) — it previously arrived only as a side effect of
@@ -131,6 +134,11 @@ public static class ServiceComposition
         // flagged. Integration contributes Store's permission bridge, catalog
         // declarations and endpoint mapping only.
         builder.Services.AddStore(builder.Configuration);
+
+        // Catalog registers FIRST-CLASS from the composition root (D-076), on the
+        // same terms as Store: Integration contributes Catalog's permission bridge,
+        // catalog declarations and endpoint mapping only.
+        builder.Services.AddCatalog(builder.Configuration);
         return builder;
     }
 
@@ -240,7 +248,8 @@ public static class ServiceComposition
                 TenantPermissionNames.MembersRead, TenantPermissionNames.MembersManage,
                 TenantPermissionNames.AuditRead,
                 "subscription.view", "subscription.manage", "subscription.payments.submit",
-                "store.view", "store.manage");
+                "store.view", "store.manage",
+                "catalog.view", "catalog.manage");
         });
         return services;
     }

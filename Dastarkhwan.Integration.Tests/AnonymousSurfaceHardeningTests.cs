@@ -107,26 +107,31 @@ public sealed class AnonymousSurfaceHardeningTests
         var pipeline = ReadSource("Dastarkhwan.Web", "Composition", "PipelineComposition.cs");
         var health = Region(pipeline, "MapHealthEndpoints", "UseCoreKitPipeline");
 
-        // The five contexts startup migrates (StartupComposition) are the
-        // five readiness probes — same cached, concurrent, fail-closed
-        // shape; adding a sixth migrated context without a probe (or
-        // dropping one) trips this pin.
+        // The six contexts startup migrates (StartupComposition) are the
+        // six readiness probes — same cached, concurrent, fail-closed
+        // shape; adding a seventh migrated context without a probe (or
+        // dropping one) trips this pin. (Catalog joined as the sixth in
+        // D-076; the pin's assertions are Contains-only, so the context
+        // lists here must be extended in the same change that adds a
+        // context — as this one was.)
         foreach (var probe in new[]
                  {
                      "identity.Database.CanConnectAsync",
                      "tenant.Database.CanConnectAsync",
                      "access.Database.CanConnectAsync",
                      "subscription.Database.CanConnectAsync",
-                     "store.Database.CanConnectAsync"
+                     "store.Database.CanConnectAsync",
+                     "catalog.Database.CanConnectAsync"
                  })
             Assert.Contains(probe, health, StringComparison.Ordinal);
         Assert.Contains("StoreDbContext store", health, StringComparison.Ordinal);
+        Assert.Contains("CatalogDbContext catalog", health, StringComparison.Ordinal);
 
         var startup = ReadSource("Dastarkhwan.Web", "Composition", "StartupComposition.cs");
         foreach (var context in new[]
                  {
                      "IdentityDbContext", "TenantDbContext", "AccessDbContext",
-                     "SubscriptionDbContext", "StoreDbContext"
+                     "SubscriptionDbContext", "StoreDbContext", "CatalogDbContext"
                  })
             Assert.Contains($"GetRequiredService<{context}>()", startup, StringComparison.Ordinal);
     }

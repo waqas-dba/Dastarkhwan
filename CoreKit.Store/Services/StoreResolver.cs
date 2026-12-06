@@ -11,7 +11,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStorePublicProfile
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStorePublicProfile, IStorePublicLookup
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -295,6 +295,29 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         if (store is null) return null;
         var branches = await BuildPublicBranchesAsync(store, utcInstant, code, ct);
         return branches.Count == 0 ? null : branches[0];
+    }
+
+    // IStorePublicLookup (Catalog Phase 4): the SAME visibility gate as the
+    // public profile (ResolvePublicStoreAsync — STR-FR-027, tenant leg
+    // included), answering internal identities instead of allow-listed DTOs.
+    // The branch leg mirrors the profile's: Active branches only.
+
+    public async Task<StorePublicIdentity?> GetPublicStoreAsync(string? slug, CancellationToken ct = default)
+    {
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        return store is null ? null : new StorePublicIdentity(store.Id, store.TenantId, store.Slug, store.Name);
+    }
+
+    public async Task<StorePublicBranchIdentity?> GetPublicBranchIdentityAsync(string? slug, string? branchCode, CancellationToken ct = default)
+    {
+        var code = StoreService.NormalizeSlug(branchCode);
+        if (code is null) return null;
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        return await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.StoreId == store.Id && x.Code == code && x.Status == StoreBranchStatus.Active)
+            .Select(x => new StorePublicBranchIdentity(x.Id, x.Code, x.Name, x.IsMain, x.Timezone))
+            .FirstOrDefaultAsync(ct);
     }
 
     /// <summary>The visibility gate shared by all three public reads: resolve

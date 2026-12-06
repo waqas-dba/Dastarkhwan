@@ -40,6 +40,10 @@ public static class StoreServiceCollectionExtensions
         // may be handed (its inputs are the public slug/code, its outputs are
         // the §D.10 allow-listed DTOs).
         services.AddScoped<IStorePublicProfile>(sp => sp.GetRequiredService<StoreResolver>());
+        // Catalog Phase 4: the composition lookup beside the public profile —
+        // same visibility gate, internal identities for trusted composition
+        // code (never projected into an anonymous response).
+        services.AddScoped<IStorePublicLookup>(sp => sp.GetRequiredService<StoreResolver>());
         // ST-02 entitlement gate: SCOPED on purpose — its field-level cache is the
         // request-scoped memoisation STR-NFR-003 permits, so the lifetime is part of
         // the contract. Its ISubscriptionEntitlementReader dependency is optional:

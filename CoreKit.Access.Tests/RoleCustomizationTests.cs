@@ -257,7 +257,9 @@ public sealed class ProductionTemplateCatalogTests
                  .Add("subscription.manage", "Request subscription changes and renewals", AccessPermissionScope.TenantOnly)
                  .Add("subscription.payments.submit", "Submit a manual subscription payment", AccessPermissionScope.TenantOnly)
                  .Add("store.view", "View the tenant's store profile and audit history", AccessPermissionScope.Both, platformAdministratorGrant: true)
-                 .Add("store.manage", "Create and manage the tenant's store", AccessPermissionScope.TenantOnly);
+                 .Add("store.manage", "Create and manage the tenant's store", AccessPermissionScope.TenantOnly)
+                 .Add("catalog.view", "View the tenant's products, menus and catalog audit history", AccessPermissionScope.Both, platformAdministratorGrant: true)
+                 .Add("catalog.manage", "Manage the tenant's products, menus, prices, variants, modifiers, publication and import/export", AccessPermissionScope.TenantOnly);
 
                 b.AddRoleTemplate(
                     "Manager", "Runs the shop day to day",
@@ -282,7 +284,8 @@ public sealed class ProductionTemplateCatalogTests
                     "tenants.members.read", "tenants.members.manage",
                     "tenants.audit.read",
                     "subscription.view", "subscription.manage", "subscription.payments.submit",
-                    "store.view", "store.manage");
+                    "store.view", "store.manage",
+                    "catalog.view", "catalog.manage");
             })
         });
 
@@ -314,6 +317,7 @@ public sealed class ProductionTemplateCatalogTests
             {
                 "access.assignments.manage", "access.assignments.read", "access.audit.read",
                 "access.roles.manage", "access.roles.read",
+                "catalog.manage", "catalog.view",
                 "products.manage", "products.view",
                 "sales.create", "sales.refund",
                 "store.manage", "store.view",

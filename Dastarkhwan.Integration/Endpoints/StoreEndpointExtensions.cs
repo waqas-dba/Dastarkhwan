@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Threading.RateLimiting;
 using CoreKit.Access.Endpoints;
+using CoreKit.Catalog.Contracts;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -272,6 +273,24 @@ public static class StoreEndpointExtensions
         {
             NoStore(http);
             var result = await profile.GetPublicBranchAsync(slug, code, time.GetUtcNow().UtcDateTime, ct);
+            return result is null ? StorefrontNotFound() : Results.Ok(result);
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        // The published menu (Catalog CAT-09) rides the same storefront surface
+        // and the same discipline: anonymous, store.public rate limit, no-store,
+        // and the ONE identical 404 for every non-servable state — hidden store,
+        // digital menu not entitled, nothing published, branch not assigned.
+        // The handler is handed only ICatalogPublicMenu (Catalog's anonymous
+        // surface), never a tenant-plane service.
+        app.MapGet("/s/{slug}/menu", async (string slug, HttpContext http, ICatalogPublicMenu menu, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var result = await menu.GetPublicMenuAsync(slug, ct);
+            return result is null ? StorefrontNotFound() : Results.Ok(result);
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        app.MapGet("/s/{slug}/branches/{code}/menu", async (string slug, string code, HttpContext http, ICatalogPublicMenu menu, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var result = await menu.GetPublicBranchMenuAsync(slug, code, ct);
             return result is null ? StorefrontNotFound() : Results.Ok(result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;

@@ -4,9 +4,9 @@
 # repository at .github/workflows/ci.yml must be byte-identical to it.
 #
 # Guard floors: every suite's test-count floor below EQUALS the count that
-# suite actually executed in the last fully-green CI verdict (run #172:
-# Identity 187, Access 244, Tenant 307, Subscription 80, Store 260,
-# Architecture 111, Integration 19 - total 1,208). A floor set below the
+# suite actually executed in the last fully-green CI verdict (run #178:
+# Identity 203, Access 252, Tenant 309, Subscription 101, Store 272,
+# Architecture 134, Integration 36, Web HTTP 10 - total 1,317; D-072). A floor set below the
 # executed count lets a suite silently lose tests and still pass (QA-3:
 # the Subscription floor of 28 against 80 executed would have hidden a 65%
 # test loss, money-settlement tests included). Whenever a suite grows,
@@ -30,7 +30,7 @@ env:
   DOTNET_VERSION: 10.0.x
   POSTGRES_USER: dastarkhwan
   # Per-run throwaway password: unique to this workflow run, never a committed reusable secret.
-  POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+  POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
   POSTGRES_DB: dastarkhwan_test
 
 jobs:
@@ -57,7 +57,7 @@ jobs:
           # literals; the password still matches the per-run value in the top-level env
           # (github context is available here).
           POSTGRES_USER: dastarkhwan
-          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
           POSTGRES_DB: dastarkhwan_test
         ports:
           - 5432:5432
@@ -84,7 +84,7 @@ jobs:
       # Every suite writes a TRX and is followed by a minimum-count guard
       # (.github/scripts/check-test-count.sh): a suite that silently discovers zero or
       # far fewer tests must fail, never pass vacuously (QA-F6). Floors equal the
-      # counts executed in the last fully-green CI verdict (run #172, D-057) and
+      # counts executed in the last fully-green CI verdict (run #178, D-057/D-072) and
       # must be raised whenever a suite grows - see the header of this file.
       #
       # COREKIT_REQUIRE_POSTGRES=1 makes the Postgres-backed tests fail loudly instead of
@@ -95,8 +95,8 @@ jobs:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
-      - name: Guard Identity test count (floor 187)
-        run: bash .github/scripts/check-test-count.sh TestResults/identity.trx 187
+      - name: Guard Identity test count (floor 203)
+        run: bash .github/scripts/check-test-count.sh TestResults/identity.trx 203
 
       - name: Run Access tests
         run: dotnet test CoreKit.Access.Tests/CoreKit.Access.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=access.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
@@ -104,8 +104,8 @@ jobs:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
-      - name: Guard Access test count (floor 244)
-        run: bash .github/scripts/check-test-count.sh TestResults/access.trx 244
+      - name: Guard Access test count (floor 252)
+        run: bash .github/scripts/check-test-count.sh TestResults/access.trx 252
 
       - name: Run Tenant tests
         run: dotnet test CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=tenant.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
@@ -113,8 +113,8 @@ jobs:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
-      - name: Guard Tenant test count (floor 307)
-        run: bash .github/scripts/check-test-count.sh TestResults/tenant.trx 307
+      - name: Guard Tenant test count (floor 309)
+        run: bash .github/scripts/check-test-count.sh TestResults/tenant.trx 309
 
       - name: Run Subscription tests
         run: dotnet test CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=subscription.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
@@ -122,8 +122,8 @@ jobs:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
-      - name: Guard Subscription test count (floor 80)
-        run: bash .github/scripts/check-test-count.sh TestResults/subscription.trx 80
+      - name: Guard Subscription test count (floor 101)
+        run: bash .github/scripts/check-test-count.sh TestResults/subscription.trx 101
 
       - name: Run Store tests
         run: dotnet test CoreKit.Store.Tests/CoreKit.Store.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=store.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
@@ -131,14 +131,14 @@ jobs:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
 
-      - name: Guard Store test count (floor 260)
-        run: bash .github/scripts/check-test-count.sh TestResults/store.trx 260
+      - name: Guard Store test count (floor 272)
+        run: bash .github/scripts/check-test-count.sh TestResults/store.trx 272
 
       - name: Run Architecture tests
         run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=architecture.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
 
-      - name: Guard Architecture test count (floor 111)
-        run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 111
+      - name: Guard Architecture test count (floor 134)
+        run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 134
 
       # The Integration suite is DI-composition tests over the real service registrations
       # with in-memory fakes: it verifies the composed wiring, and touches no database,
@@ -148,8 +148,8 @@ jobs:
       - name: Run Integration tests
         run: dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=integration.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
 
-      - name: Guard Integration test count (floor 19)
-        run: bash .github/scripts/check-test-count.sh TestResults/integration.trx 19
+      - name: Guard Integration test count (floor 36)
+        run: bash .github/scripts/check-test-count.sh TestResults/integration.trx 36
 
       # The Web HTTP suite (Theme C, D-061) boots the real Web pipeline on an
       # ephemeral loopback port and exercises it over real HTTP: routing,
@@ -157,8 +157,7 @@ jobs:
       # anonymous /s + /qr surfaces, the platform TOTP login and the
       # store.public rate limit (QA-1). It needs no Postgres env: the harness
       # swaps every module DbContext to a per-context SQLite file. Floor = the
-      # 10 authored cases; per D-057 it becomes the executed count from the
-      # first fully-green run.
+      # executed count from the first fully-green run (run #178, D-072).
       - name: Run Web HTTP tests
         run: dotnet test Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=webhttp.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
 

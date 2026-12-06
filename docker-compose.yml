@@ -13,7 +13,7 @@
 
 services:
   db:
-    image: postgres:15
+    image: postgres:18
     restart: unless-stopped
     environment:
       POSTGRES_DB: dastarkhwan_db

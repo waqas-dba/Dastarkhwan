@@ -118,7 +118,12 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
 
         // The Web host's composition shape (ServiceComposition): the six contexts over
         // the runtime role's connection, AddAccessRls enabled, interceptors attached
-        // to every context through the builder.
+        // to every context through the builder. Each context is registered through its
+        // own module's production options wiring (configurator for Identity/Tenant/
+        // Access, the DI lambda for Subscription/Store/Catalog) — bare UseNpgsql
+        // registrations would make the pending-migration gate below read EF's default
+        // history table, which a production-shaped database does not have, and report
+        // every migration as pending (D-084).
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -129,12 +134,15 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         var appConnectionString = Db!.AppConnectionString;
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDbContext<IdentityDbContext>(o => o.UseNpgsql(appConnectionString));
-        services.AddDbContext<TenantDbContext>(o => o.UseNpgsql(appConnectionString));
-        services.AddDbContext<AccessDbContext>(o => o.UseNpgsql(appConnectionString));
-        services.AddDbContext<SubscriptionDbContext>(o => o.UseNpgsql(appConnectionString));
-        services.AddDbContext<StoreDbContext>(o => o.UseNpgsql(appConnectionString));
-        services.AddDbContext<CatalogDbContext>(o => o.UseNpgsql(appConnectionString));
+        services.AddDbContext<IdentityDbContext>(o => IdentityDbContextConfigurator.Configure(o, appConnectionString));
+        services.AddDbContext<TenantDbContext>(o => TenantDbContextConfigurator.Configure(o, appConnectionString));
+        services.AddDbContext<AccessDbContext>(o => AccessDbContextConfigurator.Configure(o, appConnectionString));
+        services.AddDbContext<SubscriptionDbContext>(o => o.UseNpgsql(appConnectionString,
+            npgsql => npgsql.MigrationsHistoryTable(SubscriptionDbContext.MigrationsHistoryTable, SubscriptionDbContext.Schema)));
+        services.AddDbContext<StoreDbContext>(o => o.UseNpgsql(appConnectionString,
+            npgsql => npgsql.MigrationsHistoryTable(StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema)));
+        services.AddDbContext<CatalogDbContext>(o => o.UseNpgsql(appConnectionString,
+            npgsql => npgsql.MigrationsHistoryTable(CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema)));
         services.AddAccessRls(configuration, rls => rls
             .On<IdentityDbContext>()
             .On<TenantDbContext>()

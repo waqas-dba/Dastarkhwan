@@ -98,22 +98,50 @@ public sealed class ScratchDatabase : IAsyncDisposable
         }
     }
 
-    /// <summary>Applies every module's real migrations, in dependency-free schema order.</summary>
+    /// <summary>
+    /// Applies every module's real migrations, in dependency-free schema order. Each
+    /// context is built with its own module's migrations-history configuration, taken
+    /// from the module's own constants — the exact values its production registration
+    /// (configurator / DI extension / design-time factory) passes to
+    /// <c>MigrationsHistoryTable</c>. That configuration lives in the module's options
+    /// wiring, NOT on the DbContext class: bare <c>UseNpgsql</c> options fall back to
+    /// EF's shared default history table, none of the six per-schema history tables is
+    /// created, and the role script's history-table REVOKEs then fail with 42P01
+    /// (D-084, CI #192). For Identity/Tenant/Access the configurator invoked with
+    /// default options does exactly this and nothing else that affects migration
+    /// shape (its pool/timeout/retry knobs stay at defaults); for the other three
+    /// modules this is literally their DI/factory lambda.
+    /// </summary>
     private async Task MigrateAllAsync()
     {
-        await MigrateAsync<IdentityDbContext>(o => new IdentityDbContext(o));
-        await MigrateAsync<TenantDbContext>(o => new TenantDbContext(o));
-        await MigrateAsync<AccessDbContext>(o => new AccessDbContext(o));
-        await MigrateAsync<SubscriptionDbContext>(o => new SubscriptionDbContext(o));
-        await MigrateAsync<StoreDbContext>(o => new StoreDbContext(o));
-        await MigrateAsync<CatalogDbContext>(o => new CatalogDbContext(o));
+        await MigrateAsync<IdentityDbContext>(
+            IdentityDbContextConfigurator.MigrationsHistoryTable, IdentityDbContextConfigurator.Schema,
+            o => new IdentityDbContext(o));
+        await MigrateAsync<TenantDbContext>(
+            TenantDbContextConfigurator.MigrationsHistoryTable, TenantDbContextConfigurator.Schema,
+            o => new TenantDbContext(o));
+        await MigrateAsync<AccessDbContext>(
+            AccessDbContextConfigurator.MigrationsHistoryTable, AccessDbContextConfigurator.Schema,
+            o => new AccessDbContext(o));
+        await MigrateAsync<SubscriptionDbContext>(
+            SubscriptionDbContext.MigrationsHistoryTable, SubscriptionDbContext.Schema,
+            o => new SubscriptionDbContext(o));
+        await MigrateAsync<StoreDbContext>(
+            StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema,
+            o => new StoreDbContext(o));
+        await MigrateAsync<CatalogDbContext>(
+            CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema,
+            o => new CatalogDbContext(o));
     }
 
-    private async Task MigrateAsync<TContext>(Func<DbContextOptions<TContext>, TContext> factory)
+    private async Task MigrateAsync<TContext>(
+        string migrationsHistoryTable, string schema,
+        Func<DbContextOptions<TContext>, TContext> factory)
         where TContext : DbContext
     {
         var options = new DbContextOptionsBuilder<TContext>()
-            .UseNpgsql(OwnerConnectionString)
+            .UseNpgsql(OwnerConnectionString,
+                npgsql => npgsql.MigrationsHistoryTable(migrationsHistoryTable, schema))
             .Options;
         await using var context = factory(options);
         await context.Database.MigrateAsync();

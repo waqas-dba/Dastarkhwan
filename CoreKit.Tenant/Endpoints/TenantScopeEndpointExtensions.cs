@@ -78,15 +78,6 @@ internal static class TenantRouteScope
         if (current.IsResolved && current.Id != tenantId)
             return TenantErrors.Mismatch;
 
-        // Platform administrators act in platform scope so downstream Access checks evaluate their
-        // platform-level permissions, while ICurrentTenant still carries the route tenant id.
-        if (skipForPlatformAdmin && await actor.IsPlatformAdminAsync(ct))
-        {
-            tenantSetter.Set(tenantId);
-            http.Items.Remove(TenantContextItemKeys.TenantId);
-            return null;
-        }
-
         // One generic message for "no such shop" and "not your shop" so shop ids cannot be probed.
         var notAMember = TenantErrors.Forbidden("You are not a member of this tenant.");
 
@@ -95,17 +86,26 @@ internal static class TenantRouteScope
         if (info is null)
             return notAMember;
 
-        // Non-platform-admins must be active members of an active shop.
-        if (info.Status != TenantStatus.Active)
+        // Platform administrators bypass membership checks but still need the tenant context set
+        // so downstream permission filters evaluate against the route's tenant scope (not the JWT
+        // claim scope). Without this, a platform admin accessing /tenants/B/settings would be
+        // evaluated at platform scope where TenantOnly permissions (e.g. tenants.settings.update)
+        // are not granted, causing false 403s.
+        if (!(skipForPlatformAdmin && await actor.IsPlatformAdminAsync(ct)))
         {
-            var membership = await services.GetRequiredService<ITenantMemberRepository>().FindAsync(tenantId, userId, ct);
-            return membership is null ? notAMember : TenantErrors.ForStatus(info.Status);
+            // Non-platform-admins must be active members of an active shop.
+            if (info.Status != TenantStatus.Active)
+            {
+                var membership = await services.GetRequiredService<ITenantMemberRepository>().FindAsync(tenantId, userId, ct);
+                return membership is null ? notAMember : TenantErrors.ForStatus(info.Status);
+            }
+
+            var member = await services.GetRequiredService<ITenantMembershipReader>().FindAsync(tenantId, userId, ct);
+            if (member is null)
+                return notAMember;
         }
 
-        var member = await services.GetRequiredService<ITenantMembershipReader>().FindAsync(tenantId, userId, ct);
-        if (member is null)
-            return notAMember;
-
+        // Set the tenant context for ALL users (including platform admins).
         tenantSetter.Set(tenantId);
         http.Items[TenantContextItemKeys.TenantId] = tenantId;
         return null;

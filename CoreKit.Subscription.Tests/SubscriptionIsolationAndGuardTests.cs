@@ -46,6 +46,14 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
             accessor.HttpContext = new DefaultHttpContext();
             accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
         }
+        else
+        {
+            // HttpContextAccessor stores the context in a STATIC AsyncLocal shared by every
+            // accessor instance on the same async flow — a fresh accessor still reads back
+            // the context an earlier Service() call set in this test. An actorless service
+            // must therefore clear it explicitly, or it silently inherits the actor (D-092).
+            accessor.HttpContext = null;
+        }
         return new SubscriptionService(_db, _tenant, accessor, _time, permissions: checker);
     }
 

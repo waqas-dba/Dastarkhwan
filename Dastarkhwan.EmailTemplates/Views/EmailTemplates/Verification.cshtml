@@ -1,0 +1,20 @@
+@model Dastarkhwan.EmailTemplates.EmailVerificationTemplateModel
+@{
+    Layout = null;
+}
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Verify your email address</title>
+</head>
+<body>
+    <h2>Verify your email address</h2>
+    <p>Hello @Model.DisplayName,</p>
+    <p>Please click the link below to verify your email address:</p>
+    <p><a href="@Model.VerificationUrl">Verify Email</a></p>
+    <p>This link expires at @Model.ExpiresAtUtc.ToString("u") UTC.</p>
+    <p>If you didn't create an account, you can ignore this email.</p>
+</body>
+</html>

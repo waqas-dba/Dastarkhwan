@@ -38,7 +38,7 @@ internal static class AccessPlatformInvariants
     // conservative direction (it can only refuse a removal, never allow an extra one).
     public static async Task<bool> IsSoleTenantOwnerAsync(
         IAccessAssignmentRepository assignments, AccessScope scope, Guid userId,
-        long? membershipGeneration, CancellationToken ct)
+        long membershipGeneration, CancellationToken ct)
     {
         var owners = await assignments.ListUserIdsWithRoleAsync(
             scope,

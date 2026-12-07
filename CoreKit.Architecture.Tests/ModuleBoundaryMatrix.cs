@@ -122,7 +122,9 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
                 "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
+                "Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj",
             },
+            ["Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj"] = Array.Empty<string>(),
         };
 
     /// <summary>
@@ -158,7 +160,7 @@ internal static class ModuleBoundaryMatrix
     /// <remarks>Sourced from SolutionInventory (canonical classification) to prevent drift.</remarks>
     public static readonly IReadOnlyList<string> ProductionModuleProjectPaths = SolutionInventory.ProductionModules;
 
-    /// <summary>Composition root project paths, solution-relative forward-slash.</summary>
+    /// <summary>Application composition root and host-support project paths, solution-relative forward-slash.</summary>
     /// <remarks>Sourced from SolutionInventory (canonical classification) to prevent drift.</remarks>
     public static readonly IReadOnlyList<string> CompositionRoots = SolutionInventory.CompositionRoots;
 

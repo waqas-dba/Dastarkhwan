@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Abstractions;
 using CoreKit.Access.Services;
@@ -48,6 +49,42 @@ public sealed class ClaimsAccessScopeContextTests
         http.Items[AccessScopeContextItemKeys.PlatformScope] = true;
 
         Assert.Equal(AccessScope.ForPlatform(AccessScope.PlatformId), Create(http).Current);
+    }
+
+    [Fact]
+    public void Current_ReturnsNull_WhenPlatformAdminClaimExistsWithoutPlatformScopeItem()
+    {
+        var http = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                new[]
+                {
+                    new Claim("sub", Guid.NewGuid().ToString()),
+                    new Claim(CoreKitClaimTypes.PlatformAdmin, "true")
+                },
+                "test"))
+        };
+
+        Assert.Null(Create(http).Current);
+    }
+
+    [Fact]
+    public void Current_ReturnsTenantScope_NotPlatformScope_WhenPlatformAdminClaimAndTenantItemExistWithoutPlatformScopeItem()
+    {
+        var tenantId = Guid.NewGuid();
+        var http = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                new[]
+                {
+                    new Claim("sub", Guid.NewGuid().ToString()),
+                    new Claim(CoreKitClaimTypes.PlatformAdmin, "true")
+                },
+                "test"))
+        };
+        http.Items[AccessScopeContextItemKeys.TenantId] = tenantId;
+
+        Assert.Equal(AccessScope.ForTenant(tenantId), Create(http).Current);
     }
 
     [Fact]

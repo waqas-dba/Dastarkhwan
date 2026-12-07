@@ -219,4 +219,45 @@ public sealed class AccessAssignmentServiceTests : IDisposable
         Assert.Equal(1, roles[0].MemberCount);
         ResultAssert.Fails(await Svc.GetRolesAsync(Guid.Empty), AccessErrorKind.Validation);
     }
+
+    [Fact]
+    public async Task SetRoles_LastActiveOwnerRemainsProtected_WhenStaleGenerationOwnerAssignmentExists()
+    {
+        var activeOwner = _env.SignInOwner();
+        var ownerRole = _env.Read(db => db.Roles.Single(r => r.ScopeId == _env.Scope.Id && r.NormalizedName == "OWNER"));
+        var cashierRole = _env.AddRole("Cashier", new[] { "sales.create" });
+
+        // Move activeOwner to membership generation 2 while leaving a stale generation-1
+        // Owner assignment for a removed former owner in the database.
+        _env.Membership.Set(_env.Scope, activeOwner, isOwner: true, membershipGeneration: 2);
+        ResultAssert.Ok(await Svc.SetRolesAsync(activeOwner, Roles(ownerRole, cashierRole)));
+
+        var staleRemovedOwner = Guid.NewGuid();
+        _env.Assign(staleRemovedOwner, ownerRole, membershipGeneration: 1);
+
+        // Removing Owner from activeOwner must still fail because stale generation-1
+        // rows are ignored and activeOwner is the sole generation-2 Owner.
+        ResultAssert.Fails(await Svc.SetRolesAsync(activeOwner, Roles(cashierRole)), AccessErrorKind.Conflict);
+    }
+
+    [Fact]
+    public async Task SetRoles_OwnerCanBeDemoted_WhenAnotherActiveOwnerExistsAtCurrentGeneration()
+    {
+        var ownerOne = _env.SignInOwner();
+        var ownerRole = _env.Read(db => db.Roles.Single(r => r.ScopeId == _env.Scope.Id && r.NormalizedName == "OWNER"));
+        var cashierRole = _env.AddRole("Cashier", new[] { "sales.create" });
+
+        _env.Membership.Set(_env.Scope, ownerOne, isOwner: true, membershipGeneration: 2);
+        ResultAssert.Ok(await Svc.SetRolesAsync(ownerOne, Roles(ownerRole, cashierRole)));
+
+        var ownerTwo = _env.AddMember(isOwner: false, roles: new[] { ownerRole });
+        _env.Membership.Set(_env.Scope, ownerTwo, isOwner: true, membershipGeneration: 2);
+        ResultAssert.Ok(await Svc.SetRolesAsync(ownerTwo, Roles(ownerRole)));
+
+        // Stale generation-1 assignment for a removed member does not affect valid generation-2 demotion.
+        _env.Assign(Guid.NewGuid(), ownerRole, membershipGeneration: 1);
+
+        var remaining = ResultAssert.Ok(await Svc.SetRolesAsync(ownerOne, Roles(cashierRole)));
+        Assert.Equal(new[] { "Cashier" }, remaining.Select(r => r.Name));
+    }
 }

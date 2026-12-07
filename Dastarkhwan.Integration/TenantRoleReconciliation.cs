@@ -23,6 +23,9 @@ public static class TenantRoleReconciliation
         ArgumentNullException.ThrowIfNull(services);
 
         using var scope = services.CreateScope();
+        // Enter RLS system scope so startup cross-tenant reconciliation reads and role writes
+        // are not filtered out when Access:Rls:Enabled is true (IRlsSystemScope is null while off).
+        using var rlsSystemScope = scope.ServiceProvider.GetService<IRlsSystemScope>()?.EnterSystem();
         var tenantLookup = scope.ServiceProvider.GetRequiredService<ITenantIdLookup>();
         var membershipQuery = scope.ServiceProvider.GetRequiredService<ITenantMembershipQuery>();
         var membershipReader = scope.ServiceProvider.GetRequiredService<ITenantMembershipReader>();

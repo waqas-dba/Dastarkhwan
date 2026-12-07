@@ -1,4 +1,5 @@
 using CoreKit.Identity.Interfaces;
+using Dastarkhwan.EmailTemplates;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Net.Http;
@@ -16,22 +17,24 @@ public sealed class SendGridEmailSender : IIdentityEmailSender
     private readonly SendGridOptions _options;
     private readonly string _baseUrl;
     private readonly HttpClient _httpClient;
+    private readonly IEmailTemplateRenderer _templates;
 
-    public SendGridEmailSender(ILogger<SendGridEmailSender> logger, IOptions<EmailOptions> options, HttpClient httpClient)
+    public SendGridEmailSender(ILogger<SendGridEmailSender> logger, IOptions<EmailOptions> options, HttpClient httpClient, IEmailTemplateRenderer templates)
     {
         _logger = logger;
         _options = options.Value.SendGrid;
         _baseUrl = options.Value.BaseUrl.TrimEnd('/');
         _httpClient = httpClient;
+        _templates = templates;
     }
 
-    public Task SendEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
-        => SendAsync(message.UserId, message.Email, "Verify your email address",
-            EmailTemplateBuilder.BuildVerificationBody(_baseUrl, message), ct);
+    public async Task SendEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
+        => await SendAsync(message.UserId, message.Email, "Verify your email address",
+            await _templates.RenderVerificationAsync(EmailTemplateModelFactory.ForVerification(_baseUrl, message), ct), ct);
 
-    public Task SendPasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
-        => SendAsync(message.UserId, message.Email, "Reset your password",
-            EmailTemplateBuilder.BuildResetBody(_baseUrl, message), ct);
+    public async Task SendPasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
+        => await SendAsync(message.UserId, message.Email, "Reset your password",
+            await _templates.RenderPasswordResetAsync(EmailTemplateModelFactory.ForPasswordReset(_baseUrl, message), ct), ct);
 
     private async Task SendAsync(Guid userId, string toEmail, string subject, string body, CancellationToken ct)
     {

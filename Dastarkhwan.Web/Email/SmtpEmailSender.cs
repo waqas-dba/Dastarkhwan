@@ -1,4 +1,5 @@
 using CoreKit.Identity.Interfaces;
+using Dastarkhwan.EmailTemplates;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Net.Mail;
@@ -15,21 +16,23 @@ public sealed class SmtpEmailSender : IIdentityEmailSender
     private readonly ILogger<SmtpEmailSender> _logger;
     private readonly SmtpOptions _options;
     private readonly string _baseUrl;
+    private readonly IEmailTemplateRenderer _templates;
 
-    public SmtpEmailSender(ILogger<SmtpEmailSender> logger, IOptions<EmailOptions> options)
+    public SmtpEmailSender(ILogger<SmtpEmailSender> logger, IOptions<EmailOptions> options, IEmailTemplateRenderer templates)
     {
         _logger = logger;
         _options = options.Value.Smtp;
         _baseUrl = options.Value.BaseUrl.TrimEnd('/');
+        _templates = templates;
     }
 
-    public Task SendEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
-        => SendAsync(message.UserId, message.Email, "Verify your email address",
-            EmailTemplateBuilder.BuildVerificationBody(_baseUrl, message), ct);
+    public async Task SendEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
+        => await SendAsync(message.UserId, message.Email, "Verify your email address",
+            await _templates.RenderVerificationAsync(EmailTemplateModelFactory.ForVerification(_baseUrl, message), ct), ct);
 
-    public Task SendPasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
-        => SendAsync(message.UserId, message.Email, "Reset your password",
-            EmailTemplateBuilder.BuildResetBody(_baseUrl, message), ct);
+    public async Task SendPasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
+        => await SendAsync(message.UserId, message.Email, "Reset your password",
+            await _templates.RenderPasswordResetAsync(EmailTemplateModelFactory.ForPasswordReset(_baseUrl, message), ct), ct);
 
     private async Task SendAsync(Guid userId, string toEmail, string subject, string body, CancellationToken ct)
     {

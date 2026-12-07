@@ -52,35 +52,32 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         => SubscriptionResult<T>.Fail(code, message, status);
 
     // ---------------------------------------------------------------------------
-    // Service-layer authorization (D-030). The endpoints already require these exact
-    // permissions; the service re-checks them so the operations stay safe when reached
-    // through any other composition path (a future module, a background job, a test
-    // harness) instead of only through the HTTP endpoints.
+    // Service-layer authorization (D-030 + fail-closed hardening). The endpoints
+    // already require these exact permissions; the service re-checks them so the
+    // operations stay safe when reached through any other composition path.
     //
     // The rule:
-    //  - No authenticated actor (background lifecycle worker, seeder, direct system
-    //    composition), or an explicit SubscriptionSystemCall scope (onboarding's trial
-    //    auto-start, which runs inside the signup request but is the platform's own
-    //    provisioning): the caller is server code inside the trust boundary — proceed.
-    //  - An authenticated actor outside a system scope: the operation's permission MUST
-    //    be confirmed through ISubscriptionPermissionChecker. A missing checker fails
-    //    closed — an actor-driven call in a composition that never wired the checker
-    //    gets nothing.
+    //  - Explicit SubscriptionSystemCall.Begin() scope (onboarding's trial
+    //    auto-start, seeder, background jobs inside the trust boundary): proceed.
+    //  - Outside a system-call scope, an authenticated actor (ActorId != null) AND
+    //    a wired ISubscriptionPermissionChecker are BOTH required; missing either
+    //    fails CLOSED with 403 (or empty paged result) so an unauthenticated or
+    //    actor-less call can never silently bypass authorization.
     //  - Platform operations answer against the platform scope; tenant writes use the
-    //    fresh (cache-bypassing) check; tenant reads use the standard check — the same
-    //    choices the Tenant module's services make.
+    //    fresh (cache-bypassing) check; tenant reads use the standard check — matching
+    //    StoreService and CatalogService.
     // ---------------------------------------------------------------------------
 
     private const string ForbiddenCode = "subscription.forbidden";
     private const string ForbiddenMessage = "The current user does not have permission to perform this subscription operation.";
 
-    private bool GuardApplies => ActorId is not null && !SubscriptionSystemCall.IsActive;
+    private static bool IsSystemCall => SubscriptionSystemCall.IsActive;
 
     /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
     private async Task<SubscriptionResult<T>?> GuardPlatformAsync<T>(string permission, CancellationToken ct)
     {
-        if (!GuardApplies) return null;
-        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         return await _permissions.HasPlatformPermissionAsync(permission, ct)
             ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
@@ -88,8 +85,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
     private async Task<SubscriptionResult<T>?> GuardTenantAsync<T>(string permission, bool fresh, CancellationToken ct)
     {
-        if (!GuardApplies) return null;
-        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
@@ -102,16 +99,16 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     /// </summary>
     private async Task<bool> GuardPlatformListAsync(string permission, CancellationToken ct)
     {
-        if (!GuardApplies) return true;
-        if (_permissions is null) return false;
+        if (IsSystemCall) return true;
+        if (ActorId is null || _permissions is null) return false;
         return await _permissions.HasPlatformPermissionAsync(permission, ct);
     }
 
     /// <summary>Tenant-scope counterpart of <see cref="GuardPlatformListAsync"/> for paged lists.</summary>
     private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
     {
-        if (!GuardApplies) return true;
-        if (_permissions is null) return false;
+        if (IsSystemCall) return true;
+        if (ActorId is null || _permissions is null) return false;
         return await _permissions.HasPermissionAsync(permission, ct);
     }
 

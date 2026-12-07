@@ -28,6 +28,8 @@ These are responsibilities, not a requirement to create every project immediatel
 
 **SharedKernel:** No active `CoreKit.SharedKernel` project, source files or project references are present in the committed repository. SharedKernel is not part of the approved architecture. Cross-module contracts remain owned by their respective `*.Contracts` assemblies. Do not introduce or populate SharedKernel.
 
+`Dastarkhwan.EmailTemplates` is host-support infrastructure, not a business module or a second application host. The Web composition root references it to render server-owned verification and password-reset emails from compiled Razor views. Identity continues to own the email message contracts and workflow; the template library owns only presentation.
+
 A capability may remain inside a well-defined module until splitting provides real value. Do not create all planned modules up front.
 
 ## 3. Dependency rules

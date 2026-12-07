@@ -292,6 +292,50 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Actorless_calls_fail_closed_outside_system_call_scope_and_succeed_inside()
+    {
+        var setup = Service(AllowAll);
+        var plan = await CreatePublishedPlanAsync(setup, "NOACTOR");
+        var versionId = plan.PublishedVersionId!.Value;
+        var tenantId = Guid.NewGuid();
+
+        // Even with an allow-all permission checker, an actorless call outside an explicit
+        // SubscriptionSystemCall.Begin() scope must fail closed across platform, tenant, and list paths.
+        var actorless = Service(AllowAll, withActor: false);
+
+        var createDenied = await actorless.CreatePlanAsync(new CreatePlanRequest("NOACTOR2", "No Actor", null, "Standard",
+            PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
+        Assert.False(createDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", createDenied.Failure!.Code);
+        Assert.Equal(403, createDenied.Failure.HttpStatus);
+
+        var assignDenied = await actorless.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
+        Assert.False(assignDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", assignDenied.Failure!.Code);
+        Assert.Equal(403, assignDenied.Failure.HttpStatus);
+
+        _tenant.Id = tenantId;
+        var currentDenied = await actorless.GetCurrentAsync();
+        Assert.False(currentDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", currentDenied.Failure!.Code);
+        Assert.Equal(403, currentDenied.Failure.HttpStatus);
+
+        var requestDenied = await actorless.RequestPlanAsync(new TenantPlanRequest(versionId, BillingCycle.Monthly, StartTrial: false));
+        Assert.False(requestDenied.IsSuccess);
+        Assert.Equal("subscription.forbidden", requestDenied.Failure!.Code);
+        Assert.Equal(403, requestDenied.Failure.HttpStatus);
+
+        Assert.Equal(0, (await actorless.ListFeaturesAsync(1, 10)).TotalCount);
+        Assert.Equal(0, (await actorless.ListTenantInvoicesAsync(1, 10)).TotalCount);
+
+        using (SubscriptionSystemCall.Begin())
+        {
+            var assigned = await actorless.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
+            Assert.True(assigned.IsSuccess);
+        }
+    }
+
     private sealed class TestTenant : ICurrentTenant
     {
         public Guid? Id { get; set; }

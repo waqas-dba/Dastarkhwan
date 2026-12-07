@@ -3,11 +3,10 @@ using CoreKit.Identity.Entities;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
 using CoreKit.Identity.Normalization;
-using CoreKit.Identity.Security;
 using CoreKit.Identity.Settings;
-using CoreKit.Identity.Validation;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using FluentValidation;
 using Microsoft.Extensions.Options;
 
 namespace CoreKit.Identity.Services;
@@ -20,6 +19,7 @@ public sealed class RegistrationService : IRegistrationService
     private readonly IdentityRegistrationOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RegistrationService> _logger;
+    private readonly IValidator<RegisterRequest> _validator;
 
     public RegistrationService(
         IUserRepository users,
@@ -27,7 +27,8 @@ public sealed class RegistrationService : IRegistrationService
         IIdentityBackgroundWork work,
         IOptions<IdentityRegistrationOptions> options,
         TimeProvider time,
-        ILogger<RegistrationService> logger)
+        ILogger<RegistrationService> logger,
+        IValidator<RegisterRequest> validator)
     {
         _users = users;
         _hasher = hasher;
@@ -35,6 +36,7 @@ public sealed class RegistrationService : IRegistrationService
         _options = options.Value;
         _time = time;
         _logger = logger;
+        _validator = validator;
     }
 
     public async Task<Common.IdentityResult> RegisterAsync(RegisterRequest request, CancellationToken ct = default)
@@ -42,24 +44,14 @@ public sealed class RegistrationService : IRegistrationService
         if (!_options.Enabled)
             return IdentityErrors.NotFound("Registration");
 
-        var email = request.Email?.Trim() ?? string.Empty;
-        if (!EmailValidator.IsValid(email))
-            return IdentityErrors.Validation("A valid email address is required.");
+        var validation = _validator.Validate(request);
+        if (!validation.IsValid)
+            return IdentityErrors.Validation(validation.Errors[0].ErrorMessage);
 
-        var normalizedMobile = MobileValidator.Normalize(request.Mobile);
-        if (normalizedMobile is null)
-            return IdentityErrors.Validation("A valid mobile number is required.");
+        var email = request.Email.Trim();
+        var normalizedMobile = MobileValidator.Normalize(request.Mobile)!;
 
-        var passwordError = PasswordPolicy.Validate(request.Password, email);
-        if (passwordError is not null)
-            return IdentityErrors.Validation(passwordError);
-
-        if (string.IsNullOrWhiteSpace(request.DisplayName))
-            return IdentityErrors.Validation("Your name is required.");
-
-        var nameError = DisplayNameValidator.Validate(request.DisplayName, out var displayName);
-        if (nameError is not null)
-            return nameError;
+        var displayName = request.DisplayName.Trim();
 
         // Timing-equalized account-existence check.
         // The expensive password hash (PBKDF2, ~210k iterations) is computed for BOTH the

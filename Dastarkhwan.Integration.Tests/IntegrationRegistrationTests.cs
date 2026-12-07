@@ -373,4 +373,53 @@ public sealed class IntegrationRegistrationTests
         public Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default)
             => Task.FromResult(false);
     }
+
+    [Fact]
+    public async Task ReconcileTenantRolesAsync_enters_and_disposes_rls_system_scope()
+    {
+        var services = ServicesWithAccessPorts();
+        var rls = new SpyRlsSystemScope();
+        var lookup = new SpyTenantIdLookup(rls);
+        services.AddSingleton<IRlsSystemScope>(rls);
+        services.AddScoped<ITenantIdLookup>(_ => lookup);
+
+        using var provider = services.BuildServiceProvider();
+        await provider.ReconcileTenantRolesAsync();
+
+        Assert.True(rls.Entered);
+        Assert.True(lookup.SystemScopeWasActiveDuringQuery);
+        Assert.False(rls.IsActive);
+    }
+
+    private sealed class SpyRlsSystemScope : IRlsSystemScope
+    {
+        public bool Entered { get; private set; }
+        public bool IsActive { get; private set; }
+
+        public IDisposable EnterSystem()
+        {
+            Entered = true;
+            IsActive = true;
+            return new Scope(() => IsActive = false);
+        }
+
+        private sealed class Scope(Action onDispose) : IDisposable
+        {
+            public void Dispose() => onDispose();
+        }
+    }
+
+    private sealed class SpyTenantIdLookup(SpyRlsSystemScope rls) : ITenantIdLookup
+    {
+        public bool SystemScopeWasActiveDuringQuery { get; private set; }
+
+        public Task<IReadOnlyList<Guid>> ListAllTenantIdsAsync(CancellationToken ct = default)
+        {
+            SystemScopeWasActiveDuringQuery = rls.IsActive;
+            return Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
+        }
+
+        public Task<bool> ExistsAsync(Guid tenantId, CancellationToken ct = default)
+            => Task.FromResult(false);
+    }
 }

@@ -38,9 +38,10 @@ internal static class SolutionInventory
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
 
-    /// <summary>Composition root project paths.</summary>
+    /// <summary>Application composition root and host-support project paths.</summary>
     public static readonly IReadOnlyList<string> CompositionRoots = new[]
     {
+        "Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj",
         "Dastarkhwan.Web/Dastarkhwan.Web.csproj",
     };
 

@@ -26,7 +26,8 @@ public static class TenantScopeEndpointExtensions
 {
     /// <summary>
     /// Scopes the request to the shop whose id is in the named route value. Platform administrators
-    /// are left in platform scope (they do not need to be a member of the shop). Everyone else must be
+    /// bypass membership checks but the tenant context is still set so downstream Access checks
+    /// evaluate against the route's tenant scope (not the JWT claim scope). Everyone else must be
     /// an active member of an active shop, otherwise the request is rejected with 403.
     /// </summary>
     public static TBuilder ScopeToRouteTenant<TBuilder>(this TBuilder builder, string routeKey = "tenantId")

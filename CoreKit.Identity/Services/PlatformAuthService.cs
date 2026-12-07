@@ -18,6 +18,8 @@ namespace CoreKit.Identity.Services;
 /// <summary>Issues short-lived platform-only bearer tokens after password and TOTP verification.</summary>
 internal sealed class PlatformAuthService : IPlatformAuthService
 {
+    private const string PlatformAdminClaim = "platform_admin";
+
     private readonly IAuthService _auth;
     private readonly IUserRepository _users;
     private readonly IRefreshTokenRepository _refreshTokens;
@@ -156,7 +158,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     private IdentityResult<PlatformAuthResponse> IssuePlatformToken(Entities.User user)
     {
         var expires = _time.GetUtcNow().UtcDateTime.AddMinutes(_jwt.PlatformAccessTokenMinutes);
-        var token = _tokens.CreateAccessToken(user, [new Claim("platform_admin", "true")], _jwt.PlatformAudience, _jwt.PlatformAccessTokenMinutes);
+        var token = _tokens.CreateAccessToken(user, [new Claim(PlatformAdminClaim, "true")], _jwt.PlatformAudience, _jwt.PlatformAccessTokenMinutes);
         return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(token.Token, token.ExpiresAt));
     }
 

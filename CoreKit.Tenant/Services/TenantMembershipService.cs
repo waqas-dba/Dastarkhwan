@@ -8,6 +8,8 @@ namespace CoreKit.Tenant.Services;
 
 public sealed class TenantMembershipService : ITenantMembershipService
 {
+    private const string TenantOwnershipLockKey = "tenant.ownership:{tenantId:N}";
+
     private readonly ITenantRepository _tenants;
     private readonly ITenantMemberRepository _members;
     private readonly ITenantAuditRecorder _audit;
@@ -92,7 +94,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         TenantMember? member = null;
         string? eventType = null;
         var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
-            $"tenant.ownership:{tenantId:N}",
+            TenantOwnershipLockKey,
             async innerCt =>
             {
                 var tenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
@@ -153,7 +155,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
 
         DateTime removedAt = default;
         var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
-            $"tenant.ownership:{tenantId:N}",
+            TenantOwnershipLockKey,
             async innerCt =>
             {
                 var trackedTenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
@@ -217,7 +219,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         var changed = false;
         DateTime now = default;
         var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
-            $"tenant.ownership:{tenantId:N}",
+            TenantOwnershipLockKey,
             async innerCt =>
             {
                 changed = false;

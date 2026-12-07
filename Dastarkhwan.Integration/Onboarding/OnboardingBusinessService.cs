@@ -227,10 +227,13 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                 if (assigned.IsSuccess) return (true, plan.Name);
                 if (assigned.Failure?.Code == "subscription.exists")
                 {
-                    _logger.LogWarning(
-                        "Trial auto-start found an existing subscription for newly created tenant {TenantId} on plan {PlanId}.",
+                    // The user already has an active subscription for this tenant.
+                    // Counts as "started" even though we didn't create it — the user is
+                    // already subscribed.
+                    _logger.LogInformation(
+                        "Tenant {TenantId} already has an active subscription on plan {PlanId}; trial start counts as started.",
                         tenantId, plan.Id);
-                    return (false, null);
+                    return (true, null);
                 }
                 // BL-8 (D-058): a failed assignment falls through to the NEXT
                 // candidate plan instead of abandoning the trial — one

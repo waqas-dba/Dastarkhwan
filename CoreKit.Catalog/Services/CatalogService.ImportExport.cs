@@ -633,6 +633,15 @@ public sealed partial class CatalogService
     // CSV Parsing (replaces ClosedXML workbook parsing)
     // ---------------------------------------------------------------------------
 
+    /// <summary>One parsed row before staging: the parser's output shape.</summary>
+    internal sealed record ParsedImportRow(
+        string SheetName, int RowNumber, string? SectionName, string ProductName,
+        string? NameUrdu, string? Description, decimal? Price, bool PriceIsFormula,
+        IReadOnlyList<CatalogImportVariantCandidateDto> VariantCandidates, string? Error);
+
+    /// <summary>The parse outcome: rows, or the failure code that rejects the file.</summary>
+    internal sealed record ParsedWorkbook(IReadOnlyList<ParsedImportRow>? Rows, string? FailureCode);
+
     /// <summary>Parses a CSV import file into staged import rows.</summary>
     private static ParsedWorkbook ParseCsv(string csvText)
     {

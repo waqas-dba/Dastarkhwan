@@ -22,6 +22,7 @@ public static class StoreServiceCollectionExtensions
         if (string.IsNullOrWhiteSpace(connection))
             throw new InvalidOperationException("ConnectionStrings:Default is required for the Store module.");
         services.AddHttpContextAccessor();
+        services.AddMemoryCache();
         services.AddDbContext<StoreDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema)));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);

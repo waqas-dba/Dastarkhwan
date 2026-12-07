@@ -55,7 +55,7 @@ public sealed partial class SubscriptionService
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "Create a draft version before editing this plan.", 409);
         if (request.MonthlyPrice < 0 || request.AnnualPrice < 0
-            || request.MonthlyPrice > MaxSubscriptionPrice || request.AnnualPrice > MaxSubscriptionPrice)
+            || request.MonthlyPrice > _options.MaxSubscriptionPrice || request.AnnualPrice > _options.MaxSubscriptionPrice)
             return Fail<PlanDto>("subscription.validation", "Prices must fit the supported non-negative currency range.");
 
         plan.Name = request.Name.Trim(); plan.Description = CleanDescription(request.Description);
@@ -304,24 +304,24 @@ public sealed partial class SubscriptionService
         return null;
     }
 
-    private static string? ValidateEntitlementValue(EntitlementInput input, SubscriptionFeature feature)
+    private string? ValidateEntitlementValue(EntitlementInput input, SubscriptionFeature feature)
     {
         if (!Enum.IsDefined(feature.Type)) return $"Feature '{feature.Key}' has an invalid type.";
         if (feature.Type == EntitlementType.Boolean && (input.BooleanValue is null || input.NumericValue is not null || input.Unlimited))
             return $"Boolean feature '{feature.Key}' requires only a Boolean value.";
         if (feature.Type == EntitlementType.Numeric && (input.BooleanValue is not null || input.Unlimited && !feature.UnlimitedAllowed
-            || !input.Unlimited && input.NumericValue is null or < 0 or > MaxEntitlementValue))
+            || !input.Unlimited && input.NumericValue is null or < 0 || input.NumericValue > _options.MaxEntitlementValue))
             return $"Numeric feature '{feature.Key}' requires a non-negative value or an allowed explicit unlimited value.";
         return null;
     }
 
-    private static string? ValidatePlanInput(string code, string name, string category, decimal monthly, decimal annual,
+    private string? ValidatePlanInput(string code, string name, string category, decimal monthly, decimal annual,
         string currency, int trialDays, int graceDays, IReadOnlyList<EntitlementInput> entitlements)
     {
         if (string.IsNullOrWhiteSpace(code) || code.Trim().Length > 80) return "Plan code is required and limited to 80 characters.";
         if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 160) return "Plan name is required and limited to 160 characters.";
         if (string.IsNullOrWhiteSpace(category) || category.Trim().Length > 40) return "Plan category is required and limited to 40 characters.";
-        if (monthly < 0 || annual < 0 || monthly > MaxSubscriptionPrice || annual > MaxSubscriptionPrice)
+        if (monthly < 0 || annual < 0 || monthly > _options.MaxSubscriptionPrice || annual > _options.MaxSubscriptionPrice)
             return "Prices must fit the supported non-negative currency range.";
         if (NormalizeCurrency(currency).Length != 3 || NormalizeCurrency(currency).Any(c => c is < 'A' or > 'Z')) return "Currency must be a three-letter code.";
         if (trialDays is < 0 or > 365 || graceDays is < 0 or > 90) return "Trial and grace periods are outside the supported range.";

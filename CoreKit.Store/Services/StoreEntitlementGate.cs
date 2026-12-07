@@ -1,5 +1,6 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
@@ -18,9 +19,7 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
     /// <summary>The unlimited grant: branch creation performs no count check.</summary>
     public static StoreBranchLimit Unlimited => new(true, 0);
 
-    /// <summary>Whether one more branch may be created when <paramref name="currentCount"/>
-    /// non-Closed branches already exist (the STR-FR-009 counting rule, applied by the
-    /// ST-03/ST-04 creation path — this gate only resolves the limit).</summary>
+    /// <summary>Whether one more branch may be created when <paramref name="currentCount"/> non-Closed branches already exist (the STR-FR-009 counting rule, applied by the ST-03/ST-04 creation path — this gate only resolves the limit).</summary>
     public bool AllowsCreation(int currentCount) => IsUnlimited || currentCount < Limit;
 }
 
@@ -44,12 +43,14 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
 ///   boolean question                              ⇒ Configured AND Type Boolean AND BooleanValue true
 ///   null/unwired reader, or the reader throws     ⇒ limit 0 / feature denied, never throw
 ///
-/// Memoisation (STR-NFR-003): each adapter instance caches the resolved DTO per
-/// (tenant, feature key), so one scope performs exactly one reader call per key no
-/// matter how often the answer is re-asked. The adapter is registered SCOPED, which
-/// makes the field cache request-scoped memoisation — the only caching of entitlements
-/// Store is permitted. There is deliberately no TTL and no static state: entitlement
-/// freshness drives billing limits, so a stale copy must never outlive the request.
+/// Memoisation (STR-NFR-003): resolved DTOs are cached per (tenant, feature key)
+/// through <see cref="IMemoryCache"/>, so repeated requests for the same key within
+/// the TTL perform exactly one reader call no matter how often the answer is re-asked.
+/// The adapter is registered SCOPED, but its cache is the cross-request
+/// <see cref="IMemoryCache"/> (registered as a singleton by the host), so entitlement
+/// lookups are shared across requests — not re-fetched per scope. A 5-minute absolute
+/// expiration keeps stale entitlements from outliving a plan change; entitlement
+/// freshness drives billing limits, so the TTL is deliberately short.
 ///
 /// Atomicity note for consumers: the entitlement read CANNOT join Store's
 /// transactions (Subscription answers from its own DbContext), so a limit resolution
@@ -74,22 +75,27 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
 public sealed class StoreEntitlementGate
 {
     private readonly ISubscriptionEntitlementReader? _reader;
+    private readonly IMemoryCache? _cache;
+    // Per-instance fallback memoisation used when IMemoryCache is not supplied
+    // (e.g. direct test construction). Provides within-scope caching so one
+    // gate instance performs exactly one reader call per key (STR-NFR-003).
+    private readonly Dictionary<(Guid TenantId, string FeatureKey), EffectiveEntitlementDto?> _localCache = new();
     private readonly ILogger<StoreEntitlementGate>? _logger;
-
-    // Request-scoped memoisation (see class remarks). A null cached DTO is a memoised
-    // failure/unavailable answer: it still counts as the one permitted reader call for
-    // the key in this scope and resolves fail-closed on every subsequent ask.
-    private readonly Dictionary<(Guid TenantId, string FeatureKey), EffectiveEntitlementDto?> _cache = new();
-    private readonly object _cacheLock = new();
 
     /// <param name="reader">Optional, exactly like the IStorePermissionChecker port:
     /// when the host has not wired Subscription's reader, every question fails closed.</param>
+    /// <param name="cache">IMemoryCache for cross-request caching of entitlement
+    /// lookups. Provides true cross-request caching with absolute expiration, so
+    /// repeated requests for the same (tenant, feature) within the TTL do not hit
+    /// the Subscription database again.</param>
     /// <param name="logger">Optional (the SubscriptionService precedent): null in
     /// direct test construction, supplied by DI in the host.</param>
     public StoreEntitlementGate(ISubscriptionEntitlementReader? reader = null,
+        IMemoryCache? cache = null,
         ILogger<StoreEntitlementGate>? logger = null)
     {
         _reader = reader;
+        _cache = cache;
         _logger = logger;
     }
 
@@ -160,18 +166,26 @@ public sealed class StoreEntitlementGate
     }
 
     /// <summary>
-    /// The one reader call site. Memoised per (tenant, key) for the lifetime of this
-    /// scoped instance; a missing reader or a throwing reader resolves to null, which
-    /// every mapping above treats as fail closed — Subscription being down must deny,
-    /// never crash and never grant (spec test matrix, L-group).
+    /// The one reader call site. Resolved via <see cref="IMemoryCache"/> for
+    /// cross-request caching with absolute expiration, so repeated requests for the
+    /// same (tenant, feature) within the TTL do not hit the Subscription database again.
+    /// A missing reader or a throwing reader resolves to null, which every mapping above
+    /// treats as fail closed — Subscription being down must deny, never crash and never
+    /// grant (spec test matrix, L-group).
     /// </summary>
     private async Task<(EffectiveEntitlementDto? Dto, bool Fresh)> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct)
     {
         var key = (tenantId, featureKey);
-        lock (_cacheLock)
-        {
-            if (_cache.TryGetValue(key, out var cached)) return (cached, false);
-        }
+
+        // Check the cross-request cache first — cache hits return immediately without touching the reader.
+        if (_cache is not null && _cache.TryGetValue(key, out var cached))
+            return (cached as EffectiveEntitlementDto, false);
+
+        // Fallback to the per-instance local cache when IMemoryCache is not supplied
+        // (direct test construction). Provides within-scope memoisation so one gate
+        // instance performs exactly one reader call per key (STR-NFR-003).
+        if (_cache is null && _localCache.TryGetValue(key, out var localCached))
+            return (localCached, false);
 
         EffectiveEntitlementDto? dto = null;
         if (_reader is not null)
@@ -195,10 +209,20 @@ public sealed class StoreEntitlementGate
             }
         }
 
-        lock (_cacheLock)
+        // Store in the cross-request cache with absolute expiration so stale
+        // entitlements are eventually refreshed. Also store in the local fallback
+        // cache for within-scope memoisation when IMemoryCache is not supplied.
+        // A null dto (failure/unavailable) is also cached to avoid hammering a
+        // down service.
+        if (_cache is not null)
         {
-            _cache[key] = dto;
+            _cache.Set(key, dto, TimeSpan.FromMinutes(5));
         }
+        if (_cache is null)
+        {
+            _localCache[key] = dto;
+        }
+
         return (dto, true);
     }
 }

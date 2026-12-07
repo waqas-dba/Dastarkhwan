@@ -19,4 +19,10 @@ public sealed class SubscriptionOptions
     /// episode, the first time a sweep sees the grace end inside this lead window.
     /// </summary>
     public int GraceReminderLeadDays { get; set; } = 2;
+
+    /// <summary>Maximum monthly price accepted for any subscription plan (D-085).</summary>
+    public decimal MaxSubscriptionPrice { get; set; } = 9999999999999999.99m;
+
+    /// <summary>Maximum entitlement value accepted for any plan (D-085).</summary>
+    public decimal MaxEntitlementValue { get; set; } = 99999999999999.9999m;
 }

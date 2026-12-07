@@ -214,7 +214,7 @@ public sealed partial class StoreService : IStoreService
                         $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
                 }
 
-                if (await _db.Stores.IgnoreQueryFilters().AnyAsync(x => x.TenantId == tenantId, ct))
+                if (await _db.Stores.AsPlatformAdmin().AnyAsync(x => x.TenantId == tenantId, ct))
                     return Fail<StoreDto>("store.already_exists", "This tenant already has a store; a tenant owns exactly one store.", 409);
                 if (await SlugTakenAsync(slug, excludingStoreId: null, ct))
                     return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
@@ -246,7 +246,7 @@ public sealed partial class StoreService : IStoreService
             // A create that raced past the checks lost to one of the unique indexes;
             // re-reading distinguishes which rule arbitrated (D-036 catch discipline).
             _db.ChangeTracker.Clear();
-            if (await _db.Stores.IgnoreQueryFilters().AnyAsync(x => x.TenantId == tenantId, ct))
+            if (await _db.Stores.AsPlatformAdmin().AnyAsync(x => x.TenantId == tenantId, ct))
                 return Fail<StoreDto>("store.already_exists", "This tenant already has a store; a tenant owns exactly one store.", 409);
             return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
         }
@@ -445,7 +445,7 @@ public sealed partial class StoreService : IStoreService
     private async Task<bool> SlugTakenAsync(string slug, Guid? excludingStoreId, CancellationToken ct)
     {
         var excludeId = excludingStoreId ?? Guid.Empty;
-        if (await _db.Stores.IgnoreQueryFilters().AnyAsync(x => x.Slug == slug && x.Id != excludeId, ct)) return true;
+        if (await _db.Stores.AsPlatformAdmin().AnyAsync(x => x.Slug == slug && x.Id != excludeId, ct)) return true;
         var alias = await _db.SlugAliases.AsNoTracking().FirstOrDefaultAsync(x => x.OldSlug == slug, ct);
         return alias is not null && alias.StoreId != excludeId;
     }

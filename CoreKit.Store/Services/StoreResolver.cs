@@ -26,13 +26,13 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     }
 
     public async Task<StoreSummary?> GetStoreByTenantAsync(Guid tenantId, CancellationToken ct = default)
-        => await _db.Stores.IgnoreQueryFilters().AsNoTracking()
+        => await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId)
             .Select(x => new StoreSummary(x.Id, x.TenantId, x.Slug, x.Status, x.IsPublic))
             .FirstOrDefaultAsync(ct);
 
     public async Task<StoreStatus?> GetStoreStatusAsync(Guid tenantId, CancellationToken ct = default)
-        => await _db.Stores.IgnoreQueryFilters().AsNoTracking()
+        => await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId)
             .Select(x => (StoreStatus?)x.Status)
             .FirstOrDefaultAsync(ct);
@@ -42,19 +42,19 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     // indistinguishable from a branch that does not exist.
 
     public async Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
-        => await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+        => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
             .FirstOrDefaultAsync(ct);
 
     public async Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default)
-        => await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+        => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
             .FirstOrDefaultAsync(ct);
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
-        => await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+        => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId)
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
@@ -75,7 +75,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     public async Task<BranchChannelEligibilityDto?> GetBranchChannelEligibilityAsync(
         Guid tenantId, Guid branchId, BranchChannel channel, DateTime utcInstant, CancellationToken ct = default)
     {
-        var branch = await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+        var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
             .Select(x => new { x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled, x.DeliveryEnabled })
             .FirstOrDefaultAsync(ct);
@@ -116,7 +116,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
 
     public async Task<BranchAvailabilityDto?> GetBranchAvailabilityAsync(Guid tenantId, Guid branchId, DateTime utcInstant, CancellationToken ct = default)
     {
-        var branch = await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+        var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
             .Select(x => new { x.Id, x.StoreId, x.Status, x.Timezone })
             .FirstOrDefaultAsync(ct);
@@ -124,7 +124,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
 
         var closed = new BranchAvailabilityDto(branchId, false, Array.Empty<BranchHoursIntervalDto>(), null, null);
         if (branch.Status != StoreBranchStatus.Active) return closed;
-        var storeStatus = await _db.Stores.IgnoreQueryFilters().AsNoTracking()
+        var storeStatus = await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.Id == branch.StoreId && x.TenantId == tenantId)
             .Select(x => (StoreStatus?)x.Status)
             .FirstOrDefaultAsync(ct);
@@ -180,8 +180,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         var chain = await (
             from qr in _db.BranchTableQrs.AsNoTracking()
             join table in _db.BranchTables.AsNoTracking() on qr.TableId equals table.Id
-            join branch in _db.Branches.IgnoreQueryFilters().AsNoTracking() on table.BranchId equals branch.Id
-            join store in _db.Stores.IgnoreQueryFilters().AsNoTracking() on branch.StoreId equals store.Id
+            join branch in _db.Branches.AsPlatformAdmin().AsNoTracking() on table.BranchId equals branch.Id
+            join store in _db.Stores.AsPlatformAdmin().AsNoTracking() on branch.StoreId equals store.Id
             join section in _db.BranchSections.AsNoTracking() on table.SectionId equals section.Id into sections
             from section in sections.DefaultIfEmpty()
             where qr.TokenHash == tokenHash
@@ -314,7 +314,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         if (code is null) return null;
         var store = await ResolvePublicStoreAsync(slug, ct);
         if (store is null) return null;
-        return await _db.Branches.IgnoreQueryFilters().AsNoTracking()
+        return await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.StoreId == store.Id && x.Code == code && x.Status == StoreBranchStatus.Active)
             .Select(x => new StorePublicBranchIdentity(x.Id, x.Code, x.Name, x.IsMain, x.Timezone))
             .FirstOrDefaultAsync(ct);
@@ -328,7 +328,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         var normalized = StoreService.NormalizeSlug(slug);
         if (normalized is null) return null;
 
-        var store = await _db.Stores.IgnoreQueryFilters().AsNoTracking()
+        var store = await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .FirstOrDefaultAsync(x => x.Slug == normalized, ct);
         if (store is null)
         {
@@ -337,7 +337,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             // never an alias read followed by a store read.
             store = await (
                 from alias in _db.SlugAliases.AsNoTracking()
-                join owner in _db.Stores.IgnoreQueryFilters().AsNoTracking()
+                join owner in _db.Stores.AsPlatformAdmin().AsNoTracking()
                     on alias.StoreId equals owner.Id
                 where alias.OldSlug == normalized
                 select owner).FirstOrDefaultAsync(ct);
@@ -363,7 +363,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     private async Task<IReadOnlyList<StorePublicBranchDto>> BuildPublicBranchesAsync(
         Domain.Store store, DateTime utcInstant, string? onlyCode, CancellationToken ct)
     {
-        var query = _db.Branches.IgnoreQueryFilters().AsNoTracking()
+        var query = _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.StoreId == store.Id && x.TenantId == store.TenantId
                 && x.Status == StoreBranchStatus.Active);
         if (onlyCode is not null) query = query.Where(x => x.Code == onlyCode);

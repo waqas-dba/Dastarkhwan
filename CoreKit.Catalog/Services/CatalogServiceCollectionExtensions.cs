@@ -22,9 +22,11 @@ public static class CatalogServiceCollectionExtensions
         if (string.IsNullOrWhiteSpace(connection))
             throw new InvalidOperationException("ConnectionStrings:Default is required for the Catalog module.");
         services.AddHttpContextAccessor();
+        services.AddMemoryCache();
         services.AddDbContext<CatalogDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema)));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        services.AddOptions<CatalogOptions>().Bind(configuration.GetSection(CatalogOptions.SectionName));
         services.AddScoped<CatalogService>();
         services.AddScoped<ICatalogService>(sp => sp.GetRequiredService<CatalogService>());
         services.AddScoped<ICatalogExcelService>(sp => sp.GetRequiredService<CatalogService>());

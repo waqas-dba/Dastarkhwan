@@ -176,7 +176,7 @@ public sealed partial class StoreService
             // distinguishes the per-store code rule from the Main-index race
             // (D-036 catch discipline).
             _db.ChangeTracker.Clear();
-            if (await _db.Branches.IgnoreQueryFilters().AnyAsync(x => x.StoreId == store!.Id && x.Code == code, ct))
+            if (await _db.Branches.AsPlatformAdmin().AnyAsync(x => x.StoreId == store!.Id && x.Code == code, ct))
                 return Fail<StoreBranchDto>("store.branch_code_taken",
                     "That branch code is already in use within this store.", 409);
             return ConcurrencyConflict<StoreBranchDto>();

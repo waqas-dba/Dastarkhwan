@@ -182,7 +182,7 @@ public sealed class StoreEntitlementGateTests
     public async Task Unconfigured_denial_logs_a_warning_naming_tenant_key_and_reason()
     {
         var logger = new CapturingLogger<StoreEntitlementGate>();
-        var gate = new StoreEntitlementGate(new FakeSubscriptionEntitlementReader(), logger);
+        var gate = new StoreEntitlementGate(new FakeSubscriptionEntitlementReader(), null, logger);
 
         var limit = await gate.GetBranchLimitAsync(TenantId);
 
@@ -199,7 +199,7 @@ public sealed class StoreEntitlementGateTests
         var logger = new CapturingLogger<StoreEntitlementGate>();
         var reader = new FakeSubscriptionEntitlementReader { ThrowOnRead = true }
             .ScriptNumeric(StoreFeatureKeys.MaxBranches, 5m);
-        var gate = new StoreEntitlementGate(reader, logger);
+        var gate = new StoreEntitlementGate(reader, null, logger);
 
         var limit = await gate.GetBranchLimitAsync(TenantId);
 
@@ -216,16 +216,16 @@ public sealed class StoreEntitlementGateTests
 
         var numericGrant = new FakeSubscriptionEntitlementReader()
             .ScriptNumeric(StoreFeatureKeys.MaxBranches, 5m);
-        Assert.Equal(5, (await new StoreEntitlementGate(numericGrant, logger).GetBranchLimitAsync(TenantId)).Limit);
+        Assert.Equal(5, (await new StoreEntitlementGate(numericGrant, null, logger).GetBranchLimitAsync(TenantId)).Limit);
 
         var booleanGrant = new FakeSubscriptionEntitlementReader().ScriptBoolean(ChannelKey, true);
-        Assert.True(await new StoreEntitlementGate(booleanGrant, logger).HasFeatureAsync(TenantId, ChannelKey));
+        Assert.True(await new StoreEntitlementGate(booleanGrant, null, logger).HasFeatureAsync(TenantId, ChannelKey));
 
         // A configured FALSE is a legitimate plan state, not a fail-closed
         // anomaly: the resolver asks on anonymous read paths, so it must not
         // produce a warning per page view (D-060 scoping).
         var configuredOff = new FakeSubscriptionEntitlementReader().ScriptBoolean(ChannelKey, false);
-        Assert.False(await new StoreEntitlementGate(configuredOff, logger).HasFeatureAsync(TenantId, ChannelKey));
+        Assert.False(await new StoreEntitlementGate(configuredOff, null, logger).HasFeatureAsync(TenantId, ChannelKey));
 
         Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Warning);
     }
@@ -234,7 +234,7 @@ public sealed class StoreEntitlementGateTests
     public async Task Memoised_denial_logs_once_per_key_not_per_ask()
     {
         var logger = new CapturingLogger<StoreEntitlementGate>();
-        var gate = new StoreEntitlementGate(new FakeSubscriptionEntitlementReader(), logger);
+        var gate = new StoreEntitlementGate(new FakeSubscriptionEntitlementReader(), null, logger);
 
         await gate.GetBranchLimitAsync(TenantId);
         await gate.GetBranchLimitAsync(TenantId);

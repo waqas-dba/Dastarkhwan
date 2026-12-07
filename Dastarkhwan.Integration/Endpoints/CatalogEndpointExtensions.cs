@@ -193,9 +193,6 @@ public static class CatalogEndpointExtensions
         group.MapGet("/export.csv", async (Guid? menuId, ICatalogExcelService service, CancellationToken ct) =>
             ToFile(await service.ExportMenuCsvAsync(menuId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage");
-        group.MapGet("/export.xlsx", async (Guid? menuId, Guid? branchId, ICatalogExcelService service, CancellationToken ct) =>
-            ToFile(await service.ExportMenuXlsxAsync(menuId, branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("catalog.manage");
 
         group.MapGet("/audit", async (int? page, int? pageSize, ICatalogService service, CancellationToken ct) =>
             Results.Ok(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))

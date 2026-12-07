@@ -3,6 +3,7 @@ using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Store.Contracts;
+using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
@@ -23,14 +24,16 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly ICatalogTenantStatusChecker? _tenantStatus;
     private readonly ILogger<CatalogService>? _logger;
     private readonly IBranchResolver? _branches;
+    private readonly ISubscriptionEntitlementReader? _entitlements;
 
     public CatalogService(CatalogDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         IStoreResolver? stores = null, ICatalogPermissionChecker? permissions = null,
         ICatalogTenantStatusChecker? tenantStatus = null, ILogger<CatalogService>? logger = null,
-        IBranchResolver? branches = null)
+        IBranchResolver? branches = null, ISubscriptionEntitlementReader? entitlements = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
+        _entitlements = entitlements;
         // Optional logger (the Store/Subscription precedent): null in direct test
         // construction, supplied by DI in the host. Logging sits at lifecycle and
         // mutation decision points only and never carries sensitive values.
@@ -166,6 +169,25 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         => await IsTenantActiveAsync(tenantId, ct)
             ? null
             : Fail<T>(TenantSuspendedCode, TenantSuspendedMessage, 403);
+
+    /// <summary>Returns the failure to return to the caller when the tenant lacks the
+    /// requested Subscription entitlement, or null when the operation may proceed.
+    /// System calls bypass this check (trusted composition only). Enforcement keys
+    /// are defined by the Project Owner via StoreFeatureKeys; this helper is the
+    /// single point through which Catalog write operations should validate
+    /// Subscription entitlements before mutating data.</summary>
+    private async Task<CatalogResult<T>?> EnsureEntitlementAsync<T>(string featureKey, CancellationToken ct)
+    {
+        if (IsSystemCall) return null;
+        if (_entitlements is null)
+            return Fail<T>("catalog.entitlement_unavailable",
+                "Entitlement reader is not configured.", 500);
+        var entitlement = await _entitlements.GetEntitlementAsync(CurrentTenantId ?? Guid.Empty, featureKey, ct);
+        if (!entitlement.Configured)
+            return Fail<T>("catalog.entitlement_not_configured",
+                $"The entitlement '{featureKey}' is not configured for this tenant.", 403);
+        return null;
+    }
 
     // ---------------------------------------------------------------------------
     // Scope resolution: every tenant-plane operation runs the same preamble —
@@ -600,7 +622,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return new CatalogMenuDto(row.Id, row.TenantId, row.StoreId, row.Name, row.NameUrdu, row.Description,
             row.DisplayOrder, row.IsDefault, row.Status,
             row.PublishedSnapshotId is not null, row.PublishedVersion, row.PublishedAtUtc, hasUnpublished,
-            row.CreatedAtUtc, row.UpdatedAtUtc);
+            row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
     }
 
     /// <summary>The draft revisions the given snapshots captured, in ONE query
@@ -618,7 +640,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
     private static CatalogProductDto ToDto(CatalogProduct row) => new(row.Id, row.TenantId, row.StoreId,
         row.Name, row.NameUrdu, row.Description, row.DescriptionUrdu, row.ImageUrl, row.BasePrice, row.Currency,
-        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
     private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
         row.NameUrdu, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);

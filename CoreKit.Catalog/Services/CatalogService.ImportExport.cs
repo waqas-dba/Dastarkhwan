@@ -465,14 +465,6 @@ public sealed partial class CatalogService
     // Export
     // ---------------------------------------------------------------------------
 
-    public async Task<CatalogResult<CatalogFileDto>> ExportMenuXlsxAsync(
-        Guid? menuId, Guid? branchId, CancellationToken ct = default)
-    {
-        // XLSX export is no longer available; use CSV export instead.
-        return Fail<CatalogFileDto>("catalog.import_unsupported_file",
-            "XLSX export is no longer available. Use /export.csv instead.", 400);
-    }
-
     public async Task<CatalogResult<CatalogFileDto>> ExportMenuCsvAsync(
         Guid? menuId, CancellationToken ct = default)
     {

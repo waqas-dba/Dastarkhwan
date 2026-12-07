@@ -38,7 +38,7 @@ public enum CatalogChannel
 /// </summary>
 public sealed record CatalogProductDto(Guid Id, Guid TenantId, Guid StoreId, string Name, string? NameUrdu,
     string? Description, string? DescriptionUrdu, string? ImageUrl, decimal? BasePrice, string Currency,
-    bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp);
 
 /// <summary>Creates a product in the tenant's store. Currency defaults to PKR (the
 /// platform's one supported currency today, the Store STR-FR-032 set).</summary>
@@ -63,7 +63,7 @@ public sealed record UpdateCatalogProductRequest(string Name, string? NameUrdu, 
 public sealed record CatalogMenuDto(Guid Id, Guid TenantId, Guid StoreId, string Name, string? NameUrdu,
     string? Description, int DisplayOrder, bool IsDefault, CatalogMenuStatus Status,
     bool IsPublished, int PublishedVersion, DateTime? PublishedAtUtc, bool HasUnpublishedChanges,
-    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp);
 
 /// <summary>Creates an additional menu. The merchant never needs this during
 /// onboarding — the default menu already exists by the time any Catalog call
@@ -485,10 +485,6 @@ public interface ICatalogExcelService
     /// <summary>Exports a menu (null = default) as CSV with formula-injection
     /// escaping on every cell.</summary>
     Task<CatalogResult<CatalogFileDto>> ExportMenuCsvAsync(Guid? menuId, CancellationToken ct = default);
-    /// <summary>Exports a menu (null = default) as .xlsx; with a branch, prices
-    /// resolve through that branch's overrides. Kept for backwards
-    /// compatibility; prefer CSV export.</summary>
-    Task<CatalogResult<CatalogFileDto>> ExportMenuXlsxAsync(Guid? menuId, Guid? branchId, CancellationToken ct = default);
 }
 
 /// <summary>

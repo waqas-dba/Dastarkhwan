@@ -174,6 +174,21 @@ internal sealed class TestEnv : IDisposable
         }));
 
     /// <summary>
+    /// Re-stamps every assignment a user holds to a new membership generation, producing the
+    /// state an authorized SetRoles call leaves behind when it refreshes a member's kept
+    /// assignments after their membership generation has advanced. A test must build the
+    /// current-generation state directly like this: the drifted member cannot re-stamp their
+    /// own rows through the service, because generation-enforced resolution gives a
+    /// stale-stamped assignment no authority (that is the removal/re-add protection).
+    /// </summary>
+    public void RestampAssignments(Guid userId, long membershipGeneration)
+        => Seed(db =>
+        {
+            foreach (var assignment in db.Assignments.Where(a => a.UserId == userId))
+                assignment.MembershipGeneration = membershipGeneration;
+        });
+
+    /// <summary>
     /// The production tenant "Owner" system role permission set (D-023). An owner is a member who
     /// holds this protected role; it grants role/assignment management and audit read so the owner
     /// can tailor custom roles, plus the baseline business permissions. This is the subset of the

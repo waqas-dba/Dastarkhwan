@@ -227,9 +227,12 @@ public sealed class AccessAssignmentServiceTests : IDisposable
         var ownerRole = _env.Read(db => db.Roles.Single(r => r.ScopeId == _env.Scope.Id && r.NormalizedName == "OWNER"));
         var cashierRole = _env.AddRole("Cashier", new[] { "sales.create" });
 
-        // Move activeOwner to membership generation 2 while leaving a stale generation-1
-        // Owner assignment for a removed former owner in the database.
+        // Move activeOwner to membership generation 2 with their Owner assignment re-stamped
+        // to generation 2 (the state an authorized SetRoles call would have produced). The
+        // fixture builds it directly: at generation 2 the generation-1 Owner row alone would
+        // confer no authority, so activeOwner could not re-stamp it through the service.
         _env.Membership.Set(_env.Scope, activeOwner, isOwner: true, membershipGeneration: 2);
+        _env.RestampAssignments(activeOwner, membershipGeneration: 2);
         ResultAssert.Ok(await Svc.SetRolesAsync(activeOwner, Roles(ownerRole, cashierRole)));
 
         var staleRemovedOwner = Guid.NewGuid();
@@ -247,11 +250,15 @@ public sealed class AccessAssignmentServiceTests : IDisposable
         var ownerRole = _env.Read(db => db.Roles.Single(r => r.ScopeId == _env.Scope.Id && r.NormalizedName == "OWNER"));
         var cashierRole = _env.AddRole("Cashier", new[] { "sales.create" });
 
+        // Both owners are built at generation 2 with their Owner assignments re-stamped to
+        // match, for the same reason as in the stale-generation protection test above.
         _env.Membership.Set(_env.Scope, ownerOne, isOwner: true, membershipGeneration: 2);
+        _env.RestampAssignments(ownerOne, membershipGeneration: 2);
         ResultAssert.Ok(await Svc.SetRolesAsync(ownerOne, Roles(ownerRole, cashierRole)));
 
         var ownerTwo = _env.AddMember(isOwner: false, roles: new[] { ownerRole });
         _env.Membership.Set(_env.Scope, ownerTwo, isOwner: true, membershipGeneration: 2);
+        _env.RestampAssignments(ownerTwo, membershipGeneration: 2);
         ResultAssert.Ok(await Svc.SetRolesAsync(ownerTwo, Roles(ownerRole)));
 
         // Stale generation-1 assignment for a removed member does not affect valid generation-2 demotion.

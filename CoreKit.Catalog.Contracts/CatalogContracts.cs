@@ -471,9 +471,10 @@ public sealed record CatalogFileDto(byte[] Content, string FileName, string Cont
 /// CSV import/export (CAT-13/CAT-14, D-076 decision 10). Import is a staged
 /// workflow — upload → inspect → the merchant reviews and edits staged rows
 /// → confirm applies them through the Catalog services into a DRAFT menu.
-/// Security limits: 1 MB per file, 10,000 staged rows per session; the file
-/// is content-sniffed (UTF-8 text) beyond its extension; no binary parsing,
-/// macros or formulas — every cell is plain text.
+/// Security limits: 1 MB per file, 10,000 staged rows per session; beyond
+/// the .csv extension check the file is simply decoded as UTF-8 text (there
+/// is no content sniffing — invalid bytes decode as replacement characters);
+/// no binary parsing, macros or formulas — every cell is plain text.
 /// </summary>
 public interface ICatalogExcelService
 {

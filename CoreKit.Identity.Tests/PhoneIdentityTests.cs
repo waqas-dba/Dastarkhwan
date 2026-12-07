@@ -24,7 +24,7 @@ public sealed class PhoneIdentityTests : IDisposable
     private RegistrationService CreateRegistration(IdentityRegistrationOptions options) => new(
         _env.UserRepository, _env.Hasher, new FakeIdentityBackgroundWork(),
         Options.Create(options), _env.Time,
-        NullLogger<RegistrationService>.Instance);
+        NullLogger<RegistrationService>.Instance, new RegisterRequestValidator());
 
     public void Dispose() => _env.Dispose();
 

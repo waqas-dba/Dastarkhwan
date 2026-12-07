@@ -9,7 +9,7 @@ namespace CoreKit.Catalog.Services;
 
 /// <summary>
 /// CatalogService — CSV import/export (CAT-13/CAT-14). Import is a STAGED
-/// workflow: the CSV file is sniffed, bounded and parsed into staged rows the
+/// workflow: the CSV file is bounded, decoded as UTF-8 text and parsed into staged rows the
 /// merchant reviews and edits; confirm applies the rows THROUGH the module's
 /// own service operations (products, variants, sections, placements — with
 /// their validations and audit) into a DRAFT menu, exactly once and ATOMICALLY:
@@ -22,6 +22,11 @@ namespace CoreKit.Catalog.Services;
 public sealed partial class CatalogService
 {
     private const long MaxImportBytes = 1L * 1024 * 1024;
+
+    /// <summary>The staged-row cap the import contract advertises (10,000 rows
+    /// per session) — enforced by the parser (ERR-3: the claim previously had
+    /// no code behind it; ParseCsv could never produce the failure).</summary>
+    private const int MaxStagedRows = 10_000;
     private const string CsvContentType = "text/csv";
 
     // ---------------------------------------------------------------------------
@@ -128,6 +133,12 @@ public sealed partial class CatalogService
         if (session.Status != CatalogImportStatus.Staged)
             return Fail<CatalogImportRowDto>("catalog.import_not_staged",
                 "Only a staged import can be edited; this session is already closed.", 409);
+        if (session.ConfirmationKey is not null)
+            // A confirm holds the claim (ERR-5): editing now would interleave
+            // with the in-flight confirm transaction, which reads the rows as
+            // they were when it claimed the session.
+            return Fail<CatalogImportRowDto>("catalog.import_confirm_in_progress",
+                "Another confirm of this import is already in progress.", 409);
         var row = session.Rows.FirstOrDefault(x => x.Id == rowId);
         if (row is null)
             return Fail<CatalogImportRowDto>("catalog.not_found", "Import row was not found.", 404);
@@ -144,14 +155,13 @@ public sealed partial class CatalogService
         row.Resolution = request.Resolution;
         row.AcceptVariants = request.AcceptVariants;
         // The match follows the EDITED name: renaming the row re-resolves which
-        // existing product (if any) an UpdateMatched would apply to.
+        // existing product (if any) an UpdateMatched would apply to. ONE
+        // algorithm — the same normalized match staging used (ERR-8: the old
+        // exact-name-first chain could silently re-point a row at a DIFFERENT
+        // product than the one staging matched when case/whitespace variants
+        // of a name coexisted in the store).
         row.MatchedProductId = row.ProductName.Length == 0 ? null
-            : await _db.Products.AsNoTracking()
-                .Where(x => x.StoreId == scope!.Store.StoreId)
-                .Select(x => new { x.Id, x.Name })
-                .FirstOrDefaultAsync(x => x.Name == row.ProductName, ct) is { } exact
-                ? exact.Id
-                : await MatchByNormalizedNameAsync(scope!.Store.StoreId, row.ProductName, ct);
+            : await MatchByNormalizedNameAsync(scope!.Store.StoreId, row.ProductName, ct);
         // The merchant's edit re-validates the row: the error is recomputed
         // from the edited values, so fixing the row clears it.
         row.Error = ValidateImportRow(row.ProductName, row.Price);
@@ -184,7 +194,7 @@ public sealed partial class CatalogService
         if (session.Status == CatalogImportStatus.Confirmed)
             // Idempotent confirm: the recorded outcome, nothing re-applied.
             return CatalogResult<CatalogImportConfirmResultDto>.Success(
-                new CatalogImportConfirmResultDto(session.Id, session.AppliedCount, 0, 0));
+                new CatalogImportConfirmResultDto(session.Id, session.AppliedCount, session.SkippedCount, 0));
         if (session.Status == CatalogImportStatus.Discarded)
             return Fail<CatalogImportConfirmResultDto>("catalog.import_not_staged",
                 "This import was discarded and cannot be confirmed.", 409);
@@ -282,6 +292,7 @@ public sealed partial class CatalogService
                 toClose.Status = CatalogImportStatus.Confirmed;
                 toClose.ConfirmedAtUtc = UtcNow;
                 toClose.AppliedCount = applied;
+                toClose.SkippedCount = skipped;
                 toClose.TargetMenuId = target.Id;
                 toClose.ConfirmationKey = claimKey;
                 StageAudit(scope!.Store.StoreId, "catalog.import_confirmed", "import_session", session.Id,
@@ -304,7 +315,7 @@ public sealed partial class CatalogService
                 .FirstOrDefaultAsync(x => x.Id == session.Id, ct);
             if (current?.Status == CatalogImportStatus.Confirmed)
                 return CatalogResult<CatalogImportConfirmResultDto>.Success(
-                    new CatalogImportConfirmResultDto(session.Id, current.AppliedCount, 0, 0));
+                    new CatalogImportConfirmResultDto(session.Id, current.AppliedCount, current.SkippedCount, 0));
             if (current?.Status == CatalogImportStatus.Discarded)
                 return Fail<CatalogImportConfirmResultDto>("catalog.import_not_staged",
                     "This import was discarded and cannot be confirmed.", 409);
@@ -455,6 +466,11 @@ public sealed partial class CatalogService
                 "A confirmed import cannot be discarded; its changes are already in the draft.", 409);
         if (session.Status == CatalogImportStatus.Discarded)
             return CatalogResult<bool>.Success(true);
+        if (session.ConfirmationKey is not null)
+            // A confirm holds the claim (ERR-5): discarding now would close a
+            // session whose confirm transaction is still applying its rows.
+            return Fail<bool>("catalog.import_confirm_in_progress",
+                "Another confirm of this import is already in progress.", 409);
         session.Status = CatalogImportStatus.Discarded;
         StageAudit(scope!.Store.StoreId, "catalog.import_discarded", "import_session", session.Id, null);
         if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
@@ -640,13 +656,26 @@ public sealed partial class CatalogService
         if (string.IsNullOrWhiteSpace(csvText))
             return new ParsedWorkbook(null, "catalog.import_unreadable");
 
-        using var reader = new StringReader(csvText);
-        var headerLine = reader.ReadLine();
-        if (string.IsNullOrWhiteSpace(headerLine))
+        // RECORD-AWARE parsing (ERR-2): a quoted field may itself contain
+        // newlines — the exporter legitimately emits them for multi-line
+        // descriptions — so records are split by the quote-aware reader below,
+        // never by physical lines. The old line-based reader corrupted exactly
+        // the files the exporter produces.
+        var records = ParseCsvRecords(csvText);
+        if (records.Count == 0)
             return new ParsedWorkbook(null, "catalog.import_unreadable");
 
-        var headers = ParseCsvLine(headerLine).Select(h => h.Trim().ToLowerInvariant()).ToList();
+        // Known columns are looked up case-insensitively; the RAW header text
+        // is kept for variant-candidate columns, whose header IS the variant
+        // name — lowercasing it would rename the merchant's variants on a
+        // round trip (an ERR-1 knock-on).
+        var rawHeaders = records[0].Select(h => h.Trim()).ToList();
+        var headers = rawHeaders.Select(h => h.ToLowerInvariant()).ToList();
         int nameIdx = headers.IndexOf("name");
+        if (nameIdx < 0)
+            // The exporter's own name column is "Product" (ERR-1): accept it
+            // as the name header so an exported file re-imports.
+            nameIdx = headers.IndexOf("product");
         int urduIdx = headers.IndexOf("urdu name");
         int descIdx = headers.IndexOf("description");
         int priceIdx = headers.IndexOf("price");
@@ -656,19 +685,19 @@ public sealed partial class CatalogService
             return new ParsedWorkbook(null, "catalog.import_unreadable");
 
         var rows = new List<ParsedImportRow>();
-        int rowNumber = 1;
-
-        string? line;
-        while ((line = reader.ReadLine()) is not null)
+        for (int r = 1; r < records.Count; r++)
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            rowNumber++;
+            var cells = records[r];
+            // A truly blank line (one empty field) is not a row. Any other
+            // record IS staged — even one whose name cell is empty — carrying
+            // its validation error for the merchant to fix or skip (ERR-9:
+            // such rows were previously dropped silently, and a price cell
+            // that could not be read became a silent null).
+            if (cells.Count == 1 && string.IsNullOrWhiteSpace(cells[0])) continue;
 
-            var cells = ParseCsvLine(line);
             var productName = cells.ElementAtOrDefault(nameIdx)?.Trim() ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(productName)) continue;
-
-            var price = ParsePrice(cells.ElementAtOrDefault(priceIdx));
+            var priceCell = priceIdx >= 0 ? cells.ElementAtOrDefault(priceIdx) : null;
+            var price = ParsePrice(priceCell);
             var sectionName = sectionIdx >= 0 ? cells.ElementAtOrDefault(sectionIdx)?.Trim() : null;
             var nameUrdu = urduIdx >= 0 ? cells.ElementAtOrDefault(urduIdx)?.Trim() : null;
             var description = descIdx >= 0 ? cells.ElementAtOrDefault(descIdx)?.Trim() : null;
@@ -679,39 +708,48 @@ public sealed partial class CatalogService
             {
                 if (i == nameIdx || i == urduIdx || i == descIdx || i == priceIdx || i == sectionIdx)
                     continue;
-                var header = headers.ElementAtOrDefault(i) ?? $"Variant {i + 1}";
                 var val = ParsePrice(cells[i]);
                 if (val is not null)
-                    candidates.Add(new CatalogImportVariantCandidateDto(header, val.Value));
+                {
+                    var header = rawHeaders.ElementAtOrDefault(i);
+                    candidates.Add(new CatalogImportVariantCandidateDto(
+                        string.IsNullOrWhiteSpace(header) ? $"Variant {i + 1}" : header, val.Value));
+                }
             }
 
-            string? error = null;
-            if (string.IsNullOrWhiteSpace(productName)) error = "The product name is missing.";
-            else if (productName.Trim().Length > 160) error = "The product name is longer than 160 characters.";
-            else if (price is < 0) error = "The price is negative.";
+            var error = ValidateImportRow(productName, price);
+            if (error is null && price is null && !string.IsNullOrWhiteSpace(priceCell))
+                error = "The price could not be read.";
 
             rows.Add(new ParsedImportRow(
-                "Sheet1", rowNumber, sectionName, productName.Trim(),
+                "Sheet1", r + 1, sectionName, productName,
                 nameUrdu, description, price, false, candidates, error));
+            if (rows.Count > MaxStagedRows)
+                return new ParsedWorkbook(null, "catalog.import_too_large");
         }
 
         return new ParsedWorkbook(rows, null);
     }
 
-    private static List<string> ParseCsvLine(string line)
+    /// <summary>Splits CSV text into records of fields. Quoting follows the
+    /// exporter's own escaping: a field wrapped in double quotes may contain
+    /// commas, doubled quotes (one literal quote) and newlines; a record ends
+    /// at a newline (LF or CRLF) OUTSIDE quotes.</summary>
+    private static List<List<string>> ParseCsvRecords(string text)
     {
+        var records = new List<List<string>>();
         var fields = new List<string>();
         var current = new StringBuilder();
         bool inQuotes = false;
 
-        for (int i = 0; i < line.Length; i++)
+        for (int i = 0; i < text.Length; i++)
         {
-            char c = line[i];
+            char c = text[i];
             if (inQuotes)
             {
                 if (c == '"')
                 {
-                    if (i + 1 < line.Length && line[i + 1] == '"')
+                    if (i + 1 < text.Length && text[i + 1] == '"')
                     {
                         current.Append('"');
                         i++;
@@ -726,25 +764,36 @@ public sealed partial class CatalogService
                     current.Append(c);
                 }
             }
+            else if (c == '"')
+            {
+                inQuotes = true;
+            }
+            else if (c == ',')
+            {
+                fields.Add(current.ToString());
+                current.Clear();
+            }
+            else if (c == '\r' || c == '\n')
+            {
+                if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+                fields.Add(current.ToString());
+                current.Clear();
+                records.Add(fields);
+                fields = new List<string>();
+            }
             else
             {
-                if (c == '"')
-                {
-                    inQuotes = true;
-                }
-                else if (c == ',')
-                {
-                    fields.Add(current.ToString());
-                    current.Clear();
-                }
-                else
-                {
-                    current.Append(c);
-                }
+                current.Append(c);
             }
         }
-        fields.Add(current.ToString());
-        return fields;
+        // The final record, when the text does not end with a newline. A text
+        // ending exactly at a record boundary leaves nothing pending.
+        if (inQuotes || current.Length > 0 || fields.Count > 0)
+        {
+            fields.Add(current.ToString());
+            records.Add(fields);
+        }
+        return records;
     }
 
     private static decimal? ParsePrice(string? value)

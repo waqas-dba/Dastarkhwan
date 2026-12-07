@@ -1,0 +1,730 @@
+using System.Security.Claims;
+using System.Text;
+using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Persistence;
+using CoreKit.Catalog.Services;
+using CoreKit.Store.Contracts;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+using CoreKit.Catalog.Tests.Support;
+
+namespace CoreKit.Catalog.Tests;
+
+/// <summary>
+/// CSV import/export behavioural coverage (CAT-13/CAT-14), restored under
+/// D-090 / audit R-02 (ERR-11): the D-077/D-078 pin file for this surface was
+/// lost when the XLSX importer was replaced by the CSV one, leaving the whole
+/// staged workflow — stage → review/edit → confirm/discard, plus export —
+/// without a single behavioural test while the CI guard floor stayed at 86.
+/// These facts pin the CURRENT server-side CSV implementation: staging and
+/// its bounds, name matching (one normalized algorithm at stage AND edit —
+/// ERR-8), confirm atomicity and idempotent replay (including the persisted
+/// skipped count — ERR-14), the confirm-claim gates on edit/discard (ERR-5),
+/// formula neutralization on export, and the export → import round trip
+/// (ERR-1/ERR-2: the exporter's own file, multi-line descriptions and
+/// variant columns included, must stage back cleanly).
+/// Same provider-selectable harness as the rest of the suite (D-062).
+/// COMPILE-VERIFIED ONLY in the authoring sandbox — the first executed
+/// verdict is CI (the standing project caveat).
+/// </summary>
+public sealed class CatalogImportExportTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
+    private readonly CatalogDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 7, 10, 0, 0, TimeSpan.Zero) };
+    private readonly Guid _actor = Guid.NewGuid();
+    private readonly FakeStoreGateway _stores = new();
+    private readonly FakeCatalogTenantStatusChecker _tenantStatus = new();
+
+    public CatalogImportExportTests()
+    {
+        _connection.Open();
+        _db = new CatalogDbContext(_testDb.Builder<CatalogDbContext>(_connection).Options, _tenant);
+        _db.Database.EnsureCreated();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
+
+    private CatalogService Service(ICatalogPermissionChecker? checker, bool withActor = true)
+    {
+        var accessor = new HttpContextAccessor();
+        if (withActor)
+        {
+            accessor.HttpContext = new DefaultHttpContext();
+            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        }
+        return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus);
+    }
+
+    private static FakeCatalogPermissionChecker AllowAll => new(allowAll: true);
+
+    private StoreSummary SetupTenant(Guid tenantId)
+    {
+        _tenant.Id = tenantId;
+        return _stores.AddStore(tenantId);
+    }
+
+    private async Task<CatalogProductDto> CreateProductAsync(Guid tenantId, string name, decimal? basePrice = null,
+        string? description = null)
+    {
+        SetupTenant(tenantId);
+        var result = await Service(AllowAll).CreateProductAsync(
+            new CreateCatalogProductRequest(name, Description: description, BasePrice: basePrice));
+        Assert.True(result.IsSuccess);
+        return result.Value!;
+    }
+
+    private static MemoryStream CsvStream(string csv) => new(Encoding.UTF8.GetBytes(csv));
+
+    private async Task<CatalogResult<CatalogImportSessionDetailDto>> StageAsync(
+        CatalogService service, string csv, string fileName = "menu.csv")
+        => await service.StageImportAsync(CsvStream(csv), fileName);
+
+    // ------------------------------------------------------------------ staging
+
+    [Fact]
+    public async Task Stage_parses_rows_and_suggests_update_for_a_name_match()
+    {
+        var tenantId = Guid.NewGuid();
+        var burger = await CreateProductAsync(tenantId, "Chicken Burger", 450m);
+        var service = Service(AllowAll);
+
+        var staged = await StageAsync(service,
+            "name,price\nChicken Burger,500\nVeggie Wrap,250\n");
+
+        Assert.True(staged.IsSuccess);
+        var detail = staged.Value!;
+        Assert.Equal(CatalogImportStatus.Staged, detail.Session.Status);
+        Assert.Equal(2, detail.Session.RowCount);
+        var matched = detail.Rows.Single(r => r.ProductName == "Chicken Burger");
+        Assert.Equal(burger.Id, matched.MatchedProductId);
+        Assert.Null(matched.Error);
+        var fresh = detail.Rows.Single(r => r.ProductName == "Veggie Wrap");
+        Assert.Null(fresh.MatchedProductId);
+        var audit = await _db.AuditLogs.IgnoreQueryFilters()
+            .SingleAsync(x => x.TenantId == tenantId && x.Operation == "catalog.import_staged");
+        Assert.Equal(_actor, audit.ActorId);
+    }
+
+    [Fact]
+    public async Task Stage_rejects_a_non_csv_file_name()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll), "name\nFries\n", "menu.xlsx");
+
+        Assert.False(staged.IsSuccess);
+        Assert.Equal("catalog.import_unsupported_file", staged.Failure!.Code);
+        Assert.Equal(400, staged.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Stage_rejects_a_file_without_a_name_column()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll), "title,price\nFries,200\n");
+
+        Assert.False(staged.IsSuccess);
+        Assert.Equal("catalog.import_unreadable", staged.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Stage_rejects_a_file_over_the_byte_limit()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var csv = "name\n" + new string('x', 1_100_000) + "\n";
+
+        var staged = await StageAsync(Service(AllowAll), csv);
+
+        Assert.False(staged.IsSuccess);
+        Assert.Equal("catalog.import_too_large", staged.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Stage_enforces_the_staged_row_cap()
+    {
+        // ERR-3: the contract advertises 10,000 staged rows per session; the
+        // parser must actually enforce it (the claim previously had no code
+        // behind it and the failure branch in StageImportAsync was dead).
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var csv = "name\n" + string.Concat(Enumerable.Repeat("x\n", 10_001));
+
+        var staged = await StageAsync(Service(AllowAll), csv);
+
+        Assert.False(staged.IsSuccess);
+        Assert.Equal("catalog.import_too_large", staged.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Stage_stages_a_row_with_a_missing_name_and_its_error()
+    {
+        // ERR-9: a row whose name cell is empty is STAGED with its error for
+        // the merchant to fix or skip — never silently dropped.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll), "name,price\n,300\nFries,200\n");
+
+        Assert.True(staged.IsSuccess);
+        Assert.Equal(2, staged.Value!.Rows.Count);
+        var nameless = staged.Value.Rows[0];
+        Assert.Equal(string.Empty, nameless.ProductName);
+        Assert.Equal("The product name is missing.", nameless.Error);
+        Assert.Null(staged.Value.Rows[1].Error);
+    }
+
+    [Fact]
+    public async Task Stage_flags_an_unreadable_price_instead_of_silently_nulling_it()
+    {
+        // ERR-9: a price cell that cannot be read becomes a visible row
+        // error, not a silent null the merchant never hears about.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll), "name,price\nFries,abc\n");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Null(row.Price);
+        Assert.Equal("The price could not be read.", row.Error);
+    }
+
+    [Fact]
+    public async Task Stage_flags_a_negative_price_as_a_row_error()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll), "name,price\nFries,-50\n");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal(-50m, row.Price);
+        Assert.Equal("The price is negative.", row.Error);
+    }
+
+    [Fact]
+    public async Task Stage_requires_the_manage_permission()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var viewOnly = new FakeCatalogPermissionChecker(allowed: new[] { CatalogPermissionNames.View });
+
+        var staged = await StageAsync(Service(viewOnly), "name\nFries\n");
+
+        Assert.False(staged.IsSuccess);
+        Assert.Equal("catalog.forbidden", staged.Failure!.Code);
+        Assert.Equal(403, staged.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task GetImportSession_does_not_leak_across_stores()
+    {
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        SetupTenant(tenantA);
+        var staged = await StageAsync(Service(AllowAll), "name\nFries\n");
+        Assert.True(staged.IsSuccess);
+
+        SetupTenant(tenantB);
+        var read = await Service(AllowAll).GetImportSessionAsync(staged.Value!.Session.Id);
+
+        Assert.False(read.IsSuccess);
+        Assert.Equal("catalog.not_found", read.Failure!.Code);
+        Assert.Equal(404, read.Failure.HttpStatus);
+    }
+
+    // ------------------------------------------------------------------ edit / matching
+
+    [Fact]
+    public async Task Edit_re_resolves_the_match_from_the_edited_name()
+    {
+        var tenantId = Guid.NewGuid();
+        var burger = await CreateProductAsync(tenantId, "Chicken Burger", 450m);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nMystery Item,300\n");
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Null(row.MatchedProductId);
+
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
+            new UpdateCatalogImportRowRequest(null, "chicken burger", null, null, 300m,
+                CatalogImportRowResolution.Undecided, false));
+
+        Assert.True(edited.IsSuccess);
+        Assert.Equal(burger.Id, edited.Value!.MatchedProductId);
+    }
+
+    [Fact]
+    public async Task Edit_does_not_repoint_a_row_away_from_its_staging_match()
+    {
+        // ERR-8: staging matches on the normalized name; the edit path used to
+        // try an exact-name match FIRST, so with case-variant duplicates in
+        // the store ("Fries" and "fries") a mere price edit silently moved
+        // the row's match to the other product. One algorithm, both times:
+        // the edit must keep the match staging chose for an unchanged name.
+        var tenantId = Guid.NewGuid();
+        await CreateProductAsync(tenantId, "Fries", 200m);
+        await CreateProductAsync(tenantId, "fries", 210m);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nfries,300\n");
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.NotNull(row.MatchedProductId);
+
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
+            new UpdateCatalogImportRowRequest(null, "fries", null, null, 350m,
+                CatalogImportRowResolution.Undecided, false));
+
+        Assert.True(edited.IsSuccess);
+        Assert.Equal(row.MatchedProductId, edited.Value!.MatchedProductId);
+        Assert.Equal(350m, edited.Value.Price);
+    }
+
+    [Fact]
+    public async Task Edit_clears_the_error_when_the_row_is_fixed()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nFries,-50\n");
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.NotNull(row.Error);
+
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
+            new UpdateCatalogImportRowRequest(null, "Fries", null, null, 150m,
+                CatalogImportRowResolution.Undecided, false));
+
+        Assert.True(edited.IsSuccess);
+        Assert.Null(edited.Value!.Error);
+        Assert.Equal(150m, edited.Value.Price);
+    }
+
+    // ------------------------------------------------------------------ confirm
+
+    [Fact]
+    public async Task Confirm_adds_new_products_and_places_them_on_the_default_menu()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service,
+            "section,name,price\nBurgers,Zinger,550\n,Loaded Fries,300\n");
+        Assert.True(staged.IsSuccess);
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value!.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(2, confirmed.Value!.Applied);
+        Assert.Equal(0, confirmed.Value.Skipped);
+        var products = await _db.Products.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ToListAsync();
+        Assert.Equal(2, products.Count);
+        Assert.Contains(products, p => p.Name == "Zinger" && p.BasePrice == 550m);
+        var menu = await _db.Menus.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(2, await _db.MenuItems.CountAsync(x => x.MenuId == menu.Id));
+        Assert.Contains(await _db.MenuSections.Where(x => x.MenuId == menu.Id).ToListAsync(),
+            s => s.Name == "Burgers");
+        // Imports land in DRAFT only — nothing is published by a confirm.
+        Assert.Null(menu.PublishedSnapshotId);
+        var session = await service.GetImportSessionAsync(staged.Value.Session.Id);
+        Assert.Equal(CatalogImportStatus.Confirmed, session.Value!.Session.Status);
+        Assert.Equal(2, session.Value.Session.AppliedCount);
+    }
+
+    [Fact]
+    public async Task Confirm_updates_the_matched_product_instead_of_duplicating_it()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateProductAsync(tenantId, "Chicken Burger", 450m);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nChicken Burger,500\n");
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value!.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(1, confirmed.Value!.Applied);
+        var product = await _db.Products.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(500m, product.BasePrice);
+    }
+
+    [Fact]
+    public async Task Confirm_is_blocked_by_a_row_error_and_applies_nothing()
+    {
+        // All-or-nothing (D-078/F-2): a row already known to be unapplyable
+        // is answered BEFORE anything is written — the good row in the same
+        // file must not slip in.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nGood Product,100\nBad Product,-5\n");
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value!.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.False(confirmed.IsSuccess);
+        Assert.Equal("catalog.import_rows_invalid", confirmed.Failure!.Code);
+        Assert.Equal(422, confirmed.Failure.HttpStatus);
+        Assert.Equal(0, await _db.Products.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId));
+        var session = await service.GetImportSessionAsync(staged.Value.Session.Id);
+        Assert.Equal(CatalogImportStatus.Staged, session.Value!.Session.Status);
+    }
+
+    [Fact]
+    public async Task Confirm_skips_rows_the_merchant_resolved_to_skip()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nKeep Me,100\nSkip Me,200\n");
+        var skipRow = staged.Value!.Rows.Single(r => r.ProductName == "Skip Me");
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, skipRow.Id,
+            new UpdateCatalogImportRowRequest(null, "Skip Me", null, null, 200m,
+                CatalogImportRowResolution.Skip, false));
+        Assert.True(edited.IsSuccess);
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(1, confirmed.Value!.Applied);
+        Assert.Equal(1, confirmed.Value.Skipped);
+        var names = await _db.Products.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).Select(x => x.Name).ToListAsync();
+        Assert.Equal(new[] { "Keep Me" }, names);
+    }
+
+    [Fact]
+    public async Task Confirm_succeeds_when_the_only_error_row_is_skipped()
+    {
+        // The ERR-9 interplay: an error row the merchant resolves Skip is
+        // moot — it neither blocks the confirm nor applies.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nGood Product,100\nBad Product,-5\n");
+        var badRow = staged.Value!.Rows.Single(r => r.ProductName == "Bad Product");
+        Assert.NotNull(badRow.Error);
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, badRow.Id,
+            new UpdateCatalogImportRowRequest(null, "Bad Product", null, null, -5m,
+                CatalogImportRowResolution.Skip, false));
+        Assert.True(edited.IsSuccess);
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(1, confirmed.Value!.Applied);
+        Assert.Equal(1, confirmed.Value.Skipped);
+        var names = await _db.Products.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).Select(x => x.Name).ToListAsync();
+        Assert.Equal(new[] { "Good Product" }, names);
+    }
+
+    [Fact]
+    public async Task Confirm_replay_is_idempotent_and_reports_the_original_outcome()
+    {
+        // ERR-14: the replayed answer must report the ORIGINAL skipped count
+        // (persisted at close-out), not a fabricated zero — and must never
+        // re-apply anything.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nKeep Me,100\nSkip Me,200\n");
+        var skipRow = staged.Value!.Rows.Single(r => r.ProductName == "Skip Me");
+        await service.UpdateImportRowAsync(staged.Value.Session.Id, skipRow.Id,
+            new UpdateCatalogImportRowRequest(null, "Skip Me", null, null, 200m,
+                CatalogImportRowResolution.Skip, false));
+        var first = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(first.IsSuccess);
+
+        var replay = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(replay.IsSuccess);
+        Assert.Equal(1, replay.Value!.Applied);
+        Assert.Equal(1, replay.Value.Skipped);
+        Assert.Equal(1, await _db.Products.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId));
+    }
+
+    [Fact]
+    public async Task Confirm_two_rows_naming_the_same_new_product_create_one_product()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nDouble Deal,100\nDouble Deal,150\n");
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value!.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(2, confirmed.Value!.Applied);
+        var product = await _db.Products.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(150m, product.BasePrice);
+    }
+
+    [Fact]
+    public async Task Confirm_creates_variants_only_when_the_merchant_accepts_them()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price,Large\nVeggie Burger,400,600\n");
+        var row = Assert.Single(staged.Value!.Rows);
+        var candidate = Assert.Single(row.VariantCandidates);
+        Assert.Equal("Large", candidate.ColumnName);
+        Assert.Equal(600m, candidate.Price);
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(0, await _db.ProductVariants.CountAsync());
+    }
+
+    [Fact]
+    public async Task Confirm_creates_the_accepted_variant_candidates()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price,Large\nVeggie Burger,400,600\n");
+        var row = Assert.Single(staged.Value!.Rows);
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
+            new UpdateCatalogImportRowRequest(null, "Veggie Burger", null, null, 400m,
+                CatalogImportRowResolution.Undecided, AcceptVariants: true));
+        Assert.True(edited.IsSuccess);
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.True(confirmed.IsSuccess);
+        var variant = await _db.ProductVariants.SingleAsync();
+        Assert.Equal("Large", variant.Name);
+        Assert.Equal(600m, variant.Price);
+    }
+
+    [Fact]
+    public async Task Confirm_of_a_discarded_session_is_refused()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name\nFries\n");
+        var discarded = await service.DiscardImportAsync(staged.Value!.Session.Id);
+        Assert.True(discarded.IsSuccess);
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+
+        Assert.False(confirmed.IsSuccess);
+        Assert.Equal("catalog.import_not_staged", confirmed.Failure!.Code);
+        Assert.Equal(409, confirmed.Failure.HttpStatus);
+    }
+
+    // ------------------------------------------------------------------ discard / claim gates
+
+    [Fact]
+    public async Task Discard_closes_the_session_and_is_idempotent()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name\nFries\n");
+
+        var first = await service.DiscardImportAsync(staged.Value!.Session.Id);
+        var second = await service.DiscardImportAsync(staged.Value.Session.Id);
+
+        Assert.True(first.IsSuccess);
+        Assert.True(second.IsSuccess);
+        var session = await service.GetImportSessionAsync(staged.Value.Session.Id);
+        Assert.Equal(CatalogImportStatus.Discarded, session.Value!.Session.Status);
+        Assert.Equal(0, await _db.Products.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId));
+    }
+
+    [Fact]
+    public async Task Discard_of_a_confirmed_session_is_refused()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nFries,150\n");
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value!.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess);
+
+        var discarded = await service.DiscardImportAsync(staged.Value.Session.Id);
+
+        Assert.False(discarded.IsSuccess);
+        Assert.Equal("catalog.import_not_staged", discarded.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Edit_on_a_confirmed_session_is_refused()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nFries,150\n");
+        var row = Assert.Single(staged.Value!.Rows);
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess);
+
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
+            new UpdateCatalogImportRowRequest(null, "Fries", null, null, 175m,
+                CatalogImportRowResolution.Undecided, false));
+
+        Assert.False(edited.IsSuccess);
+        Assert.Equal("catalog.import_not_staged", edited.Failure!.Code);
+    }
+
+    /// <summary>Simulates a confirm in flight: the claim key is set on a
+    /// still-Staged session, exactly as the confirm transaction leaves it
+    /// while it applies the rows.</summary>
+    private async Task ClaimSessionAsync(Guid sessionId)
+    {
+        var session = await _db.ImportSessions.IgnoreQueryFilters().SingleAsync(x => x.Id == sessionId);
+        session.ConfirmationKey = Guid.NewGuid();
+        await _db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Discard_is_refused_while_a_confirm_claim_is_outstanding()
+    {
+        // ERR-5: a discard landing mid-confirm must not close a session whose
+        // rows are being applied by the claiming transaction.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name\nFries\n");
+        await ClaimSessionAsync(staged.Value!.Session.Id);
+
+        var discarded = await service.DiscardImportAsync(staged.Value.Session.Id);
+
+        Assert.False(discarded.IsSuccess);
+        Assert.Equal("catalog.import_confirm_in_progress", discarded.Failure!.Code);
+        Assert.Equal(409, discarded.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Edit_is_refused_while_a_confirm_claim_is_outstanding()
+    {
+        // ERR-5: an edit landing mid-confirm must not rewrite rows the
+        // claiming transaction is applying.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nFries,150\n");
+        var row = Assert.Single(staged.Value!.Rows);
+        await ClaimSessionAsync(staged.Value.Session.Id);
+
+        var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
+            new UpdateCatalogImportRowRequest(null, "Fries", null, null, 175m,
+                CatalogImportRowResolution.Undecided, false));
+
+        Assert.False(edited.IsSuccess);
+        Assert.Equal("catalog.import_confirm_in_progress", edited.Failure!.Code);
+        Assert.Equal(409, edited.Failure.HttpStatus);
+    }
+
+    // ------------------------------------------------------------------ export
+
+    /// <summary>Builds a one-product default menu (with a Large variant) and
+    /// returns the service plus the product, for the export facts.</summary>
+    private async Task<(CatalogService Service, CatalogProductDto Product)> BuildExportMenuAsync(
+        Guid tenantId, string productName, string? description, decimal price)
+    {
+        var product = await CreateProductAsync(tenantId, productName, price, description);
+        var service = Service(AllowAll);
+        var variant = await service.CreateVariantAsync(product.Id,
+            new CreateCatalogVariantRequest("Large", Price: 650m));
+        Assert.True(variant.IsSuccess);
+        var menu = await service.GetDefaultMenuAsync();
+        Assert.True(menu.IsSuccess);
+        var section = await service.CreateSectionAsync(menu.Value!.Id,
+            new CreateCatalogMenuSectionRequest("Burgers"));
+        Assert.True(section.IsSuccess);
+        // The description rides on the PLACEMENT, not the product: export
+        // projects the menu item's description (CatalogMenuItemDto maps the
+        // item row), so the scenario must set it there — an earlier draft of
+        // this helper set it only on the product and both export facts would
+        // have failed against correct production behaviour (independent
+        // review, D-090).
+        var item = await service.AddMenuItemAsync(menu.Value.Id,
+            new CreateCatalogMenuItemRequest(product.Id, section.Value!.Id, Description: description));
+        Assert.True(item.IsSuccess);
+        return (service, product);
+    }
+
+    [Fact]
+    public async Task Export_neutralizes_formula_cells_and_keeps_numbers_bare()
+    {
+        var tenantId = Guid.NewGuid();
+        var (service, _) = await BuildExportMenuAsync(
+            tenantId, "Plain Fries", "=SUM(A1:A9) hacked", 200m);
+
+        var exported = await service.ExportMenuCsvAsync(null);
+
+        Assert.True(exported.IsSuccess);
+        var csv = Encoding.UTF8.GetString(exported.Value!.Content);
+        // The formula-leading text cell is quote-prefixed so a spreadsheet
+        // renders it as text; the numeric price cell is never prefixed.
+        Assert.Contains("'=SUM(A1:A9) hacked", csv);
+        Assert.Contains(",200,", csv);
+        Assert.DoesNotContain("'200", csv);
+    }
+
+    [Fact]
+    public async Task Export_requires_the_manage_permission()
+    {
+        var tenantId = Guid.NewGuid();
+        await BuildExportMenuAsync(tenantId, "Plain Fries", null, 200m);
+        var viewOnly = new FakeCatalogPermissionChecker(allowed: new[] { CatalogPermissionNames.View });
+
+        var exported = await Service(viewOnly).ExportMenuCsvAsync(null);
+
+        Assert.False(exported.IsSuccess);
+        Assert.Equal("catalog.forbidden", exported.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Export_then_import_round_trips_the_menu()
+    {
+        // ERR-1 + ERR-2: the exporter's own file must stage back cleanly —
+        // its "Product" header is a name header, its quoted multi-line
+        // description survives as ONE field, and its variant column comes
+        // back as a candidate carrying the variant's name and price.
+        var tenantId = Guid.NewGuid();
+        var (service, product) = await BuildExportMenuAsync(
+            tenantId, "Chicken Burger", "Line one\nLine two", 450m);
+        var exported = await service.ExportMenuCsvAsync(null);
+        Assert.True(exported.IsSuccess);
+
+        var staged = await service.StageImportAsync(
+            new MemoryStream(exported.Value!.Content), exported.Value.FileName);
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Null(row.Error);
+        Assert.Equal("Chicken Burger", row.ProductName);
+        Assert.Equal(product.Id, row.MatchedProductId);
+        Assert.Equal("Line one\nLine two", row.Description);
+        Assert.Equal(450m, row.Price);
+        Assert.Equal("Burgers", row.SectionName);
+        var candidate = Assert.Single(row.VariantCandidates);
+        Assert.Equal("Large", candidate.ColumnName);
+        Assert.Equal(650m, candidate.Price);
+    }
+}

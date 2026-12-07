@@ -328,6 +328,10 @@ public sealed class CatalogImportSession
     public Guid? TargetMenuId { get; set; }
     /// <summary>Rows applied by the confirm — the idempotent outcome record.</summary>
     public int AppliedCount { get; set; }
+    /// <summary>Rows the confirm skipped by resolution — persisted with the
+    /// applied count (ERR-14) so an idempotent re-confirm reports the ORIGINAL
+    /// outcome instead of claiming nothing was skipped.</summary>
+    public int SkippedCount { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? ConfirmedAtUtc { get; set; }

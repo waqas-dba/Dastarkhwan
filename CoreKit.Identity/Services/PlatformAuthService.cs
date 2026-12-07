@@ -137,6 +137,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     {
         var encryptedSecret = user.PlatformTotpSecret;
         if (string.IsNullOrWhiteSpace(encryptedSecret)) return false;
+        if (string.IsNullOrWhiteSpace(supplied)) return false;
 
         var now = _time.GetUtcNow().UtcDateTime;
 

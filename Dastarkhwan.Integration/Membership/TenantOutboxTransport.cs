@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Events;
 using CoreKit.Tenant.Outbox;
@@ -15,9 +18,16 @@ namespace Dastarkhwan.Integration.Membership;
 /// net: the outbox row stays Pending and is retried with back-off until every handler succeeds.
 /// All handlers are idempotent (provisioning is a no-op when roles exist, removals are no-ops when
 /// nothing is left), so receiving an event twice is harmless.
+///
+/// Event types are resolved by reflection against CoreKit.Tenant.Events so adding a new
+/// tenant event type never requires editing this transport — matching the pattern used by
+/// IdentityOutboxTransport for Identity events.
 /// </summary>
-public sealed class TenantOutboxTransport : ITenantOutboxTransport
+public sealed partial class TenantOutboxTransport : ITenantOutboxTransport
 {
+    private static readonly ConcurrentDictionary<string, Type?> EventTypes = new();
+    private static readonly ConcurrentDictionary<Type, MethodInfo> HandleMethods = new();
+
     private readonly IServiceProvider _services;
     private readonly ILogger<TenantOutboxTransport> _logger;
 
@@ -31,84 +41,51 @@ public sealed class TenantOutboxTransport : ITenantOutboxTransport
     {
         ArgumentNullException.ThrowIfNull(envelope);
 
+        var eventType = ResolveEventType(envelope.EventType);
+        if (eventType is null)
+        {
+            _logger.LogWarning("Unknown Tenant event type: {EventType}", envelope.EventType);
+            return TenantOutboxDeliveryResult.Accepted();
+        }
+
+        object? integrationEvent;
         try
         {
-            switch (envelope.EventType)
-            {
-                case TenantOutboxEventTypes.TenantCreated:
-                {
-                    var p = Read<TenantLifecycleEventPayload>(envelope);
-                    if (p is null) return Unreadable(envelope);
-                    return await RunAsync(new TenantCreated(p.TenantId, p.OccurredAt), envelope, ct);
-                }
-                case TenantOutboxEventTypes.TenantDeleted:
-                {
-                    var p = Read<TenantLifecycleEventPayload>(envelope);
-                    if (p is null) return Unreadable(envelope);
-                    return await RunAsync(new TenantDeleted(p.TenantId, p.OccurredAt), envelope, ct);
-                }
-                case TenantOutboxEventTypes.MemberRemoved:
-                {
-                    var p = Read<TenantMembershipEventPayload>(envelope);
-                    if (p is null) return Unreadable(envelope);
-                    return await RunAsync(new TenantMemberRemoved(p.TenantId, p.UserId, p.OccurredAt), envelope, ct);
-                }
-                case TenantOutboxEventTypes.MemberAdded:
-                case TenantOutboxEventTypes.MemberReactivated:
-                {
-                    var p = Read<TenantMembershipEventPayload>(envelope);
-                    if (p is null) return Unreadable(envelope);
-                    return p.IsActive
-                        ? await RunAsync(new TenantMemberAdded(p.TenantId, p.UserId, p.IsOwner, p.OccurredAt), envelope, ct)
-                        : await RunAsync(new TenantMemberRemoved(p.TenantId, p.UserId, p.OccurredAt), envelope, ct);
-                }
-                case TenantOutboxEventTypes.MemberOwnershipChanged:
-                {
-                    var p = Read<TenantMembershipEventPayload>(envelope);
-                    if (p is null) return Unreadable(envelope);
-                    return await RunAsync(
-                        new TenantMemberOwnershipChanged(p.TenantId, p.UserId, p.IsOwner, p.OccurredAt), envelope, ct);
-                }
-                case TenantOutboxEventTypes.TenantStatusChanged:
-                {
-                    var p = Read<TenantLifecycleEventPayload>(envelope);
-                    if (p is null || string.IsNullOrWhiteSpace(p.Status))
-                        return Unreadable(envelope);
-                    return await RunAsync(new TenantStatusChanged(p.TenantId, p.Status, p.OccurredAt), envelope, ct);
-                }
-
-                default:
-                    // An unknown type must not dead-letter (that would block every later event of the
-                    // shop). Log it loudly and move on.
-                    _logger.LogWarning(
-                        "Tenant outbox event {EventId} has unknown type '{EventType}' and was skipped.",
-                        envelope.EventId, envelope.EventType);
-                    return TenantOutboxDeliveryResult.Accepted();
-            }
+            integrationEvent = JsonSerializer.Deserialize(envelope.PayloadJson, eventType);
         }
-        catch (OperationCanceledException)
+        catch (JsonException ex)
         {
-            throw;
+            _logger.LogError(ex, "Tenant event {EventType} has an unreadable payload.", envelope.EventType);
+            return TenantOutboxDeliveryResult.Rejected("Failed to deserialize event payload");
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Tenant outbox event {EventId} ({EventType}) failed.", envelope.EventId, envelope.EventType);
-            var message = $"{ex.GetType().Name}: {ex.Message}";
-            return TenantOutboxDeliveryResult.RetryLater(message.Length > 500 ? message[..500] : message);
-        }
-    }
 
-    private async Task<TenantOutboxDeliveryResult> RunAsync<TEvent>(
-        TEvent integrationEvent, TenantOutboxEnvelope envelope, CancellationToken ct)
-        where TEvent : ITenantIntegrationEvent
-    {
+        if (integrationEvent is null)
+            return TenantOutboxDeliveryResult.Rejected("Failed to deserialize event payload");
+
+        var handlerType = typeof(ITenantIntegrationEventHandler<>).MakeGenericType(eventType);
+        var handleMethod = HandleMethods.GetOrAdd(handlerType, t => t.GetMethod("HandleAsync")!);
+        var handlers = _services.GetServices(handlerType).Where(h => h is not null).ToList();
+
+        if (handlers.Count == 0)
+        {
+            _logger.LogError("No handlers registered for Tenant event {EventType}.", envelope.EventType);
+            return TenantOutboxDeliveryResult.RetryLater($"No handlers registered for event {envelope.EventType}");
+        }
+
         var failures = new List<string>();
-
-        foreach (var handler in _services.GetServices<ITenantIntegrationEventHandler<TEvent>>())
+        foreach (var handler in handlers)
         {
             try
             {
-                await handler.HandleAsync(integrationEvent, ct);
+                await (Task)handleMethod.Invoke(handler, [integrationEvent, ct])!;
+            }
+            catch (TargetInvocationException tie) when (tie.InnerException is not null)
+            {
+                if (tie.InnerException is OperationCanceledException)
+                    throw tie.InnerException;
+                _logger.LogError(tie.InnerException, "Handler {Handler} failed for Tenant event {EventType}",
+                    handler!.GetType().Name, envelope.EventType);
+                failures.Add($"{handler.GetType().Name}: {tie.InnerException.Message}");
             }
             catch (OperationCanceledException)
             {
@@ -116,35 +93,30 @@ public sealed class TenantOutboxTransport : ITenantOutboxTransport
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Handler {Handler} failed for tenant outbox event {EventId} ({EventType}).",
-                    handler.GetType().Name, envelope.EventId, envelope.EventType);
+                _logger.LogError(ex, "Handler {Handler} failed for Tenant event {EventType}",
+                    handler!.GetType().Name, envelope.EventType);
                 failures.Add($"{handler.GetType().Name}: {ex.Message}");
             }
         }
 
-        if (failures.Count == 0)
-            return TenantOutboxDeliveryResult.Accepted();
+        if (failures.Count > 0)
+        {
+            var message = string.Join("; ", failures);
+            return TenantOutboxDeliveryResult.RetryLater(message.Length > 500 ? message[..500] : message);
+        }
 
-        var text = string.Join("; ", failures);
-        return TenantOutboxDeliveryResult.RetryLater(text.Length > 500 ? text[..500] : text);
+        return TenantOutboxDeliveryResult.Accepted();
     }
 
-    private static T? Read<T>(TenantOutboxEnvelope envelope) where T : class
+    private static Type? ResolveEventType(string eventType)
     {
-        try
-        {
-            return JsonSerializer.Deserialize<T>(envelope.PayloadJson);
-        }
-        catch (JsonException)
-        {
+        if (string.IsNullOrWhiteSpace(eventType) || !SafeTypeName().IsMatch(eventType))
             return null;
-        }
+
+        return EventTypes.GetOrAdd(eventType,
+            name => Type.GetType($"CoreKit.Tenant.Events.{name}, CoreKit.Tenant"));
     }
 
-    private TenantOutboxDeliveryResult Unreadable(TenantOutboxEnvelope envelope)
-    {
-        _logger.LogError(
-            "Tenant outbox event {EventId} ({EventType}) has an unreadable payload.", envelope.EventId, envelope.EventType);
-        return TenantOutboxDeliveryResult.Rejected("Failed to deserialize the event payload.");
-    }
+    [GeneratedRegex("^[A-Za-z0-9_]{1,100}$")]
+    private static partial Regex SafeTypeName();
 }

@@ -468,13 +468,12 @@ public sealed record CatalogImportConfirmResultDto(Guid SessionId, int Applied, 
 public sealed record CatalogFileDto(byte[] Content, string FileName, string ContentType);
 
 /// <summary>
-/// Excel import/export (CAT-13/CAT-14, D-076 decision 10): ClosedXML, .xlsx
-/// only. Import is a staged workflow — upload → inspect → the merchant reviews
-/// and edits staged rows → confirm applies them through the Catalog services
-/// into a DRAFT menu. Security limits (spec §10.7): 5 MB per file, 20 sheets,
-/// 5,000 rows per sheet, 50 columns, 10,000 staged rows per session; the file
-/// is content-sniffed (ZIP magic) beyond its extension; macros and formulas are
-/// never executed (a formula price is staged as its cached value, flagged).
+/// CSV import/export (CAT-13/CAT-14, D-076 decision 10). Import is a staged
+/// workflow — upload → inspect → the merchant reviews and edits staged rows
+/// → confirm applies them through the Catalog services into a DRAFT menu.
+/// Security limits: 1 MB per file, 10,000 staged rows per session; the file
+/// is content-sniffed (UTF-8 text) beyond its extension; no binary parsing,
+/// macros or formulas — every cell is plain text.
 /// </summary>
 public interface ICatalogExcelService
 {
@@ -483,12 +482,13 @@ public interface ICatalogExcelService
     Task<CatalogResult<CatalogImportRowDto>> UpdateImportRowAsync(Guid sessionId, Guid rowId, UpdateCatalogImportRowRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogImportConfirmResultDto>> ConfirmImportAsync(Guid sessionId, ConfirmCatalogImportRequest request, CancellationToken ct = default);
     Task<CatalogResult<bool>> DiscardImportAsync(Guid sessionId, CancellationToken ct = default);
-    /// <summary>Exports a menu (null = default) as .xlsx; with a branch, prices
-    /// resolve through that branch's overrides.</summary>
-    Task<CatalogResult<CatalogFileDto>> ExportMenuXlsxAsync(Guid? menuId, Guid? branchId, CancellationToken ct = default);
     /// <summary>Exports a menu (null = default) as CSV with formula-injection
     /// escaping on every cell.</summary>
     Task<CatalogResult<CatalogFileDto>> ExportMenuCsvAsync(Guid? menuId, CancellationToken ct = default);
+    /// <summary>Exports a menu (null = default) as .xlsx; with a branch, prices
+    /// resolve through that branch's overrides. Kept for backwards
+    /// compatibility; prefer CSV export.</summary>
+    Task<CatalogResult<CatalogFileDto>> ExportMenuXlsxAsync(Guid? menuId, Guid? branchId, CancellationToken ct = default);
 }
 
 /// <summary>

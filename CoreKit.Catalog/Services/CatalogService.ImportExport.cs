@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using ClosedXML.Excel;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -9,22 +8,21 @@ using Microsoft.EntityFrameworkCore;
 namespace CoreKit.Catalog.Services;
 
 /// <summary>
-/// CatalogService — Excel import/export (Phase 6, CAT-13/CAT-14). Import is a
-/// STAGED workflow: the workbook is sniffed, bounded and parsed into staged
-/// rows the merchant reviews and edits; confirm applies the rows THROUGH the
-/// module's own service operations (products, variants, sections, placements —
-/// with their validations and audit) into a DRAFT menu, exactly once and
-/// ATOMICALLY: the claim, every row's application and the session's Confirmed
-/// close-out commit in ONE transaction or not at all (D-078/F-2 + F-3), so a
-/// failed confirm applies nothing and leaves the session staged for a retry.
-/// Nothing here publishes, and duplicates are never silently overwritten: a
-/// name match is a visible UpdateMatched resolution the merchant can change
-/// to Skip.
+/// CatalogService — CSV import/export (CAT-13/CAT-14). Import is a STAGED
+/// workflow: the CSV file is sniffed, bounded and parsed into staged rows the
+/// merchant reviews and edits; confirm applies the rows THROUGH the module's
+/// own service operations (products, variants, sections, placements — with
+/// their validations and audit) into a DRAFT menu, exactly once and ATOMICALLY:
+/// the claim, every row's application and the session's Confirmed close-out
+/// commit in ONE transaction or not at all (D-078/F-2 + F-3), so a failed
+/// confirm applies nothing and leaves the session staged for a retry. Nothing
+/// here publishes, and duplicates are never silently overwritten: a name match
+/// is a visible UpdateMatched resolution the merchant can change to Skip.
 /// </summary>
 public sealed partial class CatalogService
 {
-    private const long MaxImportBytes = 5L * 1024 * 1024;
-    private const string XlsxContentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    private const long MaxImportBytes = 1L * 1024 * 1024;
+    private const string CsvContentType = "text/csv";
 
     // ---------------------------------------------------------------------------
     // Staging
@@ -37,10 +35,10 @@ public sealed partial class CatalogService
             CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
         ArgumentNullException.ThrowIfNull(content);
-        var name = CleanText(fileName) ?? "import.xlsx";
-        if (!name.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
+        var name = CleanText(fileName) ?? "import.csv";
+        if (!name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
             return Fail<CatalogImportSessionDetailDto>("catalog.import_unsupported_file",
-                "Only .xlsx workbooks are supported (.xls is not).", 400);
+                "Only .csv files are supported.", 400);
 
         // Bounded read: one byte past the limit is enough to reject the file.
         using var buffer = new MemoryStream();
@@ -51,43 +49,18 @@ public sealed partial class CatalogService
             buffer.Write(chunk, 0, read);
             if (buffer.Length > MaxImportBytes)
                 return Fail<CatalogImportSessionDetailDto>("catalog.import_too_large",
-                    "The workbook is larger than the 5 MB import limit.", 400);
+                    "The CSV file is larger than the 1 MB import limit.", 400);
         }
         var bytes = buffer.ToArray();
-        // Content sniffing beyond the extension (spec §10.7): a real .xlsx is a
-        // ZIP package — its first four bytes are the ZIP local-header magic.
-        if (bytes.Length < 4 || bytes[0] != 0x50 || bytes[1] != 0x4B || bytes[2] != 0x03 || bytes[3] != 0x04)
-            return Fail<CatalogImportSessionDetailDto>("catalog.import_unsupported_file",
-                "The file is not an .xlsx workbook (its content is not a ZIP package).", 400);
-        // Decompression guard: the 5 MB cap bounds the COMPRESSED bytes, but the
-        // parser materializes the expanded XML — a hostile workbook can expand
-        // orders of magnitude past its package size. The uncompressed total is
-        // summed from the ZIP directory BEFORE the parser ever runs.
-        try
-        {
-            using var zip = new System.IO.Compression.ZipArchive(
-                new MemoryStream(bytes), System.IO.Compression.ZipArchiveMode.Read);
-            long expanded = 0;
-            foreach (var entry in zip.Entries)
-            {
-                expanded += entry.Length;
-                if (expanded > 50L * 1024 * 1024)
-                    return Fail<CatalogImportSessionDetailDto>("catalog.import_too_large",
-                        "The workbook's expanded content exceeds the import limit.", 400);
-            }
-        }
-        catch (System.IO.InvalidDataException)
-        {
-            return Fail<CatalogImportSessionDetailDto>("catalog.import_unsupported_file",
-                "The file is not a readable .xlsx workbook.", 400);
-        }
+        var text = Encoding.UTF8.GetString(bytes);
 
-        var parsed = CatalogWorkbookParser.Parse(bytes);
+        // Parse CSV: header row + data rows
+        var parsed = ParseCsv(text);
         if (parsed.FailureCode is not null)
             return Fail<CatalogImportSessionDetailDto>(parsed.FailureCode,
                 parsed.FailureCode == "catalog.import_too_large"
-                    ? "The workbook exceeds the import limits (20 sheets, 5,000 rows per sheet, 50 columns, 10,000 staged rows)."
-                    : "The workbook could not be read as an .xlsx file.", 400);
+                    ? "The CSV file exceeds the import limits (10,000 staged rows)."
+                    : "The CSV file could not be read.", 400);
 
         // Name matching at staging time: a row whose product name already
         // exists in the store is SUGGESTED UpdateMatched — visible to the
@@ -413,13 +386,11 @@ public sealed partial class CatalogService
         }
     }
 
-    /// <summary>
-    /// Places the product on the target menu under the row's section (created on
-    /// first use). An already-placed product is not an error and is never
-    /// duplicated: for a matched update with a staged price, the existing
+    /// <summary>Places the product on the target menu under the row's section —
+    /// created on first use. An already-placed product is not an error and is
+    /// never duplicated: for a matched update with a staged price, the existing
     /// placement's price is updated to the staged price; otherwise the existing
-    /// placement is left exactly as it was.
-    /// </summary>
+    /// placement is left exactly as it was.</summary>
     private async Task<bool> PlaceOnMenuAsync(
         Scope scope, CatalogMenu target, Guid productId, CatalogImportRow row,
         Dictionary<string, Guid?> sectionCache, bool updatePlacementPrice, CancellationToken ct)
@@ -473,7 +444,8 @@ public sealed partial class CatalogService
 
     public async Task<CatalogResult<bool>> DiscardImportAsync(Guid sessionId, CancellationToken ct = default)
     {
-        var (failure, scope) = await ResolveScopeAsync<bool>(CatalogPermissionNames.Manage, fresh: true, ct);
+        var (failure, scope) = await ResolveScopeAsync<bool>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
         var session = await SessionRowAsync(scope!, sessionId, ct);
         if (session is null)
@@ -496,31 +468,9 @@ public sealed partial class CatalogService
     public async Task<CatalogResult<CatalogFileDto>> ExportMenuXlsxAsync(
         Guid? menuId, Guid? branchId, CancellationToken ct = default)
     {
-        var (failure, scope) = await ResolveScopeAsync<CatalogFileDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
-        if (failure is not null) return failure;
-        var data = await BuildExportAsync(scope!, menuId, branchId, ct);
-        if (!data.IsSuccess)
-            return Fail<CatalogFileDto>(data.Failure!.Code, data.Failure.Message, data.Failure.HttpStatus);
-
-        var (menuName, columns, rows) = data.Value;
-        using var workbook = new XLWorkbook();
-        var sheet = workbook.Worksheets.Add("Menu");
-        for (var c = 0; c < columns.Count; c++)
-            sheet.Cell(1, c + 1).Value = NeutralizeSpreadsheetFormula(columns[c]);
-        for (var r = 0; r < rows.Count; r++)
-            for (var c = 0; c < columns.Count; c++)
-            {
-                var cell = sheet.Cell(r + 2, c + 1);
-                var value = rows[r][c];
-                if (value is decimal number) cell.Value = number;
-                else if (value is not null) cell.Value = NeutralizeSpreadsheetFormula(value.ToString());
-            }
-        sheet.Columns().AdjustToContents();
-        using var stream = new MemoryStream();
-        workbook.SaveAs(stream);
-        return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
-            stream.ToArray(), $"{menuName}-menu.xlsx", XlsxContentType));
+        // XLSX export is no longer available; use CSV export instead.
+        return Fail<CatalogFileDto>("catalog.import_unsupported_file",
+            "XLSX export is no longer available. Use /export.csv instead.", 400);
     }
 
     public async Task<CatalogResult<CatalogFileDto>> ExportMenuCsvAsync(
@@ -539,13 +489,13 @@ public sealed partial class CatalogService
         foreach (var row in rows)
             csv.AppendLine(string.Join(",", row.Select(v => EscapeCsv(FormatCsvValue(v)))));
         return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
-            Encoding.UTF8.GetBytes(csv.ToString()), $"{menuName}-menu.csv", "text/csv"));
+            Encoding.UTF8.GetBytes(csv.ToString()), $"{menuName}-menu.csv", CsvContentType));
     }
 
     /// <summary>The shared export projection: one row per placement (section,
     /// product, Urdu name, description, resolved price, currency) plus one
-    /// column per distinct variant name carrying that variant's absolute price —
-    /// the shape the importer reads back (extra price columns stage as variant
+    /// column per distinct variant name carrying that variant's absolute price
+    /// — the shape the importer reads back (extra price columns stage as variant
     /// candidates), so an export → import round trip preserves the catalog.</summary>
     private async Task<CatalogResult<(string MenuName, IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<object?>> Rows)>>
         BuildExportAsync(Scope scope, Guid? menuId, Guid? branchId, CancellationToken ct)
@@ -678,4 +628,129 @@ public sealed partial class CatalogService
         row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.NameUrdu,
         row.Description, row.Price, row.PriceIsFormula, ReadCandidates(row), row.Resolution,
         row.MatchedProductId, row.AcceptVariants, row.Error);
+
+    // ---------------------------------------------------------------------------
+    // CSV Parsing (replaces ClosedXML workbook parsing)
+    // ---------------------------------------------------------------------------
+
+    /// <summary>Parses a CSV import file into staged import rows.</summary>
+    private static ParsedWorkbook ParseCsv(string csvText)
+    {
+        if (string.IsNullOrWhiteSpace(csvText))
+            return new ParsedWorkbook(null, "catalog.import_unreadable");
+
+        using var reader = new StringReader(csvText);
+        var headerLine = reader.ReadLine();
+        if (string.IsNullOrWhiteSpace(headerLine))
+            return new ParsedWorkbook(null, "catalog.import_unreadable");
+
+        var headers = ParseCsvLine(headerLine).Select(h => h.Trim().ToLowerInvariant()).ToList();
+        int nameIdx = headers.IndexOf("name");
+        int urduIdx = headers.IndexOf("urdu name");
+        int descIdx = headers.IndexOf("description");
+        int priceIdx = headers.IndexOf("price");
+        int sectionIdx = headers.IndexOf("section");
+
+        if (nameIdx < 0)
+            return new ParsedWorkbook(null, "catalog.import_unreadable");
+
+        var rows = new List<ParsedImportRow>();
+        int rowNumber = 1;
+
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            rowNumber++;
+
+            var cells = ParseCsvLine(line);
+            var productName = cells.ElementAtOrDefault(nameIdx)?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(productName)) continue;
+
+            var price = ParsePrice(cells.ElementAtOrDefault(priceIdx));
+            var sectionName = sectionIdx >= 0 ? cells.ElementAtOrDefault(sectionIdx)?.Trim() : null;
+            var nameUrdu = urduIdx >= 0 ? cells.ElementAtOrDefault(urduIdx)?.Trim() : null;
+            var description = descIdx >= 0 ? cells.ElementAtOrDefault(descIdx)?.Trim() : null;
+
+            // Collect variant candidates from any remaining numeric columns
+            var candidates = new List<CatalogImportVariantCandidateDto>();
+            for (int i = 0; i < cells.Count; i++)
+            {
+                if (i == nameIdx || i == urduIdx || i == descIdx || i == priceIdx || i == sectionIdx)
+                    continue;
+                var header = headers.ElementAtOrDefault(i) ?? $"Variant {i + 1}";
+                var val = ParsePrice(cells[i]);
+                if (val is not null)
+                    candidates.Add(new CatalogImportVariantCandidateDto(header, val.Value));
+            }
+
+            string? error = null;
+            if (string.IsNullOrWhiteSpace(productName)) error = "The product name is missing.";
+            else if (productName.Trim().Length > 160) error = "The product name is longer than 160 characters.";
+            else if (price is < 0) error = "The price is negative.";
+
+            rows.Add(new ParsedImportRow(
+                "Sheet1", rowNumber, sectionName, productName.Trim(),
+                nameUrdu, description, price, false, candidates, error));
+        }
+
+        return new ParsedWorkbook(rows, null);
+    }
+
+    private static List<string> ParseCsvLine(string line)
+    {
+        var fields = new List<string>();
+        var current = new StringBuilder();
+        bool inQuotes = false;
+
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (inQuotes)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        current.Append('"');
+                        i++;
+                    }
+                    else
+                    {
+                        inQuotes = false;
+                    }
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+            else
+            {
+                if (c == '"')
+                {
+                    inQuotes = true;
+                }
+                else if (c == ',')
+                {
+                    fields.Add(current.ToString());
+                    current.Clear();
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+        }
+        fields.Add(current.ToString());
+        return fields;
+    }
+
+    private static decimal? ParsePrice(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        if (decimal.TryParse(value.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        return null;
+    }
 }

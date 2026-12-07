@@ -151,13 +151,13 @@ public static class CatalogEndpointExtensions
             ToHttp(await service.ClearBranchOverrideAsync(menuId, itemId, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
-        // Excel import/export (Phase 6): the staged workflow — upload, review,
+        // CSV import/export (Phase 6): the staged workflow — upload, review,
         // confirm — plus menu exports. Import/export fold under catalog.manage
         // (D-076 decision 9); the upload is a multipart form post, so
         // antiforgery is disabled for that route and the Kestrel body limit is
-        // raised to 6 MB before reading the multipart body so Catalog's 5 MB
-        // workbook limit can enforce cleanly with multipart framing headroom.
-        const long maxImportRequestBytes = 6L * 1024 * 1024;
+        // raised to 1.1 MB before reading the multipart body so Catalog's 1 MB
+        // CSV limit can enforce cleanly with multipart framing headroom.
+        const long maxImportRequestBytes = 1L * 1024 * 1024 + 4 * 1024;
         group.MapPost("/import", async (HttpContext http, ICatalogExcelService service, CancellationToken ct) =>
         {
             var sizeFeature = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
@@ -170,7 +170,10 @@ public static class CatalogEndpointExtensions
             var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
             if (file is null)
                 return CanonicalProblem.Create("catalog", "catalog.import_file_required",
-                    "An .xlsx file must be provided in the form upload.", StatusCodes.Status400BadRequest);
+                    "A .csv file must be provided in the form upload.", StatusCodes.Status400BadRequest);
+            if (!file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+                return CanonicalProblem.Create("catalog", "catalog.import_file_required",
+                    "Only .csv files are supported.", StatusCodes.Status400BadRequest);
             await using var stream = file.OpenReadStream();
             return ToHttp(await service.StageImportAsync(stream, file.FileName, ct));
         }).RequireAuthorization().RequireAccessPermission("catalog.manage")
@@ -187,11 +190,11 @@ public static class CatalogEndpointExtensions
         group.MapDelete("/import/{sessionId:guid}", async (Guid sessionId, ICatalogExcelService service, CancellationToken ct) =>
             ToHttp(await service.DiscardImportAsync(sessionId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
-        group.MapGet("/export.xlsx", async (Guid? menuId, Guid? branchId, ICatalogExcelService service, CancellationToken ct) =>
-            ToFile(await service.ExportMenuXlsxAsync(menuId, branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("catalog.manage");
         group.MapGet("/export.csv", async (Guid? menuId, ICatalogExcelService service, CancellationToken ct) =>
             ToFile(await service.ExportMenuCsvAsync(menuId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage");
+        group.MapGet("/export.xlsx", async (Guid? menuId, Guid? branchId, ICatalogExcelService service, CancellationToken ct) =>
+            ToFile(await service.ExportMenuXlsxAsync(menuId, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage");
 
         group.MapGet("/audit", async (int? page, int? pageSize, ICatalogService service, CancellationToken ct) =>

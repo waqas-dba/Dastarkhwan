@@ -128,6 +128,44 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // this guards — sequential duplicates are all rejected by the pre-insert checks — so
     // under SQLite a constraint failure at save time is treated as an ordinary failure
     // and surfaces rather than being mapped to a conflict (D-036).
+    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+
+    private async Task<SubscriptionResult<T>> ExecuteWithAdvisoryLockAsync<T>(
+        string lockKey, Func<CancellationToken, Task<SubscriptionResult<T>>> work, CancellationToken ct)
+    {
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var tx = await _db.Database.BeginTransactionAsync(ct);
+            try
+            {
+                if (_db.Database.ProviderName == NpgsqlProviderName)
+                {
+                    await _db.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+                }
+
+                var result = await work(ct);
+                if (!result.IsSuccess)
+                {
+                    await tx.RollbackAsync(ct);
+                    return result;
+                }
+
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                return result;
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await tx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                return Fail<T>("subscription.concurrency_conflict",
+                    "The subscription changed concurrently; reload before saving again.", 409);
+            }
+        });
+    }
+
     internal static bool IsUniqueViolation(DbUpdateException exception)
     {
         for (Exception? current = exception; current is not null; current = current.InnerException)

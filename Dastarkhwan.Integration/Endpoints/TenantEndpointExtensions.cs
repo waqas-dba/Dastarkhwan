@@ -40,8 +40,34 @@ public static class TenantEndpointExtensions
             .ScopeToRouteTenant("tenantId")
             .RequireAccessPermission(TenantPermissionNames.AuditRead);
 
+        // Tenant switching (H4): validates active membership in the target tenant, updates the
+        // user's default tenant, and mints a fresh access token carrying the new tenant_id claim.
+        app.MapPost("/identity/auth/switch-tenant", async (
+                SwitchTenantRequest request,
+                ITenantActor actor,
+                ITenantMembershipService memberships,
+                CoreKit.Identity.Contracts.IUserAccessTokenIssuer tokenIssuer,
+                CancellationToken ct) =>
+        {
+            if (request is null || request.TenantId == Guid.Empty)
+                return CanonicalProblem.Create("tenant", "tenant.validation", "A valid tenantId is required.", StatusCodes.Status400BadRequest);
+            if (actor.UserId is not { } userId || userId == Guid.Empty)
+                return CanonicalProblem.Create("auth", "auth.not_authenticated", "You are not signed in.", StatusCodes.Status401Unauthorized);
+
+            var switched = await memberships.SetDefaultTenantAsync(userId, request.TenantId, ct);
+            if (switched.IsFailure)
+                return switched.ToHttpResult();
+
+            var token = await tokenIssuer.IssueForCurrentUserAsync(ct);
+            return token is null
+                ? CanonicalProblem.Create("auth", "auth.not_authenticated", "Unable to issue a token for the current user.", StatusCodes.Status401Unauthorized)
+                : Results.Ok(new { tenantId = request.TenantId, accessToken = token.AccessToken, accessTokenExpiresAt = token.AccessTokenExpiresAt });
+        }).WithTags("Identity").RequireAuthorization().RequireRateLimiting(TenantWritePolicy);
+
         return app;
     }
+
+    public sealed record SwitchTenantRequest(Guid TenantId);
 
     /// <summary>Maps tenant lifecycle administration at platform scope, on the platform host only.</summary>
     public static IEndpointRouteBuilder MapPlatformTenants(this IEndpointRouteBuilder app, string prefix = "/platform/tenants", string? locationPrefix = null)

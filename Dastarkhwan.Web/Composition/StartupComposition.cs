@@ -10,6 +10,7 @@ using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace Dastarkhwan.Web.Composition;
 
@@ -74,6 +75,41 @@ public static class StartupComposition
             {
                 throw new InvalidOperationException(
                     "Identity:PlatformTotp:EncryptionKey is required outside Development. Set Identity__PlatformTotp__EncryptionKey to a dedicated base64 32-byte key.");
+            }
+
+            // RLS startup gate (D-033, A-01/A-02): fail-closed when RequireInProduction is set,
+            // warn clearly while pre-activation Enabled=false, and whenever RLS IS active on
+            // PostgreSQL verify the runtime connection is NOT a superuser or BYPASSRLS role.
+            var rlsOptions = sp.GetRequiredService<IOptions<RlsOptions>>().Value;
+            if (rlsOptions.RequireInProduction && !rlsOptions.Enabled)
+            {
+                throw new InvalidOperationException(
+                    "Access:Rls:Enabled must be true outside Development when Access:Rls:RequireInProduction is enabled (D-033 go-live gate).");
+            }
+
+            if (!rlsOptions.Enabled)
+            {
+                var startupLogger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("Dastarkhwan.Startup");
+                startupLogger.LogWarning(
+                    "Access:Rls:Enabled is false; database-level row isolation is NOT active (D-033 go-live gate).");
+            }
+            else
+            {
+                var accessDb = sp.GetRequiredService<AccessDbContext>();
+                if (accessDb.Database.IsNpgsql())
+                {
+                    await using var conn = accessDb.Database.GetDbConnection();
+                    if (conn.State != System.Data.ConnectionState.Open)
+                        await conn.OpenAsync();
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user";
+                    await using var reader = await cmd.ExecuteReaderAsync();
+                    if (await reader.ReadAsync() && (reader.GetBoolean(0) || reader.GetBoolean(1)))
+                    {
+                        throw new InvalidOperationException(
+                            "Access:Rls:Enabled is true, but the PostgreSQL runtime role has superuser or BYPASSRLS privileges, which bypasses row-level security. Connect as the restricted runtime role (e.g. dastarkhwan_app).");
+                    }
+                }
             }
         }
     }

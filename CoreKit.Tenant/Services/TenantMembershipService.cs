@@ -89,48 +89,59 @@ public sealed class TenantMembershipService : ITenantMembershipService
         if (_ownerUserValidator is not null
             && !await _ownerUserValidator.ValidateOwnerUserAsync(request.UserId, ct))
             return TenantErrors.Validation("The user does not exist or is not active.");
-        var tenant = await _tenants.FindForUpdateAsync(tenantId, ct);
-        if (tenant is null)
-            return TenantErrors.NotFound("Tenant");
-        if (tenant.Status == TenantStatus.Archived)
-            return TenantErrors.ArchivedReadOnly;
-        var now = Now();
-        TenantMember member;
-        string eventType;
-        if (await _members.FindIncludingRemovedAsync(tenantId, request.UserId, ct) is { } existing)
-        {
-            if (existing.RemovedAt is null)
-                return TenantErrors.Conflict("The user is already a member of this tenant.");
-            existing.RemovedAt = null;
-            existing.MembershipGeneration++;
-            existing.JoinedAt = now;
-            existing.IsOwner = request.IsOwner;
-            existing.IsDefault = !await _members.HasDefaultAsync(request.UserId, ct);
-            member = existing;
-            eventType = TenantOutboxEventTypes.MemberReactivated;
-        }
-        else
-        {
-            var memberEntity = new TenantMember
+        TenantMember? member = null;
+        string? eventType = null;
+        var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
+            $"tenant.ownership:{tenantId:N}",
+            async innerCt =>
             {
-                TenantId = tenantId,
-                UserId = request.UserId,
-                IsOwner = request.IsOwner,
-                IsDefault = !await _members.HasDefaultAsync(request.UserId, ct),
-                JoinedAt = now,
-                MembershipGeneration = 1
-            };
-            _members.Add(memberEntity);
-            member = memberEntity;
-            eventType = TenantOutboxEventTypes.MemberAdded;
-        }
-        _audit.Record(tenantId, TenantAuditActions.MemberAdded, request.IsOwner ? $"user: {request.UserId}; owner" : $"user: {request.UserId}");
-        _outbox.StageMembershipEvent(tenant, eventType, member, now);
-        if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
-            return saveError;
-        _membershipCache.Invalidate(tenantId, member.UserId);
-        await _events.PublishAsync(new TenantMemberAddedEvent(tenantId, member.UserId, member.IsOwner, now), ct);
-        return TenantResult.Success(TenantMapper.ToDto(member));
+                var tenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
+                if (tenant is null)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.NotFound("Tenant")), false);
+                if (tenant.Status == TenantStatus.Archived)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.ArchivedReadOnly), false);
+                var now = Now();
+                if (await _members.FindIncludingRemovedAsync(tenantId, request.UserId, innerCt) is { } existing)
+                {
+                    if (existing.RemovedAt is null)
+                        return (TenantResult.Failure<TenantMemberDto>(TenantErrors.Conflict("The user is already a member of this tenant.")), false);
+                    existing.RemovedAt = null;
+                    existing.MembershipGeneration++;
+                    existing.JoinedAt = now;
+                    existing.IsOwner = request.IsOwner;
+                    existing.IsDefault = !await _members.HasDefaultAsync(request.UserId, innerCt);
+                    member = existing;
+                    eventType = TenantOutboxEventTypes.MemberReactivated;
+                }
+                else
+                {
+                    var memberEntity = new TenantMember
+                    {
+                        TenantId = tenantId,
+                        UserId = request.UserId,
+                        IsOwner = request.IsOwner,
+                        IsDefault = !await _members.HasDefaultAsync(request.UserId, innerCt),
+                        JoinedAt = now,
+                        MembershipGeneration = 1
+                    };
+                    _members.Add(memberEntity);
+                    member = memberEntity;
+                    eventType = TenantOutboxEventTypes.MemberAdded;
+                }
+                _audit.Record(tenantId, TenantAuditActions.MemberAdded, request.IsOwner ? $"user: {request.UserId}; owner" : $"user: {request.UserId}");
+                _outbox.StageMembershipEvent(tenant, eventType, member, now);
+                if ((await _unitOfWork.SaveAsync(innerCt)).ToError() is { } saveError)
+                    return (TenantResult.Failure<TenantMemberDto>(saveError), false);
+                return (TenantResult.Success(TenantMapper.ToDto(member)), true);
+            },
+            ct);
+
+        if (result.IsFailure)
+            return result;
+
+        _membershipCache.Invalidate(tenantId, member!.UserId);
+        await _events.PublishAsync(new TenantMemberAddedEvent(tenantId, member.UserId, member.IsOwner, member.JoinedAt), ct);
+        return result;
     }
 
     public async Task<TenantResult> RemoveMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)

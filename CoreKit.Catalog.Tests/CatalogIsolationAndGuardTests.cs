@@ -81,17 +81,23 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
     }
 
     [Fact]
-    public async Task A_system_caller_without_an_actor_proceeds_without_a_checker()
+    public async Task Missing_actor_outside_system_call_fails_closed_and_explicit_system_call_succeeds()
     {
-        // The D-030 trust-boundary rule: server composition with no authenticated
-        // actor is inside the boundary — the guard does not apply.
+        // B-02 hardening: missing identity alone must fail closed; only an explicit
+        // CatalogSystemCall.Begin() scope allows trusted server composition without an actor.
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
         _stores.AddStore(tenantId);
 
-        var result = await Service(null, withActor: false).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        var denied = await Service(null, withActor: false).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        Assert.False(denied.IsSuccess);
+        Assert.Equal("catalog.forbidden", denied.Failure!.Code);
 
-        Assert.True(result.IsSuccess);
+        using (CatalogSystemCall.Begin())
+        {
+            var result = await Service(null, withActor: false).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+            Assert.True(result.IsSuccess);
+        }
     }
 
     [Fact]

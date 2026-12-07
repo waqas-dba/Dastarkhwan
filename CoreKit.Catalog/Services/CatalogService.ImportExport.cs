@@ -371,12 +371,12 @@ public sealed partial class CatalogService
         Dictionary<string, Guid?> sectionCache, Dictionary<string, Guid> createdByName,
         CancellationToken ct)
     {
-        var created = await CreateProductAsync(new CreateCatalogProductRequest(
+        var created = await CreateProductCoreAsync(scope, new CreateCatalogProductRequest(
             row.ProductName, row.NameUrdu, row.Description, null, null, row.Price), ct);
         if (!created.IsSuccess) return false;
         var product = created.Value!;
         createdByName[NormalizeMatchKey(row.ProductName)] = product.Id;
-        await ApplyVariantsAsync(product.Id, row, ct);
+        await ApplyVariantsAsync(scope, product.Id, row, ct);
         return await PlaceOnMenuAsync(scope, target, product.Id, row, sectionCache,
             updatePlacementPrice: false, ct);
     }
@@ -386,30 +386,29 @@ public sealed partial class CatalogService
         Dictionary<string, Guid?> sectionCache, CancellationToken ct)
     {
         if (row.MatchedProductId is not { } productId) return false;
-        var existing = await GetProductAsync(productId, ct);
-        if (!existing.IsSuccess) return false;
-        var current = existing.Value!;
-        var updated = await UpdateProductAsync(productId, new UpdateCatalogProductRequest(
+        var current = await ProductRowAsync(scope, productId, ct);
+        if (current is null) return false;
+        var updated = await UpdateProductCoreAsync(scope, productId, new UpdateCatalogProductRequest(
             row.ProductName,
             row.NameUrdu ?? current.NameUrdu,
             row.Description ?? current.Description,
             current.DescriptionUrdu, current.ImageUrl,
             row.Price ?? current.BasePrice, current.Currency), ct);
         if (!updated.IsSuccess) return false;
-        await ApplyVariantsAsync(productId, row, ct);
+        await ApplyVariantsAsync(scope, productId, row, ct);
         return await PlaceOnMenuAsync(scope, target, productId, row, sectionCache,
             updatePlacementPrice: true, ct);
     }
 
     /// <summary>Accepted variant candidates become variants of the product —
     /// best-effort per candidate: a duplicate name is skipped, never fatal.</summary>
-    private async Task ApplyVariantsAsync(Guid productId, CatalogImportRow row, CancellationToken ct)
+    private async Task ApplyVariantsAsync(Scope scope, Guid productId, CatalogImportRow row, CancellationToken ct)
     {
         if (!row.AcceptVariants) return;
         foreach (var candidate in ReadCandidates(row))
         {
             if (candidate.Price is null) continue;
-            await CreateVariantAsync(productId,
+            await CreateVariantCoreAsync(scope, productId,
                 new CreateCatalogVariantRequest(candidate.ColumnName, Price: candidate.Price.Value), ct);
         }
     }
@@ -441,7 +440,7 @@ public sealed partial class CatalogService
                 if (existingSection is not null) sectionId = existingSection.Id;
                 else
                 {
-                    var createdSection = await CreateSectionAsync(target.Id,
+                    var createdSection = await CreateSectionCoreAsync(scope, target.Id,
                         new CreateCatalogMenuSectionRequest(sectionName), ct);
                     // A section that cannot be created FAILS the row — the
                     // product is never silently placed unsectioned instead.
@@ -459,7 +458,7 @@ public sealed partial class CatalogService
             if (updatePlacementPrice && row.Price is not null)
             {
                 var item = await _db.MenuItems.FirstAsync(x => x.Id == existingItem.Id, ct);
-                var updated = await UpdateMenuItemAsync(target.Id, item.Id, new UpdateCatalogMenuItemRequest(
+                var updated = await UpdateMenuItemCoreAsync(scope, target.Id, item.Id, new UpdateCatalogMenuItemRequest(
                     item.SectionId, row.Price, item.Description, item.DescriptionUrdu,
                     item.DisplayOrder, item.IsAvailable, item.DineIn, item.Takeaway,
                     item.WhatsAppOrdering, item.Delivery), ct);
@@ -467,7 +466,7 @@ public sealed partial class CatalogService
             }
             return true;
         }
-        var added = await AddMenuItemAsync(target.Id,
+        var added = await AddMenuItemCoreAsync(scope, target.Id,
             new CreateCatalogMenuItemRequest(productId, sectionId), ct);
         return added.IsSuccess;
     }
@@ -508,14 +507,14 @@ public sealed partial class CatalogService
         using var workbook = new XLWorkbook();
         var sheet = workbook.Worksheets.Add("Menu");
         for (var c = 0; c < columns.Count; c++)
-            sheet.Cell(1, c + 1).Value = columns[c];
+            sheet.Cell(1, c + 1).Value = NeutralizeSpreadsheetFormula(columns[c]);
         for (var r = 0; r < rows.Count; r++)
             for (var c = 0; c < columns.Count; c++)
             {
                 var cell = sheet.Cell(r + 2, c + 1);
                 var value = rows[r][c];
                 if (value is decimal number) cell.Value = number;
-                else if (value is not null) cell.Value = value.ToString();
+                else if (value is not null) cell.Value = NeutralizeSpreadsheetFormula(value.ToString());
             }
         sheet.Columns().AdjustToContents();
         using var stream = new MemoryStream();
@@ -597,21 +596,26 @@ public sealed partial class CatalogService
             .Success((slug, columns, rows));
     }
 
-    /// <summary>CSV formula-injection defense: a cell whose text begins with
-    /// =, +, -, @ (or a control character before one of those) is prefixed with
+    /// <summary>Spreadsheet formula-injection defense (CSV + XLSX): a cell whose
+    /// first non-whitespace/control character is =, +, -, or @ is prefixed with
     /// a single quote so spreadsheet applications render it as text, never as
-    /// a formula — the export must not become an attack on the merchant's own
-    /// spreadsheet, or anyone they share it with.</summary>
+    /// a formula.</summary>
+    private static string NeutralizeSpreadsheetFormula(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        var probeStart = 0;
+        while (probeStart < value.Length && (char.IsWhiteSpace(value[probeStart]) || char.IsControl(value[probeStart])))
+            probeStart++;
+        var probe = value[probeStart..];
+        return probe.Length > 0 && probe[0] is '=' or '+' or '-' or '@'
+            ? "'" + value
+            : value;
+    }
+
     private static string EscapeCsv(string? value)
     {
         if (string.IsNullOrEmpty(value)) return string.Empty;
-        var v = value;
-        var probeStart = 0;
-        while (probeStart < v.Length && (char.IsWhiteSpace(v[probeStart]) || char.IsControl(v[probeStart])))
-            probeStart++;
-        var probe = v[probeStart..];
-        if (probe.Length > 0 && probe[0] is '=' or '+' or '-' or '@')
-            v = "'" + v;
+        var v = NeutralizeSpreadsheetFormula(value);
         if (v.Contains(',') || v.Contains('"') || v.Contains('\n') || v.Contains('\r'))
             v = "\"" + v.Replace("\"", "\"\"") + "\"";
         return v;

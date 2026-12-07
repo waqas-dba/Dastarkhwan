@@ -3,6 +3,7 @@ using CoreKit.Catalog.Contracts;
 using Dastarkhwan.Integration.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 
 namespace Dastarkhwan.Integration.Endpoints;
@@ -153,11 +154,23 @@ public static class CatalogEndpointExtensions
         // Excel import/export (Phase 6): the staged workflow — upload, review,
         // confirm — plus menu exports. Import/export fold under catalog.manage
         // (D-076 decision 9); the upload is a multipart form post, so
-        // antiforgery is disabled for that route (the API's JSON posture: the
-        // request is authenticated and permission-gated, and the service
-        // enforces the size limit while reading the stream).
-        group.MapPost("/import", async (IFormFile file, ICatalogExcelService service, CancellationToken ct) =>
+        // antiforgery is disabled for that route and the Kestrel body limit is
+        // raised to 6 MB before reading the multipart body so Catalog's 5 MB
+        // workbook limit can enforce cleanly with multipart framing headroom.
+        const long maxImportRequestBytes = 6L * 1024 * 1024;
+        group.MapPost("/import", async (HttpContext http, ICatalogExcelService service, CancellationToken ct) =>
         {
+            var sizeFeature = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (sizeFeature is { IsReadOnly: false })
+                sizeFeature.MaxRequestBodySize = maxImportRequestBytes;
+            if (!http.Request.HasFormContentType)
+                return CanonicalProblem.Create("catalog", "catalog.import_file_required",
+                    "A multipart/form-data file upload is required.", StatusCodes.Status400BadRequest);
+            var form = await http.Request.ReadFormAsync(ct);
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file is null)
+                return CanonicalProblem.Create("catalog", "catalog.import_file_required",
+                    "An .xlsx file must be provided in the form upload.", StatusCodes.Status400BadRequest);
             await using var stream = file.OpenReadStream();
             return ToHttp(await service.StageImportAsync(stream, file.FileName, ct));
         }).RequireAuthorization().RequireAccessPermission("catalog.manage")

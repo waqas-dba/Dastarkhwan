@@ -63,9 +63,10 @@ public sealed partial class IdentityOutboxTransport : IIdentityOutboxTransport
 
         if (handlers.Count == 0)
         {
-            // A missing handler is a wiring bug, not a transient fault: dead-letter it so it is visible.
+            // Retry with backoff rather than terminally dropping immediately so rolling deploys or
+            // delayed handler registration do not permanently discard valid events on attempt 1.
             _logger.LogError("No handlers registered for Identity event {EventType}.", envelope.EventType);
-            return IdentityOutboxDeliveryResult.Rejected($"No handlers registered for event {envelope.EventType}");
+            return IdentityOutboxDeliveryResult.RetryLater($"No handlers registered for event {envelope.EventType}");
         }
 
         var failures = new List<string>();

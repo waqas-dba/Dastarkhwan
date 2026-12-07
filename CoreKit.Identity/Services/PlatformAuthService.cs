@@ -3,9 +3,11 @@ using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
 using CoreKit.Identity.Persistence;
+using CoreKit.Identity.Repositories;
 using CoreKit.Identity.Security;
 using CoreKit.Identity.Settings;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
 using System.Security.Claims;
@@ -29,11 +31,12 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     private readonly IIdentityAdminAuthorizer _adminAuthorizer;
     private readonly ICurrentUserService _currentUser;
     private readonly ILogger<PlatformAuthService> _logger;
+    private readonly IMemoryCache? _cache;
 
     public PlatformAuthService(IAuthService auth, IUserRepository users, IRefreshTokenRepository refreshTokens,
         ITokenService tokens, PlatformTotpAuthenticator totp, IPlatformMemberProvider members, IdentityDbContext db,
         IOptions<JwtOptions> jwt, IOptions<PlatformTotpOptions> totpOptions, TimeProvider time, IIdentityAdminAuthorizer adminAuthorizer,
-        ICurrentUserService currentUser, ILogger<PlatformAuthService> logger)
+        ICurrentUserService currentUser, ILogger<PlatformAuthService> logger, IMemoryCache? cache = null)
     {
         _auth = auth;
         _users = users;
@@ -48,6 +51,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         _adminAuthorizer = adminAuthorizer;
         _currentUser = currentUser;
         _logger = logger;
+        _cache = cache;
     }
 
     public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default)
@@ -93,19 +97,42 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             return IdentityErrors.Forbidden("A different platform administrator with user-update permission must perform the reset.");
         if (!await _members.IsPlatformMemberAsync(targetUserId, ct))
             return IdentityErrors.NotFound("Platform member");
-        var user = await _users.FindForUpdateAsync(targetUserId, ct);
+        var user = await _users.FindByIdAsync(targetUserId, ct);
         if (user is null) return IdentityErrors.NotFound("User");
-        user.PlatformTotpSecret = null;
-        user.PlatformTotpEnabled = false;
-        user.PlatformTotpLastUsedStep = null;
-        user.PlatformTotpFailedCount = 0;
-        user.PlatformTotpLockoutEnd = null;
-        // An MFA reset usually means the account may be compromised: kill every live session with
-        // it, exactly as a password reset does — bump the security version (invalidates access
-        // tokens at the next secver check) and revoke all refresh-token families (IDN-02).
-        user.SecurityVersion++;
-        await _refreshTokens.RevokeAllForUserAsync(targetUserId, RefreshTokenRevokedReasons.MfaReset, _time.GetUtcNow().UtcDateTime, ct);
-        await _db.SaveChangesAsync(ct);
+
+        var now = _time.GetUtcNow().UtcDateTime;
+        var expectedSecurityVersion = user.SecurityVersion;
+        // Atomically reset MFA, bump SecurityVersion under an expected-version guard,
+        // and revoke every refresh-token family in one transaction (IDN-02).
+        var updated = await IdentityDbExecution.RunInTransactionAsync(_db, async (tx, innerCt) =>
+        {
+            var affected = await _db.Users
+                .Where(x => x.Id == targetUserId && x.SecurityVersion == expectedSecurityVersion)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(x => x.PlatformTotpSecret, (string?)null)
+                    .SetProperty(x => x.PlatformTotpEnabled, false)
+                    .SetProperty(x => x.PlatformTotpLastUsedStep, (long?)null)
+                    .SetProperty(x => x.PlatformTotpFailedCount, 0)
+                    .SetProperty(x => x.PlatformTotpLockoutEnd, (DateTime?)null)
+                    .SetProperty(x => x.SecurityVersion, x => x.SecurityVersion + 1)
+                    .SetProperty(x => x.UpdatedAt, (DateTime?)now), innerCt);
+
+            if (affected != 1)
+            {
+                await tx.RollbackAsync(innerCt);
+                return false;
+            }
+
+            await RefreshTokenRevocation.RevokeAllForUserAsync(
+                _db, targetUserId, RefreshTokenRevokedReasons.MfaReset, now, innerCt);
+            await tx.CommitAsync(innerCt);
+            return true;
+        }, ct);
+
+        if (!updated)
+            return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
+
+        _cache?.Remove(SecurityVersionCacheKeys.For(targetUserId));
         _logger.LogWarning("Platform MFA reset: actor={ActorUserId} target={TargetUserId}", actorId, targetUserId);
         return CoreKit.Identity.Common.IdentityResult.Success();
     }

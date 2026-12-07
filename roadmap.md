@@ -98,13 +98,13 @@ Access queries scope membership dynamically via `IScopeMembershipProvider` (owni
 
 Tenant represents the SaaS account boundary; Store represents a merchant business. They are separate concepts.
 
-`CoreKit.Tenant` references only `CoreKit.Tenant.Contracts` (no Identity or Access reference). `TenantActor` consumes Tenant-owned `ITenantCurrentUser` and `ITenantPermissionChecker` bridged by `Dastarkhwan.Integration`. Tenant owns lifecycle, membership, context (`TenantResolutionMiddleware` + `ExcludedPathPrefixes` including `/tenants` and `/onboarding`), outbox (`TenantOutboxDispatcher` with bulk batch claim), and onboarding (`POST /onboarding/business`). `TenantMembershipService.RemoveMemberAsync` and `SetOwnerAsync` serialize owner invariants under per-tenant advisory locks (`tenant.ownership:{tenantId:N}`), and `TenantMemberOwnershipChangedToAccessMaintenance` invalidates Access cache on owner changes. Store (`CoreKit.Store` / M8) remains pending.
+`CoreKit.Tenant` references only `CoreKit.Tenant.Contracts` (no Identity or Access reference). `TenantActor` consumes Tenant-owned `ITenantCurrentUser` and `ITenantPermissionChecker` bridged by `Dastarkhwan.Integration`. Tenant owns lifecycle, membership, context (`TenantResolutionMiddleware` + `ExcludedPathPrefixes` including `/tenants` and `/onboarding`), outbox (`TenantOutboxDispatcher` with bulk batch claim and dead-letter skip/requeue), and onboarding (`POST /onboarding/business`). `TenantMembershipService.AddMemberAsync`, `RemoveMemberAsync`, and `SetOwnerAsync` serialize membership/owner invariants under per-tenant advisory locks (`tenant.ownership:{tenantId:N}`), and `TenantMemberOwnershipChangedToAccessMaintenance` invalidates Access cache on owner changes. Store (`CoreKit.Store`) and Catalog (`CoreKit.Catalog`) are implemented under M8 (see `current-state.md`).
 
 **Done when:** Tenant is reusable and decoupled, Store ownership/lifecycle is explicit, tenant/store resolution fails closed, and tenant-owned access is enforced and tested.
 
 ## M6 — SaaS Subscription (`CoreKit.Subscription`)
 
-**Status: Under review (local implementation; independent review and Project Owner acceptance pending)**
+**Status: Implemented and CI-verified (`101/101`, see `current-state.md`); Project Owner acceptance pending.**
 
 **Priority: Required core platform capability.**
 
@@ -143,6 +143,8 @@ Map verified hostnames to the correct tenant/site/store. Verify custom-domain ow
 **Done when:** routing behavior and spoofed/invalid-host cases are covered by focused tests.
 
 ## M8 — Store management and Catalog
+
+**Status: Core backend modules (`CoreKit.Store`, `CoreKit.Catalog`) implemented and CI-verified (see `current-state.md`); D-004 dine-in amendment and Project Owner acceptance pending.**
 
 Implement store profile/status/settings/branding and product/category/availability workflows. Store owns the public storefront slug; Tenant does not. Confirm slug uniqueness scope and URL shape with M7 Domain routing before schema/API implementation. Enforce store ownership on protected operations.
 

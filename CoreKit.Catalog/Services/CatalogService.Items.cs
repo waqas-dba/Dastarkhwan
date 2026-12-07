@@ -21,8 +21,14 @@ public sealed partial class CatalogService
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuSectionDto>(CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        return await CreateSectionCoreAsync(scope!, menuId, request, ct);
+    }
+
+    private async Task<CatalogResult<CatalogMenuSectionDto>> CreateSectionCoreAsync(
+        Scope scope, Guid menuId, CreateCatalogMenuSectionRequest request, CancellationToken ct)
+    {
         if (request is null) return Fail<CatalogMenuSectionDto>("catalog.validation", "Section details are required.");
-        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuSectionDto>(scope!, menuId, ct);
+        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuSectionDto>(scope, menuId, ct);
         if (menuFailure is not null) return menuFailure;
         if (ValidateSection(request.Name, request.NameUrdu) is { } error)
             return Fail<CatalogMenuSectionDto>("catalog.validation", error);
@@ -38,7 +44,7 @@ public sealed partial class CatalogService
         };
         _db.MenuSections.Add(row);
         TouchMenu(menu);
-        StageAudit(scope!.Store.StoreId, "catalog.section_created", "menu_section", row.Id, null);
+        StageAudit(scope.Store.StoreId, "catalog.section_created", "menu_section", row.Id, null);
         try
         {
             if (await TrySaveAsync<CatalogMenuSectionDto>(ct) is { } conflict) return conflict;
@@ -117,15 +123,21 @@ public sealed partial class CatalogService
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuItemDto>(CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        return await AddMenuItemCoreAsync(scope!, menuId, request, ct);
+    }
+
+    private async Task<CatalogResult<CatalogMenuItemDto>> AddMenuItemCoreAsync(
+        Scope scope, Guid menuId, CreateCatalogMenuItemRequest request, CancellationToken ct)
+    {
         if (request is null) return Fail<CatalogMenuItemDto>("catalog.validation", "Menu item details are required.");
-        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuItemDto>(scope!, menuId, ct);
+        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuItemDto>(scope, menuId, ct);
         if (menuFailure is not null) return menuFailure;
         if (ValidateItem(request.Price, request.Description, request.DescriptionUrdu) is { } error)
             return Fail<CatalogMenuItemDto>("catalog.validation", error);
 
         // The product must be one of the caller's own store's products; a foreign
         // product id answers exactly like a missing one (catalog.not_found).
-        var product = await ProductRowAsync(scope!, request.ProductId, ct);
+        var product = await ProductRowAsync(scope, request.ProductId, ct);
         if (product is null) return Fail<CatalogMenuItemDto>("catalog.not_found", "Product was not found.", 404);
         // The section, when supplied, must belong to THIS menu — same rule.
         CatalogMenuSection? section = null;
@@ -150,7 +162,7 @@ public sealed partial class CatalogService
         };
         _db.MenuItems.Add(row);
         TouchMenu(menu);
-        StageAudit(scope!.Store.StoreId, "catalog.menu_item_added", "menu_item", row.Id, null);
+        StageAudit(scope.Store.StoreId, "catalog.menu_item_added", "menu_item", row.Id, null);
         try
         {
             if (await TrySaveAsync<CatalogMenuItemDto>(ct) is { } conflict) return conflict;
@@ -170,8 +182,14 @@ public sealed partial class CatalogService
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuItemDto>(CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        return await UpdateMenuItemCoreAsync(scope!, menuId, itemId, request, ct);
+    }
+
+    private async Task<CatalogResult<CatalogMenuItemDto>> UpdateMenuItemCoreAsync(
+        Scope scope, Guid menuId, Guid itemId, UpdateCatalogMenuItemRequest request, CancellationToken ct)
+    {
         if (request is null) return Fail<CatalogMenuItemDto>("catalog.validation", "Menu item details are required.");
-        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuItemDto>(scope!, menuId, ct);
+        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuItemDto>(scope, menuId, ct);
         if (menuFailure is not null) return menuFailure;
         var row = await ItemRowAsync(menu!, itemId, ct);
         if (row is null) return Fail<CatalogMenuItemDto>("catalog.not_found", "Menu item was not found.", 404);
@@ -198,7 +216,7 @@ public sealed partial class CatalogService
         row.Delivery = request.Delivery;
         Touch(row);
         TouchMenu(menu!);
-        StageAudit(scope!.Store.StoreId, priceChanged ? "catalog.menu_item_price_changed" : "catalog.menu_item_updated",
+        StageAudit(scope.Store.StoreId, priceChanged ? "catalog.menu_item_price_changed" : "catalog.menu_item_updated",
             "menu_item", row.Id, null);
         try
         {
@@ -210,7 +228,7 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuItemDto>("catalog.duplicate_item",
                 "That product is already placed in this section of the menu.", 409);
         }
-        var product = await ProductRowAsync(scope!, row.ProductId, ct);
+        var product = await ProductRowAsync(scope, row.ProductId, ct);
         return CatalogResult<CatalogMenuItemDto>.Success(ToDto(row, product));
     }
 

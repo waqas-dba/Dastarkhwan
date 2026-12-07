@@ -58,26 +58,26 @@ public sealed partial class StoreService : IStoreService
         => StoreResult<T>.Fail(code, message, status);
 
     // ---------------------------------------------------------------------------
-    // Service-layer authorization (D-030 pattern, as in Subscription). The endpoints
-    // already require these exact permissions; the service re-checks them so the
-    // operations stay safe when reached through any other composition path.
-    //  - No authenticated actor (background job, seeder, direct system composition):
-    //    the caller is server code inside the trust boundary — proceed.
-    //  - An authenticated actor: the operation's permission MUST be confirmed through
-    //    IStorePermissionChecker. A missing checker fails closed.
+    // Service-layer authorization (D-030 + B-02 fail-closed hardening). The
+    // endpoints already require these exact permissions; the service re-checks
+    // them so operations stay safe when reached through any other composition path.
+    //  - Explicit StoreSystemCall.Begin() scope: trusted server composition
+    //    (background worker, seeder) inside the trust boundary — proceed.
+    //  - No authenticated actor outside a system-call scope, or missing
+    //    IStorePermissionChecker: fail CLOSED.
     //  - Tenant writes use the fresh (cache-bypassing) check; reads the standard one.
     // ---------------------------------------------------------------------------
 
     private const string ForbiddenCode = "store.forbidden";
     private const string ForbiddenMessage = "The current user does not have permission to perform this store operation.";
 
-    private bool GuardApplies => ActorId is not null;
+    private static bool IsSystemCall => StoreSystemCall.IsActive;
 
     /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
     private async Task<StoreResult<T>?> GuardTenantAsync<T>(string permission, bool fresh, CancellationToken ct)
     {
-        if (!GuardApplies) return null;
-        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
@@ -88,8 +88,8 @@ public sealed partial class StoreService : IStoreService
     /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
     private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
     {
-        if (!GuardApplies) return true;
-        if (_permissions is null) return false;
+        if (IsSystemCall) return true;
+        if (ActorId is null || _permissions is null) return false;
         return await _permissions.HasPermissionAsync(permission, ct);
     }
 
@@ -154,7 +154,7 @@ public sealed partial class StoreService : IStoreService
 
     private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
     {
-        if (_tenantStatus is null) return !GuardApplies;
+        if (_tenantStatus is null) return IsSystemCall;
         try
         {
             return await _tenantStatus.IsActiveAsync(tenantId, ct);
@@ -421,7 +421,7 @@ public sealed partial class StoreService : IStoreService
         if (!await GuardTenantListAsync(StorePermissionNames.View, ct) || CurrentTenantId is not { } tenantId
             || !await IsTenantActiveAsync(tenantId, ct))
             return new StorePage<StoreAuditDto>(Array.Empty<StoreAuditDto>(), normalizedPage, normalizedSize, 0);
-        var query = _db.AuditLogs.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
+        var query = _db.AuditLogs.AsNoTracking().OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
         var total = await query.CountAsync(ct);
         var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
         return new StorePage<StoreAuditDto>(

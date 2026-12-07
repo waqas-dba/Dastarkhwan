@@ -217,14 +217,17 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (additionalDays is < 1 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial extension must be from 1 to 365 days.");
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        var row = await _db.Subscriptions.IgnoreQueryFilters().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Status == SubscriptionStatus.Trialing, ct);
-        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No active trial was found.", 404);
-        row.TrialEndsAtUtc = (row.TrialEndsAtUtc ?? UtcNow).AddDays(additionalDays);
-        row.CurrentPeriodEndsAtUtc = row.TrialEndsAtUtc; row.ConcurrencyStamp = Guid.NewGuid();
-        await AddAuditAsync(tenantId, "subscription.trial_extended", "subscription", row.Id, request.Reason, ct);
-        await _db.SaveChangesAsync(ct);
-        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        {
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            var row = await _db.Subscriptions.IgnoreQueryFilters().Include(x => x.Overrides)
+                .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Status == SubscriptionStatus.Trialing, innerCt);
+            if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No active trial was found.", 404);
+            row.TrialEndsAtUtc = (row.TrialEndsAtUtc ?? UtcNow).AddDays(additionalDays);
+            row.CurrentPeriodEndsAtUtc = row.TrialEndsAtUtc; row.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(tenantId, "subscription.trial_extended", "subscription", row.Id, request.Reason, innerCt);
+            return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
+        }, ct);
     }
 
     // The platform owner extends one tenant's grace period (D-041) — per-store under the
@@ -253,49 +256,47 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", "A reason for the grace extension is required.");
         if (request.Reason.Trim().Length > 500)
             return Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", "The grace extension reason must be 500 characters or fewer.");
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        var row = await CurrentSubscriptions().IgnoreQueryFilters().Include(x => x.Overrides)
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
-        if (row is null)
+        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
         {
-            // No current subscription: the tenant's latest subscription governs. An Expired
-            // one is still extendable (the revival below); a Cancelled one is rejected with
-            // the not-allowed code rather than not-found, because a subscription exists and
-            // cancellation is what bars it. Only a tenant that never had a subscription is
-            // a plain not-found. Latest-by-start mirrors RenewAsync's resolution.
-            row = await _db.Subscriptions.IgnoreQueryFilters().Include(x => x.Overrides)
-                .OrderByDescending(x => x.StartsAtUtc)
-                .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
-            if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
-        }
-        if (row.Status is SubscriptionStatus.Cancelled)
-            return Fail<SubscriptionSummaryDto>("subscription.grace_extension_not_allowed", "A cancelled subscription cannot have its grace period extended.", 409);
-        if (row.Status is not (SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Expired))
-            return Fail<SubscriptionSummaryDto>("subscription.grace_extension_not_allowed", "Only an active, past-due or expired subscription can have its grace period extended.", 409);
-        var revived = row.Status == SubscriptionStatus.Expired;
-        row.GraceExtensionDays += request.AdditionalDays;
-        if (revived)
-        {
-            // Revival into grace (D-041): a fresh window from now, sized by THIS grant.
-            // The expiry that preceded the revival already reset the counter, so the
-            // accumulated total is this grant alone; the revived episode consumes it
-            // when it ends, like any other episode (consume-once, D-041).
-            row.Status = SubscriptionStatus.PastDue;
-            row.GraceEndsAtUtc = UtcNow.AddDays(request.AdditionalDays);
-        }
-        else if (row.GraceEndsAtUtc is { } graceEnds)
-        {
-            row.GraceEndsAtUtc = graceEnds.AddDays(request.AdditionalDays);
-        }
-        row.ConcurrencyStamp = Guid.NewGuid();
-        // The audit reason carries the extension facts (days added, accumulated total, and
-        // the revival when there was one) ahead of the operator's own reason: the audit
-        // row's single text field is the only record of how large the grant was, and
-        // CleanReason caps the whole at 500.
-        await AddAuditAsync(tenantId, "subscription.grace_extended", "subscription", row.Id,
-            $"Grace extended by {request.AdditionalDays} day(s){(revived ? ", reviving the expired subscription into grace" : "")}; accumulated extension is now {row.GraceExtensionDays} day(s). {request.Reason.Trim()}", ct);
-        await _db.SaveChangesAsync(ct);
-        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            var row = await CurrentSubscriptions().IgnoreQueryFilters().Include(x => x.Overrides)
+                .FirstOrDefaultAsync(x => x.TenantId == tenantId, innerCt);
+            if (row is null)
+            {
+                // No current subscription: the tenant's latest subscription governs. An Expired
+                // one is still extendable (the revival below); a Cancelled one is rejected with
+                // the not-allowed code rather than not-found, because a subscription exists and
+                // cancellation is what bars it. Only a tenant that never had a subscription is
+                // a plain not-found. Latest-by-start mirrors RenewAsync's resolution.
+                row = await _db.Subscriptions.IgnoreQueryFilters().Include(x => x.Overrides)
+                    .OrderByDescending(x => x.StartsAtUtc)
+                    .FirstOrDefaultAsync(x => x.TenantId == tenantId, innerCt);
+                if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+            }
+            if (row.Status is SubscriptionStatus.Cancelled)
+                return Fail<SubscriptionSummaryDto>("subscription.grace_extension_not_allowed", "A cancelled subscription cannot have its grace period extended.", 409);
+            if (row.Status is not (SubscriptionStatus.Active or SubscriptionStatus.PastDue or SubscriptionStatus.Expired))
+                return Fail<SubscriptionSummaryDto>("subscription.grace_extension_not_allowed", "Only an active, past-due or expired subscription can have its grace period extended.", 409);
+            var revived = row.Status == SubscriptionStatus.Expired;
+            row.GraceExtensionDays += request.AdditionalDays;
+            if (revived)
+            {
+                // Revival into grace (D-041): a fresh window from now, sized by THIS grant.
+                // The expiry that preceded the revival already reset the counter, so the
+                // accumulated total is this grant alone; the revived episode consumes it
+                // when it ends, like any other episode (consume-once, D-041).
+                row.Status = SubscriptionStatus.PastDue;
+                row.GraceEndsAtUtc = UtcNow.AddDays(request.AdditionalDays);
+            }
+            else if (row.GraceEndsAtUtc is { } graceEnds)
+            {
+                row.GraceEndsAtUtc = graceEnds.AddDays(request.AdditionalDays);
+            }
+            row.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(tenantId, "subscription.grace_extended", "subscription", row.Id,
+                $"Grace extended by {request.AdditionalDays} day(s){(revived ? ", reviving the expired subscription into grace" : "")}; accumulated extension is now {row.GraceExtensionDays} day(s). {request.Reason.Trim()}", innerCt);
+            return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
+        }, ct);
     }
 
     public async Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default)

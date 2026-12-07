@@ -26,9 +26,9 @@ public static class TenantScopeEndpointExtensions
 {
     /// <summary>
     /// Scopes the request to the shop whose id is in the named route value. Platform administrators
-    /// bypass membership checks but the tenant context is still set so downstream Access checks
-    /// evaluate against the route's tenant scope (not the JWT claim scope). Everyone else must be
-    /// an active member of an active shop, otherwise the request is rejected with 403.
+    /// act in platform scope (so downstream Access checks evaluate their platform-level permissions,
+    /// while <see cref="ICurrentTenant"/> carries the route tenant id). Everyone else must be an
+    /// active member of an active shop, otherwise the request is rejected with 403.
     /// </summary>
     public static TBuilder ScopeToRouteTenant<TBuilder>(this TBuilder builder, string routeKey = "tenantId")
         where TBuilder : IEndpointConventionBuilder
@@ -87,26 +87,29 @@ internal static class TenantRouteScope
         if (info is null)
             return notAMember;
 
-        // Platform administrators bypass membership checks but still need the tenant context set
-        // so downstream permission filters evaluate against the route's tenant scope (not the JWT
-        // claim scope). Without this, a platform admin accessing /tenants/B/settings would be
-        // evaluated at platform scope where TenantOnly permissions (e.g. tenants.settings.update)
-        // are not granted, causing false 403s.
-        if (!(skipForPlatformAdmin && await actor.IsPlatformAdminAsync(ct)))
+        // Platform administrators act in platform scope so downstream Access checks evaluate their
+        // platform-level permissions (e.g. Both + platformAdministratorGrant reads), while
+        // ICurrentTenant still carries the route tenant id. Removing TenantContextItemKeys.TenantId
+        // prevents ClaimsAccessScopeContext from forcing tenant scope where a non-member platform
+        // admin would resolve EffectiveAccess.None.
+        if (skipForPlatformAdmin && await actor.IsPlatformAdminAsync(ct))
         {
-            // Non-platform-admins must be active members of an active shop.
-            if (info.Status != TenantStatus.Active)
-            {
-                var membership = await services.GetRequiredService<ITenantMemberRepository>().FindAsync(tenantId, userId, ct);
-                return membership is null ? notAMember : TenantErrors.ForStatus(info.Status);
-            }
-
-            var member = await services.GetRequiredService<ITenantMembershipReader>().FindAsync(tenantId, userId, ct);
-            if (member is null)
-                return notAMember;
+            tenantSetter.Set(tenantId);
+            http.Items.Remove(TenantContextItemKeys.TenantId);
+            return null;
         }
 
-        // Set the tenant context for ALL users (including platform admins).
+        // Non-platform-admins must be active members of an active shop.
+        if (info.Status != TenantStatus.Active)
+        {
+            var membership = await services.GetRequiredService<ITenantMemberRepository>().FindAsync(tenantId, userId, ct);
+            return membership is null ? notAMember : TenantErrors.ForStatus(info.Status);
+        }
+
+        var member = await services.GetRequiredService<ITenantMembershipReader>().FindAsync(tenantId, userId, ct);
+        if (member is null)
+            return notAMember;
+
         tenantSetter.Set(tenantId);
         http.Items[TenantContextItemKeys.TenantId] = tenantId;
         return null;

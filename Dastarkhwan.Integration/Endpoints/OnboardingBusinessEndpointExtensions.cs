@@ -29,7 +29,15 @@ public static class OnboardingBusinessEndpointExtensions
 
             if (result.IsSuccess)
             {
-                var payload = new { tenantId = result.TenantId, name = result.Name, subscriptionStarted = result.SubscriptionStarted, planName = result.PlanName };
+                var payload = new
+                {
+                    tenantId = result.TenantId,
+                    name = result.Name,
+                    subscriptionStarted = result.SubscriptionStarted,
+                    planName = result.PlanName,
+                    accessToken = result.AccessToken,
+                    accessTokenExpiresAt = result.AccessTokenExpiresAt
+                };
 
                 // 200 when the person already had a shop, 201 only when one was really created.
                 // The Location now points at a route that exists (the owner can read it since the H2 fix).

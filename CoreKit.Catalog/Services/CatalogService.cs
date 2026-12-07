@@ -54,26 +54,26 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         => CatalogResult<T>.Fail(code, message, status);
 
     // ---------------------------------------------------------------------------
-    // Service-layer authorization (D-030 pattern, as in Store/Subscription). The
-    // endpoints already require these exact permissions; the service re-checks them
-    // so the operations stay safe when reached through any other composition path.
-    //  - No authenticated actor (background job, seeder, direct system composition):
-    //    the caller is server code inside the trust boundary — proceed.
-    //  - An authenticated actor: the operation's permission MUST be confirmed through
-    //    ICatalogPermissionChecker. A missing checker fails closed.
+    // Service-layer authorization (D-030 + B-02 fail-closed hardening). The
+    // endpoints already require these exact permissions; the service re-checks
+    // them so operations stay safe when reached through any other composition path.
+    //  - Explicit CatalogSystemCall.Begin() scope: trusted server composition
+    //    (background job, seeder) inside the trust boundary — proceed.
+    //  - No authenticated actor outside a system-call scope, or missing
+    //    ICatalogPermissionChecker: fail CLOSED.
     //  - Tenant writes use the fresh (cache-bypassing) check; reads the standard one.
     // ---------------------------------------------------------------------------
 
     private const string ForbiddenCode = "catalog.forbidden";
     private const string ForbiddenMessage = "The current user does not have permission to perform this catalog operation.";
 
-    private bool GuardApplies => ActorId is not null;
+    private static bool IsSystemCall => CatalogSystemCall.IsActive;
 
     /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
     private async Task<CatalogResult<T>?> GuardTenantAsync<T>(string permission, bool fresh, CancellationToken ct)
     {
-        if (!GuardApplies) return null;
-        if (_permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
@@ -84,8 +84,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
     private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
     {
-        if (!GuardApplies) return true;
-        if (_permissions is null) return false;
+        if (IsSystemCall) return true;
+        if (ActorId is null || _permissions is null) return false;
         return await _permissions.HasPermissionAsync(permission, ct);
     }
 
@@ -149,7 +149,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
     private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
     {
-        if (_tenantStatus is null) return !GuardApplies;
+        if (_tenantStatus is null) return IsSystemCall;
         try
         {
             return await _tenantStatus.IsActiveAsync(tenantId, ct);
@@ -273,6 +273,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogProductDto>(CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        return await CreateProductCoreAsync(scope!, request, ct);
+    }
+
+    private async Task<CatalogResult<CatalogProductDto>> CreateProductCoreAsync(
+        Scope scope, CreateCatalogProductRequest request, CancellationToken ct)
+    {
         if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
         if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
                 request.ImageUrl, request.BasePrice, request.Currency) is { } error)
@@ -280,7 +286,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
         var row = new CatalogProduct
         {
-            Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
+            Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
             Name = CleanText(request.Name)!, NameUrdu = CleanText(request.NameUrdu),
             Description = CleanText(request.Description), DescriptionUrdu = CleanText(request.DescriptionUrdu),
             ImageUrl = CleanText(request.ImageUrl), BasePrice = request.BasePrice,
@@ -324,8 +330,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogProductDto>(CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        return await UpdateProductCoreAsync(scope!, productId, request, ct);
+    }
+
+    private async Task<CatalogResult<CatalogProductDto>> UpdateProductCoreAsync(
+        Scope scope, Guid productId, UpdateCatalogProductRequest request, CancellationToken ct)
+    {
         if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
-        var row = await ProductRowAsync(scope!, productId, ct);
+        var row = await ProductRowAsync(scope, productId, ct);
         if (row is null) return Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404);
         if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
                 request.ImageUrl, request.BasePrice, request.Currency) is { } error)
@@ -343,7 +355,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.Currency = NormalizeCurrency(request.Currency);
         Touch(row);
         await BumpMenusContainingProductAsync(row.Id, ct);
-        StageAudit(scope!.Store.StoreId, priceChanged ? "catalog.product_price_changed" : "catalog.product_updated",
+        StageAudit(scope.Store.StoreId, priceChanged ? "catalog.product_price_changed" : "catalog.product_updated",
             "product", row.Id, null);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogProductDto>.Success(ToDto(row));
@@ -498,7 +510,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (!await GuardTenantListAsync(CatalogPermissionNames.View, ct) || CurrentTenantId is not { } tenantId
             || !await IsTenantActiveAsync(tenantId, ct))
             return new CatalogPage<CatalogAuditDto>(Array.Empty<CatalogAuditDto>(), normalizedPage, normalizedSize, 0);
-        var query = _db.AuditLogs.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
+        var query = _db.AuditLogs.AsNoTracking().OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
         var total = await query.CountAsync(ct);
         var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
         return new CatalogPage<CatalogAuditDto>(

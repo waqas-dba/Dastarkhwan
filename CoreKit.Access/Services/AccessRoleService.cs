@@ -102,34 +102,51 @@ internal sealed class AccessRoleService : IAccessRoleService
         if (!AccessGuard.Holds(access, permissions))
             return AccessErrors.Escalation;
 
-        if (await _roles.CountAsync(scope, ct) >= _options.MaxRolesPerScope)
-            return AccessErrors.Conflict($"At most {_options.MaxRolesPerScope} roles are allowed.");
-
         var normalizedName = AccessValidation.NormalizeName(name!);
-        if (await _roles.NameExistsAsync(scope, normalizedName, null, ct))
-            return AccessErrors.Conflict("A role with this name already exists.");
+        AccessError? preCheckError = null;
+        AccessRole? role = null;
+        var outcome = await _unitOfWork.SaveWithAdvisoryLockAsync(
+            $"access:roles:{scope.Type}:{scope.Id:N}",
+            async innerCt =>
+            {
+                if (await _roles.CountAsync(scope, innerCt) >= _options.MaxRolesPerScope)
+                {
+                    preCheckError = AccessErrors.Conflict($"At most {_options.MaxRolesPerScope} roles are allowed.");
+                    return;
+                }
 
-        var role = new AccessRole
-        {
-            Id = Guid.NewGuid(),
-            ScopeType = scope.Type,
-            ScopeId = scope.Id,
-            Name = name!,
-            NormalizedName = normalizedName,
-            Description = description,
-            CreatedAt = Now(),
-            ConcurrencyStamp = Guid.NewGuid()
-        };
-        foreach (var permission in permissions)
-            role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
+                if (await _roles.NameExistsAsync(scope, normalizedName, null, innerCt))
+                {
+                    preCheckError = AccessErrors.Conflict("A role with this name already exists.");
+                    return;
+                }
 
-        _roles.Add(role);
-        _audit.Record(scope, AccessAuditActions.RoleCreated, $"role: {role.Name}; permissions: {permissions.Count}");
+                role = new AccessRole
+                {
+                    Id = Guid.NewGuid(),
+                    ScopeType = scope.Type,
+                    ScopeId = scope.Id,
+                    Name = name!,
+                    NormalizedName = normalizedName,
+                    Description = description,
+                    CreatedAt = Now(),
+                    ConcurrencyStamp = Guid.NewGuid()
+                };
+                foreach (var permission in permissions)
+                    role.Permissions.Add(new AccessRolePermission { RoleId = role.Id, Permission = permission });
 
-        if ((await _unitOfWork.SaveAsync(ct)).ToError() is { } saveError)
+                _roles.Add(role);
+                _audit.Record(scope, AccessAuditActions.RoleCreated, $"role: {role.Name}; permissions: {permissions.Count}");
+            },
+            ct);
+
+        if (preCheckError is not null)
+            return preCheckError;
+
+        if (outcome.ToError() is { } saveError)
             return saveError;
 
-        return AccessResult.Success(AccessMapper.ToDto(role, 0));
+        return AccessResult.Success(AccessMapper.ToDto(role!, 0));
     }
 
     public async Task<AccessResult<AccessRoleDto>> UpdateAsync(Guid id, UpdateAccessRoleRequest request, CancellationToken ct = default)

@@ -11,9 +11,9 @@ Dastarkhwan follows a **modular monolith** architecture (decision D-001) with si
 | CoreKit.Identity | `identity` | `IdentityDbContext` | Authentication, users, MFA, platform administration |
 | CoreKit.Tenant | `tenant` | `TenantDbContext` | Multi-tenancy, tenant settings, memberships |
 | CoreKit.Access | `access` | `AccessDbContext` | Authorization, roles, permissions, scopes |
-| CoreKit.Subscription | `subscription` | `SubscriptionDbContext` | Plans, subscriptions, billing, usage metering |
-| Dastarkhwan.Store | `store` | `StoreDbContext` | Products, inventory, orders, payments |
-| Dastarkhwan.Catalog | `catalog` | `CatalogDbContext` | Catalog items, categories, attributes |
+| CoreKit.Subscription | `subscription` | `SubscriptionDbContext` | Plans, subscriptions, billing, entitlements, invoices |
+| CoreKit.Store | `store` | `StoreDbContext` | Store profile, branches, hours, channels, sections/tables/QR |
+| CoreKit.Catalog | `catalog` | `CatalogDbContext` | Products, variants, modifiers, menus, snapshots, import/export |
 
 **Key architectural decisions:**
 - Identity/Access separation (D-002) — no cross-module foreign keys at the database level
@@ -48,8 +48,8 @@ dotnet ef database update --project ../CoreKit.Identity --context IdentityDbCont
 dotnet ef database update --project ../CoreKit.Tenant --context TenantDbContext
 dotnet ef database update --project ../CoreKit.Access --context AccessDbContext
 dotnet ef database update --project ../CoreKit.Subscription --context SubscriptionDbContext
-dotnet ef database update --project ../Dastarkhwan.Store --context StoreDbContext
-dotnet ef database update --project ../Dastarkhwan.Catalog --context CatalogDbContext
+dotnet ef database update --project ../CoreKit.Store --context StoreDbContext
+dotnet ef database update --project ../CoreKit.Catalog --context CatalogDbContext
 
 # Build and run
 dotnet build Dastarkhwan.slnx

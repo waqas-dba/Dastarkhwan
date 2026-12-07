@@ -44,41 +44,72 @@ public sealed partial class SubscriptionService
         if (due.Count == 0 && overdueInvoices.Count == 0 && expiredPayments.Count == 0 && graceEnding.Count == 0) return 0;
 
         var pendingAlerts = new List<PendingAlert>();
-        // Transition log lines are DEFERRED until after the sweep's transaction
-        // commits (D-060): a rolled-back sweep must not leave log lines claiming
+        // Transition log lines are DEFERRED until after each transaction commits
+        // (D-060): a rolled-back unit of work must not leave log lines claiming
         // transitions that never persisted — the same discipline DispatchAlerts
         // follows for alert dispatch.
         var deferredLogs = new List<Action>();
-        if (due.Count > 0 || overdueInvoices.Count > 0 || expiredPayments.Count > 0)
+        var processed = 0;
+
+        // Step 1: expire stale pending payments and mark overdue invoices first so
+        // any subscription rollovers they unblock commit cleanly before per-row
+        // lifecycle processing runs (D-037).
+        if (expiredPayments.Count > 0 || overdueInvoices.Count > 0)
         {
-            await using var transaction = await _db.Database.BeginTransactionAsync(ct);
-            if (expiredPayments.Count > 0)
+            await using var prepTx = await _db.Database.BeginTransactionAsync(ct);
+            try
             {
-                var expiredCount = expiredPayments.Count;
-                deferredLogs.Add(() => _logger?.LogInformation(
-                    "Lifecycle sweep expired {ExpiredPaymentCount} pending payment(s) that were not verified within the review window.", expiredCount));
+                foreach (var payment in expiredPayments)
+                {
+                    payment.Status = ManualPaymentStatus.Expired; payment.ConcurrencyStamp = Guid.NewGuid();
+                    await AddAuditAsync(payment.TenantId, "payment.expired", "payment", payment.Id,
+                        "Pending payment was not verified within the review window.", ct);
+                }
+                foreach (var invoice in overdueInvoices) invoice.Status = InvoiceStatus.Overdue;
+                await _db.SaveChangesAsync(ct);
+                await prepTx.CommitAsync(ct);
+                processed += expiredPayments.Count + overdueInvoices.Count;
+                if (expiredPayments.Count > 0)
+                    _logger?.LogInformation(
+                        "Lifecycle sweep expired {ExpiredPaymentCount} pending payment(s) that were not verified within the review window.",
+                        expiredPayments.Count);
             }
-            foreach (var payment in expiredPayments)
+            catch (DbUpdateConcurrencyException ex)
             {
-                payment.Status = ManualPaymentStatus.Expired; payment.ConcurrencyStamp = Guid.NewGuid();
-                await AddAuditAsync(payment.TenantId, "payment.expired", "payment", payment.Id,
-                    "Pending payment was not verified within the review window.", ct);
+                await prepTx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                _logger?.LogWarning(ex, "Lifecycle sweep hit a concurrency conflict while expiring pending payments or marking overdue invoices; skipping batch prep.");
             }
-            foreach (var invoice in overdueInvoices) invoice.Status = InvoiceStatus.Overdue;
-            foreach (var row in due)
+        }
+
+        // Step 2: process each due subscription in its own transaction so a
+        // concurrent edit on one tenant rolls back only that row instead of
+        // aborting renewals and alerts for every other tenant in the batch.
+        foreach (var candidate in due)
+        {
+            await using var rowTx = await _db.Database.BeginTransactionAsync(ct);
+            try
             {
+                var row = await _db.Subscriptions.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == candidate.Id, ct);
+                if (row is null)
+                {
+                    await rowTx.RollbackAsync(ct);
+                    continue;
+                }
+
+                PendingAlert? rowAlert = null;
+                var rowLogs = new List<Action>();
+
                 if (row.CancelAtUtc is { } cancelAt && cancelAt <= now)
                 {
                     row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = now; row.ConcurrencyStamp = Guid.NewGuid();
                     var cancelledId = row.Id; var cancelledTenant = row.TenantId;
-                    deferredLogs.Add(() => _logger?.LogInformation(
+                    rowLogs.Add(() => _logger?.LogInformation(
                         "Subscription {SubscriptionId} of tenant {TenantId} cancelled by the lifecycle sweep (scheduled cancellation reached).",
                         cancelledId, cancelledTenant));
                     await AddAuditAsync(row.TenantId, "subscription.cancelled", "subscription", row.Id, row.CancellationReason, ct);
-                    continue;
                 }
-
-                if (row.Status == SubscriptionStatus.PastDue)
+                else if (row.Status == SubscriptionStatus.PastDue)
                 {
                     // The grace episode ends here, so the platform extension that lengthened
                     // it is consumed (D-041, owner's consume-once decision after the
@@ -87,150 +118,120 @@ public sealed partial class SubscriptionService
                     row.Status = SubscriptionStatus.Expired; row.GraceEndsAtUtc = null; row.GraceExtensionDays = 0;
                     row.ConcurrencyStamp = Guid.NewGuid();
                     var graceExpiredId = row.Id; var graceExpiredTenant = row.TenantId;
-                    deferredLogs.Add(() => _logger?.LogInformation(
+                    rowLogs.Add(() => _logger?.LogInformation(
                         "Subscription {SubscriptionId} of tenant {TenantId} expired by the lifecycle sweep: the grace period ended unpaid.",
                         graceExpiredId, graceExpiredTenant));
                     await AddAuditAsync(row.TenantId, "subscription.expired", "subscription", row.Id, "Grace period ended.", ct);
-                    continue;
                 }
-
-                if (row.Status == SubscriptionStatus.Pending)
+                else if (row.Status == SubscriptionStatus.Pending)
                 {
                     row.Status = SubscriptionStatus.Expired; row.ConcurrencyStamp = Guid.NewGuid();
                     var pendingExpiredId = row.Id; var pendingExpiredTenant = row.TenantId;
-                    deferredLogs.Add(() => _logger?.LogInformation(
+                    rowLogs.Add(() => _logger?.LogInformation(
                         "Subscription {SubscriptionId} of tenant {TenantId} expired by the lifecycle sweep: the initial payment was not verified in time.",
                         pendingExpiredId, pendingExpiredTenant));
                     await AddAuditAsync(row.TenantId, "subscription.expired", "subscription", row.Id, "Initial payment was not verified before expiry.", ct);
-                    continue;
-                }
-
-                var periodStart = row.CurrentPeriodEndsAtUtc!.Value;
-                var changedPlan = row.PendingPlanVersionId.HasValue;
-                var targetCycle = row.PendingBillingCycle ?? row.BillingCycle;
-                SubscriptionPlanVersion? version;
-                if (changedPlan)
-                {
-                    version = await _db.PlanVersions.Include(x => x.Plan).FirstOrDefaultAsync(x => x.Id == row.PendingPlanVersionId!.Value, ct);
                 }
                 else
                 {
-                    // Renewal terms (Project Owner's rule, D-042): a plain renewal moves the
-                    // subscriber to the plan's CURRENT terms — the newest published,
-                    // already-effective version of the SAME plan — never the version
-                    // originally purchased, so a subscriber does not renew forever at a
-                    // superseded price and grace. Nothing changes mid-cycle: published
-                    // versions are immutable and the move happens only here, at the period
-                    // boundary. Resolution reuses the purchasability semantics of
-                    // PublishedVersionAsync (IND-03); a plan with no published effective
-                    // version at renewal time falls into the renewal-blocked path below.
-                    version = await NewestPublishedVersionAsync(row.PlanId, ct);
-                }
-                if (version is null || version.Status != PlanStatus.Published || version.Plan.Status != PlanStatus.Published)
-                {
-                    row.Status = SubscriptionStatus.PastDue;
-                    // The accumulated platform grace extension (D-041) is part of the grace
-                    // window wherever it is computed, not just in the renewal path below.
-                    row.GraceEndsAtUtc = periodStart.AddDays(row.GracePeriodDays + row.GraceExtensionDays);
-                    row.ConcurrencyStamp = Guid.NewGuid();
-                    var blockedId = row.Id; var blockedTenant = row.TenantId; var blockedGraceEnds = row.GraceEndsAtUtc;
-                    deferredLogs.Add(() => _logger?.LogWarning(
-                        "Subscription {SubscriptionId} of tenant {TenantId} renewal blocked: no published effective plan version; moved to PastDue with grace until {GraceEndsAtUtc}.",
-                        blockedId, blockedTenant, blockedGraceEnds));
-                    await AddAuditAsync(row.TenantId, "subscription.renewal_blocked", "subscription", row.Id,
-                        "Renewal plan is unavailable.", ct);
-                    // Payment-due alert (D-043): the subscription is PastDue owing money.
-                    // When an open invoice already exists (e.g. one issued earlier through
-                    // RenewAsync) the alert references it; with no invoice there is nothing
-                    // concrete to alert on, so no alert is queued.
-                    var blockedInvoice = await LatestOpenInvoiceAsync(row.Id, ct);
-                    if (blockedInvoice is not null)
+                    var periodStart = row.CurrentPeriodEndsAtUtc!.Value;
+                    var changedPlan = row.PendingPlanVersionId.HasValue;
+                    var targetCycle = row.PendingBillingCycle ?? row.BillingCycle;
+                    SubscriptionPlanVersion? version = changedPlan
+                        ? await _db.PlanVersions.Include(x => x.Plan).FirstOrDefaultAsync(x => x.Id == row.PendingPlanVersionId!.Value, ct)
+                        : await NewestPublishedVersionAsync(row.PlanId, ct);
+
+                    if (version is null || version.Status != PlanStatus.Published || version.Plan.Status != PlanStatus.Published)
                     {
-                        var pending = PaymentDueAlert(row, blockedInvoice, now);
-                        pendingAlerts.Add(pending);
-                        // Portal inbox copy (D-044), staged in this transaction.
-                        await StageTenantAlertAsync(pending, blockedInvoice.Id, ct);
+                        row.Status = SubscriptionStatus.PastDue;
+                        // The accumulated platform grace extension (D-041) is part of the grace
+                        // window wherever it is computed, not just in the renewal path below.
+                        row.GraceEndsAtUtc = periodStart.AddDays(row.GracePeriodDays + row.GraceExtensionDays);
+                        row.ConcurrencyStamp = Guid.NewGuid();
+                        var blockedId = row.Id; var blockedTenant = row.TenantId; var blockedGraceEnds = row.GraceEndsAtUtc;
+                        rowLogs.Add(() => _logger?.LogWarning(
+                            "Subscription {SubscriptionId} of tenant {TenantId} renewal blocked: no published effective plan version; moved to PastDue with grace until {GraceEndsAtUtc}.",
+                            blockedId, blockedTenant, blockedGraceEnds));
+                        await AddAuditAsync(row.TenantId, "subscription.renewal_blocked", "subscription", row.Id,
+                            "Renewal plan is unavailable.", ct);
+                        var blockedInvoice = await LatestOpenInvoiceAsync(row.Id, ct);
+                        if (blockedInvoice is not null)
+                        {
+                            rowAlert = PaymentDueAlert(row, blockedInvoice, now);
+                            await StageTenantAlertAsync(rowAlert, blockedInvoice.Id, ct);
+                        }
                     }
-                    continue;
+                    else
+                    {
+                        string? versionMoveNote = null;
+                        if (changedPlan)
+                        {
+                            row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
+                            row.PlanNameSnapshot = version.Name; row.BillingCycle = targetCycle; row.AgreedPrice = PriceFor(version, targetCycle);
+                            row.Currency = version.Currency; row.GracePeriodDays = version.GracePeriodDays;
+                            row.PendingPlanVersionId = null; row.PendingBillingCycle = null; row.PendingChangeAtUtc = null;
+                            row.PendingChangeRequestedAtUtc = null;
+                        }
+                        else if (version.Id != row.PlanVersionId)
+                        {
+                            var customAgreement = await IsCustomAgreementAsync(row, ct);
+                            versionMoveNote = $"Plan terms moved from version {row.PlanVersionNumber} to version {version.VersionNumber} at renewal.";
+                            row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
+                            row.PlanNameSnapshot = version.Name; row.GracePeriodDays = version.GracePeriodDays;
+                            if (!customAgreement) { row.AgreedPrice = PriceFor(version, targetCycle); row.Currency = version.Currency; }
+                        }
+
+                        var periodEnd = AddCycle(periodStart, row.BillingCycle);
+                        var operationKey = $"cycle:{row.Id:N}:{periodStart.Ticks}";
+                        var invoice = await CreateInvoiceAsync(row, changedPlan ? "PlanChange" : "Renewal", operationKey, periodStart, periodEnd, row.AgreedPrice, ct);
+                        row.CurrentPeriodStartsAtUtc = periodStart; row.CurrentPeriodEndsAtUtc = periodEnd;
+                        row.TrialEndsAtUtc = null; row.CancelAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
+                        if (row.AgreedPrice == 0m)
+                        {
+                            row.Status = SubscriptionStatus.Active; row.GraceEndsAtUtc = null;
+                        }
+                        else
+                        {
+                            var graceDays = row.GracePeriodDays + row.GraceExtensionDays;
+                            row.Status = graceDays > 0 ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
+                            row.GraceEndsAtUtc = graceDays > 0 ? periodStart.AddDays(graceDays) : null;
+                        }
+                        if (row.Status == SubscriptionStatus.PastDue && invoice.Paid < invoice.Total)
+                        {
+                            rowAlert = PaymentDueAlert(row, invoice, now);
+                            await StageTenantAlertAsync(rowAlert, invoice.Id, ct);
+                        }
+                        await AddAuditAsync(row.TenantId, changedPlan ? "subscription.plan_changed" : "subscription.renewal_invoice_issued",
+                            "subscription", row.Id, versionMoveNote, ct);
+                        var renewedId = row.Id; var renewedTenant = row.TenantId;
+                        var renewedStatus = row.Status; var renewedPeriodStart = row.CurrentPeriodStartsAtUtc;
+                        var renewedVersion = row.PlanVersionNumber; var movedVersion = changedPlan || versionMoveNote is not null;
+                        rowLogs.Add(() => _logger?.LogInformation(
+                            "Subscription {SubscriptionId} of tenant {TenantId} renewed by the lifecycle sweep into the period starting {PeriodStartUtc}: status is {SubscriptionStatus}.",
+                            renewedId, renewedTenant, renewedPeriodStart, renewedStatus));
+                        if (movedVersion)
+                            rowLogs.Add(() => _logger?.LogInformation(
+                                "Subscription {SubscriptionId} of tenant {TenantId} moved to plan version {PlanVersionNumber} at renewal (plan change or D-042 re-snapshot).",
+                                renewedId, renewedTenant, renewedVersion));
+                    }
                 }
 
-                string? versionMoveNote = null;
-                if (changedPlan)
-                {
-                    row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
-                    row.PlanNameSnapshot = version.Name; row.BillingCycle = targetCycle; row.AgreedPrice = PriceFor(version, targetCycle);
-                    row.Currency = version.Currency; row.GracePeriodDays = version.GracePeriodDays;
-                    row.PendingPlanVersionId = null; row.PendingBillingCycle = null; row.PendingChangeAtUtc = null;
-                    row.PendingChangeRequestedAtUtc = null;
-                }
-                else if (version.Id != row.PlanVersionId)
-                {
-                    // Same-plan version move (D-042): re-snapshot the terms from the newest
-                    // version BEFORE the renewal invoice is priced below, so the invoice
-                    // carries the current price and the row takes the version's default
-                    // grace period. The billing cycle does not change on a same-plan move.
-                    // A custom agreement keeps its negotiated price — and the currency that
-                    // price is denominated in — while the version identity and the plan's
-                    // default grace move like everyone else's (see IsCustomAgreementAsync).
-                    // GraceExtensionDays (D-041) is deliberately untouched: the platform
-                    // extension is not a plan term and still applies on top of the new
-                    // default grace when the next grace episode begins.
-                    var customAgreement = await IsCustomAgreementAsync(row, ct);
-                    versionMoveNote = $"Plan terms moved from version {row.PlanVersionNumber} to version {version.VersionNumber} at renewal.";
-                    row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
-                    row.PlanNameSnapshot = version.Name; row.GracePeriodDays = version.GracePeriodDays;
-                    if (!customAgreement) { row.AgreedPrice = PriceFor(version, targetCycle); row.Currency = version.Currency; }
-                }
-
-                var periodEnd = AddCycle(periodStart, row.BillingCycle);
-                var operationKey = $"cycle:{row.Id:N}:{periodStart.Ticks}";
-                var invoice = await CreateInvoiceAsync(row, changedPlan ? "PlanChange" : "Renewal", operationKey, periodStart, periodEnd, row.AgreedPrice, ct);
-                row.CurrentPeriodStartsAtUtc = periodStart; row.CurrentPeriodEndsAtUtc = periodEnd;
-                row.TrialEndsAtUtc = null; row.CancelAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
-                if (row.AgreedPrice == 0m)
-                {
-                    row.Status = SubscriptionStatus.Active; row.GraceEndsAtUtc = null;
-                }
-                else
-                {
-                    // The platform-granted extension (D-041) counts toward grace exactly like
-                    // the plan's own grace days: a subscription whose plan carries no grace
-                    // still enters PastDue while an extension is on record, and its grace end
-                    // is the period start plus both.
-                    var graceDays = row.GracePeriodDays + row.GraceExtensionDays;
-                    row.Status = graceDays > 0 ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
-                    row.GraceEndsAtUtc = graceDays > 0 ? periodStart.AddDays(graceDays) : null;
-                }
-                // Payment-due alert (D-043): a paid renewal that lands in grace owes the
-                // invoice just issued (which CreateInvoiceAsync may have returned from an
-                // earlier RenewAsync issuance — the dedupe key is the invoice either way).
-                // A free renewal settles straight back to Active above and never alerts,
-                // and neither does a renewal whose grace is zero (Expired on the spot).
-                if (row.Status == SubscriptionStatus.PastDue && invoice.Paid < invoice.Total)
-                {
-                    var pending = PaymentDueAlert(row, invoice, now);
-                    pendingAlerts.Add(pending);
-                    // Portal inbox copy (D-044), staged in this transaction: it
-                    // commits or rolls back with the renewal that raised it.
-                    await StageTenantAlertAsync(pending, invoice.Id, ct);
-                }
-                await AddAuditAsync(row.TenantId, changedPlan ? "subscription.plan_changed" : "subscription.renewal_invoice_issued",
-                    "subscription", row.Id, versionMoveNote, ct);
-                var renewedId = row.Id; var renewedTenant = row.TenantId;
-                var renewedStatus = row.Status; var renewedPeriodStart = row.CurrentPeriodStartsAtUtc;
-                var renewedVersion = row.PlanVersionNumber; var movedVersion = changedPlan || versionMoveNote is not null;
-                deferredLogs.Add(() => _logger?.LogInformation(
-                    "Subscription {SubscriptionId} of tenant {TenantId} renewed by the lifecycle sweep into the period starting {PeriodStartUtc}: status is {SubscriptionStatus}.",
-                    renewedId, renewedTenant, renewedPeriodStart, renewedStatus));
-                if (movedVersion)
-                    deferredLogs.Add(() => _logger?.LogInformation(
-                        "Subscription {SubscriptionId} of tenant {TenantId} moved to plan version {PlanVersionNumber} at renewal (plan change or D-042 re-snapshot).",
-                        renewedId, renewedTenant, renewedVersion));
+                await _db.SaveChangesAsync(ct);
+                await rowTx.CommitAsync(ct);
+                processed++;
+                if (rowAlert is not null) pendingAlerts.Add(rowAlert);
+                deferredLogs.AddRange(rowLogs);
             }
-            await _db.SaveChangesAsync(ct);
-            await transaction.CommitAsync(ct);
-            foreach (var deferredLog in deferredLogs) deferredLog();
+            catch (DbUpdateConcurrencyException ex)
+            {
+                await rowTx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                _logger?.LogWarning(ex,
+                    "Lifecycle sweep skipped subscription {SubscriptionId} of tenant {TenantId} due to a concurrent update; other rows in the batch continue.",
+                    candidate.Id, candidate.TenantId);
+            }
         }
+        foreach (var deferredLog in deferredLogs) deferredLog();
 
         foreach (var row in graceEnding)
         {
@@ -254,7 +255,7 @@ public sealed partial class SubscriptionService
         // Alerts fire only after the lifecycle transaction has committed (D-043):
         // billing never waits on — and never fails because of — an email.
         await DispatchAlertsAsync(pendingAlerts, ct);
-        return due.Count + overdueInvoices.Count + expiredPayments.Count;
+        return processed;
     }
 
     private static int DaysRemaining(DateTime graceEndsAtUtc, DateTime now)

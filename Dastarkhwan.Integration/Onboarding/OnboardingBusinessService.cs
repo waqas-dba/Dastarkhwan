@@ -21,6 +21,9 @@ public sealed class OnboardingBusinessResult
     public bool SubscriptionStarted { get; init; }
     /// <summary>Name of the plan the business was started on, when one was assigned.</summary>
     public string? PlanName { get; init; }
+    /// <summary>Freshly re-issued access token carrying the newly provisioned tenant_id claim.</summary>
+    public string? AccessToken { get; init; }
+    public DateTime? AccessTokenExpiresAt { get; init; }
     public string? Error { get; init; }
     public string? ErrorCode { get; init; }
     public int? StatusCode { get; init; }
@@ -176,6 +179,11 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                 user.Id, tenant.Id, tenant.Name);
         }
 
+        var tokenIssuer = _services.GetService<CoreKit.Identity.Contracts.IUserAccessTokenIssuer>();
+        var refreshedToken = tokenIssuer is not null
+            ? await tokenIssuer.IssueForCurrentUserAsync(ct)
+            : null;
+
         return new OnboardingBusinessResult
         {
             IsSuccess = true,
@@ -183,7 +191,9 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             TenantId = tenant.Id,
             Name = tenant.Name,
             SubscriptionStarted = trial.Started,
-            PlanName = trial.PlanName
+            PlanName = trial.PlanName,
+            AccessToken = refreshedToken?.AccessToken,
+            AccessTokenExpiresAt = refreshedToken?.AccessTokenExpiresAt
         };
     }
 
@@ -215,7 +225,13 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                     tenantId, version.Id, BillingCycle.Monthly,
                     Reason: "Free trial started automatically at signup."), ct);
                 if (assigned.IsSuccess) return (true, plan.Name);
-                if (assigned.Failure?.Code == "subscription.exists") return (true, null);
+                if (assigned.Failure?.Code == "subscription.exists")
+                {
+                    _logger.LogWarning(
+                        "Trial auto-start found an existing subscription for newly created tenant {TenantId} on plan {PlanId}.",
+                        tenantId, plan.Id);
+                    return (false, null);
+                }
                 // BL-8 (D-058): a failed assignment falls through to the NEXT
                 // candidate plan instead of abandoning the trial — one
                 // misconfigured recommended plan must not silently deny the

@@ -18,6 +18,13 @@ public sealed class RlsOptions
     public bool Enabled { get; set; }
 
     /// <summary>
+    /// Opt-in startup enforcement for post-activation deployments (D-033 §9):
+    /// when true outside Development, startup fails if <see cref="Enabled"/> is false.
+    /// Leave false until the RLS activation checklist is executed.
+    /// </summary>
+    public bool RequireInProduction { get; set; }
+
+    /// <summary>
     /// Platform permission checked when confirming the platform_admin JWT claim against the database.
     /// Defaults to Access's own platform-members-manage permission so Access has no dependency on Tenant.
     /// </summary>

@@ -222,6 +222,7 @@ public static class ServiceCollectionExtensions
 
         // Business services.
         services.AddScoped<IAuthService, AuthService>();
+        services.TryAddScoped<IUserAccessTokenIssuer, UserAccessTokenIssuer>();
         services.AddScoped<IPasswordResetService, PasswordResetService>();
         services.AddScoped<IUserService, UserService>();
         services.TryAddScoped<IUserStatusReader, UserStatusReader>();

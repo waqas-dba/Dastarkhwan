@@ -624,6 +624,14 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.True(xlsx.IsSuccess);
         Assert.EndsWith(".xlsx", xlsx.Value!.FileName);
 
+        using (var exportedStream = new MemoryStream(xlsx.Value.Content))
+        using (var exportedWorkbook = new XLWorkbook(exportedStream))
+        {
+            var exportedCells = exportedWorkbook.Worksheet("Menu").CellsUsed()
+                .Select(c => c.GetString()).ToArray();
+            Assert.Contains("'=SUM(A1:A2)", exportedCells);
+        }
+
         // Round trip: the export stages back with the price and the variant
         // candidate column intact.
         var restaged = await service.StageImportAsync(

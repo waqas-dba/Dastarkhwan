@@ -79,6 +79,56 @@ public sealed class TenantOutboxDispatcher
         return new TenantOutboxStats(pending, dead, oldest is null ? null : Now() - oldest.Value);
     }
 
+    /// <summary>
+    /// Marks a dead-lettered message as skipped (Delivered) so subsequent sequenced events for
+    /// the same tenant are unblocked after operator review.
+    /// </summary>
+    public async Task<bool> SkipDeadLetterAsync(Guid eventId, string? reason = null, CancellationToken ct = default)
+    {
+        if (eventId == Guid.Empty)
+            return false;
+
+        await using var scope = _scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TenantDbContext>();
+        var now = Now();
+        var note = Truncate(string.IsNullOrWhiteSpace(reason) ? "Skipped by operator." : $"Skipped by operator: {reason.Trim()}");
+
+        var rows = await db.OutboxMessages.IgnoreQueryFilters()
+            .Where(m => m.EventId == eventId && m.Status == TenantOutboxStatus.DeadLettered)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(m => m.Status, TenantOutboxStatus.Delivered)
+                .SetProperty(m => m.DeliveredAt, (DateTime?)now)
+                .SetProperty(m => m.LastError, note), ct);
+
+        return rows == 1;
+    }
+
+    /// <summary>
+    /// Returns a dead-lettered message to Pending with AttemptCount reset so it can be retried
+    /// after the underlying handler or configuration fault is fixed.
+    /// </summary>
+    public async Task<bool> RequeueDeadLetterAsync(Guid eventId, CancellationToken ct = default)
+    {
+        if (eventId == Guid.Empty)
+            return false;
+
+        await using var scope = _scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TenantDbContext>();
+        var now = Now();
+
+        var rows = await db.OutboxMessages.IgnoreQueryFilters()
+            .Where(m => m.EventId == eventId && m.Status == TenantOutboxStatus.DeadLettered)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(m => m.Status, TenantOutboxStatus.Pending)
+                .SetProperty(m => m.AttemptCount, 0)
+                .SetProperty(m => m.NextAttemptAt, now)
+                .SetProperty(m => m.DeadLetteredAt, (DateTime?)null)
+                .SetProperty(m => m.LeaseOwner, (string?)null)
+                .SetProperty(m => m.LeaseExpiresAt, (DateTime?)null), ct);
+
+        return rows == 1;
+    }
+
     private async Task<IReadOnlyList<TenantOutboxEnvelope>> ClaimBatchAsync(CancellationToken ct)
     {
         await using var scope = _scopes.CreateAsyncScope();

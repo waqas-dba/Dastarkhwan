@@ -59,11 +59,17 @@ public sealed partial class CatalogService
         var (failure, scope) = await ResolveScopeAsync<CatalogProductVariantDto>(
             CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        return await CreateVariantCoreAsync(scope!, productId, request, ct);
+    }
+
+    private async Task<CatalogResult<CatalogProductVariantDto>> CreateVariantCoreAsync(
+        Scope scope, Guid productId, CreateCatalogVariantRequest request, CancellationToken ct)
+    {
         if (request is null)
             return Fail<CatalogProductVariantDto>("catalog.validation", "Variant details are required.");
         if (ValidateNamedPrice(request.Name, request.NameUrdu, request.Price) is { } error)
             return Fail<CatalogProductVariantDto>("catalog.validation", error);
-        var product = await ProductRowAsync(scope!, productId, ct);
+        var product = await ProductRowAsync(scope, productId, ct);
         if (product is null)
             return Fail<CatalogProductVariantDto>("catalog.not_found", "Product was not found.", 404);
 
@@ -80,7 +86,7 @@ public sealed partial class CatalogService
         };
         _db.ProductVariants.Add(row);
         await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, "catalog.variant_created", "variant", row.Id, null);
+        StageAudit(scope.Store.StoreId, "catalog.variant_created", "variant", row.Id, null);
         try
         {
             if (await TrySaveAsync<CatalogProductVariantDto>(ct) is { } conflict) return conflict;

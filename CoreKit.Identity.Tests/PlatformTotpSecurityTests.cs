@@ -189,7 +189,7 @@ public sealed class PlatformTotpSecurityTests : IDisposable
             Options.Create(new JwtOptions { SigningKey = TestJwtKey }),
             Options.Create(new PlatformTotpOptions()),
             _env.Time, new FakeIdentityAdminAuthorizer(), new FakeCurrentUserService(),
-            nullLogger
+            nullLogger, null
         ]);
         _ = loggerType;
         return (IPlatformAuthService)service;

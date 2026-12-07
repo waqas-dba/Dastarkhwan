@@ -210,18 +210,24 @@ public sealed class StoreIsolationAndGuardTests : IDisposable
     }
 
     [Fact]
-    public async Task System_composition_without_an_actor_proceeds_without_a_checker()
+    public async Task Missing_actor_outside_system_call_fails_closed_and_explicit_system_call_succeeds()
     {
-        // Server code inside the trust boundary (seeders, future onboarding) calls with
-        // no authenticated actor: the guard does not apply, exactly as in Subscription.
+        // B-02 hardening: missing identity alone must fail closed; only an explicit
+        // StoreSystemCall.Begin() scope allows trusted server composition without an actor.
         var tenantId = Guid.NewGuid();
         _knownTenants.Add(tenantId);
         _tenant.Id = tenantId;
 
-        var result = await Service(null, withActor: false).CreateStoreAsync(new CreateStoreRequest("System Made", "system-made"));
+        var denied = await Service(null, withActor: false).CreateStoreAsync(new CreateStoreRequest("No Actor", "no-actor"));
+        Assert.False(denied.IsSuccess);
+        Assert.Equal("store.forbidden", denied.Failure!.Code);
 
-        Assert.True(result.IsSuccess);
-        Assert.Equal(StoreStatus.Draft, result.Value!.Status);
+        using (StoreSystemCall.Begin())
+        {
+            var result = await Service(null, withActor: false).CreateStoreAsync(new CreateStoreRequest("System Made", "system-made"));
+            Assert.True(result.IsSuccess);
+            Assert.Equal(StoreStatus.Draft, result.Value!.Status);
+        }
     }
 
     [Fact]

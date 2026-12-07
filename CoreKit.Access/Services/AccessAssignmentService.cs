@@ -102,7 +102,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
             // per-scope advisory lock so two concurrent strippings cannot both pass.
             if (scope.Type == AccessScope.TenantType
                 && !keepsOwnerRole
-                && await AccessPlatformInvariants.IsSoleTenantOwnerAsync(_assignments, scope, userId, innerCt))
+                && await AccessPlatformInvariants.IsSoleTenantOwnerAsync(_assignments, scope, userId, generation, innerCt))
             {
                 earlyError = AccessErrors.Conflict("The last owner cannot lose the Owner role.");
                 return;

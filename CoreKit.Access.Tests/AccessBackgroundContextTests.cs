@@ -173,6 +173,9 @@ public sealed class AccessBackgroundContextTests : IDisposable
                 new Claim(CoreKitClaimTypes.PlatformAdmin, "true")
             },
             "test"));
+        // Platform scope is established by the explicit item (set by platform endpoint filters),
+        // not by the PlatformAdmin claim. The claim is informational only.
+        context.Items[AccessScopeContextItemKeys.PlatformScope] = true;
         accessor.HttpContext = context;
 
         try

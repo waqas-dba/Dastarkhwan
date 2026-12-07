@@ -16,7 +16,9 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
         // tenant context, and the explicit TenantId predicate below scopes the read.
         var subscription = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Status != SubscriptionStatus.Cancelled && x.Status != SubscriptionStatus.Expired && x.Status != SubscriptionStatus.Suspended)
-            .OrderByDescending(x => x.StartsAtUtc).FirstOrDefaultAsync(ct);
+            .OrderByDescending(x => x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.Trialing ? 1 : 0)
+            .ThenByDescending(x => x.StartsAtUtc)
+            .FirstOrDefaultAsync(ct);
         if (subscription is null || !IsEntitled(subscription, time.GetUtcNow().UtcDateTime))
             return new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null);
 

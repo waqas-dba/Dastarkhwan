@@ -37,12 +37,13 @@ internal static class AccessPlatformInvariants
     // reconciliation, so the two agree in practice; where they might drift, this guard is the
     // conservative direction (it can only refuse a removal, never allow an extra one).
     public static async Task<bool> IsSoleTenantOwnerAsync(
-        IAccessAssignmentRepository assignments, AccessScope scope, Guid userId, CancellationToken ct)
+        IAccessAssignmentRepository assignments, AccessScope scope, Guid userId,
+        long? membershipGeneration, CancellationToken ct)
     {
         var owners = await assignments.ListUserIdsWithRoleAsync(
             scope,
             AccessValidation.NormalizeName(TenantOwnerRoleName),
-            null,
+            membershipGeneration,
             ct);
         return owners.Count == 1 && owners[0] == userId;
     }

@@ -35,21 +35,13 @@ public sealed class ClaimsAccessScopeContext : IAccessScopeContext
                 return AccessScope.ForPlatform(AccessScope.PlatformId);
             }
 
-            // 2. RESOLVED TENANT: the tenant explicitly resolved and validated by the
+            // 3. RESOLVED TENANT: the tenant explicitly resolved and validated by the
             // TenantResolutionMiddleware (membership verified, item set by it).
             if (items is not null &&
                 items.TryGetValue(AccessScopeContextItemKeys.TenantId, out var value) &&
                 value is Guid id && id != Guid.Empty)
             {
                 return AccessScope.ForTenant(id);
-            }
-
-            // 3. PLATFORM FALLBACK: If no tenant was resolved by the middleware
-            // (either no tenant claim, or path was excluded like /tenants/*),
-            // and the user is a platform admin, they operate in the platform plane.
-            if (user.HasClaim(CoreKitClaimTypes.PlatformAdmin, "true"))
-            {
-                return AccessScope.ForPlatform(AccessScope.PlatformId);
             }
 
             return null;

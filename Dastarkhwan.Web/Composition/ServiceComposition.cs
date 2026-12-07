@@ -249,7 +249,11 @@ public static class ServiceComposition
                 TenantPermissionNames.AuditRead,
                 "subscription.view", "subscription.manage", "subscription.payments.submit",
                 "store.view", "store.manage",
-                "catalog.view", "catalog.manage");
+                "catalog.view", "catalog.manage",
+                "billing.view", "payments.confirm",
+                "orders.view", "orders.create", "orders.update",
+                "tables.view", "tables.manage",
+                "kitchen.view", "kitchen.update");
         });
         return services;
     }

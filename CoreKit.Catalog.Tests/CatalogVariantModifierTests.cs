@@ -1,8 +1,6 @@
-using System.Security.Claims;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -39,12 +37,7 @@ public sealed class CatalogVariantModifierTests : IDisposable
 
     private CatalogService Service(ICatalogPermissionChecker? checker)
     {
-        var accessor = new HttpContextAccessor
-        {
-            HttpContext = new DefaultHttpContext()
-        };
-        accessor.HttpContext.User = new ClaimsPrincipal(
-            new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        var accessor = new TestHttpContextAccessor(_actor);
         return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus);
     }
 

@@ -1,9 +1,7 @@
-using System.Security.Claims;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
 using CoreKit.Store.Contracts;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -43,12 +41,7 @@ public sealed class CatalogServiceTests : IDisposable
 
     private CatalogService Service(ICatalogPermissionChecker? checker, bool withActor = true)
     {
-        var accessor = new HttpContextAccessor();
-        if (withActor)
-        {
-            accessor.HttpContext = new DefaultHttpContext();
-            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
-        }
+        var accessor = withActor ? new TestHttpContextAccessor(_actor) : new TestHttpContextAccessor();
         return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus);
     }
 

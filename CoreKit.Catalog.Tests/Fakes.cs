@@ -1,9 +1,47 @@
+using System.Security.Claims;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
+using Microsoft.AspNetCore.Http;
 
 namespace CoreKit.Catalog.Tests;
+
+/// <summary>
+/// Harness accessor carrying the test actor's context as a plain instance
+/// property — deliberately NOT the real <see cref="HttpContextAccessor"/>.
+/// The real accessor is backed by a static AsyncLocal: a context installed
+/// inside one async method (the seed, a setup helper) is scoped to that
+/// method's continuation chain and does NOT flow back to the caller awaiting
+/// it, so a service built by a helper and used after the helper returns reads
+/// a null context and silently loses its actor; and since every accessor
+/// instance shares the one static holder, an interleaved construction in the
+/// flow can replace the very context a held service reads through
+/// it (the D-092/D-093 traps).
+/// While the Catalog guard treated a missing actor as "no guard applies" the
+/// loss was invisible; the B-02 fail-closed hardening (0ffae26) made it a
+/// catalog.forbidden on every later call through the stale service and an
+/// empty page on guarded list calls (D-094: the five CI #212 failures).
+/// Production never hits this — DI supplies ONE accessor and the pipeline
+/// sets it once per request. This fake models exactly that contract: the
+/// context it was given, read through the instance, stable in every flow.
+/// The parameterless construction models an actorless caller (null context).
+/// </summary>
+public sealed class TestHttpContextAccessor : IHttpContextAccessor
+{
+    public TestHttpContextAccessor() { }
+
+    public TestHttpContextAccessor(Guid actorId)
+    {
+        HttpContext = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                new[] { new Claim("sub", actorId.ToString()) }, "test"))
+        };
+    }
+
+    public HttpContext? HttpContext { get; set; }
+}
 
 /// <summary>
 /// Test double for the Catalog permission port (D-076). Either allows everything

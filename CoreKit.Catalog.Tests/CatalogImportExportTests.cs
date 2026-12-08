@@ -1,10 +1,9 @@
-using System.Security.Claims;
+using System.Globalization;
 using System.Text;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
 using CoreKit.Store.Contracts;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -51,12 +50,7 @@ public sealed class CatalogImportExportTests : IDisposable
 
     private CatalogService Service(ICatalogPermissionChecker? checker, bool withActor = true)
     {
-        var accessor = new HttpContextAccessor();
-        if (withActor)
-        {
-            accessor.HttpContext = new DefaultHttpContext();
-            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
-        }
+        var accessor = withActor ? new TestHttpContextAccessor(_actor) : new TestHttpContextAccessor();
         return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus);
     }
 
@@ -716,7 +710,15 @@ public sealed class CatalogImportExportTests : IDisposable
         // The formula-leading text cell is quote-prefixed so a spreadsheet
         // renders it as text; the numeric price cell is never prefixed.
         Assert.Contains("'=SUM(A1:A9) hacked", csv);
-        Assert.Contains(",200,", csv);
+        // The price cell itself: a bare number carrying the price. Its
+        // rendered scale follows the stored value (prices are numeric(18,2),
+        // so PostgreSQL renders 200.00 where SQLite text renders 200.0) —
+        // the cell is parsed and compared numerically, not string-matched
+        // to one provider's incidental rendering (D-094).
+        var dataLine = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)[1];
+        var priceCell = dataLine.Split(',')[4];
+        Assert.Equal(200m, decimal.Parse(priceCell, CultureInfo.InvariantCulture));
+        Assert.False(priceCell.StartsWith('\''));
         Assert.DoesNotContain("'200", csv);
     }
 

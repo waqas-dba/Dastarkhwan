@@ -1,10 +1,8 @@
-using System.Security.Claims;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
 using CoreKit.Store.Contracts;
-using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
 
@@ -30,13 +28,7 @@ internal static class CatalogSeed
         CatalogDbContext db, TestTenant tenant, TestTime time, Guid actor,
         FakeStoreGateway stores, FakeCatalogTenantStatusChecker tenantStatus)
     {
-        var accessor = new HttpContextAccessor
-        {
-            HttpContext = new DefaultHttpContext()
-        };
-        accessor.HttpContext.User = new ClaimsPrincipal(
-            new ClaimsIdentity(new[] { new Claim("sub", actor.ToString()) }, "test"));
-        return new CatalogService(db, tenant, accessor, time, stores,
+        return new CatalogService(db, tenant, new TestHttpContextAccessor(actor), time, stores,
             new FakeCatalogPermissionChecker(allowAll: true), tenantStatus, branches: stores);
     }
 

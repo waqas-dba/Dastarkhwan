@@ -787,7 +787,12 @@ public sealed class CatalogImportExportTests : IDisposable
     public async Task Stage_flags_a_price_with_more_than_two_decimal_places_as_a_row_error()
     {
         // The scale leg of the money standard (D-100): storage would silently
-        // round 10.999 to 11.00 — the staged row must carry the error instead.
+        // round 10.999 to 11.00 — the staged row must carry the error instead,
+        // and the price is stored as NULL (storage faithfulness, D-100
+        // addendum): numeric(18,2) cannot hold 10.999 faithfully, so the
+        // row persists no price under its error. (The pre-fix assertion of
+        // the raw 10.999 pinned the in-memory entity only — a fresh
+        // PostgreSQL read would have returned the silently-rounded 11.00.)
         var tenantId = Guid.NewGuid();
         SetupTenant(tenantId);
 
@@ -795,7 +800,7 @@ public sealed class CatalogImportExportTests : IDisposable
 
         Assert.True(staged.IsSuccess);
         var row = Assert.Single(staged.Value!.Rows);
-        Assert.Equal(10.999m, row.Price);
+        Assert.Null(row.Price);
         Assert.Equal("The price must have at most two decimal places.", row.Error);
     }
 
@@ -928,5 +933,68 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.False(staged.IsSuccess);
         Assert.Equal("catalog.import_too_large", staged.Failure!.Code);
         Assert.Equal(0, await _db.ImportSessions.IgnoreQueryFilters().CountAsync());
+    }
+
+    // -------------------------------- storage faithfulness (D-100 addendum)
+
+    [Fact]
+    public async Task Stage_clamps_an_over_length_section_name_for_storage_and_flags_the_row()
+    {
+        // The string twin of the over-range price (CI #225): an over-length
+        // section name stages as a row error AND is clamped to the column
+        // cap (120) for storage — on PostgreSQL the raw 200 characters would
+        // fail the session save itself (22001), exactly as the over-range
+        // price did (22003). The clamped value is what a fresh read returns.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var longSection = new string('S', 200);
+
+        var staged = await StageAsync(service, $"name,price,section\nFries,100,{longSection}\n");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal("The section name is longer than 120 characters.", row.Error);
+        Assert.Equal(longSection[..120], row.SectionName);
+
+        var reread = await service.GetImportSessionAsync(staged.Value.Session.Id);
+        Assert.True(reread.IsSuccess);
+        var persisted = Assert.Single(reread.Value!.Rows);
+        Assert.Equal("The section name is longer than 120 characters.", persisted.Error);
+        Assert.Equal(120, persisted.SectionName!.Length);
+        Assert.Equal(longSection[..120], persisted.SectionName);
+    }
+
+    [Fact]
+    public async Task Edit_stores_an_over_range_price_as_null_under_its_error_and_recovers_on_correction()
+    {
+        // The edit path persists through the same storage-faithfulness rule
+        // (CI #225): entering an over-range price must not fail the save —
+        // the row carries the money error and stores NULL — and correcting
+        // the price clears the error and stores the value.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await StageAsync(service, "name,price\nFries,100\n");
+        var sessionId = staged.Value!.Session.Id;
+        var row = Assert.Single(staged.Value.Rows);
+        Assert.Null(row.Error);
+        Assert.Equal(100m, row.Price);
+
+        var broken = await service.UpdateImportRowAsync(sessionId, row.Id,
+            new UpdateCatalogImportRowRequest(null, "Fries", null, null,
+                10_000_000_000_000_000m, CatalogImportRowResolution.Undecided, false));
+
+        Assert.True(broken.IsSuccess);
+        Assert.Null(broken.Value!.Price);
+        Assert.Equal("The price is larger than the supported maximum.", broken.Value.Error);
+
+        var corrected = await service.UpdateImportRowAsync(sessionId, row.Id,
+            new UpdateCatalogImportRowRequest(null, "Fries", null, null,
+                150m, CatalogImportRowResolution.Undecided, false));
+
+        Assert.True(corrected.IsSuccess);
+        Assert.Equal(150m, corrected.Value!.Price);
+        Assert.Null(corrected.Value.Error);
     }
 }

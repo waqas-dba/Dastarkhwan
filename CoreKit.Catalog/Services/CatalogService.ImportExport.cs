@@ -176,15 +176,22 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             // cap (120) is clamped for storage and flagged as the row's
             // error, so no present or future entry point can turn it into a
             // database failure on save.
-            var sheetName = row.SheetName.Length <= 120 ? row.SheetName : row.SheetName[..120];
+            var sheetName = ClampToColumn(row.SheetName, 120)!;
             var error = row.Error ?? ValidateSheetName(row.SheetName);
+            // The merchant-entered fields are written in their STORABLE shape
+            // (ToStorableRowValues): ValidateImportRow has already flagged
+            // anything unfaithful as the row's error — the stored row must
+            // never carry a value its column cannot hold, or the session
+            // save itself fails on PostgreSQL (22003 / 22001, CI #225).
+            var storable = ToStorableRowValues(row.SectionName, row.ProductName,
+                row.NameUrdu, row.Description, row.Price);
             session.Rows.Add(new CatalogImportRow
             {
                 Id = Guid.NewGuid(), SessionId = session.Id,
                 SheetName = sheetName, RowNumber = row.RowNumber,
-                SectionName = row.SectionName, ProductName = row.ProductName,
-                NameUrdu = row.NameUrdu, Description = row.Description,
-                Price = row.Price, PriceIsFormula = row.PriceIsFormula,
+                SectionName = storable.SectionName, ProductName = storable.ProductName,
+                NameUrdu = storable.NameUrdu, Description = storable.Description,
+                Price = storable.Price, PriceIsFormula = row.PriceIsFormula,
                 VariantCandidatesJson = row.VariantCandidates.Count == 0 ? null
                     : JsonSerializer.Serialize(row.VariantCandidates),
                 MatchedProductId = row.ProductName.Length > 0
@@ -236,15 +243,14 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (row is null)
             return Fail<CatalogImportRowDto>("catalog.not_found", "Import row was not found.", 404);
 
-        row.SectionName = CleanText(request.SectionName);
-        row.ProductName = CleanText(request.ProductName) ?? string.Empty;
-        row.NameUrdu = CleanText(request.NameUrdu);
-        row.Description = CleanText(request.Description);
+        var sectionName = CleanText(request.SectionName);
+        var productName = CleanText(request.ProductName) ?? string.Empty;
+        var nameUrdu = CleanText(request.NameUrdu);
+        var description = CleanText(request.Description);
         if (request.Price != row.Price)
             // A merchant-entered price replaces the staged one: it is no longer
             // a formula's cached value, so the flag clears with it.
             row.PriceIsFormula = false;
-        row.Price = request.Price;
         row.Resolution = request.Resolution;
         row.AcceptVariants = request.AcceptVariants;
         // The match follows the EDITED name: renaming the row re-resolves which
@@ -253,12 +259,24 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // exact-name-first chain could silently re-point a row at a DIFFERENT
         // product than the one staging matched when case/whitespace variants
         // of a name coexisted in the store).
-        row.MatchedProductId = row.ProductName.Length == 0 ? null
-            : await MatchByNormalizedNameAsync(scope!.Store.StoreId, row.ProductName, ct);
+        row.MatchedProductId = productName.Length == 0 ? null
+            : await MatchByNormalizedNameAsync(scope!.Store.StoreId, productName, ct);
         // The merchant's edit re-validates the row: the error is recomputed
         // from the edited values, so fixing the row clears it.
-        row.Error = ValidateImportRow(row.SectionName, row.ProductName, row.NameUrdu,
-            row.Description, row.Price, ReadCandidates(row));
+        row.Error = ValidateImportRow(sectionName, productName, nameUrdu,
+            description, request.Price, ReadCandidates(row));
+        // What is WRITTEN is the storable shape of the edited values — the
+        // same storage-faithfulness rule the staging tail applies
+        // (ToStorableRowValues): an unfaithful price persists as null under
+        // its error and over-length strings persist clamped, so this save
+        // can never fail on a value the columns cannot hold (CI #225).
+        var storable = ToStorableRowValues(sectionName, productName, nameUrdu,
+            description, request.Price);
+        row.SectionName = storable.SectionName;
+        row.ProductName = storable.ProductName;
+        row.NameUrdu = storable.NameUrdu;
+        row.Description = storable.Description;
+        row.Price = storable.Price;
         if (await TrySaveAsync<CatalogImportRowDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogImportRowDto>.Success(ToRowDto(row));
     }
@@ -718,6 +736,46 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
     /// shared staging tail that writes it.</summary>
     private static string? ValidateSheetName(string sheetName)
         => sheetName.Length > 120 ? "The sheet name is longer than 120 characters." : null;
+
+    /// <summary>The storable shape of a staged row's merchant-entered fields:
+    /// the values that may actually be written to the CAT_ImportRows columns.
+    /// ValidateImportRow FLAGS an unfaithful value as the row's error; this
+    /// transformation is its storage twin — an error row must never carry a
+    /// value its column cannot faithfully store, or the session save itself
+    /// fails on PostgreSQL (numeric overflow 22003, string truncation 22001 —
+    /// CI #225; SQLite's loose typing hid both). The rule, applied at BOTH
+    /// persistence points (the staging tail's row construction and
+    /// UpdateImportRowAsync) so it cannot drift between them:
+    /// Price is kept only when numeric(18,2) holds it exactly — within
+    /// ±MaxMoney and at most two decimal places; storage would otherwise
+    /// reject it outright or silently round it, so an unfaithful price is
+    /// stored as NULL under its error and the merchant corrects it through
+    /// row edit. A negative-but-storable price keeps its value (it stages
+    /// with its "negative" error, as before). Strings clamp to their column
+    /// caps (SectionName 120, ProductName 160, NameUrdu 160, Description
+    /// 2000) — the same treatment the staging tail gives SheetName; the
+    /// length error is already staged, so clamping never hides it. Variant
+    /// candidates need no such treatment: they persist as JSON (no numeric
+    /// column) and are validated by the variant core at confirm.</summary>
+    private sealed record StorableRowValues(
+        string? SectionName, string ProductName, string? NameUrdu,
+        string? Description, decimal? Price);
+
+    private static StorableRowValues ToStorableRowValues(
+        string? sectionName, string productName, string? nameUrdu,
+        string? description, decimal? price)
+        => new(
+            ClampToColumn(sectionName, 120),
+            ClampToColumn(productName, 160)!,
+            ClampToColumn(nameUrdu, 160),
+            ClampToColumn(description, 2000),
+            price is { } value && (value > MaxMoney || value < -MaxMoney
+                    || decimal.Round(value, 2) != value)
+                ? null
+                : price);
+
+    private static string? ClampToColumn(string? value, int maxLength)
+        => value is null || value.Length <= maxLength ? value : value[..maxLength];
 
     private static string? ValidateImportRow(string? sectionName, string productName, string? nameUrdu,
         string? description, decimal? price,

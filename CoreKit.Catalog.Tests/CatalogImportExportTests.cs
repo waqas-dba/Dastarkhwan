@@ -87,6 +87,40 @@ public sealed class CatalogImportExportTests : IDisposable
     // ------------------------------------------------------------------ staging
 
     [Fact]
+    public async Task Staging_prunes_abandoned_staged_sessions_past_retention_but_keeps_history_and_fresh_ones()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+
+        var abandoned = await StageAsync(service, "name,price\nAbandoned,100\n");
+        var confirmed = await StageAsync(service, "name,price\nConfirmed,200\n");
+        var fresh = await StageAsync(service, "name,price\nFresh,300\n");
+        Assert.True(abandoned.IsSuccess && confirmed.IsSuccess && fresh.IsSuccess);
+
+        // Age two sessions past the 24h retention window. One stays Staged
+        // (abandoned); the other becomes Confirmed history.
+        var aged = _time.Now.UtcDateTime.AddHours(-25);
+        var abandonedId = abandoned.Value!.Session.Id;
+        var confirmedId = confirmed.Value!.Session.Id;
+        await _db.ImportSessions.Where(x => x.Id == abandonedId)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.CreatedAtUtc, aged));
+        await _db.ImportSessions.Where(x => x.Id == confirmedId)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.CreatedAtUtc, aged)
+                .SetProperty(x => x.Status, CatalogImportStatus.Confirmed));
+
+        var next = await StageAsync(service, "name,price\nNext,400\n");
+        Assert.True(next.IsSuccess);
+
+        var remaining = await _db.ImportSessions.Select(x => x.Id).ToListAsync();
+        Assert.DoesNotContain(abandonedId, remaining);      // abandoned: pruned
+        Assert.Contains(confirmedId, remaining);           // history: kept
+        Assert.Contains(fresh.Value!.Session.Id, remaining); // within retention: kept
+        Assert.Contains(next.Value!.Session.Id, remaining);
+    }
+
+    [Fact]
     public async Task Stage_parses_rows_and_suggests_update_for_a_name_match()
     {
         var tenantId = Guid.NewGuid();

@@ -23,6 +23,15 @@ public sealed partial class CatalogService
 {
     private const long MaxImportBytes = 1L * 1024 * 1024;
 
+    /// <summary>
+    /// Abandoned staged import sessions are pruned after this window. A Staged
+    /// session with no confirm claim can never be applied (the claim is written
+    /// atomically at confirm start), so past the window it is dead weight holding
+    /// its parsed rows. Confirmed and Discarded sessions are the merchant's
+    /// history and are never pruned.
+    /// </summary>
+    private static readonly TimeSpan ImportSessionRetention = TimeSpan.FromHours(24);
+
     /// <summary>The staged-row cap the import contract advertises (10,000 rows
     /// per session) — enforced by the parser (ERR-3: the claim previously had
     /// no code behind it; ParseCsv could never produce the failure).</summary>
@@ -78,6 +87,17 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             .Select(x => new { x.Id, x.Name }).ToListAsync(ct);
         var byName = existing.GroupBy(x => NormalizeMatchKey(x.Name))
             .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.OrdinalIgnoreCase);
+
+        // Lazy retention: prune this tenant's abandoned staged sessions (no
+        // confirm claim, older than the retention window) before staging a new
+        // one, so abandoned uploads cannot accumulate unboundedly. Rows follow
+        // by the cascade FK. Confirmed/Discarded sessions are history and stay.
+        var pruneCutoff = UtcNow - ImportSessionRetention;
+        await _db.ImportSessions
+            .Where(x => x.Status == CatalogImportStatus.Staged
+                && x.ConfirmationKey == null
+                && x.CreatedAtUtc < pruneCutoff)
+            .ExecuteDeleteAsync(ct);
 
         var session = new CatalogImportSession
         {

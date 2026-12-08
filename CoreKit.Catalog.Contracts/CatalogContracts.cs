@@ -450,6 +450,23 @@ public sealed record CatalogImportSessionDetailDto(CatalogImportSessionDto Sessi
 public sealed record UpdateCatalogImportRowRequest(string? SectionName, string ProductName, string? NameUrdu,
     string? Description, decimal? Price, CatalogImportRowResolution Resolution, bool AcceptVariants);
 
+/// <summary>One client-mapped import row (D-100): a spreadsheet row the CLIENT
+/// parsed and column-mapped — in the future frontend's menu editor mapper —
+/// submitted as structured data. The server never receives or parses the file.
+/// SheetName carries the source sheet for genuine Excel-origin rows and may be
+/// omitted (the row stages under "Sheet1", the CSV convention).</summary>
+public sealed record StageCatalogImportRowDto(string? SheetName, string? SectionName, string? ProductName,
+    string? NameUrdu, string? Description, decimal? Price, bool PriceIsFormula,
+    IReadOnlyList<CatalogImportVariantCandidateDto>? VariantCandidates);
+
+/// <summary>Stages client-mapped rows into an import session (D-100): the same
+/// stage → review → confirm flow as a CSV upload, entered with structured rows
+/// instead of a file. SourceLabel names the origin for the session list (the
+/// client's own file name); when absent the session is labelled
+/// "client-import".</summary>
+public sealed record StageCatalogImportRowsRequest(string? SourceLabel,
+    IReadOnlyList<StageCatalogImportRowDto> Rows);
+
 /// <summary>Confirms an import into a target menu (null = the store's default
 /// menu). Imports land in DRAFT only — publishing stays the explicit publish
 /// operation. Confirming an already-confirmed session is an idempotent no-op
@@ -475,10 +492,17 @@ public sealed record CatalogFileDto(byte[] Content, string FileName, string Cont
 /// the .csv extension check the file is simply decoded as UTF-8 text (there
 /// is no content sniffing — invalid bytes decode as replacement characters);
 /// no binary parsing, macros or formulas — every cell is plain text.
+/// D-100 adds the structured-rows entry (StageImportRowsAsync): rows a client
+/// parsed and column-mapped itself (the future frontend's menu editor mapper)
+/// stage into the identical flow — the server never receives the file, and
+/// the 10,000-row cap applies there as a request-level rejection.
 /// </summary>
 public interface ICatalogExcelService
 {
     Task<CatalogResult<CatalogImportSessionDetailDto>> StageImportAsync(Stream content, string? fileName, CancellationToken ct = default);
+    /// <summary>Stages client-mapped rows (D-100) — the structured-rows entry
+    /// to the same import-session flow, with no file parsing on the server.</summary>
+    Task<CatalogResult<CatalogImportSessionDetailDto>> StageImportRowsAsync(StageCatalogImportRowsRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogImportSessionDetailDto>> GetImportSessionAsync(Guid sessionId, CancellationToken ct = default);
     Task<CatalogResult<CatalogImportRowDto>> UpdateImportRowAsync(Guid sessionId, Guid rowId, UpdateCatalogImportRowRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogImportConfirmResultDto>> ConfirmImportAsync(Guid sessionId, ConfirmCatalogImportRequest request, CancellationToken ct = default);

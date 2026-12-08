@@ -16,8 +16,10 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.tenant_not_found", "Tenant was not found.", 404);
         var version = await PublishedVersionAsync(request.PlanVersionId, ct);
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "Plan version is not available for assignment.", 409);
-        if (request.AgreedPrice is < 0m || request.AgreedPrice > _options.MaxSubscriptionPrice)
-            return Fail<SubscriptionSummaryDto>("subscription.validation", "Agreed price is outside the supported currency range.");
+        if (request.AgreedPrice is { } agreedPrice && ValidateMoney(agreedPrice,
+                "Agreed price is outside the supported currency range.",
+                "The agreed price must have at most two decimal places.") is { } agreedError)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", agreedError);
         if (await HasCurrentSubscriptionAsync(request.TenantId, ct, crossTenant: true)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         var startsAt = request.StartsAtUtc?.ToUniversalTime() ?? UtcNow;
         var trialDays = request.TrialDays ?? version.TrialDays;

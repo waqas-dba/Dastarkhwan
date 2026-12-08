@@ -129,6 +129,12 @@ public sealed class TestTime : TimeProvider
 /// </summary>
 public sealed class TestHttpContextAccessor : IHttpContextAccessor
 {
+    /// <summary>Models an actorless caller: no context at all (null), held as
+    /// instance state — never the ambient AsyncLocal the real accessor would
+    /// read back. Added in D-097 so the actorless shape is expressible in this
+    /// suite exactly as in Catalog's fake.</summary>
+    public TestHttpContextAccessor() { }
+
     public TestHttpContextAccessor(Guid actorId)
     {
         HttpContext = new DefaultHttpContext

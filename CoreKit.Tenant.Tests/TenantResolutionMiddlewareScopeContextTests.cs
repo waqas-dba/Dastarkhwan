@@ -109,7 +109,7 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddAccess(config, db => db.UseSqlite(connection));
-        services.AddSingleton<IHttpContextAccessor>(new HttpContextAccessor { HttpContext = context });
+        services.AddSingleton<IHttpContextAccessor>(new TestHttpContextAccessor { HttpContext = context });
         using var sp = services.BuildServiceProvider(validateScopes: true);
         using var scope = sp.CreateScope();
         scope.ServiceProvider.GetRequiredService<CoreKit.Access.Persistence.AccessDbContext>().Database.EnsureCreated();

@@ -1,9 +1,7 @@
-using System.Security.Claims;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -41,8 +39,7 @@ public sealed class SubscriptionCashRecordingRaceTests : IDisposable
             _testDb.Builder<SubscriptionDbContext>(_connection)
                 .AddInterceptors(_saveFailure).Options, _tenant);
         _db.Database.EnsureCreated();
-        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
-        accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        var accessor = new TestHttpContextAccessor(_actor);
         _service = new SubscriptionService(_db, _tenant, accessor, _time, permissions: new FakeSubscriptionPermissionChecker(allowAll: true));
     }
 

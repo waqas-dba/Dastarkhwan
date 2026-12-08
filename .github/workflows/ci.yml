@@ -1,17 +1,26 @@
-# CANONICAL CI WORKFLOW - Dastarkhwan (decisions.md D-057)
+# CANONICAL CI WORKFLOW - Dastarkhwan (decisions.md D-057, restructured by D-099)
 #
 # This file is the single canonical copy of the CI workflow. The copy in the
 # repository at .github/workflows/ci.yml must be byte-identical to it.
 #
 # Guard floors: every suite's test-count floor below EQUALS the count that
-# suite actually executed in the last fully-green CI verdict (run #178:
-# Identity 216, Access 252, Tenant 309, Subscription 101, Store 272,
-# Architecture 134, Integration 36, Web HTTP 10 - total 1,330; D-072, Identity floor raised 203 -> 212 by D-073 and 212 -> 216 by D-074). A floor set below the
-# executed count lets a suite silently lose tests and still pass (QA-3:
-# the Subscription floor of 28 against 80 executed would have hidden a 65%
-# test loss, money-settlement tests included). Whenever a suite grows,
-# raise its floor to the new executed count from the latest fully-green
-# run, in the same change.
+# suite actually executed in the last fully-green CI verdict (run #221:
+# Identity 216, Access 262, Tenant 317, Subscription 103, Store 275,
+# Catalog 103, PostgresSecurity 31, Architecture 153, Integration 40,
+# Web HTTP 10 - total 1,510). A floor set below the executed count lets a
+# suite silently lose tests and still pass. Whenever a suite grows, raise
+# its floor to the new executed count from the latest fully-green run, in
+# the same change.
+#
+# Structure (D-099): suites run as independent parallel jobs, and a
+# "changes" job selects which suites a push actually needs - a change runs
+# only the suites whose code it touched. A FULL run (every suite) happens
+# when shared surfaces change: this workflow, the guard script, the
+# solution file, build props, any Contracts project, the Web host, the
+# Integration composition project, or EmailTemplates - and on every manual
+# workflow_dispatch. One suite failing no longer starves the others, and a
+# docs-only or single-module push no longer pays for the whole suite set.
+# A newer push to the same ref cancels the stale run automatically.
 #
 # Landing: workflow files cannot be pushed by the snapshot-push tooling, so
 # this file is landed on master through the GitHub web editor (paste the
@@ -25,6 +34,11 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   DOTNET_VERSION: 10.0.x
@@ -46,16 +60,91 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  build-and-test:
+  # Change detection: decides which suite jobs this push needs. Outputs are
+  # 'true'/'false' strings consumed by each suite job's `if:`.
+  changes:
     runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.detect.outputs.full }}
+      identity: ${{ steps.detect.outputs.identity }}
+      access: ${{ steps.detect.outputs.access }}
+      tenant: ${{ steps.detect.outputs.tenant }}
+      subscription: ${{ steps.detect.outputs.subscription }}
+      store: ${{ steps.detect.outputs.store }}
+      catalog: ${{ steps.detect.outputs.catalog }}
+      postgres_security: ${{ steps.detect.outputs.postgres_security }}
+      architecture: ${{ steps.detect.outputs.architecture }}
+      integration: ${{ steps.detect.outputs.integration }}
+      webhttp: ${{ steps.detect.outputs.webhttp }}
+      docker: ${{ steps.detect.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
+      - name: Detect changed areas
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+
+          # A manual dispatch is a deliberate full verification.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RANGE=""
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="origin/${{ github.base_ref }}...HEAD"
+          elif [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+            RANGE=""
+          else
+            RANGE="${{ github.event.before }}..${{ github.sha }}"
+          fi
+
+          if [ -z "$RANGE" ]; then
+            for k in full identity access tenant subscription store catalog postgres_security architecture integration webhttp docker; do out "$k" "true"; done
+            exit 0
+          fi
+
+          FILES="$(git diff --name-only $RANGE)"
+          echo "Changed files:"; echo "$FILES"
+
+          has() { if printf '%s\n' "$FILES" | grep -Eq "$1"; then echo "true"; else echo "false"; fi; }
+
+          FULL="$(has '^\.github/(workflows/ci\.yml|scripts/)|^Dastarkhwan\.slnx$|^Directory\.Build\.(props|targets)$|^global\.json$|^nuget\.config$|^CoreKit\.[^/]+\.Contracts/|^Dastarkhwan\.Web/|^Dastarkhwan\.Integration/|^Dastarkhwan\.EmailTemplates/')"
+          out full "$FULL"
+          out identity        "$(has '^CoreKit\.Identity/|^CoreKit\.Identity\.Tests/')"
+          out access          "$(has '^CoreKit\.Access/|^CoreKit\.Access\.Tests/')"
+          out tenant          "$(has '^CoreKit\.Tenant/|^CoreKit\.Tenant\.Tests/')"
+          out subscription    "$(has '^CoreKit\.Subscription/|^CoreKit\.Subscription\.Tests/')"
+          out store           "$(has '^CoreKit\.Store/|^CoreKit\.Store\.Tests/')"
+          out catalog         "$(has '^CoreKit\.Catalog/|^CoreKit\.Catalog\.Tests/')"
+          out postgres_security "$(has '^CoreKit\.PostgresSecurity\.Tests/|/Persistence/Migrations/|^docs/database/sql/')"
+          out architecture    "$(has '^CoreKit\.|^Dastarkhwan\.')"
+          out integration     "$(has '^Dastarkhwan\.Integration\.Tests/')"
+          out webhttp         "$(has '^Dastarkhwan\.WebHttp\.Tests/')"
+          # Docker builds the Web image from the whole tree: run it when any
+          # production (non-test) project file changed, or on a full run.
+          if [ "$FULL" = "true" ] || printf '%s\n' "$FILES" | grep -E '^(CoreKit\.|Dastarkhwan\.|Dockerfile)' | grep -vEq '\.Tests/'; then
+            out docker "true"
+          else
+            out docker "false"
+          fi
+
+  # Every suite job below: restore, build, run its suite, then the
+  # minimum-count guard (.github/scripts/check-test-count.sh) - a suite that
+  # silently discovers zero or far fewer tests must fail, never pass
+  # vacuously (QA-F6). COREKIT_REQUIRE_POSTGRES=1 makes the Postgres-backed
+  # tests fail loudly instead of silently skipping when Postgres is
+  # unreachable (QA-03).
+
+  test-identity:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.identity == 'true'
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:18
         env:
-          # Service containers cannot read the workflow-level env context, so these are
-          # literals; the password still matches the per-run value in the top-level env
-          # (github context is available here).
           POSTGRES_USER: dastarkhwan
           POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
           POSTGRES_DB: dastarkhwan_test
@@ -63,140 +152,311 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
+          --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      - name: Restore dependencies
-        run: dotnet restore Dastarkhwan.slnx
-
-      - name: Build
-        run: dotnet build Dastarkhwan.slnx --no-restore
-
-      # Every suite writes a TRX and is followed by a minimum-count guard
-      # (.github/scripts/check-test-count.sh): a suite that silently discovers zero or
-      # far fewer tests must fail, never pass vacuously (QA-F6). Floors equal the
-      # counts executed in the last fully-green CI verdict (run #178, D-057/D-072) and
-      # must be raised whenever a suite grows - see the header of this file.
-      #
-      # COREKIT_REQUIRE_POSTGRES=1 makes the Postgres-backed tests fail loudly instead of
-      # silently skipping when Postgres is unreachable (QA-03).
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Identity tests
         run: dotnet test CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=identity.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
-
       - name: Guard Identity test count (floor 216)
         run: bash .github/scripts/check-test-count.sh TestResults/identity.trx 216
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-identity, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
+  test-access:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.access == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: dastarkhwan
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dastarkhwan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Access tests
         run: dotnet test CoreKit.Access.Tests/CoreKit.Access.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=access.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+      - name: Guard Access test count (floor 262)
+        run: bash .github/scripts/check-test-count.sh TestResults/access.trx 262
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-access, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
-      - name: Guard Access test count (floor 252)
-        run: bash .github/scripts/check-test-count.sh TestResults/access.trx 252
-
+  test-tenant:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.tenant == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: dastarkhwan
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dastarkhwan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Tenant tests
         run: dotnet test CoreKit.Tenant.Tests/CoreKit.Tenant.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=tenant.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+      - name: Guard Tenant test count (floor 317)
+        run: bash .github/scripts/check-test-count.sh TestResults/tenant.trx 317
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-tenant, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
-      - name: Guard Tenant test count (floor 309)
-        run: bash .github/scripts/check-test-count.sh TestResults/tenant.trx 309
-
+  test-subscription:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.subscription == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: dastarkhwan
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dastarkhwan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Subscription tests
         run: dotnet test CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=subscription.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+      - name: Guard Subscription test count (floor 103)
+        run: bash .github/scripts/check-test-count.sh TestResults/subscription.trx 103
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-subscription, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
-      - name: Guard Subscription test count (floor 101)
-        run: bash .github/scripts/check-test-count.sh TestResults/subscription.trx 101
-
+  test-store:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.store == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: dastarkhwan
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dastarkhwan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Store tests
         run: dotnet test CoreKit.Store.Tests/CoreKit.Store.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=store.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+      - name: Guard Store test count (floor 275)
+        run: bash .github/scripts/check-test-count.sh TestResults/store.trx 275
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-store, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
-      - name: Guard Store test count (floor 272)
-        run: bash .github/scripts/check-test-count.sh TestResults/store.trx 272
-
+  test-catalog:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.catalog == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: dastarkhwan
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dastarkhwan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Catalog tests
         run: dotnet test CoreKit.Catalog.Tests/CoreKit.Catalog.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=catalog.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+      - name: Guard Catalog test count (floor 103)
+        run: bash .github/scripts/check-test-count.sh TestResults/catalog.trx 103
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-catalog, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
-      - name: Guard Catalog test count (floor 86)
-        run: bash .github/scripts/check-test-count.sh TestResults/catalog.trx 86
-
+  test-postgres-security:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.postgres_security == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: dastarkhwan
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dastarkhwan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run PostgresSecurity tests
         run: dotnet test CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=postgres-security.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
-
       - name: Guard PostgresSecurity test count (floor 31)
         run: bash .github/scripts/check-test-count.sh TestResults/postgres-security.trx 31
-
-      - name: Run Architecture tests
-        run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=architecture.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
-
-      - name: Guard Architecture test count (floor 134)
-        run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 134
-
-      # The Integration suite is DI-composition tests over the real service registrations
-      # with in-memory fakes: it verifies the composed wiring, and touches no database,
-      # no HTTP and no migrations (QA-F1). It therefore gets no Postgres env. It used to
-      # run a second time in a separate "composed-smoke-test" job; that duplicate run is
-      # removed — this is its only run (D-035).
-      - name: Run Integration tests
-        run: dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=integration.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
-
-      - name: Guard Integration test count (floor 36)
-        run: bash .github/scripts/check-test-count.sh TestResults/integration.trx 36
-
-      # The Web HTTP suite (Theme C, D-061) boots the real Web pipeline on an
-      # ephemeral loopback port and exercises it over real HTTP: routing,
-      # middleware order, auth wiring, JSON serialization, status codes, the
-      # anonymous /s + /qr surfaces, the platform TOTP login and the
-      # store.public rate limit (QA-1). It needs no Postgres env: the harness
-      # swaps every module DbContext to a per-context SQLite file. Floor = the
-      # executed count from the first fully-green run (run #178, D-072).
-      - name: Run Web HTTP tests
-        run: dotnet test Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=webhttp.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
-
-      - name: Guard Web HTTP test count (floor 10)
-        run: bash .github/scripts/check-test-count.sh TestResults/webhttp.trx 10
-
-      # Coverage (QA-7, D-062): each suite step above collects coverlet cobertura
-      # output under TestResults/; upload all of it as one artifact for review.
-      # There is deliberately NO coverage threshold gate - a minimum-coverage
-      # policy is an owner decision, recorded in decisions.md D-062.
-      - name: Upload coverage reports
+      - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v4
-        with:
-          name: coverage-reports
-          path: TestResults/**/coverage.cobertura.xml
-          if-no-files-found: ignore
+        with: { name: coverage-postgres-security, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
-  # The Dockerfile is built (never pushed) so a broken image definition fails CI
-  # instead of surfacing at deployment time (QA-7, D-062).
+  # Architecture scans production sources and project structure across all
+  # modules, so it runs on any code change (selected by the changes job).
+  test-architecture:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.architecture == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
+      - name: Run Architecture tests
+        run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=architecture.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
+      - name: Guard Architecture test count (floor 153)
+        run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 153
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-architecture, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
+
+  # The Integration suite is DI-composition tests over the real service
+  # registrations with in-memory fakes: no database, no HTTP, no migrations
+  # (QA-F1), so it gets no Postgres service. Composition changes live in the
+  # Web/Integration projects, which the changes job classifies as full runs.
+  test-integration:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.integration == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
+      - name: Run Integration tests
+        run: dotnet test Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=integration.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
+      - name: Guard Integration test count (floor 40)
+        run: bash .github/scripts/check-test-count.sh TestResults/integration.trx 40
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-integration, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
+
+  # The Web HTTP suite boots the real Web pipeline on an ephemeral loopback
+  # port over real HTTP; the harness swaps every module DbContext to SQLite,
+  # so it needs no Postgres service (QA-1). Web changes are full runs.
+  test-webhttp:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.webhttp == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
+      - name: Run Web HTTP tests
+        run: dotnet test Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=webhttp.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
+      - name: Guard Web HTTP test count (floor 10)
+        run: bash .github/scripts/check-test-count.sh TestResults/webhttp.trx 10
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-webhttp, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
+
+  # The Dockerfile is built (never pushed) so a broken image definition
+  # fails CI instead of surfacing at deployment time (QA-7, D-062). Runs
+  # when production code changed (selected by the changes job).
   docker-build:
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -178,6 +178,12 @@ public static class CatalogEndpointExtensions
             return ToHttp(await service.StageImportAsync(stream, file.FileName, ct));
         }).RequireAuthorization().RequireAccessPermission("catalog.manage")
             .RequireRateLimiting("tenant.write").DisableAntiforgery();
+        // Structured-rows import (D-100): rows the client parsed and mapped
+        // itself arrive as JSON — the same staged session flow as the upload,
+        // with no file parsing on the server.
+        group.MapPost("/import/rows", async (StageCatalogImportRowsRequest request, ICatalogExcelService service, CancellationToken ct) =>
+            ToHttp(await service.StageImportRowsAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/import/{sessionId:guid}", async (Guid sessionId, ICatalogExcelService service, CancellationToken ct) =>
             ToHttp(await service.GetImportSessionAsync(sessionId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");

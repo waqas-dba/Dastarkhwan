@@ -1,9 +1,7 @@
-using System.Security.Claims;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -29,8 +27,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // (D-030) follow the tenant each test sets — exactly as DI wires ICurrentTenant in the host.
         _db = new SubscriptionDbContext(_testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
-        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
-        accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        var accessor = new TestHttpContextAccessor(_actor);
         // The harness actor is a fully privileged operator: since the service-layer guard
         // (D-030), an actor-driven call without a checker fails closed, so the harness passes
         // an allow-all checker. Denial behaviour is covered in SubscriptionIsolationAndGuardTests.
@@ -1944,6 +1941,65 @@ public sealed class SubscriptionServiceTests : IDisposable
         var archived = await _service.SetPlanStatusAsync(plan.Value.Id, PlanStatus.Archived);
         Assert.False(archived.IsSuccess);
         Assert.Equal("subscription.plan_in_use", archived.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Plan_create_rejects_prices_with_more_than_two_decimal_places()
+    {
+        // The scale leg of the money standard (D-100): numeric(18,2) storage
+        // would silently round 1000.001 to 1000.00 — the price entered would
+        // not be the price stored. Rejected, never rounded.
+        await AddFeaturesAsync();
+
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest("SCALEPRICE", "Scale price", null,
+            "Standard", PlanVisibility.Public, 1, false, 1000.001m, 10000m, "PKR", 0, 3,
+            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+
+        Assert.False(created.IsSuccess);
+        Assert.Equal("subscription.validation", created.Failure!.Code);
+        Assert.Equal("Prices must have at most two decimal places.", created.Failure.Message);
+        Assert.Equal(0, await _db.Plans.IgnoreQueryFilters().CountAsync());
+    }
+
+    [Fact]
+    public async Task Assign_rejects_an_agreed_price_with_more_than_two_decimal_places()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("AGREEDSCALE", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+
+        var assigned = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id.Value,
+            plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, AgreedPrice: 999.999m));
+
+        Assert.False(assigned.IsSuccess);
+        Assert.Equal("subscription.validation", assigned.Failure!.Code);
+        Assert.Equal("The agreed price must have at most two decimal places.", assigned.Failure.Message);
+        Assert.Equal(0, await _db.Subscriptions.IgnoreQueryFilters().CountAsync());
+    }
+
+    [Fact]
+    public async Task Draft_update_rejects_prices_with_more_than_two_decimal_places()
+    {
+        // The draft-update path carries its own money-standard re-check
+        // (D-100): an over-scale price is rejected there too, and the stored
+        // draft keeps the prices it had — the rejection persists nothing.
+        await AddFeaturesAsync();
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest("DRAFTSCALE", "Draft scale", null,
+            "Standard", PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
+            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+        Assert.True(created.IsSuccess);
+        var planId = created.Value!.Id;
+
+        var updated = await _service.UpdateDraftAsync(planId, DraftRequest(price: 1500.001m));
+
+        Assert.False(updated.IsSuccess);
+        Assert.Equal("subscription.validation", updated.Failure!.Code);
+        Assert.Equal("Prices must have at most two decimal places.", updated.Failure.Message);
+        var plan = await _db.Plans.IgnoreQueryFilters().Include(x => x.Versions)
+            .SingleAsync(x => x.Id == planId);
+        var draft = plan.Versions.Single(x => x.Status == PlanStatus.Draft);
+        Assert.Equal(1000m, draft.MonthlyPrice);
+        Assert.Equal(10000m, draft.AnnualPrice);
     }
 
     // Publishes the next version of an existing plan with the given monthly price and

@@ -268,7 +268,7 @@ public sealed partial class CatalogService
 
     private static string? ValidateItem(decimal? price, string? description, string? descriptionUrdu)
     {
-        if (price is < 0 or > MaxMoney) return "The price must be between zero and the supported maximum.";
+        if (ValidateMoney(price, "price") is { } moneyError) return moneyError;
         if (CleanText(description) is { Length: > 1000 }) return "The description must be at most 1000 characters.";
         if (CleanText(descriptionUrdu) is { Length: > 1000 }) return "The Urdu description must be at most 1000 characters.";
         return null;

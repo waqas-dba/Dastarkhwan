@@ -441,7 +441,7 @@ public sealed partial class CatalogService
             return "A name of at most 120 characters is required.";
         if (CleanText(nameUrdu) is { Length: > 160 })
             return "The Urdu name must be at most 160 characters.";
-        if (price < 0 || price > MaxMoney) return "The price must be between zero and the supported maximum.";
+        if (ValidateMoney(price, "price") is { } moneyError) return moneyError;
         return null;
     }
 

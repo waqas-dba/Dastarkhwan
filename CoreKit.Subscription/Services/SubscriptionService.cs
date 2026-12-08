@@ -255,6 +255,23 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private static decimal PriceFor(SubscriptionPlanVersion version, BillingCycle cycle)
         => cycle == BillingCycle.Annual ? version.AnnualPrice : version.MonthlyPrice;
 
+    /// <summary>
+    /// THE MONEY STANDARD (D-100): a subscription money value is valid iff it
+    /// lies in [0, MaxSubscriptionPrice] AND carries at most two decimal
+    /// places. The module's money columns are numeric(18,2): storage enforces
+    /// the range loudly but the SCALE silently — a value like 10.999 would be
+    /// stored as 11.00 with no error, a price different from the one entered.
+    /// Every money entry point routes through this one validator; violations
+    /// are rejected, never rounded. Returns the error message (the call site
+    /// supplies its range/scale wording), or null when the value is valid.
+    /// </summary>
+    private string? ValidateMoney(decimal value, string rangeMessage, string scaleMessage)
+    {
+        if (value < 0m || value > _options.MaxSubscriptionPrice) return rangeMessage;
+        if (decimal.Round(value, 2) != value) return scaleMessage;
+        return null;
+    }
+
     private async Task<List<EntitlementInput>> ReadEntitlementsAsync(Guid planVersionId, Guid? subscriptionId = null,
         CancellationToken ct = default)
     {

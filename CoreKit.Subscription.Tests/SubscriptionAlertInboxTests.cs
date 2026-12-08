@@ -1,9 +1,7 @@
-using System.Security.Claims;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -35,8 +33,7 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
         _connection.Open();
         _db = new SubscriptionDbContext(_testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
-        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
-        accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        var accessor = new TestHttpContextAccessor(_actor);
         // No alert sender: the inbox is the channel (D-044), so these tests also
         // prove the inbox dedupe never depends on D-043 audit entries existing.
         _service = new SubscriptionService(_db, _tenant, accessor, _time,

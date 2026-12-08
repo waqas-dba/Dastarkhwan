@@ -48,9 +48,8 @@ public sealed partial class CatalogService
         if (request is null)
             return Fail<CatalogBranchItemOverrideDto>(
                 "catalog.validation", "Branch override details are required.");
-        if (request.Price is < 0 or > MaxMoney)
-            return Fail<CatalogBranchItemOverrideDto>(
-                "catalog.validation", "The override price must be between zero and the supported maximum.");
+        if (ValidateMoney(request.Price, "override price") is { } moneyError)
+            return Fail<CatalogBranchItemOverrideDto>("catalog.validation", moneyError);
         var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogBranchItemOverrideDto>(
             scope!, menuId, ct);
         if (menuFailure is not null) return menuFailure;

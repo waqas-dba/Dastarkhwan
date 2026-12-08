@@ -763,4 +763,170 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.Equal("Large", candidate.ColumnName);
         Assert.Equal(650m, candidate.Price);
     }
+
+    // ------------------------------------------------- money standard (D-100)
+
+    [Fact]
+    public async Task Stage_flags_an_over_range_price_as_a_row_error()
+    {
+        // DATA-02: a price beyond numeric(18,2) used to pass staging and fail
+        // at the database on session save. It is now a staged row error and
+        // the session is still created for review.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll),
+            "name,price\nFries,10000000000000000.00\n");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal("The price is larger than the supported maximum.", row.Error);
+    }
+
+    [Fact]
+    public async Task Stage_flags_a_price_with_more_than_two_decimal_places_as_a_row_error()
+    {
+        // The scale leg of the money standard (D-100): storage would silently
+        // round 10.999 to 11.00 — the staged row must carry the error instead.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll), "name,price\nFries,10.999\n");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal(10.999m, row.Price);
+        Assert.Equal("The price must have at most two decimal places.", row.Error);
+    }
+
+    [Fact]
+    public async Task Stage_flags_an_over_range_variant_candidate_price_as_a_row_error()
+    {
+        // Candidate prices are validated with the row (D-100): at confirm an
+        // invalid candidate would otherwise be silently skipped by variant
+        // creation and the merchant would lose the variant without a word.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll),
+            "name,price,Large\nVeggie Burger,400,10000000000000000.00\n");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal("The variant price in the 'Large' column is larger than the supported maximum.",
+            row.Error);
+    }
+
+    [Fact]
+    public async Task Stage_flags_a_variant_candidate_price_with_more_than_two_decimal_places()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+
+        var staged = await StageAsync(Service(AllowAll),
+            "name,price,Large\nVeggie Burger,400,600.001\n");
+
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal("The variant price in the 'Large' column must have at most two decimal places.",
+            row.Error);
+    }
+
+    // --------------------------------------- structured-rows staging (D-100)
+
+    private static StageCatalogImportRowDto JsonRow(string? productName, decimal? price,
+        string? sectionName = null, IReadOnlyList<CatalogImportVariantCandidateDto>? candidates = null)
+        => new(null, sectionName, productName, null, null, price, false, candidates);
+
+    [Fact]
+    public async Task StageImportRows_stages_rows_suggests_matches_and_confirm_applies()
+    {
+        // The structured-rows entry (D-100): rows a client parsed and mapped
+        // itself stage into the SAME session flow as a CSV upload — match
+        // suggestion included — and confirm applies them unchanged.
+        var tenantId = Guid.NewGuid();
+        var burger = await CreateProductAsync(tenantId, "Chicken Burger", 450m);
+        var service = Service(AllowAll);
+
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(
+            "menu.xlsx",
+            new[]
+            {
+                JsonRow("Chicken Burger", 500m, "Mains"),
+                JsonRow("Veggie Wrap", 250m, "Mains")
+            }));
+
+        Assert.True(staged.IsSuccess);
+        var detail = staged.Value!;
+        Assert.Equal("menu.xlsx", detail.Session.FileName);
+        Assert.Equal(CatalogImportStatus.Staged, detail.Session.Status);
+        Assert.Equal(2, detail.Session.RowCount);
+        var matched = detail.Rows[0];
+        Assert.Equal(1, matched.RowNumber);
+        Assert.Equal("Sheet1", matched.SheetName);
+        Assert.Equal(burger.Id, matched.MatchedProductId);
+        Assert.Null(matched.Error);
+        Assert.Null(detail.Rows[1].MatchedProductId);
+
+        var confirmed = await service.ConfirmImportAsync(
+            detail.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(2, confirmed.Value!.Applied);
+
+        var updated = await _db.Products.IgnoreQueryFilters()
+            .SingleAsync(x => x.TenantId == tenantId && x.Name == "Chicken Burger");
+        Assert.Equal(500m, updated.BasePrice);
+        var created = await _db.Products.IgnoreQueryFilters()
+            .SingleAsync(x => x.TenantId == tenantId && x.Name == "Veggie Wrap");
+        Assert.Equal(250m, created.BasePrice);
+    }
+
+    [Fact]
+    public async Task StageImportRows_stages_money_violations_as_row_errors_not_exceptions()
+    {
+        // The money standard at the JSON boundary (D-100): over-range and
+        // over-scale prices stage as row errors — the request succeeds and
+        // the session is created for review, exactly like the CSV path.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(
+            null,
+            new[]
+            {
+                JsonRow("Too Big", 10_000_000_000_000_000m),
+                JsonRow("Too Precise", 10.999m),
+                JsonRow("Bad Candidate", 100m, candidates: new[]
+                {
+                    new CatalogImportVariantCandidateDto("Large", 600.001m)
+                })
+            }));
+
+        Assert.True(staged.IsSuccess);
+        Assert.Equal("client-import", staged.Value!.Session.FileName);
+        Assert.Equal("The price is larger than the supported maximum.", staged.Value.Rows[0].Error);
+        Assert.Equal("The price must have at most two decimal places.", staged.Value.Rows[1].Error);
+        Assert.Equal("The variant price in the 'Large' column must have at most two decimal places.",
+            staged.Value.Rows[2].Error);
+    }
+
+    [Fact]
+    public async Task StageImportRows_rejects_more_than_the_staged_row_cap()
+    {
+        // The 10,000-row cap is a request-level rejection on the JSON entry
+        // (the CSV path enforces it inside the parser): no session is staged.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var rows = new List<StageCatalogImportRowDto>(10_001);
+        for (var i = 0; i < 10_001; i++) rows.Add(JsonRow($"Item {i}", 100m));
+
+        var staged = await service.StageImportRowsAsync(
+            new StageCatalogImportRowsRequest(null, rows));
+
+        Assert.False(staged.IsSuccess);
+        Assert.Equal("catalog.import_too_large", staged.Failure!.Code);
+        Assert.Equal(0, await _db.ImportSessions.IgnoreQueryFilters().CountAsync());
+    }
 }

@@ -54,9 +54,12 @@ public sealed partial class SubscriptionService
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "Create a draft version before editing this plan.", 409);
-        if (request.MonthlyPrice < 0 || request.AnnualPrice < 0
-            || request.MonthlyPrice > _options.MaxSubscriptionPrice || request.AnnualPrice > _options.MaxSubscriptionPrice)
-            return Fail<PlanDto>("subscription.validation", "Prices must fit the supported non-negative currency range.");
+        if (ValidateMoney(request.MonthlyPrice, "Prices must fit the supported non-negative currency range.",
+                "Prices must have at most two decimal places.") is { } monthlyError)
+            return Fail<PlanDto>("subscription.validation", monthlyError);
+        if (ValidateMoney(request.AnnualPrice, "Prices must fit the supported non-negative currency range.",
+                "Prices must have at most two decimal places.") is { } annualError)
+            return Fail<PlanDto>("subscription.validation", annualError);
 
         plan.Name = request.Name.Trim(); plan.Description = CleanDescription(request.Description);
         plan.Category = request.Category.Trim(); plan.Visibility = request.Visibility;
@@ -321,8 +324,10 @@ public sealed partial class SubscriptionService
         if (string.IsNullOrWhiteSpace(code) || code.Trim().Length > 80) return "Plan code is required and limited to 80 characters.";
         if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 160) return "Plan name is required and limited to 160 characters.";
         if (string.IsNullOrWhiteSpace(category) || category.Trim().Length > 40) return "Plan category is required and limited to 40 characters.";
-        if (monthly < 0 || annual < 0 || monthly > _options.MaxSubscriptionPrice || annual > _options.MaxSubscriptionPrice)
-            return "Prices must fit the supported non-negative currency range.";
+        if (ValidateMoney(monthly, "Prices must fit the supported non-negative currency range.",
+                "Prices must have at most two decimal places.") is { } monthlyError) return monthlyError;
+        if (ValidateMoney(annual, "Prices must fit the supported non-negative currency range.",
+                "Prices must have at most two decimal places.") is { } annualError) return annualError;
         if (NormalizeCurrency(currency).Length != 3 || NormalizeCurrency(currency).Any(c => c is < 'A' or > 'Z')) return "Currency must be a three-letter code.";
         if (trialDays is < 0 or > 365 || graceDays is < 0 or > 90) return "Trial and grace periods are outside the supported range.";
         if (entitlements is null) return "Entitlements are required.";

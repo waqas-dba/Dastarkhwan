@@ -48,6 +48,28 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// the caller would see a 500 instead of a validation failure.
     /// </summary>
     internal const decimal MaxMoney = 9_999_999_999_999_999.99m;
+
+    /// <summary>
+    /// THE MONEY STANDARD (D-100): a money value is valid iff it lies in
+    /// [0, <see cref="MaxMoney"/>] AND carries at most two decimal places.
+    /// numeric(18,2) storage enforces the range loudly (22003) but the SCALE
+    /// silently — a value like 10.999 would be stored as 11.00 with no error,
+    /// so the stored price would differ from the one the merchant entered.
+    /// Every money entry point in the module routes through this one
+    /// validator; violations are rejected, never rounded or truncated.
+    /// Returns the error message, or null when the value is valid (or absent —
+    /// absence is the caller's own rule, not the money standard's).
+    /// </summary>
+    private static string? ValidateMoney(decimal? value, string fieldLabel)
+    {
+        if (value is null) return null;
+        if (value.Value < 0 || value.Value > MaxMoney)
+            return $"The {fieldLabel} must be between zero and the supported maximum.";
+        if (decimal.Round(value.Value, 2) != value.Value)
+            return $"The {fieldLabel} must have at most two decimal places.";
+        return null;
+    }
+
     private Guid? ActorId
     {
         get
@@ -669,7 +691,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (CleanText(description) is { Length: > 2000 }) return "The description must be at most 2000 characters.";
         if (CleanText(descriptionUrdu) is { Length: > 2000 }) return "The Urdu description must be at most 2000 characters.";
         if (!IsAbsoluteHttpUrl(imageUrl)) return "The product image must be an absolute http or https URL.";
-        if (basePrice is < 0 or > MaxMoney) return "The base price must be between zero and the supported maximum.";
+        if (ValidateMoney(basePrice, "base price") is { } moneyError) return moneyError;
         var normalized = NormalizeCurrency(currency);
         if (normalized.Length != 3 || normalized.Any(c => c is < 'A' or > 'Z'))
             return "The currency must be a three-letter currency code.";

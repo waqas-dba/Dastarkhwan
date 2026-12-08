@@ -9,7 +9,7 @@ namespace CoreKit.Access.Tests;
 public sealed class ClaimsAccessScopeContextTests
 {
     private static ClaimsAccessScopeContext Create(HttpContext? context)
-        => new(new HttpContextAccessor { HttpContext = context });
+        => new(new TestHttpContextAccessor { HttpContext = context });
 
     [Fact]
     public void Current_ReturnsNull_WhenHttpContextIsMissing()

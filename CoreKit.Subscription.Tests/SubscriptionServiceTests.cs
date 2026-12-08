@@ -1,9 +1,7 @@
-using System.Security.Claims;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -29,8 +27,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // (D-030) follow the tenant each test sets — exactly as DI wires ICurrentTenant in the host.
         _db = new SubscriptionDbContext(_testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
         _db.Database.EnsureCreated();
-        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
-        accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
+        var accessor = new TestHttpContextAccessor(_actor);
         // The harness actor is a fully privileged operator: since the service-layer guard
         // (D-030), an actor-driven call without a checker fails closed, so the harness passes
         // an allow-all checker. Denial behaviour is covered in SubscriptionIsolationAndGuardTests.

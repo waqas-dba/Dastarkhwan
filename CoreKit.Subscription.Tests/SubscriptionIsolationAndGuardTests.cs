@@ -1,9 +1,7 @@
-using System.Security.Claims;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -40,20 +38,15 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     // request-driven call; the guard keys on the actor, so tests pick it deliberately.
     private SubscriptionService Service(ISubscriptionPermissionChecker? checker, bool withActor = true)
     {
-        var accessor = new HttpContextAccessor();
-        if (withActor)
-        {
-            accessor.HttpContext = new DefaultHttpContext();
-            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
-        }
-        else
-        {
-            // HttpContextAccessor stores the context in a STATIC AsyncLocal shared by every
-            // accessor instance on the same async flow — a fresh accessor still reads back
-            // the context an earlier Service() call set in this test. An actorless service
-            // must therefore clear it explicitly, or it silently inherits the actor (D-092).
-            accessor.HttpContext = null;
-        }
+        // The harness fake carries the actor as instance state (the D-097 standard):
+        // withActor: false yields a genuinely actorless service — null context by
+        // construction. This helper previously built a fresh real HttpContextAccessor
+        // per call; the real accessor stores the context in a STATIC AsyncLocal
+        // shared by every instance on the same async flow, so the actorless branch
+        // had to clear it explicitly or the "actorless" service silently inherited
+        // the actor an earlier Service() call had set (D-092). Instance state
+        // removes the shared slot from the equation entirely.
+        var accessor = withActor ? new TestHttpContextAccessor(_actor) : new TestHttpContextAccessor();
         return new SubscriptionService(_db, _tenant, accessor, _time, permissions: checker);
     }
 

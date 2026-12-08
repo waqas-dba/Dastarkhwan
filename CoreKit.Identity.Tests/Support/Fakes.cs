@@ -1,4 +1,6 @@
+using System.Security.Claims;
 using CoreKit.Identity.Contracts;
+using Microsoft.AspNetCore.Http;
 
 /// <summary>Fixed clock so tests are deterministic.</summary>
 public sealed class FixedTimeProvider : TimeProvider
@@ -62,4 +64,35 @@ public sealed class StubHasher : IPasswordHasher
     }
 
     public PasswordCheckResult Verify(string passwordHash, string password) => _verifyResult;
+}
+
+/// <summary>
+/// Harness accessor carrying the test context as a plain instance property —
+/// deliberately NOT the real <see cref="HttpContextAccessor"/>. The real
+/// accessor is backed by a static AsyncLocal shared by every accessor
+/// instance on the async flow, so a fresh "empty" real accessor is empty
+/// only if nothing earlier on the flow set the shared slot — its reads are
+/// ambient-dependent. Instance state removes the shared slot entirely: the
+/// context this fake was given is the context every read through it returns.
+/// Production never hits the trap — DI supplies ONE accessor and the
+/// pipeline sets it once per request. This fake models exactly that
+/// contract. The parameterless construction models an actorless caller
+/// (null context) — the shape the platform-auth harness needs, since the
+/// service reads the accessor only on the revoke path. Adopted as the suite
+/// standard in D-097, in the same shape as the Store/Catalog fakes.
+/// </summary>
+public sealed class TestHttpContextAccessor : IHttpContextAccessor
+{
+    public TestHttpContextAccessor() { }
+
+    public TestHttpContextAccessor(Guid actorId)
+    {
+        HttpContext = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                new[] { new Claim("sub", actorId.ToString()) }, "test"))
+        };
+    }
+
+    public HttpContext? HttpContext { get; set; }
 }

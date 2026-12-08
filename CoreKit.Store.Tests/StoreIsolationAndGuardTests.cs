@@ -1,8 +1,6 @@
-using System.Security.Claims;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -38,12 +36,15 @@ public sealed class StoreIsolationAndGuardTests : IDisposable
 
     private StoreService Service(IStorePermissionChecker? checker, bool withActor = true)
     {
-        var accessor = new HttpContextAccessor();
-        if (withActor)
-        {
-            accessor.HttpContext = new DefaultHttpContext();
-            accessor.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"));
-        }
+        // The harness fake carries the actor as instance state (the D-097 standard):
+        // withActor: false yields a genuinely actorless service — null context by
+        // construction. This helper previously built a fresh real HttpContextAccessor
+        // per call and never cleared it on the actorless branch, so the "actorless"
+        // service read whatever context an earlier call on the same async flow had
+        // left in the real accessor's shared static AsyncLocal — the fail-closed
+        // guard pin below could silently run WITH an actor, nondeterministically
+        // (REL-01; the D-092 trap class). Instance state removes the shared slot.
+        var accessor = withActor ? new TestHttpContextAccessor(_actor) : new TestHttpContextAccessor();
         return new StoreService(_db, _tenant, accessor, _time, new FakeTenantIdLookup(_knownTenants), checker,
             null, new FakeStoreTenantStatusChecker());
     }

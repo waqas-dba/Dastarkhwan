@@ -1,8 +1,6 @@
-using System.Security.Claims;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -44,13 +42,9 @@ public sealed class StoreConcurrencyTests : IDisposable
 
     private StoreService Service()
     {
-        var accessor = new HttpContextAccessor
-        {
-            HttpContext = new DefaultHttpContext
-            {
-                User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", _actor.ToString()) }, "test"))
-            }
-        };
+        // Harness fake with instance-carried actor state (the D-097 standard) —
+        // never a fresh real HttpContextAccessor per construction.
+        var accessor = new TestHttpContextAccessor(_actor);
         return new StoreService(_db, _tenant, accessor, _time,
             new FakeTenantIdLookup(_knownTenants), new FakeStorePermissionChecker(allowAll: true),
             null, new FakeStoreTenantStatusChecker());

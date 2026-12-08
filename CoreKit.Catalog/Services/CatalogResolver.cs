@@ -87,9 +87,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// then display order (the MVP serves one menu publicly — the store's
     /// primary published menu). A branch read additionally requires the menu
     /// to be assigned to that branch (empty assignment = all branches). The
-    /// snapshot row is loaded by the menu's pointer — one query for the menu,
-    /// one for its snapshot; nothing is cached (a cached answer could keep
-    /// serving a menu the merchant just unpublished by re-publishing).
+    /// menu's snapshot row is loaded by its pointer — one query for the menu,
+    /// one batch query for all candidate snapshots (§4.4); nothing is cached
+    /// (a cached answer could keep serving a menu the merchant just unpublished
+    /// by re-publishing).
     /// </summary>
     private async Task<(CatalogMenu Menu, CatalogPublishedContent Content)?> LoadPublishedAsync(
         StorePublicIdentity store, StorePublicBranchIdentity? branch, CancellationToken ct)
@@ -99,11 +100,24 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
             .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .ToListAsync(ct);
+        if (menus.Count == 0) return null;
+
+        // Batch-load all snapshots in ONE query instead of N+1 (one per menu).
+        // §4.4: previously each menu triggered its own snapshot lookup; now all
+        // snapshots for the candidate menus are fetched together and resolved
+        // from an in-memory dictionary. Any menu whose snapshot is missing is
+        // skipped (fail-closed: same as before).
+        var snapshotIds = menus
+            .Select(m => m.PublishedSnapshotId!.Value)
+            .Distinct()
+            .ToArray();
+        var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => snapshotIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, ct);
+
         foreach (var menu in menus)
         {
-            var snapshot = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-                .FirstOrDefaultAsync(x => x.Id == menu.PublishedSnapshotId, ct);
-            if (snapshot is null) continue;
+            if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
             var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
             if (content is null) continue;
             if (branch is not null && content.BranchIds.Count > 0
@@ -209,19 +223,31 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             .ToListAsync(ct);
         CatalogPublishedContent? content = null;
         var anyUsableSnapshot = false;
-        foreach (var menu in menus)
+        if (menus.Count > 0)
         {
-            var snapshot = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-                .FirstOrDefaultAsync(x => x.Id == menu.PublishedSnapshotId, ct);
-            var parsed = snapshot is null ? null
-                : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
-            if (parsed is null) continue;
-            anyUsableSnapshot = true;
-            if (request.BranchId is { } branchId && parsed.BranchIds.Count > 0
-                && !parsed.BranchIds.Contains(branchId))
-                continue;
-            content = parsed;
-            break;
+            // Batch-load all snapshots in ONE query instead of N+1 (one per menu).
+            // Same batch-load discipline as LoadPublishedAsync.
+            var snapshotIds = menus
+                .Select(m => m.PublishedSnapshotId!.Value)
+                .Distinct()
+                .ToArray();
+            var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => snapshotIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, ct);
+
+            foreach (var menu in menus)
+            {
+                var snapshot = snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var s) ? s : null;
+                var parsed = snapshot is null ? null
+                    : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+                if (parsed is null) continue;
+                anyUsableSnapshot = true;
+                if (request.BranchId is { } branchId && parsed.BranchIds.Count > 0
+                    && !parsed.BranchIds.Contains(branchId))
+                    continue;
+                content = parsed;
+                break;
+            }
         }
         if (content is null)
             return CatalogOrderValidationResult.Invalid(

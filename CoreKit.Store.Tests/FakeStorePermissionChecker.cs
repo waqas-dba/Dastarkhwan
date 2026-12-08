@@ -1,5 +1,7 @@
+using System.Security.Claims;
 using CoreKit.Store.Contracts;
 using CoreKit.Tenant.Abstractions;
+using Microsoft.AspNetCore.Http;
 
 namespace CoreKit.Store.Tests;
 
@@ -107,4 +109,34 @@ public sealed class TestTime : TimeProvider
 {
     public DateTimeOffset Now { get; set; }
     public override DateTimeOffset GetUtcNow() => Now;
+}
+
+/// <summary>
+/// Harness accessor carrying the test actor's context as a plain instance
+/// property — deliberately NOT the real <see cref="HttpContextAccessor"/>.
+/// The real accessor stores the context in a STATIC AsyncLocal holder shared
+/// by every accessor instance on the async flow, and its setter CLEARS the
+/// previous holder's context: a service built before another Service() call
+/// then reads back a null context and silently loses its actor (the D-092
+/// lesson, first recorded in the Subscription harness). While the service
+/// guard treated a missing actor as "no guard applies" the loss was
+/// invisible; the B-02 fail-closed hardening (0ffae26) made it a
+/// store.forbidden on every later call through the stale service (D-093).
+/// Production never hits this — DI supplies ONE accessor and the pipeline
+/// sets it once per request. This fake models exactly that contract: the
+/// context it was given, stable for the life of the test instance, immune
+/// to interleavings between service constructions.
+/// </summary>
+public sealed class TestHttpContextAccessor : IHttpContextAccessor
+{
+    public TestHttpContextAccessor(Guid actorId)
+    {
+        HttpContext = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                new[] { new Claim("sub", actorId.ToString()) }, "test"))
+        };
+    }
+
+    public HttpContext? HttpContext { get; set; }
 }

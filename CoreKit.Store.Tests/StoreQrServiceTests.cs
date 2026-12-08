@@ -1,5 +1,4 @@
 using System.Data.Common;
-using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using CoreKit.Store.Contracts;
@@ -49,18 +48,12 @@ public sealed class StoreQrServiceTests : IDisposable
 
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
-    private IHttpContextAccessor Accessor()
-    {
-        var accessor = new HttpContextAccessor
-        {
-            HttpContext = new DefaultHttpContext
-            {
-                User = new ClaimsPrincipal(new ClaimsIdentity(
-                    new[] { new Claim("sub", _actor.ToString()) }, "test"))
-            }
-        };
-        return accessor;
-    }
+    private TestHttpContextAccessor? _accessor;
+
+    /// <summary>One accessor per test instance, shared by every Service() built
+    /// here — see TestHttpContextAccessor for why a fresh real accessor per
+    /// call silently loses the actor (D-093).</summary>
+    private IHttpContextAccessor Accessor() => _accessor ??= new TestHttpContextAccessor(_actor);
 
     private StoreService Service(IStorePermissionChecker? checker = null) => new(
         _db, _tenant, Accessor(), _time, new FakeTenantIdLookup(_knownTenants),

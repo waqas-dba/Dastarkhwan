@@ -69,6 +69,90 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     {
         var user = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null) return IdentityErrors.InvalidCredentials;
+        return await BeginEnrollmentCoreAsync(user, ct);
+    }
+
+    /// <summary>
+    /// Issues a single-use enrollment token for a platform member, on the house
+    /// stored-token standard (D-102): a random raw token is generated, only its
+    /// SHA-256 hash is stored (OpaqueToken), with an options-driven expiry, and
+    /// the raw value is returned exactly once. Gated exactly like
+    /// <see cref="ResetMfaAsync"/>: a different, authorized platform
+    /// administrator issues for a platform member. Issuing overwrites any
+    /// outstanding token — one live token per user.
+    /// </summary>
+    public async Task<IdentityResult<string>> IssueEnrollmentTokenAsync(Guid targetUserId, CancellationToken ct = default)
+    {
+        if (!_currentUser.IsAuthenticated || _currentUser.UserId is not { } actorId || actorId == targetUserId ||
+            !await _adminAuthorizer.IsAllowedAsync(CoreKit.Identity.Contracts.IdentityAdminOperation.UpdateUsers, ct))
+            return IdentityErrors.Forbidden("A different platform administrator with user-update permission must issue the enrollment token.");
+        if (!await _members.IsPlatformMemberAsync(targetUserId, ct))
+            return IdentityErrors.NotFound("Platform member");
+        var user = await _users.FindForUpdateAsync(targetUserId, ct);
+        if (user is null) return IdentityErrors.NotFound("User");
+
+        var rawToken = OpaqueToken.Generate(32);
+        user.EnrollmentToken = OpaqueToken.Hash(rawToken);
+        user.EnrollmentTokenExpiresAt = _time.GetUtcNow().UtcDateTime.AddHours(_totpOptions.EnrollmentTokenHours);
+        await _db.SaveChangesAsync(ct);
+        _logger.LogWarning("Platform MFA enrollment token issued: actor={ActorUserId} target={TargetUserId}", actorId, targetUserId);
+        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentInitiated, targetUserId, null, ct);
+        return CoreKit.Identity.Common.IdentityResult.Success(rawToken);
+    }
+
+    public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentWithTokenAsync(PlatformAuthRequest request, string enrollmentToken, CancellationToken ct = default)
+    {
+        // The lookup is normalized (mixed-case addresses must work) and EVERY failure
+        // below answers the same generic error, so neither account existence, token
+        // validity, password correctness nor platform membership is revealed.
+        var normalizedEmail = (request.Email ?? string.Empty).Trim().ToUpperInvariant();
+        var candidate = await _db.Users.FirstOrDefaultAsync(u => u.NormalizedEmail == normalizedEmail, ct);
+        if (candidate?.EnrollmentToken is not { } storedHash)
+            return IdentityErrors.InvalidCredentials;
+
+        // An expired token — or a stored token with no expiry, which the standard
+        // never issues — is cleared and recorded, then answered generically.
+        var now = _time.GetUtcNow().UtcDateTime;
+        if (candidate.EnrollmentTokenExpiresAt is not { } expiresAt || expiresAt <= now)
+        {
+            await _db.Users.Where(x => x.Id == candidate.Id && x.EnrollmentToken == storedHash)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(x => x.EnrollmentToken, (string?)null)
+                    .SetProperty(x => x.EnrollmentTokenExpiresAt, (DateTime?)null), ct);
+            await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenExpired, candidate.Id, null, ct);
+            return IdentityErrors.InvalidCredentials;
+        }
+
+        if (!TokenMatches(storedHash, OpaqueToken.Hash(enrollmentToken ?? string.Empty)))
+            return IdentityErrors.InvalidCredentials;
+
+        // Consume atomically, single-use: the conditional update only lands while the
+        // row still carries the exact hash that was just validated, so a racing second
+        // use (or a re-issuance in between) loses and answers generically — the same
+        // expected-state discipline as TryConsumeStoredCodeAsync.
+        var consumed = await _db.Users
+            .Where(x => x.Id == candidate.Id && x.EnrollmentToken == storedHash)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.EnrollmentToken, (string?)null)
+                .SetProperty(x => x.EnrollmentTokenExpiresAt, (DateTime?)null), ct);
+        if (consumed != 1)
+            return IdentityErrors.InvalidCredentials;
+
+        // The token alone is never sufficient: the member completes the SAME
+        // authentication as the password path (password + captcha + platform
+        // membership + active account) before enrollment begins.
+        var user = await AuthenticateAndRevokeAsync(request, ct);
+        if (user is null) return IdentityErrors.InvalidCredentials;
+        return await BeginEnrollmentCoreAsync(user, ct);
+    }
+
+    /// <summary>
+    /// The enrollment-begin body shared by the password path and the token path:
+    /// a fresh protected secret is staged (MFA stays disabled until confirmation)
+    /// and any outstanding enrollment token is cleared.
+    /// </summary>
+    private async Task<IdentityResult<PlatformAuthResponse>> BeginEnrollmentCoreAsync(Entities.User user, CancellationToken ct)
+    {
         if (user.PlatformTotpEnabled) return IdentityErrors.Conflict("Platform MFA is already enabled. Contact another platform owner to reset it.");
         var secret = _totp.CreateSecret();
         user.PlatformTotpSecret = _totp.ProtectSecret(secret);
@@ -77,33 +161,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         user.PlatformTotpFailedCount = 0;
         user.PlatformTotpLockoutEnd = null;
         user.EnrollmentToken = null; // consume any existing token
-        await _db.SaveChangesAsync(ct);
-        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentStarted, user.Id, null, ct);
-        var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
-        var issuer = Uri.EscapeDataString("Dastarkhwan");
-        return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(null, null,
-            $"otpauth://totp/{label}?secret={secret}&issuer={issuer}&digits=6&period=30"));
-    }
-
-    public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentWithTokenAsync(PlatformAuthRequest request, string enrollmentToken, CancellationToken ct = default)
-    {
-        // Validate the enrollment token matches the user's token and is single-use.
-        // The lookup is normalized (mixed-case addresses must work) and every failure answers
-        // the same generic error, so neither account existence nor token validity is revealed.
-        var normalizedEmail = (request.Email ?? string.Empty).Trim().ToUpperInvariant();
-        var user = await _db.Users.FirstOrDefaultAsync(u => u.NormalizedEmail == normalizedEmail, ct);
-        if (user is null || !TokenMatches(user.EnrollmentToken, enrollmentToken))
-            return IdentityErrors.InvalidCredentials;
-        // Consume the token immediately — single-use only.
-        user.EnrollmentToken = null;
-        // Proceed with MFA enrollment now that the token is validated.
-        if (user.PlatformTotpEnabled) return IdentityErrors.Conflict("Platform MFA is already enabled.");
-        var secret = _totp.CreateSecret();
-        user.PlatformTotpSecret = _totp.ProtectSecret(secret);
-        user.PlatformTotpEnabled = false;
-        user.PlatformTotpLastUsedStep = null;
-        user.PlatformTotpFailedCount = 0;
-        user.PlatformTotpLockoutEnd = null;
+        user.EnrollmentTokenExpiresAt = null;
         await _db.SaveChangesAsync(ct);
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentStarted, user.Id, null, ct);
         var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
@@ -129,15 +187,20 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             !await _adminAuthorizer.IsAllowedAsync(CoreKit.Identity.Contracts.IdentityAdminOperation.UpdateUsers, ct))
             return IdentityErrors.Forbidden("A platform administrator with user-update permission must perform the revocation.");
 
-        var candidate = await _db.Users
-            .Where(x => x.EnrollmentToken != null)
-            .Select(x => new { x.Id, x.Email, x.EnrollmentToken })
-            .ToListAsync(ct);
-        var found = candidate.FirstOrDefault(x => TokenMatches(x.EnrollmentToken, enrollmentToken));
+        // Stored tokens are hashes (D-102), so revocation looks up by the hash of
+        // the supplied raw token — the same by-hash discipline as email
+        // verification — instead of comparing against stored values directly.
+        var suppliedHash = OpaqueToken.Hash(enrollmentToken ?? string.Empty);
+        var found = await _db.Users
+            .Where(x => x.EnrollmentToken == suppliedHash)
+            .Select(x => new { x.Id, x.Email })
+            .FirstOrDefaultAsync(ct);
         if (found is null)
             return IdentityErrors.NotFound("Enrollment token");
         await _db.Users.Where(x => x.Id == found.Id)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.EnrollmentToken, (string?)null), ct);
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.EnrollmentToken, (string?)null)
+                .SetProperty(x => x.EnrollmentTokenExpiresAt, (DateTime?)null), ct);
         _logger.LogWarning("Platform MFA enrollment token revoked: actor={ActorUserId} target={TargetUserId}", actorId, found.Id);
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenRevoked, found.Id, found.Email, ct);
         return CoreKit.Identity.Common.IdentityResult.Success();

@@ -21,4 +21,12 @@ public sealed class PlatformTotpOptions
 
     /// <summary>How long a platform MFA lockout lasts, in minutes. Mirrors the password lockout default.</summary>
     public int LockoutMinutes { get; set; } = 15;
+
+    /// <summary>
+    /// How long an admin-issued MFA enrollment token stays valid, in hours.
+    /// Mirrors the email verification token lifetime default (24h): long enough
+    /// for the member to complete enrollment, short enough that a leaked token
+    /// is not a standing credential.
+    /// </summary>
+    public int EnrollmentTokenHours { get; set; } = 24;
 }

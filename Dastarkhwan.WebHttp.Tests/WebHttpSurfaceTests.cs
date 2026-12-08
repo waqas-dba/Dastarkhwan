@@ -160,6 +160,24 @@ public sealed class WebHttpSurfaceTests
         Assert.Equal(HttpStatusCode.OK, status);
     }
 
+    // SEC-04 (D-102): the enrollment-token routes answer on the platform
+    // surface. setup-with-token reaches the service and fails with the ONE
+    // generic credential error — an unknown account with a bogus token
+    // reveals nothing about either — and the admin issuance route exists
+    // behind authorization (anonymous is refused, not 404).
+    [Fact]
+    public async Task Enrollment_token_routes_answer_on_the_platform_surface()
+    {
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/auth/mfa/setup-with-token", null,
+            new { auth = new { email = "nobody@example.com", password = "Whatever123!" }, enrollmentToken = "bogus-token" });
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        using (var doc = JsonDocument.Parse(body))
+            Assert.Equal("auth.invalid_credentials", doc.RootElement.GetProperty("errorCode").GetString());
+
+        using var response = await Client.PostAsync($"/platform/users/{Guid.NewGuid()}/mfa/enrollment-token", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
     // Coverage item 6 (guard case): the platform plane refuses anonymous calls
     // on the platform host — host gating passes (localhost), authorization does not.
     [Fact]

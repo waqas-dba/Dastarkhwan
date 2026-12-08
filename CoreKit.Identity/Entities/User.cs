@@ -74,12 +74,21 @@ public sealed class User
     public int PlatformTotpFailedCount { get; set; }
 
     /// <summary>
-    /// Single-use enrollment token for MFA enrollment (admin-issued or
-    /// platform-session-initiated). Required at enrollment; the password alone
-    /// is insufficient. Null when not actively enrolling. One-time use only:
-    /// consumed after successful enrollment or revoked after expiry.
+    /// Single-use enrollment token for MFA enrollment (admin-issued). Only the
+    /// token's SHA-256 hash is stored (the house stored-token standard, D-102):
+    /// the raw token is shown once at issuance and never persisted. Null when
+    /// not actively enrolling. One-time use only: consumed atomically when
+    /// enrollment begins, or cleared on revocation or expiry.
     /// </summary>
     public string? EnrollmentToken { get; set; }
+
+    /// <summary>
+    /// When the stored enrollment-token hash stops being accepted. Set at
+    /// issuance (now + PlatformTotpOptions.EnrollmentTokenHours) and cleared
+    /// together with <see cref="EnrollmentToken"/> in every path. Null whenever
+    /// no token is outstanding; a stored token with no expiry is never accepted.
+    /// </summary>
+    public DateTime? EnrollmentTokenExpiresAt { get; set; }
 
     /// <summary>Platform TOTP lockout end time. When set and in the future, platform MFA verification is refused.</summary>
     public DateTime? PlatformTotpLockoutEnd { get; set; }

@@ -36,6 +36,8 @@ public static class IdentityEndpointExtensions
         var limited = auth.MapGroup("").RequireRateLimiting("platform.auth").AllowAnonymous();
         limited.MapPost("/mfa/setup", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
             (await service.BeginMfaEnrollmentAsync(request, ct)).ToHttpResult());
+        limited.MapPost("/mfa/setup-with-token", async (PlatformMfaSetupWithTokenRequest request, IPlatformAuthService service, CancellationToken ct) =>
+            (await service.BeginMfaEnrollmentWithTokenAsync(request.Auth, request.EnrollmentToken, ct)).ToHttpResult());
         limited.MapPost("/mfa/confirm", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
             (await service.ConfirmMfaEnrollmentAsync(request, ct)).ToHttpResult());
         limited.MapPost("/login", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
@@ -151,6 +153,11 @@ public static class IdentityEndpointExtensions
 
         users.MapPost("/{id:guid}/mfa/reset", async (Guid id, IPlatformAuthService s, CancellationToken ct) =>
                 (await s.ResetMfaAsync(id, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
+            .RequireIdentityAdminOperation(IdentityAdminOperation.UpdateUsers);
+
+        users.MapPost("/{id:guid}/mfa/enrollment-token", async (Guid id, IPlatformAuthService s, CancellationToken ct) =>
+                (await s.IssueEnrollmentTokenAsync(id, ct)).ToHttpResult())
             .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
             .RequireIdentityAdminOperation(IdentityAdminOperation.UpdateUsers);
     }

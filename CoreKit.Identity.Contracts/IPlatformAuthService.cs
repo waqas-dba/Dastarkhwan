@@ -14,6 +14,13 @@ public interface IPlatformAuthService
     Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentWithTokenAsync(PlatformAuthRequest request, string enrollmentToken, CancellationToken ct = default);
 
     /// <summary>
+    /// Issue a single-use enrollment token for a platform member (admin action,
+    /// gated exactly like an MFA reset). Only the token's hash is stored; the
+    /// raw token is returned here, once, and shown to the member out of band.
+    /// </summary>
+    Task<IdentityResult<string>> IssueEnrollmentTokenAsync(Guid targetUserId, CancellationToken ct = default);
+
+    /// <summary>
     /// Revoke a pending enrollment token (admin action or expiry).
     /// </summary>
     Task<CoreKit.Identity.Common.IdentityResult> RevokeEnrollmentTokenAsync(string enrollmentToken, CancellationToken ct = default);

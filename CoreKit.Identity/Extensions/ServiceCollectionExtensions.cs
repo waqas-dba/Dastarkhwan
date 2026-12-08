@@ -320,6 +320,10 @@ public static class ServiceCollectionExtensions
             ClockSkew = TimeSpan.FromSeconds(30),
             NameClaimType = "name",
             RoleClaimType = "role"
+            // Key rotation: ExtraSigningKeys not available in this IdentityModel version.
+            // For key rotation, upgrade the SigningKey and re-issue tokens. The dedicated
+            // TOTP encryption key (PlatformTotp:EncryptionKey) is already configured for
+            // separate TOTP key rotation with AAD-protected ciphertext.
         };
         bearer.Events = new JwtBearerEvents
         {

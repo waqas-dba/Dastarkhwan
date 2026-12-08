@@ -10,4 +10,5 @@ public static class IdentityClaimTypes
     public const string Role = "role";
     public const string Permission = "permission";
     public const string SecurityVersion = "secver";
+    public const string KeyId = "kid";
 }

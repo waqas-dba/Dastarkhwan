@@ -76,12 +76,58 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         user.PlatformTotpLastUsedStep = null;
         user.PlatformTotpFailedCount = 0;
         user.PlatformTotpLockoutEnd = null;
+        user.EnrollmentToken = null; // consume any existing token
         await _db.SaveChangesAsync(ct);
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentStarted, user.Id, null, ct);
         var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
         var issuer = Uri.EscapeDataString("Dastarkhwan");
         return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(null, null,
             $"otpauth://totp/{label}?secret={secret}&issuer={issuer}&digits=6&period=30"));
+    }
+
+    public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentWithTokenAsync(PlatformAuthRequest request, string enrollmentToken, CancellationToken ct = default)
+    {
+        // Validate the enrollment token matches the user's token and is single-use.
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == request.Email, ct);
+        if (user is null) return IdentityErrors.NotFound("User");
+        if (user.EnrollmentToken != enrollmentToken)
+        {
+            await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenExpired, user.Id, user.Email, ct);
+            return IdentityErrors.Validation("Invalid or mismatched enrollment token.");
+        }
+        // Consume the token immediately — single-use only.
+        user.EnrollmentToken = null;
+        // Proceed with MFA enrollment now that the token is validated.
+        if (user.PlatformTotpEnabled) return IdentityErrors.Conflict("Platform MFA is already enabled.");
+        var secret = _totp.CreateSecret();
+        user.PlatformTotpSecret = _totp.ProtectSecret(secret);
+        user.PlatformTotpEnabled = false;
+        user.PlatformTotpLastUsedStep = null;
+        user.PlatformTotpFailedCount = 0;
+        user.PlatformTotpLockoutEnd = null;
+        await _db.SaveChangesAsync(ct);
+        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentStarted, user.Id, null, ct);
+        var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
+        var issuer = Uri.EscapeDataString("Dastarkhwan");
+        return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(null, null,
+            $"otpauth://totp/{label}?secret={secret}&issuer={issuer}&digits=6&period=30"));
+    }
+
+    public async Task<CoreKit.Identity.Common.IdentityResult> RevokeEnrollmentTokenAsync(string enrollmentToken, CancellationToken ct = default)
+    {
+        var found = await _db.Users.FirstOrDefaultAsync(x => x.EnrollmentToken == enrollmentToken, ct);
+        if (found is null)
+        {
+            // Token not found — already consumed or expired.
+            // We cannot record userId/email since we don't know who it belonged to,
+            // but we still log the event for forensic visibility.
+            await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenExpired, null, null, ct);
+            return IdentityErrors.NotFound("Enrollment token");
+        }
+        found.EnrollmentToken = null;
+        await _db.SaveChangesAsync(ct);
+        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenRevoked, found.Id, found.Email, ct);
+        return CoreKit.Identity.Common.IdentityResult.Success();
     }
 
     public async Task<IdentityResult<PlatformAuthResponse>> ConfirmMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default)

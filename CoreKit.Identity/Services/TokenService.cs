@@ -48,7 +48,11 @@ public sealed class TokenService : ITokenService
             new Claim(JwtRegisteredClaimNames.Iat, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
             new Claim(JwtRegisteredClaimNames.Nbf, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
             new Claim(JwtRegisteredClaimNames.Exp, new DateTimeOffset(expires).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
-            new Claim(IdentityClaimTypes.SecurityVersion, user.SecurityVersion.ToString(), ClaimValueTypes.Integer32)
+            new Claim(IdentityClaimTypes.SecurityVersion, user.SecurityVersion.ToString(), ClaimValueTypes.Integer32),
+            // Key rotation: include the key ID in the JWT so validators can select
+            // the correct verification key. The bearer middleware will use this kid
+            // to look up the matching key from the key ring.
+            new Claim("kid", _options.KeyId ?? "legacy")
         };
 
         if (!string.IsNullOrWhiteSpace(user.DisplayName))

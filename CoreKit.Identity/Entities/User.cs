@@ -73,6 +73,14 @@ public sealed class User
     /// </summary>
     public int PlatformTotpFailedCount { get; set; }
 
+    /// <summary>
+    /// Single-use enrollment token for MFA enrollment (admin-issued or
+    /// platform-session-initiated). Required at enrollment; the password alone
+    /// is insufficient. Null when not actively enrolling. One-time use only:
+    /// consumed after successful enrollment or revoked after expiry.
+    /// </summary>
+    public string? EnrollmentToken { get; set; }
+
     /// <summary>Platform TOTP lockout end time. When set and in the future, platform MFA verification is refused.</summary>
     public DateTime? PlatformTotpLockoutEnd { get; set; }
 

@@ -46,4 +46,13 @@ public static class IdentityAuditEventTypes
 
     /// <summary>A platform access token was revoked (logout).</summary>
     public const string PlatformTokenRevoked = "identity.platform_token_revoked";
+
+    /// <summary>MFA enrollment was initiated with an enrollment token.</summary>
+    public const string EnrollmentInitiated = "identity.platform_mfa_enrollment_initiated";
+
+    /// <summary>MFA enrollment token expired before use.</summary>
+    public const string EnrollmentTokenExpired = "identity.platform_mfa_enrollment_token_expired";
+
+    /// <summary>MFA enrollment token was revoked by an administrator.</summary>
+    public const string EnrollmentTokenRevoked = "identity.platform_mfa_enrollment_token_revoked";
 }

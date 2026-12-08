@@ -272,6 +272,10 @@ namespace CoreKit.Identity.Migrations
                     b.Property<DateTime?>("PlatformTotpLockoutEnd")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("EnrollmentToken")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
                     b.Property<string>("PlatformTotpSecret")
                         .HasMaxLength(512)
                         .HasColumnType("character varying(512)");

@@ -542,7 +542,7 @@ public sealed partial class StoreService : IStoreService
         if (clean is null) return true;
         return clean.Length <= 500
             && Uri.TryCreate(clean, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+            && (uri.Scheme == Uri.UriSchemeHttps);
     }
 
     /// <summary>

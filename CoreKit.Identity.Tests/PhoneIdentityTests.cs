@@ -68,12 +68,12 @@ public sealed class PhoneIdentityTests : IDisposable
     {
         // The owner's number, typed in its local spelling: normalization makes
         // it the same phone, so the duplicate is caught — but by default the
-        // caller is NOT told (D-054): the answer is the same silent success a
-        // duplicate e-mail gets, so the response reveals nothing about whether
-        // the number is registered.
+        // caller is NOT told (D-054): the answer is a generic validation failure
+        // (never silent success, which would let an attacker squat a victim's
+        // mobile), and no account is created.
         var result = await _registration.RegisterAsync(Signup("second@example.com", "03001000001"));
 
-        ResultAssert.Ok(result);
+        ResultAssert.Fails(result, IdentityErrorKind.Validation, "validation.failed");
 
         using var db = _env.NewContext();
         Assert.False(await db.Users.AnyAsync(

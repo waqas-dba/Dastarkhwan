@@ -71,11 +71,18 @@ public sealed class RegistrationService : IRegistrationService
 
         if (await _users.MobileExistsAsync(normalizedMobile, ct: ct))
         {
-            _logger.LogInformation("Registration refused: mobile already in use.");
+            // A different account already holds this mobile (a login identifier). Never
+            // silently succeed: the caller would think they registered while no account
+            // and no verification email were created, letting an attacker squat a
+            // victim's mobile. Return a generic failure by default that does not reveal
+            // whether the mobile is registered (no enumeration oracle); only the explicit
+            // RevealMobileConflict opt-in returns a distinct Conflict answer.
+            _logger.LogInformation("Registration refused: mobile already in use by a different account.");
             return _options.RevealMobileConflict
                 ? IdentityErrors.Conflict(
                     "This mobile number is already registered. Sign in, or reset your password if you have forgotten it.")
-                : Common.IdentityResult.Success();
+                : IdentityErrors.Validation(
+                    "Registration could not be completed at this time. Please try again later or contact support.");
         }
 
         var user = new User

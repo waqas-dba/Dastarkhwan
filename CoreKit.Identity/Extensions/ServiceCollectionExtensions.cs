@@ -193,6 +193,7 @@ public static class ServiceCollectionExtensions
         services.TryAddScoped<ILoginRiskGate, LoginRiskGate>();
         services.AddHttpContextAccessor();
         services.AddMemoryCache();
+        services.AddSingleton<PlatformTokenRevocation>();
 
         // Offloads email sends (password reset, resend verification) so response time does not reveal
         // whether an account exists. Best-effort and in-process; use the identity outbox for durable delivery.
@@ -363,6 +364,23 @@ public static class ServiceCollectionExtensions
                 }
                 if (cached.SecurityVersion != tokenSecVer)
                     context.Fail("Token SecurityVersion does not match current user SecurityVersion.");
+
+                // Platform token revocation (A-3): a logged-out platform token's JTI is
+                // blocklisted for the remainder of its lifetime. Regular access tokens
+                // rely on refresh-token rotation + secver instead.
+                if (audience == jwt.PlatformAudience)
+                {
+                    var jtiClaim = context.Principal?.FindFirst(JwtRegisteredClaimNames.Jti);
+                    if (jtiClaim is not null)
+                    {
+                        var revocation = context.HttpContext.RequestServices.GetRequiredService<PlatformTokenRevocation>();
+                        if (revocation.IsRevoked(jtiClaim.Value))
+                        {
+                            context.Fail("Platform token has been revoked.");
+                            return;
+                        }
+                    }
+                }
             }
         };
     }

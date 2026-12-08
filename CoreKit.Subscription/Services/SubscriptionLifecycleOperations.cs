@@ -31,6 +31,18 @@ public sealed partial class SubscriptionService
         var expiredPayments = await _db.Payments.IgnoreQueryFilters().Where(x =>
                 x.Status == ManualPaymentStatus.PendingReview && x.SubmittedAtUtc <= expiryCutoff)
             .OrderBy(x => x.SubmittedAtUtc).Take(limit).ToListAsync(ct);
+        // SLA warning: pending-review payments that will expire within the warning
+        // window, so operators can review them before the tenant's payment silently
+        // expires and the invoice lapses (B-3). Deduplicated by audit entry so the
+        // warning is written once per payment, not every sweep.
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var warningCutoff = now.AddDays(-(Math.Max(1, _options.PendingPaymentExpiryDays)
+            + Math.Max(0, _options.PendingPaymentSlaWarningDays)));
+        var slaWarningPayments = await _db.Payments.IgnoreQueryFilters().Where(x =>
+                x.Status == ManualPaymentStatus.PendingReview
+                && x.SubmittedAtUtc > warningCutoff
+                && x.SubmittedAtUtc <= expiryCutoff)
+            .OrderBy(x => x.SubmittedAtUtc).Take(limit).ToListAsync(ct);
         // Grace-ending alert candidates (D-043): PastDue rows whose grace window closes
         // inside the reminder lead window. Disjoint from `due` above — those rows'
         // windows have already closed. The candidates are re-derived every sweep; the
@@ -41,7 +53,8 @@ public sealed partial class SubscriptionService
                 x.Status == SubscriptionStatus.PastDue && x.GraceEndsAtUtc != null
                 && x.GraceEndsAtUtc > now && x.GraceEndsAtUtc <= reminderCutoff)
             .OrderBy(x => x.GraceEndsAtUtc).Take(limit).ToListAsync(ct);
-        if (due.Count == 0 && overdueInvoices.Count == 0 && expiredPayments.Count == 0 && graceEnding.Count == 0) return 0;
+        if (due.Count == 0 && overdueInvoices.Count == 0 && expiredPayments.Count == 0
+            && graceEnding.Count == 0 && slaWarningPayments.Count == 0) return 0;
 
         var pendingAlerts = new List<PendingAlert>();
         // Transition log lines are DEFERRED until after each transaction commits
@@ -64,6 +77,22 @@ public sealed partial class SubscriptionService
                     payment.Status = ManualPaymentStatus.Expired; payment.ConcurrencyStamp = Guid.NewGuid();
                     await AddAuditAsync(payment.TenantId, "payment.expired", "payment", payment.Id,
                         "Pending payment was not verified within the review window.", ct);
+                }
+                // SLA warning: payments pending review that will expire within the
+                // warning window — write one audit entry per payment so operators can
+                // review before the tenant's payment silently expires (B-3).
+                foreach (var payment in slaWarningPayments)
+                {
+                    var alreadyWarned = await _db.AuditLogs.IgnoreQueryFilters().AnyAsync(x =>
+                        x.Operation == "payment.sla_warning" && x.EntityType == "payment"
+                        && x.EntityId == payment.Id.ToString("N"), ct);
+                    if (!alreadyWarned)
+                    {
+                        var daysPending = (int)(now - payment.SubmittedAtUtc).TotalDays;
+                        var daysUntilExpiry = Math.Max(0, Math.Max(1, _options.PendingPaymentExpiryDays) - daysPending);
+                        await AddAuditAsync(payment.TenantId, "payment.sla_warning", "payment", payment.Id,
+                            $"Pending review for {daysPending} day(s); expires in {daysUntilExpiry} day(s) unless verified.", ct);
+                    }
                 }
                 foreach (var invoice in overdueInvoices) invoice.Status = InvoiceStatus.Overdue;
                 await _db.SaveChangesAsync(ct);
@@ -228,6 +257,14 @@ public sealed partial class SubscriptionService
                 _db.ChangeTracker.Clear();
                 _logger?.LogWarning(ex,
                     "Lifecycle sweep skipped subscription {SubscriptionId} of tenant {TenantId} due to a concurrent update; other rows in the batch continue.",
+                    candidate.Id, candidate.TenantId);
+            }
+            catch (DbUpdateException ex)
+            {
+                await rowTx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                _logger?.LogWarning(ex,
+                    "Lifecycle sweep skipped subscription {SubscriptionId} of tenant {TenantId} due to a database error; other rows in the batch continue. Investigate the poison row.",
                     candidate.Id, candidate.TenantId);
             }
         }

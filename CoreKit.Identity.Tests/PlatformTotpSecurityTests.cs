@@ -1,8 +1,12 @@
 using System.Buffers.Binary;
 using System.Reflection;
 using System.Security.Cryptography;
+using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Repositories;
+using CoreKit.Identity.Services;
 using CoreKit.Identity.Tests.Support;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Identity.Tests;
@@ -189,7 +193,9 @@ public sealed class PlatformTotpSecurityTests : IDisposable
             Options.Create(new JwtOptions { SigningKey = TestJwtKey }),
             Options.Create(new PlatformTotpOptions()),
             _env.Time, new FakeIdentityAdminAuthorizer(), new FakeCurrentUserService(),
-            nullLogger, null
+            nullLogger, new StubAuditRecorder(),
+            new PlatformTokenRevocation(new MemoryCache(new MemoryCacheOptions())),
+            new HttpContextAccessor(), null
         ]);
         _ = loggerType;
         return (IPlatformAuthService)service;
@@ -211,6 +217,13 @@ public sealed class PlatformTotpSecurityTests : IDisposable
     {
         using var db = _env.NewContext();
         return await db.Users.AsNoTracking().SingleAsync(u => u.Id == _env.StaffUserId);
+    }
+
+    /// <summary>No-op audit recorder for direct construction in tests.</summary>
+    private sealed class StubAuditRecorder : IIdentityAuditRecorder
+    {
+        public Task RecordAsync(string eventType, Guid? userId, string? attemptedIdentifier, CancellationToken ct = default)
+            => Task.CompletedTask;
     }
 
     private static object Invoke(object target, string method, params object[] args)

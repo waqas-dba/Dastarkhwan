@@ -76,11 +76,21 @@ public sealed partial class SubscriptionService
         if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
                 && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, ct))
             return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
+// Normalize the payment date to UTC without assuming server-local time for
+        // unspecified kinds (treat as UTC), and reject implausible dates.
+        var paidAt = request.PaidAtUtc.Kind == DateTimeKind.Utc
+            ? request.PaidAtUtc
+            : request.PaidAtUtc.Kind == DateTimeKind.Local
+                ? request.PaidAtUtc.ToUniversalTime()
+                : DateTime.SpecifyKind(request.PaidAtUtc, DateTimeKind.Utc);
+        var now = UtcNow;
+        if (paidAt > now.AddDays(1) || paidAt < now.AddYears(-1))
+            return Fail<ManualPaymentDto>("subscription.payment_date_invalid", "The payment date must be within the last year and no more than one day in the future.", 400);
         var payment = new ManualPayment
         {
             Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id, IdempotencyKey = key!,
             Amount = request.Amount, Currency = invoice.Currency, Method = canonicalMethod, Reference = reference!,
-            PaidAtUtc = request.PaidAtUtc.Kind == DateTimeKind.Utc ? request.PaidAtUtc : request.PaidAtUtc.ToUniversalTime(),
+            PaidAtUtc = paidAt,
             Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
             Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
             SubmittedAtUtc = UtcNow, SubmittedBy = ActorId

@@ -38,4 +38,12 @@ public static class IdentityAuditEventTypes
     /// its whole token family was revoked — the theft signal of the auth system.
     /// </summary>
     public const string RefreshTokenReuseDetected = "identity.refresh_token_reuse_detected";
+
+    public const string PlatformMfaEnrollmentStarted = "identity.platform_mfa_enrollment_started";
+    public const string PlatformMfaEnrollmentConfirmed = "identity.platform_mfa_enrollment_confirmed";
+    public const string PlatformMfaReset = "identity.platform_mfa_reset";
+    public const string PlatformMfaLockoutTriggered = "identity.platform_mfa_lockout_triggered";
+
+    /// <summary>A platform access token was revoked (logout).</summary>
+    public const string PlatformTokenRevoked = "identity.platform_token_revoked";
 }

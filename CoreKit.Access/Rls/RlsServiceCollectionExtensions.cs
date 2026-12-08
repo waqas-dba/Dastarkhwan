@@ -22,7 +22,7 @@ public sealed class RlsOptions
     /// when true outside Development, startup fails if <see cref="Enabled"/> is false.
     /// Leave false until the RLS activation checklist is executed.
     /// </summary>
-    public bool RequireInProduction { get; set; }
+    public bool RequireInProduction { get; set; } = true;
 
     /// <summary>
     /// Platform permission checked when confirming the platform_admin JWT claim against the database.

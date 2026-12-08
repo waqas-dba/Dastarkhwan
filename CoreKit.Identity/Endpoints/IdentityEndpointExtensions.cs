@@ -40,6 +40,9 @@ public static class IdentityEndpointExtensions
             (await service.ConfirmMfaEnrollmentAsync(request, ct)).ToHttpResult());
         limited.MapPost("/login", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
             (await service.LoginAsync(request, ct)).ToHttpResult());
+        limited.MapPost("/logout", async (IPlatformAuthService service, CancellationToken ct) =>
+            (await service.RevokePlatformTokenAsync(ct)).ToHttpResult())
+            .RequireAuthorization();
         return app;
     }
 

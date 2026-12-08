@@ -7,6 +7,7 @@ using CoreKit.Identity.Security;
 using CoreKit.Identity.Settings;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using System.Collections.Generic;
@@ -115,7 +116,8 @@ internal sealed class TestEnv : IDisposable
             UserRepository, Db, Authorizer, AdministratorGuard, Hasher, CurrentUser, Time, UserDeletionGuard, EventPublisher);
 
         var emailOptions = Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = false });
-        AuditRecorder = new IdentityAuditRecorder(Db, Time, NullLogger<IdentityAuditRecorder>.Instance);
+        AuditRecorder = new IdentityAuditRecorder(new TestScopeFactory(Db), Time,
+            NullLogger<IdentityAuditRecorder>.Instance);
         AuthService = new AuthService(
             UserRepository, RefreshTokenRepository, Hasher,
             new FakeTokenService(), new FakeSessionIssuer(),
@@ -200,6 +202,42 @@ internal sealed class TestEnv : IDisposable
         Db.Dispose();
         foreach (var c in _connections) c.Dispose();
         try { File.Delete(_databasePath); } catch { /* best-effort cleanup */ }
+    }
+}
+
+/// <summary>Minimal IServiceScopeFactory for tests: every scope returns the same
+/// IdentityDbContext instance. Suitable for tests since each TestEnv is isolated.</summary>
+internal sealed class TestScopeFactory : IServiceScopeFactory
+{
+    private readonly IdentityDbContext _db;
+    public TestScopeFactory(IdentityDbContext db) => _db = db;
+    public IServiceScope CreateScope() => new TestScope(_db);
+
+    private sealed class TestScope : IServiceScope
+    {
+        private readonly IdentityDbContext _db;
+        private readonly IServiceProvider _provider;
+
+        public TestScope(IdentityDbContext db)
+        {
+            _db = db;
+            _provider = new TestServiceProvider(_db);
+        }
+
+        public IServiceProvider ServiceProvider => _provider;
+        public void Dispose() { }
+    }
+
+    private sealed class TestServiceProvider : IServiceProvider
+    {
+        private readonly IdentityDbContext _db;
+        public TestServiceProvider(IdentityDbContext db) => _db = db;
+        public object GetService(Type serviceType)
+        {
+            if (serviceType == typeof(IdentityDbContext)) return _db;
+            if (serviceType == typeof(IServiceProvider)) return this;
+            throw new NotSupportedException($"Service {serviceType.FullName} not supported in test scope.");
+        }
     }
 }
 

@@ -22,11 +22,17 @@ namespace CoreKit.Subscription.Services;
 public sealed class SubscriptionLifecycleWorker(
     IServiceScopeFactory scopes, ILogger<SubscriptionLifecycleWorker> log, IRlsSystemScope? rls = null) : BackgroundService
 {
-    private static readonly TimeSpan MaxIdlePoll = TimeSpan.FromSeconds(30);
+    /// <summary>Upper bound for the idle backoff between empty polls.</summary>
+    private static readonly TimeSpan MaxIdlePoll = TimeSpan.FromMinutes(5);
+
+    /// <summary>Wait after a partial (non-empty, non-full) batch.</summary>
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMinutes(1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var idle = TimeSpan.FromMinutes(1);
+        // Idle backoff persists across iterations so an empty poll doubles the wait
+        // each time, up to MaxIdlePoll. It resets whenever work is found.
+        var idle = TimeSpan.FromSeconds(30);
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -46,9 +52,13 @@ public sealed class SubscriptionLifecycleWorker(
                 log.LogError(ex, "Subscription lifecycle processing failed; due records will be retried.");
             }
 
-            idle = processed > 0
-                ? TimeSpan.FromMinutes(1)
-                : TimeSpan.FromTicks(Math.Min(idle.Ticks * 2, MaxIdlePoll.Ticks));
+            // Full batch: loop immediately. Partial batch: wait one PollInterval.
+            // Empty poll: double the idle backoff, up to MaxIdlePoll.
+            idle = processed >= 200
+                ? TimeSpan.Zero
+                : processed > 0
+                    ? PollInterval
+                    : TimeSpan.FromTicks(Math.Min(idle.Ticks * 2, MaxIdlePoll.Ticks));
 
             try
             {

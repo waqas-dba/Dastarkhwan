@@ -1,4 +1,4 @@
-using CoreKit.Identity.Common;
+using CoreKit.Identity.Constants;
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
@@ -10,6 +10,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
+using Microsoft.AspNetCore.Http;
+using Microsoft.IdentityModel.JsonWebTokens;
 using System.Security.Claims;
 using System.Security.Cryptography;
 
@@ -33,12 +35,16 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     private readonly IIdentityAdminAuthorizer _adminAuthorizer;
     private readonly ICurrentUserService _currentUser;
     private readonly ILogger<PlatformAuthService> _logger;
+    private readonly IIdentityAuditRecorder _audit;
     private readonly IMemoryCache? _cache;
+    private readonly PlatformTokenRevocation _tokenRevocation;
+    private readonly IHttpContextAccessor _httpContextAccessor;
 
     public PlatformAuthService(IAuthService auth, IUserRepository users, IRefreshTokenRepository refreshTokens,
         ITokenService tokens, PlatformTotpAuthenticator totp, IPlatformMemberProvider members, IdentityDbContext db,
         IOptions<JwtOptions> jwt, IOptions<PlatformTotpOptions> totpOptions, TimeProvider time, IIdentityAdminAuthorizer adminAuthorizer,
-        ICurrentUserService currentUser, ILogger<PlatformAuthService> logger, IMemoryCache? cache = null)
+        ICurrentUserService currentUser, ILogger<PlatformAuthService> logger, IIdentityAuditRecorder audit,
+        PlatformTokenRevocation tokenRevocation, IHttpContextAccessor httpContextAccessor, IMemoryCache? cache = null)
     {
         _auth = auth;
         _users = users;
@@ -54,6 +60,9 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         _currentUser = currentUser;
         _logger = logger;
         _cache = cache;
+        _audit = audit;
+        _tokenRevocation = tokenRevocation;
+        _httpContextAccessor = httpContextAccessor;
     }
 
     public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default)
@@ -68,6 +77,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         user.PlatformTotpFailedCount = 0;
         user.PlatformTotpLockoutEnd = null;
         await _db.SaveChangesAsync(ct);
+        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentStarted, user.Id, null, ct);
         var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
         var issuer = Uri.EscapeDataString("Dastarkhwan");
         return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(null, null,
@@ -80,6 +90,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         if (user?.PlatformTotpSecret is null || user.PlatformTotpEnabled ||
             !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: true, ct))
             return IdentityErrors.InvalidCredentials;
+        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentConfirmed, user.Id, null, ct);
         return IssuePlatformToken(user);
     }
 
@@ -136,6 +147,36 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
         _cache?.Remove(SecurityVersionCacheKeys.For(targetUserId));
         _logger.LogWarning("Platform MFA reset: actor={ActorUserId} target={TargetUserId}", actorId, targetUserId);
+        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaReset, targetUserId, null, ct);
+        return CoreKit.Identity.Common.IdentityResult.Success();
+    }
+
+    /// <summary>
+    /// Revokes the platform access token of the currently authenticated platform
+    /// administrator by blocklisting its JTI for the remainder of its lifetime.
+    /// A revoked token cannot be used again even before it expires.
+    /// </summary>
+    public async Task<CoreKit.Identity.Common.IdentityResult> RevokePlatformTokenAsync(CancellationToken ct = default)
+    {
+        if (!_currentUser.IsAuthenticated || _currentUser.UserId is not { } userId)
+            return IdentityErrors.NotAuthenticated;
+
+        var context = _httpContextAccessor.HttpContext;
+        if (context is null) return IdentityErrors.NotFound("Request context");
+
+        var jti = context.User?.FindFirst(JwtRegisteredClaimNames.Jti)?.Value;
+        if (string.IsNullOrWhiteSpace(jti)) return IdentityErrors.Validation("No token JTI found.");
+
+        var expClaim = context.User?.FindFirst(JwtRegisteredClaimNames.Exp)?.Value;
+        DateTime expiresAt;
+        if (expClaim is not null && long.TryParse(expClaim, out var expSeconds))
+            expiresAt = DateTimeOffset.FromUnixTimeSeconds(expSeconds).UtcDateTime;
+        else
+            expiresAt = _time.GetUtcNow().UtcDateTime.AddMinutes(_jwt.PlatformAccessTokenMinutes);
+
+        _tokenRevocation.Revoke(jti, expiresAt);
+        _logger.LogInformation("Platform token revoked: user={UserId} jti={Jti}", userId, jti);
+        await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformTokenRevoked, userId, null, ct);
         return CoreKit.Identity.Common.IdentityResult.Success();
     }
 
@@ -265,8 +306,11 @@ internal sealed class PlatformAuthService : IPlatformAuthService
                 .SetProperty(x => x.PlatformTotpFailedCount, 0), ct);
 
         if (locked == 1)
+        {
             _logger.LogWarning(
                 "Platform MFA locked for user {UserId} after {Threshold} failed TOTP codes.", user.Id, _totpOptions.FailedAttemptThreshold);
+            await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaLockoutTriggered, user.Id, null, ct);
+        }
         else
             _logger.LogWarning("Platform MFA code rejected for user {UserId}.", user.Id);
     }

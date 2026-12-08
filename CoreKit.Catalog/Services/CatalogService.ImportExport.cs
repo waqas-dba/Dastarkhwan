@@ -56,8 +56,11 @@ public sealed partial class CatalogService
                 return Fail<CatalogImportSessionDetailDto>("catalog.import_too_large",
                     "The CSV file is larger than the 1 MB import limit.", 400);
         }
-        var bytes = buffer.ToArray();
-        var text = Encoding.UTF8.GetString(bytes);
+var bytes = buffer.ToArray();
+var text = Encoding.UTF8.GetString(bytes);
+// Strip a leading UTF-8 BOM (Excel's "CSV UTF-8" adds one) so the first
+// header isn't corrupted into "\uFEFFSection".
+if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
 
         // Parse CSV: header row + data rows
         var parsed = ParseCsv(text);
@@ -496,8 +499,12 @@ public sealed partial class CatalogService
         csv.AppendLine(string.Join(",", columns.Select(EscapeCsv)));
         foreach (var row in rows)
             csv.AppendLine(string.Join(",", row.Select(v => EscapeCsv(FormatCsvValue(v)))));
-        return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
-            Encoding.UTF8.GetBytes(csv.ToString()), $"{menuName}-menu.csv", CsvContentType));
+var csvBytes = new byte[3 + Encoding.UTF8.GetByteCount(csv.ToString())];
+// UTF-8 BOM so Excel renders Urdu content correctly.
+csvBytes[0] = 0xEF; csvBytes[1] = 0xBB; csvBytes[2] = 0xBF;
+Encoding.UTF8.GetBytes(csv.ToString(), 0, csv.Length, csvBytes, 3);
+return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
+    csvBytes, $"{menuName}-menu.csv", CsvContentType));
     }
 
     /// <summary>The shared export projection: one row per placement (section,
@@ -545,8 +552,10 @@ public sealed partial class CatalogService
                 item.ProductName, item.ProductNameUrdu,
                 item.Description, resolved, item.Currency
             };
+var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.Key, g => g.ToList());
             foreach (var variantName in variantNames)
-                cells.Add(variants.FirstOrDefault(v => v.ProductId == item.ProductId && v.Name == variantName)?.Price);
+                cells.Add(variantsByProduct.TryGetValue(item.ProductId, out var pv)
+                    ? pv.FirstOrDefault(v => v.Name == variantName)?.Price : null);
             rows.Add(cells);
         }
         var slug = menu.Name.ToLowerInvariant().Replace(' ', '-');
@@ -568,6 +577,13 @@ public sealed partial class CatalogService
         return probe.Length > 0 && probe[0] is '=' or '+' or '-' or '@'
             ? "'" + value
             : value;
+    }
+
+    /// <summary>Reverses <see cref="NeutralizeSpreadsheetFormula"/> on import.</summary>
+    private static string DenormalizeSpreadsheetFormula(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length < 2 || value[0] != '\'') return value ?? string.Empty;
+        return value[1] is '=' or '+' or '-' or '@' ? value.Substring(1) : value;
     }
 
     private static string EscapeCsv(string? value)
@@ -695,27 +711,32 @@ public sealed partial class CatalogService
             // that could not be read became a silent null).
             if (cells.Count == 1 && string.IsNullOrWhiteSpace(cells[0])) continue;
 
-            var productName = cells.ElementAtOrDefault(nameIdx)?.Trim() ?? string.Empty;
+            var productName = DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(nameIdx)?.Trim() ?? string.Empty);
             var priceCell = priceIdx >= 0 ? cells.ElementAtOrDefault(priceIdx) : null;
             var price = ParsePrice(priceCell);
             var sectionName = sectionIdx >= 0 ? cells.ElementAtOrDefault(sectionIdx)?.Trim() : null;
             var nameUrdu = urduIdx >= 0 ? cells.ElementAtOrDefault(urduIdx)?.Trim() : null;
             var description = descIdx >= 0 ? cells.ElementAtOrDefault(descIdx)?.Trim() : null;
 
-            // Collect variant candidates from any remaining numeric columns
-            var candidates = new List<CatalogImportVariantCandidateDto>();
-            for (int i = 0; i < cells.Count; i++)
-            {
-                if (i == nameIdx || i == urduIdx || i == descIdx || i == priceIdx || i == sectionIdx)
-                    continue;
-                var val = ParsePrice(cells[i]);
-                if (val is not null)
-                {
-                    var header = rawHeaders.ElementAtOrDefault(i);
-                    candidates.Add(new CatalogImportVariantCandidateDto(
-                        string.IsNullOrWhiteSpace(header) ? $"Variant {i + 1}" : header, val.Value));
-                }
-            }
+// Collect variant candidates from any remaining numeric columns, but only
+// those that are plausibly variant price columns — known non-variant numeric
+// columns (Calories, Stock, SKU, Quantity, ...) must not become variants.
+var variantDenyList = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    { "calories", "stock", "sku", "quantity", "qty", "id", "weight", "rating" };
+var candidates = new List<CatalogImportVariantCandidateDto>();
+for (int i = 0; i < cells.Count; i++)
+{
+    if (i == nameIdx || i == urduIdx || i == descIdx || i == priceIdx || i == sectionIdx)
+        continue;
+    var header = rawHeaders.ElementAtOrDefault(i)?.Trim() ?? string.Empty;
+    if (variantDenyList.Contains(header)) continue;
+    var val = ParsePrice(cells[i]);
+    if (val is not null)
+    {
+        candidates.Add(new CatalogImportVariantCandidateDto(
+            string.IsNullOrWhiteSpace(header) ? $"Variant {i + 1}" : header, val.Value));
+    }
+}
 
             var error = ValidateImportRow(productName, price);
             if (error is null && price is null && !string.IsNullOrWhiteSpace(priceCell))
@@ -799,8 +820,8 @@ public sealed partial class CatalogService
     private static decimal? ParsePrice(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
-        if (decimal.TryParse(value.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed))
-            return parsed;
+if (decimal.TryParse(value.Trim(), NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed))
+    return parsed;
         return null;
     }
 }

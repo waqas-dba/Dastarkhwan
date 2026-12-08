@@ -160,11 +160,10 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         // change only ever takes effect at renewal (D-025). Best effort by design: if no public
         // plan exists yet, or assignment fails, the business is still created and fully usable;
         // a subscription can be assigned afterwards.
-        // Trial start belongs to creating a business: on the AlreadyExisted path nothing new
-        // is created, so a repeat call must not silently create a subscription either (F-04).
-        var trial = outcome.AlreadyExisted
-            ? (Started: false, PlanName: (string?)null)
-            : await TryStartTrialAsync(tenant.Id, ct);
+// Trial start is idempotent: TryStartTrialAsync treats an already-active
+        // subscription as "started", so retrying after a partial first run (tenant
+        // created but trial assignment failed) no longer skips the trial forever.
+        var trial = await TryStartTrialAsync(tenant.Id, ct);
 
         if (outcome.AlreadyExisted)
         {

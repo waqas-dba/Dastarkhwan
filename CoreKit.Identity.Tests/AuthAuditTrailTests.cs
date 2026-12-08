@@ -164,7 +164,7 @@ public sealed class AuthAuditTrailTests : IDisposable
             _env.Time,
             Enumerable.Empty<ITokenClaimsContributor>(),
             Options.Create(new JwtOptions { RefreshReuseGraceSeconds = 0 }),
-            audit: new IdentityAuditRecorder(db, _env.Time, NullLogger<IdentityAuditRecorder>.Instance));
+            audit: new IdentityAuditRecorder(new TestScopeFactory(db), _env.Time, NullLogger<IdentityAuditRecorder>.Instance));
 
         var owner = await new UserRepository(db).FindByIdAsync(_env.OwnerUserId);
         Assert.NotNull(owner);
@@ -208,7 +208,7 @@ public sealed class AuthAuditTrailTests : IDisposable
                 .UseSqlite(connection)
                 .Options);
             var brokenRecorder = new IdentityAuditRecorder(
-                brokenDb, _env.Time, NullLogger<IdentityAuditRecorder>.Instance);
+                new TestScopeFactory(brokenDb), _env.Time, NullLogger<IdentityAuditRecorder>.Instance);
 
             var auth = new AuthService(
                 _env.UserRepository, _env.RefreshTokenRepository, _env.Hasher,

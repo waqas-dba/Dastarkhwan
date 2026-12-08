@@ -50,7 +50,10 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
 /// <see cref="IMemoryCache"/> (registered as a singleton by the host), so entitlement
 /// lookups are shared across requests — not re-fetched per scope. A 5-minute absolute
 /// expiration keeps stale entitlements from outliving a plan change; entitlement
-/// freshness drives billing limits, so the TTL is deliberately short.
+/// freshness drives billing limits, so the TTL is deliberately short. Failures
+/// (reader unwired, unavailable, or throwing) are NOT cached — the next request
+/// retries fresh so a transient Subscription outage does not deny features for the
+/// full TTL.
 ///
 /// Atomicity note for consumers: the entitlement read CANNOT join Store's
 /// transactions (Subscription answers from its own DbContext), so a limit resolution
@@ -197,9 +200,9 @@ public sealed class StoreEntitlementGate
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 // Fail closed: Subscription unavailable ⇒ no entitlement. The failure is
-                // memoised like any other answer so the scope still performs exactly one
-                // reader call per key (STR-NFR-003); the next request retries fresh.
-                // The exception is logged once, here at the failure itself (D-060):
+                // NOT cached (STR-NFR-003): the next request retries fresh so a
+                // transient Subscription outage does not deny features for the full
+                // TTL. The exception is logged once, here at the failure itself (D-060):
                 // a Subscription outage silently denying every Store entitlement is
                 // exactly the incident this log exists to surface.
                 _logger?.LogError(ex,
@@ -209,18 +212,21 @@ public sealed class StoreEntitlementGate
             }
         }
 
-        // Store in the cross-request cache with absolute expiration so stale
-        // entitlements are eventually refreshed. Also store in the local fallback
-        // cache for within-scope memoisation when IMemoryCache is not supplied.
-        // A null dto (failure/unavailable) is also cached to avoid hammering a
-        // down service.
-        if (_cache is not null)
+        // Store only successful (non-null) resolutions. Failures — reader unwired,
+        // reader unavailable, or reader threw — are NOT cached: the next request
+        // retries fresh so a transient Subscription outage does not deny features
+        // for the full cache TTL. A configured answer (Configured:false, zero limit,
+        // etc.) is legitimate plan state, not a failure, and is cached as usual.
+        if (dto is not null)
         {
-            _cache.Set(key, dto, TimeSpan.FromMinutes(5));
-        }
-        if (_cache is null)
-        {
-            _localCache[key] = dto;
+            if (_cache is not null)
+            {
+                _cache.Set(key, dto, TimeSpan.FromMinutes(5));
+            }
+            if (_cache is null)
+            {
+                _localCache[key] = dto;
+            }
         }
 
         return (dto, true);

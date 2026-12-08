@@ -9,45 +9,38 @@ namespace CoreKit.Identity.Services;
 /// <summary>
 /// Default <see cref="IIdentityAuditRecorder"/>: appends one row to
 /// Identity_AuditLogs and saves it in its own unit of work. Failures are
-/// swallowed and logged (see the interface for the discipline) — and the failed
-/// entry is detached, so it cannot poison a later SaveChanges on the shared
-/// request-scoped context.
+/// swallowed and logged (see the interface for the discipline).
 ///
-/// CALLER WARNING (N-2): the save below runs on the SHARED request-scoped
-/// <see cref="IdentityDbContext"/>, so it persists EVERY change currently
-/// tracked by that context — not just the audit row. Callers must therefore
-/// record only at a moment when no unrelated changes are staged on the scoped
-/// context: record after the caller's own unit of work has committed, or
-/// before the caller stages anything. Today's call sites are safe on exactly
-/// that basis (auth events are recorded post-commit or on a clean context).
-/// A future caller that stages changes and then records mid-flight would
-/// silently flush its half-built changes early, outside its own transaction
-/// discipline. Any new event source must honour this rule — notably
-/// PlatformAuthService, the candidate named in D-064 for extending the trail,
-/// if it is ever added.
+/// IMPORTANT: Each <see cref="RecordAsync"/> call opens its OWN
+/// <see cref="IdentityDbContext"/> scope via <see cref="IServiceScopeFactory"/>,
+/// so the audit write can NEVER flush unrelated changes staged on a caller's
+/// request-scoped context. This removes the N-2 footgun where a service that
+/// staged entity changes and then recorded an audit event mid-flight would
+/// silently persist half-built changes outside its own transaction.
 /// </summary>
 public sealed class IdentityAuditRecorder : IIdentityAuditRecorder
 {
     private const int MaxIdentifierLength = 320;
 
-    private readonly IdentityDbContext _db;
+    private readonly IServiceScopeFactory _scopeFactory;
     private readonly TimeProvider _time;
     private readonly ILogger<IdentityAuditRecorder> _logger;
 
-    public IdentityAuditRecorder(IdentityDbContext db, TimeProvider time, ILogger<IdentityAuditRecorder> logger)
+    public IdentityAuditRecorder(IServiceScopeFactory scopeFactory, TimeProvider time,
+        ILogger<IdentityAuditRecorder> logger)
     {
-        _db = db;
+        _scopeFactory = scopeFactory;
         _time = time;
         _logger = logger;
     }
 
     /// <summary>
-    /// Appends the event and saves it immediately. Because the save runs on the
-    /// shared scoped context, it also flushes any other changes the caller has
-    /// staged on that context — call ONLY when no unrelated changes are staged
-    /// (post-commit, or before staging); see the class remarks (N-2).
+    /// Appends the event and saves it immediately on a dedicated context scope,
+    /// isolated from any caller-staged changes. Failures are logged and swallowed
+    /// so the authentication outcome is never changed by an audit write failure.
     /// </summary>
-    public async Task RecordAsync(string eventType, Guid? userId, string? attemptedIdentifier, CancellationToken ct = default)
+    public async Task RecordAsync(string eventType, Guid? userId, string? attemptedIdentifier,
+        CancellationToken ct = default)
     {
         var entry = new IdentityAuditLog
         {
@@ -58,19 +51,21 @@ public sealed class IdentityAuditRecorder : IIdentityAuditRecorder
             CreatedAtUtc = _time.GetUtcNow().UtcDateTime
         };
 
+        // Use a separate context scope so the audit save never flushes the
+        // caller's tracked entities (N-2 footgun removed).
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
         try
         {
-            _db.IdentityAuditLogs.Add(entry);
-            await _db.SaveChangesAsync(ct);
+            db.IdentityAuditLogs.Add(entry);
+            await db.SaveChangesAsync(ct);
         }
         catch (Exception ex)
         {
             // Best-effort by design (D-064): the audit trail must never change the
             // authentication outcome, so every failure — including cancellation of
             // the caller's token after the outcome was decided — is logged and
-            // swallowed. Detach so the unsaved entry is not retried by a later
-            // SaveChanges on this context.
-            _db.Entry(entry).State = EntityState.Detached;
+            // swallowed.
             _logger.LogWarning(ex,
                 "Persisting the {EventType} audit event for user {UserId} failed; the authentication outcome is unchanged.",
                 eventType, userId);

@@ -10,6 +10,13 @@ public static class TenantOutboxServiceCollectionExtensions
     public static IServiceCollection AddTenantOutboxPublisher(
         this IServiceCollection services, Action<TenantOutboxOptions>? configure = null)
     {
+        // Options validation mirrors the Identity outbox convention
+        // (IdentityOutboxServiceCollectionExtensions). The dispatcher claims a whole
+        // batch under ONE lease and delivers sequentially (D-074 sized lease,
+        // applied to Tenant by D-098), so the batch's worst case — BatchSize ×
+        // DeliveryTimeout — must fit inside LeaseDuration; that invariant is
+        // enforced here so configuration alone can never reintroduce a mid-batch
+        // lease expiry.
         var builder = services.AddOptions<TenantOutboxOptions>();
         if (configure is not null) builder.Configure(configure);
         builder
@@ -17,6 +24,8 @@ public static class TenantOutboxServiceCollectionExtensions
             .Validate(o => o.MaxAttempts >= 1, "Tenant outbox MaxAttempts must be at least 1.")
             .Validate(o => o.DeliveryTimeout > TimeSpan.Zero && o.DeliveryTimeout < o.LeaseDuration,
                 "Tenant outbox DeliveryTimeout must be positive and shorter than LeaseDuration.")
+            .Validate(o => (long)o.BatchSize * o.DeliveryTimeout.Ticks < o.LeaseDuration.Ticks,
+                "Tenant outbox BatchSize × DeliveryTimeout must be shorter than LeaseDuration (the whole batch must fit inside one lease).")
             .Validate(o => o.BaseBackoff > TimeSpan.Zero && o.MaxBackoff >= o.BaseBackoff,
                 "Tenant outbox backoff values are invalid.");
 

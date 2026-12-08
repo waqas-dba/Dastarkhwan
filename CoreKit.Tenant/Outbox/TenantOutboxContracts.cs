@@ -1,11 +1,19 @@
 namespace CoreKit.Tenant.Outbox;
 
+/// <summary>
+/// Tenant outbox tuning. Sizing rule (the D-074 standard, applied to Tenant by
+/// D-098): the whole claimed batch must fit inside one lease — BatchSize ×
+/// DeliveryTimeout (default 5 × 30 s = 2.5 min) must be shorter than LeaseDuration
+/// (default 5 min). The invariant is enforced by startup validation in
+/// AddTenantOutboxPublisher, so configuration alone cannot reintroduce a
+/// mid-batch lease expiry.
+/// </summary>
 public sealed class TenantOutboxOptions
 {
-    public int BatchSize { get; set; } = 20;
+    public int BatchSize { get; set; } = 5;
 
     /// <summary>How long a claim is valid. A crashed publisher's messages become claimable again after this.</summary>
-    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>Maximum time one delivery may take. Must be shorter than <see cref="LeaseDuration"/>.</summary>
     public TimeSpan DeliveryTimeout { get; set; } = TimeSpan.FromSeconds(30);

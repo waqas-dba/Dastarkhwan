@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Events;
 using CoreKit.Tenant.Outbox;
@@ -19,13 +18,15 @@ namespace Dastarkhwan.Integration.Membership;
 /// All handlers are idempotent (provisioning is a no-op when roles exist, removals are no-ops when
 /// nothing is left), so receiving an event twice is harmless.
 ///
-/// Event types are resolved by reflection against CoreKit.Tenant.Events so adding a new
-/// tenant event type never requires editing this transport — matching the pattern used by
-/// IdentityOutboxTransport for Identity events.
+/// Outbox rows carry the WIRE contract (<see cref="TenantOutboxEventTypes"/> plus the schema-1
+/// payload records in <see cref="TenantOutboxEventTypes"/>' namespace), not CLR domain-event names.
+/// This transport therefore maps each wire name to the SAME integration event the in-process
+/// publisher dispatches (<c>TenantEventPublisher</c>), and an unmapped wire name is a
+/// retryable failure, never an acknowledged delivery: acknowledging an unknown event would drain
+/// the safety net silently.
 /// </summary>
-public sealed partial class TenantOutboxTransport : ITenantOutboxTransport
+public sealed class TenantOutboxTransport : ITenantOutboxTransport
 {
-    private static readonly ConcurrentDictionary<string, Type?> EventTypes = new();
     private static readonly ConcurrentDictionary<Type, MethodInfo> HandleMethods = new();
 
     private readonly IServiceProvider _services;
@@ -41,26 +42,20 @@ public sealed partial class TenantOutboxTransport : ITenantOutboxTransport
     {
         ArgumentNullException.ThrowIfNull(envelope);
 
-        var eventType = ResolveEventType(envelope.EventType);
+        var (eventType, integrationEvent) = ResolveEvent(envelope.EventType, envelope.PayloadJson);
         if (eventType is null)
         {
+            // Could be a typo or a rolling deploy where Tenant ships a new event type before
+            // Integration knows it. Retry (bounded by MaxAttempts) rather than acknowledge.
             _logger.LogWarning("Unknown Tenant event type: {EventType}", envelope.EventType);
-            return TenantOutboxDeliveryResult.Accepted();
-        }
-
-        object? integrationEvent;
-        try
-        {
-            integrationEvent = JsonSerializer.Deserialize(envelope.PayloadJson, eventType);
-        }
-        catch (JsonException ex)
-        {
-            _logger.LogError(ex, "Tenant event {EventType} has an unreadable payload.", envelope.EventType);
-            return TenantOutboxDeliveryResult.Rejected("Failed to deserialize event payload");
+            return TenantOutboxDeliveryResult.RetryLater($"Unknown Tenant event type '{envelope.EventType}'");
         }
 
         if (integrationEvent is null)
+        {
+            _logger.LogError("Tenant event {EventType} has an unreadable payload.", envelope.EventType);
             return TenantOutboxDeliveryResult.Rejected("Failed to deserialize event payload");
+        }
 
         var handlerType = typeof(ITenantIntegrationEventHandler<>).MakeGenericType(eventType);
         var handleMethod = HandleMethods.GetOrAdd(handlerType, t => t.GetMethod("HandleAsync")!);
@@ -108,15 +103,82 @@ public sealed partial class TenantOutboxTransport : ITenantOutboxTransport
         return TenantOutboxDeliveryResult.Accepted();
     }
 
-    private static Type? ResolveEventType(string eventType)
+    /// <summary>
+    /// Maps one outbox wire event to the integration event type its handlers consume. Mirrors
+    /// <c>TenantEventPublisher</c>: reactivation is an add (the member became active again),
+    /// and each payload record is projected onto the integration record with the same fields.
+    /// Returns (null, null) for an unknown wire name and (type, null) for an unreadable payload.
+    /// </summary>
+    private static (Type? EventType, object? Event) ResolveEvent(string eventType, string payloadJson)
     {
-        if (string.IsNullOrWhiteSpace(eventType) || !SafeTypeName().IsMatch(eventType))
-            return null;
+        if (string.IsNullOrWhiteSpace(eventType))
+            return (null, null);
 
-        return EventTypes.GetOrAdd(eventType,
-            name => Type.GetType($"CoreKit.Tenant.Events.{name}, CoreKit.Tenant"));
+        switch (eventType)
+        {
+            case TenantOutboxEventTypes.MemberAdded:
+            case TenantOutboxEventTypes.MemberReactivated:
+            {
+                var payload = Deserialize<TenantMembershipEventPayload>(payloadJson);
+                return (typeof(TenantMemberAdded), payload is null
+                    ? null
+                    : new TenantMemberAdded(payload.TenantId, payload.UserId, payload.IsOwner, payload.OccurredAt));
+            }
+
+            case TenantOutboxEventTypes.MemberRemoved:
+            {
+                var payload = Deserialize<TenantMembershipEventPayload>(payloadJson);
+                return (typeof(TenantMemberRemoved), payload is null
+                    ? null
+                    : new TenantMemberRemoved(payload.TenantId, payload.UserId, payload.OccurredAt));
+            }
+
+            case TenantOutboxEventTypes.MemberOwnershipChanged:
+            {
+                var payload = Deserialize<TenantMembershipEventPayload>(payloadJson);
+                return (typeof(TenantMemberOwnershipChanged), payload is null
+                    ? null
+                    : new TenantMemberOwnershipChanged(payload.TenantId, payload.UserId, payload.IsOwner, payload.OccurredAt));
+            }
+
+            case TenantOutboxEventTypes.TenantCreated:
+            {
+                var payload = Deserialize<TenantLifecycleEventPayload>(payloadJson);
+                return (typeof(TenantCreated), payload is null
+                    ? null
+                    : new TenantCreated(payload.TenantId, payload.OccurredAt));
+            }
+
+            case TenantOutboxEventTypes.TenantStatusChanged:
+            {
+                var payload = Deserialize<TenantLifecycleEventPayload>(payloadJson);
+                return (typeof(TenantStatusChanged), payload is null
+                    ? null
+                    : new TenantStatusChanged(payload.TenantId, payload.Status, payload.OccurredAt));
+            }
+
+            case TenantOutboxEventTypes.TenantDeleted:
+            {
+                var payload = Deserialize<TenantLifecycleEventPayload>(payloadJson);
+                return (typeof(TenantDeleted), payload is null
+                    ? null
+                    : new TenantDeleted(payload.TenantId, payload.OccurredAt));
+            }
+
+            default:
+                return (null, null);
+        }
     }
 
-    [GeneratedRegex("^[A-Za-z0-9_]{1,100}$")]
-    private static partial Regex SafeTypeName();
+    private static T? Deserialize<T>(string payloadJson) where T : class
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(payloadJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 }

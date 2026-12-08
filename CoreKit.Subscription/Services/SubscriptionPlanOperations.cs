@@ -183,7 +183,7 @@ public sealed partial class SubscriptionService
             .Include(x => x.Versions).ThenInclude(x => x.Entitlements).ToListAsync(ct);
         // Map synchronously from the included collections: firing per-plan queries via Task.WhenAll
         // on one scoped DbContext is both an N+1 and an EF Core concurrency violation (PERF-01).
-        return Page(rows.Select(x => ToPlanDto(x, includePrivate)).ToList(), page, pageSize, total);
+        return Page(rows.Select(x => ToPlanDto(x, includePrivate ? null : UtcNow, includePrivate)).ToList(), page, pageSize, total);
     }
 
     public async Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default)
@@ -331,9 +331,15 @@ public sealed partial class SubscriptionService
 
     // Synchronous DTO mapping from already-loaded Versions/Entitlements (used by list endpoints,
     // whose queries Include both collections). Never issues a database query.
-    private static PlanDto ToPlanDto(SubscriptionPlan plan, bool includeDraft = false)
+    // For the PUBLIC listing (effectiveAsOf set) the projected version is the EFFECTIVE one
+    // (Published and EffectiveAtUtc <= now), the same rule the purchase path enforces in
+    // GetCurrentPlanVersionAsync: a scheduled future version must not be advertised as current
+    // with a price the buy flow would reject. Admin listings and detail/publish responses
+    // (effectiveAsOf null) keep showing the newest published version, including a scheduled one.
+    private static PlanDto ToPlanDto(SubscriptionPlan plan, DateTime? effectiveAsOf, bool includeDraft = false)
     {
-        var version = plan.Versions.Where(x => x.Status == PlanStatus.Published)
+        var version = plan.Versions.Where(x => x.Status == PlanStatus.Published
+                && (effectiveAsOf == null || x.EffectiveAtUtc <= effectiveAsOf))
             .OrderByDescending(x => x.VersionNumber).FirstOrDefault();
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         IReadOnlyList<EntitlementInput> entitlements = version is null

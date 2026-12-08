@@ -1,27 +1,36 @@
-using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 
 namespace Dastarkhwan.Web.Configuration;
 
+/// <summary>
+/// Fails startup outside Development when platform hosts are configured but ForwardedHeaders has
+/// no trusted proxy: PlatformIngressGuardMiddleware would then reject every /platform/* request.
+///
+/// The check reads the CONFIGURATION, not ForwardedHeadersOptions: the options' KnownProxies/
+/// KnownIPNetworks always contain ASP.NET Core's loopback defaults, so inspecting the options made
+/// this guard unconditionally pass (verified defect). Only an operator-supplied value counts.
+/// </summary>
 internal sealed class ForwardedHeadersStartupCheck : IHostedService
 {
-    private readonly ForwardedHeadersOptions _options;
+    private readonly IConfiguration _configuration;
     private readonly IHostEnvironment _env;
     private readonly ILogger<ForwardedHeadersStartupCheck> _log;
 
     public ForwardedHeadersStartupCheck(
-        IOptions<ForwardedHeadersOptions> options,
+        IConfiguration configuration,
         IHostEnvironment env,
         ILogger<ForwardedHeadersStartupCheck> log)
     {
-        _options = options.Value; _env = env; _log = log;
+        _configuration = configuration; _env = env; _log = log;
     }
 
     public Task StartAsync(CancellationToken ct)
     {
-        var hasProxyConfig = _options.KnownProxies.Count > 0 || _options.KnownIPNetworks.Count > 0;
+        var configured = _configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>()
+            ?? Array.Empty<string>();
+        var hasProxyConfig = configured.Any(value => !string.IsNullOrWhiteSpace(value));
         if (!_env.IsDevelopment() && !hasProxyConfig)
         {
             // Without trusted proxies, PlatformIngressGuardMiddleware rejects every
@@ -33,8 +42,9 @@ internal sealed class ForwardedHeadersStartupCheck : IHostedService
                 "PlatformIngressGuardMiddleware requires a trusted proxy peer for all /platform/* requests. " +
                 "Configure ForwardedHeaders:KnownProxies or KnownIPNetworks.");
         }
-        _log.LogInformation("ForwardedHeaders trusted proxies configured ({ProxyCount} proxies, {NetworkCount} networks).",
-            _options.KnownProxies.Count, _options.KnownIPNetworks.Count);
+        _log.LogInformation(
+            "ForwardedHeaders trusted proxies configured by configuration ({ProxyCount} entries).",
+            configured.Count(value => !string.IsNullOrWhiteSpace(value)));
         return Task.CompletedTask;
     }
 

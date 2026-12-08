@@ -90,6 +90,10 @@ public static class PipelineComposition
 
     public static WebApplication UseCoreKitPipeline(this WebApplication app)
     {
+        // The exception handler must be the outermost middleware: anywhere later and failures
+        // from authentication, rate limiting, tenant resolution or the RLS interceptors escape
+        // the canonical Problem Details envelope (verified defect: it sat after HttpsRedirection).
+        app.UsePlatformExceptionHandler();
         // Preserve the network peer before trusted forwarded headers replace it with the client address.
         app.UseMiddleware<PlatformIngressCaptureMiddleware>();
         app.UseForwardedHeaders();
@@ -100,7 +104,6 @@ public static class PipelineComposition
         // CORS must come BEFORE UseHttpsRedirection so OPTIONS preflights get CORS headers, not 307 redirects.
         app.UseCors("Default");
         app.UseHttpsRedirection();
-        app.UsePlatformExceptionHandler();
         // Authenticate first, log platform traffic, then authorize each route. Rate limiting stays explicit below.
         app.UseAuthentication();
         app.Use(async (context, next) =>

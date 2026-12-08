@@ -70,6 +70,36 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.All(versions, x => Assert.Equal(PlanStatus.Published, x.Status));
     }
 
+    [Fact]
+    public async Task Public_plan_listing_does_not_advertise_a_future_dated_version()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("SCHEDULED", trialDays: 0);
+        Assert.True(plan.IsSuccess);
+        var planId = plan.Value!.Id;
+        var v1 = plan.Value.PublishedVersionId!.Value;
+
+        var draft = await _service.CreateNextDraftAsync(planId);
+        Assert.True(draft.IsSuccess);
+        var updated = await _service.UpdateDraftAsync(planId, DraftRequest(price: 1500));
+        Assert.True(updated.IsSuccess);
+        // Publishes v2 effective in 7 days: the purchase path already refuses it
+        // until then, so the public listing must not advertise it as current.
+        var future = await _service.PublishAsync(planId, new PublishPlanRequest(_time.Now.AddDays(7).UtcDateTime));
+        Assert.True(future.IsSuccess);
+
+        var publicPlans = await _service.ListPlansAsync(false, 1, 10);
+        var listed = Assert.Single(publicPlans.Items, x => x.Id == planId);
+        Assert.Equal(v1, listed.PublishedVersionId);
+        Assert.Equal(1000m, listed.MonthlyPrice);
+
+        // Once effective, the public listing switches to v2 like the purchase path.
+        _time.Now = _time.Now.AddDays(7);
+        publicPlans = await _service.ListPlansAsync(false, 1, 10);
+        listed = Assert.Single(publicPlans.Items, x => x.Id == planId);
+        Assert.Equal(future.Value!.PublishedVersionId, listed.PublishedVersionId);
+    }
+
     // D-058 (ARCH-3): GetCurrentPlanVersionAsync is the single source of the
     // effective-version resolution rule that onboarding's trial auto-start used
     // to re-derive by hand. The cases below are exactly the ones the duplicated

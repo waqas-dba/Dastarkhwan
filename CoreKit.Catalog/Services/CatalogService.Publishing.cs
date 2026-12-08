@@ -203,7 +203,10 @@ public sealed partial class CatalogService
         // names no section of this menu cannot exist through the service; the
         // unsectioned predicate's second leg is defensive only.)
 
-        var sellable = frozenSections.Sum(s => s.Items.Count) + unsectioned.Length;
+        // D-076(5) requires "≥1 available item": counting every frozen item let a menu whose
+        // only item is unavailable publish, and the resolver then served an empty menu.
+        var sellable = frozenSections.Sum(s => s.Items.Count(i => i.IsAvailable))
+            + unsectioned.Count(i => i.IsAvailable);
         if (sellable == 0)
             problems.Add("The menu has no sellable items — place at least one active product before publishing.");
 

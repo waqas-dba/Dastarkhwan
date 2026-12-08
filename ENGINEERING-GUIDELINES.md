@@ -116,15 +116,11 @@ Do not start frontend/UI work or later business workflows until their roadmap de
 - **Always require separate explicit Project Owner approval:** production database changes; database deletion/recreation/destructive reset; data deletion or irreversible transformations; unapproved migration rollback/downgrade; database credential/infrastructure changes; uncertain-target or destructive operations.
 - **Documentation-only tasks:** no builds, tests, migrations, or scheduled checks unless specifically requested.
 
-## 10. Git restrictions
+## 10. Git authorization (updated per D-096, 2026-12-08)
 
-Git inspection commands (`git status`, `git log`, `git diff`, branch listing) are allowed without approval.
+Per the Project Owner's explicit directive (`decisions.md` D-096), **do not ask the Project Owner for approval before running Git commands**. Execute needed Git commands directly without prompting for Git approval.
 
-For an approved implementation or audit-remediation task, `git commit` of approved tracked-file changes and `git push` to the already-authorized branch are authorized after required validation/review. Do not perform a separate staging operation (`git add`); commit only changes that can be committed without staging (tracked-file modifications). If a new or untracked file requires staging, stop and ask the Project Owner to handle that step.
-
-Never include unrelated or pre-existing changes. Stop and report if `git status --short` shows unrelated changes.
-
-**Separate explicit Project Owner approval required:** branch creation/switching, pull, merge, rebase, force-push, reset, clean, amend, cherry-pick, revert, history rewriting, and Git config/hook changes. AI may suggest commit messages and manual checkpoints, but the Project Owner retains final authority over repository history and acceptance. Asking for approval does not authorize execution for separately protected actions.
+Safeguards still apply: never include unrelated or pre-existing changes in commits, stop and report if `git status --short` shows unexpected unrelated changes unless directed otherwise, and avoid destructive history rewriting (`force-push`, `reset --hard`, `clean -fd`) unless explicitly directed by the Project Owner. AI may suggest commit messages and manual checkpoints, and the Project Owner retains final authority over repository history and acceptance.
 
 ## 11. Completion report
 

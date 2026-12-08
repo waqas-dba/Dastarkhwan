@@ -428,13 +428,9 @@ These six sections are mandatory project-wide rules for all participating develo
 
 ### 15.2 Git Operations
 
-Read-only inspection (`git status`, `git log`, `git diff`, branch listing) is permitted.
+Per Project Owner directive (`decisions.md` D-096, 2026-12-08), **do not ask the Project Owner for approval before executing Git commands** (inspection, staging, committing, pushing, and other required repository Git commands within authorized work).
 
-**Standing automation (D-017/D-008):** within an approved implementation task, commit only tracked-file changes (no separate `git add` staging), then push to the already-authorized branch (no unrelated/pre-existing changes).
-
-**Always require separate explicit Project Owner approval:** branch create/switch, pull, merge, rebase, force-push, reset, clean, amend, cherry-pick, revert, history rewriting, and Git config/hook changes.
-
-**For separately protected actions:** explain purpose, exact command, benefits, risks/consequences, and affected branches/commits/remotes; obtain explicit Project Owner approval and wait for it (asking is not authorization).
+Safeguards still apply: never include unrelated or pre-existing changes, verify baseline before acting, and avoid destructive history-rewriting operations (`force-push`, `reset --hard`, `clean -fd`) unless explicitly requested by the Project Owner.
 
 ### 15.3 Database and Destructive Operations
 

@@ -1,5 +1,6 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
+using CoreKit.Subscription.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -45,6 +46,15 @@ public static class StoreServiceCollectionExtensions
         // same visibility gate, internal identities for trusted composition
         // code (never projected into an anonymous response).
         services.AddScoped<IStorePublicLookup>(sp => sp.GetRequiredService<StoreResolver>());
+        // D-101 entitlement generations: SINGLETON on purpose — the counters are
+        // the freshness state every scoped gate instance reads and the one
+        // IEntitlementChangeNotifier Subscription signals after a committed
+        // entitlement change, so both sides must see the same instance. The
+        // concrete registration lets the gate inject the tracker directly; the
+        // interface registration is the same instance for SubscriptionService.
+        services.AddSingleton<EntitlementGenerationTracker>();
+        services.AddSingleton<IEntitlementChangeNotifier>(
+            sp => sp.GetRequiredService<EntitlementGenerationTracker>());
         // ST-02 entitlement gate: SCOPED on purpose — its field-level cache is the
         // request-scoped memoisation STR-NFR-003 permits, so the lifetime is part of
         // the contract. Its ISubscriptionEntitlementReader dependency is optional:

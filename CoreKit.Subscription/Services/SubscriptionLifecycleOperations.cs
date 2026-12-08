@@ -247,6 +247,13 @@ public sealed partial class SubscriptionService
 
                 await _db.SaveChangesAsync(ct);
                 await rowTx.CommitAsync(ct);
+                // D-101: every branch above transitioned this tenant's
+                // subscription (cancelled, expired, renewal-blocked into
+                // PastDue, or rolled into a new period), so the entitlement
+                // signal fires here — after THIS row's transaction committed,
+                // per affected tenant. A row whose commit fails lands in the
+                // catch blocks below and never signals.
+                NotifyEntitlementChanged(row.TenantId);
                 processed++;
                 if (rowAlert is not null) pendingAlerts.Add(rowAlert);
                 deferredLogs.AddRange(rowLogs);

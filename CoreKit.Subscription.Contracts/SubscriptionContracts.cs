@@ -301,3 +301,34 @@ public interface ISubscriptionEntitlementReader
     Task<bool> IsWithinLimitAsync(Guid tenantId, string featureKey, decimal currentUsage, CancellationToken ct = default);
     Task<SubscriptionStatus?> GetStatusAsync(Guid tenantId, CancellationToken ct = default);
 }
+
+/// <summary>
+/// The write-side counterpart of <see cref="ISubscriptionEntitlementReader"/> (D-101):
+/// Subscription raises this signal when a mutation that can change an effective
+/// entitlement has COMMITTED, so a consumer that caches entitlement answers (the
+/// Store entitlement gate) can stop serving the pre-change answer immediately
+/// instead of whenever its cache TTL happens to expire. The port lives in
+/// Subscription.Contracts, mirroring <see cref="ISubscriptionAlertSender"/>:
+/// Subscription knows THAT something changed, never who caches what.
+///
+/// Implementations must be non-throwing: the signal is raised after the billing
+/// mutation has already committed, so a notification failure must never surface
+/// as a failure of that mutation — the consumer's cache TTL remains the backstop
+/// and freshness degrades to the pre-D-101 behaviour, never to a billing error.
+/// Callers invoke it only after the mutation's save/transaction has committed
+/// (post-commit ordering): a signal raised for a change that then rolled back
+/// would let a concurrent reader re-resolve against the old state and cache
+/// that stale answer under the new generation.
+/// </summary>
+public interface IEntitlementChangeNotifier
+{
+    /// <summary>One tenant's effective entitlement may have changed: assignment,
+    /// plan request, overrides, status change (suspend/reactivate), cancellation,
+    /// trial or grace extension, payment settlement, or a lifecycle transition.</summary>
+    void NotifyTenantEntitlementChanged(Guid tenantId);
+
+    /// <summary>The feature catalogue itself changed (a feature was created or its
+    /// active flag flipped): the feature's scope is platform-wide, so every
+    /// tenant's answer for that key may have changed.</summary>
+    void NotifyFeatureEntitlementChanged(string featureKey);
+}

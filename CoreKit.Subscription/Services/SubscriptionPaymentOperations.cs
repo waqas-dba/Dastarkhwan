@@ -185,6 +185,14 @@ public sealed partial class SubscriptionService
         if (!approve)
             _logger?.LogInformation("Payment {PaymentId} for tenant {TenantId} rejected at review ({Amount} {Currency}).",
                 payment.Id, payment.TenantId, payment.Amount, payment.Currency);
+        // D-101: an approval settled the payment above (SettleApprovedPaymentAsync)
+        // and the transaction has now committed, so the tenant's entitlement
+        // change is signalled here — at the commit point of this path. The cash
+        // path signals at its own commit point in RecordCashPaymentAsync; the
+        // two paths share the settlement operation but own separate transactions,
+        // so each signals exactly once, post-commit. A rejection settles nothing
+        // and changes no entitlement, so it does not signal.
+        if (approve) NotifyEntitlementChanged(payment.TenantId);
         return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
     }
 
@@ -202,9 +210,14 @@ public sealed partial class SubscriptionService
         // recorder is a logger-less internal helper: success after its commit, or
         // the failure's code when the recording was refused. The settlement's own
         // success/failure lines are emitted inside SettleApprovedPaymentAsync.
+        // D-101: the recorder commits before returning success, so this is this
+        // path's post-commit signal point (see VerifyPaymentAsync for the other).
         if (result.IsSuccess)
+        {
+            NotifyEntitlementChanged(tenantId);
             _logger?.LogInformation("Cash payment {PaymentId} recorded for tenant {TenantId} against invoice {InvoiceId}: {Amount} {Currency}.",
                 result.Value!.Id, tenantId, result.Value.InvoiceId, result.Value.Amount, result.Value.Currency);
+        }
         else
             _logger?.LogWarning("Cash payment recording for tenant {TenantId} against invoice {InvoiceId} failed: {ErrorCode}.",
                 tenantId, request.InvoiceId, result.Failure?.Code);
@@ -216,7 +229,11 @@ public sealed partial class SubscriptionService
     // a future gateway confirmation must settle through here too, so the balance re-check,
     // the IND-05 stale-period guard, the D-025/F-03 plan-change timing and the cancellation
     // rules can never diverge between entry paths. Assumes the caller owns the transaction
-    // and persists; returns a failure result, or null when the payment settled.
+    // and persists; returns a failure result, or null when the payment settled. The D-101
+    // entitlement-change signal is likewise the caller's to raise, at its own commit point
+    // after this returns null (VerifyPaymentAsync and RecordCashPaymentAsync today; a
+    // future gateway path must do the same) — settlement itself never signals, because
+    // inside the caller's transaction the change has not committed yet.
     private async Task<SubscriptionResult<ManualPaymentDto>?> SettleApprovedPaymentAsync(
         ManualPayment payment, SubscriptionInvoice invoice, CancellationToken ct)
     {

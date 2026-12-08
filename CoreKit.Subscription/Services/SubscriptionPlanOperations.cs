@@ -153,6 +153,7 @@ public sealed partial class SubscriptionService
         _db.Features.Add(row);
         await AddAuditAsync(null, "feature.created", "feature", Guid.Empty, key, ct);
         await _db.SaveChangesAsync(ct);
+        NotifyFeatureEntitlementChanged(row.Key);
         return SubscriptionResult<FeatureDto>.Success(ToFeatureDto(row));
     }
 
@@ -167,6 +168,7 @@ public sealed partial class SubscriptionService
         row.Active = active;
         await AddAuditAsync(null, active ? "feature.activated" : "feature.deactivated", "feature", Guid.Empty, row.Key, ct);
         await _db.SaveChangesAsync(ct);
+        NotifyFeatureEntitlementChanged(row.Key);
         return SubscriptionResult<FeatureDto>.Success(ToFeatureDto(row));
     }
 

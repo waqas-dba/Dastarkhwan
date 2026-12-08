@@ -48,12 +48,24 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
 /// the TTL perform exactly one reader call no matter how often the answer is re-asked.
 /// The adapter is registered SCOPED, but its cache is the cross-request
 /// <see cref="IMemoryCache"/> (registered as a singleton by the host), so entitlement
-/// lookups are shared across requests — not re-fetched per scope. A 5-minute absolute
-/// expiration keeps stale entitlements from outliving a plan change; entitlement
-/// freshness drives billing limits, so the TTL is deliberately short. Failures
-/// (reader unwired, unavailable, or throwing) are NOT cached — the next request
-/// retries fresh so a transient Subscription outage does not deny features for the
-/// full TTL.
+/// lookups are shared across requests — not re-fetched per scope.
+///
+/// Freshness (D-101, closing DATA-03): the cache key also carries the entitlement
+/// generation pair from <see cref="EntitlementGenerationTracker"/> — a per-tenant
+/// generation and a global one — captured BEFORE the reader runs and stamped on
+/// the stored entry. Subscription bumps a tenant's generation after every
+/// committed mutation of that tenant's entitlement (and the global generation
+/// when the feature catalogue changes), so the very next read after a plan,
+/// override or suspend change misses the stale entry and re-resolves: freshness
+/// comes from the generations, not from the clock. The 5-minute absolute
+/// expiration is demoted to a backstop — a memory bound and the freshness floor
+/// for the unwired-tracker composition, where generations never move and the
+/// behaviour is exactly the pre-D-101 TTL-only one. Capturing the pair before
+/// the read closes the in-flight race: a bump landing mid-read moves the current
+/// pair on, so the in-flight answer is stored under the pair it started in and
+/// is never served after the bump. Failures (reader unwired, unavailable, or
+/// throwing) are NOT cached — the next request retries fresh so a transient
+/// Subscription outage does not deny features for the full TTL.
 ///
 /// Atomicity note for consumers: the entitlement read CANNOT join Store's
 /// transactions (Subscription answers from its own DbContext), so a limit resolution
@@ -82,8 +94,12 @@ public sealed class StoreEntitlementGate
     // Per-instance fallback memoisation used when IMemoryCache is not supplied
     // (e.g. direct test construction). Provides within-scope caching so one
     // gate instance performs exactly one reader call per key (STR-NFR-003).
-    private readonly Dictionary<(Guid TenantId, string FeatureKey), EffectiveEntitlementDto?> _localCache = new();
+    // Keyed exactly like the IMemoryCache path — tenant, feature key, and the
+    // D-101 generation pair — so both memoisation layers honour the same
+    // freshness rule.
+    private readonly Dictionary<(Guid TenantId, string FeatureKey, long TenantGeneration, long GlobalGeneration), EffectiveEntitlementDto?> _localCache = new();
     private readonly ILogger<StoreEntitlementGate>? _logger;
+    private readonly EntitlementGenerationTracker? _generations;
 
     /// <param name="reader">Optional, exactly like the IStorePermissionChecker port:
     /// when the host has not wired Subscription's reader, every question fails closed.</param>
@@ -93,13 +109,19 @@ public sealed class StoreEntitlementGate
     /// the Subscription database again.</param>
     /// <param name="logger">Optional (the SubscriptionService precedent): null in
     /// direct test construction, supplied by DI in the host.</param>
+    /// <param name="generations">Optional (D-101), the gate's existing optional-port
+    /// pattern: when the host has not wired the generation tracker, generations
+    /// read as a constant (0, 0) and freshness is the TTL alone — the pre-D-101
+    /// behaviour — rather than a composition failure.</param>
     public StoreEntitlementGate(ISubscriptionEntitlementReader? reader = null,
         IMemoryCache? cache = null,
-        ILogger<StoreEntitlementGate>? logger = null)
+        ILogger<StoreEntitlementGate>? logger = null,
+        EntitlementGenerationTracker? generations = null)
     {
         _reader = reader;
         _cache = cache;
         _logger = logger;
+        _generations = generations;
     }
 
     /// <summary>Resolves the tenant's <see cref="StoreFeatureKeys.MaxBranches"/> limit.</summary>
@@ -178,7 +200,15 @@ public sealed class StoreEntitlementGate
     /// </summary>
     private async Task<(EffectiveEntitlementDto? Dto, bool Fresh)> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct)
     {
-        var key = (tenantId, featureKey);
+        // D-101: capture the generation pair BEFORE the reader runs; the pair is
+        // part of the key for both the lookup and the store below. A change
+        // notification landing while the read is in flight moves the current
+        // pair on, so this resolution is stored under the pair it started in —
+        // already unreachable by the time it lands — and the next read
+        // re-resolves against the committed change. Absent tracker = a constant
+        // (0, 0) pair = the pre-D-101 key shape and TTL-only freshness.
+        var (tenantGeneration, globalGeneration) = _generations?.Current(tenantId) ?? (0L, 0L);
+        var key = (tenantId, featureKey, tenantGeneration, globalGeneration);
 
         // Check the cross-request cache first — cache hits return immediately without touching the reader.
         if (_cache is not null && _cache.TryGetValue(key, out var cached))

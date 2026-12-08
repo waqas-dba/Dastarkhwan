@@ -42,6 +42,7 @@ public sealed partial class SubscriptionService
             _db.ChangeTracker.Clear();
             return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         }
+        NotifyEntitlementChanged(request.TenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
@@ -76,6 +77,7 @@ public sealed partial class SubscriptionService
         row.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(tenantId, "subscription.overrides_updated", "subscription", row.Id, request.Reason, ct);
         await _db.SaveChangesAsync(ct);
+        NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
@@ -113,6 +115,7 @@ public sealed partial class SubscriptionService
             _db.ChangeTracker.Clear();
             return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         }
+        NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
@@ -152,6 +155,7 @@ public sealed partial class SubscriptionService
         if (effective <= UtcNow) { row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = UtcNow; }
         await AddAuditAsync(tenantId, "subscription.cancellation_requested", "subscription", row.Id, request.Reason, ct);
         await _db.SaveChangesAsync(ct);
+        NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
@@ -211,6 +215,7 @@ public sealed partial class SubscriptionService
         row.Status = status; row.GraceEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(tenantId, status == SubscriptionStatus.Suspended ? "subscription.suspended" : "subscription.reactivated", "subscription", row.Id, reason, ct);
         await _db.SaveChangesAsync(ct);
+        NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
@@ -219,7 +224,10 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (additionalDays is < 1 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial extension must be from 1 to 365 days.");
-        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        // The advisory-lock wrapper saves and commits after the delegate returns
+        // success, so a success result here means the extension has committed —
+        // the D-101 signal fires on that, outside the lock's transaction.
+        var result = await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
         {
             // Platform/system operation: cross-tenant by design (permission-guarded).
             var row = await _db.Subscriptions.IgnoreQueryFilters().Include(x => x.Overrides)
@@ -230,6 +238,8 @@ public sealed partial class SubscriptionService
             await AddAuditAsync(tenantId, "subscription.trial_extended", "subscription", row.Id, request.Reason, innerCt);
             return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
         }, ct);
+        if (result.IsSuccess) NotifyEntitlementChanged(tenantId);
+        return result;
     }
 
     // The platform owner extends one tenant's grace period (D-041) — per-store under the
@@ -258,7 +268,9 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", "A reason for the grace extension is required.");
         if (request.Reason.Trim().Length > 500)
             return Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", "The grace extension reason must be 500 characters or fewer.");
-        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        // Post-commit D-101 signal, as in ExtendTrialAsync: the wrapper commits
+        // before a success result reaches this point.
+        var result = await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
         {
             // Platform/system operation: cross-tenant by design (permission-guarded).
             var row = await CurrentSubscriptions().IgnoreQueryFilters().Include(x => x.Overrides)
@@ -299,6 +311,8 @@ public sealed partial class SubscriptionService
                 $"Grace extended by {request.AdditionalDays} day(s){(revived ? ", reviving the expired subscription into grace" : "")}; accumulated extension is now {row.GraceExtensionDays} day(s). {request.Reason.Trim()}", innerCt);
             return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
         }, ct);
+        if (result.IsSuccess) NotifyEntitlementChanged(tenantId);
+        return result;
     }
 
     public async Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default)

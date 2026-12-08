@@ -1,6 +1,7 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Services;
 using CoreKit.Subscription.Contracts;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -242,6 +243,189 @@ public sealed class StoreEntitlementGateTests
 
         // One resolution of (tenant, key) ⇒ one warning, however often re-asked.
         Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
+    }
+
+    // ------------------------------------------------------------------
+    // D-101 (DATA-03) generation-stamped freshness: the gate's cache keys
+    // carry the EntitlementGenerationTracker pair, so a post-commit bump by
+    // Subscription makes the very next read re-resolve — in both billing
+    // directions — while unchanged reads stay memoised and other tenants'
+    // entries survive a bump they were not part of.
+    // ------------------------------------------------------------------
+
+    private static MemoryCache RealCache() => new(new MemoryCacheOptions());
+
+    [Fact]
+    public async Task Unchanged_reads_are_memoised_across_gate_instances_sharing_the_cache()
+    {
+        using var cache = RealCache();
+        var reader = new FakeSubscriptionEntitlementReader()
+            .ScriptNumeric(StoreFeatureKeys.MaxBranches, 2m);
+        var tracker = new EntitlementGenerationTracker();
+        // Two gate instances over one IMemoryCache = two requests in the host:
+        // the cross-request cache, not any instance state, must do the work.
+        var first = new StoreEntitlementGate(reader, cache, null, tracker);
+        var second = new StoreEntitlementGate(reader, cache, null, tracker);
+
+        Assert.Equal(2, (await first.GetBranchLimitAsync(TenantId)).Limit);
+        Assert.Equal(2, (await second.GetBranchLimitAsync(TenantId)).Limit);
+        Assert.Equal(1, reader.GetEntitlementCallCount);
+    }
+
+    [Fact]
+    public async Task Tenant_bump_makes_the_next_read_re_resolve_and_see_the_upgrade()
+    {
+        using var cache = RealCache();
+        var reader = new FakeSubscriptionEntitlementReader()
+            .ScriptNumeric(StoreFeatureKeys.MaxBranches, 2m);
+        var tracker = new EntitlementGenerationTracker();
+        var gate = new StoreEntitlementGate(reader, cache, null, tracker);
+
+        Assert.Equal(2, (await gate.GetBranchLimitAsync(TenantId)).Limit);
+
+        // The tenant's plan change lands (limit 2 -> 5) and Subscription
+        // signals it after committing: the next read must see 5, not serve
+        // the memoised 2 for the rest of the TTL (DATA-03, upgrade direction).
+        reader.ScriptNumeric(StoreFeatureKeys.MaxBranches, 5m);
+        tracker.NotifyTenantEntitlementChanged(TenantId);
+
+        Assert.Equal(5, (await gate.GetBranchLimitAsync(TenantId)).Limit);
+        Assert.Equal(2, reader.GetEntitlementCallCount);
+    }
+
+    [Fact]
+    public async Task Tenant_bump_makes_the_next_read_deny_after_suspension()
+    {
+        using var cache = RealCache();
+        var reader = new FakeSubscriptionEntitlementReader()
+            .ScriptNumeric(StoreFeatureKeys.MaxBranches, 5m);
+        var tracker = new EntitlementGenerationTracker();
+        var gate = new StoreEntitlementGate(reader, cache, null, tracker);
+
+        Assert.Equal(5, (await gate.GetBranchLimitAsync(TenantId)).Limit);
+
+        // Suspension: the reader now answers unconfigured (its suspended-row
+        // exclusion), and the post-commit bump makes the gate ask again
+        // instead of serving the granted 5 (DATA-03, suspend direction).
+        reader.Script(new EffectiveEntitlementDto(StoreFeatureKeys.MaxBranches, EntitlementType.Numeric,
+            Configured: false, Unlimited: false, null, null));
+        tracker.NotifyTenantEntitlementChanged(TenantId);
+
+        var limit = await gate.GetBranchLimitAsync(TenantId);
+        Assert.Equal(0, limit.Limit);
+        Assert.False(limit.AllowsCreation(0));
+        Assert.Equal(2, reader.GetEntitlementCallCount);
+    }
+
+    [Fact]
+    public async Task Global_bump_makes_every_tenant_re_resolve()
+    {
+        using var cache = RealCache();
+        var reader = new FakeSubscriptionEntitlementReader()
+            .ScriptNumeric(StoreFeatureKeys.MaxBranches, 2m);
+        var tracker = new EntitlementGenerationTracker();
+        var gate = new StoreEntitlementGate(reader, cache, null, tracker);
+        var otherTenant = Guid.NewGuid();
+
+        await gate.GetBranchLimitAsync(TenantId);
+        await gate.GetBranchLimitAsync(otherTenant);
+        Assert.Equal(2, reader.GetEntitlementCallCount);
+
+        // A feature-catalogue change is platform-wide: the global bump must
+        // re-resolve every tenant, not just one.
+        tracker.NotifyFeatureEntitlementChanged(StoreFeatureKeys.MaxBranches);
+
+        await gate.GetBranchLimitAsync(TenantId);
+        await gate.GetBranchLimitAsync(otherTenant);
+        Assert.Equal(4, reader.GetEntitlementCallCount);
+    }
+
+    [Fact]
+    public async Task Tenant_bump_does_not_re_resolve_another_tenant()
+    {
+        using var cache = RealCache();
+        var reader = new FakeSubscriptionEntitlementReader()
+            .ScriptNumeric(StoreFeatureKeys.MaxBranches, 2m);
+        var tracker = new EntitlementGenerationTracker();
+        var gate = new StoreEntitlementGate(reader, cache, null, tracker);
+        var otherTenant = Guid.NewGuid();
+
+        await gate.GetBranchLimitAsync(TenantId);
+        await gate.GetBranchLimitAsync(otherTenant);
+        Assert.Equal(2, reader.GetEntitlementCallCount);
+
+        tracker.NotifyTenantEntitlementChanged(TenantId);
+
+        // Tenant A re-resolves; tenant B's memoised answer survives untouched.
+        await gate.GetBranchLimitAsync(TenantId);
+        Assert.Equal(3, reader.GetEntitlementCallCount);
+        await gate.GetBranchLimitAsync(otherTenant);
+        Assert.Equal(3, reader.GetEntitlementCallCount);
+    }
+
+    [Fact]
+    public async Task Read_resolved_under_the_pre_bump_generation_is_never_served_after_the_bump()
+    {
+        using var cache = RealCache();
+        // First resolution answers 2, every later one 5: if the post-bump read
+        // returns 5, it re-resolved; the stored pre-bump 2 was never served.
+        var reader = new GatedEntitlementReader(firstValue: 2m, laterValue: 5m);
+        var tracker = new EntitlementGenerationTracker();
+        var gate = new StoreEntitlementGate(reader, cache, null, tracker);
+
+        var inFlight = gate.GetBranchLimitAsync(TenantId);
+        await reader.Started.Task; // the resolution began under generation (0, 0)
+        tracker.NotifyTenantEntitlementChanged(TenantId); // the bump lands mid-read
+        reader.Release.TrySetResult();
+
+        // The in-flight caller keeps the answer it resolved (2)…
+        Assert.Equal(2, (await inFlight).Limit);
+        // …but that answer was stored under the pre-bump generation, so the
+        // next read re-resolves instead of serving it.
+        Assert.Equal(5, (await gate.GetBranchLimitAsync(TenantId)).Limit);
+        Assert.Equal(2, reader.CallCount);
+    }
+
+    /// <summary>A reader whose first call blocks until released, so a test can
+    /// land a generation bump while a resolution is in flight. The first call
+    /// answers <paramref name="firstValue"/>, later calls
+    /// <paramref name="laterValue"/>. The fence members throw, exactly like
+    /// <see cref="FakeSubscriptionEntitlementReader"/>.</summary>
+    private sealed class GatedEntitlementReader : ISubscriptionEntitlementReader
+    {
+        private readonly decimal _firstValue;
+        private readonly decimal _laterValue;
+
+        public GatedEntitlementReader(decimal firstValue, decimal laterValue)
+        {
+            _firstValue = firstValue;
+            _laterValue = laterValue;
+        }
+
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int CallCount { get; private set; }
+
+        public async Task<EffectiveEntitlementDto> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
+        {
+            CallCount++;
+            Started.TrySetResult();
+            await Release.Task;
+            return new EffectiveEntitlementDto(featureKey, EntitlementType.Numeric,
+                Configured: true, Unlimited: false, null, CallCount == 1 ? _firstValue : _laterValue);
+        }
+
+        public Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
+            => throw new NotSupportedException("Store must resolve features through GetEntitlementAsync only (STR-INT-002).");
+
+        public Task<decimal?> GetNumericLimitAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
+            => throw new NotSupportedException("Banned in Store code (STR-INT-002 / D-048).");
+
+        public Task<bool> IsWithinLimitAsync(Guid tenantId, string featureKey, decimal currentUsage, CancellationToken ct = default)
+            => throw new NotSupportedException("Store must resolve limits through GetEntitlementAsync only (STR-INT-002).");
+
+        public Task<SubscriptionStatus?> GetStatusAsync(Guid tenantId, CancellationToken ct = default)
+            => throw new NotSupportedException("Store must resolve entitlements through GetEntitlementAsync only (STR-INT-002).");
     }
 
     [Fact]

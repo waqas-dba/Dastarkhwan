@@ -19,5 +19,10 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\CoreKit.Store\CoreKit.Store.csproj" />
+    <!-- D-101: StoreEntitlementFreshnessTests composes the REAL SubscriptionService
+         and reader against the gate, so the suite references the Subscription
+         implementation (test-project reference graphs are unconstrained by the
+         architecture boundary pins, which cover production projects only). -->
+    <ProjectReference Include="..\CoreKit.Subscription\CoreKit.Subscription.csproj" />
   </ItemGroup>
 </Project>

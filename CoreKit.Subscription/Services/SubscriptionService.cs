@@ -26,15 +26,54 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly SubscriptionOptions _options;
     private readonly ISubscriptionAlertSender? _alerts;
     private readonly ILogger<SubscriptionService>? _logger;
+    private readonly IEntitlementChangeNotifier? _entitlementChanges;
 
     public SubscriptionService(SubscriptionDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, ISubscriptionPermissionChecker? permissions = null,
         SubscriptionOptions? options = null, ISubscriptionAlertSender? alerts = null,
-        ILogger<SubscriptionService>? logger = null)
+        ILogger<SubscriptionService>? logger = null, IEntitlementChangeNotifier? entitlementChanges = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         _options = options ?? new SubscriptionOptions();
-        _alerts = alerts; _logger = logger;
+        _alerts = alerts; _logger = logger; _entitlementChanges = entitlementChanges;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Entitlement-change signalling (D-101). Every operation that changes a
+    // tenant's effective entitlement calls NotifyEntitlementChanged AFTER its
+    // save/transaction has committed — never before, never on a failure path:
+    // a signal raised for a change that rolled back would let a concurrent
+    // reader re-resolve against the old state and cache that stale answer
+    // under the new generation, recreating DATA-03 in miniature. Absent
+    // notifier (Subscription-only compositions, direct test construction) is a
+    // no-op: the consumer's cache TTL remains its freshness floor. The port
+    // contract is non-throwing; the guard below keeps even a misbehaving
+    // composition from failing a billing mutation that has already committed —
+    // the same best-effort discipline DispatchAlertsAsync follows (D-043).
+    // ---------------------------------------------------------------------------
+
+    private void NotifyEntitlementChanged(Guid tenantId)
+    {
+        if (_entitlementChanges is null) return;
+        try { _entitlementChanges.NotifyTenantEntitlementChanged(tenantId); }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex,
+                "Entitlement-change notification for tenant {TenantId} failed; cached entitlement answers fall back to their TTL until the next change.",
+                tenantId);
+        }
+    }
+
+    private void NotifyFeatureEntitlementChanged(string featureKey)
+    {
+        if (_entitlementChanges is null) return;
+        try { _entitlementChanges.NotifyFeatureEntitlementChanged(featureKey); }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex,
+                "Entitlement-change notification for feature {FeatureKey} failed; cached entitlement answers fall back to their TTL until the next change.",
+                featureKey);
+        }
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;

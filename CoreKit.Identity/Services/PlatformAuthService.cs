@@ -88,13 +88,12 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentWithTokenAsync(PlatformAuthRequest request, string enrollmentToken, CancellationToken ct = default)
     {
         // Validate the enrollment token matches the user's token and is single-use.
-        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == request.Email, ct);
-        if (user is null) return IdentityErrors.NotFound("User");
-        if (user.EnrollmentToken != enrollmentToken)
-        {
-            await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenExpired, user.Id, user.Email, ct);
-            return IdentityErrors.Validation("Invalid or mismatched enrollment token.");
-        }
+        // The lookup is normalized (mixed-case addresses must work) and every failure answers
+        // the same generic error, so neither account existence nor token validity is revealed.
+        var normalizedEmail = (request.Email ?? string.Empty).Trim().ToUpperInvariant();
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.NormalizedEmail == normalizedEmail, ct);
+        if (user is null || !TokenMatches(user.EnrollmentToken, enrollmentToken))
+            return IdentityErrors.InvalidCredentials;
         // Consume the token immediately — single-use only.
         user.EnrollmentToken = null;
         // Proceed with MFA enrollment now that the token is validated.
@@ -113,19 +112,33 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             $"otpauth://totp/{label}?secret={secret}&issuer={issuer}&digits=6&period=30"));
     }
 
+    /// <summary>Constant-time token comparison (the token is a bearer secret).</summary>
+    private static bool TokenMatches(string? stored, string? supplied)
+    {
+        if (string.IsNullOrEmpty(stored) || string.IsNullOrEmpty(supplied))
+            return false;
+        var a = System.Text.Encoding.UTF8.GetBytes(stored);
+        var b = System.Text.Encoding.UTF8.GetBytes(supplied);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
     public async Task<CoreKit.Identity.Common.IdentityResult> RevokeEnrollmentTokenAsync(string enrollmentToken, CancellationToken ct = default)
     {
-        var found = await _db.Users.FirstOrDefaultAsync(x => x.EnrollmentToken == enrollmentToken, ct);
+        // Revocation is an administrative action: a bare token must not be enough.
+        if (!_currentUser.IsAuthenticated || _currentUser.UserId is not { } actorId ||
+            !await _adminAuthorizer.IsAllowedAsync(CoreKit.Identity.Contracts.IdentityAdminOperation.UpdateUsers, ct))
+            return IdentityErrors.Forbidden("A platform administrator with user-update permission must perform the revocation.");
+
+        var candidate = await _db.Users
+            .Where(x => x.EnrollmentToken != null)
+            .Select(x => new { x.Id, x.Email, x.EnrollmentToken })
+            .ToListAsync(ct);
+        var found = candidate.FirstOrDefault(x => TokenMatches(x.EnrollmentToken, enrollmentToken));
         if (found is null)
-        {
-            // Token not found — already consumed or expired.
-            // We cannot record userId/email since we don't know who it belonged to,
-            // but we still log the event for forensic visibility.
-            await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenExpired, null, null, ct);
             return IdentityErrors.NotFound("Enrollment token");
-        }
-        found.EnrollmentToken = null;
-        await _db.SaveChangesAsync(ct);
+        await _db.Users.Where(x => x.Id == found.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.EnrollmentToken, (string?)null), ct);
+        _logger.LogWarning("Platform MFA enrollment token revoked: actor={ActorUserId} target={TargetUserId}", actorId, found.Id);
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.EnrollmentTokenRevoked, found.Id, found.Email, ct);
         return CoreKit.Identity.Common.IdentityResult.Success();
     }

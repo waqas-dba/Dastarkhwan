@@ -41,6 +41,13 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
+
+    /// <summary>
+    /// Largest value the module's numeric(18,2) money columns can hold. Validation must
+    /// reject anything above it: PostgreSQL would otherwise raise 22003 at save time and
+    /// the caller would see a 500 instead of a validation failure.
+    /// </summary>
+    internal const decimal MaxMoney = 9_999_999_999_999_999.99m;
     private Guid? ActorId
     {
         get
@@ -662,7 +669,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (CleanText(description) is { Length: > 2000 }) return "The description must be at most 2000 characters.";
         if (CleanText(descriptionUrdu) is { Length: > 2000 }) return "The Urdu description must be at most 2000 characters.";
         if (!IsAbsoluteHttpUrl(imageUrl)) return "The product image must be an absolute http or https URL.";
-        if (basePrice is < 0) return "The base price cannot be negative.";
+        if (basePrice is < 0 or > MaxMoney) return "The base price must be between zero and the supported maximum.";
         var normalized = NormalizeCurrency(currency);
         if (normalized.Length != 3 || normalized.Any(c => c is < 'A' or > 'Z'))
             return "The currency must be a three-letter currency code.";

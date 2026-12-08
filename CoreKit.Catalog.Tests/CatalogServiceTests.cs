@@ -92,7 +92,7 @@ public sealed class CatalogServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Create_product_rejects_a_missing_name_and_a_negative_price()
+    public async Task Create_product_rejects_a_missing_name_and_out_of_range_prices()
     {
         var tenantId = Guid.NewGuid();
         SetupTenant(tenantId);
@@ -105,6 +105,12 @@ public sealed class CatalogServiceTests : IDisposable
         var negative = await service.CreateProductAsync(new CreateCatalogProductRequest("Fries", BasePrice: -1m));
         Assert.False(negative.IsSuccess);
         Assert.Equal("catalog.validation", negative.Failure!.Code);
+
+        // Beyond numeric(18,2): must be a validation failure, not a 22003-driven 500.
+        var tooLarge = await service.CreateProductAsync(
+            new CreateCatalogProductRequest("Fries", BasePrice: 10_000_000_000_000_000m));
+        Assert.False(tooLarge.IsSuccess);
+        Assert.Equal("catalog.validation", tooLarge.Failure!.Code);
         Assert.Equal(0, await _db.Products.IgnoreQueryFilters().CountAsync());
     }
 

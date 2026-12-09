@@ -62,22 +62,17 @@ public sealed class OrdersHttpTests
     }
 
     [Fact]
-    public async Task Staff_placement_without_a_tenant_scope_is_refused_by_the_access_filter()
+    public async Task Staff_placement_without_the_orders_permission_is_403()
     {
-        // A registered, verified user who belongs to NO tenant has no scope
-        // to evaluate orders.create against. The RequireAccess filter's
-        // documented contract (CoreKit.Access RequireAccess.cs) is: 400
-        // without a scope, 401 when not signed in, 403 without the
-        // permission — so a scopeless caller is refused with 400 before the
-        // service is ever reached (not 401: they ARE authenticated; the
-        // in-tenant 403 case is pinned at the service layer by
-        // CoreKit.Orders.Tests' permission-checker facts).
+        // A registered, verified user who belongs to NO tenant holds no
+        // tenant permissions at all: the orders.create filter must refuse
+        // with 403 (not 401 — they ARE authenticated — and not 404/500).
         var token = await RegisterVerifyLoginNoTenantAsync();
 
         var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
             StaffOrderBody(Guid.NewGuid(), "http-noperm-1"));
 
-        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
         Assert.DoesNotContain("orders.not_found", body, StringComparison.Ordinal);
     }
 
@@ -135,6 +130,102 @@ public sealed class OrdersHttpTests
         Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
     }
 
+    [Fact]
+    public async Task Discount_placement_without_any_tenant_permission_is_403()
+    {
+        // D-118 (F1): a discount-carrying placement from an authenticated
+        // user with NO tenant permissions is refused at the HTTP layer —
+        // the orders.create filter fires before the service's own
+        // orders.discount check ever runs.
+        var token = await RegisterVerifyLoginNoTenantAsync();
+
+        var (status, _) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
+            DiscountOrderBody(Guid.NewGuid(), "http-disc-noperm-1"));
+
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+    }
+
+    [Fact]
+    public async Task Discount_placement_by_the_owner_reaches_the_service()
+    {
+        // The tenant-A owner holds orders.discount through the Owner
+        // template (D-118): the discount fields bind, the service's fresh
+        // discount guard passes, and placement reaches branch resolution —
+        // an unknown branch is the service's own orders.not_found.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/", _fx.TenantAToken,
+            DiscountOrderBody(Guid.NewGuid(), "http-disc-owner-1"));
+
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task The_staff_receipt_route_is_mapped_and_guarded()
+    {
+        // D-119 (F2): GET /orders/{id}/receipt under orders.view.
+        var orderId = Guid.NewGuid();
+
+        // Anonymous: refused by authorization before anything else.
+        var (status, _) = await _fx.SendAsync(HttpMethod.Get, $"/orders/{orderId}/receipt", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+
+        // The owner (orders.view via the Owner template) reaches the
+        // service: an unknown order is orders.not_found, proving the route,
+        // the permission filter and the service are all wired.
+        (status, var body) = await _fx.SendAsync(HttpMethod.Get, $"/orders/{orderId}/receipt", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task The_notification_routes_are_mapped_and_guarded()
+    {
+        // D-119 (F3): the staff inbox routes under orders.view.
+        var (status, _) = await _fx.SendAsync(HttpMethod.Get, "/orders/notifications", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        (status, _) = await _fx.SendAsync(HttpMethod.Get, "/orders/notifications/unread-count", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        (status, _) = await _fx.SendAsync(HttpMethod.Post, $"/orders/notifications/{Guid.NewGuid()}/read", null, new { });
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+
+        // The owner reaches the inbox: an empty page and a zero unread
+        // count (this fixture places no orders).
+        (status, var body) = await _fx.SendAsync(HttpMethod.Get, "/orders/notifications", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using (var doc = JsonDocument.Parse(body))
+            Assert.Equal(0, doc.RootElement.GetProperty("totalCount").GetInt32());
+
+        (status, body) = await _fx.SendAsync(HttpMethod.Get, "/orders/notifications/unread-count", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(0, JsonDocument.Parse(body).RootElement.GetInt32());
+
+        // Mark-read of an unknown notification is the service's not-found.
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, $"/orders/notifications/{Guid.NewGuid()}/read",
+            _fx.TenantAToken, new { });
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using var readDoc = JsonDocument.Parse(body);
+        Assert.Equal("orders.not_found", readDoc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    private static object DiscountOrderBody(Guid branchId, string idempotencyKey) => new
+    {
+        branchId,
+        channel = 1, // Staff
+        orderType = 0, // Takeaway
+        lines = new[]
+        {
+            new { menuItemId = Guid.NewGuid(), variantId = (Guid?)null, modifierIds = Array.Empty<Guid>(), quantity = 1, notes = (string?)null }
+        },
+        customerName = "Http Customer",
+        customerPhone = "03001234567",
+        idempotencyKey,
+        discountType = 1, // Percent (the host carries no string-enum converter)
+        discountValue = 10m,
+        discountReason = "HTTP discount test",
+    };
+
     // -- Public plane -------------------------------------------------------
 
     [Fact]
@@ -184,18 +275,50 @@ public sealed class OrdersHttpTests
         Assert.Equal(NormalizeTraceId(firstBody),
             NormalizeTraceId(await otherPhone.Content.ReadAsStringAsync()));
 
-        // The old GET-with-query-param route is gone: the path now exists
-        // only as POST, so a GET serves no order data. The exact refusal
-        // shape is pipeline-dependent (the N-13 fallback policy challenges
-        // the method-mismatched request with 401 before a 405 can be
-        // produced; 404 is the other honest shape) — the invariant pinned
-        // here is that the phone-in-URL lookup is dead, not one shape.
+        // The old GET-with-query-param route is gone.
         using var getResponse = await Client.GetAsync(
             $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001?phone=03001234567");
-        Assert.Contains(getResponse.StatusCode,
-            new[] { HttpStatusCode.Unauthorized, HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
-        Assert.DoesNotContain("orderNumber",
-            await getResponse.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.NotFound, getResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task Public_receipt_lookup_stays_oracle_free_including_malformed_bodies()
+    {
+        // D-119 (F2): the public receipt is a clone of the status lookup —
+        // POST, phone in the body, hand-read under the 4 KB cap, and EVERY
+        // failure (unknown number, wrong phone, malformed or oversized
+        // body) is the one identical orders.not_found.
+        var unknownNumber = await PostPublicReceipt("DK-main-20261208-0001", "03001234567");
+        var otherPhone = await PostPublicReceipt("DK-main-20261208-0001", "03007654321");
+
+        Assert.Equal(HttpStatusCode.NotFound, unknownNumber.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, otherPhone.StatusCode);
+        var firstBody = await unknownNumber.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(firstBody))
+            Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await otherPhone.Content.ReadAsStringAsync()));
+
+        // A malformed body is indistinguishable from an unknown order —
+        // never a framework 400 shape.
+        using var malformedRequest = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001/receipt");
+        malformedRequest.Content = new StringContent("{not json", Encoding.UTF8, "application/json");
+        using var malformedResponse = await Client.SendAsync(malformedRequest);
+        Assert.Equal(HttpStatusCode.NotFound, malformedResponse.StatusCode);
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await malformedResponse.Content.ReadAsStringAsync()));
+
+        // An oversized body (> 4 KB) collapses to the same not-found.
+        var padded = new string('x', 5 * 1024);
+        using var oversizedRequest = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001/receipt");
+        oversizedRequest.Content = new StringContent(
+            $$"""{"phone":"{{padded}}"}""", Encoding.UTF8, "application/json");
+        using var oversizedResponse = await Client.SendAsync(oversizedRequest);
+        Assert.Equal(HttpStatusCode.NotFound, oversizedResponse.StatusCode);
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await oversizedResponse.Content.ReadAsStringAsync()));
     }
 
     // -- Helpers ------------------------------------------------------------
@@ -221,6 +344,14 @@ public sealed class OrdersHttpTests
     {
         using var request = new HttpRequestMessage(HttpMethod.Post,
             $"/s/{WebHttpSeed.PublicSlug}/orders/{orderNumber}/status");
+        request.Content = JsonContent.Create(new { phone });
+        return await Client.SendAsync(request);
+    }
+
+    private async Task<HttpResponseMessage> PostPublicReceipt(string orderNumber, string phone)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/orders/{orderNumber}/receipt");
         request.Content = JsonContent.Create(new { phone });
         return await Client.SendAsync(request);
     }

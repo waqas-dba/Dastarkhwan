@@ -271,6 +271,25 @@ menu side only.
 | `CAT_BranchItemOverrides` | none — `MenuItemId` FK | **(b)** child via **two hops**: `MenuItemId` → `CAT_MenuItems.Id`, then `MenuId` → `CAT_Menus.Id` |
 | `CAT_ImportRows` | none — `SessionId` FK | **(b)** child via parent: `SessionId` → `CAT_ImportSessions.Id` |
 
+**Schema `orders`** (`OrdersDbContext`) — added 2026-12-09 (D-103, the Orders
+module build). Per D-033(d) the module ships its EF query filters immediately
+and its RLS policies in its own migration (`AddRowLevelSecurityPolicies`);
+runtime stays gated by `Access:Rls:Enabled` (default false). `ORD_Orders`
+carries `TenantId` with the fail-closed query filter; children carry none and
+are reached through the filtered parent. `ORD_OrderCounters` carries
+`TenantId` but deliberately has **no** query filter (allocation runs under
+`pg_advisory_xact_lock` across the tenant's counters; its policy below is the
+isolation control). Policy count: 39 → 45.
+
+| Table | Tenant key | Class |
+|---|---|---|
+| `ORD_Orders` | `TenantId` | (a) |
+| `ORD_OrderCounters` | `TenantId` (no EF query filter — see note above) | (a) |
+| `ORD_OrderItems` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
+| `ORD_OrderStatusHistory` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
+| `ORD_OrderPayments` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
+| `ORD_OrderItemModifiers` | none — `OrderItemId` FK | **(b)** child via **two hops**: `OrderItemId` → `ORD_OrderItems.Id`, then `OrderId` → `ORD_Orders.Id` |
+
 ---
 
 ## 3. Policy pattern

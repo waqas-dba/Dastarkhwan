@@ -84,6 +84,16 @@ public sealed class Order
     public DateTime? AssignedRiderAtUtc { get; set; }
     /// <summary>Which staff member made the current assignment.</summary>
     public Guid? AssignedRiderByUserId { get; set; }
+    // Dine-in link (D-121, F5): set once at placement for DineIn orders and
+    // null for every other type. Plain values — the session is Orders' own
+    // row (same schema, deliberately no FK: the session row and its orders
+    // are written by different operations, and the (TenantId, TableSessionId)
+    // index is the access path); the table is Store's furniture, referenced
+    // by value like StoreId/BranchId.
+    /// <summary>The table session this dine-in order belongs to.</summary>
+    public Guid? TableSessionId { get; set; }
+    /// <summary>The table this dine-in order was placed for.</summary>
+    public Guid? TableId { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

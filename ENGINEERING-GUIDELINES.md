@@ -101,6 +101,17 @@ Do not start frontend/UI work or later business workflows until their roadmap de
 - Explain required breaking changes before implementation.
 - Do not assume planned architecture is already implemented; verify source and tests.
 
+### Request validation (FluentValidation — D-135)
+
+- Validators live in the owning module's implementation project, in its `Validation/` folder: one sealed `AbstractValidator<T>` per request DTO, named `<RequestType>Validator`. Contracts projects stay pure — never add the FluentValidation package (12.0.0) to a `*.Contracts` project. Integration validates only its own DTOs; it never grows validators for other modules' DTOs.
+- Registration is one `AddValidatorsFromAssemblyContaining<…>()` line in the module's own registration extension. No central registration in Web or Integration.
+- Execution is at the service boundary, exactly once: the owning service takes an optional trailing `IValidator<T>` constructor parameter falling back to `new <T>Validator()`, and calls `await validator.ValidateAsync(request, ct)` at the position the manual check ran (after any authorization/feature gate that preceded it). Failure returns the module's existing validation result, which renders as the canonical D-059 envelope — first message only, no `errors` dictionary, no `code` key, no `instance`.
+- Rules are lifted verbatim from the manual check, constant or helper they replace (cite the source in the validator's doc comment); never invent a limit. Collection caps mirror the service constants behind them.
+- What stays in services, never in validators: authorization and scope validity, tenant ownership/membership, business invariants and transitions, entitlement gating, and database existence/uniqueness (PostgreSQL arbitrates). Per-row staged import errors stay staged, by design.
+- No database-dependent validators: no `MustAsync`, no injected repositories, DbContexts or services in a validator. Validators are dependency-free and acyclic (child validators for nested DTOs belong to the same module); a validator never invokes the pipeline, and validation must not create circular project or service dependencies.
+- Oracle-free surfaces stay oracle-free: where a route guarantees one identical failure (e.g. table-QR validation), the validator is rule-free by design rather than per-field.
+- Adding a validator: create it in `Validation/` (assembly scanning registers it automatically), wire execution in the owning service, and add unit tests in the module suite's `Validation/` folder pinning the valid, invalid and boundary cases before removing the manual check it replaces.
+
 ## 9. Security, data, and quality rules
 
 - All authorization decisions must be server-side.

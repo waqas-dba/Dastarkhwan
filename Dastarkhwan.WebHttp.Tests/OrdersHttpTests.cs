@@ -579,6 +579,70 @@ public sealed class OrdersHttpTests
         Assert.DoesNotContain("salesTotal", body, StringComparison.Ordinal);
     }
 
+    // -- Customers (A-01) ---------------------------------------------------
+
+    [Fact]
+    public async Task The_customer_routes_answer_for_the_owner_and_reject_anonymous_callers()
+    {
+        // A-01 (D-131): the staff customer book is mapped under
+        // orders.view — the list answers for the owner (an empty page:
+        // this fixture seeds no orders), and anonymous callers are 401
+        // on reads and writes alike. There is no public-plane customer
+        // surface at all.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Get, "/orders/customers", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal(0, doc.RootElement.GetProperty("totalCount").GetInt32());
+
+        var (anonStatus, _) = await _fx.SendAsync(HttpMethod.Get, "/orders/customers", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonStatus);
+
+        var (anonWriteStatus, _) = await _fx.SendAsync(HttpMethod.Put,
+            $"/orders/customers/{Guid.NewGuid()}", null, new { notes = "x", preferences = (string?)null });
+        Assert.Equal(HttpStatusCode.Unauthorized, anonWriteStatus);
+
+        // An unknown customer id reaches the service and answers its
+        // own orders.not_found (the route is mapped and guarded, not
+        // shadowed by /{orderId:guid}).
+        var (missingStatus, missingBody) = await _fx.SendAsync(HttpMethod.Get,
+            $"/orders/customers/{Guid.NewGuid()}", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.NotFound, missingStatus);
+        using var missingDoc = JsonDocument.Parse(missingBody);
+        Assert.Equal("orders.not_found", missingDoc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task The_customer_history_route_is_mapped_and_guarded_like_the_detail_route()
+    {
+        // A-01 (D-131): GET /orders/customers/{id}/orders follows list
+        // semantics — an unknown customer is an empty page for the
+        // owner, and anonymous callers are 401.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Get,
+            $"/orders/customers/{Guid.NewGuid()}/orders", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal(0, doc.RootElement.GetProperty("totalCount").GetInt32());
+
+        var (anonStatus, _) = await _fx.SendAsync(HttpMethod.Get,
+            $"/orders/customers/{Guid.NewGuid()}/orders", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonStatus);
+    }
+
+    [Fact]
+    public async Task A_customer_write_route_without_a_tenant_scope_is_refused_by_the_access_filter()
+    {
+        // Same RequireAccess contract as the other write routes: an
+        // authenticated user with NO tenant scope is refused (400)
+        // before the service is reached.
+        var token = await RegisterVerifyLoginNoTenantAsync("customers");
+
+        var (status, body) = await _fx.SendAsync(HttpMethod.Put,
+            $"/orders/customers/{Guid.NewGuid()}", token, new { notes = "x", preferences = (string?)null });
+
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.DoesNotContain("normalizedPhone", body, StringComparison.Ordinal);
+    }
+
     // -- Helpers ------------------------------------------------------------
 
     private async Task<HttpResponseMessage> PostPublicOrder(string slug, string branchCode, string idempotencyKey)
@@ -640,6 +704,9 @@ public sealed class OrdersHttpTests
             // number is a unique login identifier, so reusing the staff
             // caller's number makes this registration fail validation.
             "reports" => "03001110011",
+            // A-01: the customers caller needs its OWN mobile too (same
+            // unique-login-identifier reason as the reports caller).
+            "customers" => "03001110012",
             _ => "03001110009",
         };
         const string password = "WebHttp!NoPerm-2026";

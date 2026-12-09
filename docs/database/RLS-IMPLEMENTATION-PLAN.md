@@ -166,11 +166,14 @@ extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
 - **(d) Excluded** — no policy in this gate, with the reason stated. Per D-033 the
   Identity schema is excluded.
 
-**Counts: (a) 25 · (b) 21 · (c) 6 · (d) 6 · total 58 tables.**
-(Policy-bearing: the 25 (a) + 21 (b) + `ACCESS_PlatformMembers` via template
-(d) = 47 tables; the five (c) catalog/reference tables and the six (d) tables
+**Counts: (a) 27 · (b) 23 · (c) 6 · (d) 6 · total 62 tables.**
+(Policy-bearing: the 27 (a) + 23 (b) + `ACCESS_PlatformMembers` via template
+(d) = 51 tables; the five (c) catalog/reference tables and the six (d) tables
 carry no policy. The 46th policy is `ORD_OrderNotifications` (D-119); the
-47th is `ORD_TableSessions` (D-121).)
+47th is `ORD_TableSessions` (D-121); the 48th is
+`ORD_OrderNotificationReads` (D-124, B-06); the 49th is `ORD_DataErasureLogs`
+(D-128, B-21); the 50th and 51st are `ORD_Customers` and
+`ORD_CustomerAddresses` (D-131, A-01).)
 
 **Schema `identity`** (`IdentityDbContext`) — no tenant column exists; a user is a
 global identity that can belong to many tenants. Per D-033 the whole schema is
@@ -289,17 +292,29 @@ migration that creates the table: policy count 45 → 46. **D-121 (2026-12-09)
 adds `ORD_TableSessions`** — tenant-direct like `ORD_Orders`, WITH the
 fail-closed query filter — and its policy in the
 `AddTableSessionsAndDineInOrderLink` migration that creates the table:
-policy count 46 → 47.
+policy count 46 → 47. **D-124 (2026-12-09, B-06) adds
+`ORD_OrderNotificationReads`** (child via parent over
+`ORD_OrderNotifications`): policy count 47 → 48. **D-128 (2026-12-09,
+B-21) adds `ORD_DataErasureLogs`** — tenant-direct WITH the fail-closed
+query filter: policy count 48 → 49. **D-131 (2026-12-09, A-01) adds
+`ORD_Customers`** — tenant-direct like `ORD_Orders`, WITH the
+fail-closed query filter — **and `ORD_CustomerAddresses`** — child via
+parent over `ORD_Customers` — with both policies in the `AddCustomers`
+migration that creates the tables: policy count 49 → 51.
 
 | Table | Tenant key | Class |
 |---|---|---|
 | `ORD_Orders` | `TenantId` | (a) |
 | `ORD_OrderNotifications` | `TenantId` | (a) |
 | `ORD_TableSessions` | `TenantId` | (a) |
+| `ORD_DataErasureLogs` | `TenantId` | (a) |
+| `ORD_Customers` | `TenantId` | (a) |
 | `ORD_OrderCounters` | `TenantId` (no EF query filter — see note above) | (a) |
 | `ORD_OrderItems` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
 | `ORD_OrderStatusHistory` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
 | `ORD_OrderPayments` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
+| `ORD_OrderNotificationReads` | none — `NotificationId` FK | **(b)** child via parent: `NotificationId` → `ORD_OrderNotifications.Id` |
+| `ORD_CustomerAddresses` | none — `CustomerId` FK | **(b)** child via parent: `CustomerId` → `ORD_Customers.Id` |
 | `ORD_OrderItemModifiers` | none — `OrderItemId` FK | **(b)** child via **two hops**: `OrderItemId` → `ORD_OrderItems.Id`, then `OrderId` → `ORD_Orders.Id` |
 
 ---

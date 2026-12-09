@@ -21,6 +21,11 @@ public sealed partial class OrderService : IOrderDataErasureService, IOrderPlace
     /// showing a fabricated person.</summary>
     public const string ErasedCustomerName = "Erased customer";
 
+    /// <summary>The replacement address text on an anonymised customer
+    /// address (A-01, D-131): a fixed marker like the name above — the
+    /// column is required, so the text is replaced, not nulled.</summary>
+    public const string ErasedAddressText = "Erased address";
+
     public async Task<OrdersResult<OrderDataErasureResultDto>> EraseTenantCustomerDataAsync(
         EraseTenantCustomerDataRequest request, CancellationToken ct = default)
     {
@@ -86,6 +91,50 @@ public sealed partial class OrderService : IOrderDataErasureService, IOrderPlace
                 session.CustomerName = ErasedCustomerName;
                 session.CustomerPhone = null;
                 sessionsAnonymised++;
+            }
+            // A-01 (D-131): the customer records this erasure originally
+            // predated (B-21 landed before A-01 existed). Without this
+            // leg the personal data would survive erasure concentrated
+            // in ORD_Customers / ORD_CustomerAddresses — the two tables
+            // the A-01 design obliged B-21's operation to cover. Same
+            // discipline as the order rows: identifying fields are
+            // anonymised; operational facts (order counts, first/last
+            // order timestamps) stay, so the books remain reconcilable.
+            // The phone is the record's unique identity within the
+            // tenant, so it cannot be blanked like an order's phone
+            // (the (TenantId, NormalizedPhone) unique index would
+            // collide across erased rows): it is replaced by a per-row
+            // non-identifying placeholder derived from the row's own
+            // random Guid ("erased-" + 12 hex chars = 19, inside the
+            // 20-char column), which also makes a second erasure
+            // recognise the row as already erased.
+            var customers = await _db.Customers.IgnoreQueryFilters()
+                .Where(x => x.TenantId == request.TenantId)
+                .ToListAsync(ct);
+            foreach (var customer in customers)
+            {
+                if (customer.DisplayName == ErasedCustomerName
+                    && customer.NormalizedPhone.StartsWith("erased-", StringComparison.Ordinal))
+                    continue;
+                customer.DisplayName = ErasedCustomerName;
+                customer.NormalizedPhone = "erased-" + customer.Id.ToString("N")[..12];
+                customer.Notes = null;
+                customer.Preferences = null;
+                customer.UpdatedAtUtc = now;
+                customer.ConcurrencyStamp = Guid.NewGuid();
+            }
+            var customerIds = customers.Select(x => x.Id).ToArray();
+            var customerAddresses = await _db.CustomerAddresses
+                .Where(x => customerIds.Contains(x.CustomerId))
+                .ToListAsync(ct);
+            foreach (var address in customerAddresses)
+            {
+                if (address.AddressText == ErasedAddressText && address.DeliveryInstructions is null)
+                    continue;
+                address.AddressText = ErasedAddressText;
+                address.DeliveryInstructions = null;
+                address.UpdatedAtUtc = now;
+                address.ConcurrencyStamp = Guid.NewGuid();
             }
             // The audit row commits or rolls back WITH the anonymisation.
             _db.DataErasureLogs.Add(new OrderDataErasureLog

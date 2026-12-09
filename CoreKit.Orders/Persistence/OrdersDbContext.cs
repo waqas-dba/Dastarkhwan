@@ -42,6 +42,8 @@ public sealed class OrdersDbContext : DbContext
     public DbSet<OrderNotificationRead> OrderNotificationReads => Set<OrderNotificationRead>();
     public DbSet<TableSession> TableSessions => Set<TableSession>();
     public DbSet<OrderDataErasureLog> DataErasureLogs => Set<OrderDataErasureLog>();
+    public DbSet<Customer> Customers => Set<Customer>();
+    public DbSet<CustomerAddress> CustomerAddresses => Set<CustomerAddress>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -120,6 +122,9 @@ public sealed class OrdersDbContext : DbContext
             // Dine-in (D-121): a session's orders are read through the
             // session link (the running bill), never by scanning the table.
             e.HasIndex(x => new { x.TenantId, x.TableSessionId });
+            // Customer link (A-01, D-131): a customer's order history is
+            // read through this plain-value link (no FK — see the entity).
+            e.HasIndex(x => new { x.TenantId, x.CustomerId });
             e.HasMany(x => x.Items).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.History).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.Payments).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
@@ -241,6 +246,43 @@ public sealed class OrdersDbContext : DbContext
             e.ToTable("ORD_DataErasureLogs"); e.HasKey(x => x.Id);
             e.Property(x => x.Reason).HasMaxLength(500);
             e.HasIndex(x => new { x.TenantId, x.ErasedAtUtc });
+        });
+        b.Entity<Customer>(e =>
+        {
+            // Classification (a) tenant-direct (A-01, D-131): a customer
+            // record is a tenant-owned root like ORD_Orders, so it carries
+            // the same fail-closed filter. The placement upsert runs on
+            // planes with and without an ambient tenant, so it opts out
+            // per query with IgnoreQueryFilters() + an explicit TenantId
+            // (the public-plane discipline).
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("ORD_Customers"); e.HasKey(x => x.Id);
+            e.Property(x => x.NormalizedPhone).HasMaxLength(20).IsRequired();
+            e.Property(x => x.DisplayName).HasMaxLength(160).IsRequired();
+            e.Property(x => x.Notes).HasMaxLength(1000);
+            e.Property(x => x.Preferences).HasMaxLength(1000);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // The upsert arbitrator (A-01, D-131): one customer per
+            // (tenant, normalized phone). The index name is PINNED here
+            // so the placement catch can identify a violation on it by
+            // the PostgreSQL constraint name.
+            e.HasIndex(x => new { x.TenantId, x.NormalizedPhone }).IsUnique()
+                .HasDatabaseName("IX_ORD_Customers_TenantId_NormalizedPhone");
+            // The recent-customers list ordering (LastOrderAtUtc desc).
+            e.HasIndex(x => new { x.TenantId, x.LastOrderAtUtc });
+            e.HasMany(x => x.Addresses).WithOne(x => x.Customer).HasForeignKey(x => x.CustomerId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CustomerAddress>(e =>
+        {
+            // No tenant filter — child via parent (classification (b),
+            // template (c)): reached only through the tenant-filtered
+            // customer.
+            e.ToTable("ORD_CustomerAddresses"); e.HasKey(x => x.Id);
+            e.Property(x => x.AddressText).HasMaxLength(1000).IsRequired();
+            e.Property(x => x.DeliveryInstructions).HasMaxLength(1000);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => x.CustomerId);
+            e.HasIndex(x => new { x.CustomerId, x.LastUsedAtUtc });
         });
         b.Entity<OrderCounter>(e =>
         {

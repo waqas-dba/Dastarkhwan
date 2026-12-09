@@ -122,6 +122,14 @@ public sealed class Order
     /// hashing discipline as IdempotencyFingerprint, over the narrower
     /// duplicate inputs. Null on orders placed before the field existed.</summary>
     public string? DuplicateLineHash { get; set; }
+    /// <summary>The customer record this order belongs to (A-01, D-131):
+    /// a plain value, deliberately NO FK (the D-121 TableSessionId
+    /// precedent) — the link is written inside the placement transaction
+    /// by the customer upsert, and the (TenantId, CustomerId) index is
+    /// the access path for the customer's order history. Null on orders
+    /// the migration backfill could not link (matched defensively by
+    /// phone on the history read).</summary>
+    public Guid? CustomerId { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

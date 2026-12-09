@@ -801,6 +801,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         });
 
         // -- Numbered insert in ONE transaction (§14) ---------------------------
+        // A-01 (D-131): the insert runs in a bounded retry loop (at most
+        // ONE retry) for the customer-upsert race alone — two branches of
+        // one tenant taking a first-ever order for the same phone in the
+        // same instant, where the loser's save hits the customer unique
+        // index. Every other outcome exits the loop on its first pass,
+        // exactly as before.
+        for (var attempt = 0; ; attempt++)
+        {
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
         try
         {
@@ -846,6 +854,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // An idempotent replay returns earlier and never reaches here,
             // so a replay never duplicates the notification.
             StageNotification(order, OrderNotificationKind.NewOrder);
+            // A-01 (D-131): the customer upsert rides the SAME placement
+            // transaction, beside the notification — load-or-create the
+            // customer for this order's (tenant, normalized phone),
+            // maintain its counters, capture the delivery address, and
+            // link order.CustomerId before the save. A replay never
+            // reaches here, so it never double-counts.
+            await UpsertCustomerForOrderAsync(order, ct);
             await _db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
             return OrdersResult<Guid?>.Success(order.Id);
@@ -862,7 +877,19 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     ? OrdersResult<Guid?>.Success(winner.Id)
                     : Fail<Guid?>("orders.idempotency_conflict",
                         "Idempotency key was already used with different order details.", 409);
+            // A-01 (D-131): no idempotency winner, but the violation was
+            // the customer unique index — a concurrent first order for
+            // the same phone at another branch won the customer insert.
+            // The customer row now exists, so ONE retry takes the
+            // upsert's update path; the retry is safe because the
+            // number allocation and the idempotency semantics re-run
+            // inside the new transaction exactly as on a first pass.
+            // A second failure propagates as before.
+            if (attempt == 0
+                && await IsCustomerUniqueRaceAsync(ex, input.TenantId, order.CustomerPhone, ct))
+                continue;
             throw;
+        }
         }
     }
 

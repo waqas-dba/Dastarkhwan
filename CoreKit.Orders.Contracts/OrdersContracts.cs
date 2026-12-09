@@ -381,6 +381,46 @@ public sealed record StaffActivityDto(Guid UserId, int OrdersCreated, int Orders
     int PaymentsRecorded, decimal PaymentsCollectedAmount, decimal RefundsRecordedAmount,
     int DeliveriesAssigned, int SessionsServed);
 
+/// <summary>One row of the staff customer list (A-01, D-131 — PRD §7):
+/// the derived facts only. HasNotes flags a staff note/preference
+/// existing without exposing its content on the list surface.</summary>
+public sealed record CustomerListItemDto(Guid Id, string DisplayName, string NormalizedPhone,
+    int OrderCount, DateTime LastOrderAtUtc, bool HasNotes);
+
+/// <summary>One saved address in a customer's book (A-01, D-131).</summary>
+public sealed record CustomerAddressDto(Guid Id, string AddressText, string? DeliveryInstructions,
+    bool IsDefault, DateTime LastUsedAtUtc, Guid ConcurrencyStamp);
+
+/// <summary>The full staff customer read (A-01, D-131): the derived
+/// facts, the staff-owned Notes/Preferences, and the address book
+/// (default first, then most recently used). Staff plane only — no
+/// public projection of this record exists.</summary>
+public sealed record CustomerDetailDto(Guid Id, string DisplayName, string NormalizedPhone,
+    string? Notes, string? Preferences, int OrderCount,
+    DateTime FirstOrderAtUtc, DateTime LastOrderAtUtc, Guid ConcurrencyStamp,
+    IReadOnlyList<CustomerAddressDto> Addresses);
+
+/// <summary>Customer list filters (A-01, D-131). Search matches name
+/// (substring, case-insensitive) OR phone: when the search text
+/// normalizes via OrdersPhone it matches the normalized phone
+/// exactly/prefix; otherwise it is matched as a raw phone-prefix AND
+/// a name substring (staff paste partial numbers constantly). Paging
+/// is bounded by the service.</summary>
+public sealed record CustomerListQuery(string? Search = null, int Page = 1, int PageSize = 20);
+
+/// <summary>Staff-owned customer fields only (A-01, D-131).
+/// DisplayName is NOT here: it is a derived fact refreshed at
+/// placement. Null clears the field.</summary>
+public sealed record UpdateCustomerRequest(string? Notes, string? Preferences,
+    Guid? ExpectedConcurrencyStamp = null);
+
+/// <summary>One address-book write (A-01, D-131): the address text
+/// (required, ≤1000), optional delivery instructions (≤1000), and
+/// whether this address becomes the customer's default (clearing the
+/// previous default in the same save).</summary>
+public sealed record SaveCustomerAddressRequest(string AddressText, string? DeliveryInstructions = null,
+    bool IsDefault = false, Guid? ExpectedConcurrencyStamp = null);
+
 /// <summary>The public status-lookup request body (D-115, N-20): the
 /// customer's phone travels in a POST body, never in a URL query string
 /// (URLs are logged by proxies and browsers; a phone number is PII).</summary>
@@ -958,6 +998,55 @@ public interface ITableSessionService
     /// waiter who is not a tenant member answers orders.waiter_not_member
     /// (400) — the open-time validation and failure shape, reused.</summary>
     Task<OrdersResult<TableSessionDto>> AssignSessionWaiterAsync(Guid sessionId, AssignSessionWaiterRequest request, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Customer management (A-01, D-131 — PRD §7), implemented by the same
+/// OrderService as <see cref="IOrderService"/> (the ITableSessionService
+/// precedent). The customer record is a staff-side operational record
+/// derived from orders at placement, keyed by (tenant, normalized
+/// phone) — NOT a customer account: there is no customer-facing
+/// operation here and none may be added to any public plane. Reads
+/// require orders.view; staff edits require orders.update (fresh).
+/// No new permission keys: customer curation is order operations work.
+/// A foreign tenant's customer is orders.not_found on every operation.
+/// </summary>
+public interface IOrderCustomerService
+{
+    /// <summary>Lists the tenant's customers (orders.view), most
+    /// recent order first; guard failure answers an empty page (the
+    /// ListOrdersAsync pattern).</summary>
+    Task<OrdersPage<CustomerListItemDto>> ListCustomersAsync(CustomerListQuery query, CancellationToken ct = default);
+
+    /// <summary>One customer with its address book (orders.view).</summary>
+    Task<OrdersResult<CustomerDetailDto>> GetCustomerAsync(Guid customerId, CancellationToken ct = default);
+
+    /// <summary>Updates the staff-owned Notes/Preferences only
+    /// (orders.update, fresh). Over-length answers orders.validation;
+    /// a stale ExpectedConcurrencyStamp answers
+    /// orders.concurrency_conflict.</summary>
+    Task<OrdersResult<CustomerDetailDto>> UpdateCustomerAsync(Guid customerId, UpdateCustomerRequest request, CancellationToken ct = default);
+
+    /// <summary>Adds an address to the customer's book (orders.update,
+    /// fresh). A duplicate trimmed address text answers
+    /// orders.validation. Staff adds are NOT subject to the placement
+    /// auto-capture cap.</summary>
+    Task<OrdersResult<CustomerDetailDto>> AddCustomerAddressAsync(Guid customerId, SaveCustomerAddressRequest request, CancellationToken ct = default);
+
+    /// <summary>Edits one address of the customer (orders.update,
+    /// fresh); an address not of this customer is orders.not_found.</summary>
+    Task<OrdersResult<CustomerDetailDto>> UpdateCustomerAddressAsync(Guid customerId, Guid addressId, SaveCustomerAddressRequest request, CancellationToken ct = default);
+
+    /// <summary>Hard-deletes one address (orders.update, fresh).
+    /// Deleting the default promotes NO other address.</summary>
+    Task<OrdersResult<CustomerDetailDto>> DeleteCustomerAddressAsync(Guid customerId, Guid addressId, CancellationToken ct = default);
+
+    /// <summary>The customer's paged order history (orders.view),
+    /// reusing OrderSummaryDto: orders linked by CustomerId, plus the
+    /// defensive leg of unlinked orders whose phone matches the
+    /// customer's normalized phone. A missing customer answers an
+    /// empty page (list semantics).</summary>
+    Task<OrdersPage<OrderSummaryDto>> ListCustomerOrdersAsync(Guid customerId, int page, int pageSize, CancellationToken ct = default);
 }
 
 /// <summary>

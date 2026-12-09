@@ -44,6 +44,10 @@ public static class OrdersServiceCollectionExtensions
         // filters, shared projections).
         services.AddScoped<IPlatformOrderReadService>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<IOrderExportService>(sp => sp.GetRequiredService<OrderService>());
+        // A-01 (D-131): the customer-management surface sits on the same
+        // scoped OrderService (its operations share the guards, the
+        // tenant context and the placement upsert).
+        services.AddScoped<IOrderCustomerService>(sp => sp.GetRequiredService<OrderService>());
         return services;
     }
 }

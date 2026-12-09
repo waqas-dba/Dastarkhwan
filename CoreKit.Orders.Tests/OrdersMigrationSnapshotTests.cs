@@ -31,7 +31,9 @@ public sealed class OrdersMigrationSnapshotTests
         // D-124 (B-06): the per-user notification reads table.
         "ORD_OrderNotificationReads",
         // D-128 (B-21(a)): the data-erasure audit log.
-        "ORD_DataErasureLogs"
+        "ORD_DataErasureLogs",
+        // D-131 (A-01): the customer record and its address book.
+        "ORD_Customers", "ORD_CustomerAddresses"
     };
 
     [Fact]
@@ -54,7 +56,7 @@ public sealed class OrdersMigrationSnapshotTests
     }
 
     [Fact]
-    public void TheOrdersSchemaCarriesExactlyTheTenOrdTables()
+    public void TheOrdersSchemaCarriesExactlyTheTwelveOrdTables()
     {
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {
@@ -287,6 +289,71 @@ public sealed class OrdersMigrationSnapshotTests
         }
     }
 
+    [Fact]
+    public void CustomerTablesAndOrderLinkCarryTheirFacets()
+    {
+        // A-01 (D-131), the N-12 lesson applied to the new tables in
+        // BOTH models: the phone matches the order column's 20, the
+        // name its 160, notes/preferences/address/instructions are
+        // 1000; the (TenantId, NormalizedPhone) UNIQUE index is the
+        // upsert arbitrator and carries its PINNED name (the placement
+        // catch identifies violations by it); both entities carry the
+        // concurrency token; ORD_Orders gains the nullable plain-value
+        // CustomerId plus its (TenantId, CustomerId) read index.
+        foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
+        {
+            var customers = ByTable(model, "ORD_Customers");
+
+            var phone = customers.FindProperty("NormalizedPhone");
+            Assert.NotNull(phone);
+            Assert.Equal(20, phone!.GetMaxLength());
+            Assert.False(phone.IsNullable);
+
+            var name = customers.FindProperty("DisplayName");
+            Assert.NotNull(name);
+            Assert.Equal(160, name!.GetMaxLength());
+            Assert.False(name.IsNullable);
+
+            foreach (var field in new[] { "Notes", "Preferences" })
+            {
+                var property = customers.FindProperty(field);
+                Assert.NotNull(property);
+                Assert.Equal(1000, property!.GetMaxLength());
+                Assert.True(property.IsNullable);
+            }
+
+            Assert.True(customers.FindProperty("ConcurrencyStamp")!.IsConcurrencyToken);
+            Assert.Contains(customers.GetIndexes(), i => i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "TenantId", "NormalizedPhone" })
+                && i.GetDatabaseName() == "IX_ORD_Customers_TenantId_NormalizedPhone");
+            Assert.Contains(customers.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "TenantId", "LastOrderAtUtc" }));
+
+            var addresses = ByTable(model, "ORD_CustomerAddresses");
+            var text = addresses.FindProperty("AddressText");
+            Assert.NotNull(text);
+            Assert.Equal(1000, text!.GetMaxLength());
+            Assert.False(text.IsNullable);
+            var instructions = addresses.FindProperty("DeliveryInstructions");
+            Assert.NotNull(instructions);
+            Assert.Equal(1000, instructions!.GetMaxLength());
+            Assert.True(instructions.IsNullable);
+            Assert.True(addresses.FindProperty("ConcurrencyStamp")!.IsConcurrencyToken);
+            Assert.Contains(addresses.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "CustomerId" }));
+            Assert.Contains(addresses.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "CustomerId", "LastUsedAtUtc" }));
+
+            var orders = ByTable(model, "ORD_Orders");
+            var link = orders.FindProperty("CustomerId");
+            Assert.NotNull(link);
+            Assert.Equal(typeof(Guid?), link!.ClrType);
+            Assert.True(link.IsNullable);
+            Assert.Contains(orders.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "TenantId", "CustomerId" }));
+        }
+    }
+
     private static void AssertMoney(IModel model, string table, params string[] properties)
     {
         var entity = ByTable(model, table);
@@ -319,6 +386,10 @@ public sealed class OrdersMigrationSnapshotTests
         // parent — it is listed and counted directly, per tenant.
         Assert.NotEmpty(ByTable(model, "ORD_Orders").GetDeclaredQueryFilters());
         Assert.NotEmpty(ByTable(model, "ORD_OrderNotifications").GetDeclaredQueryFilters());
+        // A-01 (D-131): the customer record is tenant-direct like the
+        // order root, WITH the fail-closed filter; its address book is
+        // a child via parent and carries none.
+        Assert.NotEmpty(ByTable(model, "ORD_Customers").GetDeclaredQueryFilters());
 
         // Child via parent (classification (c)): no filter of their own —
         // reached only through the filtered parent. ORD_OrderCounters is
@@ -327,7 +398,7 @@ public sealed class OrdersMigrationSnapshotTests
         // only inside the creation transaction with an explicit tenant — the
         // public plane has no ambient tenant — and its PK is the
         // tenant+branch+date triple itself.
-        foreach (var table in new[] { "ORD_OrderItems", "ORD_OrderItemModifiers", "ORD_OrderStatusHistory", "ORD_OrderPayments", "ORD_OrderCounters" })
+        foreach (var table in new[] { "ORD_OrderItems", "ORD_OrderItemModifiers", "ORD_OrderStatusHistory", "ORD_OrderPayments", "ORD_OrderCounters", "ORD_CustomerAddresses" })
             Assert.Empty(ByTable(model, table).GetDeclaredQueryFilters());
     }
 

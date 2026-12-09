@@ -36,6 +36,13 @@ public sealed class Store
     public string? WebsiteUrl { get; set; }
     public string DefaultCurrency { get; set; } = "PKR";
     public string DefaultLocale { get; set; } = "en-PK";
+    /// <summary>The store-wide sales-tax rate as a percentage (D-118, F1):
+    /// one business = one tax registration/rate, so the rate lives here and
+    /// never per branch. 0 (the default) means "not configured — orders are
+    /// charged no tax", keeping every pre-F1 store back-compatible. Written
+    /// only through the dedicated tax operation; Orders snapshot the rate
+    /// onto each order at placement, so changing it never rewrites history.</summary>
+    public decimal TaxRatePercent { get; set; }
     public bool IsPublic { get; set; }
     public StoreStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
@@ -124,6 +131,20 @@ public sealed class StoreBranch
     public bool WhatsAppOrderingEnabled { get; set; }
     /// <summary>See <see cref="DineInEnabled"/>.</summary>
     public bool DeliveryEnabled { get; set; }
+    /// <summary>The branch's flat per-order delivery fee (D-118, F1): delivery
+    /// is dispatched per branch, so the fee is per branch — a store-level fee
+    /// could not differ between a city-centre and a suburban branch. 0 (the
+    /// default) means free delivery. A D-100 money value (≥ 0, ≤ 2dp),
+    /// written only through the dedicated delivery-settings operation and
+    /// snapshotted onto each Delivery order at placement.</summary>
+    public decimal DeliveryFeeAmount { get; set; }
+    /// <summary>The branch's delivery service-area radius in kilometres
+    /// (D-118, placed here for F4 so Store migrates once for the whole MVP
+    /// program): null (the default) means no geo restriction — the branch
+    /// delivers address-only. When set, placement validates the customer's
+    /// coordinates against the branch's location marker. Written through the
+    /// same delivery-settings operation as <see cref="DeliveryFeeAmount"/>.</summary>
+    public decimal? DeliveryRadiusKm { get; set; }
     public StoreBranchStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }

@@ -32,6 +32,29 @@ public sealed class WebHttpSurfaceTests
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    // N-13: the fallback authorization policy requires an authenticated user
+    // on every endpoint without its own metadata, while the audited anonymous
+    // surface stays reachable. The health probe carries AllowAnonymous
+    // explicitly, so it must still answer without credentials…
+    [Fact]
+    public async Task Health_live_stays_anonymous_under_the_fallback_policy()
+    {
+        using var response = await Client.GetAsync("/health/live");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    // …and a route that previously relied solely on its permission filter
+    // (tenant settings carry no RequireAuthorization of their own) is refused
+    // at the authorization middleware under the fallback policy.
+    [Fact]
+    public async Task Tenant_settings_route_without_a_token_is_401()
+    {
+        using var response = await Client.GetAsync($"/tenants/{Guid.NewGuid()}/settings/");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
     // Coverage item 2: the public profile of an Active, public store answers
     // 200 with the sanitized §D.10 projection — and nothing internal leaks:
     // neither the store's nor the tenant's Guid appears anywhere in the body,

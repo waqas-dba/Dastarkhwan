@@ -55,4 +55,12 @@ public static class IdentityAuditEventTypes
 
     /// <summary>MFA enrollment token was revoked by an administrator.</summary>
     public const string EnrollmentTokenRevoked = "identity.platform_mfa_enrollment_token_revoked";
+
+    /// <summary>A user filed a self-service account deletion request and the
+    /// account was deactivated (B-21(b), D-128).</summary>
+    public const string AccountDeletionRequested = "identity.account_deletion_requested";
+
+    /// <summary>A platform administrator executed a pending account deletion
+    /// request and the user was deleted (B-21(b), D-128).</summary>
+    public const string AccountDeletionExecuted = "identity.account_deletion_executed";
 }

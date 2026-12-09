@@ -47,6 +47,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IStoreAvailability _availability;
     private readonly IStorePublicLookup _publicLookup;
     private readonly ICatalogOrderValidator _validator;
+    private readonly ICatalogPublicOrderResolver _publicResolver;
     private readonly ICatalogPublishedMenuReader _menuReader;
     private readonly IBranchOrderingSettingsReader _orderingSettings;
     private readonly IOrdersStaffMembershipChecker _membership;
@@ -66,7 +67,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         ICatalogOrderValidator validator, ICatalogPublishedMenuReader menuReader,
         IBranchOrderingSettingsReader orderingSettings,
         IOrdersStaffMembershipChecker membership,
-        ITableContextResolver tableContexts)
+        ITableContextResolver tableContexts,
+        ICatalogPublicOrderResolver publicResolver)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -83,6 +85,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _orderingSettings = orderingSettings ?? throw new ArgumentNullException(nameof(orderingSettings));
         _membership = membership ?? throw new ArgumentNullException(nameof(membership));
         _tableContexts = tableContexts ?? throw new ArgumentNullException(nameof(tableContexts));
+        _publicResolver = publicResolver ?? throw new ArgumentNullException(nameof(publicResolver));
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -263,9 +266,18 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (branch is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
 
+        // D-123 (B-01): order-code lines are resolved to Guids BEFORE the
+        // one creation funnel — everything downstream (eligibility, the
+        // validator, snapshots, the idempotency fingerprint) sees the same
+        // Guid lines a staff placement carries, unchanged.
+        var lines = await ResolvePublicLinesAsync(store.TenantId, store.StoreId, branch.BranchId,
+            request.Lines, ct);
+        if (!lines.IsSuccess)
+            return Fail<PublicOrderPlacementDto>(lines.Failure!.Code, lines.Failure.Message, lines.Failure.HttpStatus);
+
         var created = await CreateOrderAsync(new CreationInput(
             store.TenantId, store.StoreId, branch.BranchId, branch.Code,
-            OrderChannel.Website, request.OrderType, request.Lines, request.CustomerName,
+            OrderChannel.Website, request.OrderType, lines.Value!, request.CustomerName,
             request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
             ActorUserId: null, OrderActorKind.Customer,
@@ -304,6 +316,57 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (main is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         return await PlacePublicOrderAsync(slug, main.Code, request, ct);
+    }
+
+    /// <summary>
+    /// Public-plane order-code resolution (D-123, B-01): a line is
+    /// code-addressed when it carries an OrderCode AND no MenuItemId (the
+    /// public menu exposes no Guids, so a real customer client can only ever
+    /// send codes); a line WITH a MenuItemId keeps Guid addressing and its
+    /// codes are ignored. Coded lines are resolved through Catalog's
+    /// ICatalogPublicOrderResolver in one call, in request order, and merged
+    /// back over the original lines (quantity and kitchen note preserved).
+    /// ANY resolution failure — stale version, malformed code, unknown
+    /// option — answers the one orders.price_changed refusal: the menu the
+    /// customer ordered from is not the menu that would be priced, which is
+    /// exactly the fact that code exists to report, and no wrong-item order
+    /// can ever be created from a code that does not resolve.
+    /// </summary>
+    private async Task<OrdersResult<IReadOnlyList<OrderLineRequest>>> ResolvePublicLinesAsync(
+        Guid tenantId, Guid storeId, Guid branchId, IReadOnlyList<OrderLineRequest> lines, CancellationToken ct)
+    {
+        if (lines is null || lines.Count == 0)
+            return OrdersResult<IReadOnlyList<OrderLineRequest>>.Success(
+                lines ?? Array.Empty<OrderLineRequest>());
+        var codedIndexes = new List<int>();
+        var coded = new List<CatalogPublicOrderLineRequest>();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            if (line is not null && line.MenuItemId == Guid.Empty
+                && !string.IsNullOrWhiteSpace(line.OrderCode))
+            {
+                codedIndexes.Add(i);
+                coded.Add(new CatalogPublicOrderLineRequest(line.OrderCode!, line.VariantOrderCode,
+                    line.ModifierOrderCodes ?? Array.Empty<string>(), line.Quantity));
+            }
+        }
+        if (coded.Count == 0)
+            return OrdersResult<IReadOnlyList<OrderLineRequest>>.Success(lines);
+        var resolution = await _publicResolver.ResolveAsync(
+            new CatalogPublicOrderResolutionRequest(tenantId, storeId, branchId, coded), ct);
+        if (!resolution.IsResolved)
+            return Fail<IReadOnlyList<OrderLineRequest>>("orders.price_changed",
+                "The menu has changed since it was viewed; please review the current menu and place the order again.", 409);
+        var merged = lines.ToArray();
+        for (var j = 0; j < codedIndexes.Count; j++)
+        {
+            var original = lines[codedIndexes[j]];
+            var resolvedLine = resolution.Lines[j];
+            merged[codedIndexes[j]] = new OrderLineRequest(resolvedLine.MenuItemId, resolvedLine.VariantId,
+                resolvedLine.ModifierIds, original.Quantity, original.Notes);
+        }
+        return OrdersResult<IReadOnlyList<OrderLineRequest>>.Success(merged);
     }
 
     /// <summary>
@@ -705,6 +768,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 UnitPrice = line.UnitPrice,
                 LineTotal = line.LineTotal,
                 Notes = string.IsNullOrWhiteSpace(requestLine.Notes) ? null : requestLine.Notes.Trim(),
+                // B-24: the product-level prep-notes default, merged onto the
+                // line at snapshot time from the same frozen published read
+                // the names came from — later product edits never rewrite it.
+                PrepNotes = menuItem.PrepNotes,
             };
             foreach (var modifierId in (requestLine.ModifierIds ?? Array.Empty<Guid>()).Distinct())
             {
@@ -945,18 +1012,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return new OrdersPage<OrderSummaryDto>(Array.Empty<OrderSummaryDto>(), 1, 0, 0);
         var page = Math.Max(1, query.Page);
         var pageSize = Math.Clamp(query.PageSize, 1, 100);
-        var q = _db.Orders.AsNoTracking().AsQueryable();
-        if (query.Status is { } status) q = q.Where(x => x.OrderStatus == status);
-        if (query.Channel is { } channel) q = q.Where(x => x.Channel == channel);
-        if (query.OrderType is { } type) q = q.Where(x => x.OrderType == type);
-        if (query.BranchId is { } branchId) q = q.Where(x => x.BranchId == branchId);
-        if (query.FromUtc is { } from) q = q.Where(x => x.CreatedAtUtc >= from);
-        if (query.ToUtc is { } to) q = q.Where(x => x.CreatedAtUtc <= to);
-        if (!string.IsNullOrWhiteSpace(query.Search))
-        {
-            var search = query.Search.Trim();
-            q = q.Where(x => x.OrderNumber.Contains(search) || x.CustomerPhone.Contains(search));
-        }
+        var q = ApplyListFilters(_db.Orders.AsNoTracking().AsQueryable(), query);
         var totalCount = await q.CountAsync(ct);
         var rows = await q
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
@@ -976,6 +1032,26 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return order is null
             ? Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404)
             : OrdersResult<OrderDetailDto>.Success(ProjectDetail(order));
+    }
+
+    /// <summary>The ONE OrderListQuery filter application (design §10): the
+    /// tenant list, the platform-support list (D-127, B-17) and the CSV
+    /// export (D-127, B-19) all run over exactly these predicates, so a
+    /// filter means the same thing on every surface that accepts it.</summary>
+    private static IQueryable<Order> ApplyListFilters(IQueryable<Order> q, OrderListQuery query)
+    {
+        if (query.Status is { } status) q = q.Where(x => x.OrderStatus == status);
+        if (query.Channel is { } channel) q = q.Where(x => x.Channel == channel);
+        if (query.OrderType is { } type) q = q.Where(x => x.OrderType == type);
+        if (query.BranchId is { } branchId) q = q.Where(x => x.BranchId == branchId);
+        if (query.FromUtc is { } from) q = q.Where(x => x.CreatedAtUtc >= from);
+        if (query.ToUtc is { } to) q = q.Where(x => x.CreatedAtUtc <= to);
+        if (!string.IsNullOrWhiteSpace(query.Search))
+        {
+            var search = query.Search.Trim();
+            q = q.Where(x => x.OrderNumber.Contains(search) || x.CustomerPhone.Contains(search));
+        }
+        return q;
     }
 
     // ---------------------------------------------------------------------------
@@ -1470,7 +1546,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.Subtotal, order.DiscountAmount, order.TaxRatePercent, order.TaxAmount,
             order.DeliveryCharge, order.Total, order.Currency, order.AmountPaid,
             order.Total - (order.AmountPaid - order.AmountRefunded),
-            order.CreatedAtUtc, order.PaymentIntent));
+            order.CreatedAtUtc, order.PaymentIntent,
+            // B-25(c): the refunded amount joins the public receipt (the
+            // customer's own money record, as on the staff receipt).
+            order.AmountRefunded));
     }
 
     /// <summary>
@@ -1533,7 +1612,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private static OrderItemDto ProjectItem(OrderItem i) => new(
         i.Id, i.MenuItemId, i.VariantId, i.ProductName, i.ProductNameUrdu, i.VariantName,
         i.Quantity, i.UnitPrice, i.LineTotal, i.Notes,
-        i.Modifiers.Select(m => new OrderItemModifierDto(m.ModifierId, m.ModifierName, m.PriceDelta)).ToArray());
+        i.Modifiers.Select(m => new OrderItemModifierDto(m.ModifierId, m.ModifierName, m.PriceDelta)).ToArray(),
+        // B-24: the kitchen queue, staff detail and staff receipt all project
+        // through this one method, so the prep-notes snapshot reaches exactly
+        // the staff/kitchen surfaces — the public receipt's ProjectPublicItem
+        // above is a separate projection and never carries it.
+        i.PrepNotes);
 
     private static OrderDetailDto ProjectDetail(Order o)
     {

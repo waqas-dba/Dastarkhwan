@@ -298,6 +298,46 @@ public sealed class FakeTableContextResolver : ITableContextResolver
     }
 }
 
+/// <summary>
+/// Test double for Catalog's public-order resolver (D-123, B-01): an explicit
+/// code book — a code resolves only when the test registered it, exactly like
+/// the real resolver answering from the published snapshot; an unregistered
+/// code fails with <see cref="UnregisteredCodeFailure"/>, and
+/// <see cref="FailureCode"/> fails every resolution outright (the stale-menu
+/// case). Every request is recorded so a test can prove Orders resolved the
+/// codes against the placement's own tenant/store/branch.
+/// </summary>
+public sealed class FakeCatalogPublicOrderResolver : ICatalogPublicOrderResolver
+{
+    public string? FailureCode { get; set; }
+    public string UnregisteredCodeFailure { get; set; } = "catalog.order_code_invalid";
+
+    /// <summary>Item code → the Guid line it resolves to (variant/modifiers optional).</summary>
+    public Dictionary<string, (Guid ItemId, Guid? VariantId, IReadOnlyList<Guid> ModifierIds)> Codes { get; } = new();
+
+    /// <summary>Every resolution request, in call order.</summary>
+    public List<CatalogPublicOrderResolutionRequest> Requests { get; } = new();
+
+    public void AddCode(string itemCode, Guid itemId, Guid? variantId = null, params Guid[] modifierIds)
+        => Codes[itemCode] = (itemId, variantId, modifierIds);
+
+    public Task<CatalogPublicOrderResolution> ResolveAsync(
+        CatalogPublicOrderResolutionRequest request, CancellationToken ct = default)
+    {
+        Requests.Add(request);
+        if (FailureCode is not null)
+            return Task.FromResult(CatalogPublicOrderResolution.Failed(FailureCode));
+        var lines = new List<CatalogOrderLineRequest>();
+        foreach (var line in request.Lines)
+        {
+            if (!Codes.TryGetValue(line.ItemOrderCode, out var mapped))
+                return Task.FromResult(CatalogPublicOrderResolution.Failed(UnregisteredCodeFailure));
+            lines.Add(new CatalogOrderLineRequest(mapped.ItemId, mapped.VariantId, mapped.ModifierIds, line.Quantity));
+        }
+        return Task.FromResult(CatalogPublicOrderResolution.Resolved(lines));
+    }
+}
+
 public sealed class TestTenant : ICurrentTenant
 {
     public Guid? Id { get; set; }

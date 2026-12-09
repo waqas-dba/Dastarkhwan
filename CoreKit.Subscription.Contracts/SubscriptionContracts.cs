@@ -108,6 +108,15 @@ public sealed record SubscriptionPage<T>(IReadOnlyList<T> Items, int Page, int P
 public sealed record SubscriptionAuditDto(Guid Id, Guid? TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
 
+/// <summary>The TENANT projection of one subscription audit entry (D-127, B-18):
+/// the platform <see cref="SubscriptionAuditDto"/> minus the platform-internal
+/// fields — TenantId (redundant: the surface is already scoped to the caller's
+/// own tenant) and ActorId (the platform operator's identity is platform-internal;
+/// a tenant sees WHAT happened to their subscription and the recorded reason,
+/// never which operator account did it).</summary>
+public sealed record TenantSubscriptionAuditDto(Guid Id, string Operation, string EntityType,
+    string EntityId, string? Reason, DateTime OccurredAtUtc);
+
 public sealed record SubscriptionFailure(string Code, string Message, int HttpStatus);
 
 public sealed class SubscriptionResult<T>
@@ -190,6 +199,18 @@ public interface ITenantSubscriptionService
     Task<SubscriptionPage<TenantAlertDto>> ListTenantAlertsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<int>> GetUnreadAlertCountAsync(CancellationToken ct = default);
     Task<SubscriptionResult<TenantAlertDto>> MarkAlertReadAsync(Guid alertId, CancellationToken ct = default);
+    /// <summary>The caller's OWN subscription audit history (D-127, B-18),
+    /// paged, newest first, projected without platform-internal fields
+    /// (<see cref="TenantSubscriptionAuditDto"/>). Guard failure answers an
+    /// empty page (the tenant list pattern).</summary>
+    Task<SubscriptionPage<TenantSubscriptionAuditDto>> ListTenantAuditAsync(int page, int pageSize, CancellationToken ct = default);
+    /// <summary>Every subscription episode the caller's tenant has ever held
+    /// (D-127, B-18) — current and past (expired / cancelled / superseded)
+    /// rows, newest first, paged. This is the tenant's own history surface:
+    /// after a lapse the current-subscription read no longer answers, but the
+    /// business's record of its episodes is retained and readable (D-127,
+    /// B-16 data-retention leg). Guard failure answers an empty page.</summary>
+    Task<SubscriptionPage<SubscriptionSummaryDto>> ListTenantSubscriptionHistoryAsync(int page, int pageSize, CancellationToken ct = default);
 }
 
 /// <summary>

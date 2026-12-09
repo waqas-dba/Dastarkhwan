@@ -29,7 +29,9 @@ public sealed class OrdersMigrationSnapshotTests
         "ORD_OrderStatusHistory", "ORD_OrderPayments", "ORD_OrderCounters",
         "ORD_OrderNotifications", "ORD_TableSessions",
         // D-124 (B-06): the per-user notification reads table.
-        "ORD_OrderNotificationReads"
+        "ORD_OrderNotificationReads",
+        // D-128 (B-21(a)): the data-erasure audit log.
+        "ORD_DataErasureLogs"
     };
 
     [Fact]
@@ -52,7 +54,7 @@ public sealed class OrdersMigrationSnapshotTests
     }
 
     [Fact]
-    public void TheOrdersSchemaCarriesExactlyTheNineOrdTables()
+    public void TheOrdersSchemaCarriesExactlyTheTenOrdTables()
     {
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {

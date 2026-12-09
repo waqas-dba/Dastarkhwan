@@ -227,6 +227,8 @@ public static class ServiceCollectionExtensions
         services.TryAddScoped<IUserAccessTokenIssuer, UserAccessTokenIssuer>();
         services.AddScoped<IPasswordResetService, PasswordResetService>();
         services.AddScoped<IUserService, UserService>();
+        // B-21(b), D-128: the self-service deactivation→deletion pipeline.
+        services.AddScoped<IAccountDeletionService, AccountDeletionService>();
         services.TryAddScoped<IUserStatusReader, UserStatusReader>();
         services.TryAddScoped<IUserContactReader, UserContactReader>();
 

@@ -155,6 +155,11 @@ public sealed class OrderItem
     public decimal UnitPrice { get; set; }
     public decimal LineTotal { get; set; }
     public string? Notes { get; set; }
+    /// <summary>The product's prep notes AS SOLD (B-24, D-128): the
+    /// product-level default frozen from the published snapshot at placement,
+    /// merged onto the line alongside the customer's own line note. Kitchen /
+    /// staff-visible only — the public receipt projection never carries it.</summary>
+    public string? PrepNotes { get; set; }
     public Order Order { get; set; } = null!;
     public ICollection<OrderItemModifier> Modifiers { get; set; } = new List<OrderItemModifier>();
 }

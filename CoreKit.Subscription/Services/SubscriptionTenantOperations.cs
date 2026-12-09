@@ -465,6 +465,48 @@ public sealed partial class SubscriptionService
         return Page(items, page, pageSize, total);
     }
 
+    // ---------------------------------------------------------------------------
+    // Tenant audit + episode history (D-127, B-18): the tenant-facing mirror of
+    // the platform audit list above. Scope is the caller's OWN resolved tenant
+    // only — the explicit TenantId predicate is the scope guarantee (the alerts
+    // inbox pattern), never a caller-supplied id. The projection drops the
+    // platform-internal fields (see TenantSubscriptionAuditDto).
+    // ---------------------------------------------------------------------------
+
+    public async Task<SubscriptionPage<TenantSubscriptionAuditDto>> ListTenantAuditAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        if (!await GuardTenantListAsync(SubscriptionPermissionNames.View, ct))
+            return Page(Array.Empty<TenantSubscriptionAuditDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
+        if (CurrentTenantId is not { } tenantId)
+            return Page(Array.Empty<TenantSubscriptionAuditDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
+        (page, pageSize) = NormalizePage(page, pageSize);
+        var query = _db.AuditLogs.AsNoTracking().Where(x => x.TenantId == tenantId);
+        var total = await query.CountAsync(ct);
+        var items = await query.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new TenantSubscriptionAuditDto(x.Id, x.Operation, x.EntityType, x.EntityId, x.Reason, x.OccurredAtUtc))
+            .ToListAsync(ct);
+        return Page(items, page, pageSize, total);
+    }
+
+    public async Task<SubscriptionPage<SubscriptionSummaryDto>> ListTenantSubscriptionHistoryAsync(int page, int pageSize, CancellationToken ct = default)
+    {
+        if (!await GuardTenantListAsync(SubscriptionPermissionNames.View, ct))
+            return Page(Array.Empty<SubscriptionSummaryDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
+        if (CurrentTenantId is not { } tenantId)
+            return Page(Array.Empty<SubscriptionSummaryDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
+        (page, pageSize) = NormalizePage(page, pageSize);
+        // ALL episodes, not just the current set: expired and cancelled rows
+        // are the tenant's retained history (D-127, B-16/B-18). The ambient
+        // tenant filter plus the explicit predicate keep the read own-tenant.
+        var query = _db.Subscriptions.AsNoTracking().Include(x => x.Overrides).Where(x => x.TenantId == tenantId);
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderByDescending(x => x.StartsAtUtc).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+        var items = await ToSummariesAsync(rows, ct);
+        return Page(items, page, pageSize, total);
+    }
+
     private async Task<SubscriptionPlanVersion?> PublishedVersionAsync(Guid id, CancellationToken ct, bool requirePublic = false)
         => await _db.PlanVersions.Include(x => x.Plan).Include(x => x.Entitlements).ThenInclude(x => x.Feature)
             .Where(x => x.Id == id && x.Status == PlanStatus.Published && x.EffectiveAtUtc <= UtcNow && x.Plan.Status == PlanStatus.Published)

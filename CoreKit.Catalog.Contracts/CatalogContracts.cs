@@ -38,18 +38,26 @@ public enum CatalogChannel
 /// </summary>
 public sealed record CatalogProductDto(Guid Id, Guid TenantId, Guid StoreId, string Name, string? NameUrdu,
     string? Description, string? DescriptionUrdu, string? ImageUrl, decimal? BasePrice, string Currency,
-    bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp);
+    bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp,
+    // B-24 (D-128): the product's kitchen preparation notes — a staff/kitchen
+    // fact, appended so existing constructions are untouched. It is projected
+    // to staff surfaces only, never to the public menu or a customer receipt.
+    string? PrepNotes = null);
 
 /// <summary>Creates a product in the tenant's store. Currency defaults to PKR (the
 /// platform's one supported currency today, the Store STR-FR-032 set).</summary>
 public sealed record CreateCatalogProductRequest(string Name, string? NameUrdu = null, string? Description = null,
-    string? DescriptionUrdu = null, string? ImageUrl = null, decimal? BasePrice = null, string? Currency = null);
+    string? DescriptionUrdu = null, string? ImageUrl = null, decimal? BasePrice = null, string? Currency = null,
+    // B-24 (D-128): optional kitchen preparation notes (staff/kitchen only).
+    string? PrepNotes = null);
 
 /// <summary>Full profile replace (PUT semantics). The active flag is NOT in this
 /// record: it flips only through the dedicated activate/deactivate operations
 /// (the Store STR-SEC-008 discipline).</summary>
 public sealed record UpdateCatalogProductRequest(string Name, string? NameUrdu, string? Description,
-    string? DescriptionUrdu, string? ImageUrl, decimal? BasePrice, string? Currency);
+    string? DescriptionUrdu, string? ImageUrl, decimal? BasePrice, string? Currency,
+    // B-24 (D-128): full replace carries the prep notes too, appended optional.
+    string? PrepNotes = null);
 
 /// <summary>
 /// A menu: a collection of items offered to customers (spec §7.3). IsPublished /
@@ -186,13 +194,38 @@ public interface ICatalogService
     Task<CatalogResult<CatalogProductDto>> DeactivateProductAsync(Guid productId, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> ActivateProductAsync(Guid productId, CancellationToken ct = default);
 
+    /// <summary>Deep-copies a product (B-23, D-128): profile, prep notes,
+    /// variants, modifier groups/modifiers and menu placements (with their
+    /// branch overrides) under a new identity, name suffixed " (Copy)". The
+    /// copy starts INACTIVE so nothing goes live accidentally; the source is
+    /// untouched and no snapshot or row is shared between the two.</summary>
+    Task<CatalogResult<CatalogProductDetailDto>> CopyProductAsync(Guid productId, CancellationToken ct = default);
+
+    /// <summary>Hard-deletes a product (B-25(a), D-128): allowed only when the
+    /// product has never been ordered — the guard runs over the product's menu
+    /// placements through <see cref="ICatalogOrderedProductChecker"/>. A
+    /// product with order history answers catalog.product_has_orders (409)
+    /// and deactivation remains its end-of-life path. The product's own
+    /// placements, variants and modifier configuration are removed with it.</summary>
+    Task<CatalogResult<bool>> DeleteProductAsync(Guid productId, CancellationToken ct = default);
+
     // Menus ----------------------------------------------------------------
 
     /// <summary>The store's default draft menu, created lazily and idempotently on
     /// first use (D-076 decision 6): the merchant never performs a Create-Menu step
     /// during onboarding.</summary>
     Task<CatalogResult<CatalogMenuDto>> GetDefaultMenuAsync(CancellationToken ct = default);
-    Task<CatalogPage<CatalogMenuDto>> ListMenusAsync(int page, int pageSize, CancellationToken ct = default);
+    /// <summary>Lists the store's menus; the optional search (B-25(b), D-128)
+    /// matches the products/orders pattern — a case-insensitive contains over
+    /// the menu name and Urdu name.</summary>
+    Task<CatalogPage<CatalogMenuDto>> ListMenusAsync(int page, int pageSize, string? search = null, CancellationToken ct = default);
+
+    /// <summary>Deep-copies a menu (B-23, D-128): sections, items and the
+    /// branch assignment under a new identity, name suffixed " (Copy)". The
+    /// copy is an unpublished DRAFT (never the store's default, no published
+    /// pointer) even when the source is live — publishing stays the explicit
+    /// publish operation.</summary>
+    Task<CatalogResult<CatalogMenuDetailDto>> CopyMenuAsync(Guid menuId, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuDto>> CreateMenuAsync(CreateCatalogMenuRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuDetailDto>> GetMenuAsync(Guid menuId, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuDto>> UpdateMenuAsync(Guid menuId, UpdateCatalogMenuRequest request, CancellationToken ct = default);
@@ -277,6 +310,20 @@ public static class CatalogPermissionNames
 public interface ICatalogTenantStatusChecker
 {
     Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Answers whether any order references a set of menu placements, for the
+/// hard-delete guard (B-25(a), D-128). Orders is the authority for order
+/// history, so the implementation is provided by Orders through Integration —
+/// Catalog never touches Orders' tables; order lines name placements
+/// (MenuItemId), so the question is asked over the product's placement ids.
+/// Fail-closed by contract: the delete path treats "no checker wired" and a
+/// throwing checker exactly like "ordered" — the product is NOT deleted.
+/// </summary>
+public interface ICatalogOrderedProductChecker
+{
+    Task<bool> HasOrdersAsync(Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -448,7 +495,29 @@ public sealed record CatalogImportVariantCandidateDto(string ColumnName, decimal
 public sealed record CatalogImportRowDto(Guid Id, string SheetName, int RowNumber, string? SectionName,
     string ProductName, string? NameUrdu, string? Description, decimal? Price, bool PriceIsFormula,
     IReadOnlyList<CatalogImportVariantCandidateDto> VariantCandidates,
-    CatalogImportRowResolution Resolution, Guid? MatchedProductId, bool AcceptVariants, string? Error);
+    CatalogImportRowResolution Resolution, Guid? MatchedProductId, bool AcceptVariants, string? Error,
+    // B-22 (D-128): the row's richer product data, appended optional — a row
+    // staged before this extension (or by the CSV path, which has no source
+    // for them) reads null/empty here and behaves exactly as before.
+    string? ImageUrl = null,
+    IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
+    string? PrepNotes = null);
+
+/// <summary>One modifier inside an import row's modifier-group spec (B-22,
+/// D-128): the product modifier contract's shape, simplified for the import
+/// boundary — a name, an optional Urdu name, the additive price delta and a
+/// display order.</summary>
+public sealed record CatalogImportModifierSpecDto(string Name, string? NameUrdu = null,
+    decimal PriceDelta = 0m, int DisplayOrder = 0);
+
+/// <summary>One modifier group inside an import row's spec (B-22, D-128): the
+/// product modifier-group contract's shape, simplified — the same selection
+/// rules the product CRUD enforces (IsRequired implies MinSelections ≥ 1;
+/// MinSelections ≤ MaxSelections), validated at staging so a bad spec is a
+/// row error in review, never a silent loss at confirm.</summary>
+public sealed record CatalogImportModifierGroupSpecDto(string Name, string? NameUrdu, bool IsRequired,
+    int MinSelections, int MaxSelections, int DisplayOrder,
+    IReadOnlyList<CatalogImportModifierSpecDto> Modifiers);
 
 /// <summary>An import session: one uploaded workbook, staged for review.</summary>
 public sealed record CatalogImportSessionDto(Guid Id, string FileName, CatalogImportStatus Status,
@@ -460,7 +529,13 @@ public sealed record CatalogImportSessionDetailDto(CatalogImportSessionDto Sessi
 
 /// <summary>The merchant's edit of one staged row before confirming.</summary>
 public sealed record UpdateCatalogImportRowRequest(string? SectionName, string ProductName, string? NameUrdu,
-    string? Description, decimal? Price, CatalogImportRowResolution Resolution, bool AcceptVariants);
+    string? Description, decimal? Price, CatalogImportRowResolution Resolution, bool AcceptVariants,
+    // B-22 (D-128): the richer fields are editable in review too, appended
+    // optional — an edit that omits them clears them, exactly like the other
+    // full-replace fields above.
+    string? ImageUrl = null,
+    IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
+    string? PrepNotes = null);
 
 /// <summary>One client-mapped import row (D-100): a spreadsheet row the CLIENT
 /// parsed and column-mapped — in the future frontend's menu editor mapper —
@@ -469,7 +544,14 @@ public sealed record UpdateCatalogImportRowRequest(string? SectionName, string P
 /// omitted (the row stages under "Sheet1", the CSV convention).</summary>
 public sealed record StageCatalogImportRowDto(string? SheetName, string? SectionName, string? ProductName,
     string? NameUrdu, string? Description, decimal? Price, bool PriceIsFormula,
-    IReadOnlyList<CatalogImportVariantCandidateDto>? VariantCandidates);
+    IReadOnlyList<CatalogImportVariantCandidateDto>? VariantCandidates,
+    // B-22 (D-128): the richer product data a mapped Excel menu can carry —
+    // an image URL, the product's modifier groups, and its prep notes
+    // (B-24's field). All appended optional: a row without them stages,
+    // reviews and confirms exactly as it did before this extension.
+    string? ImageUrl = null,
+    IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
+    string? PrepNotes = null);
 
 /// <summary>Stages client-mapped rows into an import session (D-100): the same
 /// stage → review → confirm flow as a CSV upload, entered with structured rows
@@ -528,11 +610,19 @@ public interface ICatalogExcelService
 /// One variant on the public menu: name (both languages), its ABSOLUTE price and
 /// currency. No id — the public surface addresses sellable options by their
 /// position in the published snapshot (ST-09 discipline: no internal Guids).
+/// OrderCode (D-123, B-01) is the opaque public address of this variant within
+/// its item, scoped to the published version the menu was read from: a client
+/// echoes it back at placement and Catalog resolves it to the variant's Guid
+/// server-side. It is positional data from a public menu, not a security token.
 /// </summary>
-public sealed record CatalogPublicVariantDto(string Name, string? NameUrdu, decimal Price);
+public sealed record CatalogPublicVariantDto(string Name, string? NameUrdu, decimal Price,
+    string OrderCode);
 
-/// <summary>One modifier on the public menu: name and the delta it ADDS when selected.</summary>
-public sealed record CatalogPublicModifierDto(string Name, string? NameUrdu, decimal PriceDelta);
+/// <summary>One modifier on the public menu: name and the delta it ADDS when selected.
+/// OrderCode is its opaque public address (D-123, B-01) — see
+/// <see cref="CatalogPublicVariantDto"/>.</summary>
+public sealed record CatalogPublicModifierDto(string Name, string? NameUrdu, decimal PriceDelta,
+    string OrderCode);
 
 /// <summary>One modifier group on the public menu, with its selection rules —
 /// customers (and the future storefront) render the choice UI from these.</summary>
@@ -549,11 +639,17 @@ public sealed record CatalogPublicModifierGroupDto(string Name, string? NameUrdu
 /// variant's exact price carried in Variants. An item appears only when it is
 /// orderable in this context: every availability leg composed server-side
 /// passed and at least one price leg exists (decision 4, D-078/F-1). No
-/// product/menu/item Guids — the snapshot's own ordering is the address.
+/// product/menu/item Guids — the snapshot's own ordering is the address,
+/// made explicit by OrderCode (D-123, B-01): an opaque token encoding the
+/// item's position (section, item) within the PUBLISHED VERSION it was read
+/// from. Codes are not stable across republishes — placement re-resolves
+/// them against the current published version and a version mismatch is a
+/// refusal, never a wrong-item order.
 /// </summary>
 public sealed record CatalogPublicMenuItemDto(string Name, string? NameUrdu, string? Description,
     string? DescriptionUrdu, string? ImageUrl, decimal Price, string Currency,
-    IReadOnlyList<CatalogPublicVariantDto> Variants, IReadOnlyList<CatalogPublicModifierGroupDto> ModifierGroups);
+    IReadOnlyList<CatalogPublicVariantDto> Variants, IReadOnlyList<CatalogPublicModifierGroupDto> ModifierGroups,
+    string OrderCode);
 
 /// <summary>One section of the public menu with its orderable items. A section
 /// with no orderable items in this context does not appear. The leading section
@@ -659,6 +755,59 @@ public interface ICatalogOrderValidator
     Task<CatalogOrderValidationResult> ValidateAsync(CatalogOrderValidationRequest request, CancellationToken ct = default);
 }
 
+/// <summary>One public-plane order line addressed by order codes (D-123, B-01):
+/// the item code from <see cref="CatalogPublicMenuItemDto.OrderCode"/>, the
+/// optional variant code and the chosen modifier codes, with a quantity. This
+/// is the ONLY shape in which public order codes enter Catalog — Guids never
+/// cross the public surface in either direction.</summary>
+public sealed record CatalogPublicOrderLineRequest(string ItemOrderCode, string? VariantOrderCode,
+    IReadOnlyList<string> ModifierOrderCodes, int Quantity);
+
+/// <summary>A whole public-order resolution request (D-123, B-01): the store
+/// and branch the order belongs to and its code-addressed lines. Tenant and
+/// store identity come from the caller's own public resolution (slug / table
+/// token), exactly as for <see cref="CatalogOrderValidationRequest"/>.</summary>
+public sealed record CatalogPublicOrderResolutionRequest(Guid TenantId, Guid StoreId, Guid? BranchId,
+    IReadOnlyList<CatalogPublicOrderLineRequest> Lines);
+
+/// <summary>
+/// The outcome of public-order resolution: either every line resolved to its
+/// Guid line set (Lines, in request order — ready to feed the existing
+/// <see cref="ICatalogOrderValidator"/> funnel unchanged), or the FIRST
+/// failure with a catalog.order_code_* code (order_code_stale: the codes were
+/// minted from a published version that is no longer current — the menu was
+/// republished between view and order; order_code_invalid: a code is
+/// malformed, out of range, or its variant/modifier codes do not belong to
+/// the item code they ride on). Resolution NEVER guesses: a code that does
+/// not address exactly one sellable option of the current published snapshot
+/// fails, so a stale or tampered code can never become a wrong-item order.
+/// </summary>
+public sealed record CatalogPublicOrderResolution(bool IsResolved, string? FailureCode,
+    IReadOnlyList<CatalogOrderLineRequest> Lines)
+{
+    public static CatalogPublicOrderResolution Resolved(IReadOnlyList<CatalogOrderLineRequest> lines)
+        => new(true, null, lines);
+
+    public static CatalogPublicOrderResolution Failed(string failureCode)
+        => new(false, failureCode, Array.Empty<CatalogOrderLineRequest>());
+}
+
+/// <summary>
+/// The public-order resolver (D-123, B-01): turns the order codes a customer
+/// client echoes back from the public menu into the Guid line set the
+/// existing validator prices. Implemented by the same CatalogResolver as
+/// <see cref="ICatalogPublicMenu"/> and <see cref="ICatalogOrderValidator"/>,
+/// reading the SAME published snapshot and the SAME projection the public
+/// menu serves, so a code addresses exactly the option the customer saw.
+/// Pricing authority is unchanged: resolution yields identities only, and
+/// every resolved line still passes through the validator before an order
+/// exists.
+/// </summary>
+public interface ICatalogPublicOrderResolver
+{
+    Task<CatalogPublicOrderResolution> ResolveAsync(CatalogPublicOrderResolutionRequest request, CancellationToken ct = default);
+}
+
 /// <summary>One variant on the trusted-plane published-menu read: its Guid (so an
 /// order line can reference it and an order can snapshot WHICH variant was sold),
 /// and its display names. Price is deliberately NOT carried here — prices come
@@ -680,7 +829,11 @@ public sealed record CatalogPublishedModifierReadDto(Guid ModifierId, string Nam
 /// </summary>
 public sealed record CatalogPublishedMenuItemReadDto(Guid MenuItemId, string Name, string? NameUrdu,
     IReadOnlyList<CatalogPublishedVariantReadDto> Variants,
-    IReadOnlyList<CatalogPublishedModifierReadDto> Modifiers);
+    IReadOnlyList<CatalogPublishedModifierReadDto> Modifiers,
+    // B-24 (D-128): the product's prep notes, frozen in the published snapshot
+    // like the names — carried so Orders can snapshot them onto the order line
+    // for the kitchen. Trusted-plane only: the public menu DTOs never carry it.
+    string? PrepNotes = null);
 
 /// <summary>The trusted-plane published menu for one store (and branch, when
 /// named): every item of the store's primary published menu, flattened across

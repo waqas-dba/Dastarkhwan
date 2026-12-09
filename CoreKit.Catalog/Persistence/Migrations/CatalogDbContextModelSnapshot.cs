@@ -129,12 +129,23 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
 
+                    b.Property<string>("ImageUrl")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
                     b.Property<Guid?>("MatchedProductId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("ModifierGroupsJson")
+                        .HasColumnType("text");
 
                     b.Property<string>("NameUrdu")
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
+
+                    b.Property<string>("PrepNotes")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
 
                     b.Property<decimal?>("Price")
                         .HasPrecision(18, 2)
@@ -629,6 +640,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.Property<string>("NameUrdu")
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
+
+                    b.Property<string>("PrepNotes")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
 
                     b.Property<Guid>("StoreId")
                         .HasColumnType("uuid");

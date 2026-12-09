@@ -246,6 +246,38 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.ToTable("ORD_OrderCounters", "orders");
                 });
 
+            modelBuilder.Entity("CoreKit.Orders.Domain.OrderDataErasureLog", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActorUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("ErasedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("OrdersAnonymised")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<int>("TableSessionsAnonymised")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "ErasedAtUtc");
+
+                    b.ToTable("ORD_DataErasureLogs", "orders");
+                });
+
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderItem", b =>
                 {
                     b.Property<Guid>("Id")
@@ -265,6 +297,10 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.Property<Guid>("OrderId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("PrepNotes")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
 
                     b.Property<string>("ProductName")
                         .IsRequired()

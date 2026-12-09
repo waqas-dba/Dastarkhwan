@@ -25,15 +25,21 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly ILogger<CatalogService>? _logger;
     private readonly IBranchResolver? _branches;
     private readonly ISubscriptionEntitlementReader? _entitlements;
+    private readonly ICatalogOrderedProductChecker? _orderedProducts;
 
     public CatalogService(CatalogDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         IStoreResolver? stores = null, ICatalogPermissionChecker? permissions = null,
         ICatalogTenantStatusChecker? tenantStatus = null, ILogger<CatalogService>? logger = null,
-        IBranchResolver? branches = null, ISubscriptionEntitlementReader? entitlements = null)
+        IBranchResolver? branches = null, ISubscriptionEntitlementReader? entitlements = null,
+        ICatalogOrderedProductChecker? orderedProducts = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
         _entitlements = entitlements;
+        // B-25(a): the hard-delete guard's Orders port — appended optional like
+        // every other port; absent means the guard fails closed (no delete of
+        // a placed product), never open.
+        _orderedProducts = orderedProducts;
         // Optional logger (the Store/Subscription precedent): null in direct test
         // construction, supplied by DI in the host. Logging sits at lifecycle and
         // mutation decision points only and never carries sensitive values.
@@ -332,7 +338,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     {
         if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
         if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
-                request.ImageUrl, request.BasePrice, request.Currency) is { } error)
+                request.ImageUrl, request.BasePrice, request.Currency, request.PrepNotes) is { } error)
             return Fail<CatalogProductDto>("catalog.validation", error);
 
         var row = new CatalogProduct
@@ -340,7 +346,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
             Name = CleanText(request.Name)!, NameUrdu = CleanText(request.NameUrdu),
             Description = CleanText(request.Description), DescriptionUrdu = CleanText(request.DescriptionUrdu),
-            ImageUrl = CleanText(request.ImageUrl), BasePrice = request.BasePrice,
+            ImageUrl = CleanText(request.ImageUrl), PrepNotes = CleanText(request.PrepNotes),
+            BasePrice = request.BasePrice,
             Currency = NormalizeCurrency(request.Currency), IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
@@ -391,7 +398,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var row = await ProductRowAsync(scope, productId, ct);
         if (row is null) return Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404);
         if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
-                request.ImageUrl, request.BasePrice, request.Currency) is { } error)
+                request.ImageUrl, request.BasePrice, request.Currency, request.PrepNotes) is { } error)
             return Fail<CatalogProductDto>("catalog.validation", error);
 
         // A price-bearing change is audited distinctly (spec §16): the audit trail
@@ -402,6 +409,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.Description = CleanText(request.Description);
         row.DescriptionUrdu = CleanText(request.DescriptionUrdu);
         row.ImageUrl = CleanText(request.ImageUrl);
+        row.PrepNotes = CleanText(request.PrepNotes);
         row.BasePrice = request.BasePrice;
         row.Currency = NormalizeCurrency(request.Currency);
         Touch(row);
@@ -448,7 +456,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
     }
 
-    public async Task<CatalogPage<CatalogMenuDto>> ListMenusAsync(int page, int pageSize, CancellationToken ct = default)
+    public async Task<CatalogPage<CatalogMenuDto>> ListMenusAsync(int page, int pageSize, string? search = null, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
         var scope = await ResolveListScopeAsync(CatalogPermissionNames.View, ct);
@@ -458,6 +466,11 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // the time the list answers (D-076 decision 6).
         await EnsureDefaultMenuAsync(scope, ct);
         var query = _db.Menus.AsNoTracking().Where(x => x.StoreId == scope.Store.StoreId);
+        // B-25(b): the search leg, the products-list pattern verbatim — a
+        // contains over the name and the Urdu name.
+        var term = CleanText(search);
+        if (term is not null)
+            query = query.Where(x => x.Name.Contains(term) || (x.NameUrdu != null && x.NameUrdu.Contains(term)));
         var total = await query.CountAsync(ct);
         var rows = await query.OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
             .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
@@ -669,7 +682,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
     private static CatalogProductDto ToDto(CatalogProduct row) => new(row.Id, row.TenantId, row.StoreId,
         row.Name, row.NameUrdu, row.Description, row.DescriptionUrdu, row.ImageUrl, row.BasePrice, row.Currency,
-        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.PrepNotes);
 
     private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
         row.NameUrdu, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
@@ -683,13 +696,15 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.CreatedAtUtc, row.UpdatedAtUtc);
 
     private static string? ValidateProduct(string? name, string? nameUrdu, string? description,
-        string? descriptionUrdu, string? imageUrl, decimal? basePrice, string? currency)
+        string? descriptionUrdu, string? imageUrl, decimal? basePrice, string? currency,
+        string? prepNotes = null)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A product name of at most 160 characters is required.";
         if (CleanText(nameUrdu) is { Length: > 160 }) return "The Urdu name must be at most 160 characters.";
         if (CleanText(description) is { Length: > 2000 }) return "The description must be at most 2000 characters.";
         if (CleanText(descriptionUrdu) is { Length: > 2000 }) return "The Urdu description must be at most 2000 characters.";
+        if (CleanText(prepNotes) is { Length: > 1000 }) return "The prep notes must be at most 1000 characters.";
         if (!IsAbsoluteHttpUrl(imageUrl)) return "The product image must be an absolute http or https URL.";
         if (ValidateMoney(basePrice, "base price") is { } moneyError) return moneyError;
         var normalized = NormalizeCurrency(currency);

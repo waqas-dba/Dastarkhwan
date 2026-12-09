@@ -24,6 +24,12 @@ public sealed class CatalogProduct
     /// <summary>URL reference only — the platform has no file storage (D-076
     /// decision 8, the Store logo/cover precedent).</summary>
     public string? ImageUrl { get; set; }
+    /// <summary>Kitchen preparation notes (B-24, D-128): the product-level
+    /// default instruction ("less spicy", "well done") the kitchen sees. It is
+    /// frozen into the published snapshot and from there onto each order line;
+    /// staff/kitchen-visible only — never on the public menu or a customer
+    /// receipt.</summary>
+    public string? PrepNotes { get; set; }
     /// <summary>The LAST price fallback (D-076 decision 3): menu-item price and
     /// branch override both outrank it. Null is legitimate — a product priced only
     /// by its placements (or only by variants) carries no base price.</summary>
@@ -361,6 +367,17 @@ public sealed class CatalogImportRow
     /// cached result, flagged for the merchant's review — never trusted.</summary>
     public bool PriceIsFormula { get; set; }
     public string? VariantCandidatesJson { get; set; }
+    /// <summary>The row's product image URL (B-22, D-128): carried from the
+    /// client-mapped row onto the created/updated product at confirm. The CSV
+    /// path has no source column for it and always stages null.</summary>
+    public string? ImageUrl { get; set; }
+    /// <summary>The row's modifier-group spec (B-22, D-128), persisted as JSON
+    /// in the VariantCandidatesJson pattern: validated at staging, applied to
+    /// the product at confirm. Null = the row carries no modifier spec.</summary>
+    public string? ModifierGroupsJson { get; set; }
+    /// <summary>The row's prep notes (B-22/B-24, D-128): lands on the product's
+    /// PrepNotes at confirm.</summary>
+    public string? PrepNotes { get; set; }
     public CatalogImportRowResolution Resolution { get; set; } = CatalogImportRowResolution.Undecided;
     /// <summary>The existing product this row's name matched at staging time
     /// (the UpdateMatched target), or null for a genuinely new product.</summary>

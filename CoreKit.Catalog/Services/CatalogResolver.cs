@@ -23,7 +23,8 @@ namespace CoreKit.Catalog.Services;
 /// ambiguous), and Catalog's own snapshot. Any leg failing answers the one
 /// generic null, so the surface is no existence oracle (ST-09 discipline).
 /// </summary>
-public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator, ICatalogPublishedMenuReader
+public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator, ICatalogPublishedMenuReader,
+    ICatalogPublicOrderResolver
 {
     private readonly CatalogDbContext _db;
     private readonly IStorePublicLookup _lookup;
@@ -154,45 +155,98 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         CatalogMenu menu, CatalogPublishedContent content, Guid? branchId,
         CatalogChannel? channel)
     {
+        // The projected sections (D-123): the unsectioned items lead (when any
+        // are orderable), then the named sections in display order — sections
+        // with no orderable items do not appear. Section and item indices in
+        // THIS list are the order-code address space, shared verbatim with
+        // the public-order resolver so a code always names the option the
+        // customer saw in this projection.
+        var projected = ProjectSections(content, branchId, channel);
         var sections = new List<CatalogPublicMenuSectionDto>();
-        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, channel);
-        if (unsectioned.Count > 0)
-            sections.Add(new CatalogPublicMenuSectionDto(null, null, unsectioned));
-        foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
+        for (var sectionIdx = 0; sectionIdx < projected.Count; sectionIdx++)
         {
-            var items = ProjectItems(section.Items, branchId, channel);
-            if (items.Count > 0)
-                sections.Add(new CatalogPublicMenuSectionDto(section.Name, section.NameUrdu, items));
+            var (name, nameUrdu, items) = projected[sectionIdx];
+            var dtos = new List<CatalogPublicMenuItemDto>();
+            for (var itemIdx = 0; itemIdx < items.Count; itemIdx++)
+            {
+                var item = items[itemIdx];
+                CatalogPublishedBranchOverride? branchOverride = branchId is { } id
+                    ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
+                    : null;
+                var price = CatalogPricing.ResolveDisplayPrice(
+                    branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
+                    item.Variants.Select(v => v.Price));
+                // ProjectSections already applied the price leg: an item is
+                // present only when a display price resolved.
+                var itemCode = ItemOrderCode(menu.PublishedVersion, sectionIdx, itemIdx);
+                dtos.Add(new CatalogPublicMenuItemDto(
+                    item.Name, item.NameUrdu, item.Description, item.DescriptionUrdu, item.ImageUrl,
+                    price!.Value, item.Currency,
+                    item.Variants.Select((v, variantIdx) => new CatalogPublicVariantDto(
+                        v.Name, v.NameUrdu, v.Price, VariantOrderCode(itemCode, variantIdx))).ToArray(),
+                    item.ModifierGroups.Select((g, groupIdx) => new CatalogPublicModifierGroupDto(
+                        g.Name, g.NameUrdu, g.IsRequired, g.MinSelections, g.MaxSelections,
+                        g.Modifiers.Select((m, modifierIdx) => new CatalogPublicModifierDto(
+                            m.Name, m.NameUrdu, m.PriceDelta,
+                            ModifierOrderCode(itemCode, groupIdx, modifierIdx))).ToArray())).ToArray(),
+                    itemCode));
+            }
+            sections.Add(new CatalogPublicMenuSectionDto(name, nameUrdu, dtos));
         }
         return new CatalogPublicMenuDto(storeName, branchCode, branchName,
             menu.PublishedAtUtc ?? DateTime.MinValue, menu.PublishedVersion, sections);
     }
 
     /// <summary>
-    /// The availability + price composition for a public read (decision 4):
-    /// an item is projected only when its item-level leg is available, the
-    /// branch leg (when a branch context and an override exist) is available,
-    /// and the item has at least one price leg for this context — the resolved
-    /// base price OR an active priced variant (CatalogPricing.ResolveDisplayPrice,
-    /// D-078/F-1). A variant-only-priced item therefore APPEARS, carrying its
-    /// variant prices and the lowest of them as its display ("from") price —
-    /// exactly the set publish validation accepts and the order validator can
-    /// sell; an item with no price leg at all stays excluded. Channel
-    /// applicability is filtered ONLY when the caller supplies a channel
-    /// (D-125, B-09): the projection then applies the same per-channel leg
-    /// the order validator composes, so a customer browsing "for delivery"
-    /// never sees an item placement would refuse. With no channel supplied
-    /// the menu stays channel-agnostic display (the digital-menu use case) —
-    /// channel composition otherwise happens in order validation, where a
-    /// channel always exists.
+    /// The availability + price composition for a public read (decision 4),
+    /// as the ordered section list both the public menu and the public-order
+    /// resolver consume: an item is projected only when its item-level leg
+    /// is available, the branch leg (when a branch context and an override
+    /// exist) is available, and the item has at least one price leg for this
+    /// context — the resolved base price OR an active priced variant
+    /// (CatalogPricing.ResolveDisplayPrice, D-078/F-1). A variant-only-priced
+    /// item therefore APPEARS, carrying its variant prices and the lowest of
+    /// them as its display ("from") price — exactly the set publish
+    /// validation accepts and the order validator can sell; an item with no
+    /// price leg at all stays excluded. Channel applicability is NOT filtered
+    /// here — the store-wide public menu is channel-agnostic display; channel
+    /// composition happens in order validation, where a channel exists.
     /// </summary>
-    private static IReadOnlyList<CatalogPublicMenuItemDto> ProjectItems(
-        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId, CatalogChannel? channel)
+    private static List<(string? Name, string? NameUrdu, List<CatalogPublishedItem> Items)> ProjectSections(
+        CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null)
     {
-        var result = new List<CatalogPublicMenuItemDto>();
+        var sections = new List<(string?, string?, List<CatalogPublishedItem>)>();
+        var unsectioned = ProjectOrderableItems(content.UnsectionedItems, branchId, channel);
+        if (unsectioned.Count > 0)
+            sections.Add((null, null, unsectioned));
+        foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
+        {
+            var items = ProjectOrderableItems(section.Items, branchId, channel);
+            if (items.Count > 0)
+                sections.Add((section.Name, section.NameUrdu, items));
+        }
+        return sections;
+    }
+
+    private static List<CatalogPublishedItem> ProjectOrderableItems(
+        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId, CatalogChannel? channel = null)
+    {
+        var result = new List<CatalogPublishedItem>();
         foreach (var item in items)
         {
             if (!item.IsAvailable) continue;
+            // Channel leg (D-125, B-09): only when the caller supplied a
+            // channel — the same per-channel applicability the order
+            // validator composes, so a channel-filtered menu never displays
+            // an item placement would refuse for that channel.
+            if (channel is { } ch && !(ch switch
+            {
+                CatalogChannel.DineIn => item.DineIn,
+                CatalogChannel.Takeaway => item.Takeaway,
+                CatalogChannel.WhatsAppOrdering => item.WhatsAppOrdering,
+                CatalogChannel.Delivery => item.Delivery,
+                _ => true
+            })) continue;
             // The channel leg (B-09): the identical switch the validator
             // runs — an undefined channel value offers nothing, exactly as
             // in validation.
@@ -213,15 +267,161 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
                 item.Variants.Select(v => v.Price));
             if (price is null) continue;
-            result.Add(new CatalogPublicMenuItemDto(
-                item.Name, item.NameUrdu, item.Description, item.DescriptionUrdu, item.ImageUrl,
-                price.Value, item.Currency,
-                item.Variants.Select(v => new CatalogPublicVariantDto(v.Name, v.NameUrdu, v.Price)).ToArray(),
-                item.ModifierGroups.Select(g => new CatalogPublicModifierGroupDto(
-                    g.Name, g.NameUrdu, g.IsRequired, g.MinSelections, g.MaxSelections,
-                    g.Modifiers.Select(m => new CatalogPublicModifierDto(m.Name, m.NameUrdu, m.PriceDelta)).ToArray())).ToArray()));
+            result.Add(item);
         }
         return result;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Public order codes (D-123, B-01)
+    // ---------------------------------------------------------------------------
+
+    // The order-code grammar: an item code is "{version}-{section}.{item}"
+    // (the published version the code was minted from, then the item's
+    // position in the projected public menu); a variant code appends
+    // "/v{variant}"; a modifier code appends "/m{group}.{modifier}". Codes
+    // are positional and version-scoped BY DESIGN (the recorded B-01
+    // default): they are stable for exactly one published version, and
+    // resolution against any other version is a stale refusal — never a
+    // silent re-interpretation against a menu the customer did not see.
+    private static string ItemOrderCode(int version, int sectionIdx, int itemIdx)
+        => FormattableString.Invariant($"{version}-{sectionIdx}.{itemIdx}");
+
+    private static string VariantOrderCode(string itemCode, int variantIdx)
+        => FormattableString.Invariant($"{itemCode}/v{variantIdx}");
+
+    private static string ModifierOrderCode(string itemCode, int groupIdx, int modifierIdx)
+        => FormattableString.Invariant($"{itemCode}/m{groupIdx}.{modifierIdx}");
+
+    /// <summary>Parses an item code into (version, section, item). Strictly
+    /// the minted grammar — anything else is not a code this surface issued.</summary>
+    private static bool TryParseItemCode(string? code, out int version, out int sectionIdx, out int itemIdx)
+    {
+        version = sectionIdx = itemIdx = 0;
+        if (string.IsNullOrWhiteSpace(code)) return false;
+        var parts = code.Trim().Split('-');
+        if (parts.Length != 2 || !int.TryParse(parts[0], out version)) return false;
+        var position = parts[1].Split('.');
+        return position.Length == 2
+            && int.TryParse(position[0], out sectionIdx)
+            && int.TryParse(position[1], out itemIdx)
+            && version >= 0 && sectionIdx >= 0 && itemIdx >= 0;
+    }
+
+    /// <summary>
+    /// Resolves public order codes to the Guid line set (D-123, B-01): the
+    /// public-plane front door of the existing validation funnel. The menu
+    /// selection is the validator's own (the store's primary published menu,
+    /// honoring branch assignment), the address space is the public menu's
+    /// projection of that same snapshot, and every code must address an
+    /// option of the CURRENT published version — a version mismatch is
+    /// catalog.order_code_stale, any other mismatch catalog.order_code_invalid.
+    /// The resolved lines carry identities only; pricing stays with
+    /// ValidateAsync, which the caller runs next, unchanged.
+    /// </summary>
+    public async Task<CatalogPublicOrderResolution> ResolveAsync(
+        CatalogPublicOrderResolutionRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Lines is null || request.Lines.Count == 0)
+            return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+        if (request.Lines.Count > MaxOrderLines)
+            return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+
+        // Branch ownership, exactly the validator's leg: a named branch must
+        // BE a branch of this tenant and store.
+        if (request.BranchId is { } namedBranch)
+        {
+            var branch = await _branches.GetBranchAsync(request.TenantId, namedBranch, ct);
+            if (branch is null || branch.StoreId != request.StoreId)
+                return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+        }
+
+        // The store's primary published menu — the same selection
+        // ValidateAsync makes, keeping the menu row so its PublishedVersion
+        // can be checked against the codes' version.
+        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == request.TenantId && x.StoreId == request.StoreId
+                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        CatalogMenu? menu = null;
+        CatalogPublishedContent? content = null;
+        if (menus.Count > 0)
+        {
+            var snapshotIds = menus
+                .Select(m => m.PublishedSnapshotId!.Value)
+                .Distinct()
+                .ToArray();
+            var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => snapshotIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, ct);
+
+            foreach (var candidate in menus)
+            {
+                var snapshot = snapshots.TryGetValue(candidate.PublishedSnapshotId!.Value, out var s) ? s : null;
+                var parsed = snapshot is null ? null
+                    : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+                if (parsed is null) continue;
+                if (request.BranchId is { } branchId && parsed.BranchIds.Count > 0
+                    && !parsed.BranchIds.Contains(branchId))
+                    continue;
+                menu = candidate;
+                content = parsed;
+                break;
+            }
+        }
+        if (menu is null || content is null)
+            return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+
+        var sections = ProjectSections(content, request.BranchId);
+        var resolved = new List<CatalogOrderLineRequest>(request.Lines.Count);
+        foreach (var line in request.Lines)
+        {
+            if (line is null || !TryParseItemCode(line.ItemOrderCode, out var version, out var sectionIdx, out var itemIdx))
+                return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+            // The stale check comes FIRST among content checks: a code from
+            // an older published version must refuse as stale even when its
+            // position happens to exist in the new menu — re-interpreting it
+            // would order an item the customer never saw at that position.
+            if (version != menu.PublishedVersion)
+                return CatalogPublicOrderResolution.Failed("catalog.order_code_stale");
+            if (sectionIdx >= sections.Count || itemIdx >= sections[sectionIdx].Items.Count)
+                return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+            var item = sections[sectionIdx].Items[itemIdx];
+            var itemCode = ItemOrderCode(version, sectionIdx, itemIdx);
+
+            Guid? variantId = null;
+            if (!string.IsNullOrWhiteSpace(line.VariantOrderCode))
+            {
+                var prefix = itemCode + "/v";
+                if (!line.VariantOrderCode.StartsWith(prefix, StringComparison.Ordinal)
+                    || !int.TryParse(line.VariantOrderCode.AsSpan(prefix.Length), out var variantIdx)
+                    || variantIdx < 0 || variantIdx >= item.Variants.Count)
+                    return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+                variantId = item.Variants[variantIdx].VariantId;
+            }
+
+            var modifierIds = new List<Guid>();
+            foreach (var modifierCode in line.ModifierOrderCodes ?? Array.Empty<string>())
+            {
+                var prefix = itemCode + "/m";
+                if (modifierCode is null || !modifierCode.StartsWith(prefix, StringComparison.Ordinal))
+                    return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+                var position = modifierCode.AsSpan(prefix.Length).ToString().Split('.');
+                if (position.Length != 2
+                    || !int.TryParse(position[0], out var groupIdx)
+                    || !int.TryParse(position[1], out var modifierIdx)
+                    || groupIdx < 0 || groupIdx >= item.ModifierGroups.Count
+                    || modifierIdx < 0 || modifierIdx >= item.ModifierGroups[groupIdx].Modifiers.Count)
+                    return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+                modifierIds.Add(item.ModifierGroups[groupIdx].Modifiers[modifierIdx].ModifierId);
+            }
+
+            resolved.Add(new CatalogOrderLineRequest(item.MenuItemId, variantId, modifierIds, line.Quantity));
+        }
+        return CatalogPublicOrderResolution.Resolved(resolved);
     }
 
     // ---------------------------------------------------------------------------
@@ -277,7 +477,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     item.MenuItemId, item.Name, item.NameUrdu,
                     item.Variants.Select(v => new CatalogPublishedVariantReadDto(v.VariantId, v.Name, v.NameUrdu)).ToArray(),
                     item.ModifierGroups.SelectMany(g => g.Modifiers)
-                        .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.NameUrdu, m.PriceDelta)).ToArray()))
+                        .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.NameUrdu, m.PriceDelta)).ToArray(),
+                    // B-24: the frozen prep notes ride the trusted read so
+                    // Orders snapshots them onto the line at placement.
+                    item.PrepNotes))
                 .ToArray();
             return new CatalogPublishedMenuReadDto(items, rawItems.FirstOrDefault()?.Currency);
         }

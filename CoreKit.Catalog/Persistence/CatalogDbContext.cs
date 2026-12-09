@@ -57,6 +57,7 @@ public sealed class CatalogDbContext : DbContext
             e.Property(x => x.Description).HasMaxLength(2000);
             e.Property(x => x.DescriptionUrdu).HasMaxLength(2000);
             e.Property(x => x.ImageUrl).HasMaxLength(500);
+            e.Property(x => x.PrepNotes).HasMaxLength(1000);
             // Money (D-076): decimal(18,2). NO range check constraint on a decimal
             // column — SQLite stores decimal as TEXT, where a bare range comparison
             // misbehaves (the Store ST-03 CAST lesson); non-negativity is enforced
@@ -226,6 +227,8 @@ public sealed class CatalogDbContext : DbContext
             e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.Description).HasMaxLength(2000);
             e.Property(x => x.Price).HasPrecision(18, 2);
+            e.Property(x => x.ImageUrl).HasMaxLength(500);
+            e.Property(x => x.PrepNotes).HasMaxLength(1000);
             e.Property(x => x.Resolution).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Error).HasMaxLength(500);
             e.HasIndex(x => new { x.SessionId, x.SheetName, x.RowNumber });

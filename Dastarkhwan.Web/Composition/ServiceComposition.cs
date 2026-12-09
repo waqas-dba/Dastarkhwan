@@ -236,13 +236,25 @@ public static class ServiceComposition
             p.AddRoleTemplate(
                 "Manager", "Runs the shop day to day",
                 "sales.create", "sales.refund", "products.view", "products.manage",
-                "orders.view", "orders.discount", "tables.manage", "discounts.approve",
+                // D-123 (B-02): the Manager is the day-to-day operator (PRD §5) —
+                // without orders.create/orders.update/payments.confirm a
+                // Manager-only user could not create or move an order, assign
+                // a rider, close a table session, or record cash, so the core
+                // operations workflow was blocked out of the box.
+                "orders.view", "orders.create", "orders.update", "orders.discount",
+                "payments.confirm", "tables.manage", "discounts.approve",
                 "tenants.members.read", "tenants.settings.read",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
-            p.AddRoleTemplate("Cashier", "Rings up sales", "sales.create", "products.view", "billing.view", "payments.confirm");
+            p.AddRoleTemplate("Cashier", "Rings up sales",
+                // D-123 (B-02): orders.view joins the set — a cashier must be
+                // able to open an order to take its payment.
+                "sales.create", "products.view", "billing.view", "payments.confirm", "orders.view");
             p.AddRoleTemplate(
                 "Waiter", "Serves tables and takes orders",
-                "orders.view", "orders.create", "orders.update", "tables.view", "products.view");
+                // D-123 (B-02): payments.confirm joins the set — PRD §5/§8's
+                // authorized waiter cash collection was impossible without it.
+                "orders.view", "orders.create", "orders.update", "tables.view", "products.view",
+                "payments.confirm");
             p.AddRoleTemplate(
                 "Kitchen", "Works the kitchen queue",
                 "kitchen.view", "kitchen.update", "orders.view", "products.view");

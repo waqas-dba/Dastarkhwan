@@ -186,6 +186,12 @@ public static class PipelineComposition
             platform.MapPlatformAccess("/access", "/platform/access");
             platform.MapPlatformTenants("/tenants", "/platform/tenants");
             platform.MapPlatformSubscriptions();
+            platform.MapPlatformOrdersDataErasure();
+            // D-127 (B-17/B-20): the read-only platform support surface
+            // (tenant detail, store and order reads) and the operations
+            // health aggregate — GET routes only, platform.support.read.
+            platform.MapPlatformSupport();
+            platform.MapPlatformOperations();
             platform.MapGroup("/users").UsePlatformScope().MapPlatformIdentityUsers("", "/platform/users");
             platform.MapPlatformAuth("/auth");
         }

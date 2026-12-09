@@ -183,7 +183,7 @@ public sealed partial class StoreService
         }
     }
 
-    public async Task<StoreResult<StoreBranchListDto>> ListBranchesAsync(int page, int pageSize, CancellationToken ct = default)
+    public async Task<StoreResult<StoreBranchListDto>> ListBranchesAsync(int page, int pageSize, string? search = null, CancellationToken ct = default)
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchListDto>(StorePermissionNames.View, fresh: false, ct);
         if (preambleFailure is not null) return preambleFailure;
@@ -193,8 +193,13 @@ public sealed partial class StoreService
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
         // Main first (it is the storefront default), then creation order — a stable,
         // explainable list for the owner, not an arbitrary database order.
-        var query = _db.Branches.Where(x => x.StoreId == store!.Id)
-            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id);
+        var query = _db.Branches.Where(x => x.StoreId == store!.Id);
+        // B-25(b): the search leg, the products/orders pattern — a contains
+        // over the branch name and its code.
+        var term = CleanText(search);
+        if (term is not null)
+            query = query.Where(x => x.Name.Contains(term) || x.Code.Contains(term));
+        query = query.OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id);
         var total = await query.CountAsync(ct);
         var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
         var branchCount = await _db.Branches.CountAsync(

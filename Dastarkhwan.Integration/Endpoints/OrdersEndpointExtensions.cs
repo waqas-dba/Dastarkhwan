@@ -36,6 +36,19 @@ public static class OrdersEndpointExtensions
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderSummaryAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
+        // Orders CSV export (D-127, B-19): the list query's own filters,
+        // exported under the same orders.view read permission; the service
+        // enforces the 10,000-row cap (orders.export_limit_exceeded) and
+        // the Catalog formula-injection discipline. "export.csv" cannot
+        // collide with /{orderId:guid} (not a Guid), and it is mapped with
+        // the other literal routes above it for readability.
+        group.MapGet("/export.csv", async (OrderStatus? status, OrderChannel? channel,
+                OrderType? orderType, Guid? branchId, DateTime? fromUtc, DateTime? toUtc, string? search,
+                IOrderExportService service, CancellationToken ct) =>
+            ToFile(await service.ExportOrdersCsvAsync(
+                new OrderListQuery(Status: status, Channel: channel, OrderType: orderType, BranchId: branchId,
+                    FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: 1, PageSize: 1), ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
         // Staff order-notification inbox (D-119, F3): the Orders mirror of
         // the Subscription alert inbox routes — list and unread count are
         // orders.view reads; mark-read is an orders.view operation riding
@@ -142,6 +155,19 @@ public static class OrdersEndpointExtensions
         group.MapGet("/kitchen/queue", async (Guid branchId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetKitchenQueueAsync(branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("kitchen.view");
+        return app;
+    }
+
+    /// <summary>Must be mapped inside the host-restricted PlatformBearer group.
+    /// The tenant customer-data erasure (B-21(a), D-128): platform-triggered,
+    /// irreversible-with-confirmation at the API level, audited in Orders.
+    /// The service re-checks the platform permission in-layer (fail closed).</summary>
+    public static IEndpointRouteBuilder MapPlatformOrdersDataErasure(this IEndpointRouteBuilder app, string prefix = "/orders")
+    {
+        var group = app.MapGroup(prefix).WithTags("Platform.Orders");
+        group.MapPost("/data-erasure", async (EraseTenantCustomerDataRequest request, IOrderDataErasureService service, CancellationToken ct) =>
+            ToHttp(await service.EraseTenantCustomerDataAsync(request, ct)))
+            .RequirePlatformScopePermission("platform.orders.data_erasure");
         return app;
     }
 
@@ -415,4 +441,13 @@ public static class OrdersEndpointExtensions
     private static IResult ToHttp<T>(OrdersResult<T> result)
         => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
             "orders", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+
+    /// <summary>The Catalog export endpoint's ToFile shape (CAT-13/14):
+    /// bytes + content type + download name on success, the canonical
+    /// problem envelope on failure.</summary>
+    private static IResult ToFile(OrdersResult<OrdersFileDto> result)
+        => result.IsSuccess
+            ? Results.File(result.Value!.Content, result.Value.ContentType, result.Value.FileName)
+            : CanonicalProblem.Create(
+                "orders", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
 }

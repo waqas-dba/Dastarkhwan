@@ -126,12 +126,18 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             var sectionName = CleanText(row.SectionName);
             var nameUrdu = CleanText(row.NameUrdu);
             var description = CleanText(row.Description);
+            // B-22: the richer fields stage through the same row validation —
+            // a bad image URL, over-length prep notes or an invalid modifier
+            // spec become the row's review error, never a confirm-time loss.
+            var imageUrl = CleanText(row.ImageUrl);
+            var prepNotes = CleanText(row.PrepNotes);
             var error = ValidateImportRow(sectionName, productName, nameUrdu, description,
-                    row.Price, candidates)
+                    row.Price, candidates, imageUrl, prepNotes, row.ModifierGroups)
                 ?? ValidateSheetName(sheetName);
             rows.Add(new ParsedImportRow(
                 sheetName, i + 1, sectionName, productName, nameUrdu, description,
-                row.Price, row.PriceIsFormula, candidates, error));
+                row.Price, row.PriceIsFormula, candidates, error,
+                imageUrl, row.ModifierGroups, prepNotes));
         }
         return await StageParsedRowsAsync(scope!, rows, name, ct);
     }
@@ -194,6 +200,13 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 Price = storable.Price, PriceIsFormula = row.PriceIsFormula,
                 VariantCandidatesJson = row.VariantCandidates.Count == 0 ? null
                     : JsonSerializer.Serialize(row.VariantCandidates),
+                // B-22: the richer fields persist in their storable shape —
+                // strings clamped to their columns (the error is already
+                // staged), the modifier spec as JSON like the candidates.
+                ImageUrl = ClampToColumn(row.ImageUrl, 500),
+                ModifierGroupsJson = row.ModifierGroups is null || row.ModifierGroups.Count == 0
+                    ? null : JsonSerializer.Serialize(row.ModifierGroups),
+                PrepNotes = ClampToColumn(row.PrepNotes, 1000),
                 MatchedProductId = row.ProductName.Length > 0
                     && byName.TryGetValue(NormalizeMatchKey(row.ProductName), out var matched)
                     ? matched : null,
@@ -263,8 +276,11 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             : await MatchByNormalizedNameAsync(scope!.Store.StoreId, productName, ct);
         // The merchant's edit re-validates the row: the error is recomputed
         // from the edited values, so fixing the row clears it.
+        var imageUrl = CleanText(request.ImageUrl);
+        var prepNotes = CleanText(request.PrepNotes);
         row.Error = ValidateImportRow(sectionName, productName, nameUrdu,
-            description, request.Price, ReadCandidates(row));
+            description, request.Price, ReadCandidates(row),
+            imageUrl, prepNotes, request.ModifierGroups);
         // What is WRITTEN is the storable shape of the edited values — the
         // same storage-faithfulness rule the staging tail applies
         // (ToStorableRowValues): an unfaithful price persists as null under
@@ -277,6 +293,11 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         row.NameUrdu = storable.NameUrdu;
         row.Description = storable.Description;
         row.Price = storable.Price;
+        // B-22: the richer fields follow the same full-replace + clamp rule.
+        row.ImageUrl = ClampToColumn(imageUrl, 500);
+        row.ModifierGroupsJson = request.ModifierGroups is null || request.ModifierGroups.Count == 0
+            ? null : JsonSerializer.Serialize(request.ModifierGroups);
+        row.PrepNotes = ClampToColumn(prepNotes, 1000);
         if (await TrySaveAsync<CatalogImportRowDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogImportRowDto>.Success(ToRowDto(row));
     }
@@ -467,12 +488,16 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         Dictionary<string, Guid?> sectionCache, Dictionary<string, Guid> createdByName,
         CancellationToken ct)
     {
+        // B-22: the row's image URL and prep notes land on the new product
+        // through the same create path every product takes.
         var created = await CreateProductCoreAsync(scope, new CreateCatalogProductRequest(
-            row.ProductName, row.NameUrdu, row.Description, null, null, row.Price), ct);
+            row.ProductName, row.NameUrdu, row.Description, null, row.ImageUrl, row.Price,
+            PrepNotes: row.PrepNotes), ct);
         if (!created.IsSuccess) return false;
         var product = created.Value!;
         createdByName[NormalizeMatchKey(row.ProductName)] = product.Id;
         await ApplyVariantsAsync(scope, product.Id, row, ct);
+        await ApplyModifierGroupsAsync(product.Id, row, ct);
         return await PlaceOnMenuAsync(scope, target, product.Id, row, sectionCache,
             updatePlacementPrice: false, ct);
     }
@@ -484,16 +509,80 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (row.MatchedProductId is not { } productId) return false;
         var current = await ProductRowAsync(scope, productId, ct);
         if (current is null) return false;
+        // B-22: a matched update takes the row's image URL / prep notes when
+        // the row carries them, and keeps the product's own when it does not
+        // (the same ?? discipline as the name/description/price legs above).
         var updated = await UpdateProductCoreAsync(scope, productId, new UpdateCatalogProductRequest(
             row.ProductName,
             row.NameUrdu ?? current.NameUrdu,
             row.Description ?? current.Description,
-            current.DescriptionUrdu, current.ImageUrl,
-            row.Price ?? current.BasePrice, current.Currency), ct);
+            current.DescriptionUrdu, row.ImageUrl ?? current.ImageUrl,
+            row.Price ?? current.BasePrice, current.Currency,
+            row.PrepNotes ?? current.PrepNotes), ct);
         if (!updated.IsSuccess) return false;
         await ApplyVariantsAsync(scope, productId, row, ct);
+        await ApplyModifierGroupsAsync(productId, row, ct);
         return await PlaceOnMenuAsync(scope, target, productId, row, sectionCache,
             updatePlacementPrice: true, ct);
+    }
+
+    /// <summary>The row's modifier-group spec (B-22) becomes the product's
+    /// modifier groups and modifiers — best-effort per group, exactly like
+    /// <see cref="ApplyVariantsAsync"/>: a group whose name the product already
+    /// has is skipped, never fatal and never duplicated. The spec was
+    /// validated at staging; the rules are re-checked here defensively and an
+    /// invalid group is skipped rather than written. Rows are written as
+    /// entities inside the confirm transaction (the group/modifier create
+    /// operations carry their own guards and saves, which cannot nest inside
+    /// the confirm's atomic apply) — the audit rows and menu-revision bumps
+    /// follow the same discipline those operations apply.</summary>
+    private async Task ApplyModifierGroupsAsync(Guid productId, CatalogImportRow row, CancellationToken ct)
+    {
+        var spec = ReadModifierGroups(row);
+        if (spec.Count == 0) return;
+        var existingNames = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => x.ProductId == productId).Select(x => x.Name).ToListAsync(ct);
+        var taken = new HashSet<string>(existingNames, StringComparer.Ordinal);
+        var applied = false;
+        foreach (var group in spec)
+        {
+            if (group is null) continue;
+            var name = CleanText(group.Name);
+            if (name is null || taken.Contains(name)) continue;
+            if (ValidateGroup(group.Name, group.NameUrdu, group.IsRequired,
+                    group.MinSelections, group.MaxSelections) is not null) continue;
+            var groupRow = new CatalogModifierGroup
+            {
+                Id = Guid.NewGuid(), ProductId = productId, Name = name,
+                NameUrdu = CleanText(group.NameUrdu), IsRequired = group.IsRequired,
+                MinSelections = group.MinSelections, MaxSelections = group.MaxSelections,
+                DisplayOrder = group.DisplayOrder, IsActive = true,
+                CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            };
+            _db.ModifierGroups.Add(groupRow);
+            taken.Add(name);
+            applied = true;
+            if (group.Modifiers is null) continue;
+            var modifierNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var modifier in group.Modifiers)
+            {
+                if (modifier is null) continue;
+                var modifierName = CleanText(modifier.Name);
+                if (modifierName is null || !modifierNames.Add(modifierName)) continue;
+                if (ValidateNamedPrice(modifier.Name, modifier.NameUrdu, modifier.PriceDelta) is not null) continue;
+                _db.Modifiers.Add(new CatalogModifier
+                {
+                    Id = Guid.NewGuid(), GroupId = groupRow.Id, Name = modifierName,
+                    NameUrdu = CleanText(modifier.NameUrdu), PriceDelta = modifier.PriceDelta,
+                    DisplayOrder = modifier.DisplayOrder, IsActive = true,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                });
+            }
+        }
+        if (!applied) return;
+        // The confirm's own SaveChanges (same context, same transaction)
+        // persists these rows with the rest of the apply.
+        await BumpMenusContainingProductAsync(productId, ct);
     }
 
     /// <summary>Accepted variant candidates become variants of the product —
@@ -779,8 +868,35 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
 
     private static string? ValidateImportRow(string? sectionName, string productName, string? nameUrdu,
         string? description, decimal? price,
-        IReadOnlyList<CatalogImportVariantCandidateDto>? candidates = null)
+        IReadOnlyList<CatalogImportVariantCandidateDto>? candidates = null,
+        string? imageUrl = null, string? prepNotes = null,
+        IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups = null)
     {
+        // B-22: the richer fields validate with the row — the image URL under
+        // the product rule (absolute http/https), the prep notes under the
+        // product cap, and every modifier-group spec under the product CRUD
+        // selection rules, so review shows the problem instead of confirm
+        // silently dropping the spec.
+        if (!IsAbsoluteHttpUrl(imageUrl)) return "The product image must be an absolute http or https URL.";
+        if (prepNotes is not null && prepNotes.Trim().Length > 1000)
+            return "The prep notes are longer than 1000 characters.";
+        if (modifierGroups is not null)
+        {
+            foreach (var group in modifierGroups)
+            {
+                if (group is null) return "A modifier group in the row is missing.";
+                if (ValidateGroup(group.Name, group.NameUrdu, group.IsRequired,
+                        group.MinSelections, group.MaxSelections) is { } groupError)
+                    return groupError;
+                if (group.Modifiers is null) continue;
+                foreach (var modifier in group.Modifiers)
+                {
+                    if (modifier is null) return "A modifier in the row is missing.";
+                    if (ValidateNamedPrice(modifier.Name, modifier.NameUrdu, modifier.PriceDelta) is { } modifierError)
+                        return modifierError;
+                }
+            }
+        }
         if (string.IsNullOrWhiteSpace(productName)) return "The product name is missing.";
         if (productName.Trim().Length > 160) return "The product name is longer than 160 characters.";
         // The staged-row column caps (CatalogDbContext: SectionName 120,
@@ -841,10 +957,29 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
         session.Rows.OrderBy(x => x.SheetName, StringComparer.Ordinal).ThenBy(x => x.RowNumber)
             .Select(ToRowDto).ToArray());
 
+    /// <summary>Reads a staged row's modifier-group spec (B-22) back from its
+    /// JSON column — the ReadCandidates discipline: a malformed document reads
+    /// as no spec, never as an exception on a review read.</summary>
+    private static IReadOnlyList<CatalogImportModifierGroupSpecDto> ReadModifierGroups(CatalogImportRow row)
+    {
+        if (string.IsNullOrWhiteSpace(row.ModifierGroupsJson))
+            return Array.Empty<CatalogImportModifierGroupSpecDto>();
+        try
+        {
+            return JsonSerializer.Deserialize<List<CatalogImportModifierGroupSpecDto>>(row.ModifierGroupsJson)
+                ?? (IReadOnlyList<CatalogImportModifierGroupSpecDto>)Array.Empty<CatalogImportModifierGroupSpecDto>();
+        }
+        catch (JsonException)
+        {
+            return Array.Empty<CatalogImportModifierGroupSpecDto>();
+        }
+    }
+
     private static CatalogImportRowDto ToRowDto(CatalogImportRow row) => new(
         row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.NameUrdu,
         row.Description, row.Price, row.PriceIsFormula, ReadCandidates(row), row.Resolution,
-        row.MatchedProductId, row.AcceptVariants, row.Error);
+        row.MatchedProductId, row.AcceptVariants, row.Error,
+        row.ImageUrl, ReadModifierGroups(row), row.PrepNotes);
 
     // ---------------------------------------------------------------------------
     // CSV Parsing (replaces ClosedXML workbook parsing)
@@ -854,7 +989,12 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
     internal sealed record ParsedImportRow(
         string SheetName, int RowNumber, string? SectionName, string ProductName,
         string? NameUrdu, string? Description, decimal? Price, bool PriceIsFormula,
-        IReadOnlyList<CatalogImportVariantCandidateDto> VariantCandidates, string? Error);
+        IReadOnlyList<CatalogImportVariantCandidateDto> VariantCandidates, string? Error,
+        // B-22: the richer fields only the structured-rows entry can carry;
+        // the CSV parser leaves them null (it has no source columns for them).
+        string? ImageUrl = null,
+        IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
+        string? PrepNotes = null);
 
     /// <summary>The parse outcome: rows, or the failure code that rejects the file.</summary>
     internal sealed record ParsedWorkbook(IReadOnlyList<ParsedImportRow>? Rows, string? FailureCode);

@@ -41,6 +41,7 @@ public sealed class OrdersDbContext : DbContext
     public DbSet<OrderNotification> OrderNotifications => Set<OrderNotification>();
     public DbSet<OrderNotificationRead> OrderNotificationReads => Set<OrderNotificationRead>();
     public DbSet<TableSession> TableSessions => Set<TableSession>();
+    public DbSet<OrderDataErasureLog> DataErasureLogs => Set<OrderDataErasureLog>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -134,6 +135,7 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.UnitPrice).HasPrecision(18, 2);
             e.Property(x => x.LineTotal).HasPrecision(18, 2);
             e.Property(x => x.Notes).HasMaxLength(500);
+            e.Property(x => x.PrepNotes).HasMaxLength(1000);
             e.HasIndex(x => x.OrderId);
             e.HasMany(x => x.Modifiers).WithOne(x => x.OrderItem).HasForeignKey(x => x.OrderItemId).OnDelete(DeleteBehavior.Cascade);
         });
@@ -227,6 +229,18 @@ public sealed class OrdersDbContext : DbContext
             // (string-converted) status values.
             e.HasIndex(x => new { x.TenantId, x.TableId }).IsUnique()
                 .HasFilter("\"Status\" IN ('Open', 'BillRequested')");
+        });
+        b.Entity<OrderDataErasureLog>(e =>
+        {
+            // Classification (a) tenant-direct (B-21(a), D-128): the erasure
+            // audit is a tenant-owned root like ORD_Orders, with the same
+            // fail-closed filter; the platform execution names its tenant
+            // explicitly with IgnoreQueryFilters() (the public-plane
+            // discipline), because a platform actor has no ambient tenant.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("ORD_DataErasureLogs"); e.HasKey(x => x.Id);
+            e.Property(x => x.Reason).HasMaxLength(500);
+            e.HasIndex(x => new { x.TenantId, x.ErasedAtUtc });
         });
         b.Entity<OrderCounter>(e =>
         {

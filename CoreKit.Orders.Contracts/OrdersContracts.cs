@@ -105,9 +105,18 @@ public enum OrderDiscountType { None = 0, Percent = 1, FixedAmount = 2 }
 /// <summary>One line an order wants to buy: the published menu item (placement)
 /// it refers to, the chosen variant (optional) and modifiers, with a quantity
 /// and an optional kitchen note. Carries NO price — the server prices every line
-/// through Catalog's ICatalogOrderValidator, the only pricing authority.</summary>
+/// through Catalog's ICatalogOrderValidator, the only pricing authority.
+/// D-123 (B-01): the PUBLIC planes may instead address the line by the order
+/// codes the public menu issued (OrderCode, with VariantOrderCode /
+/// ModifierOrderCodes for the chosen options) when the Guid fields are absent
+/// (MenuItemId empty): Orders resolves the codes through Catalog's
+/// ICatalogPublicOrderResolver before the existing validation funnel, and the
+/// Guid fields stay the only address on the staff planes. When MenuItemId is
+/// set, Guid addressing wins and any codes riding on the line are ignored.</summary>
 public sealed record OrderLineRequest(Guid MenuItemId, Guid? VariantId,
-    IReadOnlyList<Guid> ModifierIds, int Quantity, string? Notes = null);
+    IReadOnlyList<Guid> ModifierIds, int Quantity, string? Notes = null,
+    string? OrderCode = null, string? VariantOrderCode = null,
+    IReadOnlyList<string>? ModifierOrderCodes = null);
 
 /// <summary>
 /// Creates an order on the staff plane (design §10): Channel is Staff (counter /
@@ -188,7 +197,12 @@ public sealed record OrderItemModifierDto(Guid ModifierId, string ModifierName, 
 public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
     string ProductName, string? ProductNameUrdu, string? VariantName,
     int Quantity, decimal UnitPrice, decimal LineTotal, string? Notes,
-    IReadOnlyList<OrderItemModifierDto> Modifiers);
+    IReadOnlyList<OrderItemModifierDto> Modifiers,
+    // B-24 (D-128): the product's prep notes snapshotted at placement —
+    // staff/kitchen surfaces only (this DTO backs the staff detail, staff
+    // receipt and kitchen queue; the PUBLIC receipt uses the separate
+    // id-free PublicOrderReceiptItemDto, which deliberately omits it).
+    string? PrepNotes = null);
 
 /// <summary>Which stream an <see cref="OrderStatusHistoryDto"/> entry belongs
 /// to (D-124, B-05): Status entries record lifecycle transitions (the
@@ -199,13 +213,8 @@ public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
 /// enum.</summary>
 public enum OrderHistoryKind { Status = 0, Fulfillment = 1 }
 
-/// <summary>One append-only history entry: every status transition AND every
-/// fulfillment advance writes one, in the same transaction as the move
-/// itself (fulfillment entries since D-124, B-05). On a Fulfillment entry
-/// FromStatus/ToStatus carry the order's (unchanged) status at the move and
-/// FromFulfillmentStatus/ToFulfillmentStatus carry the fulfillment move;
-/// on a Status entry the fulfillment fields are null. A failed-delivery
-/// entry carries its reason in Reason.</summary>
+/// <summary>One append-only status-history entry: every transition writes one,
+/// in the same transaction as the transition itself.</summary>
 public sealed record OrderStatusHistoryDto(Guid Id, OrderStatus? FromStatus, OrderStatus ToStatus,
     Guid? ActorUserId, OrderActorKind ActorKind, string? Reason, DateTime CreatedAtUtc,
     // D-124 (B-05): the kind discriminator and the fulfillment move,
@@ -397,7 +406,13 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     // the customer's own receipt shows how they said they will pay. An
     // intent enum name is not an internal identifier, so it is safe on
     // this id-free surface.
-    OrderPaymentIntent? PaymentIntent = null);
+    OrderPaymentIntent? PaymentIntent = null,
+    // B-25(c) (D-128): the amount refunded to the customer, appended — it is
+    // the customer's own money record, carried by the staff receipt since
+    // D-119; the public projection withheld it without a need-to-know basis.
+    // The D-119 withholding of the discount REASON stays: the amount off is
+    // the customer's fact, why it was given is the merchant's.
+    decimal AmountRefunded = 0m);
 
 /// <summary>The public receipt-lookup request body: the customer's phone,
 /// in a POST body exactly like the status lookup (D-115, N-20) — never in
@@ -656,6 +671,10 @@ public sealed record RefundOrderPaymentRequest(decimal Amount, OrderPaymentMetho
 
 public sealed record OrdersPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
+/// <summary>A generated file download (the CatalogFileDto shape): raw bytes,
+/// the content type and the download file name.</summary>
+public sealed record OrdersFileDto(byte[] Content, string ContentType, string FileName);
+
 public sealed record OrdersFailure(string Code, string Message, int HttpStatus);
 
 public sealed class OrdersResult<T>
@@ -756,6 +775,47 @@ public interface IOrderService
     /// answers orders.validation; a terminal order (or one already
     /// Delivered) answers orders.invalid_transition.</summary>
     Task<OrdersResult<OrderDetailDto>> AssignRiderAsync(Guid orderId, AssignOrderRiderRequest request, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Platform-support order reads (D-127, B-17): the Subscription platform
+/// surface is the precedent — the tenant id is EXPLICIT (the caller is
+/// platform support acting across tenants by design), every operation
+/// re-checks the platform.support.read permission in-layer through the
+/// platform permission check, and the surface is READ-ONLY: no mutation
+/// operation exists here and none may be added without a new decision
+/// (impersonation is a recorded non-goal, D-127). A foreign order id under
+/// the named tenant answers orders.not_found, exactly like the tenant
+/// plane — the read never leaks across tenants.
+/// </summary>
+public interface IPlatformOrderReadService
+{
+    /// <summary>Lists one named tenant's orders with the tenant plane's own
+    /// filters (<see cref="OrderListQuery"/>). Guard failure answers an
+    /// empty page (the ListOrdersAsync pattern).</summary>
+    Task<OrdersPage<OrderSummaryDto>> ListOrdersForTenantAsync(Guid tenantId, OrderListQuery query, CancellationToken ct = default);
+
+    /// <summary>The full detail of one of the named tenant's orders
+    /// (items, snapshots, totals, history, payments). Guard failure is
+    /// orders.forbidden (403); an order that is not the named tenant's is
+    /// orders.not_found (404).</summary>
+    Task<OrdersResult<OrderDetailDto>> GetOrderForTenantAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Orders CSV export (D-127, B-19): the tenant plane's list, exported. The
+/// export runs over the SAME <see cref="OrderListQuery"/> filters as
+/// <see cref="IOrderService.ListOrdersAsync"/> and is gated by the same
+/// orders.view permission (checked in-layer). The row cap is 10,000: a
+/// filter set matching more rows fails with orders.export_limit_exceeded
+/// and exports NOTHING — a truncated file that looks complete is worse
+/// than a clear refusal; narrow the filters instead. The writer follows
+/// the Catalog export (CAT-13/14): UTF-8 BOM, invariant formatting, and
+/// spreadsheet formula-injection neutralization on every text cell.
+/// </summary>
+public interface IOrderExportService
+{
+    Task<OrdersResult<OrdersFileDto>> ExportOrdersCsvAsync(OrderListQuery query, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -885,27 +945,36 @@ public static class OrdersPermissionNames
     /// <summary>Tenant scope: create staff / WhatsApp orders.</summary>
     public const string Create = "orders.create";
     /// <summary>Tenant scope: apply an order-level discount at placement
-    /// (D-118, F1).</summary>
+    /// (D-118, F1). Deliberately NOT the pre-existing discounts.approve —
+    /// that name belongs to an approval-above-a-limit workflow that does
+    /// not exist; it stays untouched for a future owner ruling.</summary>
     public const string Discount = "orders.discount";
-    /// <summary>Tenant scope: approve an order-level discount ABOVE the
-    /// store's DiscountApprovalThresholdPercent (D-124, B-03). This is the
-    /// pre-existing discounts.approve permission (registered in Web
-    /// composition, held by the Manager template), enforced since B-03 in
-    /// the discount guard in CreateOrderAsync: a discount whose effective
-    /// percentage of the subtotal exceeds the store threshold requires the
-    /// caller to hold BOTH orders.discount and this permission, else
-    /// orders.discount_approval_required (403).</summary>
-    public const string DiscountsApprove = "discounts.approve";
     /// <summary>Tenant scope: confirm, reject, cancel, complete and fulfillment moves.</summary>
+    /// <summary>Tenant scope: approve an above-threshold discount (B-03,
+    /// enforced in the discount guard in CreateOrderAsync: a discount whose
+    /// effective percentage of the subtotal exceeds the store threshold
+    /// requires the caller to hold BOTH orders.discount and this
+    /// permission, else orders.discount_approval_required (403).</summary>
+    public const string DiscountsApprove = "discounts.approve";
     public const string Update = "orders.update";
     /// <summary>Tenant scope: view the kitchen queue.</summary>
     public const string KitchenView = "kitchen.view";
     /// <summary>Tenant scope: start preparing / mark ready.</summary>
     public const string KitchenUpdate = "kitchen.update";
+    /// <summary>Platform scope: execute a tenant customer-data erasure
+    /// (B-21(a), D-128). PlatformOnly with the platform-administrator grant,
+    /// declared in Integration beside platform.subscriptions.manage.</summary>
+    public const string PlatformDataErasure = "platform.orders.data_erasure";
     /// <summary>Tenant scope: record customer payments.</summary>
     public const string PaymentsConfirm = "payments.confirm";
     /// <summary>Tenant scope: view payment details / billing summaries.</summary>
     public const string BillingView = "billing.view";
+    /// <summary>Platform scope (D-127, B-17): read a tenant's orders for
+    /// platform support. PlatformOnly, granted to the platform-admin
+    /// template only; the platform order reads re-check it in-layer through
+    /// IOrdersPermissionChecker.HasPlatformPermissionAsync. Read-only —
+    /// there is deliberately no platform write counterpart.</summary>
+    public const string PlatformSupportRead = "platform.support.read";
 }
 
 /// <summary>
@@ -939,6 +1008,56 @@ public interface IOrdersPermissionChecker
 public interface IOrdersTenantStatusChecker
 {
     Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Answers whether any order line references one of a set of menu placements,
+/// for Catalog's hard-delete guard (B-25(a), D-128). Order lines name
+/// placements (MenuItemId), never products, so the question is asked over
+/// placement ids under an explicit tenant. Consumed by Catalog through the
+/// Integration bridge (ICatalogOrderedProductChecker) — the modules never
+/// reference each other's contracts directly beyond this Orders-owned port.
+/// </summary>
+public interface IOrderPlacementReferenceChecker
+{
+    Task<bool> AnyOrderReferencesPlacementsAsync(Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default);
+}
+
+// ---------------------------------------------------------------------------
+// Tenant data erasure (B-21(a), D-128 — PRD §7 retention/privacy controls)
+// ---------------------------------------------------------------------------
+
+/// <summary>
+/// A platform-triggered erasure of one tenant's customer-identifying order
+/// data (B-21(a), D-128): the platform operator's answer to a tenant owner's
+/// privacy request. IRREVERSIBLE — the API carries that semantics explicitly
+/// (<see cref="ConfirmIrreversible"/> must be true or nothing happens).
+/// Financial records are NOT touched: amounts, totals, payments and statuses
+/// stay exactly as recorded; only personal identifiers (customer name, phone,
+/// delivery address/instructions, order notes, and the same fields on dine-in
+/// table sessions) are anonymised. Retention PERIODS and automated/scheduled
+/// erasure are explicitly out of scope (recorded in D-128).
+/// </summary>
+public sealed record EraseTenantCustomerDataRequest(Guid TenantId, bool ConfirmIrreversible, string? Reason = null);
+
+/// <summary>What an erasure did: how many orders and table sessions were
+/// anonymised, and when. Written to the module's erasure audit log in the
+/// same transaction as the anonymisation itself.</summary>
+public sealed record OrderDataErasureResultDto(Guid TenantId, int OrdersAnonymised,
+    int TableSessionsAnonymised, DateTime ErasedAtUtc);
+
+/// <summary>
+/// The platform-plane erasure operation (B-21(a), D-128). Platform scope
+/// only: the caller must hold the platform.orders.data_erasure permission
+/// (checked in-layer through IOrdersPermissionChecker's platform leg,
+/// fail-closed). There is deliberately NO tenant-plane caller — a tenant
+/// cannot erase its own order history; the owner asks the platform, the
+/// platform executes and the execution is audited.
+/// </summary>
+public interface IOrderDataErasureService
+{
+    Task<OrdersResult<OrderDataErasureResultDto>> EraseTenantCustomerDataAsync(
+        EraseTenantCustomerDataRequest request, CancellationToken ct = default);
 }
 
 /// <summary>

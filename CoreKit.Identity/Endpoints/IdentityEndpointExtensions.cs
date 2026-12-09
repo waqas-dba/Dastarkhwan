@@ -94,6 +94,17 @@ public static class IdentityEndpointExtensions
         limited.MapPost("/reset-password", async (ResetPasswordRequest r, IPasswordResetService s, CancellationToken ct) =>
                 (await s.ResetAsync(r, ct)).ToHttpResult())
             .AllowAnonymous();
+
+        // Self-service account deletion (B-21(b), D-128): filing the request
+        // deactivates the account immediately (the deactivation leg); the
+        // deletion itself is executed later from the platform surface.
+        // Authenticated only — an anonymous caller has no account to delete.
+        auth.MapPost("/account-deletion-request", async (IAccountDeletionService s, CancellationToken ct) =>
+                (await s.RequestAsync(ct)).ToHttpResult())
+            .RequireAuthorization();
+        auth.MapGet("/account-deletion-request", async (IAccountDeletionService s, CancellationToken ct) =>
+                (await s.GetOwnAsync(ct)).ToHttpResult())
+            .RequireAuthorization();
     }
 
     private static void MapUsers(RouteGroupBuilder users, string basePath)
@@ -148,6 +159,18 @@ public static class IdentityEndpointExtensions
 
         users.MapDelete("/{id:guid}", async (Guid id, IUserService s, CancellationToken ct) =>
                 (await s.DeleteAsync(id, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
+            .RequireIdentityAdminOperation(IdentityAdminOperation.DeleteUsers);
+
+        // Account deletion execution (B-21(b), D-128): the platform leg of
+        // the self-service pipeline — executes a user's Pending request
+        // under the DeleteUsers operation, with the last-owner and
+        // last-administrator protections enforced in the service.
+        users.MapGet("/deletion-requests", async (IAccountDeletionService s, CancellationToken ct) =>
+                (await s.ListPendingAsync(ct)).ToHttpResult())
+            .RequireIdentityAdminOperation(IdentityAdminOperation.ReadUsers);
+        users.MapPost("/{id:guid}/deletion/execute", async (Guid id, IAccountDeletionService s, CancellationToken ct) =>
+                (await s.ExecuteAsync(id, ct)).ToHttpResult())
             .RequireRateLimiting(IdentityRateLimiting.AdminWritePolicy)
             .RequireIdentityAdminOperation(IdentityAdminOperation.DeleteUsers);
 

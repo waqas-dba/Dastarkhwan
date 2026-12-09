@@ -36,15 +36,32 @@ public static class CatalogEndpointExtensions
         group.MapPost("/products/{productId:guid}/activate", async (Guid productId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.ActivateProductAsync(productId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // Copy (B-23, D-128): a deep copy under a new identity that starts
+        // INACTIVE — the merchant activates it explicitly when ready.
+        group.MapPost("/products/{productId:guid}/copy", async (Guid productId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CopyProductAsync(productId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // Hard delete (B-25(a), D-128): never-ordered products only — the
+        // service guards on order references and answers
+        // catalog.product_has_orders for anything with order history, where
+        // deactivate stays the path.
+        group.MapDelete("/products/{productId:guid}", async (Guid productId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteProductAsync(productId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
         // Menus: the default menu read is the lazy-initialization surface (D-076
         // decision 6) — the first Catalog call for a store ensures it exists.
         group.MapGet("/menus/default", async (ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.GetDefaultMenuAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
-        group.MapGet("/menus", async (int? page, int? pageSize, ICatalogService service, CancellationToken ct) =>
-            Results.Ok(await service.ListMenusAsync(page ?? 1, pageSize ?? 20, ct)))
+        group.MapGet("/menus", async (int? page, int? pageSize, string? search, ICatalogService service, CancellationToken ct) =>
+            Results.Ok(await service.ListMenusAsync(page ?? 1, pageSize ?? 20, search, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
+        // Copy (B-23, D-128): the copy is an unpublished DRAFT with the
+        // source's sections, items and branch assignment.
+        group.MapPost("/menus/{menuId:guid}/copy", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.CopyMenuAsync(menuId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/menus", async (CreateCatalogMenuRequest request, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.CreateMenuAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");

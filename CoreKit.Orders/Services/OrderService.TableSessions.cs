@@ -375,9 +375,20 @@ public sealed partial class OrderService
         if (session.Status != TableSessionStatus.Open)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
 
+        // D-123 (B-01): order-code lines resolve to Guids before the one
+        // creation funnel, exactly as on the website plane. A resolution
+        // failure answers orders.price_changed, which passes through on
+        // this plane by the existing precedent (it is not an existence
+        // signal — the customer scanned a real table; a stale menu is a
+        // menu fact, not a table fact).
+        var lines = await ResolvePublicLinesAsync(context.TenantId, context.StoreId, context.BranchId,
+            request.Lines, ct);
+        if (!lines.IsSuccess)
+            return Fail<PublicOrderPlacementDto>(lines.Failure!.Code, lines.Failure.Message, lines.Failure.HttpStatus);
+
         var created = await CreateOrderAsync(new CreationInput(
             context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
-            OrderChannel.Website, OrderType.DineIn, request.Lines, request.CustomerName,
+            OrderChannel.Website, OrderType.DineIn, lines.Value!, request.CustomerName,
             request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
             DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
             ActorUserId: null, OrderActorKind.Customer,

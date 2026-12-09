@@ -701,7 +701,10 @@ public interface IStoreService
     // additionally requires the store.max_branches entitlement (D-048 fencing).
 
     Task<StoreResult<StoreBranchDto>> CreateBranchAsync(CreateBranchRequest request, CancellationToken ct = default);
-    Task<StoreResult<StoreBranchListDto>> ListBranchesAsync(int page, int pageSize, CancellationToken ct = default);
+    /// <summary>Lists the store's branches; the optional search (B-25(b),
+    /// D-128) matches the products/orders pattern — a contains over the
+    /// branch name and code.</summary>
+    Task<StoreResult<StoreBranchListDto>> ListBranchesAsync(int page, int pageSize, string? search = null, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> GetBranchAsync(Guid branchId, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> UpdateBranchAsync(Guid branchId, UpdateBranchRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> UpdateBranchAddressAsync(Guid branchId, UpdateBranchAddressRequest request, CancellationToken ct = default);

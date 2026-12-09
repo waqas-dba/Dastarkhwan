@@ -37,6 +37,18 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/payments", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListTenantPaymentsAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
+        // Tenant audit + episode history (D-127, B-18): the tenant's own
+        // subscription audit (platform projection minus platform-internal
+        // fields) and every past subscription episode, on the same
+        // subscription.view read gate as the rest of the tenant surface.
+        // Scope is enforced in the service from the resolved tenant — the
+        // routes take no tenant id at all.
+        group.MapGet("/audit", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTenantAuditAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/history", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTenantSubscriptionHistoryAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
         group.MapGet("/payment-instructions", async (ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListTenantPaymentInstructionsAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");

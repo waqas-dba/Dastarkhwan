@@ -202,7 +202,11 @@ public sealed partial class CatalogService
                     v.Id, v.Name, v.NameUrdu, v.Price)).ToArray(),
                 frozenGroups,
                 (overridesByItem.GetValueOrDefault(item.Id) ?? Array.Empty<CatalogBranchItemOverride>())
-                    .Select(o => new CatalogPublishedBranchOverride(o.BranchId, o.Price, o.IsAvailable)).ToArray());
+                    .Select(o => new CatalogPublishedBranchOverride(o.BranchId, o.Price, o.IsAvailable)).ToArray(),
+                // B-24: the product's prep notes freeze with the snapshot so
+                // the kitchen projection of a placed order never reads live
+                // draft state.
+                product.PrepNotes);
         }
 
         var frozenSections = new List<CatalogPublishedSection>();

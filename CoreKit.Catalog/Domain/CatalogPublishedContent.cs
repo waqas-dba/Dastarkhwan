@@ -38,7 +38,11 @@ public sealed record CatalogPublishedItem(
     bool IsAvailable, bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
     IReadOnlyList<CatalogPublishedVariant> Variants,
     IReadOnlyList<CatalogPublishedModifierGroup> ModifierGroups,
-    IReadOnlyList<CatalogPublishedBranchOverride> BranchOverrides);
+    IReadOnlyList<CatalogPublishedBranchOverride> BranchOverrides,
+    // B-24 (D-128): the product's prep notes, frozen at publish like every
+    // other product fact. Appended optional so snapshots written before the
+    // field existed still deserialize (missing = null).
+    string? PrepNotes = null);
 
 /// <summary>One frozen variant: id (order lines reference it), display identity, absolute price.</summary>
 public sealed record CatalogPublishedVariant(Guid VariantId, string Name, string? NameUrdu, decimal Price);

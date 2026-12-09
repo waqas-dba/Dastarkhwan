@@ -67,7 +67,17 @@ public static class IntegrationServiceCollectionExtensions
             p.Add("subscription.manage", "Request subscription changes and renewals", AccessPermissionScope.TenantOnly);
             p.Add("subscription.payments.submit", "Submit a manual subscription payment", AccessPermissionScope.TenantOnly);
             p.Add("platform.subscriptions.manage", "Manage subscription plans and tenant agreements", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
+            // Orders erasure (B-21(a), D-128): a platform-scope name like the
+            // subscriptions one — declared here because it is platform-only,
+            // not part of the tenant-facing orders.* set the Web host
+            // pre-registers.
+            p.Add("platform.orders.data_erasure", "Erase a tenant's customer-identifying order data", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
             p.Add("platform.subscriptions.audit", "View subscription administrative audit history", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
+            // Platform support reads (D-127, B-17/B-20): read-only cross-tenant
+            // visibility for support and operations. PlatformOnly and granted
+            // ONLY through the platform-administrator template — the same
+            // declaration shape as the other platform.* permissions.
+            p.Add("platform.support.read", "Read tenant, store and order details for platform support (read-only)", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
 
             // Store (D-048): declared here like the subscription permissions; the module
             // itself is registered first-class by the Web host (AddStore), NOT from this
@@ -139,6 +149,11 @@ public static class IntegrationServiceCollectionExtensions
             new OrdersTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
         services.TryAddScoped<IOrdersStaffMembershipChecker>(sp =>
             new OrdersStaffMembershipCheckerBridge(sp.GetRequiredService<ITenantMembershipReader>()));
+        // Catalog's hard-delete guard port (B-25(a), D-128): Orders is the
+        // authority for order history; this adapter gives Catalog its own
+        // port over Orders' placement-reference contract.
+        services.TryAddScoped<ICatalogOrderedProductChecker>(sp =>
+            new CatalogOrderedProductCheckerBridge(sp.GetRequiredService<IOrderPlacementReferenceChecker>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
@@ -303,5 +318,22 @@ public static class IntegrationServiceCollectionExtensions
 
         public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
             => _inner.HasPlatformPermissionAsync(permission, ct);
+    }
+
+    // Orders is the authority for order history; this adapter only gives the
+    // Catalog module its own port for the hard-delete guard (B-25(a), D-128).
+    // Fail closed: an unanswerable check answers "ordered", so the product is
+    // never deleted on uncertainty (Catalog's delete path also guards, this
+    // is the bridge-level twin).
+    private sealed class CatalogOrderedProductCheckerBridge : ICatalogOrderedProductChecker
+    {
+        private readonly IOrderPlacementReferenceChecker _inner;
+        public CatalogOrderedProductCheckerBridge(IOrderPlacementReferenceChecker inner) => _inner = inner;
+
+        public async Task<bool> HasOrdersAsync(Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default)
+        {
+            try { return await _inner.AnyOrderReferencesPlacementsAsync(tenantId, menuItemIds, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { return true; }
+        }
     }
 }

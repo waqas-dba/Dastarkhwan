@@ -30,6 +30,10 @@ public static class SubscriptionServiceCollectionExtensions
         services.AddScoped<ITenantSubscriptionService>(sp => sp.GetRequiredService<SubscriptionService>());
         services.AddScoped<ISubscriptionLifecycleProcessor>(sp => sp.GetRequiredService<SubscriptionService>());
         services.AddScoped<ISubscriptionEntitlementReader, SubscriptionEntitlementReader>();
+        // D-127 (B-20): the worker's last-sweep record, read by the platform
+        // operations health endpoint. Singleton: one record per process,
+        // written by the (singleton) hosted worker.
+        services.AddSingleton<SubscriptionLifecycleStatus>();
         services.AddHostedService<SubscriptionLifecycleWorker>();
         return services;
     }

@@ -20,7 +20,8 @@ namespace CoreKit.Subscription.Services;
 /// outages while keeping the sweep responsive when work is available.
 /// </summary>
 public sealed class SubscriptionLifecycleWorker(
-    IServiceScopeFactory scopes, ILogger<SubscriptionLifecycleWorker> log, IRlsSystemScope? rls = null) : BackgroundService
+    IServiceScopeFactory scopes, ILogger<SubscriptionLifecycleWorker> log, IRlsSystemScope? rls = null,
+    SubscriptionLifecycleStatus? status = null, TimeProvider? time = null) : BackgroundService
 {
     /// <summary>Upper bound for the idle backoff between empty polls.</summary>
     private static readonly TimeSpan MaxIdlePoll = TimeSpan.FromMinutes(5);
@@ -45,11 +46,17 @@ public sealed class SubscriptionLifecycleWorker(
                 var processor = scope.ServiceProvider.GetRequiredService<ISubscriptionLifecycleProcessor>();
                 processed = await processor.ProcessDueAsync(200, stoppingToken);
                 if (processed > 0) log.LogInformation("Subscription lifecycle processed {Count} due records.", processed);
+                // D-127 (B-20): record the sweep for the operator surface —
+                // time, processed count, outcome only (see
+                // SubscriptionLifecycleStatus). Optional dependency: a
+                // composition without the status singleton runs unchanged.
+                status?.RecordSuccess((time ?? TimeProvider.System).GetUtcNow().UtcDateTime, processed);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 log.LogError(ex, "Subscription lifecycle processing failed; due records will be retried.");
+                status?.RecordFailure((time ?? TimeProvider.System).GetUtcNow().UtcDateTime, ex.GetType().Name);
             }
 
             // Full batch: loop immediately. Partial batch: wait one PollInterval.

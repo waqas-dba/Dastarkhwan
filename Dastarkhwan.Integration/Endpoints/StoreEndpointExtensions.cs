@@ -69,8 +69,8 @@ public static class StoreEndpointExtensions
         group.MapPost("/branches", async (CreateBranchRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.CreateBranchAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
-        group.MapGet("/branches", async (int? page, int? pageSize, IStoreService service, CancellationToken ct) =>
-            ToHttp(await service.ListBranchesAsync(page ?? 1, pageSize ?? 20, ct)))
+        group.MapGet("/branches", async (int? page, int? pageSize, string? search, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ListBranchesAsync(page ?? 1, pageSize ?? 20, search, ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapGet("/branches/{branchId:guid}", async (Guid branchId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.GetBranchAsync(branchId, ct)))

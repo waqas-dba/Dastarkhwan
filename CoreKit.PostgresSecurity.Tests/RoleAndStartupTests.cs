@@ -52,7 +52,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
               AND n.nspname IN ('tenant','access','subscription','store','catalog','orders')
             """, owner);
-        Assert.Equal(47L, (long)(await forced.ExecuteScalarAsync())!);
+        Assert.Equal(48L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

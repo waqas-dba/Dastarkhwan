@@ -1,0 +1,31 @@
+using CoreKit.Orders.Contracts;
+
+namespace CoreKit.Orders.Domain;
+
+/// <summary>
+/// One staff order notification (D-119, F3 — PRD §14): the Orders mirror of
+/// Subscription's TenantAlert (D-044), persisted INSIDE the transaction that
+/// raises it — the placement transaction for NewOrder, the cancel
+/// transition's save for OrderCancelled — so a notification can never be
+/// visible for a rolled-back order event. In-portal only: there is no
+/// sender, no outbox and no message text (the client renders from Kind +
+/// facts, PRD §17); real-time push and WhatsApp delivery are deferred
+/// (D-119). The facts are snapshots frozen at creation — a later order
+/// edit never rewrites the notification (the TenantAlert rule). ReadAtUtc
+/// is set when a staff member marks the notification read.
+/// </summary>
+public sealed class OrderNotification
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public OrderNotificationKind Kind { get; set; }
+    public Guid OrderId { get; set; }
+    public string OrderNumber { get; set; } = null!;
+    public Guid BranchId { get; set; }
+    public OrderChannel Channel { get; set; }
+    public OrderType OrderType { get; set; }
+    public decimal Total { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime? ReadAtUtc { get; set; }
+}

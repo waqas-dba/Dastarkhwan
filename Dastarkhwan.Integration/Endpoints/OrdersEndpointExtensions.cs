@@ -135,9 +135,35 @@ public static class OrdersEndpointExtensions
         // unchanged: the service answers the one identical orders.not_found
         // for unknown store, unknown number and phone mismatch alike.
         app.MapPost("/s/{slug}/orders/{orderNumber}/status", async (string slug, string orderNumber,
-            PublicOrderStatusRequest request, HttpContext http, IOrderPublicService service, CancellationToken ct) =>
+            HttpContext http, IOrderPublicService service, CancellationToken ct) =>
         {
             NoStore(http);
+            // Body read BY HAND like the placement route (review follow-up,
+            // D-115): framework model binding would answer a missing or
+            // malformed body with its own 400 shape, which is distinguishable
+            // from the service's one identical orders.not_found — a (trivial)
+            // oracle-shape leak and an inconsistency with the placement
+            // route's discipline. A body that cannot be read, parsed or
+            // shaped as a PublicOrderStatusRequest IS an unknown order here.
+            if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+            PublicOrderStatusRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+                }
+                request = JsonSerializer.Deserialize<PublicOrderStatusRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return NotFoundPublicOrder();
+            }
+            if (request is null) return NotFoundPublicOrder();
             return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber, request.Phone ?? string.Empty, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         return app;
@@ -158,6 +184,16 @@ public static class OrdersEndpointExtensions
     /// code and message for every unreadable / oversized / wrong-shaped body.</summary>
     private static IResult InvalidPublicOrder() => CanonicalProblem.Create(
         "orders", "orders.invalid_request", "The order request is not valid.", StatusCodes.Status400BadRequest);
+
+    /// <summary>The bounded public-status body cap: a phone number in a JSON
+    /// envelope is tens of bytes; 4 KB (the QR route's cap) is generous.</summary>
+    private const long MaxPublicStatusRequestBytes = 4L * 1024;
+
+    /// <summary>The one identical status-lookup failure — byte-for-byte the
+    /// service's own orders.not_found problem (same code, message and 404),
+    /// so a malformed body is indistinguishable from an unknown order.</summary>
+    private static IResult NotFoundPublicOrder() => CanonicalProblem.Create(
+        "orders", "orders.not_found", "The order was not found.", StatusCodes.Status404NotFound);
 
     private static IResult ToHttp<T>(OrdersResult<T> result)
         => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(

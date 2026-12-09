@@ -2,8 +2,9 @@
 
 **Status:** Readiness refreshed 2026-12-05 (Theme K, D-063); **gate package
 completed 2026-12-06 (D-079)** — **activation is owner-gated**. The
-classification (§2.3) now covers all **56 tables across seven schemas** (Catalog's
-13 added — audit F-02; Orders' 6 added 2026-12-09, D-103), the six policy migrations (§6) are **written** and sit
+classification (§2.3) now covers all **57 tables across seven schemas** (Catalog's
+13 added — audit F-02; Orders' 6 added 2026-12-09, D-103; Orders' notification
+table added 2026-12-09, D-119), the six policy migrations (§6) are **written** and sit
 unapplied in the modules' migration streams, the app-role script (§4/§6) covers
 seven schemas with least-privilege tightening (audit F-08), the E-8 plumbing
 (§2.2) and the background-service system-scope wraps (§5) are landed. All of it
@@ -165,10 +166,11 @@ extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
 - **(d) Excluded** — no policy in this gate, with the reason stated. Per D-033 the
   Identity schema is excluded.
 
-**Counts: (a) 23 · (b) 21 · (c) 6 · (d) 6 · total 56 tables.**
-(Policy-bearing: the 23 (a) + 21 (b) + `ACCESS_PlatformMembers` via template
-(d) = 45 tables; the five (c) catalog/reference tables and the six (d) tables
-carry no policy.)
+**Counts: (a) 24 · (b) 21 · (c) 6 · (d) 6 · total 57 tables.**
+(Policy-bearing: the 24 (a) + 21 (b) + `ACCESS_PlatformMembers` via template
+(d) = 46 tables; the five (c) catalog/reference tables and the six (d) tables
+carry no policy. The 46th policy is `ORD_OrderNotifications` (D-119); the
+47th, `ORD_TableSessions`, lands with D-121.)
 
 **Schema `identity`** (`IdentityDbContext`) — no tenant column exists; a user is a
 global identity that can belong to many tenants. Per D-033 the whole schema is
@@ -280,11 +282,16 @@ carries `TenantId` with the fail-closed query filter; children carry none and
 are reached through the filtered parent. `ORD_OrderCounters` carries
 `TenantId` but deliberately has **no** query filter (allocation runs under
 `pg_advisory_xact_lock` across the tenant's counters; its policy below is the
-isolation control). Policy count: 39 → 45.
+isolation control). Policy count: 39 → 45. **D-119 (2026-12-09) adds
+`ORD_OrderNotifications`** — tenant-direct like `ORD_Orders`, WITH the
+fail-closed query filter — and its policy in the `AddOrderNotifications`
+migration that creates the table: policy count 45 → 46 (interim; D-121's
+`ORD_TableSessions` takes it to 47).
 
 | Table | Tenant key | Class |
 |---|---|---|
 | `ORD_Orders` | `TenantId` | (a) |
+| `ORD_OrderNotifications` | `TenantId` | (a) |
 | `ORD_OrderCounters` | `TenantId` (no EF query filter — see note above) | (a) |
 | `ORD_OrderItems` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
 | `ORD_OrderStatusHistory` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |

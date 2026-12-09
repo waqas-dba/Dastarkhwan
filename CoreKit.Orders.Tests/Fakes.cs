@@ -262,6 +262,12 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
 public sealed class FakeCatalogOrderValidator : ICatalogOrderValidator
 {
     public string? FailureCode { get; set; }
+
+    /// <summary>Channels that fail validation with catalog.channel_not_offered
+    /// (D-115, N-03): models an item set not offered on that channel while
+    /// other channels validate — the per-channel applicability the real
+    /// Catalog validator composes from the published snapshot.</summary>
+    public HashSet<CatalogChannel> FailChannels { get; } = new();
     public Dictionary<Guid, decimal> UnitPrices { get; } = new();
     public decimal DefaultUnitPrice { get; set; } = 500m;
     public string Currency { get; set; } = "PKR";
@@ -274,6 +280,8 @@ public sealed class FakeCatalogOrderValidator : ICatalogOrderValidator
         Requests.Add(request);
         if (FailureCode is not null)
             return Task.FromResult(CatalogOrderValidationResult.Invalid(FailureCode));
+        if (FailChannels.Contains(request.Channel))
+            return Task.FromResult(CatalogOrderValidationResult.Invalid("catalog.channel_not_offered"));
 
         var lines = request.Lines.Select(line =>
         {
@@ -325,6 +333,11 @@ public sealed class FakeStoreAvailability : IStoreAvailability
 {
     public bool Eligible { get; set; } = true;
 
+    /// <summary>Channels that answer ineligible even when <see cref="Eligible"/>
+    /// is true (D-115, N-03): models a branch whose Delivery legs fail while
+    /// its other channels pass.</summary>
+    public HashSet<BranchChannel> IneligibleChannels { get; } = new();
+
     /// <summary>Every (branch, channel) eligibility was asked for, in call order.</summary>
     public List<(Guid BranchId, BranchChannel Channel)> EligibilityCalls { get; } = new();
 
@@ -335,7 +348,8 @@ public sealed class FakeStoreAvailability : IStoreAvailability
         BranchChannel channel, DateTime utcInstant, CancellationToken ct = default)
     {
         EligibilityCalls.Add((branchId, channel));
+        var eligible = Eligible && !IneligibleChannels.Contains(channel);
         return Task.FromResult<BranchChannelEligibilityDto?>(
-            new BranchChannelEligibilityDto(branchId, channel, Eligible, Eligible, Eligible, Eligible));
+            new BranchChannelEligibilityDto(branchId, channel, eligible, eligible, eligible, eligible));
     }
 }

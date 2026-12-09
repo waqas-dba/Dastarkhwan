@@ -146,7 +146,7 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     OrderStatus Status, PaymentStatus PaymentStatus, FulfillmentStatus FulfillmentStatus,
     string CustomerName, string CustomerPhone, string? DeliveryAddress, string? DeliveryInstructions,
     string? Notes, decimal Subtotal, decimal DeliveryCharge, decimal Total, string Currency,
-    decimal AmountPaid, Guid? CreatedByUserId, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    decimal AmountPaid, decimal AmountRefunded, Guid? CreatedByUserId, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     Guid ConcurrencyStamp, IReadOnlyList<OrderItemDto> Items,
     IReadOnlyList<OrderStatusHistoryDto> History, IReadOnlyList<OrderPaymentDto> Payments);
 
@@ -182,7 +182,18 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
     int TotalOrders, IReadOnlyDictionary<OrderStatus, int> CountByStatus,
     IReadOnlyDictionary<OrderChannel, int> CountByChannel,
     IReadOnlyDictionary<OrderType, int> CountByType,
-    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency);
+    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency,
+    // D-115 (N-04): money collected on orders that were later cancelled or
+    // rejected and has NOT yet been refunded. Held cash must never vanish
+    // from reporting just because the order left the live set: it stays
+    // visible here until a refund is recorded, and RefundedAmount tracks
+    // what has already been handed back across the whole range.
+    decimal HeldOnCancelledAmount = 0m, decimal RefundedAmount = 0m);
+
+/// <summary>The public status-lookup request body (D-115, N-20): the
+/// customer's phone travels in a POST body, never in a URL query string
+/// (URLs are logged by proxies and browsers; a phone number is PII).</summary>
+public sealed record PublicOrderStatusRequest(string Phone);
 
 // ---------------------------------------------------------------------------
 // Transitions and payments
@@ -212,6 +223,20 @@ public sealed record AdvanceFulfillmentRequest(FulfillmentStatus TargetStatus,
 /// partial payments are excluded (PR §8), overpayment is rejected.
 /// </summary>
 public sealed record RecordOrderPaymentRequest(decimal Amount, OrderPaymentMethod Method,
+    string IdempotencyKey, string? Reference = null);
+
+/// <summary>
+/// Records a refund of money previously collected on an order (D-115, N-04):
+/// the standard counterpart of payment recording. Append-only and
+/// idempotency-keyed exactly like collection (§14): the refund is stored as
+/// an ORD_OrderPayments row with Status = Refunded (the module's audit
+/// record, carrying the acting user and timestamp), the order's
+/// AmountRefunded accumulates, and PaymentStatus becomes Refunded only when
+/// the FULL collected amount has been handed back. A cancel/reject
+/// transition is refused while collected money remains unrefunded
+/// (orders.refund_required), so cash can never be stranded on a dead order.
+/// </summary>
+public sealed record RefundOrderPaymentRequest(decimal Amount, OrderPaymentMethod Method,
     string IdempotencyKey, string? Reference = null);
 
 // ---------------------------------------------------------------------------
@@ -274,6 +299,12 @@ public interface IOrderService
     /// <summary>Records a customer payment (payments.confirm): append-only,
     /// idempotency-keyed; the ONLY path that moves PaymentStatus.</summary>
     Task<OrdersResult<OrderDetailDto>> RecordPaymentAsync(Guid orderId, RecordOrderPaymentRequest request, CancellationToken ct = default);
+
+    /// <summary>Records a refund of collected money (payments.confirm,
+    /// D-115/N-04): append-only, idempotency-keyed; a second refund of the
+    /// same money is refused, and a full refund moves PaymentStatus to
+    /// Refunded — the only path that assigns it.</summary>
+    Task<OrdersResult<OrderDetailDto>> RefundPaymentAsync(Guid orderId, RefundOrderPaymentRequest request, CancellationToken ct = default);
 
     /// <summary>The kitchen queue for one branch (kitchen.view): Confirmed and
     /// Preparing orders only, item snapshots, no payment data, no phone/address.</summary>

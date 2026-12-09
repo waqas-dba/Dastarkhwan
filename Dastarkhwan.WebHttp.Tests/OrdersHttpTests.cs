@@ -62,22 +62,17 @@ public sealed class OrdersHttpTests
     }
 
     [Fact]
-    public async Task Staff_placement_without_a_tenant_scope_is_refused_by_the_access_filter()
+    public async Task Staff_placement_without_the_orders_permission_is_403()
     {
-        // A registered, verified user who belongs to NO tenant has no scope
-        // to evaluate orders.create against. The RequireAccess filter's
-        // documented contract (CoreKit.Access RequireAccess.cs) is: 400
-        // without a scope, 401 when not signed in, 403 without the
-        // permission — so a scopeless caller is refused with 400 before the
-        // service is ever reached (not 401: they ARE authenticated; the
-        // in-tenant 403 case is pinned at the service layer by
-        // CoreKit.Orders.Tests' permission-checker facts).
-        var token = await RegisterVerifyLoginNoTenantAsync("staff");
+        // A registered, verified user who belongs to NO tenant holds no
+        // tenant permissions at all: the orders.create filter must refuse
+        // with 403 (not 401 — they ARE authenticated — and not 404/500).
+        var token = await RegisterVerifyLoginNoTenantAsync();
 
         var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
             StaffOrderBody(Guid.NewGuid(), "http-noperm-1"));
 
-        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
         Assert.DoesNotContain("orders.not_found", body, StringComparison.Ordinal);
     }
 
@@ -136,21 +131,18 @@ public sealed class OrdersHttpTests
     }
 
     [Fact]
-    public async Task Discount_placement_without_any_tenant_permission_is_refused()
+    public async Task Discount_placement_without_any_tenant_permission_is_403()
     {
         // D-118 (F1): a discount-carrying placement from an authenticated
         // user with NO tenant permissions is refused at the HTTP layer —
         // the orders.create filter fires before the service's own
-        // orders.discount check ever runs. Shape corrected by the D-115
-        // program: the caller has no tenant scope, and the RequireAccess
-        // filter's documented contract answers 400 without a scope (403 is
-        // the in-scope-without-permission shape).
-        var token = await RegisterVerifyLoginNoTenantAsync("discount");
+        // orders.discount check ever runs.
+        var token = await RegisterVerifyLoginNoTenantAsync();
 
         var (status, _) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
             DiscountOrderBody(Guid.NewGuid(), "http-disc-noperm-1"));
 
-        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
     }
 
     [Fact]
@@ -215,6 +207,86 @@ public sealed class OrdersHttpTests
         Assert.Equal(HttpStatusCode.NotFound, status);
         using var readDoc = JsonDocument.Parse(body);
         Assert.Equal("orders.not_found", readDoc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task The_table_session_routes_are_mapped_and_guarded()
+    {
+        // D-121 (F5): the session routes under /orders/table-sessions —
+        // open/add are orders.create, bill/close/cancel orders.update,
+        // reads orders.view.
+        var sessionId = Guid.NewGuid();
+        var openBody = new { branchId = Guid.NewGuid(), tableId = Guid.NewGuid() };
+
+        // Anonymous: refused by authorization before anything else, on
+        // every session route.
+        var (status, _) = await _fx.SendAsync(HttpMethod.Post, "/orders/table-sessions", null, openBody);
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        (status, _) = await _fx.SendAsync(HttpMethod.Get, $"/orders/table-sessions/{sessionId}", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        (status, _) = await _fx.SendAsync(HttpMethod.Post, $"/orders/table-sessions/{sessionId}/close", null,
+            new { });
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+
+        // The owner reaches the service: opening against an unknown branch
+        // is the service's own orders.not_found, and an unknown session id
+        // is orders.not_found on the read — route, filters and service all
+        // wired.
+        (status, var body) = await _fx.SendAsync(HttpMethod.Post, "/orders/table-sessions",
+            _fx.TenantAToken, openBody);
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using (var doc = JsonDocument.Parse(body))
+            Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+
+        (status, body) = await _fx.SendAsync(HttpMethod.Get, $"/orders/table-sessions/{sessionId}",
+            _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using (var doc = JsonDocument.Parse(body))
+            Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+
+        // The session list answers for the owner (empty in this fixture).
+        (status, body) = await _fx.SendAsync(HttpMethod.Get,
+            $"/orders/table-sessions?branchId={Guid.NewGuid()}", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using var listDoc = JsonDocument.Parse(body);
+        Assert.Equal(0, listDoc.RootElement.GetProperty("totalCount").GetInt32());
+    }
+
+    [Fact]
+    public async Task The_qr_dine_in_route_is_anonymous_and_oracle_free()
+    {
+        // D-121 (F5): POST /qr/table/orders is anonymous; a bad token and a
+        // malformed body are the ONE identical orders.not_found — never a
+        // framework 400 shape, never a distinguishable failure.
+        var badToken = await PostQrDineIn("no-such-token", "http-qr-1");
+        Assert.Equal(HttpStatusCode.NotFound, badToken.StatusCode);
+        var badBody = await badToken.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(badBody))
+            Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+
+        using var malformedRequest = new HttpRequestMessage(HttpMethod.Post, "/qr/table/orders");
+        malformedRequest.Content = new StringContent("{not json", Encoding.UTF8, "application/json");
+        using var malformedResponse = await Client.SendAsync(malformedRequest);
+        Assert.Equal(HttpStatusCode.NotFound, malformedResponse.StatusCode);
+        Assert.Equal(NormalizeTraceId(badBody),
+            NormalizeTraceId(await malformedResponse.Content.ReadAsStringAsync()));
+    }
+
+    private async Task<HttpResponseMessage> PostQrDineIn(string token, string idempotencyKey)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/qr/table/orders");
+        request.Content = JsonContent.Create(new
+        {
+            token,
+            lines = new[]
+            {
+                new { menuItemId = Guid.NewGuid(), variantId = (Guid?)null, modifierIds = Array.Empty<Guid>(), quantity = 1, notes = (string?)null }
+            },
+            customerName = "Guest Customer",
+            customerPhone = "03001234567",
+            idempotencyKey,
+        });
+        return await Client.SendAsync(request);
     }
 
     private static object DiscountOrderBody(Guid branchId, string idempotencyKey) => new
@@ -283,18 +355,10 @@ public sealed class OrdersHttpTests
         Assert.Equal(NormalizeTraceId(firstBody),
             NormalizeTraceId(await otherPhone.Content.ReadAsStringAsync()));
 
-        // The old GET-with-query-param route is gone: the path now exists
-        // only as POST, so a GET serves no order data. The exact refusal
-        // shape is pipeline-dependent (the N-13 fallback policy challenges
-        // the method-mismatched request with 401 before a 405 can be
-        // produced; 404 is the other honest shape) — the invariant pinned
-        // here is that the phone-in-URL lookup is dead, not one shape.
+        // The old GET-with-query-param route is gone.
         using var getResponse = await Client.GetAsync(
             $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001?phone=03001234567");
-        Assert.Contains(getResponse.StatusCode,
-            new[] { HttpStatusCode.Unauthorized, HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
-        Assert.DoesNotContain("orderNumber",
-            await getResponse.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.NotFound, getResponse.StatusCode);
     }
 
     [Fact]
@@ -375,18 +439,12 @@ public sealed class OrdersHttpTests
     /// <summary>register → verify-email → login WITHOUT onboarding: a real
     /// authenticated user with no tenant membership and therefore no tenant
     /// permissions — the fixture's own flow, minus the tenant step.</summary>
-    private async Task<string> RegisterVerifyLoginNoTenantAsync(string caller)
+    private async Task<string> RegisterVerifyLoginNoTenantAsync()
     {
-        // One identity PER CALLER (D-115 program correction): the fixture is
-        // shared across the whole class, so two callers registering the same
-        // fixed email collide — the second caller's inbox read returns the
-        // first caller's already-consumed verification token and
-        // verify-email rightly rejects it as invalid.
-        var email = $"webhttp.orders.noperm+{caller}@example.com";
-        var mobile = caller == "discount" ? "03001110010" : "03001110009";
+        const string email = "webhttp.orders.noperm@example.com";
         const string password = "WebHttp!NoPerm-2026";
         var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/identity/auth/register", null,
-            new { email, password, displayName = "No Permissions", mobile });
+            new { email, password, displayName = "No Permissions", mobile = "03001110009" });
         Assert.True(status == HttpStatusCode.Accepted, $"register returned {(int)status}: {body}");
 
         var inbox = _fx.Host.Services.GetRequiredService<DevEmailInbox>();

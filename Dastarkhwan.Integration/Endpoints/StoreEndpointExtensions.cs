@@ -33,6 +33,11 @@ public static class StoreEndpointExtensions
         group.MapPut("/branding", async (UpdateStoreBrandingRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBrandingAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Store tax (D-118, F1): the dedicated operation for the store-wide
+        // tax rate — same write discipline as every store write.
+        group.MapPut("/tax", async (UpdateStoreTaxRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateStoreTaxAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/slug", async (ChangeStoreSlugRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ChangeSlugAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
@@ -102,6 +107,12 @@ public static class StoreEndpointExtensions
         // carries.
         group.MapPut("/branches/{branchId:guid}/channels", async (Guid branchId, UpdateBranchChannelsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchChannelsAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Branch delivery settings (D-118, F1/F4): the dedicated operation
+        // for the branch's delivery fee + service-area radius, same write
+        // discipline as every branch write.
+        group.MapPut("/branches/{branchId:guid}/delivery-settings", async (Guid branchId, UpdateBranchDeliverySettingsRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchDeliverySettingsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch sections & tables (ST-08, STR-API-003): dumb-label sections and
         // furniture tables under the branch, same discipline as every branch

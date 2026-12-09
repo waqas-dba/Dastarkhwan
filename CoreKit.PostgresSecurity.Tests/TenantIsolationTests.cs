@@ -31,6 +31,8 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             ("""SELECT count(*) FROM catalog."CAT_Products" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "catalog other-tenant rows"),
             ("""SELECT count(*) FROM subscription."SUB_Subscriptions" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "subscription other-tenant rows"),
             ("""SELECT count(*) FROM tenant."TENANT_Settings" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "tenant other-tenant rows"),
+            ("""SELECT count(*) FROM orders."ORD_Orders" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "orders other-tenant rows"),
+            ("""SELECT count(*) FROM orders."ORD_OrderCounters" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "order counters other-tenant rows"),
         })
         {
             var other = await AsAppAsync((c, t) => CountAsync(c, t, sql), tenant: SeedData.TenantA);
@@ -40,6 +42,10 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         var own = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM catalog."CAT_Products" """), tenant: SeedData.TenantA);
         Assert.Equal(1, own);
+
+        var ownOrders = await AsAppAsync((c, t) => CountAsync(c, t,
+            """SELECT count(*) FROM orders."ORD_Orders" """), tenant: SeedData.TenantA);
+        Assert.Equal(1, ownOrders);
     }
 
     [Fact]
@@ -48,7 +54,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 39 — not a curated subset.
+        // fact covers every policy the migrations created — all 45 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -60,7 +66,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             return list;
         });
 
-        Assert.Equal(39, tables.Count);
+        Assert.Equal(45, tables.Count);
 
         foreach (var (schema, table) in tables)
         {

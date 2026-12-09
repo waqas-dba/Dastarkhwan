@@ -24,6 +24,7 @@
     <ProjectReference Include="..\CoreKit.Subscription\CoreKit.Subscription.csproj" />
     <ProjectReference Include="..\CoreKit.Store\CoreKit.Store.csproj" />
     <ProjectReference Include="..\CoreKit.Catalog\CoreKit.Catalog.csproj" />
+    <ProjectReference Include="..\CoreKit.Orders\CoreKit.Orders.csproj" />
     <ProjectReference Include="..\Dastarkhwan.Integration\Dastarkhwan.Integration.csproj" />
     <ProjectReference Include="..\CoreKit.Identity.Contracts\CoreKit.Identity.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Access.Contracts\CoreKit.Access.Contracts.csproj" />
@@ -31,6 +32,7 @@
     <ProjectReference Include="..\CoreKit.Subscription.Contracts\CoreKit.Subscription.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Store.Contracts\CoreKit.Store.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Catalog.Contracts\CoreKit.Catalog.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.Orders.Contracts\CoreKit.Orders.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

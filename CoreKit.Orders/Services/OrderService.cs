@@ -1192,10 +1192,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             await dead.SumAsync(x => (decimal?)(x.AmountPaid - x.AmountRefunded), ct) ?? 0m,
             await q.SumAsync(x => (decimal?)x.AmountRefunded, ct) ?? 0m,
             // D-118 (F1): the money breakouts over the SAME Completed set
-            // SalesTotal counts, as four more DB-side SumAsync aggregates
+            // SalesTotal counts, as five more DB-side SumAsync aggregates
             // (the N-22 pattern — never in-memory), so the report
             // reconciles: SalesTotal == SubtotalTotal − DiscountAmountTotal
-            // + TaxAmountTotal + DeliveryChargeTotal.
+            // + TaxAmountTotal + ServiceChargeAmountTotal
+            // + DeliveryChargeTotal.
             // D-133 (A-05): ServiceChargeAmountTotal joins the breakouts
             // on the same Completed-only DB-side pattern, and the identity
             // becomes SalesTotal == SubtotalTotal − DiscountAmountTotal

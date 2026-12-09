@@ -177,3 +177,26 @@
   assertion untouched. **P2** — the two-customer erasure fact above.
   **P3** — the D-131 addendum recording that the landed list-search
   rebasing also handles a bare `3…` prefix.
+
+## Addendum (2026-12-09, R4 review F-1/F-2)
+
+- §10's classification of the B-19 CSV export as a verified non-site
+  was wrong: its premise — the export "carries Total only" — is
+  false. The export (`OrderService.PlatformReads.cs`,
+  `ExportOrdersCsvAsync`) carries the full money breakout set
+  (Subtotal, DiscountAmount, TaxAmount, DeliveryCharge, Total), so
+  an exported row for an order with a service charge did not
+  reconcile. The export is **site 7b**: `ServiceChargeAmount` now
+  sits in the projection, the header and the row as a sibling of
+  `TaxAmount`, the pattern of every other A-05 site. The sibling-rule
+  sweep in §10 stands corrected accordingly; the remaining verified
+  non-sites are unaffected. Pinned by
+  `Export_row_reconciles_with_a_service_charge_configured` in
+  `OrdersExportTests.cs` (subtotal 1000 − 10% discount, tax 16%,
+  service charge 5% → the exported row satisfies Subtotal −
+  DiscountAmount + TaxAmount + ServiceChargeAmount + DeliveryCharge
+  == Total).
+- F-2: the pre-A-05 totals comment above `GetOrderSummaryAsync`
+  stated the D-118 identity without `ServiceChargeAmountTotal`,
+  contradicting the D-133 comment directly beneath it; the stale
+  line now states the corrected identity (five breakouts).

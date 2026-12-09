@@ -97,7 +97,7 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
             {
                 x.OrderNumber, x.CreatedAtUtc, x.BranchId, x.Channel, x.OrderType, x.OrderStatus,
                 x.PaymentStatus, x.FulfillmentStatus, x.CustomerName, x.CustomerPhone,
-                x.Subtotal, x.DiscountAmount, x.TaxAmount, x.DeliveryCharge, x.Total, x.Currency,
+                x.Subtotal, x.DiscountAmount, x.TaxAmount, x.ServiceChargeAmount, x.DeliveryCharge, x.Total, x.Currency,
                 x.AmountPaid, x.AmountRefunded
             })
             .ToListAsync(ct);
@@ -106,7 +106,7 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
         {
             "OrderNumber", "CreatedAtUtc", "BranchId", "Channel", "OrderType", "Status",
             "PaymentStatus", "FulfillmentStatus", "CustomerName", "CustomerPhone",
-            "Subtotal", "DiscountAmount", "TaxAmount", "DeliveryCharge", "Total", "Currency",
+            "Subtotal", "DiscountAmount", "TaxAmount", "ServiceChargeAmount", "DeliveryCharge", "Total", "Currency",
             "AmountPaid", "AmountRefunded"
         };
         var csv = new StringBuilder();
@@ -122,7 +122,8 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
                 r.PaymentStatus.ToString(), r.FulfillmentStatus.ToString(),
                 r.CustomerName, r.CustomerPhone,
                 FormatCsvMoney(r.Subtotal), FormatCsvMoney(r.DiscountAmount),
-                FormatCsvMoney(r.TaxAmount), FormatCsvMoney(r.DeliveryCharge),
+                FormatCsvMoney(r.TaxAmount), FormatCsvMoney(r.ServiceChargeAmount),
+                FormatCsvMoney(r.DeliveryCharge),
                 FormatCsvMoney(r.Total), r.Currency,
                 FormatCsvMoney(r.AmountPaid), FormatCsvMoney(r.AmountRefunded)
             };

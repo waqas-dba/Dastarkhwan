@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
@@ -39,8 +40,9 @@ public sealed class OrdersExportTests : IDisposable
 
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
-    private OrdersScenario Build(FakeOrdersPermissionChecker permissions) => OrdersSeed.Build(_db, _tenant, _time, _actor,
-        _stores, _lookup, _validator, _availability, _menuReader, permissions, _tenantStatus);
+    private OrdersScenario Build(FakeOrdersPermissionChecker permissions,
+        FakeBranchOrderingSettingsReader? settings = null) => OrdersSeed.Build(_db, _tenant, _time, _actor,
+        _stores, _lookup, _validator, _availability, _menuReader, permissions, _tenantStatus, settings);
 
     private static string CsvText(OrdersFileDto file)
         => Encoding.UTF8.GetString(file.Content, 3, file.Content.Length - 3);
@@ -62,6 +64,53 @@ public sealed class OrdersExportTests : IDisposable
         var row = Assert.Single(lines, l => l.Contains(order.OrderNumber));
         Assert.Contains("Confirmed", row);
         Assert.Equal(2, lines.Length);
+    }
+
+    [Fact]
+    public async Task Export_row_reconciles_with_a_service_charge_configured()
+    {
+        // D-133 site 7b (R4 review F-1): the export carries every money
+        // breakout, so a row for an order with a service charge must
+        // reconcile — Subtotal − DiscountAmount + TaxAmount
+        // + ServiceChargeAmount + DeliveryCharge == Total. Without the
+        // ServiceChargeAmount column this row is 45.00 short.
+        var settings = new FakeBranchOrderingSettingsReader
+        {
+            ServiceChargeRatePercent = 5m,
+            TaxRatePercent = 16m
+        };
+        var s = Build(new FakeOrdersPermissionChecker(allowAll: true), settings);
+        var request = OrdersSeed.StaffRequest(s, "exp-sc") with
+        {
+            DiscountType = OrderDiscountType.Percent,
+            DiscountValue = 10m,
+            DiscountReason = "Loyal customer"
+        };
+        var placed = await s.Service.CreateStaffOrderAsync(request);
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        // Subtotal 1000 − 10% discount = base 900: tax 16% = 144.00,
+        // service charge 5% = 45.00, total 900 + 144 + 45 = 1089.
+        Assert.Equal(45.00m, placed.Value!.ServiceChargeAmount);
+        Assert.Equal(1089m, placed.Value.Total);
+
+        var export = await s.Service.ExportOrdersCsvAsync(new OrderListQuery());
+
+        Assert.True(export.IsSuccess, export.Failure?.Code);
+        var lines = CsvText(export.Value!).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var header = lines[0].Split(',');
+        // ServiceChargeAmount sits with the other money breakouts, as a
+        // sibling of TaxAmount — the pattern of every other A-05 site.
+        Assert.Equal(Array.IndexOf(header, "TaxAmount") + 1,
+            Array.IndexOf(header, "ServiceChargeAmount"));
+        var row = Assert.Single(lines, l => l.Contains(placed.Value.OrderNumber)).Split(',');
+        Assert.Equal(header.Length, row.Length);
+        decimal Cell(string name) => decimal.Parse(
+            row[Array.IndexOf(header, name)], CultureInfo.InvariantCulture);
+        Assert.Equal(45.00m, Cell("ServiceChargeAmount"));
+        Assert.Equal(
+            Cell("Subtotal") - Cell("DiscountAmount") + Cell("TaxAmount")
+                + Cell("ServiceChargeAmount") + Cell("DeliveryCharge"),
+            Cell("Total"));
     }
 
     [Fact]

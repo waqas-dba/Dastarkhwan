@@ -20,6 +20,13 @@ public static class SeedData
     public static readonly Guid StoreB = Guid.Parse("30000000-0000-0000-0000-00000000000b");
     public static readonly Guid BranchA = Guid.Parse("31000000-0000-0000-0000-00000000000a");
     public static readonly Guid BranchB = Guid.Parse("31000000-0000-0000-0000-00000000000b");
+    public static readonly Guid BranchTableA = Guid.Parse("32000000-0000-0000-0000-00000000000a");
+    public static readonly Guid BranchTableQrA = Guid.Parse("33000000-0000-0000-0000-00000000000a");
+
+    /// <summary>A syntactically valid QR token hash for the seeded row: the
+    /// table's check constraint pins length("TokenHash") = 64.</summary>
+    public const string BranchTableQrTokenHashA =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     public static readonly Guid ProductA = Guid.Parse("40000000-0000-0000-0000-00000000000a");
     public static readonly Guid ProductB = Guid.Parse("40000000-0000-0000-0000-00000000000b");
@@ -79,6 +86,10 @@ public static class SeedData
           ('{BranchB}','{TenantB}','{StoreB}','Main B','main','Active','PK','Asia/Karachi',true,true,true,false,true,{Now},'{Stamp}');
         INSERT INTO store."STO_StoreSlugAliases" ("Id","StoreId","OldSlug","CreatedAtUtc") VALUES
           (gen_random_uuid(),'{StoreA}','store-a-old',{Now});
+        INSERT INTO store."STO_BranchTables" ("Id","BranchId","Name","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES
+          ('{BranchTableA}','{BranchA}','Table 1',true,{Now},'{Stamp}');
+        INSERT INTO store."STO_BranchTableQrs" ("Id","BranchId","TableId","TokenHash","Status","CreatedAtUtc") VALUES
+          ('{BranchTableQrA}','{BranchA}','{BranchTableA}','{BranchTableQrTokenHashA}','Active',{Now});
 
         INSERT INTO catalog."CAT_Products" ("Id","TenantId","StoreId","Name","Currency","BasePrice","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{ProductA}','{TenantA}','{StoreA}','Burger A','PKR',500,true,{Now},'{Stamp}'),

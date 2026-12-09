@@ -47,7 +47,11 @@ public sealed class OrdersDbContext : DbContext
             // Classification (a) tenant-direct (design §9): the fail-closed filter.
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("ORD_Orders"); e.HasKey(x => x.Id);
-            e.Property(x => x.OrderNumber).HasMaxLength(40).IsRequired();
+            // D-115 (N-10): 128, not 40 — the number format is
+            // DK-{branchCode}-{yyyyMMdd}-{seq:D4} and branch codes run to
+            // 80 chars, so a legal number needs code + 17 = 97 characters;
+            // 40 truncated real branches at insert time.
+            e.Property(x => x.OrderNumber).HasMaxLength(128).IsRequired();
             // Enum storage follows the house pattern (string conversion). The
             // length is 24, not the usual 16: "PendingConfirmation" is 17
             // characters and a varchar(16) column would reject it at insert.
@@ -68,6 +72,7 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.DeliveryCharge).HasPrecision(18, 2);
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.AmountPaid).HasPrecision(18, 2);
+            e.Property(x => x.AmountRefunded).HasPrecision(18, 2);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
             e.Property(x => x.IdempotencyFingerprint).HasMaxLength(200).IsRequired();

@@ -11,7 +11,7 @@ namespace CoreKit.Orders.Tests;
 /// Persistence facts (design §9), mirroring CatalogMigrationSnapshotTests: the
 /// committed Orders migration snapshot stays faithful to the live
 /// OrdersDbContext model, and the schema backstops the Orders rules depend on
-/// are present in BOTH models — the orders schema with its seven ORD_* tables,
+/// are present in BOTH models — the orders schema with its eight ORD_* tables,
 /// the (TenantId, IdempotencyKey) and (TenantId, OrderNumber) unique indexes,
 /// numeric(18,2) money (the D-100 standard), the ConcurrencyStamp token, and
 /// the fail-closed tenant query filter on the tenant-root aggregate only
@@ -27,7 +27,7 @@ public sealed class OrdersMigrationSnapshotTests
     {
         "ORD_Orders", "ORD_OrderItems", "ORD_OrderItemModifiers",
         "ORD_OrderStatusHistory", "ORD_OrderPayments", "ORD_OrderCounters",
-        "ORD_OrderNotifications"
+        "ORD_OrderNotifications", "ORD_TableSessions"
     };
 
     [Fact]
@@ -50,7 +50,7 @@ public sealed class OrdersMigrationSnapshotTests
     }
 
     [Fact]
-    public void TheOrdersSchemaCarriesExactlyTheSevenOrdTables()
+    public void TheOrdersSchemaCarriesExactlyTheEightOrdTables()
     {
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {
@@ -174,6 +174,66 @@ public sealed class OrdersMigrationSnapshotTests
             Assert.Contains(notifications.GetIndexes(), i => !i.IsUnique
                 && i.Properties.Select(p => p.Name).SequenceEqual(
                     new[] { "TenantId", "ReadAtUtc", "CreatedAtUtc" }));
+        }
+    }
+
+    [Fact]
+    public void TableSessionTableAndOrderLinkCarryTheirFacets()
+    {
+        // D-121 (F5), the N-12 lesson applied to the new table + link
+        // columns in BOTH models: Status is string-stored at length 16
+        // ("BillRequested" is the longest member, 13), the customer fields
+        // match the order columns' lengths (name 160, phone 20), the
+        // cancel reason is a nullable 500, and the live-session uniqueness
+        // backstop is a PARTIAL unique index on (TenantId, TableId) over
+        // the two live statuses. ORD_Orders gains the nullable session
+        // link plus its (TenantId, TableSessionId) read index.
+        foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
+        {
+            var sessions = ByTable(model, "ORD_TableSessions");
+
+            var status = sessions.FindProperty("Status");
+            Assert.NotNull(status);
+            Assert.Equal(typeof(string), status!.GetProviderClrType() ?? status.ClrType);
+            Assert.Equal(16, status.GetMaxLength());
+            Assert.False(status.IsNullable);
+
+            var name = sessions.FindProperty("CustomerName");
+            Assert.NotNull(name);
+            Assert.Equal(160, name!.GetMaxLength());
+            Assert.True(name.IsNullable);
+
+            var phone = sessions.FindProperty("CustomerPhone");
+            Assert.NotNull(phone);
+            Assert.Equal(20, phone!.GetMaxLength());
+            Assert.True(phone.IsNullable);
+
+            var reason = sessions.FindProperty("CancelReason");
+            Assert.NotNull(reason);
+            Assert.Equal(500, reason!.GetMaxLength());
+            Assert.True(reason.IsNullable);
+
+            Assert.Contains(sessions.GetIndexes(), i => i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "TenantId", "TableId" })
+                && i.GetFilter() is not null && i.GetFilter()!.Contains("BillRequested"));
+            Assert.Contains(sessions.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(
+                    new[] { "TenantId", "BranchId", "Status" }));
+            Assert.Contains(sessions.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(
+                    new[] { "TenantId", "TableId", "Status" }));
+
+            var orders = ByTable(model, "ORD_Orders");
+            foreach (var link in new[] { "TableSessionId", "TableId" })
+            {
+                var property = orders.FindProperty(link);
+                Assert.NotNull(property);
+                Assert.Equal(typeof(Guid), property!.ClrType);
+                Assert.True(property.IsNullable);
+            }
+            Assert.Contains(orders.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(
+                    new[] { "TenantId", "TableSessionId" }));
         }
     }
 

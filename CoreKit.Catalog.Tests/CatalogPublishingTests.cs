@@ -66,6 +66,40 @@ public sealed class CatalogPublishingTests : IDisposable
     }
 
     [Fact]
+    public async Task Publish_with_a_zero_priced_variant_succeeds_but_warns()
+    {
+        // N-19: a zero-priced variant counts as a price leg, so the item
+        // publishes — but the result must carry a warning distinguishing
+        // "genuinely free" from "price not yet entered". The warning never
+        // blocks the publish.
+        var (_, menu, product) = await SetupAsync(basePrice: null);
+        var service = Service();
+        await service.CreateVariantAsync(product.Id,
+            new CreateCatalogVariantRequest("Free Sample", Price: 0m));
+        await service.CreateVariantAsync(product.Id,
+            new CreateCatalogVariantRequest("Regular", Price: 300m));
+
+        var published = await service.PublishMenuAsync(menu.Id);
+
+        Assert.True(published.IsSuccess);
+        var warning = Assert.Single(published.Warnings);
+        Assert.Contains("Chicken Burger", warning);
+        Assert.Contains("Free Sample", warning);
+        Assert.Contains("priced at 0", warning);
+    }
+
+    [Fact]
+    public async Task Publish_with_only_priced_legs_carries_no_warnings()
+    {
+        var (_, menu, _) = await SetupAsync();
+
+        var published = await Service().PublishMenuAsync(menu.Id);
+
+        Assert.True(published.IsSuccess);
+        Assert.Empty(published.Warnings);
+    }
+
+    [Fact]
     public async Task Publish_freezes_the_menu_and_the_public_surface_serves_it()
     {
         var (_, menu, _) = await SetupAsync();

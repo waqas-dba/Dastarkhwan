@@ -190,10 +190,29 @@ public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
     int Quantity, decimal UnitPrice, decimal LineTotal, string? Notes,
     IReadOnlyList<OrderItemModifierDto> Modifiers);
 
-/// <summary>One append-only status-history entry: every transition writes one,
-/// in the same transaction as the transition itself.</summary>
+/// <summary>Which stream an <see cref="OrderStatusHistoryDto"/> entry belongs
+/// to (D-124, B-05): Status entries record lifecycle transitions (the
+/// original D-118-and-earlier rows, the default); Fulfillment entries record
+/// fulfillment advances written by AdvanceFulfillmentAsync. Both live in
+/// the ONE ORD_OrderStatusHistory table and interleave by time on the
+/// detail read — staff read one timeline. String-stored like every Orders
+/// enum.</summary>
+public enum OrderHistoryKind { Status = 0, Fulfillment = 1 }
+
+/// <summary>One append-only history entry: every status transition AND every
+/// fulfillment advance writes one, in the same transaction as the move
+/// itself (fulfillment entries since D-124, B-05). On a Fulfillment entry
+/// FromStatus/ToStatus carry the order's (unchanged) status at the move and
+/// FromFulfillmentStatus/ToFulfillmentStatus carry the fulfillment move;
+/// on a Status entry the fulfillment fields are null. A failed-delivery
+/// entry carries its reason in Reason.</summary>
 public sealed record OrderStatusHistoryDto(Guid Id, OrderStatus? FromStatus, OrderStatus ToStatus,
-    Guid? ActorUserId, OrderActorKind ActorKind, string? Reason, DateTime CreatedAtUtc);
+    Guid? ActorUserId, OrderActorKind ActorKind, string? Reason, DateTime CreatedAtUtc,
+    // D-124 (B-05): the kind discriminator and the fulfillment move,
+    // appended at the end.
+    OrderHistoryKind Kind = OrderHistoryKind.Status,
+    FulfillmentStatus? FromFulfillmentStatus = null,
+    FulfillmentStatus? ToFulfillmentStatus = null);
 
 /// <summary>One append-only recorded payment. Payments are never edited or
 /// deleted; a correction is a new business event, not a rewrite.</summary>
@@ -242,7 +261,18 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     string? CustomerWhatsAppUrl = null,
     // D-126 (B-15): the soft duplicate flag, appended — staff detail shows
     // a possible duplicate without opening anything else.
-    bool IsPossibleDuplicate = false);
+    bool IsPossibleDuplicate = false,
+    // D-124 (B-03): the discount-approval snapshot, appended — the store's
+    // DiscountApprovalThresholdPercent in effect at placement (null = no
+    // approval tier) and whether the discounts.approve tier was exercised
+    // for this order (its discount exceeded the threshold and the caller
+    // held the approval permission). Frozen at placement like every money
+    // snapshot.
+    decimal? DiscountApprovalThresholdPercent = null, bool DiscountApprovalExercised = false,
+    // D-124 (B-05): the fulfillment timestamps, appended — projected from
+    // the order's fulfillment history entries (the latest Dispatched /
+    // Delivered moves), null while the move has not happened.
+    DateTime? DispatchedAtUtc = null, DateTime? DeliveredAtUtc = null);
 
 /// <summary>The list projection: header fields only — items are never loaded for a list.</summary>
 public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
@@ -392,7 +422,9 @@ public enum OrderNotificationKind { NewOrder = 0, OrderCancelled = 1 }
 /// snapshots frozen at creation — a later order edit never rewrites the
 /// notification — and there is deliberately no message text: the client
 /// renders from Kind + facts, keeping Urdu/English rendering client-side
-/// (PRD §17). IsRead follows ReadAtUtc.</summary>
+/// (PRD §17). IsRead / ReadAtUtc are CALLER-relative since D-124 (B-06):
+/// read state is per user (ORD_OrderNotificationReads), so two staff
+/// members see independent badges for the same notification.</summary>
 public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, Guid OrderId, string OrderNumber,
     Guid BranchId, OrderChannel Channel, OrderType OrderType, decimal Total, string Currency,
     DateTime CreatedAtUtc, bool IsRead, DateTime? ReadAtUtc,
@@ -458,7 +490,17 @@ public sealed record OpenTableSessionRequest(Guid BranchId, Guid TableId,
 /// </summary>
 public sealed record CreateSessionOrderRequest(IReadOnlyList<OrderLineRequest> Lines,
     string IdempotencyKey, string? CustomerName = null, string? CustomerPhone = null,
-    string? Notes = null);
+    string? Notes = null,
+    // D-124 (B-04): the optional order-level discount, appended — the same
+    // triplet as CreateStaffOrderRequest (D-118), STAFF plane only. The
+    // customer QR request (PublicDineInOrderRequest) deliberately carries
+    // NO discount fields: a customer can never self-discount (the D-118
+    // rule). The discount is per session-ORDER (per placement), not per
+    // session, matching the per-order snapshot model; it flows through the
+    // same discount guard/snapshot code as generic placement, including
+    // the B-03 approval tier.
+    OrderDiscountType DiscountType = OrderDiscountType.None, decimal? DiscountValue = null,
+    string? DiscountReason = null);
 
 /// <summary>Closes a session (D-121, F5): allowed from Open or
 /// BillRequested, only when every session order is terminal AND every
@@ -575,9 +617,12 @@ public sealed record OrderTransitionRequest(OrderStatus TargetStatus, string? Re
     Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>Advances fulfillment (design §8): legal only while the order is
-/// Ready, along the fulfillment chain for its type.</summary>
+/// Ready, along the fulfillment chain for its type. Reason (D-124, B-05,
+/// appended optional) is recorded on the fulfillment history entry the
+/// advance writes — it is how a failed delivery carries its reason
+/// ("customer unavailable", "address not found"); at most 500 characters.</summary>
 public sealed record AdvanceFulfillmentRequest(FulfillmentStatus TargetStatus,
-    Guid? ExpectedConcurrencyStamp = null);
+    Guid? ExpectedConcurrencyStamp = null, string? Reason = null);
 
 /// <summary>
 /// Records a customer payment against an order (design §10; the task brief's
@@ -639,7 +684,8 @@ public sealed class OrdersResult<T>
 /// orders.payment_already_collected, orders.forbidden, orders.tenant_suspended,
 /// orders.delivery_out_of_area, orders.rider_not_member, orders.validation,
 /// orders.session_already_open, orders.session_not_open,
-/// orders.session_not_settled, orders.waiter_not_member)
+/// orders.session_not_settled, orders.waiter_not_member,
+/// orders.discount_approval_required)
 /// plus pass-through of the catalog.* validator codes.
 /// </summary>
 public interface IOrderService
@@ -839,10 +885,17 @@ public static class OrdersPermissionNames
     /// <summary>Tenant scope: create staff / WhatsApp orders.</summary>
     public const string Create = "orders.create";
     /// <summary>Tenant scope: apply an order-level discount at placement
-    /// (D-118, F1). Deliberately NOT the pre-existing discounts.approve —
-    /// that name belongs to an approval-above-a-limit workflow that does
-    /// not exist; it stays untouched for a future owner ruling.</summary>
+    /// (D-118, F1).</summary>
     public const string Discount = "orders.discount";
+    /// <summary>Tenant scope: approve an order-level discount ABOVE the
+    /// store's DiscountApprovalThresholdPercent (D-124, B-03). This is the
+    /// pre-existing discounts.approve permission (registered in Web
+    /// composition, held by the Manager template), enforced since B-03 in
+    /// the discount guard in CreateOrderAsync: a discount whose effective
+    /// percentage of the subtotal exceeds the store threshold requires the
+    /// caller to hold BOTH orders.discount and this permission, else
+    /// orders.discount_approval_required (403).</summary>
+    public const string DiscountsApprove = "discounts.approve";
     /// <summary>Tenant scope: confirm, reject, cancel, complete and fulfillment moves.</summary>
     public const string Update = "orders.update";
     /// <summary>Tenant scope: view the kitchen queue.</summary>

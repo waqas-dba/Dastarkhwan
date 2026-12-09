@@ -107,6 +107,13 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
 
+                    b.Property<bool>("DiscountApprovalExercised")
+                        .HasColumnType("boolean");
+
+                    b.Property<decimal?>("DiscountApprovalThresholdPercent")
+                        .HasPrecision(5, 2)
+                        .HasColumnType("numeric(5,2)");
+
                     b.Property<string>("DiscountReason")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
@@ -377,6 +384,24 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.ToTable("ORD_OrderNotifications", "orders");
                 });
 
+            modelBuilder.Entity("CoreKit.Orders.Domain.OrderNotificationRead", b =>
+                {
+                    b.Property<Guid>("NotificationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("ReadAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("NotificationId", "UserId");
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("ORD_OrderNotificationReads", "orders");
+                });
+
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderPayment", b =>
                 {
                     b.Property<Guid>("Id")
@@ -442,9 +467,18 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.Property<DateTime>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("FromFulfillmentStatus")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
                     b.Property<string>("FromStatus")
                         .HasMaxLength(24)
                         .HasColumnType("character varying(24)");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
 
                     b.Property<Guid>("OrderId")
                         .HasColumnType("uuid");
@@ -452,6 +486,10 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.Property<string>("Reason")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
+
+                    b.Property<string>("ToFulfillmentStatus")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
 
                     b.Property<string>("ToStatus")
                         .IsRequired()
@@ -570,6 +608,17 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("OrderItem");
+                });
+
+            modelBuilder.Entity("CoreKit.Orders.Domain.OrderNotificationRead", b =>
+                {
+                    b.HasOne("CoreKit.Orders.Domain.OrderNotification", "Notification")
+                        .WithMany()
+                        .HasForeignKey("NotificationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Notification");
                 });
 
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderPayment", b =>

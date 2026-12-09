@@ -43,6 +43,15 @@ public sealed class Store
     /// only through the dedicated tax operation; Orders snapshot the rate
     /// onto each order at placement, so changing it never rewrites history.</summary>
     public decimal TaxRatePercent { get; set; }
+    /// <summary>The discount-approval threshold as a percentage (D-124,
+    /// B-03): while set, an order discount whose effective percentage of
+    /// the subtotal exceeds it requires the discounts.approve permission
+    /// at placement (enforced in Orders). Null (the default) means "no
+    /// approval tier — orders.discount alone suffices", preserving the
+    /// pre-B-03 behaviour for every existing store. Written only through
+    /// the dedicated discount-threshold operation; Orders snapshot it onto
+    /// each discounted order at placement.</summary>
+    public decimal? DiscountApprovalThresholdPercent { get; set; }
     public bool IsPublic { get; set; }
     public StoreStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }

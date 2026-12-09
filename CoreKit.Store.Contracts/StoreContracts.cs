@@ -40,7 +40,12 @@ public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
     // D-118 (F1): the store-wide sales-tax rate, appended at the end. One
     // business = one tax registration/rate, so the rate lives on the store,
     // never per branch. Changed only through the dedicated tax operation.
-    decimal TaxRatePercent = 0m);
+    decimal TaxRatePercent = 0m,
+    // D-124 (B-03): the discount-approval threshold percentage, appended at
+    // the end. Null (the default) means no approval tier — any holder of
+    // orders.discount may apply any discount, the pre-B-03 behaviour.
+    // Changed only through the dedicated discount-threshold operation.
+    decimal? DiscountApprovalThresholdPercent = null);
 
 /// <summary>Creates the tenant's one store (D-048). Slug is optional: when omitted it is
 /// derived from the name; when supplied it is normalized the same way. The store starts
@@ -170,6 +175,21 @@ public sealed record UpdateBranchChannelsRequest(bool DineInEnabled, bool Takeaw
 /// Zero (the default) means "no tax configured — orders are charged none".
 /// </summary>
 public sealed record UpdateStoreTaxRequest(decimal TaxRatePercent);
+
+/// <summary>
+/// The store's discount-approval threshold (D-124, B-03): a percentage,
+/// 0–100 with at most two decimal places, or NULL to clear the tier,
+/// carried by its OWN dedicated operation (STR-SEC-008) — never a field on
+/// the full-replace profile record. While a threshold is set, an order
+/// discount whose effective percentage of the subtotal EXCEEDS it requires
+/// the caller to also hold discounts.approve at placement (enforced in
+/// Orders' discount guard); discounts at or below it need only
+/// orders.discount. Orders read the threshold through
+/// <see cref="IBranchOrderingSettingsReader"/> and snapshot it onto each
+/// discounted order at placement; changing it never rewrites placed
+/// orders. Null (the default) means "no approval tier".
+/// </summary>
+public sealed record UpdateStoreDiscountThresholdRequest(decimal? DiscountApprovalThresholdPercent);
 
 /// <summary>
 /// One branch's delivery settings (D-118, F1/F4): the flat per-order delivery
@@ -707,6 +727,12 @@ public interface IStoreService
 
     Task<StoreResult<StoreDto>> UpdateStoreTaxAsync(UpdateStoreTaxRequest request, CancellationToken ct = default);
 
+    // Discount-approval threshold (D-124, B-03): the dedicated operation
+    // for the store-wide threshold. Fresh store.manage guard; a no-change
+    // request succeeds without a save or an audit row.
+
+    Task<StoreResult<StoreDto>> UpdateStoreDiscountThresholdAsync(UpdateStoreDiscountThresholdRequest request, CancellationToken ct = default);
+
     // Branch delivery settings (D-118, F1/F4): the dedicated operation for
     // the branch's delivery fee + service-area radius. Fresh store.manage
     // guard; a Closed branch is frozen; a no-change request succeeds without
@@ -813,7 +839,11 @@ public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFe
     bool ManualTransferEnabled = true,
     // D-126 (B-14): the branch's table-session lifetime in hours, appended —
     // Orders snapshots ExpiresAtUtc from it at session open.
-    int TableSessionLifetimeHours = 12);
+    int TableSessionLifetimeHours = 12,
+    // D-124 (B-03): the parent store's discount-approval threshold,
+    // resolved inside the reader like the tax rate (appended optional —
+    // null = no approval tier).
+    decimal? DiscountApprovalThresholdPercent = null);
 
 /// <summary>
 /// Server-side ordering-settings resolution for other modules (D-118), on

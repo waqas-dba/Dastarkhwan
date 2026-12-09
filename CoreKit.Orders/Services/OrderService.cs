@@ -554,6 +554,37 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (discountAmount > subtotal)
             return Fail<Guid?>("orders.validation",
                 "The discount may not exceed the order subtotal.", 400);
+        // -- Discount approval tier (D-124, B-03): when the store has
+        // configured DiscountApprovalThresholdPercent, a discount whose
+        // EFFECTIVE percentage of the subtotal exceeds it needs more than
+        // orders.discount — the caller must also hold discounts.approve,
+        // fresh-checked like every write permission. Percent discounts
+        // compare directly; fixed amounts compare as their percentage of
+        // the subtotal. A null threshold (the default) means no tier —
+        // the pre-B-03 behaviour. The check sits in this one creation
+        // path, so generic staff placement AND the B-04 session adds
+        // inherit it by construction; the public/QR planes carry no
+        // discount and never reach it. Whether the tier was exercised is
+        // snapshotted onto the order below.
+        var discountApprovalExercised = false;
+        if (input.DiscountType != OrderDiscountType.None
+            && settings.DiscountApprovalThresholdPercent is { } approvalThreshold)
+        {
+            var effectivePercent = input.DiscountType == OrderDiscountType.Percent
+                ? input.DiscountValue!.Value
+                : subtotal > 0m ? discountAmount / subtotal * 100m : 0m;
+            if (effectivePercent > approvalThreshold)
+            {
+                var approved = IsSystemCall
+                    || (input.ActorUserId is not null
+                        && await _permissions.HasFreshPermissionAsync(
+                            OrdersPermissionNames.DiscountsApprove, ct));
+                if (!approved)
+                    return Fail<Guid?>("orders.discount_approval_required",
+                        "This discount exceeds the store's approval threshold; the discounts.approve permission is required.", 403);
+                discountApprovalExercised = true;
+            }
+        }
         var taxableBase = subtotal - discountAmount;
         var taxAmount = decimal.Round(
             taxableBase * settings.TaxRatePercent / 100m, 2, MidpointRounding.AwayFromZero);
@@ -620,6 +651,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             DiscountAmount = discountAmount,
             DiscountReason = input.DiscountType == OrderDiscountType.None
                 ? null : input.DiscountReason!.Trim(),
+            // Discount-approval snapshot (D-124, B-03): the threshold in
+            // effect at placement and whether the approve tier was
+            // exercised for this order, frozen like the tax rate below.
+            DiscountApprovalThresholdPercent = settings.DiscountApprovalThresholdPercent,
+            DiscountApprovalExercised = discountApprovalExercised,
             TaxRatePercent = settings.TaxRatePercent,
             TaxAmount = taxAmount,
             Total = total,
@@ -1138,14 +1174,40 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (request.ExpectedConcurrencyStamp is { } expected && expected != order.ConcurrencyStamp)
             return Fail<OrderDetailDto>("orders.concurrency_conflict",
                 "The order was changed by someone else; reload and retry.", 409);
+        // Length guard (ORD-17 F-6): Reason is stored in a 500-char column.
+        if ((request.Reason?.Trim().Length ?? 0) > 500)
+            return Fail<OrderDetailDto>("orders.validation",
+                "The reason exceeds its maximum length of 500 characters.", 400);
         // Fulfillment advances ONLY from Ready (design §8).
         if (order.OrderStatus != OrderStatus.Ready
             || !OrderStatusTransitions.IsFulfillmentAdvanceAllowed(order.FulfillmentStatus, request.TargetStatus))
             return Fail<OrderDetailDto>("orders.invalid_transition",
                 "Fulfillment cannot advance from its current state.", 409);
+        var fromFulfillment = order.FulfillmentStatus;
         order.FulfillmentStatus = request.TargetStatus;
         order.UpdatedAtUtc = UtcNow;
         order.ConcurrencyStamp = Guid.NewGuid();
+        // Fulfillment audit (D-124, B-05): EVERY fulfillment move — dispatch,
+        // delivery, failed delivery, handover, retry — writes a history row
+        // in the same save as the move itself, in the ONE history stream
+        // (Kind = Fulfillment), carrying the actor, the timestamp and the
+        // reason where one applies (a failed delivery's reason is the
+        // record of why the delivery failed). Before B-05 these moves were
+        // state-only: no actor, no timestamp, no proof anywhere.
+        _db.OrderStatusHistory.Add(new OrderStatusHistory
+        {
+            Id = Guid.NewGuid(),
+            OrderId = order.Id,
+            Kind = OrderHistoryKind.Fulfillment,
+            FromStatus = order.OrderStatus,
+            ToStatus = order.OrderStatus,
+            FromFulfillmentStatus = fromFulfillment,
+            ToFulfillmentStatus = request.TargetStatus,
+            ActorUserId = ActorId,
+            ActorKind = OrderActorKind.Staff,
+            Reason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim(),
+            CreatedAtUtc = UtcNow,
+        });
         try
         {
             await _db.SaveChangesAsync(ct);
@@ -1473,26 +1535,41 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         i.Quantity, i.UnitPrice, i.LineTotal, i.Notes,
         i.Modifiers.Select(m => new OrderItemModifierDto(m.ModifierId, m.ModifierName, m.PriceDelta)).ToArray());
 
-    private static OrderDetailDto ProjectDetail(Order o) => new(
-        o.Id, o.TenantId, o.StoreId, o.BranchId, o.OrderNumber, o.Channel, o.OrderType,
-        o.OrderStatus, o.PaymentStatus, o.FulfillmentStatus,
-        o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions, o.Notes,
-        o.Subtotal, o.DeliveryCharge,
-        o.DiscountType, o.DiscountValue, o.DiscountAmount, o.DiscountReason,
-        o.TaxRatePercent, o.TaxAmount,
-        o.Total, o.Currency, o.AmountPaid, o.AmountRefunded,
-        o.CreatedByUserId, o.CreatedAtUtc, o.UpdatedAtUtc, o.ConcurrencyStamp,
-        o.Items.Select(ProjectItem).ToArray(),
-        o.History.OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id)
-            .Select(h => new OrderStatusHistoryDto(h.Id, h.FromStatus, h.ToStatus,
-                h.ActorUserId, h.ActorKind, h.Reason, h.CreatedAtUtc)).ToArray(),
-        o.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
-            .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
-                p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
-        o.AssignedRiderUserId, o.AssignedRiderAtUtc, o.AssignedRiderByUserId,
-        o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm,
-        o.TableSessionId, o.TableId,
-        o.PaymentIntent, CustomerWhatsAppUrl(o), o.IsPossibleDuplicate);
+    private static OrderDetailDto ProjectDetail(Order o)
+    {
+        // The one history stream (D-124, B-05): status and fulfillment
+        // entries interleaved by time — the ordering both kinds share.
+        var history = o.History.OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id).ToArray();
+        // Dispatch/delivery timestamps (D-124, B-05): projected from the
+        // fulfillment entries — the LATEST move into each state, so a
+        // re-dispatch after a failed delivery reports the retry's time.
+        DateTime? LatestFulfillmentAt(FulfillmentStatus target) => history
+            .Where(h => h.Kind == OrderHistoryKind.Fulfillment && h.ToFulfillmentStatus == target)
+            .Select(h => (DateTime?)h.CreatedAtUtc).LastOrDefault();
+        return new OrderDetailDto(
+            o.Id, o.TenantId, o.StoreId, o.BranchId, o.OrderNumber, o.Channel, o.OrderType,
+            o.OrderStatus, o.PaymentStatus, o.FulfillmentStatus,
+            o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions, o.Notes,
+            o.Subtotal, o.DeliveryCharge,
+            o.DiscountType, o.DiscountValue, o.DiscountAmount, o.DiscountReason,
+            o.TaxRatePercent, o.TaxAmount,
+            o.Total, o.Currency, o.AmountPaid, o.AmountRefunded,
+            o.CreatedByUserId, o.CreatedAtUtc, o.UpdatedAtUtc, o.ConcurrencyStamp,
+            o.Items.Select(ProjectItem).ToArray(),
+            history.Select(h => new OrderStatusHistoryDto(h.Id, h.FromStatus, h.ToStatus,
+                h.ActorUserId, h.ActorKind, h.Reason, h.CreatedAtUtc,
+                h.Kind, h.FromFulfillmentStatus, h.ToFulfillmentStatus)).ToArray(),
+            o.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
+                .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
+                    p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
+            o.AssignedRiderUserId, o.AssignedRiderAtUtc, o.AssignedRiderByUserId,
+            o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm,
+            o.TableSessionId, o.TableId,
+            o.PaymentIntent, CustomerWhatsAppUrl(o), o.IsPossibleDuplicate,
+            o.DiscountApprovalThresholdPercent, o.DiscountApprovalExercised,
+            LatestFulfillmentAt(FulfillmentStatus.Dispatched),
+            LatestFulfillmentAt(FulfillmentStatus.Delivered));
+    }
 
     /// <summary>The staff one-tap WhatsApp contact for an order's customer
     /// (D-125, B-11): the D-044 manual-share pattern applied to orders — a

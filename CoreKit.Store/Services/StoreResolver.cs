@@ -73,15 +73,15 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
                 x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled, x.TableSessionLifetimeHours })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
-        var taxRate = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+        var storeLeg = await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.Id == branch.StoreId && x.TenantId == tenantId)
-            .Select(x => (decimal?)x.TaxRatePercent)
+            .Select(x => new { x.TaxRatePercent, x.DiscountApprovalThresholdPercent })
             .FirstOrDefaultAsync(ct);
-        if (taxRate is null) return null;
+        if (storeLeg is null) return null;
         return new BranchOrderingSettingsDto(branchId, branch.DeliveryFeeAmount,
-            taxRate.Value, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude,
+            storeLeg.TaxRatePercent, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude,
             branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled, branch.ManualTransferEnabled,
-            branch.TableSessionLifetimeHours);
+            branch.TableSessionLifetimeHours, storeLeg.DiscountApprovalThresholdPercent);
     }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)

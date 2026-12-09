@@ -39,6 +39,7 @@ public sealed class OrdersDbContext : DbContext
     public DbSet<OrderPayment> OrderPayments => Set<OrderPayment>();
     public DbSet<OrderCounter> OrderCounters => Set<OrderCounter>();
     public DbSet<OrderNotification> OrderNotifications => Set<OrderNotification>();
+    public DbSet<OrderNotificationRead> OrderNotificationReads => Set<OrderNotificationRead>();
     public DbSet<TableSession> TableSessions => Set<TableSession>();
 
     protected override void OnModelCreating(ModelBuilder b)
@@ -87,6 +88,9 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.DiscountReason).HasMaxLength(500);
             e.Property(x => x.TaxRatePercent).HasPrecision(5, 2);
             e.Property(x => x.TaxAmount).HasPrecision(18, 2);
+            // Discount-approval snapshot (D-124, B-03): the threshold is a
+            // nullable percentage, numeric(5,2) like the tax rate.
+            e.Property(x => x.DiscountApprovalThresholdPercent).HasPrecision(5, 2);
             // Delivery completion (D-120): the geo snapshots mirror Store's
             // branch-marker precisions (latitude numeric(8,6), longitude
             // numeric(9,6)); the computed distance is a numeric(18,2) figure
@@ -145,8 +149,14 @@ public sealed class OrdersDbContext : DbContext
         {
             // No tenant filter — child via parent (template (c)).
             e.ToTable("ORD_OrderStatusHistory"); e.HasKey(x => x.Id);
+            // Kind + fulfillment move (D-124, B-05): string-stored like
+            // every Orders enum ("Fulfillment" is the longest kind member;
+            // "AwaitingDispatch" the longest fulfillment member).
+            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.FromStatus).HasConversion<string>().HasMaxLength(24);
             e.Property(x => x.ToStatus).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.FromFulfillmentStatus).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.ToFulfillmentStatus).HasConversion<string>().HasMaxLength(24);
             e.Property(x => x.ActorKind).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Reason).HasMaxLength(500);
             e.HasIndex(x => x.OrderId);
@@ -180,6 +190,18 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.HasIndex(x => new { x.TenantId, x.ReadAtUtc, x.CreatedAtUtc });
+        });
+        b.Entity<OrderNotificationRead>(e =>
+        {
+            // No tenant filter — child via parent (template (c), D-124
+            // B-06): reached only through the tenant-filtered notification.
+            // The composite key IS the idempotency rule: one read row per
+            // (notification, user), so re-marking can never duplicate.
+            e.ToTable("ORD_OrderNotificationReads");
+            e.HasKey(x => new { x.NotificationId, x.UserId });
+            e.HasIndex(x => x.UserId);
+            e.HasOne(x => x.Notification).WithMany()
+                .HasForeignKey(x => x.NotificationId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<TableSession>(e =>
         {

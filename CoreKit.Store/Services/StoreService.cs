@@ -470,7 +470,8 @@ public sealed partial class StoreService : IStoreService
     private static StoreDto ToDto(Domain.Store row) => new(row.Id, row.TenantId, row.Name, row.Slug,
         row.DescriptionShort, row.DescriptionFull, row.LogoUrl, row.CoverUrl, row.Phone, row.WhatsAppNumber,
         row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
-        row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType, row.TaxRatePercent);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType, row.TaxRatePercent,
+        row.DiscountApprovalThresholdPercent);
 
     /// <summary>
     /// The D-100 money rule (reject, never round) for Store's own money

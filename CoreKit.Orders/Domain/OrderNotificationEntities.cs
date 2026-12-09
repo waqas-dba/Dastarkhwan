@@ -32,5 +32,29 @@ public sealed class OrderNotification
     /// inbox without opening the order.</summary>
     public bool IsPossibleDuplicate { get; set; }
     public DateTime CreatedAtUtc { get; set; }
+    /// <summary>Legacy tenant-wide read stamp (D-119). Superseded by the
+    /// per-user reads table (D-124, B-06): no longer written or read by the
+    /// service — read state is computed per caller from
+    /// ORD_OrderNotificationReads. Kept on the row so the D-119 schema is
+    /// not rewritten; a future cleanup may drop it.</summary>
     public DateTime? ReadAtUtc { get; set; }
+}
+
+/// <summary>
+/// One staff member's read of one notification (D-124, B-06): read state
+/// is PERSONAL — one staff member marking a notification read must not
+/// clear the unread badge for every other staff member (the B-06 break).
+/// The row's existence IS the read state; ReadAtUtc is when THIS user
+/// read it. The composite key (NotificationId, UserId) makes marking read
+/// naturally idempotent — a second mark finds the row and changes nothing.
+/// Child row (no TenantId, no tenant filter of its own): reached through
+/// the tenant-filtered notification, the grandchild discipline; its RLS
+/// policy is the EXISTS-over-parent template over ORD_OrderNotifications.
+/// </summary>
+public sealed class OrderNotificationRead
+{
+    public Guid NotificationId { get; set; }
+    public Guid UserId { get; set; }
+    public DateTime ReadAtUtc { get; set; }
+    public OrderNotification Notification { get; set; } = null!;
 }

@@ -66,6 +66,11 @@ public sealed class StoreDbContext : DbContext
             // enforced by the tax operation — no check constraint on a
             // decimal column (the house provider lesson).
             e.Property(x => x.TaxRatePercent).HasPrecision(5, 2);
+            // Discount-approval threshold (D-124, B-03): a nullable
+            // percentage, numeric(5,2) like the tax rate; null = no
+            // approval tier. Range validity is enforced by the dedicated
+            // operation — no check constraint on a decimal column.
+            e.Property(x => x.DiscountApprovalThresholdPercent).HasPrecision(5, 2);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // The model's cardinal rule (D-048): exactly one store per tenant.

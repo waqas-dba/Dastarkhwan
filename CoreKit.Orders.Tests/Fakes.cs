@@ -210,6 +210,9 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
 {
     public decimal DeliveryFeeAmount { get; set; }
     public decimal TaxRatePercent { get; set; }
+    /// <summary>The store's discount-approval threshold (D-124, B-03):
+    /// null (the default) = no approval tier.</summary>
+    public decimal? DiscountApprovalThresholdPercent { get; set; }
     public decimal? DeliveryRadiusKm { get; set; }
     public decimal? Latitude { get; set; }
     public decimal? Longitude { get; set; }
@@ -234,7 +237,8 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
             ? null
             : new BranchOrderingSettingsDto(branchId, DeliveryFeeAmount, TaxRatePercent,
                 DeliveryRadiusKm, Latitude, Longitude,
-                CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled, TableSessionLifetimeHours));
+                CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled, TableSessionLifetimeHours,
+                DiscountApprovalThresholdPercent));
     }
 }
 

@@ -17,6 +17,16 @@ public sealed partial class OrderService
     // the tenant query filter, and a notification id belonging to another
     // tenant resolves to nothing — the module's not-found behaviour for
     // cross-tenant ids.
+    //
+    // Read state is PER USER since D-124 (B-06): the D-119 row carried a
+    // single tenant-wide ReadAtUtc, so one staff member marking a
+    // notification read cleared the unread badge for EVERY staff member.
+    // Now a read is an ORD_OrderNotificationReads row keyed by
+    // (NotificationId, UserId): the list's IsRead/ReadAtUtc, the unread
+    // count and mark-read are all computed for the CALLING user. The
+    // legacy ReadAtUtc column is no longer written or read. (Subscription's
+    // TenantAlert inbox has the same shared-read-state shape — recorded in
+    // D-124 as a parallel for a future round; B-06 fixes Orders only.)
 
     /// <summary>Stages one notification row for the order's current facts.
     /// Called inside the placement/cancel transaction, before its save, so
@@ -55,8 +65,11 @@ public sealed partial class OrderService
         var total = await query.CountAsync(ct);
         var rows = await query.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+        // Caller-relative read state (D-124, B-06): one extra query for
+        // THIS caller's read rows over exactly the page's notifications.
+        var reads = await CallerReadsAsync(rows.Select(x => x.Id).ToArray(), ct);
         return new OrdersPage<OrderNotificationDto>(
-            rows.Select(ToNotificationDto).ToArray(), page, pageSize, total);
+            rows.Select(row => ToNotificationDto(row, reads)).ToArray(), page, pageSize, total);
     }
 
     public async Task<OrdersResult<int>> GetUnreadNotificationCountAsync(CancellationToken ct = default)
@@ -64,9 +77,18 @@ public sealed partial class OrderService
         if (await GuardAsync<int>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
         // The tenant query filter scopes the count; with no resolved tenant
-        // it matches nothing (fail closed), exactly like the list.
-        var count = await _db.OrderNotifications.AsNoTracking()
-            .CountAsync(x => x.ReadAtUtc == null, ct);
+        // it matches nothing (fail closed), exactly like the list. The
+        // count is the CALLER's (D-124, B-06): notifications with no read
+        // row for this user. A caller with no actor id (a system call) has
+        // no personal read state, so every notification counts as unread
+        // for them — GuardAsync has already refused actorless non-system
+        // callers above.
+        var actorId = ActorId;
+        var count = actorId is { } userId
+            ? await _db.OrderNotifications.AsNoTracking()
+                .CountAsync(x => !_db.OrderNotificationReads
+                    .Any(r => r.NotificationId == x.Id && r.UserId == userId), ct)
+            : await _db.OrderNotifications.AsNoTracking().CountAsync(ct);
         return OrdersResult<int>.Success(count);
     }
 
@@ -79,18 +101,68 @@ public sealed partial class OrderService
             .FirstOrDefaultAsync(x => x.Id == notificationId, ct);
         if (row is null)
             return Fail<OrderNotificationDto>(NotFoundCode, "The notification was not found.", 404);
-        if (row.ReadAtUtc is null)
+        // Per-user mark (D-124, B-06): insert the CALLER's read row. The
+        // composite key makes it idempotent — re-marking finds the row and
+        // changes nothing, so the first read time stands (the Subscription
+        // inbox precedent, now per user). An actorless system call has no
+        // user to key a read to: it answers the notification as read
+        // without persisting personal state.
+        if (ActorId is not { } userId)
+            return OrdersResult<OrderNotificationDto>.Success(
+                ToNotificationDto(row, new OrderNotificationRead
+                {
+                    NotificationId = row.Id, UserId = Guid.Empty, ReadAtUtc = UtcNow,
+                }));
+        var existing = await _db.OrderNotificationReads
+            .FirstOrDefaultAsync(x => x.NotificationId == notificationId && x.UserId == userId, ct);
+        if (existing is null)
         {
-            // Idempotent: re-marking an already-read notification changes
-            // nothing (the Subscription inbox precedent).
-            row.ReadAtUtc = UtcNow;
-            await _db.SaveChangesAsync(ct);
+            existing = new OrderNotificationRead
+            {
+                NotificationId = notificationId,
+                UserId = userId,
+                ReadAtUtc = UtcNow,
+            };
+            _db.OrderNotificationReads.Add(existing);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+            {
+                // Lost the insert race: a concurrent mark by the same user
+                // won — its row is this caller's read state, so re-read it
+                // and answer success (idempotent by construction).
+                _db.ChangeTracker.Clear();
+                existing = await _db.OrderNotificationReads.AsNoTracking()
+                    .FirstAsync(x => x.NotificationId == notificationId && x.UserId == userId, ct);
+            }
         }
-        return OrdersResult<OrderNotificationDto>.Success(ToNotificationDto(row));
+        return OrdersResult<OrderNotificationDto>.Success(ToNotificationDto(row, existing));
     }
 
-    private static OrderNotificationDto ToNotificationDto(OrderNotification row)
+    /// <summary>The calling user's read rows for the given notifications,
+    /// keyed by notification id (D-124, B-06). An actorless caller (system
+    /// call) has no personal read state and gets an empty map — every
+    /// notification projects unread for them.</summary>
+    private async Task<IReadOnlyDictionary<Guid, OrderNotificationRead>> CallerReadsAsync(
+        IReadOnlyCollection<Guid> notificationIds, CancellationToken ct)
+    {
+        if (ActorId is not { } userId || notificationIds.Count == 0)
+            return new Dictionary<Guid, OrderNotificationRead>();
+        var reads = await _db.OrderNotificationReads.AsNoTracking()
+            .Where(x => x.UserId == userId && notificationIds.Contains(x.NotificationId))
+            .ToListAsync(ct);
+        return reads.ToDictionary(x => x.NotificationId);
+    }
+
+    private static OrderNotificationDto ToNotificationDto(
+        OrderNotification row, IReadOnlyDictionary<Guid, OrderNotificationRead> callerReads)
+        => ToNotificationDto(row,
+            callerReads.TryGetValue(row.Id, out var read) ? read : null);
+
+    private static OrderNotificationDto ToNotificationDto(OrderNotification row, OrderNotificationRead? callerRead)
         => new(row.Id, row.Kind, row.OrderId, row.OrderNumber, row.BranchId, row.Channel,
             row.OrderType, row.Total, row.Currency, row.CreatedAtUtc,
-            row.ReadAtUtc is not null, row.ReadAtUtc, row.IsPossibleDuplicate);
+            callerRead is not null, callerRead?.ReadAtUtc, row.IsPossibleDuplicate);
 }

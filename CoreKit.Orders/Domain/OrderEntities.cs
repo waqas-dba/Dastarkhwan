@@ -51,6 +51,17 @@ public sealed class Order
     public string? DiscountReason { get; set; }
     /// <summary>Snapshot of the store's tax rate (percent) at placement.</summary>
     public decimal TaxRatePercent { get; set; }
+    /// <summary>Snapshot of the store's discount-approval threshold
+    /// (percent) in effect at placement (D-124, B-03); null when the store
+    /// had no approval tier configured. Frozen like every money snapshot —
+    /// a later threshold change never rewrites a placed order.</summary>
+    public decimal? DiscountApprovalThresholdPercent { get; set; }
+    /// <summary>Whether the discounts.approve tier was exercised for this
+    /// order (D-124, B-03): its discount's effective percentage of the
+    /// subtotal exceeded the snapshotted threshold and the caller held
+    /// discounts.approve. False for undiscounted orders and for discounts
+    /// at or below the threshold.</summary>
+    public bool DiscountApprovalExercised { get; set; }
     /// <summary>The tax computed on the discounted base (subtotal − discount).</summary>
     public decimal TaxAmount { get; set; }
     public decimal Total { get; set; }
@@ -159,15 +170,30 @@ public sealed class OrderItemModifier
     public OrderItem OrderItem { get; set; } = null!;
 }
 
-/// <summary>Append-only audit of every status transition (design §8): written in
-/// the same transaction as the transition; never updated or deleted.</summary>
+/// <summary>Append-only audit of every status transition (design §8) and —
+/// since D-124 (B-05) — every fulfillment advance: written in the same
+/// transaction as the move; never updated or deleted. One stream, two
+/// kinds (see <see cref="Kind"/>): staff read a single interleaved
+/// timeline on the order detail.</summary>
 public sealed class OrderStatusHistory
 {
     public Guid Id { get; set; }
     public Guid OrderId { get; set; }
-    /// <summary>Null only on the creation entry (there is no prior status).</summary>
+    /// <summary>Which stream this entry belongs to (D-124, B-05). Status
+    /// for every pre-B-05 row and every lifecycle transition; Fulfillment
+    /// for rows written by AdvanceFulfillmentAsync.</summary>
+    public OrderHistoryKind Kind { get; set; } = OrderHistoryKind.Status;
+    /// <summary>Null only on the creation entry (there is no prior status).
+    /// On a Fulfillment entry this carries the order's (unchanged) status
+    /// at the move — fulfillment advances only from Ready.</summary>
     public OrderStatus? FromStatus { get; set; }
     public OrderStatus ToStatus { get; set; }
+    /// <summary>The fulfillment state before the move (D-124, B-05);
+    /// Fulfillment entries only — null on Status entries.</summary>
+    public FulfillmentStatus? FromFulfillmentStatus { get; set; }
+    /// <summary>The fulfillment state after the move (D-124, B-05);
+    /// Fulfillment entries only — null on Status entries.</summary>
+    public FulfillmentStatus? ToFulfillmentStatus { get; set; }
     public Guid? ActorUserId { get; set; }
     public OrderActorKind ActorKind { get; set; }
     public string? Reason { get; set; }

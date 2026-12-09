@@ -38,6 +38,12 @@ public static class StoreEndpointExtensions
         group.MapPut("/tax", async (UpdateStoreTaxRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateStoreTaxAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Discount-approval threshold (D-124, B-03): the dedicated
+        // operation for the store-wide threshold — alongside the tax
+        // operation, same write discipline as every store write.
+        group.MapPut("/discount-threshold", async (UpdateStoreDiscountThresholdRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateStoreDiscountThresholdAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/slug", async (ChangeStoreSlugRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ChangeSlugAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");

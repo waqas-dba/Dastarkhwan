@@ -301,6 +301,15 @@ public sealed partial class OrderService
         session = await ExpireSessionIfPastAsync(session, ct);
         if (await GuardTenantActiveAsync<OrderDetailDto>(session.TenantId, ct) is { } suspended)
             return suspended;
+        // D-124 (B-04): a discount on a session add is an additional
+        // privilege on top of creation — fresh-checked exactly as generic
+        // placement (CreateStaffOrderAsync) checks it, before any
+        // placement work runs. The B-03 approval tier is NOT re-checked
+        // here: it lives in the shared CreateOrderAsync guard, which this
+        // path delegates to below.
+        if (request.DiscountType != OrderDiscountType.None
+            && await GuardAsync<OrderDetailDto>(OrdersPermissionNames.Discount, fresh: true, ct) is { } discountGuard)
+            return discountGuard;
         // Open only: BillRequested has asked for the bill, Closed/Cancelled
         // are history — no plane may add to any of them (D-121 reading).
         if (session.Status != TableSessionStatus.Open)
@@ -321,6 +330,13 @@ public sealed partial class OrderService
             request.IdempotencyKey, ExpectedTotal: null,
             DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
             ActorId, OrderActorKind.Staff,
+            // D-124 (B-04): the staff session-add discount triplet, threaded
+            // into the shared creation funnel — the same D-118 validation,
+            // guard, approval tier and snapshot as generic placement. The
+            // QR path below constructs its input WITHOUT discount fields,
+            // so a customer can never self-discount (the D-118 rule).
+            DiscountType: request.DiscountType, DiscountValue: request.DiscountValue,
+            DiscountReason: request.DiscountReason,
             TableSessionId: session.Id, TableId: session.TableId), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));

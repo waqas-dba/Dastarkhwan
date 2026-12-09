@@ -22,7 +22,7 @@ namespace CoreKit.Catalog.Services;
 /// ambiguous), and Catalog's own snapshot. Any leg failing answers the one
 /// generic null, so the surface is no existence oracle (ST-09 discipline).
 /// </summary>
-public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
+public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator, ICatalogPublishedMenuReader
 {
     private readonly CatalogDbContext _db;
     private readonly IStorePublicLookup? _lookup;
@@ -184,6 +184,66 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     g.Modifiers.Select(m => new CatalogPublicModifierDto(m.Name, m.NameUrdu, m.PriceDelta)).ToArray())).ToArray()));
         }
         return result;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Trusted-plane published-menu read (design §11 option (a))
+    // ---------------------------------------------------------------------------
+
+    /// <summary>
+    /// The Guid-bearing published-menu read for trusted server consumers (the
+    /// Order module's name snapshots): the SAME primary-menu selection the
+    /// order validator makes — the store's primary published menu, honoring
+    /// branch assignment — projected with Guids and names. Item/variant PRICES
+    /// are deliberately excluded: the validator remains the only pricing
+    /// authority for those, so a consumer can never snapshot a price the
+    /// validator did not compute. The one exception is each modifier's
+    /// PriceDelta, which IS carried on CatalogPublishedModifierReadDto (from
+    /// this same frozen published snapshot): the validator returns no
+    /// per-modifier delta, so Orders must snapshot the delta as sold from
+    /// here (ORD-17 F-9).
+    /// </summary>
+    public async Task<CatalogPublishedMenuReadDto?> GetPublishedMenuAsync(
+        Guid tenantId, Guid storeId, Guid? branchId, CancellationToken ct = default)
+    {
+        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.StoreId == storeId
+                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        if (menus.Count == 0) return null;
+
+        var snapshotIds = menus
+            .Select(m => m.PublishedSnapshotId!.Value)
+            .Distinct()
+            .ToArray();
+        var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => snapshotIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, ct);
+
+        foreach (var menu in menus)
+        {
+            if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
+            var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+            if (content is null) continue;
+            if (branchId is { } bid && content.BranchIds.Count > 0 && !content.BranchIds.Contains(bid))
+                continue;
+            var rawItems = content.Sections.SelectMany(s => s.Items)
+                .Concat(content.UnsectionedItems)
+                .GroupBy(i => i.MenuItemId)
+                .Select(g => g.First())
+                .ToArray();
+            var items = rawItems
+                .Select(item => new CatalogPublishedMenuItemReadDto(
+                    item.MenuItemId, item.Name, item.NameUrdu,
+                    item.Variants.Select(v => new CatalogPublishedVariantReadDto(v.VariantId, v.Name, v.NameUrdu)).ToArray(),
+                    item.ModifierGroups.SelectMany(g => g.Modifiers)
+                        .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.NameUrdu, m.PriceDelta)).ToArray()))
+                .ToArray();
+            return new CatalogPublishedMenuReadDto(items, rawItems.FirstOrDefault()?.Currency);
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------------------

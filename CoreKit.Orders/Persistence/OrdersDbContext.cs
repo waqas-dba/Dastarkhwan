@@ -38,6 +38,7 @@ public sealed class OrdersDbContext : DbContext
     public DbSet<OrderStatusHistory> OrderStatusHistory => Set<OrderStatusHistory>();
     public DbSet<OrderPayment> OrderPayments => Set<OrderPayment>();
     public DbSet<OrderCounter> OrderCounters => Set<OrderCounter>();
+    public DbSet<OrderNotification> OrderNotifications => Set<OrderNotification>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -141,6 +142,23 @@ public sealed class OrdersDbContext : DbContext
             // Payment idempotency (§14): one payment per (order, key).
             e.HasIndex(x => new { x.OrderId, x.IdempotencyKey }).IsUnique();
             e.HasIndex(x => x.OrderId);
+        });
+        b.Entity<OrderNotification>(e =>
+        {
+            // Classification (a) tenant-direct (D-119): the staff inbox is a
+            // tenant-owned set like ORD_Orders, so it carries the same
+            // fail-closed filter. Facts are placement/cancel snapshots; the
+            // (TenantId, ReadAtUtc, CreatedAtUtc) index serves the unread
+            // count and the newest-first inbox list.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("ORD_OrderNotifications"); e.HasKey(x => x.Id);
+            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.OrderNumber).HasMaxLength(128).IsRequired();
+            e.Property(x => x.Channel).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.OrderType).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Total).HasPrecision(18, 2);
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.HasIndex(x => new { x.TenantId, x.ReadAtUtc, x.CreatedAtUtc });
         });
         b.Entity<OrderCounter>(e =>
         {

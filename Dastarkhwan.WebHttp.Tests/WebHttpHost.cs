@@ -1,6 +1,7 @@
 using CoreKit.Access.Persistence;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Identity.Persistence;
+using CoreKit.Orders.Persistence;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Persistence;
@@ -119,6 +120,7 @@ public sealed class WebHttpHost : IAsyncDisposable
             await sp.GetRequiredService<SubscriptionDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<StoreDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<CatalogDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<OrdersDbContext>().Database.EnsureCreatedAsync();
         }
         app.LogCorsConfigurationWarning(allowedOrigins);
         await app.SeedInitialAdminAsync();
@@ -183,6 +185,10 @@ public sealed class WebHttpHost : IAsyncDisposable
         Replace<SubscriptionDbContext>(services, Path.Combine(directory, "subscription.db"));
         Replace<StoreDbContext>(services, Path.Combine(directory, "store.db"));
         Replace<CatalogDbContext>(services, Path.Combine(directory, "catalog.db"));
+        // D-115 (N-05): Orders joins the harness on the same terms — before
+        // this, the Orders endpoints were mapped against an Npgsql context
+        // with no reachable database, so no Orders route could execute here.
+        Replace<OrdersDbContext>(services, Path.Combine(directory, "orders.db"));
     }
 
     /// <summary>The Access.Tests precedent (AccessBackgroundContextTests):

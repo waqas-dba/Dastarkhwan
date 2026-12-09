@@ -30,6 +30,10 @@ public static class OrdersServiceCollectionExtensions
         services.AddScoped<OrderService>();
         services.AddScoped<IOrderService>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<IOrderPublicService>(sp => sp.GetRequiredService<OrderService>());
+        // D-121 (F5): the dine-in table-session surface sits on the same
+        // scoped OrderService (its session operations share the creation
+        // path, the guards and the tenant context).
+        services.AddScoped<ITableSessionService>(sp => sp.GetRequiredService<OrderService>());
         return services;
     }
 }

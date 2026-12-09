@@ -91,10 +91,42 @@ public sealed class OrdersMigrationSnapshotTests
     {
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {
-            AssertMoney(model, "ORD_Orders", "Subtotal", "DeliveryCharge", "Total", "AmountPaid");
+            AssertMoney(model, "ORD_Orders", "Subtotal", "DeliveryCharge", "Total", "AmountPaid",
+                // D-118: the discount/tax money snapshots carry the same standard.
+                "DiscountValue", "DiscountAmount", "TaxAmount");
             AssertMoney(model, "ORD_OrderItems", "UnitPrice", "LineTotal");
             AssertMoney(model, "ORD_OrderItemModifiers", "PriceDelta");
             AssertMoney(model, "ORD_OrderPayments", "Amount");
+        }
+    }
+
+    [Fact]
+    public void MoneySnapshotColumnsCarryTheirFacets()
+    {
+        // D-118 (F1), the N-12 lesson applied to the new columns in BOTH
+        // models: DiscountType is string-stored at length 16 ("FixedAmount"
+        // is the longest member), DiscountReason is a nullable 500, and
+        // TaxRatePercent is a percentage — numeric(5,2), not money.
+        foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
+        {
+            var orders = ByTable(model, "ORD_Orders");
+
+            var discountType = orders.FindProperty("DiscountType");
+            Assert.NotNull(discountType);
+            Assert.Equal(typeof(string), discountType!.GetProviderClrType() ?? discountType.ClrType);
+            Assert.Equal(16, discountType.GetMaxLength());
+            Assert.False(discountType.IsNullable);
+
+            var reason = orders.FindProperty("DiscountReason");
+            Assert.NotNull(reason);
+            Assert.Equal(500, reason!.GetMaxLength());
+            Assert.True(reason.IsNullable);
+
+            var taxRate = orders.FindProperty("TaxRatePercent");
+            Assert.NotNull(taxRate);
+            Assert.Equal(5, taxRate!.GetPrecision());
+            Assert.Equal(2, taxRate.GetScale());
+            Assert.False(taxRate.IsNullable);
         }
     }
 

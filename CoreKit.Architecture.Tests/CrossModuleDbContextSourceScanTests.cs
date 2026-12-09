@@ -51,6 +51,7 @@ public sealed class CrossModuleDbContextSourceScanTests
             ["SubscriptionDbContext"] = "CoreKit.Subscription",
             ["StoreDbContext"] = "CoreKit.Store",
             ["CatalogDbContext"] = "CoreKit.Catalog",
+            ["OrdersDbContext"] = "CoreKit.Orders",
         };
 
     /// <summary>Composition roots allowed to name any module's DbContext.</summary>
@@ -65,6 +66,7 @@ public sealed class CrossModuleDbContextSourceScanTests
         "CoreKit.Subscription", "CoreKit.Subscription.Contracts",
         "CoreKit.Store", "CoreKit.Store.Contracts",
         "CoreKit.Catalog", "CoreKit.Catalog.Contracts",
+        "CoreKit.Orders", "CoreKit.Orders.Contracts",
         "Dastarkhwan.Integration", "Dastarkhwan.Web",
     };
 

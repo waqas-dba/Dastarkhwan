@@ -22,6 +22,10 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
             ("""SELECT count(*) FROM subscription."SUB_InvoiceLines" """, "invoice lines"),
             ("""SELECT count(*) FROM subscription."SUB_Overrides" """, "overrides"),
             ("""SELECT count(*) FROM catalog."CAT_ImportRows" """, "import rows (none seeded)"),
+            ("""SELECT count(*) FROM orders."ORD_OrderItems" """, "order items"),
+            ("""SELECT count(*) FROM orders."ORD_OrderItemModifiers" """, "order item modifiers"),
+            ("""SELECT count(*) FROM orders."ORD_OrderStatusHistory" """, "order status history"),
+            ("""SELECT count(*) FROM orders."ORD_OrderPayments" """, "order payments"),
         })
         {
             var count = await AsAppAsync((c, t) => CountAsync(c, t, sql), tenant: SeedData.TenantA);
@@ -101,6 +105,27 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
             await ExecAsync(c, t, $"""DELETE FROM catalog."CAT_MenuItems" WHERE "Id" = '{itemId}' """);
             return 0;
         }, tenant: SeedData.TenantA);
+    }
+
+    [Fact]
+    public async Task ChildInsert_OrderItemUnderAnotherTenantsOrder_IsRejected()
+    {
+        if (!Available) return;
+
+        // The Orders analogue of the menu-item case (design §9 classification
+        // (c)): ORD_OrderItems binds through its parent ORD_Orders row, so an
+        // item under tenant B's order is a policy violation from tenant A's
+        // context even though the row carries no tenant id of its own.
+        var ex = await Assert.ThrowsAsync<PostgresException>(() => AsAppAsync(async (c, t) =>
+        {
+            await ExecAsync(c, t, $"""
+                INSERT INTO orders."ORD_OrderItems" ("Id","OrderId","MenuItemId","ProductName","Quantity","UnitPrice","LineTotal")
+                VALUES (gen_random_uuid(), '{SeedData.OrderB}', '{SeedData.MenuItemA}', 'Forged item', 1, 100, 100)
+                """);
+            return 0;
+        }, tenant: SeedData.TenantA));
+
+        Assert.Equal("42501", ex.SqlState);
     }
 
     [Fact]

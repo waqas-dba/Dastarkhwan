@@ -449,6 +449,37 @@ public static class StoreEndpointExtensions
         return app;
     }
 
+    /// <summary>Parses the optional ?channel= query value (D-125, B-09):
+    /// absent (or blank) ⇒ true with a null channel (no filtering); a
+    /// defined CatalogChannel name (any case) ⇒ true with that channel;
+    /// anything else ⇒ false, and the caller answers the generic 404.</summary>
+    private static bool TryParseChannel(HttpContext http, out CatalogChannel? channel)
+    {
+        channel = null;
+        var raw = http.Request.Query["channel"].ToString();
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        if (Enum.TryParse<CatalogChannel>(raw.Trim(), ignoreCase: true, out var parsed)
+            && Enum.IsDefined(parsed))
+        {
+            channel = parsed;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Pins Cache-Control: no-store on every storefront response,
+    /// 200 and 404 alike (STR-NFR-004 made enforceable at the header level,
+    /// ST-09 security pass): the platform sets no-store only on auth paths
+    /// today, and a browser- or intermediary-cached profile would keep
+    /// serving a store after suspension — a stale suspended answer is exactly
+    /// the correctness bug the uncached rule exists to prevent.</summary>
+    private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
+
+    /// <summary>The one generic storefront failure: identical status, code,
+    /// message and body shape for every non-visible state (STR-FR-027).</summary>
+    private static IResult StorefrontNotFound() => CanonicalProblem.Create(
+        "store", "store.not_found", "The store was not found.", StatusCodes.Status404NotFound);
+
     /// <summary>
     /// The public store/branch QR resolve route (A-02, PRD §2.2/§11): a
     /// SEPARATE mapping beside MapStoreQrValidation. A store/branch QR is
@@ -480,37 +511,6 @@ public static class StoreEndpointExtensions
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
-
-    /// <summary>Parses the optional ?channel= query value (D-125, B-09):
-    /// absent (or blank) ⇒ true with a null channel (no filtering); a
-    /// defined CatalogChannel name (any case) ⇒ true with that channel;
-    /// anything else ⇒ false, and the caller answers the generic 404.</summary>
-    private static bool TryParseChannel(HttpContext http, out CatalogChannel? channel)
-    {
-        channel = null;
-        var raw = http.Request.Query["channel"].ToString();
-        if (string.IsNullOrWhiteSpace(raw)) return true;
-        if (Enum.TryParse<CatalogChannel>(raw.Trim(), ignoreCase: true, out var parsed)
-            && Enum.IsDefined(parsed))
-        {
-            channel = parsed;
-            return true;
-        }
-        return false;
-    }
-
-    /// <summary>Pins Cache-Control: no-store on every storefront response,
-    /// 200 and 404 alike (STR-NFR-004 made enforceable at the header level,
-    /// ST-09 security pass): the platform sets no-store only on auth paths
-    /// today, and a browser- or intermediary-cached profile would keep
-    /// serving a store after suspension — a stale suspended answer is exactly
-    /// the correctness bug the uncached rule exists to prevent.</summary>
-    private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
-
-    /// <summary>The one generic storefront failure: identical status, code,
-    /// message and body shape for every non-visible state (STR-FR-027).</summary>
-    private static IResult StorefrontNotFound() => CanonicalProblem.Create(
-        "store", "store.not_found", "The store was not found.", StatusCodes.Status404NotFound);
 
     /// <summary>The one generic validation failure: identical status, code,
     /// message and body shape for every rejection reason (unknown, revoked,

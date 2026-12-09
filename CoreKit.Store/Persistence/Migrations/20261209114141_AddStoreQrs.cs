@@ -113,9 +113,15 @@ namespace CoreKit.Store.Persistence.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.Sql("DROP POLICY IF EXISTS tenant_isolation ON store.\"STO_StoreQrs\";");
-            migrationBuilder.Sql("ALTER TABLE store.\"STO_StoreQrs\" NO FORCE ROW LEVEL SECURITY;");
-            migrationBuilder.Sql("ALTER TABLE store.\"STO_StoreQrs\" DISABLE ROW LEVEL SECURITY;");
+            // The raw SQL below is PostgreSQL-only, exactly as in Up:
+            // guard it behind the provider name so a non-PostgreSQL
+            // provider (the SQLite test harness) never executes it.
+            if (migrationBuilder.ActiveProvider == "Npgsql.EntityFrameworkCore.PostgreSQL")
+            {
+                migrationBuilder.Sql("DROP POLICY IF EXISTS tenant_isolation ON store.\"STO_StoreQrs\";");
+                migrationBuilder.Sql("ALTER TABLE store.\"STO_StoreQrs\" NO FORCE ROW LEVEL SECURITY;");
+                migrationBuilder.Sql("ALTER TABLE store.\"STO_StoreQrs\" DISABLE ROW LEVEL SECURITY;");
+            }
 
             migrationBuilder.DropTable(
                 name: "STO_StoreQrs",

@@ -189,3 +189,31 @@
   showing #452 In progress with no `674df99` run listed) — the same
   observation failure Rounds 3–4 reported. Local baselines reproduced
   exactly again this round.
+
+## Addendum (2026-12-09, R5 review Findings 1–3)
+
+- Finding 1 (the CI #454 `test-store` failure): the Verification
+  section above claims `CoreKit.Store.Tests` — **377/377 executed
+  green**. That claim was wrong at `96089a5`: the suite was 376/377,
+  because `MapStoreQrResolution` sat between `MapStorefront` and the
+  `StorefrontNotFound` helper, inside the source region pinned by
+  `StorePublicArchitectureTests` (exactly 5 `.AllowAnonymous()` /
+  5 `RequireRateLimiting(StorePublicPolicy)` in that region), so the
+  pin counted 6 of each and failed. Fixed in this commit by pure code
+  motion: `MapStoreQrResolution` now sits below the
+  `StorefrontNotFound` helper (still after `MapStorefront`, routing
+  unchanged, the pin neither weakened nor re-scoped), and the suite
+  is 377/377 again.
+- Finding 3(b): §1's landed-reality note — "every management read
+  filters on the live row the partial index covers" — is overbroad.
+  The store-Close sweep (`RevokeLiveStoreQrsOnStoreCloseAsync` in
+  `StoreService.StoreQrs.cs`) filters on `StoreId` +
+  `Status = 'Active'` across both scopes with no `Scope` predicate,
+  so neither scope partial unique index covers it and it runs as a
+  sequential scan. It is a rare lifecycle operation and correctness
+  is unaffected; this note corrects the record, not the code.
+- Finding 2, for completeness: §9 describes `AddStoreQrs.Down` as
+  dropping the policy before the table, but as landed its raw SQL
+  ran unconditionally while `Up` guards behind `ActiveProvider`.
+  `Down`'s raw-SQL portion now carries the same
+  `Npgsql.EntityFrameworkCore.PostgreSQL` provider guard as `Up`.

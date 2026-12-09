@@ -228,6 +228,32 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
     }
 }
 
+/// <summary>
+/// Test double for the Orders staff-membership port (D-120, F4): membership
+/// is an explicit (tenant, user) set, so a test can register a rider under
+/// the scenario tenant, under a DIFFERENT tenant only (the cross-tenant
+/// case), or not at all. <see cref="ThrowOnCheck"/> models the bridge being
+/// unable to answer — the service must fail closed. Every check is recorded.
+/// </summary>
+public sealed class FakeOrdersStaffMembershipChecker : IOrdersStaffMembershipChecker
+{
+    public HashSet<(Guid TenantId, Guid UserId)> Members { get; } = new();
+    public bool ThrowOnCheck { get; set; }
+
+    /// <summary>Every (tenant, user) asked about, in call order.</summary>
+    public List<(Guid TenantId, Guid UserId)> Calls { get; } = new();
+
+    public void AddMember(Guid tenantId, Guid userId) => Members.Add((tenantId, userId));
+
+    public Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+    {
+        Calls.Add((tenantId, userId));
+        return ThrowOnCheck
+            ? throw new InvalidOperationException("membership unavailable")
+            : Task.FromResult(Members.Contains((tenantId, userId)));
+    }
+}
+
 public sealed class TestTenant : ICurrentTenant
 {
     public Guid? Id { get; set; }

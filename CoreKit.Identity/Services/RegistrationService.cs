@@ -44,7 +44,7 @@ public sealed class RegistrationService : IRegistrationService
         if (!_options.Enabled)
             return IdentityErrors.NotFound("Registration");
 
-        var validation = _validator.Validate(request);
+        var validation = await _validator.ValidateAsync(request, ct);
         if (!validation.IsValid)
             return IdentityErrors.Validation(validation.Errors[0].ErrorMessage);
 

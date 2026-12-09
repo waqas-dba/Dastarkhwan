@@ -9,6 +9,7 @@ using CoreKit.Identity.Validation;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using FluentValidation;
 
 namespace CoreKit.Identity.Services;
 
@@ -26,6 +27,8 @@ public sealed class PasswordResetService : IPasswordResetService
     private readonly TimeProvider _time;
     private readonly ILogger<PasswordResetService> _logger;
     private readonly IIdentityAuditRecorder _audit;
+    private readonly IValidator<ForgotPasswordRequest> _forgotValidator;
+    private readonly IValidator<ResetPasswordRequest> _resetValidator;
 
     public PasswordResetService(
         IUserRepository users,
@@ -37,7 +40,9 @@ public sealed class PasswordResetService : IPasswordResetService
         IOptions<IdentityPasswordResetOptions> options,
         TimeProvider time,
         ILogger<PasswordResetService> logger,
-        IIdentityAuditRecorder? audit = null)
+        IIdentityAuditRecorder? audit = null,
+        IValidator<ForgotPasswordRequest>? forgotValidator = null,
+        IValidator<ResetPasswordRequest>? resetValidator = null)
     {
         _users = users;
         _lockouts = lockouts;
@@ -51,14 +56,19 @@ public sealed class PasswordResetService : IPasswordResetService
         // Optional for hand-built instances; production composition registers the
         // real recorder. It never throws (D-064).
         _audit = audit ?? NoOpIdentityAuditRecorder.Instance;
+        _forgotValidator = forgotValidator ?? new ForgotPasswordRequestValidator();
+        _resetValidator = resetValidator ?? new ResetPasswordRequestValidator();
     }
 
     public async Task<Common.IdentityResult> RequestAsync(ForgotPasswordRequest request, CancellationToken ct = default)
     {
-        var email = request.Email?.Trim();
-        if (string.IsNullOrWhiteSpace(email) || email.Length > EmailValidator.MaxLength)
+        // Shape validation: a malformed address answers exactly like an unknown
+        // one (silent success), so the response never reveals registered emails.
+        var forgotValidation = await _forgotValidator.ValidateAsync(request, ct);
+        if (!forgotValidation.IsValid)
             return Common.IdentityResult.Success();
 
+        var email = request.Email.Trim();
         var user = await _users.FindByNormalizedEmailAsync(IdentityNormalizer.NormalizeEmail(email), ct);
         if (user is null || !user.IsActive)
         {
@@ -95,9 +105,21 @@ public sealed class PasswordResetService : IPasswordResetService
 
     public async Task<Common.IdentityResult> ResetAsync(ResetPasswordRequest request, CancellationToken ct = default)
     {
-        var rawToken = request.Token?.Trim();
-        if (string.IsNullOrEmpty(rawToken) || rawToken.Length > MaxTokenLength ||
-            !_protector.TryReadUserId(rawToken, out var userId))
+        // Shape validation first, with the service's singular mapping preserved:
+        // a token-shape failure answers InvalidResetToken (never which part was
+        // wrong); a new-password failure answers with the validation error, as the
+        // former in-service policy check did — but only after the token shape has
+        // passed, matching the former check order.
+        var resetValidation = await _resetValidator.ValidateAsync(request, ct);
+        if (!resetValidation.IsValid)
+        {
+            return resetValidation.Errors.Any(e => e.PropertyName == nameof(ResetPasswordRequest.Token))
+                ? IdentityErrors.InvalidResetToken
+                : IdentityErrors.Validation(resetValidation.Errors[0].ErrorMessage);
+        }
+
+        var rawToken = request.Token.Trim();
+        if (!_protector.TryReadUserId(rawToken, out var userId))
             return IdentityErrors.InvalidResetToken;
 
         var user = await _users.FindByIdAsync(userId, ct);

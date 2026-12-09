@@ -7,6 +7,7 @@ using CoreKit.Identity.Settings;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using FluentValidation;
 
 namespace CoreKit.Identity.Services;
 
@@ -32,6 +33,9 @@ public sealed class AuthService : IAuthService
     private readonly ILogger<AuthService> _logger;
     private readonly IIdentityAuditRecorder _audit;
     private readonly IMemoryCache? _cache;
+    private readonly IValidator<LoginRequest> _loginValidator;
+    private readonly IValidator<RefreshTokenRequest> _refreshTokenValidator;
+    private readonly IValidator<ChangePasswordRequest> _changePasswordValidator;
 
     public AuthService(
         IUserRepository userRepository,
@@ -46,7 +50,10 @@ public sealed class AuthService : IAuthService
         ILoginRiskGate risk,
         ILogger<AuthService> logger,
         IMemoryCache? cache = null,
-        IIdentityAuditRecorder? audit = null)
+        IIdentityAuditRecorder? audit = null,
+        IValidator<LoginRequest>? loginValidator = null,
+        IValidator<RefreshTokenRequest>? refreshTokenValidator = null,
+        IValidator<ChangePasswordRequest>? changePasswordValidator = null)
     {
         _userRepository = userRepository;
         _refreshTokenRepository = refreshTokenRepository;
@@ -64,6 +71,11 @@ public sealed class AuthService : IAuthService
         // composition registers the real recorder. The recorder never throws, so
         // no call site needs its own guard (D-064).
         _audit = audit ?? NoOpIdentityAuditRecorder.Instance;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validators (AddIdentity).
+        _loginValidator = loginValidator ?? new LoginRequestValidator();
+        _refreshTokenValidator = refreshTokenValidator ?? new RefreshTokenRequestValidator();
+        _changePasswordValidator = changePasswordValidator ?? new ChangePasswordRequestValidator();
     }
 
     public async Task<IdentityResult<LoginResponse>> LoginAsync(LoginRequest request, CancellationToken ct = default)
@@ -107,8 +119,11 @@ public sealed class AuthService : IAuthService
         // of what was presented (never the password).
         var attemptedIdentifier = IdentifierKey(identifier);
 
-        if (identifier.Length == 0 || identifier.Length > MaxEmailLength ||
-            password.Length == 0 || password.Length > PasswordPolicy.MaxLength)
+        // Shape validation (identifier form/length, password presented and within
+        // the hashing bound) — failures answer exactly like a wrong password, so
+        // validation never reveals which identifiers are registered.
+        var validation = await _loginValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
             return IdentityErrors.InvalidCredentials;
 
         // Login identifier (D-044): an email address, or a Pakistani mobile in
@@ -275,7 +290,8 @@ public sealed class AuthService : IAuthService
     {
         var rawToken = request.RefreshToken;
 
-        if (string.IsNullOrWhiteSpace(rawToken))
+        var refreshValidation = await _refreshTokenValidator.ValidateAsync(request, ct);
+        if (!refreshValidation.IsValid)
             return IdentityErrors.InvalidRefreshToken;
 
         var tokenHash = _tokens.HashRefreshToken(rawToken.Trim());
@@ -376,22 +392,32 @@ public sealed class AuthService : IAuthService
         if (user is null || !user.IsActive)
             return IdentityErrors.NotAuthenticated;
 
+        // Shape validation after the authentication gate above: current-password
+        // failures map to WrongCurrentPassword (the answer the length check here
+        // used to produce), new-password failures to the validation error.
+        var changeValidation = await _changePasswordValidator.ValidateAsync(request, ct);
+        if (!changeValidation.IsValid)
+        {
+            return changeValidation.Errors.Any(e => e.PropertyName == nameof(ChangePasswordRequest.CurrentPassword))
+                ? IdentityErrors.WrongCurrentPassword
+                : IdentityErrors.Validation(changeValidation.Errors[0].ErrorMessage);
+        }
+
         var currentPassword = request.CurrentPassword ?? string.Empty;
 
-        if (currentPassword.Length > PasswordPolicy.MaxLength ||
-            _hasher.Verify(user.PasswordHash, currentPassword) == PasswordCheckResult.Failed)
+        if (_hasher.Verify(user.PasswordHash, currentPassword) == PasswordCheckResult.Failed)
         {
             await _audit.RecordAsync(IdentityAuditEventTypes.CredentialChangeRejected, userId, null, ct);
             return IdentityErrors.WrongCurrentPassword;
         }
 
-        var policyError = PasswordPolicy.Validate(request.NewPassword, user.Email);
-
-        if (policyError is not null)
-            return IdentityErrors.Validation(policyError);
-
-        if (request.NewPassword == currentPassword)
-            return IdentityErrors.Validation("The new password must be different from the current one.");
+        // The validator already applied PasswordPolicy's required/length rules and
+        // the different-from-current rule. The one policy comparison it cannot make
+        // — the new password must not equal the account's email — needs the loaded
+        // user, so only that comparison stays here (PasswordPolicy.Validate's
+        // email-equality message, verbatim).
+        if (string.Equals(request.NewPassword?.Trim(), user.Email?.Trim(), StringComparison.OrdinalIgnoreCase))
+            return IdentityErrors.Validation("The password must not be the same as the email address.");
 
         var now = Now();
 

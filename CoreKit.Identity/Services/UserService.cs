@@ -8,6 +8,7 @@ using CoreKit.Identity.Validation;
 using CoreKit.Identity.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
+using FluentValidation;
 
 namespace CoreKit.Identity.Services;
 
@@ -28,6 +29,8 @@ public sealed class UserService : IUserService
     private readonly CoreKit.Identity.Contracts.IUserDeletionGuard _deletionGuard;
     private readonly IIdentityEventPublisher _eventPublisher;
     private readonly IMemoryCache? _cache;
+    private readonly IValidator<CreateUserRequest> _createValidator;
+    private readonly IValidator<UpdateUserRequest> _updateValidator;
 
     public UserService(
         IUserRepository userRepository,
@@ -39,7 +42,9 @@ public sealed class UserService : IUserService
         TimeProvider time,
         CoreKit.Identity.Contracts.IUserDeletionGuard deletionGuard,
         IIdentityEventPublisher eventPublisher,
-        IMemoryCache? cache = null)
+        IMemoryCache? cache = null,
+        IValidator<CreateUserRequest>? createValidator = null,
+        IValidator<UpdateUserRequest>? updateValidator = null)
     {
         _userRepository = userRepository;
         _db = db;
@@ -51,6 +56,10 @@ public sealed class UserService : IUserService
         _deletionGuard = deletionGuard;
         _eventPublisher = eventPublisher;
         _cache = cache;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validators (AddIdentity).
+        _createValidator = createValidator ?? new CreateUserRequestValidator();
+        _updateValidator = updateValidator ?? new UpdateUserRequestValidator();
     }
 
     public async Task<IdentityResult<PagedResult<UserDto>>> ListAsync(UserListQuery query, CancellationToken ct = default)
@@ -95,30 +104,17 @@ public sealed class UserService : IUserService
         if (!await _authorizer.IsAllowedAsync(CoreKit.Identity.Contracts.IdentityAdminOperation.CreateUsers, ct))
             return IdentityErrors.AccessDenied("You cannot create users.");
 
+        // Shape validation after the authorization gate above. CreateUserRequestValidator
+        // lifts the former manual checks verbatim (email, mobile required/valid,
+        // password policy against the request email, display-name length), in the
+        // same order with the same messages, reusing the same static helpers.
+        var validation = await _createValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return IdentityErrors.Validation(validation.Errors[0].ErrorMessage);
+
         var email = request.Email?.Trim() ?? string.Empty;
-
-        if (!EmailValidator.IsValid(email))
-            return IdentityErrors.Validation("A valid email address is required.");
-
-        var mobile = request.Mobile?.Trim() ?? string.Empty;
-
-        if (mobile.Length == 0)
-            return IdentityErrors.Validation("A mobile number is required.");
-
-        var normalizedMobile = MobileValidator.Normalize(mobile);
-
-        if (normalizedMobile is null)
-            return IdentityErrors.Validation("A valid mobile number is required.");
-
-        var passwordError = PasswordPolicy.Validate(request.Password, email);
-
-        if (passwordError is not null)
-            return IdentityErrors.Validation(passwordError);
-
-        var nameError = DisplayNameValidator.Validate(request.DisplayName, out var displayName);
-
-        if (nameError is not null)
-            return nameError;
+        var normalizedMobile = MobileValidator.Normalize(request.Mobile?.Trim() ?? string.Empty)!;
+        DisplayNameValidator.Validate(request.DisplayName, out var displayName);
 
         var normalizedEmail = IdentityNormalizer.NormalizeEmail(email);
 
@@ -161,18 +157,21 @@ public sealed class UserService : IUserService
         if (user is null)
             return IdentityErrors.NotFound("User");
 
-        // The email address is established at account creation and is immutable afterwards.
-        if (request.Email is not null)
-            return IdentityErrors.Validation("The email address cannot be changed after account creation.");
+        // Shape validation after the authorization gate and the user load above
+        // (a missing user still answers NotFound first, as before).
+        // UpdateUserRequestValidator lifts the former manual checks: a present email
+        // is rejected (immutable after creation), a present mobile must normalize,
+        // a present display name must satisfy DisplayNameValidator, and a present
+        // password must satisfy PasswordPolicy's required/length rules.
+        var validation = await _updateValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return IdentityErrors.Validation(validation.Errors[0].ErrorMessage);
 
         string? cleanedMobile = null;
         string? normalizedMobile = null;
         if (request.Mobile is { } mobile && mobile != user.Mobile)
         {
-            normalizedMobile = MobileValidator.Normalize(mobile);
-
-            if (normalizedMobile is null)
-                return IdentityErrors.Validation("A valid mobile number is required.");
+            normalizedMobile = MobileValidator.Normalize(mobile)!;
 
             if (await _userRepository.MobileExistsAsync(normalizedMobile, id, ct))
                 return IdentityErrors.Conflict("A user with this mobile number already exists.");
@@ -184,10 +183,8 @@ public sealed class UserService : IUserService
         var hasDisplayNameChange = request.DisplayName is not null;
         if (hasDisplayNameChange)
         {
-            var nameError = DisplayNameValidator.Validate(request.DisplayName, out cleanedDisplayName);
-
-            if (nameError is not null)
-                return nameError;
+            // Length already validated above; this call only cleans (trim / empty-to-null).
+            DisplayNameValidator.Validate(request.DisplayName, out cleanedDisplayName);
         }
 
         if (request.IsActive is { } targetActive && targetActive != user.IsActive && actorId == id)

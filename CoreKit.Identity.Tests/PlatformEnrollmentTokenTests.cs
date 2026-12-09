@@ -246,7 +246,7 @@ public sealed class PlatformEnrollmentTokenTests : IDisposable
             _env.Time, authorizer, currentUser,
             NullLoggerFor(PlatformAuthType), _audit,
             new PlatformTokenRevocation(new MemoryCache(new MemoryCacheOptions())),
-            new TestHttpContextAccessor(), null
+            new TestHttpContextAccessor(), null, new PlatformAuthRequestValidator()
         ]);
         return (IPlatformAuthService)service;
     }

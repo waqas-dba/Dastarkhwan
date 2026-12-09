@@ -134,7 +134,9 @@ public sealed class AuthAuditTrailTests : IDisposable
             Options.Create(new IdentityPasswordResetOptions()),
             _env.Time,
             NullLogger<PasswordResetService>.Instance,
-            audit: _env.AuditRecorder);
+            audit: _env.AuditRecorder,
+            forgotValidator: new ForgotPasswordRequestValidator(),
+            resetValidator: new ResetPasswordRequestValidator());
 
         var owner = await _env.UserRepository.FindByIdAsync(_env.OwnerUserId);
         Assert.NotNull(owner);

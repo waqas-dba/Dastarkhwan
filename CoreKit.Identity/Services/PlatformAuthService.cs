@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.IdentityModel.JsonWebTokens;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using FluentValidation;
 
 namespace CoreKit.Identity.Services;
 
@@ -39,12 +40,14 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     private readonly IMemoryCache? _cache;
     private readonly PlatformTokenRevocation _tokenRevocation;
     private readonly IHttpContextAccessor _httpContextAccessor;
+    private readonly IValidator<PlatformAuthRequest> _authValidator;
 
     public PlatformAuthService(IAuthService auth, IUserRepository users, IRefreshTokenRepository refreshTokens,
         ITokenService tokens, PlatformTotpAuthenticator totp, IPlatformMemberProvider members, IdentityDbContext db,
         IOptions<JwtOptions> jwt, IOptions<PlatformTotpOptions> totpOptions, TimeProvider time, IIdentityAdminAuthorizer adminAuthorizer,
         ICurrentUserService currentUser, ILogger<PlatformAuthService> logger, IIdentityAuditRecorder audit,
-        PlatformTokenRevocation tokenRevocation, IHttpContextAccessor httpContextAccessor, IMemoryCache? cache = null)
+        PlatformTokenRevocation tokenRevocation, IHttpContextAccessor httpContextAccessor, IMemoryCache? cache = null,
+        IValidator<PlatformAuthRequest>? authValidator = null)
     {
         _auth = auth;
         _users = users;
@@ -63,10 +66,15 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         _audit = audit;
         _tokenRevocation = tokenRevocation;
         _httpContextAccessor = httpContextAccessor;
+        _authValidator = authValidator ?? new PlatformAuthRequestValidator();
     }
 
     public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default)
     {
+        // Shape validation: failures answer with the same generic error as every
+        // other failure in this service, so nothing about the account is revealed.
+        if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
+            return IdentityErrors.InvalidCredentials;
         var user = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null) return IdentityErrors.InvalidCredentials;
         return await BeginEnrollmentCoreAsync(user, ct);
@@ -102,6 +110,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentWithTokenAsync(PlatformAuthRequest request, string enrollmentToken, CancellationToken ct = default)
     {
+        if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
+            return IdentityErrors.InvalidCredentials;
         // The lookup is normalized (mixed-case addresses must work) and EVERY failure
         // below answers the same generic error, so neither account existence, token
         // validity, password correctness nor platform membership is revealed.
@@ -208,6 +218,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     public async Task<IdentityResult<PlatformAuthResponse>> ConfirmMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default)
     {
+        if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
+            return IdentityErrors.InvalidCredentials;
         var user = await AuthenticateAndRevokeAsync(request, ct);
         if (user?.PlatformTotpSecret is null || user.PlatformTotpEnabled ||
             !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: true, ct))
@@ -218,6 +230,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     public async Task<IdentityResult<PlatformAuthResponse>> LoginAsync(PlatformAuthRequest request, CancellationToken ct = default)
     {
+        if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
+            return IdentityErrors.InvalidCredentials;
         var user = await AuthenticateAndRevokeAsync(request, ct);
         if (user?.PlatformTotpEnabled != true || string.IsNullOrWhiteSpace(user.PlatformTotpSecret) ||
             !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: false, ct))

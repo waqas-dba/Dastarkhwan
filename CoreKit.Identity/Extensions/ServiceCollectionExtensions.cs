@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IdentityModel.JsonWebTokens;
+using CoreKit.Identity.Validation;
+using FluentValidation;
 
 namespace CoreKit.Identity.Extensions;
 
@@ -71,6 +73,14 @@ public static class ServiceCollectionExtensions
         Action<DbContextOptionsBuilder>? configureDatabase = null)
     {
         services.AddIdentityPersistence(configuration, configureDatabase);
+
+        // FluentValidation (Stage 4): AddIdentity is the registration path for
+        // AuthService/UserService/EmailVerificationService/PasswordResetService/
+        // PlatformAuthService, which constructor-inject IValidator<T> for their
+        // request DTOs. Until now only the opt-in AddIdentityRegistration()
+        // extension registered validators (for RegisterRequest), so a host using
+        // AddIdentity alone had no validator registrations for these services.
+        services.AddValidatorsFromAssemblyContaining<RegisterRequestValidator>();
 
         services.AddOptions<JwtOptions>()
             .Bind(configuration.GetSection(JwtOptions.SectionName))

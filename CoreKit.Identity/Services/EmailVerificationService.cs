@@ -9,6 +9,7 @@ using CoreKit.Identity.Validation;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using FluentValidation;
 
 namespace CoreKit.Identity.Services;
 
@@ -27,6 +28,8 @@ public sealed class EmailVerificationService : IEmailVerificationService
     private readonly IdentityEmailVerificationOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<EmailVerificationService> _logger;
+    private readonly IValidator<VerifyEmailRequest> _verifyValidator;
+    private readonly IValidator<ResendVerificationRequest> _resendValidator;
 
     public EmailVerificationService(
         IUserRepository userRepository,
@@ -36,7 +39,9 @@ public sealed class EmailVerificationService : IEmailVerificationService
         IIdentityBackgroundWork work,
         IOptions<IdentityEmailVerificationOptions> options,
         TimeProvider time,
-        ILogger<EmailVerificationService> logger)
+        ILogger<EmailVerificationService> logger,
+        IValidator<VerifyEmailRequest>? verifyValidator = null,
+        IValidator<ResendVerificationRequest>? resendValidator = null)
     {
         _userRepository = userRepository;
         _tokenRepository = tokenRepository;
@@ -46,6 +51,8 @@ public sealed class EmailVerificationService : IEmailVerificationService
         _options = options.Value;
         _time = time;
         _logger = logger;
+        _verifyValidator = verifyValidator ?? new VerifyEmailRequestValidator();
+        _resendValidator = resendValidator ?? new ResendVerificationRequestValidator();
     }
 
     public async Task<Common.IdentityResult> SendToCurrentUserAsync(CancellationToken ct = default)
@@ -61,10 +68,13 @@ public sealed class EmailVerificationService : IEmailVerificationService
 
     public async Task<Common.IdentityResult> ResendByEmailAsync(ResendVerificationRequest request, CancellationToken ct = default)
     {
-        var email = request.Email?.Trim();
-        if (string.IsNullOrWhiteSpace(email) || email.Length > EmailValidator.MaxLength)
+        // Shape validation: a malformed address answers exactly like an unknown
+        // one (silent success), so the response never reveals registered emails.
+        var resendValidation = await _resendValidator.ValidateAsync(request, ct);
+        if (!resendValidation.IsValid)
             return Common.IdentityResult.Success();
 
+        var email = request.Email.Trim();
         var normalized = IdentityNormalizer.NormalizeEmail(email);
         var userId = await _userRepository.FindUnconfirmedActiveIdByEmailAsync(normalized, ct);
         if (userId is { } id)
@@ -95,9 +105,11 @@ public sealed class EmailVerificationService : IEmailVerificationService
 
     public async Task<Common.IdentityResult> VerifyAsync(VerifyEmailRequest request, CancellationToken ct = default)
     {
-        var rawToken = request.Token?.Trim();
-        if (string.IsNullOrEmpty(rawToken) || rawToken.Length > 200)
+        var verifyValidation = await _verifyValidator.ValidateAsync(request, ct);
+        if (!verifyValidation.IsValid)
             return InvalidToken;
+
+        var rawToken = request.Token.Trim();
 
         var token = await _tokenRepository.FindByHashWithUserAsync(OpaqueToken.Hash(rawToken), ct);
         var now = Now();

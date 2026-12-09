@@ -113,7 +113,10 @@ internal sealed class TestEnv : IDisposable
         LockoutOptions = Options.Create(new IdentityLockoutOptions { Threshold = 5, DurationMinutes = 15 });
 
         UserService = new UserService(
-            UserRepository, Db, Authorizer, AdministratorGuard, Hasher, CurrentUser, Time, UserDeletionGuard, EventPublisher);
+            UserRepository, Db, Authorizer, AdministratorGuard, Hasher, CurrentUser, Time, UserDeletionGuard, EventPublisher,
+            cache: null,
+            createValidator: new CreateUserRequestValidator(),
+            updateValidator: new UpdateUserRequestValidator());
 
         var emailOptions = Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = false });
         AuditRecorder = new IdentityAuditRecorder(new TestScopeFactory(Db), Time,
@@ -124,7 +127,10 @@ internal sealed class TestEnv : IDisposable
             CurrentUser, emailOptions, LockoutOptions, Time,
             riskGate,
             NullLogger<AuthService>.Instance,
-            audit: AuditRecorder);
+            audit: AuditRecorder,
+            loginValidator: new LoginRequestValidator(),
+            refreshTokenValidator: new RefreshTokenRequestValidator(),
+            changePasswordValidator: new ChangePasswordRequestValidator());
     }
 
     public IdentityDbContext Db { get; }

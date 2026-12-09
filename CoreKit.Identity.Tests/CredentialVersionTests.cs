@@ -174,7 +174,9 @@ public sealed class CredentialVersionTests : IDisposable
             new FakeIdentityBackgroundWork(),
             Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = false }),
             _env.Time,
-            NullLogger<EmailVerificationService>.Instance);
+            NullLogger<EmailVerificationService>.Instance,
+            verifyValidator: new VerifyEmailRequestValidator(),
+            resendValidator: new ResendVerificationRequestValidator());
     }
 
     // ---- login vs concurrent credential changes ----

@@ -195,7 +195,7 @@ public sealed class PlatformTotpSecurityTests : IDisposable
             _env.Time, new FakeIdentityAdminAuthorizer(), new FakeCurrentUserService(),
             nullLogger, new StubAuditRecorder(),
             new PlatformTokenRevocation(new MemoryCache(new MemoryCacheOptions())),
-            new TestHttpContextAccessor(), null
+            new TestHttpContextAccessor(), null, new PlatformAuthRequestValidator()
         ]);
         _ = loggerType;
         return (IPlatformAuthService)service;

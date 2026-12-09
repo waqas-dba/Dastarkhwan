@@ -11,10 +11,13 @@ public sealed partial class SubscriptionService
     {
         if (await GuardTenantAsync<ManualPaymentDto>(SubscriptionPermissionNames.SubmitPayment, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<ManualPaymentDto>("tenant.required", "A resolved tenant is required.", 400);
+        if (request is null) return Fail<ManualPaymentDto>("subscription.validation", "Method, payment reference, idempotency key and a positive amount are required.");
+        // Shape validation (method ≤40, reference ≤120, idempotency key ≤120, amount
+        // positive) — the former compound condition, lifted verbatim into
+        // SubmitManualPaymentRequestValidator under the same single message.
+        if (await FirstValidationErrorAsync(_submitManualPaymentValidator, request, ct) is { } validation)
+            return Fail<ManualPaymentDto>("subscription.validation", validation);
         var method = request.Method?.Trim(); var reference = request.Reference?.Trim(); var key = request.IdempotencyKey?.Trim();
-        if (string.IsNullOrWhiteSpace(method) || method.Length > 40 || string.IsNullOrWhiteSpace(reference) || reference.Length > 120
-            || string.IsNullOrWhiteSpace(key) || key.Length > 120 || request.Amount <= 0m)
-            return Fail<ManualPaymentDto>("subscription.validation", "Method, payment reference, idempotency key and a positive amount are required.");
         // The CASH- prefix is reserved for operator-recorded cash payments (D-029/D-035):
         // SubscriptionPaymentRecorder mints its references as CASH-<invoice number>, and the
         // global (method, reference) unique index (D-031) would let a tenant who learned
@@ -142,6 +145,10 @@ public sealed partial class SubscriptionService
         VerifyManualPaymentRequest request, CancellationToken ct = default)
     {
         if (await GuardPlatformAsync<ManualPaymentDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        // Shape validation point (VerifyManualPaymentRequestValidator is rule-free by
+        // design: the optional reason is cleaned by CleanReason, never shape-rejected).
+        if (await FirstValidationErrorAsync(_verifyManualPaymentValidator, request, ct) is { } validation)
+            return Fail<ManualPaymentDto>("subscription.validation", validation);
         // R-25: the transaction must run inside the execution strategy — a bare
         // BeginTransactionAsync outside it throws under a retrying strategy
         // (EnableRetryOnFailure) and can never be replayed as one unit of work.
@@ -212,7 +219,7 @@ public sealed partial class SubscriptionService
         RecordCashPaymentRequest request, CancellationToken ct = default)
     {
         if (await GuardPlatformAsync<ManualPaymentDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
-        var result = await new SubscriptionPaymentRecorder(_db, _http, _time)
+        var result = await new SubscriptionPaymentRecorder(_db, _http, _time, _recordCashPaymentValidator)
             .RecordCashPaymentAsync(tenantId, request, SettleApprovedPaymentAsync, ct);
         // Cash recording outcome (D-060), logged at this service seam because the
         // recorder is a logger-less internal helper: success after its commit, or

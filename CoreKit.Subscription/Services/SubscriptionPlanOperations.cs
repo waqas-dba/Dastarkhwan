@@ -10,10 +10,12 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<PlanDto>("subscription.validation", "Plan details are required.");
-        if (!Enum.IsDefined(request.Visibility)) return Fail<PlanDto>("subscription.validation", "Plan visibility is invalid.");
-        var validation = ValidatePlanInput(request.Code, request.Name, request.Category, request.MonthlyPrice,
-            request.AnnualPrice, request.Currency, request.TrialDays, request.GracePeriodDays, request.Entitlements);
-        if (validation is not null) return Fail<PlanDto>("subscription.validation", validation);
+        // Shape validation (visibility, code/name/category limits, the D-100 money
+        // standard, currency, trial/grace ranges, entitlement keys) — lifted into
+        // CreatePlanRequestValidator; the first failure message answers exactly as
+        // the former ValidatePlanInput checks did.
+        if (await FirstValidationErrorAsync(_createPlanValidator, request, ct) is { } validation)
+            return Fail<PlanDto>("subscription.validation", validation);
         var code = request.Code.Trim().ToUpperInvariant();
         if (await _db.Plans.AnyAsync(x => x.Code == code, ct)) return Fail<PlanDto>("subscription.plan_duplicate", "That plan code is already in use.", 409);
 
@@ -45,21 +47,16 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<PlanDto>("subscription.validation", "Plan details are required.");
-        if (!Enum.IsDefined(request.Visibility)) return Fail<PlanDto>("subscription.validation", "Plan visibility is invalid.");
-        var validation = ValidatePlanInput("valid", request.Name, request.Category, request.MonthlyPrice,
-            request.AnnualPrice, request.Currency, request.TrialDays, request.GracePeriodDays, request.Entitlements);
-        if (validation is not null) return Fail<PlanDto>("subscription.validation", validation);
+        // Shape validation — lifted into UpdateDraftPlanRequestValidator, including
+        // the D-100 money standard this method used to re-check separately after the
+        // shared plan-input validation; the validator is now the single check.
+        if (await FirstValidationErrorAsync(_updateDraftPlanValidator, request, ct) is { } validation)
+            return Fail<PlanDto>("subscription.validation", validation);
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "Create a draft version before editing this plan.", 409);
-        if (ValidateMoney(request.MonthlyPrice, "Prices must fit the supported non-negative currency range.",
-                "Prices must have at most two decimal places.") is { } monthlyError)
-            return Fail<PlanDto>("subscription.validation", monthlyError);
-        if (ValidateMoney(request.AnnualPrice, "Prices must fit the supported non-negative currency range.",
-                "Prices must have at most two decimal places.") is { } annualError)
-            return Fail<PlanDto>("subscription.validation", annualError);
 
         plan.Name = request.Name.Trim(); plan.Description = CleanDescription(request.Description);
         plan.Category = request.Category.Trim(); plan.Visibility = request.Visibility;
@@ -99,6 +96,10 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<PlanDto>("subscription.validation", "Publish details are required.");
+        // Shape validation point (PublishPlanRequestValidator is rule-free by design:
+        // the effective-date check below is relative to now and stays a service rule).
+        if (await FirstValidationErrorAsync(_publishPlanValidator, request, ct) is { } validation)
+            return Fail<PlanDto>("subscription.validation", validation);
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
@@ -140,12 +141,11 @@ public sealed partial class SubscriptionService
         if (await GuardPlatformAsync<FeatureDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request?.Feature is not { } input)
             return Fail<FeatureDto>("subscription.validation", "Feature details are required.");
-        if (!Enum.IsDefined(input.Type)) return Fail<FeatureDto>("subscription.validation", "Feature type is invalid.");
-        if (string.IsNullOrWhiteSpace(input.Key) || string.IsNullOrWhiteSpace(input.Name))
-            return Fail<FeatureDto>("subscription.validation", "Feature key and name are required.");
+        // Shape validation (feature type, key/name requirement and length limits) —
+        // lifted into CreateFeatureRequestValidator / FeatureInputValidator.
+        if (await FirstValidationErrorAsync(_createFeatureValidator, request, ct) is { } validation)
+            return Fail<FeatureDto>("subscription.validation", validation);
         var key = input.Key.Trim().ToLowerInvariant();
-        if (key.Length is 0 or > 100 || input.Name.Trim().Length is 0 or > 160)
-            return Fail<FeatureDto>("subscription.validation", "Feature key and name are required and must be within their length limits.");
         if (await _db.Features.AnyAsync(x => x.Key == key, ct)) return Fail<FeatureDto>("subscription.feature_duplicate", "Feature key already exists.", 409);
         var row = new SubscriptionFeature { Key = key, Name = input.Name.Trim(), Description = CleanDescription(input.Description),
             Type = input.Type, Unit = input.Unit?.Trim(), PubliclyDisplayed = input.PubliclyDisplayed,
@@ -320,21 +320,9 @@ public sealed partial class SubscriptionService
         return null;
     }
 
-    private string? ValidatePlanInput(string code, string name, string category, decimal monthly, decimal annual,
-        string currency, int trialDays, int graceDays, IReadOnlyList<EntitlementInput> entitlements)
-    {
-        if (string.IsNullOrWhiteSpace(code) || code.Trim().Length > 80) return "Plan code is required and limited to 80 characters.";
-        if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 160) return "Plan name is required and limited to 160 characters.";
-        if (string.IsNullOrWhiteSpace(category) || category.Trim().Length > 40) return "Plan category is required and limited to 40 characters.";
-        if (ValidateMoney(monthly, "Prices must fit the supported non-negative currency range.",
-                "Prices must have at most two decimal places.") is { } monthlyError) return monthlyError;
-        if (ValidateMoney(annual, "Prices must fit the supported non-negative currency range.",
-                "Prices must have at most two decimal places.") is { } annualError) return annualError;
-        if (NormalizeCurrency(currency).Length != 3 || NormalizeCurrency(currency).Any(c => c is < 'A' or > 'Z')) return "Currency must be a three-letter code.";
-        if (trialDays is < 0 or > 365 || graceDays is < 0 or > 90) return "Trial and grace periods are outside the supported range.";
-        if (entitlements is null) return "Entitlements are required.";
-        return null;
-    }
+    // The former ValidatePlanInput helper's checks now live in
+    // CreatePlanRequestValidator / UpdateDraftPlanRequestValidator (FluentValidation
+    // Stage 4), executed at the top of CreatePlanAsync / UpdateDraftAsync.
 
     // Synchronous DTO mapping from already-loaded Versions/Entitlements (used by list endpoints,
     // whose queries Include both collections). Never issues a database query.

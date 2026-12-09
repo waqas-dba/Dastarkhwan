@@ -2,7 +2,9 @@ using System.Security.Claims;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Persistence;
+using CoreKit.Subscription.Validation;
 using CoreKit.Tenant.Abstractions;
+using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -27,15 +29,79 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly ISubscriptionAlertSender? _alerts;
     private readonly ILogger<SubscriptionService>? _logger;
     private readonly IEntitlementChangeNotifier? _entitlementChanges;
+    private readonly IValidator<CreatePlanRequest> _createPlanValidator;
+    private readonly IValidator<UpdateDraftPlanRequest> _updateDraftPlanValidator;
+    private readonly IValidator<CreateFeatureRequest> _createFeatureValidator;
+    private readonly IValidator<PublishPlanRequest> _publishPlanValidator;
+    private readonly IValidator<TenantPlanRequest> _tenantPlanValidator;
+    private readonly IValidator<AssignSubscriptionRequest> _assignSubscriptionValidator;
+    private readonly IValidator<ChangePlanRequest> _changePlanValidator;
+    private readonly IValidator<CancelSubscriptionRequest> _cancelSubscriptionValidator;
+    private readonly IValidator<ChangeSubscriptionRequest> _changeSubscriptionValidator;
+    private readonly IValidator<SubmitManualPaymentRequest> _submitManualPaymentValidator;
+    private readonly IValidator<VerifyManualPaymentRequest> _verifyManualPaymentValidator;
+    private readonly IValidator<RecordCashPaymentRequest> _recordCashPaymentValidator;
+    private readonly IValidator<ExtendGracePeriodRequest> _extendGracePeriodValidator;
+    private readonly IValidator<UpsertPaymentInstructionRequest> _upsertPaymentInstructionValidator;
 
     public SubscriptionService(SubscriptionDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, ISubscriptionPermissionChecker? permissions = null,
         SubscriptionOptions? options = null, ISubscriptionAlertSender? alerts = null,
-        ILogger<SubscriptionService>? logger = null, IEntitlementChangeNotifier? entitlementChanges = null)
+        ILogger<SubscriptionService>? logger = null, IEntitlementChangeNotifier? entitlementChanges = null,
+        IValidator<CreatePlanRequest>? createPlanValidator = null,
+        IValidator<UpdateDraftPlanRequest>? updateDraftPlanValidator = null,
+        IValidator<CreateFeatureRequest>? createFeatureValidator = null,
+        IValidator<PublishPlanRequest>? publishPlanValidator = null,
+        IValidator<TenantPlanRequest>? tenantPlanValidator = null,
+        IValidator<AssignSubscriptionRequest>? assignSubscriptionValidator = null,
+        IValidator<ChangePlanRequest>? changePlanValidator = null,
+        IValidator<CancelSubscriptionRequest>? cancelSubscriptionValidator = null,
+        IValidator<ChangeSubscriptionRequest>? changeSubscriptionValidator = null,
+        IValidator<SubmitManualPaymentRequest>? submitManualPaymentValidator = null,
+        IValidator<VerifyManualPaymentRequest>? verifyManualPaymentValidator = null,
+        IValidator<RecordCashPaymentRequest>? recordCashPaymentValidator = null,
+        IValidator<ExtendGracePeriodRequest>? extendGracePeriodValidator = null,
+        IValidator<UpsertPaymentInstructionRequest>? upsertPaymentInstructionValidator = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         _options = options ?? new SubscriptionOptions();
         _alerts = alerts; _logger = logger; _entitlementChanges = entitlementChanges;
+        // Request-shape validators (FluentValidation Stage 4): optional so hand-built
+        // instances (tools, tests) keep working with the module's own validators;
+        // production composition supplies the registered instances (AddSubscription).
+        // The plan/assignment validators receive this service's options so their
+        // D-100 money bound is the same configured MaxSubscriptionPrice bound.
+        _createPlanValidator = createPlanValidator ?? new CreatePlanRequestValidator(_options);
+        _updateDraftPlanValidator = updateDraftPlanValidator ?? new UpdateDraftPlanRequestValidator(_options);
+        _createFeatureValidator = createFeatureValidator ?? new CreateFeatureRequestValidator();
+        _publishPlanValidator = publishPlanValidator ?? new PublishPlanRequestValidator();
+        _tenantPlanValidator = tenantPlanValidator ?? new TenantPlanRequestValidator();
+        _assignSubscriptionValidator = assignSubscriptionValidator ?? new AssignSubscriptionRequestValidator(_options);
+        _changePlanValidator = changePlanValidator ?? new ChangePlanRequestValidator();
+        _cancelSubscriptionValidator = cancelSubscriptionValidator ?? new CancelSubscriptionRequestValidator();
+        _changeSubscriptionValidator = changeSubscriptionValidator ?? new ChangeSubscriptionRequestValidator();
+        _submitManualPaymentValidator = submitManualPaymentValidator ?? new SubmitManualPaymentRequestValidator();
+        _verifyManualPaymentValidator = verifyManualPaymentValidator ?? new VerifyManualPaymentRequestValidator();
+        _recordCashPaymentValidator = recordCashPaymentValidator ?? new RecordCashPaymentRequestValidator();
+        _extendGracePeriodValidator = extendGracePeriodValidator ?? new ExtendGracePeriodRequestValidator();
+        _upsertPaymentInstructionValidator = upsertPaymentInstructionValidator ?? new UpsertPaymentInstructionRequestValidator();
+    }
+
+    /// <summary>
+    /// The one service-boundary validation execution point (FluentValidation Stage 4,
+    /// plan §C.1): runs the request's validator and returns the FIRST failure message,
+    /// or null when the request's shape is valid — preserving the module's existing
+    /// single-message failure behaviour (D-059 canonical envelope). Callers map a
+    /// non-null message to the module's existing validation failure result
+    /// (subscription.validation, or the operation's dedicated code where one exists,
+    /// e.g. the grace-extension codes). Business, database and authorization checks
+    /// are never in validators and stay in the operations themselves.
+    /// </summary>
+    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+        IValidator<TRequest> validator, TRequest request, CancellationToken ct)
+    {
+        var validation = await validator.ValidateAsync(request, ct);
+        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
     }
 
     // ---------------------------------------------------------------------------
@@ -294,22 +360,16 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private static decimal PriceFor(SubscriptionPlanVersion version, BillingCycle cycle)
         => cycle == BillingCycle.Annual ? version.AnnualPrice : version.MonthlyPrice;
 
-    /// <summary>
-    /// THE MONEY STANDARD (D-100): a subscription money value is valid iff it
-    /// lies in [0, MaxSubscriptionPrice] AND carries at most two decimal
-    /// places. The module's money columns are numeric(18,2): storage enforces
-    /// the range loudly but the SCALE silently — a value like 10.999 would be
-    /// stored as 11.00 with no error, a price different from the one entered.
-    /// Every money entry point routes through this one validator; violations
-    /// are rejected, never rounded. Returns the error message (the call site
-    /// supplies its range/scale wording), or null when the value is valid.
-    /// </summary>
-    private string? ValidateMoney(decimal value, string rangeMessage, string scaleMessage)
-    {
-        if (value < 0m || value > _options.MaxSubscriptionPrice) return rangeMessage;
-        if (decimal.Round(value, 2) != value) return scaleMessage;
-        return null;
-    }
+    // THE MONEY STANDARD (D-100): a subscription money value is valid iff it
+    // lies in [0, MaxSubscriptionPrice] AND carries at most two decimal
+    // places. The module's money columns are numeric(18,2): storage enforces
+    // the range loudly but the SCALE silently — a value like 10.999 would be
+    // stored as 11.00 with no error, a price different from the one entered.
+    // Violations are rejected, never rounded. Since FluentValidation Stage 4
+    // the standard is enforced by the request validators (CreatePlan /
+    // UpdateDraftPlan / AssignSubscription), which receive this service's
+    // configured MaxSubscriptionPrice bound; the former ValidateMoney helper
+    // that enforced it inline was removed with the move.
 
     private async Task<List<EntitlementInput>> ReadEntitlementsAsync(Guid planVersionId, Guid? subscriptionId = null,
         CancellationToken ct = default)

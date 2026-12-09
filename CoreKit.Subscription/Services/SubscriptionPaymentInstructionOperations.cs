@@ -20,12 +20,15 @@ public sealed partial class SubscriptionService
         // instructions tell tenants where and how to pay the operator in person.
         if (!TryParsePaymentMethod(request.Method, out var paymentMethod))
             return Fail<PaymentInstructionDto>("subscription.payment_method_not_allowed", "Payment instructions can only be maintained for a known payment method (bank transfer, JazzCash, Easypaisa or cash).");
+        // Shape validation (account title ≤160, account number ≤64) — lifted into
+        // UpsertPaymentInstructionRequestValidator under the same combined message.
+        // It runs after the method-vocabulary check above, exactly where the former
+        // manual check stood.
+        if (await FirstValidationErrorAsync(_upsertPaymentInstructionValidator, request, ct) is { } validation)
+            return Fail<PaymentInstructionDto>("subscription.validation", validation);
         var accountTitle = request.AccountTitle?.Trim(); var accountNumber = request.AccountNumber?.Trim();
         var instructions = string.IsNullOrWhiteSpace(request.Instructions) ? null
             : request.Instructions.Trim()[..Math.Min(request.Instructions.Trim().Length, 2000)];
-        if (string.IsNullOrWhiteSpace(accountTitle) || accountTitle.Length > 160
-            || string.IsNullOrWhiteSpace(accountNumber) || accountNumber.Length > 64)
-            return Fail<PaymentInstructionDto>("subscription.validation", "An account title (up to 160 characters) and an account number (up to 64 characters) are required.");
         var canonicalMethod = paymentMethod.ToString();
         var row = await _db.PaymentInstructions.FirstOrDefaultAsync(x => x.Method == canonicalMethod, ct);
         if (row is null)
@@ -33,7 +36,8 @@ public sealed partial class SubscriptionService
             row = new PaymentInstruction { Id = Guid.NewGuid(), Method = canonicalMethod };
             _db.PaymentInstructions.Add(row);
         }
-        row.AccountTitle = accountTitle; row.AccountNumber = accountNumber;
+        // The validator above guarantees both are present and within their limits.
+        row.AccountTitle = accountTitle!; row.AccountNumber = accountNumber!;
         row.Instructions = instructions; row.Active = request.Active; row.UpdatedAtUtc = UtcNow;
         await AddAuditAsync(null, "payment_instruction.upserted", "payment_instruction", row.Id, null, ct);
         await _db.SaveChangesAsync(ct);

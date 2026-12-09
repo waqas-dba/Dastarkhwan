@@ -2,6 +2,8 @@ using System.Security.Claims;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Persistence;
+using CoreKit.Subscription.Validation;
+using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 
@@ -19,10 +21,15 @@ internal sealed class SubscriptionPaymentRecorder
     private readonly SubscriptionDbContext _db;
     private readonly IHttpContextAccessor _http;
     private readonly TimeProvider _time;
+    private readonly IValidator<RecordCashPaymentRequest> _validator;
 
-    public SubscriptionPaymentRecorder(SubscriptionDbContext db, IHttpContextAccessor http, TimeProvider time)
+    public SubscriptionPaymentRecorder(SubscriptionDbContext db, IHttpContextAccessor http, TimeProvider time,
+        IValidator<RecordCashPaymentRequest>? validator = null)
     {
         _db = db; _http = http; _time = time;
+        // Optional so direct construction keeps working; the service supplies its
+        // registered validator (FluentValidation Stage 4).
+        _validator = validator ?? new RecordCashPaymentRequestValidator();
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -71,8 +78,12 @@ internal sealed class SubscriptionPaymentRecorder
         Func<ManualPayment, SubscriptionInvoice, CancellationToken, Task<SubscriptionResult<ManualPaymentDto>?>> settleApprovedPayment,
         CancellationToken ct = default)
     {
-        if (request.Amount <= 0m)
-            return Fail<ManualPaymentDto>("subscription.validation", "A positive amount is required.");
+        // Shape validation (positive amount) — lifted into
+        // RecordCashPaymentRequestValidator; amount-vs-outstanding and the other
+        // business checks below stay here under their existing codes.
+        var validation = await _validator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return Fail<ManualPaymentDto>("subscription.validation", validation.Errors[0].ErrorMessage);
         // R-25: the transaction must run inside the execution strategy — a bare
         // BeginTransactionAsync outside it throws under a retrying strategy
         // (EnableRetryOnFailure) and can never be replayed as one unit of work.

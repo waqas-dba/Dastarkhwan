@@ -1,5 +1,7 @@
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Persistence;
+using CoreKit.Subscription.Validation;
+using FluentValidation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,6 +24,9 @@ public static class SubscriptionServiceCollectionExtensions
         services.AddDbContext<SubscriptionDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(SubscriptionDbContext.MigrationsHistoryTable, SubscriptionDbContext.Schema)));
         services.AddSingleton<TimeProvider>(TimeProvider.System);
+        // Request-shape validators (FluentValidation Stage 4), executed at the
+        // service boundary by SubscriptionService — mirroring Identity's registration.
+        services.AddValidatorsFromAssemblyContaining<CreatePlanRequestValidator>();
         services.AddScoped<SubscriptionService>();
         services.AddScoped<ISubscriptionService>(sp => sp.GetRequiredService<SubscriptionService>());
         // The segregated audience contracts (D-032) forward to the same scoped instance:

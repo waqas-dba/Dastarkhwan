@@ -10,20 +10,20 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Subscription assignment details are required.");
-        if (request.TenantId == Guid.Empty) return Fail<SubscriptionSummaryDto>("subscription.validation", "Tenant id is required.");
-        if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
+        // Shape validation (tenant id, billing cycle, the agreed price's D-100 money
+        // standard, the explicit trial length's 0–365 range, override keys) — lifted
+        // into AssignSubscriptionRequestValidator. The trial-length rule fires here
+        // for an EXPLICIT TrialDays; the effective length below can also come from
+        // the plan version, whose stored value the plan validators already bounded.
+        if (await FirstValidationErrorAsync(_assignSubscriptionValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         if (_tenantLookup is not null && !await _tenantLookup.ExistsAsync(request.TenantId, ct))
             return Fail<SubscriptionSummaryDto>("subscription.tenant_not_found", "Tenant was not found.", 404);
         var version = await PublishedVersionAsync(request.PlanVersionId, ct);
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "Plan version is not available for assignment.", 409);
-        if (request.AgreedPrice is { } agreedPrice && ValidateMoney(agreedPrice,
-                "Agreed price is outside the supported currency range.",
-                "The agreed price must have at most two decimal places.") is { } agreedError)
-            return Fail<SubscriptionSummaryDto>("subscription.validation", agreedError);
         if (await HasCurrentSubscriptionAsync(request.TenantId, ct, crossTenant: true)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         var startsAt = request.StartsAtUtc?.ToUniversalTime() ?? UtcNow;
         var trialDays = request.TrialDays ?? version.TrialDays;
-        if (trialDays is < 0 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial duration must be between 0 and 365 days.");
         // The plan's default trial is granted once per tenant (SUB-02). An explicit TrialDays from
         // a platform operator is a deliberate, audited exception and is honoured as given (D-027).
         if (request.TrialDays is null && trialDays > 0 && await HasUsedTrialAsync(request.TenantId, ct, crossTenant: true)) trialDays = 0;
@@ -51,6 +51,12 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Override change details are required.");
+        // Shape validation point (ChangeSubscriptionRequestValidator is rule-free by
+        // design). The overrides list itself is validated by ValidateOverridesAsync
+        // below — its existence/duplicate/value checks are database-coupled and keep
+        // their subscription.invalid_override result.
+        if (await FirstValidationErrorAsync(_changeSubscriptionValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         // Platform/system operation: cross-tenant by design (permission-guarded).
         var row = await CurrentSubscriptions().IgnoreQueryFilters().Include(x => x.Overrides)
             .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
@@ -97,7 +103,9 @@ public sealed partial class SubscriptionService
         if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan selection is required.");
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
-        if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
+        // Shape validation (billing cycle) — lifted into TenantPlanRequestValidator.
+        if (await FirstValidationErrorAsync(_tenantPlanValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         var version = await PublishedVersionAsync(request.PlanVersionId, ct, requirePublic: true);
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
         if (await HasCurrentSubscriptionAsync(tenantId, ct)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription. Request a plan change instead.", 409);
@@ -124,7 +132,10 @@ public sealed partial class SubscriptionService
         if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan change details are required.");
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
-        if (!Enum.IsDefined(request.BillingCycle)) return Fail<SubscriptionSummaryDto>("subscription.validation", "Billing cycle is invalid.");
+        // Shape validation (billing cycle) — lifted into ChangePlanRequestValidator.
+        // The at-next-renewal policy check below stays a service rule.
+        if (await FirstValidationErrorAsync(_changePlanValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         if (!request.AtNextRenewal) return Fail<SubscriptionSummaryDto>("subscription.policy", "Immediate plan changes are not enabled; changes are scheduled for renewal.", 409);
         var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
@@ -147,6 +158,9 @@ public sealed partial class SubscriptionService
         if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Cancellation details are required.");
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+        // Shape validation point (CancelSubscriptionRequestValidator is rule-free by design).
+        if (await FirstValidationErrorAsync(_cancelSubscriptionValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         var row = await CurrentSubscriptions().FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
         var effective = request.AtPeriodEnd ? row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc : UtcNow;
@@ -162,12 +176,18 @@ public sealed partial class SubscriptionService
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        // Shape validation point (ChangeSubscriptionRequestValidator is rule-free by design).
+        if (await FirstValidationErrorAsync(_changeSubscriptionValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         return await ChangeStatusAsync(tenantId, SubscriptionStatus.Suspended, request.Reason, ct);
     }
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> ReactivateAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        // Shape validation point (ChangeSubscriptionRequestValidator is rule-free by design).
+        if (await FirstValidationErrorAsync(_changeSubscriptionValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         return await ChangeStatusAsync(tenantId, SubscriptionStatus.Active, request.Reason, ct);
     }
 
@@ -224,6 +244,11 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (additionalDays is < 1 or > 365) return Fail<SubscriptionSummaryDto>("subscription.validation", "Trial extension must be from 1 to 365 days.");
+        // Shape validation point for the request payload (ChangeSubscriptionRequestValidator
+        // is rule-free by design; additionalDays is a scalar parameter, not a DTO field,
+        // so its range check above stays here).
+        if (await FirstValidationErrorAsync(_changeSubscriptionValidator, request, ct) is { } validation)
+            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         // The advisory-lock wrapper saves and commits after the delegate returns
         // success, so a success result here means the extension has committed —
         // the D-101 signal fires on that, outside the lock's transaction.
@@ -262,12 +287,19 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Grace extension details are required.");
-        if (request.AdditionalDays is < 1 or > 90)
-            return Fail<SubscriptionSummaryDto>("subscription.grace_extension_days_invalid", "Grace extension must be from 1 to 90 days.");
-        if (string.IsNullOrWhiteSpace(request.Reason))
-            return Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", "A reason for the grace extension is required.");
-        if (request.Reason.Trim().Length > 500)
-            return Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", "The grace extension reason must be 500 characters or fewer.");
+        // Shape validation (days 1–90, reason required and ≤500) — lifted into
+        // ExtendGracePeriodRequestValidator. Failures keep this operation's dedicated
+        // codes rather than the generic subscription.validation: a days failure maps
+        // to grace_extension_days_invalid, a reason failure to
+        // grace_extension_reason_required, each with the validator's (identical) message.
+        var graceValidation = await _extendGracePeriodValidator.ValidateAsync(request, ct);
+        if (!graceValidation.IsValid)
+        {
+            var error = graceValidation.Errors[0];
+            return error.PropertyName == nameof(ExtendGracePeriodRequest.AdditionalDays)
+                ? Fail<SubscriptionSummaryDto>("subscription.grace_extension_days_invalid", error.ErrorMessage)
+                : Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", error.ErrorMessage);
+        }
         // Post-commit D-101 signal, as in ExtendTrialAsync: the wrapper commits
         // before a success result reaches this point.
         var result = await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>

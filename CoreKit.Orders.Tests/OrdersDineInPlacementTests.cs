@@ -1,0 +1,247 @@
+using CoreKit.Catalog.Contracts;
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Persistence;
+using CoreKit.Store.Contracts;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+using CoreKit.Orders.Tests.Support;
+
+namespace CoreKit.Orders.Tests;
+
+/// <summary>
+/// Dine-in placement (D-121, F5): the eligibility legs for a dine-in order
+/// (single-channel — ordering.dine_in entitlement ∧ branch DineIn flag ∧
+/// open, composed by Store's availability verdict, plus Catalog item
+/// DineIn applicability) and the customer QR path, which resolves the table
+/// through Store's ITableContextResolver and can only ADD to an already
+/// staff-opened session (the PRD §6 waiter-activation control). Every QR
+/// failure is the identical orders.not_found. WalkIn behaviour is pinned
+/// unchanged (the D-115/N-07 regression guard for the comment rewrite).
+/// Same harness shape as OrdersTableSessionTests.
+/// COMPILE-VERIFIED ONLY — first executed verdict is CI.
+/// </summary>
+public sealed class OrdersDineInPlacementTests : IDisposable
+{
+    private const string Token = "table-token-1";
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
+    private readonly OrdersDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero) };
+    private readonly Guid _actor = Guid.NewGuid();
+    private readonly FakeStoreGateway _stores = new();
+    private readonly FakeStorePublicLookup _lookup = new();
+    private readonly FakeCatalogOrderValidator _validator = new();
+    private readonly FakeStoreAvailability _availability = new();
+    private readonly FakeOrdersPermissionChecker _permissions = new(allowAll: true);
+    private readonly FakeOrdersTenantStatusChecker _tenantStatus = new();
+    private readonly FakeCatalogPublishedMenuReader _menuReader = new();
+    private readonly FakeBranchOrderingSettingsReader _settings = new();
+    private readonly FakeOrdersStaffMembershipChecker _membership = new();
+    private readonly FakeTableContextResolver _tableContexts = new();
+    private readonly Guid _tableId = Guid.NewGuid();
+
+    public OrdersDineInPlacementTests()
+    {
+        _connection.Open();
+        _db = new OrdersDbContext(_testDb.Builder<OrdersDbContext>(_connection).Options, _tenant);
+        _db.Database.EnsureCreated();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
+
+    private OrdersScenario Build() => OrdersSeed.Build(
+        _db, _tenant, _time, _actor, _stores, _lookup, _validator, _availability, _menuReader,
+        _permissions, _tenantStatus, _settings, _membership, _tableContexts);
+
+    private async Task<TableSessionDto> OpenAsync(OrdersScenario s)
+    {
+        var result = await s.Service.OpenTableSessionAsync(new OpenTableSessionRequest(
+            s.BranchId, _tableId, CustomerName: "Family", CustomerPhone: "03001234567"));
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        return result.Value!;
+    }
+
+    private static CreateSessionOrderRequest SessionOrder(OrdersScenario s, string key)
+        => new(
+            Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
+            IdempotencyKey: key);
+
+    private PublicDineInOrderRequest QrOrder(OrdersScenario s, string key, string token = Token,
+        decimal? expectedTotal = null)
+        => new(token,
+            Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
+            CustomerName: "Guest", CustomerPhone: "03007654321",
+            IdempotencyKey: key, ExpectedTotal: expectedTotal);
+
+    // -- Eligibility legs (staff session-add path surfaces the house code) --
+
+    [Fact]
+    public async Task DineInLegs_NotEntitledConfiguredOrOpen_FailChannelNotEligible()
+    {
+        var s = Build();
+        var session = await OpenAsync(s);
+        // The fake composes all legs into one verdict; turning it off models
+        // any of entitled/configured/open failing — Orders may act only on
+        // the AND, which is exactly the leg structure under test.
+        _availability.Eligible = false;
+        var add = await s.Service.AddSessionOrderAsync(session.Id, SessionOrder(s, "legs-1"));
+        Assert.False(add.IsSuccess);
+        Assert.Equal("orders.channel_not_eligible", add.Failure!.Code);
+        Assert.Equal(409, add.Failure.HttpStatus);
+        Assert.Contains(_availability.EligibilityCalls, c => c.Channel == BranchChannel.DineIn);
+    }
+
+    [Fact]
+    public async Task DineInLegs_ItemNotDineInApplicable_PassesThroughCatalogFailure()
+    {
+        var s = Build();
+        var session = await OpenAsync(s);
+        _validator.FailChannels.Add(CatalogChannel.DineIn);
+        var add = await s.Service.AddSessionOrderAsync(session.Id, SessionOrder(s, "legs-2"));
+        Assert.False(add.IsSuccess);
+        Assert.Equal("catalog.channel_not_offered", add.Failure!.Code);
+        Assert.Contains(_validator.Requests, r => r.Channel == CatalogChannel.DineIn);
+    }
+
+    // -- Customer QR path ----------------------------------------------------
+
+    [Fact]
+    public async Task QrOrder_JoinsTheStaffOpenedSession()
+    {
+        var s = Build();
+        var session = await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-1"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+
+        var detail = await s.Service.GetTableSessionAsync(session.Id);
+        Assert.True(detail.IsSuccess, detail.Failure?.Code);
+        var line = Assert.Single(detail.Value!.Bill.Orders);
+        var order = await s.Service.GetOrderAsync(line.OrderId);
+        Assert.True(order.IsSuccess, order.Failure?.Code);
+        Assert.Equal(OrderChannel.Website, order.Value!.Channel);
+        Assert.Equal(OrderType.DineIn, order.Value.OrderType);
+        Assert.Equal(session.Id, order.Value.TableSessionId);
+        Assert.Equal(_tableId, order.Value.TableId);
+    }
+
+    [Fact]
+    public async Task QrOrder_NoOpenSession_FailsOracleFree()
+    {
+        var s = Build();
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+        // Nobody opened a session: a customer can never open one (PRD §6).
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-2"));
+        Assert.False(placed.IsSuccess);
+        Assert.Equal("orders.not_found", placed.Failure!.Code);
+        Assert.Equal(404, placed.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task QrOrder_BadTokenUnknownTableAndBillRequestedSession_AreIdentical()
+    {
+        var s = Build();
+        var session = await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+
+        var badToken = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-3a", token: "nope"));
+        var unknownTable = await s.Service.PlacePublicDineInOrderAsync(
+            QrOrder(s, "qr-3b", token: "other-token"));
+        _tableContexts.AddTable("other-token", s.TenantId, s.StoreId, s.BranchId, Guid.NewGuid());
+        unknownTable = await s.Service.PlacePublicDineInOrderAsync(
+            QrOrder(s, "qr-3c", token: "other-token"));
+
+        var billed = await s.Service.RequestSessionBillAsync(session.Id);
+        Assert.True(billed.IsSuccess, billed.Failure?.Code);
+        var billRequested = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-3d"));
+
+        foreach (var failure in new[] { badToken, unknownTable, billRequested })
+        {
+            Assert.False(failure.IsSuccess);
+            Assert.Equal("orders.not_found", failure.Failure!.Code);
+            Assert.Equal(404, failure.Failure.HttpStatus);
+            Assert.Equal(badToken.Failure!.Message, failure.Failure.Message);
+        }
+    }
+
+    [Fact]
+    public async Task QrOrder_SessionFlipsToBillRequestedDuringPlacement_CollapsesToNotFoundAndCreatesNoOrder()
+    {
+        // D-121 review fix-up (L-1): the same race on the QR plane — the
+        // session is Open when the QR path pre-checks it, then a request-bill
+        // commits mid-placement (validator hook, as in the staff-plane pin).
+        // CreateOrderAsync's in-transaction revalidation answers
+        // orders.session_not_open, and the QR caller must collapse it to the
+        // identical orders.not_found like its other non-passthrough failures
+        // (the oracle discipline) — never surfacing the session code — and
+        // no order is created.
+        var s = Build();
+        var session = await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+        _validator.OnValidate = () =>
+        {
+            var row = _db.TableSessions.IgnoreQueryFilters().First(x => x.Id == session.Id);
+            row.Status = CoreKit.Orders.Contracts.TableSessionStatus.BillRequested;
+            _db.SaveChanges();
+            _db.ChangeTracker.Clear();
+        };
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-race-1"));
+        Assert.False(placed.IsSuccess);
+        Assert.Equal("orders.not_found", placed.Failure!.Code);
+        Assert.Equal(404, placed.Failure.HttpStatus);
+        Assert.Equal("The store or branch could not be found.", placed.Failure.Message);
+        var orders = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TableSessionId == session.Id).ToListAsync();
+        Assert.Empty(orders);
+    }
+
+    [Fact]
+    public async Task QrOrder_ExpectedTotalMismatch_PassesThroughPriceChanged()
+    {
+        var s = Build();
+        await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-4", expectedTotal: 1m));
+        Assert.False(placed.IsSuccess);
+        Assert.Equal("orders.price_changed", placed.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task DineInOrder_CompletesViaHandedOver()
+    {
+        var s = Build();
+        var session = await OpenAsync(s);
+        var add = await s.Service.AddSessionOrderAsync(session.Id, SessionOrder(s, "complete-1"));
+        Assert.True(add.IsSuccess, add.Failure?.Code);
+        var order = add.Value!;
+        Assert.Equal(FulfillmentStatus.AwaitingPickup, order.FulfillmentStatus);
+        order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Confirmed);
+        order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Preparing);
+        order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Ready);
+        var handed = await s.Service.AdvanceFulfillmentAsync(order.Id,
+            new AdvanceFulfillmentRequest(TargetStatus: FulfillmentStatus.HandedOver, ExpectedConcurrencyStamp: order.ConcurrencyStamp));
+        Assert.True(handed.IsSuccess, handed.Failure?.Code);
+        var completed = await OrdersSeed.TransitionAsync(s, handed.Value!, OrderStatus.Completed);
+        Assert.Equal(OrderStatus.Completed, completed.Status);
+    }
+
+    [Fact]
+    public async Task WalkInBehaviour_IsUnchangedByTheDineInAppend()
+    {
+        // Regression pin (D-115/N-07): WalkIn still maps to the Takeaway
+        // legs and the AwaitingPickup → HandedOver shape — the D-121
+        // BranchChannelFor rewrite must not have moved it.
+        var s = Build();
+        var order = await OrdersSeed.CreatePendingAsync(s, "walkin-1");
+        Assert.Equal(OrderType.Takeaway, order.OrderType);
+        var walkIn = await s.Service.CreateStaffOrderAsync(
+            OrdersSeed.StaffRequest(s, "walkin-2", orderType: OrderType.WalkIn));
+        Assert.True(walkIn.IsSuccess, walkIn.Failure?.Code);
+        Assert.Equal(FulfillmentStatus.AwaitingPickup, walkIn.Value!.FulfillmentStatus);
+        Assert.Contains(_availability.EligibilityCalls, c => c.Channel == BranchChannel.Takeaway);
+        Assert.DoesNotContain(_availability.EligibilityCalls, c => c.Channel == BranchChannel.DineIn);
+    }
+}

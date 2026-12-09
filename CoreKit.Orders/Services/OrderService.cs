@@ -24,8 +24,10 @@ namespace CoreKit.Orders.Services;
 ///   3. pricing ONLY through Catalog's ICatalogOrderValidator against the
 ///      published snapshot; display names snapshotted from the Guid-bearing
 ///      published-menu read (design §11 option (a));
-///   4. totals = validator total + DeliveryCharge 0 (no priced source exists;
-///      never client-supplied);
+///   4. totals composed in ONE place (D-118): Total = (validator subtotal −
+///      discount) + tax on the discounted base + the branch delivery fee
+///      (Delivery orders only), with fee/tax read through Store's
+///      IBranchOrderingSettingsReader and snapshotted — never client-supplied;
 ///   5. idempotency and numbering exactly per design §14.
 /// Cross-module data is consumed only through contracts — never another
 /// module's DbContext.
@@ -46,6 +48,7 @@ public sealed class OrderService : IOrderService, IOrderPublicService
     private readonly IStorePublicLookup _publicLookup;
     private readonly ICatalogOrderValidator _validator;
     private readonly ICatalogPublishedMenuReader _menuReader;
+    private readonly IBranchOrderingSettingsReader _orderingSettings;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -58,7 +61,8 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         IOrdersPermissionChecker permissions, IOrdersTenantStatusChecker tenantStatus,
         IStoreResolver stores, IBranchResolver branches,
         IStoreAvailability availability, IStorePublicLookup publicLookup,
-        ICatalogOrderValidator validator, ICatalogPublishedMenuReader menuReader)
+        ICatalogOrderValidator validator, ICatalogPublishedMenuReader menuReader,
+        IBranchOrderingSettingsReader orderingSettings)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -72,6 +76,7 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         _publicLookup = publicLookup ?? throw new ArgumentNullException(nameof(publicLookup));
         _validator = validator ?? throw new ArgumentNullException(nameof(validator));
         _menuReader = menuReader ?? throw new ArgumentNullException(nameof(menuReader));
+        _orderingSettings = orderingSettings ?? throw new ArgumentNullException(nameof(orderingSettings));
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -166,7 +171,12 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         IReadOnlyList<OrderLineRequest> Lines, string CustomerName, string? CustomerPhoneRaw,
         string IdempotencyKey, decimal? ExpectedTotal,
         string? DeliveryAddress, string? DeliveryInstructions, string? Notes,
-        Guid? ActorUserId, OrderActorKind ActorKind);
+        Guid? ActorUserId, OrderActorKind ActorKind,
+        // D-118: the staff-plane discount, threaded through the one creation
+        // path. The public path constructs this with None — structurally
+        // incapable of discounting.
+        OrderDiscountType DiscountType = OrderDiscountType.None,
+        decimal? DiscountValue = null, string? DiscountReason = null);
 
     public async Task<OrdersResult<OrderDetailDto>> CreateStaffOrderAsync(
         CreateStaffOrderRequest request, CancellationToken ct = default)
@@ -181,6 +191,14 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         if (request.Channel is not (OrderChannel.Staff or OrderChannel.WhatsApp))
             return Fail<OrderDetailDto>("orders.validation",
                 "Staff-plane creation accepts the Staff or WhatsApp channel only.", 400);
+        // D-118: a discount is an additional privilege on top of creation —
+        // applying one requires the orders.discount permission, fresh-checked
+        // like every write, before any placement work runs. A caller without
+        // it gets the standard orders.forbidden, discount or not attempted
+        // beyond this point.
+        if (request.DiscountType != OrderDiscountType.None
+            && await GuardAsync<OrderDetailDto>(OrdersPermissionNames.Discount, fresh: true, ct) is { } discountGuard)
+            return discountGuard;
         var store = await _stores.GetStoreByTenantAsync(tenantId, ct);
         if (store is null)
             return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
@@ -193,7 +211,8 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             request.Channel, request.OrderType, request.Lines, request.CustomerName,
             request.CustomerPhone, request.IdempotencyKey, ExpectedTotal: null,
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
-            ActorId, OrderActorKind.Staff), ct);
+            ActorId, OrderActorKind.Staff,
+            request.DiscountType, request.DiscountValue, request.DiscountReason), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
     }
@@ -273,6 +292,36 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             || input.Lines.Any(l => (l.Notes?.Trim().Length ?? 0) > 500))
             return Fail<Guid?>("orders.validation",
                 "An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).", 400);
+        // Discount shape (D-118): validated BEFORE any computation, on the
+        // reject-never-round posture — the value itself must be a clean
+        // ≤ 2dp number in range (percent: 0 < v ≤ 100; fixed: 0 < v, with
+        // the ≤ subtotal leg checked after pricing, when the subtotal
+        // exists). A discount without a reason (or with an over-long one)
+        // is a validation failure; stray discount fields riding on a
+        // None type are rejected rather than silently ignored. An
+        // undefined discount type (a crafted value outside the enum) is
+        // likewise rejected — otherwise it would compute a zero discount
+        // yet be stored with its unapplied value.
+        if (!Enum.IsDefined(input.DiscountType))
+            return Fail<Guid?>("orders.validation",
+                "A discount type must be a defined discount type.", 400);
+        if (input.DiscountType == OrderDiscountType.None)
+        {
+            if (input.DiscountValue is not null || !string.IsNullOrWhiteSpace(input.DiscountReason))
+                return Fail<Guid?>("orders.validation",
+                    "Discount value and reason require a discount type.", 400);
+        }
+        else
+        {
+            if (input.DiscountValue is not { } discountValue || discountValue <= 0m
+                || OrdersMoney.Validate(discountValue, "discount") is not null
+                || (input.DiscountType == OrderDiscountType.Percent && discountValue > 100m))
+                return Fail<Guid?>("orders.validation",
+                    "A discount requires a positive value with at most two decimal places (a percentage of at most 100).", 400);
+            if (string.IsNullOrWhiteSpace(input.DiscountReason) || input.DiscountReason.Trim().Length > 500)
+                return Fail<Guid?>("orders.validation",
+                    "A discount requires a reason of at most 500 characters.", 400);
+        }
         var fingerprint = Fingerprint(input, phone);
 
         // -- Idempotency pre-check (§14: same key + same details ⇒ existing) ---
@@ -327,10 +376,42 @@ public sealed class OrderService : IOrderService, IOrderPublicService
                     "The order could not be validated against the published menu.", 400);
         }
 
-        // DeliveryCharge: no priced source exists today (design §9) — the
-        // server sets 0; a client-supplied charge is never an input.
-        const decimal deliveryCharge = 0m;
-        var total = validation.Total + deliveryCharge;
+        // -- Ordering settings (D-118): the branch's delivery fee and the
+        // store's tax rate, read through Store's port — Orders never touches
+        // Store's DbContext. The branch was already resolved, so a null
+        // answer here is a composition failure: fail closed with the same
+        // placement-refusal code eligibility uses (on the public plane the
+        // caller collapses it to orders.not_found like every eligibility
+        // failure — no oracle difference).
+        var settings = await _orderingSettings.GetBranchOrderingSettingsAsync(
+            input.TenantId, input.BranchId, ct);
+        if (settings is null)
+            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+
+        // -- THE total computation (D-118): the one place order money is
+        // composed, in the PRD §8 invoice order — subtotal, discount, tax
+        // on the discounted base, delivery fee (Delivery orders only; the
+        // fee itself is NOT taxed). The two decimal.Round calls below are
+        // the only rounding points in the module (AwayFromZero); the inputs
+        // themselves were reject-never-round validated (D-100).
+        var subtotal = validation.Total;
+        var discountAmount = input.DiscountType switch
+        {
+            OrderDiscountType.Percent => decimal.Round(
+                subtotal * input.DiscountValue!.Value / 100m, 2, MidpointRounding.AwayFromZero),
+            OrderDiscountType.FixedAmount => input.DiscountValue!.Value,
+            _ => 0m
+        };
+        // A fixed discount may zero the goods, never make them negative
+        // (the percent leg is bounded by its ≤ 100 validation above).
+        if (discountAmount > subtotal)
+            return Fail<Guid?>("orders.validation",
+                "The discount may not exceed the order subtotal.", 400);
+        var taxableBase = subtotal - discountAmount;
+        var taxAmount = decimal.Round(
+            taxableBase * settings.TaxRatePercent / 100m, 2, MidpointRounding.AwayFromZero);
+        var deliveryCharge = input.OrderType == OrderType.Delivery ? settings.DeliveryFeeAmount : 0m;
+        var total = taxableBase + taxAmount + deliveryCharge;
         if (OrdersMoney.Validate(total, "total") is { } moneyError)
             return Fail<Guid?>("orders.validation", moneyError, 400);
 
@@ -363,8 +444,17 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             DeliveryAddress = input.OrderType == OrderType.Delivery ? input.DeliveryAddress?.Trim() : null,
             DeliveryInstructions = input.OrderType == OrderType.Delivery ? input.DeliveryInstructions?.Trim() : null,
             Notes = string.IsNullOrWhiteSpace(input.Notes) ? null : input.Notes.Trim(),
-            Subtotal = validation.Total,
+            Subtotal = subtotal,
             DeliveryCharge = deliveryCharge,
+            // Money snapshots (D-118): frozen at placement — a later fee or
+            // tax-rate change never rewrites this order.
+            DiscountType = input.DiscountType,
+            DiscountValue = input.DiscountValue ?? 0m,
+            DiscountAmount = discountAmount,
+            DiscountReason = input.DiscountType == OrderDiscountType.None
+                ? null : input.DiscountReason!.Trim(),
+            TaxRatePercent = settings.TaxRatePercent,
+            TaxAmount = taxAmount,
             Total = total,
             Currency = validation.Currency ?? "PKR",
             AmountPaid = 0m,
@@ -509,6 +599,11 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             input.CustomerName.Trim(), normalizedPhone,
             input.DeliveryAddress?.Trim() ?? "", input.DeliveryInstructions?.Trim() ?? "",
             input.Notes?.Trim() ?? "",
+            // D-118: the client-supplied discount is part of "the same
+            // details" — a replay that changes it is a key reuse, not a
+            // replay. Tax and fee are NOT fingerprinted: they are
+            // server-derived from settings, exactly like prices.
+            input.DiscountType, input.DiscountValue, input.DiscountReason?.Trim() ?? "",
             string.Join(";", lines));
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
@@ -645,7 +740,16 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             // not yet refunded stays VISIBLE here instead of vanishing from
             // every money figure; refunds handed back are reported too.
             await dead.SumAsync(x => (decimal?)(x.AmountPaid - x.AmountRefunded), ct) ?? 0m,
-            await q.SumAsync(x => (decimal?)x.AmountRefunded, ct) ?? 0m);
+            await q.SumAsync(x => (decimal?)x.AmountRefunded, ct) ?? 0m,
+            // D-118 (F1): the money breakouts over the SAME Completed set
+            // SalesTotal counts, as four more DB-side SumAsync aggregates
+            // (the N-22 pattern — never in-memory), so the report
+            // reconciles: SalesTotal == SubtotalTotal − DiscountAmountTotal
+            // + TaxAmountTotal + DeliveryChargeTotal.
+            SubtotalTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.Subtotal, ct) ?? 0m,
+            DiscountAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DiscountAmount, ct) ?? 0m,
+            TaxAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.TaxAmount, ct) ?? 0m,
+            DeliveryChargeTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DeliveryCharge, ct) ?? 0m);
         return OrdersResult<OrderSummaryReportDto>.Success(report);
     }
 
@@ -1028,7 +1132,10 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         o.Id, o.TenantId, o.StoreId, o.BranchId, o.OrderNumber, o.Channel, o.OrderType,
         o.OrderStatus, o.PaymentStatus, o.FulfillmentStatus,
         o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions, o.Notes,
-        o.Subtotal, o.DeliveryCharge, o.Total, o.Currency, o.AmountPaid, o.AmountRefunded,
+        o.Subtotal, o.DeliveryCharge,
+        o.DiscountType, o.DiscountValue, o.DiscountAmount, o.DiscountReason,
+        o.TaxRatePercent, o.TaxAmount,
+        o.Total, o.Currency, o.AmountPaid, o.AmountRefunded,
         o.CreatedByUserId, o.CreatedAtUtc, o.UpdatedAtUtc, o.ConcurrencyStamp,
         o.Items.Select(ProjectItem).ToArray(),
         o.History.OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id)

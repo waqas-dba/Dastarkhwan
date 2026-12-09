@@ -2,10 +2,10 @@
 
 **Status:** Readiness refreshed 2026-12-05 (Theme K, D-063); **gate package
 completed 2026-12-06 (D-079)** — **activation is owner-gated**. The
-classification (§2.3) now covers all **50 tables across six schemas** (Catalog's
-13 added — audit F-02), the five policy migrations (§6) are **written** and sit
+classification (§2.3) now covers all **56 tables across seven schemas** (Catalog's
+13 added — audit F-02; Orders' 6 added 2026-12-09, D-103), the six policy migrations (§6) are **written** and sit
 unapplied in the modules' migration streams, the app-role script (§4/§6) covers
-six schemas with least-privilege tightening (audit F-08), the E-8 plumbing
+seven schemas with least-privilege tightening (audit F-08), the E-8 plumbing
 (§2.2) and the background-service system-scope wraps (§5) are landed. All of it
 remains inert while `Access:Rls:Enabled` stays `false` in shipped
 configuration: the policy migrations have not been applied to any database,
@@ -19,8 +19,8 @@ this plan is executed and its verification suite (§7) is green.
 `342d17f` (2026-12-05), the review-remediation branch head at refresh time;
 Catalog classification and the policy migrations added against `b210c62`
 (2026-12-06, D-079).
-**Scope:** the six module schemas (`identity`, `tenant`, `access`, `subscription`,
-`store`, `catalog`) in the single PostgreSQL database `dastarkhwan_db`, the runtime/migration
+**Scope:** the seven module schemas (`identity`, `tenant`, `access`, `subscription`,
+`store`, `catalog`, `orders`) in the single PostgreSQL database `dastarkhwan_db`, the runtime/migration
 role split, and every background path that touches tenant tables.
 **Findings closed (readiness only):** DBA-1 (role script now exists, §4/§6),
 DBA-2 (E-8 resolved, §2.2), DBA-3 (classification + worker inventory refreshed,
@@ -80,13 +80,14 @@ All of this is in `CoreKit.Access/Rls/` today and needs no redesign:
 | `RlsConnectionInterceptor` | On open: invalidate + sync. On close: reset GUCs. |
 | `RlsTransactionInterceptor` | On transaction start: re-sync with the transaction attached (transaction-local GUCs, §2.2). On rollback, commit, or transaction failure: invalidate the connection's applied state, forcing a re-sync before the next command. |
 | `RlsCommandInterceptor` | Before every reader/non-query/scalar command: re-sync if `RlsContext.Current` changed since the connection was opened. |
-| Registration | `AddAccessRls` registers the `RlsContext` singleton (and its `IRlsSystemScope` mapping) and the interceptors **only when `Access:Rls:Enabled` is true** (default `false`). Since Theme K the section is explicit in the shipped `Dastarkhwan.Web/appsettings.json` as `"Access": { "Rls": { "Enabled": false } }` — visible, and off. `Dastarkhwan.Web/Composition/ServiceComposition.cs` attaches the interceptors to all six DbContexts (`.On<IdentityDbContext>().On<TenantDbContext>().On<AccessDbContext>().On<SubscriptionDbContext>().On<StoreDbContext>().On<CatalogDbContext>()`). |
+| Registration | `AddAccessRls` registers the `RlsContext` singleton (and its `IRlsSystemScope` mapping) and the interceptors **only when `Access:Rls:Enabled` is true** (default `false`). Since Theme K the section is explicit in the shipped `Dastarkhwan.Web/appsettings.json` as `"Access": { "Rls": { "Enabled": false } }` — visible, and off. `Dastarkhwan.Web/Composition/ServiceComposition.cs` attaches the interceptors to all seven DbContexts (`.On<IdentityDbContext>().On<TenantDbContext>().On<AccessDbContext>().On<SubscriptionDbContext>().On<StoreDbContext>().On<CatalogDbContext>().On<OrdersDbContext>()`). |
 
-What does **not** exist yet: any **applied** policy — the five
-`AddRowLevelSecurityPolicies` migrations (§6) are written (D-079) but have not
+What does **not** exist yet: any **applied** policy — the six
+`AddRowLevelSecurityPolicies` migrations (§6) are written (D-079; Orders'
+added D-103) but have not
 been run against any database — and any second database role in use (the role
-script exists — `docs/sql/create-app-role.sql`, extended to six schemas in
-D-079 — but has **not** been run; §4). `Access:Rls:Enabled` must stay `false`
+script exists — `docs/sql/create-app-role.sql`, extended to seven schemas —
+but has **not** been run; §4). `Access:Rls:Enabled` must stay `false`
 in shipped configuration until the owner activates the gate — with the flag
 on and no policies applied, nothing is enforced; with policies applied and
 the flag off, no GUCs are set and the fail-closed policies return no rows
@@ -148,7 +149,7 @@ the rollback and the next re-sync would run under the pre-rollback values.
 
 Derived from each module's DbContext model at `342d17f` (five schemas) and
 extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
-**every table in all six DbContexts is listed; none is missing.** Each table carries exactly one
+**every table in all seven DbContexts is listed; none is missing.** Each table carries exactly one
 **classification**:
 
 - **(a) Tenant-scoped direct** — the row itself carries the tenant key (a `TenantId`
@@ -164,9 +165,9 @@ extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
 - **(d) Excluded** — no policy in this gate, with the reason stated. Per D-033 the
   Identity schema is excluded.
 
-**Counts: (a) 21 · (b) 17 · (c) 6 · (d) 6 · total 50 tables.**
-(Policy-bearing: the 21 (a) + 17 (b) + `ACCESS_PlatformMembers` via template
-(d) = 39 tables; the five (c) catalog/reference tables and the six (d) tables
+**Counts: (a) 23 · (b) 21 · (c) 6 · (d) 6 · total 56 tables.**
+(Policy-bearing: the 23 (a) + 21 (b) + `ACCESS_PlatformMembers` via template
+(d) = 45 tables; the five (c) catalog/reference tables and the six (d) tables
 carry no policy.)
 
 **Schema `identity`** (`IdentityDbContext`) — no tenant column exists; a user is a

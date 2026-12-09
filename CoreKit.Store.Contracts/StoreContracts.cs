@@ -36,7 +36,11 @@ public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
     string? DescriptionShort, string? DescriptionFull, string? LogoUrl, string? CoverUrl,
     string? Phone, string? WhatsAppNumber, string? Email, string? WebsiteUrl,
     string DefaultCurrency, string DefaultLocale, bool IsPublic, StoreStatus Status,
-    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, StoreBusinessType? BusinessType);
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, StoreBusinessType? BusinessType,
+    // D-118 (F1): the store-wide sales-tax rate, appended at the end. One
+    // business = one tax registration/rate, so the rate lives on the store,
+    // never per branch. Changed only through the dedicated tax operation.
+    decimal TaxRatePercent = 0m);
 
 /// <summary>Creates the tenant's one store (D-048). Slug is optional: when omitted it is
 /// derived from the name; when supplied it is normalized the same way. The store starts
@@ -95,7 +99,13 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     string? Phone, string? WhatsAppNumber, string? Email, string? ResolvedPhone, string? ResolvedWhatsAppNumber,
     StoreBranchAddressDto Address, decimal? Latitude, decimal? Longitude, string Timezone,
     bool DineInEnabled, bool TakeawayEnabled, bool WhatsAppOrderingEnabled, bool DeliveryEnabled,
-    StoreBranchStatus Status, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    StoreBranchStatus Status, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    // D-118 (F1): the branch's delivery settings, appended at the end.
+    // DeliveryFeeAmount is the flat per-order delivery fee (delivery is
+    // dispatched per branch, so the fee is per branch); DeliveryRadiusKm is
+    // the F4 service-area radius (null = no restriction), carried here
+    // because the one delivery-settings operation writes both.
+    decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null);
 
 /// <summary>
 /// Creates a branch under the tenant's one store. Code is optional: when omitted it
@@ -140,6 +150,27 @@ public sealed record UpdateBranchLocationRequest(decimal? Latitude, decimal? Lon
 /// </summary>
 public sealed record UpdateBranchChannelsRequest(bool DineInEnabled, bool TakeawayEnabled,
     bool WhatsAppOrderingEnabled, bool DeliveryEnabled);
+
+/// <summary>
+/// The store's tax rate (D-118, F1): a percentage, 0–100 with at most two
+/// decimal places, carried by its OWN dedicated operation (STR-SEC-008) —
+/// never a field on the full-replace profile record. Orders read the rate
+/// through <see cref="IBranchOrderingSettingsReader"/> and snapshot it onto
+/// each order at placement; changing the rate never rewrites placed orders.
+/// Zero (the default) means "no tax configured — orders are charged none".
+/// </summary>
+public sealed record UpdateStoreTaxRequest(decimal TaxRatePercent);
+
+/// <summary>
+/// One branch's delivery settings (D-118, F1/F4): the flat per-order delivery
+/// fee and the delivery service-area radius, carried by their OWN dedicated
+/// operation (STR-SEC-008). DeliveryFeeAmount is a D-100 money value
+/// (≥ 0, at most two decimal places; zero = free delivery). DeliveryRadiusKm
+/// is the F4 service-area mechanism: null means no geo restriction (the
+/// branch delivers address-only); a set radius is validated at placement
+/// against the branch's location marker.
+/// </summary>
+public sealed record UpdateBranchDeliverySettingsRequest(decimal DeliveryFeeAmount, decimal? DeliveryRadiusKm);
 
 /// <summary>
 /// One ordering channel a branch can be configured for (ST-07). The four values are
@@ -615,6 +646,19 @@ public interface IStoreService
     Task<StoreResult<BranchHoursDto>> UpdateBranchHoursAsync(Guid branchId, UpdateBranchHoursRequest request, CancellationToken ct = default);
     Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursAsync(Guid branchId, UpdateBranchSpecialHoursRequest request, CancellationToken ct = default);
 
+    // Store tax (D-118, F1): the dedicated operation for the store-wide tax
+    // rate. Fresh store.manage guard; a no-change request succeeds without a
+    // save or an audit row (the standing dedicated-operation discipline).
+
+    Task<StoreResult<StoreDto>> UpdateStoreTaxAsync(UpdateStoreTaxRequest request, CancellationToken ct = default);
+
+    // Branch delivery settings (D-118, F1/F4): the dedicated operation for
+    // the branch's delivery fee + service-area radius. Fresh store.manage
+    // guard; a Closed branch is frozen; a no-change request succeeds without
+    // a save or an audit row.
+
+    Task<StoreResult<StoreBranchDto>> UpdateBranchDeliverySettingsAsync(Guid branchId, UpdateBranchDeliverySettingsRequest request, CancellationToken ct = default);
+
     // Branch channels (ST-07, STR-FR-017): the dedicated capability operation.
     // Every enable (false → true) requires the channel's entitlement through the
     // ST-02 gate, checked after the fresh-permission guard and before the
@@ -679,6 +723,30 @@ public interface IBranchResolver
     Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default);
     Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default);
     Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default);
+}
+
+/// <summary>
+/// The ordering settings of one branch, composed for order placement
+/// (D-118, F1): the branch's flat delivery fee and service-area radius, the
+/// PARENT STORE's tax rate (resolved inside the reader, so consumers see one
+/// flat shape and never reach for the store row themselves), and the
+/// branch's location marker (the F4 service-area validation origin). Values
+/// are the CURRENT settings at read time; the consumer (Orders) snapshots
+/// what it uses onto the order at placement.
+/// </summary>
+public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFeeAmount,
+    decimal TaxRatePercent, decimal? DeliveryRadiusKm, decimal? Latitude, decimal? Longitude);
+
+/// <summary>
+/// Server-side ordering-settings resolution for other modules (D-118), on
+/// the same terms as <see cref="IBranchResolver"/>: explicit tenant, trusted
+/// server callers only, a missing branch answers null. This is the ONLY way
+/// Orders reads the delivery fee / tax rate — it never touches Store's
+/// DbContext (module boundary, contracts only).
+/// </summary>
+public interface IBranchOrderingSettingsReader
+{
+    Task<BranchOrderingSettingsDto?> GetBranchOrderingSettingsAsync(Guid tenantId, Guid branchId, CancellationToken ct = default);
 }
 
 /// <summary>The permission names Store operations are authorized against. They are the

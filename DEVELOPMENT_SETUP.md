@@ -222,21 +222,25 @@ private static bool IsPlaceholderSigningKey(string key) {
 
 ### Issue: "RLS policies block queries"
 
-**Symptom:** Queries return empty results when using non-superuser role (`dastarkhwan_runtime`).
+**Symptom:** Queries return empty results when the application connects as the runtime role (`dastarkhwan_app`).
 
-**Root Cause:** Row Level Security (RLS) policies use `current_setting('app.user_id')` to filter rows. If `app.user_id` isn't set, the policy returns no rows (fail-closed).
+**Root Cause:** Row Level Security is **off by default** (`Access:Rls:Enabled` defaults to `false`) and is a go-live gate (decision D-033) — this symptom only appears after the gate has been activated: the policy migrations applied and the flag turned on. The policies are driven by four PostgreSQL session variables (GUCs) that the plumbing in `CoreKit.Access/Rls/` keeps in sync via `set_config(...)`: `app.current_user_id`, `app.current_tenant_id`, `app.is_platform_admin` and `app.is_system`. A session whose GUCs were never set sees and writes nothing — every policy is fail-closed by design:
 
 ```sql
--- Example RLS policy on Identity_Users
-CREATE POLICY user_isolation ON identity."Identity_Users"
-  USING (id = current_setting('app.user_id')::uuid);
--- If app.user_id not set → current_setting returns NULL → id = NULL → no rows
+-- The actual policy shape (tenant_isolation, e.g. on store."STO_Stores")
+CREATE POLICY tenant_isolation ON store."STO_Stores"
+  USING (current_setting('app.is_system', true) = 'true'
+    OR current_setting('app.is_platform_admin', true) = 'true'
+    OR "TenantId" = nullif(current_setting('app.current_tenant_id', true), '')::uuid);
+-- app.current_tenant_id never set → nullif(...) is NULL → no rows
 ```
 
-**Fix:** 
-- In development: The `IdentityRowLevelSecurityInterceptor` should call `set_config('app.user_id', ...)` before queries
-- In tests: Use the `TestUserContext` or set the config manually
-- For debugging: Run as `postgres` superuser (bypasses RLS) to verify data exists
+Two things that are **not** causes, despite older drafts of this guide: there is no `IdentityRowLevelSecurityInterceptor` and no `app.user_id` GUC — the real interceptors are `RlsConnectionInterceptor`, `RlsTransactionInterceptor` and `RlsCommandInterceptor`, registered by `AddAccessRls` **only when `Access:Rls:Enabled` is true**; and the `identity` schema carries **no policies at all** (excluded per D-033), so Identity tables never produce this symptom.
+
+**Fix:**
+- In development: leave `Access:Rls:Enabled` `false` (the shipped default) unless you are deliberately working on the RLS gate; with the flag off, no interceptors are registered, no GUC statements are issued, and policies — even if applied to a local database — are the only half of the gate present. The two halves (policies applied + flag on) are activated together or not at all; see `docs/database/RLS-IMPLEMENTATION-PLAN.md` §9.
+- If the flag is on: the empty result means the request never established a tenant/system scope — check that `RlsMiddleware` (`UseRls()`, after authentication and tenant resolution) ran for the request, and that background/anonymous paths run inside `IRlsSystemScope.EnterSystem()`.
+- For debugging: connect as the migration/owner role to verify the data exists (the runtime role `dastarkhwan_app` has `NOBYPASSRLS` by design — see `docs/database/sql/create-app-role.sql` — so it can never "just bypass" the policies).
 
 ### Issue: "Port 5432 already in use"
 

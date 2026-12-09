@@ -1,3 +1,4 @@
+using CoreKit.Access.Contracts;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
 using CoreKit.Catalog.Persistence;
@@ -25,17 +26,33 @@ namespace CoreKit.Catalog.Services;
 public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator, ICatalogPublishedMenuReader
 {
     private readonly CatalogDbContext _db;
-    private readonly IStorePublicLookup? _lookup;
-    private readonly ISubscriptionEntitlementReader? _entitlements;
-    private readonly IBranchResolver? _branches;
+    private readonly IStorePublicLookup _lookup;
+    private readonly ISubscriptionEntitlementReader _entitlements;
+    private readonly IBranchResolver _branches;
+    private readonly IRlsSystemScope? _rls;
 
-    public CatalogResolver(CatalogDbContext db, IStorePublicLookup? lookup = null,
-        ISubscriptionEntitlementReader? entitlements = null, IBranchResolver? branches = null)
+    // The cross-module ports are REQUIRED (N-26): as optional parameters an
+    // unwired composition compiled, started, and then answered every public
+    // menu read with the generic null and every order validation with a
+    // generic failure — fail-closed but fail-silent. Required parameters make
+    // the DI container refuse to construct the resolver at all when a port is
+    // unregistered, so a broken composition fails fast at boot/resolution
+    // instead of masquerading as "no such store". The RLS scope stays
+    // optional by design: it is registered only when Access:Rls:Enabled is
+    // true (the IRlsSystemScope contract's documented pattern), and null
+    // makes the system-scope wrap a no-op while RLS is off.
+    public CatalogResolver(CatalogDbContext db, IStorePublicLookup lookup,
+        ISubscriptionEntitlementReader entitlements, IBranchResolver branches,
+        IRlsSystemScope? rls = null)
     {
         _db = db;
+        ArgumentNullException.ThrowIfNull(lookup);
+        ArgumentNullException.ThrowIfNull(entitlements);
+        ArgumentNullException.ThrowIfNull(branches);
         _lookup = lookup;
         _entitlements = entitlements;
         _branches = branches;
+        _rls = rls;
     }
 
     // ---------------------------------------------------------------------------
@@ -44,6 +61,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
 
     public async Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CancellationToken ct = default)
     {
+        // Anonymous path (N-11): no tenant context exists, so the read runs
+        // inside an explicit RLS system scope — the same wrap the background
+        // workers use — or, with RLS disabled (scope unregistered), unchanged.
+        using var _ = _rls?.EnterSystem();
         var store = await ResolveVisibleStoreAsync(slug, ct);
         if (store is null) return null;
         var published = await LoadPublishedAsync(store, branch: null, ct);
@@ -55,7 +76,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     public async Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(
         string? slug, string? branchCode, CancellationToken ct = default)
     {
-        if (_lookup is null) return null;
+        // Anonymous path (N-11): explicit RLS system scope, as GetPublicMenuAsync.
+        using var _ = _rls?.EnterSystem();
         var store = await ResolveVisibleStoreAsync(slug, ct);
         if (store is null) return null;
         var branch = await _lookup.GetPublicBranchIdentityAsync(slug, branchCode, ct);
@@ -72,7 +94,6 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// unconfigured key fails closed (decision 11).</summary>
     private async Task<StorePublicIdentity?> ResolveVisibleStoreAsync(string? slug, CancellationToken ct)
     {
-        if (_lookup is null || _entitlements is null) return null;
         var store = await _lookup.GetPublicStoreAsync(slug, ct);
         if (store is null) return null;
         var entitlement = await _entitlements.GetEntitlementAsync(
@@ -250,22 +271,34 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     // Order validation (CAT-11)
     // ---------------------------------------------------------------------------
 
+    /// <summary>Order-size caps for the validator path (D-115, N-17): without
+    /// them a request could carry an int.MaxValue quantity and the line-total
+    /// multiplication (unit price × quantity, summed over lines) overflowed
+    /// decimal into a 500 instead of a validation failure. The caps are
+    /// generous for a restaurant order (100 lines, 1,000 units per line —
+    /// the codebase's existing bounded-read convention is likewise 100) yet
+    /// keep the worst-case total (100 × 1,000 × the D-100 money maximum)
+    /// far inside decimal range. Orders enforces the same caps at its own
+    /// boundary (per-module copy, the house pattern).</summary>
+    public const int MaxOrderLines = 100;
+    public const int MaxLineQuantity = 1000;
+
     public async Task<CatalogOrderValidationResult> ValidateAsync(
         CatalogOrderValidationRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         if (request.Lines is null || request.Lines.Count == 0)
             return CatalogOrderValidationResult.Invalid("catalog.empty_order");
+        if (request.Lines.Count > MaxOrderLines)
+            return CatalogOrderValidationResult.Invalid("catalog.too_many_lines");
 
         // Branch ownership: a named branch must BE a branch of this tenant and
-        // store, proven through Store's resolver — a fabricated id, another
-        // store's branch, or an unwired resolver all fail closed. Without this
-        // check a caller could price an order through any branch's overrides
-        // by naming its id.
+        // store, proven through Store's resolver — a fabricated id or another
+        // store's branch fails closed. Without this check a caller could price
+        // an order through any branch's overrides by naming its id.
         if (request.BranchId is { } namedBranch)
         {
-            var branch = _branches is null ? null
-                : await _branches.GetBranchAsync(request.TenantId, namedBranch, ct);
+            var branch = await _branches.GetBranchAsync(request.TenantId, namedBranch, ct);
             if (branch is null || branch.StoreId != request.StoreId)
                 return CatalogOrderValidationResult.Invalid("catalog.branch_not_found");
         }
@@ -322,7 +355,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         string? currency = null;
         foreach (var line in request.Lines)
         {
-            if (line is null || line.Quantity < 1)
+            if (line is null || line.Quantity < 1 || line.Quantity > MaxLineQuantity)
                 return CatalogOrderValidationResult.Invalid("catalog.invalid_quantity");
             if (!itemsById.TryGetValue(line.MenuItemId, out var item))
                 return CatalogOrderValidationResult.Invalid("catalog.item_not_found");

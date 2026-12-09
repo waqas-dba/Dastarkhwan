@@ -38,7 +38,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
 
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
-    private CatalogResolver Resolver() => new(_db, _lookup, _entitlements);
+    private CatalogResolver Resolver() => new(_db, _lookup, _entitlements, _stores);
 
     private async Task<CatalogScenario> BuildAsync(bool entitled = true, bool publish = true)
     {

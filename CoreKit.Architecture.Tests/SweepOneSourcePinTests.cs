@@ -42,13 +42,13 @@ public sealed class SweepOneSourcePinTests
 
         // The users group requires an authenticated caller at the endpoint layer…
         Assert.Contains("users.RequireAuthorization()", source, StringComparison.Ordinal);
-        // …and every one of the six endpoints checks its own operation through
-        // the host authorizer: read ×2 (list, get), create ×1, update ×2
-        // (update, MFA reset — the operation ResetMfaAsync itself checks),
-        // delete ×1.
+        // …and every one of the seven endpoints checks its own operation through
+        // the host authorizer: read ×2 (list, get), create ×1, update ×3
+        // (update, MFA reset, enrollment-token issuance — the operations the
+        // services themselves check), delete ×1.
         Assert.Equal(2, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.ReadUsers)"));
         Assert.Equal(1, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.CreateUsers)"));
-        Assert.Equal(2, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.UpdateUsers)"));
+        Assert.Equal(3, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.UpdateUsers)"));
         Assert.Equal(1, Count(source, "RequireIdentityAdminOperation(IdentityAdminOperation.DeleteUsers)"));
         // The gate resolves the authorizer port, never a concrete host type.
         Assert.Contains("GetRequiredService<IIdentityAdminAuthorizer>()", source, StringComparison.Ordinal);

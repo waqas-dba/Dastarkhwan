@@ -21,7 +21,10 @@ public sealed class PlatformEnrollmentTokenTests : IDisposable
 {
     private const string StaffEmail = "staff@example.com";
     private const string StaffPassword = "StaffPass123!";
-    private const string TestJwtKey = "test-jwt-signing-key-for-totp-tests-0123456789";
+    // Runtime-constructed, never a committed literal — the DedicatedKey pattern
+    // in PlatformTotpSecurityTests: a high-entropy key literal in source trips
+    // the secret scanner even though this is a throwaway test-only key.
+    private static readonly string TestJwtKey = Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray());
 
     private static readonly Assembly IdentityAssembly = typeof(User).Assembly;
     private static readonly Type PlatformAuthType = IdentityAssembly.GetType("CoreKit.Identity.Services.PlatformAuthService")!;

@@ -639,3 +639,48 @@ public interface ICatalogOrderValidator
 {
     Task<CatalogOrderValidationResult> ValidateAsync(CatalogOrderValidationRequest request, CancellationToken ct = default);
 }
+
+/// <summary>One variant on the trusted-plane published-menu read: its Guid (so an
+/// order line can reference it and an order can snapshot WHICH variant was sold),
+/// and its display names. Price is deliberately NOT carried here — prices come
+/// only from <see cref="ICatalogOrderValidator"/>, the single pricing authority.</summary>
+public sealed record CatalogPublishedVariantReadDto(Guid VariantId, string Name, string? NameUrdu);
+
+/// <summary>One modifier on the trusted-plane published-menu read: its Guid,
+/// display names and the snapshot's additive price delta — carried so an order
+/// can snapshot the delta AS SOLD; it is read from the same frozen snapshot the
+/// validator prices from, never from draft rows or client input.</summary>
+public sealed record CatalogPublishedModifierReadDto(Guid ModifierId, string Name, string? NameUrdu, decimal PriceDelta);
+
+/// <summary>
+/// One item on the trusted-plane published-menu read (design §11 option (a)):
+/// the placement's Guid, its display names, and its sellable configuration's
+/// Guids + names — exactly what the Order module needs to snapshot names onto
+/// order lines after the validator has priced them. Read from the published
+/// snapshot only, never from draft rows.
+/// </summary>
+public sealed record CatalogPublishedMenuItemReadDto(Guid MenuItemId, string Name, string? NameUrdu,
+    IReadOnlyList<CatalogPublishedVariantReadDto> Variants,
+    IReadOnlyList<CatalogPublishedModifierReadDto> Modifiers);
+
+/// <summary>The trusted-plane published menu for one store (and branch, when
+/// named): every item of the store's primary published menu, flattened across
+/// sections, with the menu's currency.</summary>
+public sealed record CatalogPublishedMenuReadDto(IReadOnlyList<CatalogPublishedMenuItemReadDto> Items, string? Currency);
+
+/// <summary>
+/// The trusted-plane Guid-bearing published-menu read (design §11 option (a),
+/// approved at Orders implementation): the public menu DTOs stay Guid-free
+/// (ST-09 no-oracle discipline), but a trusted server-side consumer — the Order
+/// module — needs the snapshot's Guids and names to build validator requests
+/// and to snapshot display names onto order lines. Callers are trusted server
+/// code naming tenant/store explicitly (the validator's own posture); a store
+/// with no usable published snapshot, or a menu not assigned to the named
+/// branch, answers null. This surface must never be projected into an
+/// anonymous response.
+/// </summary>
+public interface ICatalogPublishedMenuReader
+{
+    Task<CatalogPublishedMenuReadDto?> GetPublishedMenuAsync(Guid tenantId, Guid storeId, Guid? branchId,
+        CancellationToken ct = default);
+}

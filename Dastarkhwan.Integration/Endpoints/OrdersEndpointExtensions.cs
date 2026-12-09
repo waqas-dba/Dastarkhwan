@@ -53,6 +53,35 @@ public static class OrdersEndpointExtensions
         group.MapPost("/notifications/{notificationId:guid}/read", async (Guid notificationId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.MarkOrderNotificationReadAsync(notificationId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view").RequireRateLimiting("tenant.write");
+        // Dine-in table sessions (D-121, F5): staff-opened only (the PRD §6
+        // waiter-activation control) — open and session-order adds are
+        // orders.create writes; bill/close/cancel are orders.update writes;
+        // reads are orders.view. The service re-checks every permission
+        // in-layer (fresh on writes). The literal /table-sessions routes
+        // are mapped before /{orderId:guid} for readability (the segment
+        // cannot collide with the :guid constraint anyway).
+        group.MapPost("/table-sessions", async (OpenTableSessionRequest request, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.OpenTableSessionAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.create").RequireRateLimiting("tenant.write");
+        group.MapGet("/table-sessions", async (Guid branchId, TableSessionStatus? status, int? page, int? pageSize,
+                ITableSessionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTableSessionsAsync(branchId, status, page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/table-sessions/{sessionId:guid}", async (Guid sessionId, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.GetTableSessionAsync(sessionId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapPost("/table-sessions/{sessionId:guid}/orders", async (Guid sessionId, CreateSessionOrderRequest request, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.AddSessionOrderAsync(sessionId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.create").RequireRateLimiting("tenant.write");
+        group.MapPost("/table-sessions/{sessionId:guid}/request-bill", async (Guid sessionId, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.RequestSessionBillAsync(sessionId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        group.MapPost("/table-sessions/{sessionId:guid}/close", async (Guid sessionId, CloseTableSessionRequest request, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.CloseTableSessionAsync(sessionId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        group.MapPost("/table-sessions/{sessionId:guid}/cancel", async (Guid sessionId, CancelTableSessionRequest request, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.CancelTableSessionAsync(sessionId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         group.MapGet("/{orderId:guid}", async (Guid orderId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderAsync(orderId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
@@ -235,6 +264,41 @@ public static class OrdersEndpointExtensions
             var publicProfile = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
             if (publicProfile is null) return NotFoundPublicOrder();
             return Results.Ok(receipt.Value! with { StoreName = publicProfile.Name });
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        // D-121 (F5): the customer dine-in add — POST /qr/table/orders. The
+        // QR token travels in the BODY (like /qr/table/validate), the body
+        // is read BY HAND under the placement route's 16 KB cap (order
+        // lines), and a malformed/oversized body IS the one identical
+        // orders.not_found — on this plane a bad token, an unknown table
+        // and a table with no open session are indistinguishable BY DESIGN
+        // (the service collapses every failure the same way). The /qr
+        // prefix automatically lands the route in the stricter 20/min/IP
+        // partition of the shared store.public policy
+        // (StoreEndpointExtensions.AddStorePublicRateLimiting). Anonymous,
+        // no-store, and the handler is handed only IOrderPublicService.
+        app.MapPost("/qr/table/orders", async (HttpContext http, IOrderPublicService service, CancellationToken ct) =>
+        {
+            NoStore(http);
+            if (http.Request.ContentLength is > MaxPublicOrderRequestBytes) return NotFoundPublicOrder();
+            PublicDineInOrderRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicOrderRequestBytes) return NotFoundPublicOrder();
+                }
+                request = JsonSerializer.Deserialize<PublicDineInOrderRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return NotFoundPublicOrder();
+            }
+            if (request is null) return NotFoundPublicOrder();
+            return ToHttp(await service.PlacePublicDineInOrderAsync(request, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         return app;
     }

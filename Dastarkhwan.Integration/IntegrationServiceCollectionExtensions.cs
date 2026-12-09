@@ -137,6 +137,8 @@ public static class IntegrationServiceCollectionExtensions
             new OrdersPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<IOrdersTenantStatusChecker>(sp =>
             new OrdersTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
+        services.TryAddScoped<IOrdersStaffMembershipChecker>(sp =>
+            new OrdersStaffMembershipCheckerBridge(sp.GetRequiredService<ITenantMembershipReader>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
@@ -265,6 +267,24 @@ public static class IntegrationServiceCollectionExtensions
 
         public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
             => _inner.HasPlatformPermissionAsync(permission, ct);
+    }
+
+    // Tenant is the authority for membership; this adapter only gives the
+    // Orders module its own port for rider assignment (D-120, F4), mirroring
+    // TenantScopeMembershipProvider exactly: the FRESH (cache-bypassing)
+    // read decides, a non-member answers false, and any failure to answer
+    // fails closed to false — a rider is never assigned on an unverified
+    // membership.
+    private sealed class OrdersStaffMembershipCheckerBridge : IOrdersStaffMembershipChecker
+    {
+        private readonly ITenantMembershipReader _reader;
+        public OrdersStaffMembershipCheckerBridge(ITenantMembershipReader reader) => _reader = reader;
+
+        public async Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+        {
+            try { return await _reader.FindFreshAsync(tenantId, userId, ct) is not null; }
+            catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        }
     }
 
     // Same bridge shape as StorePermissionCheckerBridge: Access's IPermissionChecker

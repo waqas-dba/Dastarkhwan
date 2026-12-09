@@ -37,6 +37,7 @@ public static class CatalogServiceCollectionExtensions
         services.AddScoped<CatalogResolver>();
         services.AddScoped<ICatalogPublicMenu>(sp => sp.GetRequiredService<CatalogResolver>());
         services.AddScoped<ICatalogOrderValidator>(sp => sp.GetRequiredService<CatalogResolver>());
+        services.AddScoped<ICatalogPublishedMenuReader>(sp => sp.GetRequiredService<CatalogResolver>());
         return services;
     }
 }

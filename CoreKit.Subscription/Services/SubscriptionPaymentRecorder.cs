@@ -73,66 +73,74 @@ internal sealed class SubscriptionPaymentRecorder
     {
         if (request.Amount <= 0m)
             return Fail<ManualPaymentDto>("subscription.validation", "A positive amount is required.");
-        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
-        if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
-        var outstanding = invoice.Total - invoice.Paid;
-        if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
-            return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
-        if (request.Amount != outstanding)
-            return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; record the exact outstanding amount.");
-        // A payment the tenant already submitted must be verified or rejected first —
-        // recording cash must never silently bypass the review queue.
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
-            return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review; verify or reject it before recording cash.", 409);
-        var note = string.IsNullOrWhiteSpace(request.Note) ? null
-            : request.Note.Trim()[..Math.Min(request.Note.Trim().Length, 1000)];
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        var planName = await _db.Subscriptions.IgnoreQueryFilters().Where(x => x.Id == invoice.SubscriptionId)
-            .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
-        var payment = new ManualPayment
+        // R-25: the transaction must run inside the execution strategy — a bare
+        // BeginTransactionAsync outside it throws under a retrying strategy
+        // (EnableRetryOnFailure) and can never be replayed as one unit of work.
+        // Same wrap as ExecuteWithAdvisoryLockAsync in SubscriptionService.
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
         {
-            Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id,
-            // Deterministic per invoice: the (TenantId, IdempotencyKey) unique index turns
-            // an accidental second recording for the same invoice into a conflict, never
-            // a duplicate payment.
-            IdempotencyKey = $"platform-cash-{invoice.Id:N}",
-            Amount = request.Amount, Currency = invoice.Currency, Method = PaymentMethod.Cash.ToString(),
-            // The system receipt reference for cash: it embeds the unique invoice number,
-            // so the reference-uniqueness rule (SUB-04/D-027(c)) can never collide with a
-            // payment for another invoice.
-            Reference = $"CASH-{invoice.Number}",
-            PaidAtUtc = UtcNow, Remarks = note,
-            Status = ManualPaymentStatus.Approved, Source = PaymentSource.PlatformRecorded,
-            SubmittedAtUtc = UtcNow, SubmittedBy = ActorId,
-            VerifiedAtUtc = UtcNow, VerifiedBy = ActorId
-        };
-        _db.Payments.Add(payment);
-        var failure = await settleApprovedPayment(payment, invoice, ct);
-        if (failure is not null) return failure;
-        AddAudit(tenantId, "payment.recorded", "payment", payment.Id, note);
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-            await transaction.CommitAsync(ct);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            await transaction.RollbackAsync(ct);
-            _db.ChangeTracker.Clear();
-            return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before recording again.", 409);
-        }
-        catch (DbUpdateException ex) when (SubscriptionService.IsUniqueViolation(ex))
-        {
-            await transaction.RollbackAsync(ct);
-            _db.ChangeTracker.Clear();
-            return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was recorded concurrently for this invoice.", 409);
-        }
-        return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment) with
-        {
-            TenantId = tenantId, InvoiceNumber = invoice.Number, PlanName = planName
+            await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
+            if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
+            var outstanding = invoice.Total - invoice.Paid;
+            if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
+                return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
+            if (request.Amount != outstanding)
+                return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; record the exact outstanding amount.");
+            // A payment the tenant already submitted must be verified or rejected first —
+            // recording cash must never silently bypass the review queue.
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
+                return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review; verify or reject it before recording cash.", 409);
+            var note = string.IsNullOrWhiteSpace(request.Note) ? null
+                : request.Note.Trim()[..Math.Min(request.Note.Trim().Length, 1000)];
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            var planName = await _db.Subscriptions.IgnoreQueryFilters().Where(x => x.Id == invoice.SubscriptionId)
+                .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
+            var payment = new ManualPayment
+            {
+                Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id,
+                // Deterministic per invoice: the (TenantId, IdempotencyKey) unique index turns
+                // an accidental second recording for the same invoice into a conflict, never
+                // a duplicate payment.
+                IdempotencyKey = $"platform-cash-{invoice.Id:N}",
+                Amount = request.Amount, Currency = invoice.Currency, Method = PaymentMethod.Cash.ToString(),
+                // The system receipt reference for cash: it embeds the unique invoice number,
+                // so the reference-uniqueness rule (SUB-04/D-027(c)) can never collide with a
+                // payment for another invoice.
+                Reference = $"CASH-{invoice.Number}",
+                PaidAtUtc = UtcNow, Remarks = note,
+                Status = ManualPaymentStatus.Approved, Source = PaymentSource.PlatformRecorded,
+                SubmittedAtUtc = UtcNow, SubmittedBy = ActorId,
+                VerifiedAtUtc = UtcNow, VerifiedBy = ActorId
+            };
+            _db.Payments.Add(payment);
+            var failure = await settleApprovedPayment(payment, invoice, ct);
+            if (failure is not null) return failure;
+            AddAudit(tenantId, "payment.recorded", "payment", payment.Id, note);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await transaction.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before recording again.", 409);
+            }
+            catch (DbUpdateException ex) when (SubscriptionService.IsUniqueViolation(ex))
+            {
+                await transaction.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was recorded concurrently for this invoice.", 409);
+            }
+            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment) with
+            {
+                TenantId = tenantId, InvoiceNumber = invoice.Number, PlanName = planName
+            });
         });
     }
 }

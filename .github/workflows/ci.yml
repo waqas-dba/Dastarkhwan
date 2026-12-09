@@ -4,10 +4,16 @@
 # repository at .github/workflows/ci.yml must be byte-identical to it.
 #
 # Guard floors: every suite's test-count floor below EQUALS the count that
-# suite actually executed in the last fully-green CI verdict (run #221:
-# Identity 216, Access 262, Tenant 317, Subscription 103, Store 275,
-# Catalog 103, PostgresSecurity 31, Architecture 153, Integration 40,
-# Web HTTP 10 - total 1,510). A floor set below the executed count lets a
+# suite actually executed in its last fully-green verdict (CI run #221 for
+# Identity 216, Access 262, Tenant 317, Subscription 103 and
+# PostgresSecurity 31 - unchanged). Floors for the suites that grew under
+# D-118..D-121 were re-based on 2026-12-09 to their executed-verified
+# counts on master dd93386 (local executed run): Store 303, Catalog 124,
+# Orders 155, Architecture 168, Integration 40, Web HTTP 28 - floor total
+# across all suites 1,747. D-115 (N-01) adds the Orders suite, which CI
+# had never run at all: test-orders floor is now 155, the Orders count
+# actually executed on master dd93386 (it was 71, the [Fact] count at
+# D-115). A floor set below the executed count lets a
 # suite silently lose tests and still pass. Whenever a suite grows, raise
 # its floor to the new executed count from the latest fully-green run, in
 # the same change.
@@ -72,6 +78,7 @@ jobs:
       subscription: ${{ steps.detect.outputs.subscription }}
       store: ${{ steps.detect.outputs.store }}
       catalog: ${{ steps.detect.outputs.catalog }}
+      orders: ${{ steps.detect.outputs.orders }}
       postgres_security: ${{ steps.detect.outputs.postgres_security }}
       architecture: ${{ steps.detect.outputs.architecture }}
       integration: ${{ steps.detect.outputs.integration }}
@@ -101,7 +108,7 @@ jobs:
           fi
 
           if [ -z "$RANGE" ]; then
-            for k in full identity access tenant subscription store catalog postgres_security architecture integration webhttp docker; do out "$k" "true"; done
+            for k in full identity access tenant subscription store catalog orders postgres_security architecture integration webhttp docker; do out "$k" "true"; done
             exit 0
           fi
 
@@ -118,6 +125,7 @@ jobs:
           out subscription    "$(has '^CoreKit\.Subscription/|^CoreKit\.Subscription\.Tests/')"
           out store           "$(has '^CoreKit\.Store/|^CoreKit\.Store\.Tests/')"
           out catalog         "$(has '^CoreKit\.Catalog/|^CoreKit\.Catalog\.Tests/')"
+          out orders          "$(has '^CoreKit\.Orders/|^CoreKit\.Orders\.Tests/')"
           out postgres_security "$(has '^CoreKit\.PostgresSecurity\.Tests/|/Persistence/Migrations/|^docs/database/sql/')"
           out architecture    "$(has '^CoreKit\.|^Dastarkhwan\.')"
           out integration     "$(has '^Dastarkhwan\.Integration\.Tests/')"
@@ -305,8 +313,8 @@ jobs:
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
-      - name: Guard Store test count (floor 275)
-        run: bash .github/scripts/check-test-count.sh TestResults/store.trx 275
+      - name: Guard Store test count (floor 303)
+        run: bash .github/scripts/check-test-count.sh TestResults/store.trx 303
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v4
@@ -340,12 +348,47 @@ jobs:
         env:
           COREKIT_REQUIRE_POSTGRES: "1"
           ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
-      - name: Guard Catalog test count (floor 103)
-        run: bash .github/scripts/check-test-count.sh TestResults/catalog.trx 103
+      - name: Guard Catalog test count (floor 124)
+        run: bash .github/scripts/check-test-count.sh TestResults/catalog.trx 124
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v4
         with: { name: coverage-catalog, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
+
+  test-orders:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.orders == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: dastarkhwan
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dastarkhwan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dastarkhwan -d dastarkhwan_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet restore Dastarkhwan.slnx
+      - run: dotnet build Dastarkhwan.slnx --no-restore
+      - name: Run Orders tests
+        run: dotnet test CoreKit.Orders.Tests/CoreKit.Orders.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=orders.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
+        env:
+          COREKIT_REQUIRE_POSTGRES: "1"
+          ConnectionStrings__Default: Host=localhost;Port=5432;Database=${{ env.POSTGRES_DB }};Username=${{ env.POSTGRES_USER }};Password=${{ env.POSTGRES_PASSWORD }}
+      - name: Guard Orders test count (floor 155)
+        run: bash .github/scripts/check-test-count.sh TestResults/orders.trx 155
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: coverage-orders, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-postgres-security:
     needs: changes
@@ -397,8 +440,8 @@ jobs:
       - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Architecture tests
         run: dotnet test CoreKit.Architecture.Tests/CoreKit.Architecture.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=architecture.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
-      - name: Guard Architecture test count (floor 153)
-        run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 153
+      - name: Guard Architecture test count (floor 168)
+        run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 168
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v4
@@ -444,8 +487,8 @@ jobs:
       - run: dotnet build Dastarkhwan.slnx --no-restore
       - name: Run Web HTTP tests
         run: dotnet test Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj --no-build --verbosity normal --logger "trx;LogFileName=webhttp.trx" --results-directory TestResults --collect:"XPlat Code Coverage"
-      - name: Guard Web HTTP test count (floor 10)
-        run: bash .github/scripts/check-test-count.sh TestResults/webhttp.trx 10
+      - name: Guard Web HTTP test count (floor 28)
+        run: bash .github/scripts/check-test-count.sh TestResults/webhttp.trx 28
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v4

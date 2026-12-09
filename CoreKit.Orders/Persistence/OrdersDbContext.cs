@@ -1,0 +1,140 @@
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Domain;
+using CoreKit.Tenant.Abstractions;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Orders.Persistence;
+
+/// <summary>Orders owns every table in this context and persists it in the orders schema.</summary>
+public sealed class OrdersDbContext : DbContext
+{
+    public const string Schema = "orders";
+    public const string MigrationsHistoryTable = "__OrdersMigrationsHistory";
+
+    private readonly ICurrentTenant? _currentTenant;
+
+    // The tenant is optional so design-time tooling and tests that never resolve a tenant keep
+    // constructing the context exactly as before; a missing tenant makes the tenant query
+    // filter below match nothing (fail closed), never everything.
+    public OrdersDbContext(DbContextOptions<OrdersDbContext> options, ICurrentTenant? currentTenant = null)
+        : base(options)
+    {
+        _currentTenant = currentTenant;
+    }
+
+    /// <summary>
+    /// Read by the tenant query filter on every query, so it follows the tenant of the moment.
+    /// Null when no tenant is resolved: tenant-scoped queries then return no rows (fail closed),
+    /// the same contract as the Catalog, Store and Subscription contexts (D-030). Deliberate
+    /// cross-tenant work (the public plane) opts out per query with IgnoreQueryFilters() and
+    /// always names its tenant explicitly. Public because the context is sealed and EF binds
+    /// the filter to this property.
+    /// </summary>
+    public Guid? CurrentTenantId => _currentTenant?.Id;
+
+    public DbSet<Order> Orders => Set<Order>();
+    public DbSet<OrderItem> OrderItems => Set<OrderItem>();
+    public DbSet<OrderItemModifier> OrderItemModifiers => Set<OrderItemModifier>();
+    public DbSet<OrderStatusHistory> OrderStatusHistory => Set<OrderStatusHistory>();
+    public DbSet<OrderPayment> OrderPayments => Set<OrderPayment>();
+    public DbSet<OrderCounter> OrderCounters => Set<OrderCounter>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.HasDefaultSchema(Schema);
+        b.Entity<Order>(e =>
+        {
+            // Classification (a) tenant-direct (design §9): the fail-closed filter.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("ORD_Orders"); e.HasKey(x => x.Id);
+            e.Property(x => x.OrderNumber).HasMaxLength(40).IsRequired();
+            // Enum storage follows the house pattern (string conversion). The
+            // length is 24, not the usual 16: "PendingConfirmation" is 17
+            // characters and a varchar(16) column would reject it at insert.
+            e.Property(x => x.Channel).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.OrderType).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.OrderStatus).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.PaymentStatus).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.FulfillmentStatus).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.CustomerName).HasMaxLength(160).IsRequired();
+            e.Property(x => x.CustomerPhone).HasMaxLength(20).IsRequired();
+            e.Property(x => x.DeliveryAddress).HasMaxLength(1000);
+            e.Property(x => x.DeliveryInstructions).HasMaxLength(1000);
+            e.Property(x => x.Notes).HasMaxLength(1000);
+            // Money (D-100): numeric(18,2); validity is enforced by the module
+            // money validator (reject, never round) — no range check constraint
+            // on a decimal column (the Catalog/Store provider lesson).
+            e.Property(x => x.Subtotal).HasPrecision(18, 2);
+            e.Property(x => x.DeliveryCharge).HasPrecision(18, 2);
+            e.Property(x => x.Total).HasPrecision(18, 2);
+            e.Property(x => x.AmountPaid).HasPrecision(18, 2);
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
+            e.Property(x => x.IdempotencyFingerprint).HasMaxLength(200).IsRequired();
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // Idempotency (§14): one order per (tenant, key); the service's
+            // pre-insert lookup is the friendly path, this is the arbitrator.
+            e.HasIndex(x => new { x.TenantId, x.IdempotencyKey }).IsUnique();
+            e.HasIndex(x => new { x.TenantId, x.OrderNumber }).IsUnique();
+            e.HasIndex(x => new { x.TenantId, x.BranchId, x.CreatedAtUtc });
+            e.HasIndex(x => new { x.TenantId, x.OrderStatus, x.CreatedAtUtc });
+            e.HasMany(x => x.Items).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
+            e.HasMany(x => x.History).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
+            e.HasMany(x => x.Payments).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<OrderItem>(e =>
+        {
+            // No tenant filter: children are reached through the tenant-filtered
+            // parent (the grandchild discipline; RLS template (c), design §9).
+            e.ToTable("ORD_OrderItems"); e.HasKey(x => x.Id);
+            e.Property(x => x.ProductName).HasMaxLength(160).IsRequired();
+            e.Property(x => x.ProductNameUrdu).HasMaxLength(160);
+            e.Property(x => x.VariantName).HasMaxLength(120);
+            e.Property(x => x.UnitPrice).HasPrecision(18, 2);
+            e.Property(x => x.LineTotal).HasPrecision(18, 2);
+            e.Property(x => x.Notes).HasMaxLength(500);
+            e.HasIndex(x => x.OrderId);
+            e.HasMany(x => x.Modifiers).WithOne(x => x.OrderItem).HasForeignKey(x => x.OrderItemId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<OrderItemModifier>(e =>
+        {
+            // No tenant filter — child via parent (template (c), two hops).
+            e.ToTable("ORD_OrderItemModifiers"); e.HasKey(x => x.Id);
+            e.Property(x => x.ModifierName).HasMaxLength(120).IsRequired();
+            e.Property(x => x.PriceDelta).HasPrecision(18, 2);
+            e.HasIndex(x => x.OrderItemId);
+        });
+        b.Entity<OrderStatusHistory>(e =>
+        {
+            // No tenant filter — child via parent (template (c)).
+            e.ToTable("ORD_OrderStatusHistory"); e.HasKey(x => x.Id);
+            e.Property(x => x.FromStatus).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.ToStatus).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.ActorKind).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Reason).HasMaxLength(500);
+            e.HasIndex(x => x.OrderId);
+        });
+        b.Entity<OrderPayment>(e =>
+        {
+            // No tenant filter — child via parent (template (c)).
+            e.ToTable("ORD_OrderPayments"); e.HasKey(x => x.Id);
+            e.Property(x => x.Method).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Amount).HasPrecision(18, 2);
+            e.Property(x => x.Reference).HasMaxLength(120);
+            e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
+            // Payment idempotency (§14): one payment per (order, key).
+            e.HasIndex(x => new { x.OrderId, x.IdempotencyKey }).IsUnique();
+            e.HasIndex(x => x.OrderId);
+        });
+        b.Entity<OrderCounter>(e =>
+        {
+            // Classification (a) tenant-direct (design §9). No query filter: the
+            // counter is reached only inside the creation transaction with an
+            // explicit tenant (the public plane has no ambient tenant), and its
+            // PK is the tenant+branch+date triple itself.
+            e.ToTable("ORD_OrderCounters");
+            e.HasKey(x => new { x.TenantId, x.BranchId, x.BusinessDate });
+        });
+    }
+}

@@ -108,7 +108,12 @@ public sealed record CreateStaffOrderRequest(Guid BranchId, OrderChannel Channel
     // and a non-blank DiscountReason are required, and the caller must hold
     // the orders.discount permission (fresh-checked in the service).
     OrderDiscountType DiscountType = OrderDiscountType.None, decimal? DiscountValue = null,
-    string? DiscountReason = null);
+    string? DiscountReason = null,
+    // D-120 (F4): the customer's delivery location, appended optional —
+    // both-or-neither, range-checked like Store's branch-marker rules.
+    // Consulted at placement only when the branch configures a delivery
+    // radius; snapshotted onto the order with the computed distance.
+    decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null);
 
 /// <summary>
 /// Places an order on the public plane (design §10): the anonymous Website
@@ -120,7 +125,14 @@ public sealed record CreateStaffOrderRequest(Guid BranchId, OrderChannel Channel
 public sealed record PublicOrderRequest(IReadOnlyList<OrderLineRequest> Lines,
     string CustomerName, string CustomerPhone, OrderType OrderType, string IdempotencyKey,
     decimal? ExpectedTotal = null, string? DeliveryAddress = null,
-    string? DeliveryInstructions = null, string? Notes = null);
+    string? DeliveryInstructions = null, string? Notes = null,
+    // D-120 (F4): the customer's delivery location — same appended optional
+    // pair as the staff request. A public out-of-area refusal answers
+    // orders.delivery_out_of_area and does NOT collapse to
+    // orders.not_found: it is not an existence signal (the customer
+    // addressed the branch themselves), so it passes through like
+    // orders.price_changed.
+    decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null);
 
 /// <summary>What a public placement returns: the speakable order number and its
 /// status — nothing else (no internal ids, no tenant/store detail).</summary>
@@ -173,14 +185,26 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     decimal Total, string Currency,
     decimal AmountPaid, decimal AmountRefunded, Guid? CreatedByUserId, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     Guid ConcurrencyStamp, IReadOnlyList<OrderItemDto> Items,
-    IReadOnlyList<OrderStatusHistoryDto> History, IReadOnlyList<OrderPaymentDto> Payments);
+    IReadOnlyList<OrderStatusHistoryDto> History, IReadOnlyList<OrderPaymentDto> Payments,
+    // D-120 (F4): the delivery completion facts, appended at the end. The
+    // rider assignment (user, when, and which staff member assigned them —
+    // null rider = unassigned) and the placement geo snapshots (the
+    // customer's coordinates as supplied and the branch→customer distance
+    // computed at placement, the audit evidence for the area decision).
+    Guid? AssignedRiderUserId = null, DateTime? AssignedRiderAtUtc = null,
+    Guid? AssignedRiderByUserId = null,
+    decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null,
+    decimal? DeliveryDistanceKm = null);
 
 /// <summary>The list projection: header fields only — items are never loaded for a list.</summary>
 public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
     OrderChannel Channel, OrderType OrderType, OrderStatus Status,
     PaymentStatus PaymentStatus, FulfillmentStatus FulfillmentStatus,
     string CustomerName, decimal Total, string Currency, decimal AmountPaid,
-    DateTime CreatedAtUtc);
+    DateTime CreatedAtUtc,
+    // D-120 (F4): the assigned rider, appended — a list reader can show
+    // which deliveries are still unassigned without opening every order.
+    Guid? AssignedRiderUserId = null);
 
 /// <summary>List filters (design §10): status, channel, type, date range and a
 /// search over order number / customer phone. Paging is bounded by the service.</summary>
@@ -317,6 +341,22 @@ public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, G
     DateTime CreatedAtUtc, bool IsRead, DateTime? ReadAtUtc);
 
 // ---------------------------------------------------------------------------
+// Delivery completion (D-120, F4 — PRD §2.6)
+// ---------------------------------------------------------------------------
+
+/// <summary>
+/// Assigns (or, with a null <see cref="RiderUserId"/>, unassigns) the rider
+/// for a Delivery order. The rider must be a member of the order's tenant —
+/// validated through <see cref="IOrdersStaffMembershipChecker"/>; membership
+/// only, NOT a role check (there is no Rider role template, and any tenant
+/// member — owner, manager, waiter — may ride). Assignment is re-assignable
+/// while the order is non-terminal and is deliberately NOT a dispatch gate:
+/// fulfillment may advance without a rider (the owner often delivers
+/// personally); PRD §2.6 requires the assignment capability, not a gate.
+/// </summary>
+public sealed record AssignOrderRiderRequest(Guid? RiderUserId);
+
+// ---------------------------------------------------------------------------
 // Transitions and payments
 // ---------------------------------------------------------------------------
 
@@ -391,7 +431,8 @@ public sealed class OrdersResult<T>
 /// orders.concurrency_conflict, orders.idempotency_conflict,
 /// orders.price_changed, orders.channel_not_eligible, orders.invalid_amount,
 /// orders.payment_already_collected, orders.forbidden, orders.tenant_suspended,
-/// orders.validation) plus pass-through of the catalog.* validator codes.
+/// orders.delivery_out_of_area, orders.rider_not_member, orders.validation)
+/// plus pass-through of the catalog.* validator codes.
 /// </summary>
 public interface IOrderService
 {
@@ -454,6 +495,13 @@ public interface IOrderService
     /// idempotent — re-marking changes nothing. A foreign tenant's
     /// notification is orders.not_found.</summary>
     Task<OrdersResult<OrderNotificationDto>> MarkOrderNotificationReadAsync(Guid notificationId, CancellationToken ct = default);
+
+    /// <summary>Assigns or unassigns the rider on a Delivery order
+    /// (orders.update, fresh; D-120/F4). A rider who is not a member of the
+    /// order's tenant answers orders.rider_not_member; a non-Delivery order
+    /// answers orders.validation; a terminal order (or one already
+    /// Delivered) answers orders.invalid_transition.</summary>
+    Task<OrdersResult<OrderDetailDto>> AssignRiderAsync(Guid orderId, AssignOrderRiderRequest request, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -544,4 +592,20 @@ public interface IOrdersPermissionChecker
 public interface IOrdersTenantStatusChecker
 {
     Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Answers whether a user is a member of a tenant's staff, for rider
+/// assignment (D-120, F4). Membership truth is Tenant's
+/// <c>ITenantMembershipReader.FindFreshAsync</c>, consumed through the
+/// Integration bridge exactly like every other cross-module membership read
+/// (TenantScopeMembershipProvider is the precedent) — Orders never touches
+/// Tenant's data directly. Fail-closed by contract: unknown tenant, unknown
+/// user, cross-tenant user and an unanswerable check all mean false.
+/// Membership only — deliberately NOT a role check (see
+/// <see cref="AssignOrderRiderRequest"/>).
+/// </summary>
+public interface IOrdersStaffMembershipChecker
+{
+    Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default);
 }

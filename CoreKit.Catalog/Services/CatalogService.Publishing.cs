@@ -33,6 +33,7 @@ public sealed partial class CatalogService
         // A product placed in several sections reports each of its problems
         // once per placement; the merchant reads distinct problems.
         var problems = composed.Problems.Distinct(StringComparer.Ordinal).ToArray();
+        var publishWarnings = composed.Warnings.Distinct(StringComparer.Ordinal).ToArray();
         if (problems.Length > 0)
             return Fail<CatalogMenuDto>("catalog.publish_validation_failed",
                 "The menu cannot be published: " + string.Join("; ", problems.Take(5))
@@ -87,7 +88,10 @@ public sealed partial class CatalogService
         }
         _logger?.LogInformation("Catalog menu {MenuId} published as version {PublishedVersion} in store {StoreId}.",
             menu.Id, snapshot.PublishedVersion, scope.Store.StoreId);
-        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
+        if (publishWarnings.Length > 0)
+            _logger?.LogWarning("Catalog menu {MenuId} published with {WarningCount} zero-price warning(s): {Warnings}",
+                menu.Id, publishWarnings.Length, string.Join("; ", publishWarnings));
+        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct), publishWarnings);
     }
 
     /// <summary>
@@ -99,12 +103,17 @@ public sealed partial class CatalogService
     /// at least one active modifier and be satisfiable (its minimum cannot
     /// exceed its active choices). Inactive products, inactive sections and
     /// inactive variants/groups/modifiers are EXCLUDED from the snapshot —
-    /// exclusion is composition, not a problem.
+    /// exclusion is composition, not a problem. Separately, zero-priced
+    /// price legs are collected as WARNINGS (N-19): they never block the
+    /// publish, they are surfaced on the result so a price-not-entered is
+    /// distinguishable from a deliberately free item only by the operator
+    /// confirming it.
     /// </summary>
-    private async Task<(CatalogPublishedContent? Content, IReadOnlyList<string> Problems)> ComposeForPublishAsync(
+    private async Task<(CatalogPublishedContent? Content, IReadOnlyList<string> Problems, IReadOnlyList<string> Warnings)> ComposeForPublishAsync(
         Scope scope, CatalogMenu menu, CancellationToken ct)
     {
         var problems = new List<string>();
+        var warnings = new List<string>();
         var sections = await _db.MenuSections.AsNoTracking().Where(x => x.MenuId == menu.Id)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
         var items = await _db.MenuItems.AsNoTracking().Where(x => x.MenuId == menu.Id)
@@ -152,6 +161,17 @@ public sealed partial class CatalogService
                 || productVariants.Count > 0;
             if (!hasPrice)
                 problems.Add($"'{product.Name}' has no price — set a product, menu-item or variant price before publishing.");
+
+            // Zero-price WARNING (N-19): a zero-priced variant counts as a price
+            // leg above, so an item can publish orderable at 0.00 — sometimes
+            // genuinely free, sometimes a price not yet entered. The gate does
+            // NOT block on it; it warns, so the operator confirms which case it
+            // is. The same applies to an explicitly zero store-level price when
+            // the item has no variants to price it.
+            foreach (var variant in productVariants.Where(v => v.Price == 0m))
+                warnings.Add($"'{product.Name}' variant '{variant.Name}' is priced at 0 — it will be orderable for free. Confirm the price was entered.");
+            if (productVariants.Count == 0 && (item.Price ?? product.BasePrice) == 0m)
+                warnings.Add($"'{product.Name}' is priced at 0 — it will be orderable for free. Confirm the price was entered.");
 
             var frozenGroups = new List<CatalogPublishedModifierGroup>();
             foreach (var group in productGroups)
@@ -212,6 +232,6 @@ public sealed partial class CatalogService
 
         var content = new CatalogPublishedContent(
             menu.Version, frozenSections, unsectioned, branchIds);
-        return (content, problems);
+        return (content, problems, warnings);
     }
 }

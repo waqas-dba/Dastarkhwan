@@ -1,0 +1,851 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using CoreKit.Catalog.Contracts;
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Domain;
+using CoreKit.Orders.Persistence;
+using CoreKit.Store.Contracts;
+using CoreKit.Tenant.Abstractions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Orders.Services;
+
+/// <summary>
+/// The Orders service (design §10): one implementation behind the tenant plane
+/// (IOrderService) and the public plane (IOrderPublicService). Composition rules
+/// enforced here, in order, for every placement:
+///   1. tenant/store/branch resolved server-side (trusted context on the staff
+///      plane; Store's public lookup on the public plane — identical failures,
+///      no oracle);
+///   2. branch channel eligibility composed through Store (entitled ∧
+///      configured ∧ open) — order ACCEPTANCE is Orders' own enforcement;
+///   3. pricing ONLY through Catalog's ICatalogOrderValidator against the
+///      published snapshot; display names snapshotted from the Guid-bearing
+///      published-menu read (design §11 option (a));
+///   4. totals = validator total + DeliveryCharge 0 (no priced source exists;
+///      never client-supplied);
+///   5. idempotency and numbering exactly per design §14.
+/// Cross-module data is consumed only through contracts — never another
+/// module's DbContext.
+/// </summary>
+public sealed class OrderService : IOrderService, IOrderPublicService
+{
+    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+
+    private readonly OrdersDbContext _db;
+    private readonly ICurrentTenant _tenant;
+    private readonly IHttpContextAccessor _http;
+    private readonly TimeProvider _time;
+    private readonly IOrdersPermissionChecker? _permissions;
+    private readonly IOrdersTenantStatusChecker? _tenantStatus;
+    private readonly IStoreResolver? _stores;
+    private readonly IBranchResolver? _branches;
+    private readonly IStoreAvailability? _availability;
+    private readonly IStorePublicLookup? _publicLookup;
+    private readonly ICatalogOrderValidator? _validator;
+    private readonly ICatalogPublishedMenuReader? _menuReader;
+
+    public OrderService(OrdersDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
+        IOrdersPermissionChecker? permissions = null, IOrdersTenantStatusChecker? tenantStatus = null,
+        IStoreResolver? stores = null, IBranchResolver? branches = null,
+        IStoreAvailability? availability = null, IStorePublicLookup? publicLookup = null,
+        ICatalogOrderValidator? validator = null, ICatalogPublishedMenuReader? menuReader = null)
+    {
+        _db = db; _tenant = tenant; _http = http; _time = time; _permissions = permissions;
+        _tenantStatus = tenantStatus; _stores = stores; _branches = branches;
+        _availability = availability; _publicLookup = publicLookup;
+        _validator = validator; _menuReader = menuReader;
+    }
+
+    private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
+
+    private Guid? ActorId
+    {
+        get
+        {
+            var value = _http.HttpContext?.User.FindFirst("sub")?.Value
+                ?? _http.HttpContext?.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            return Guid.TryParse(value, out var id) ? id : null;
+        }
+    }
+
+    private Guid? CurrentTenantId => _tenant.IsResolved ? _tenant.Id : null;
+
+    private static OrdersResult<T> Fail<T>(string code, string message, int status = 400)
+        => OrdersResult<T>.Fail(code, message, status);
+
+    // ---------------------------------------------------------------------------
+    // Service-layer authorization (D-030 fail-closed, mirroring Catalog): the
+    // endpoints already require these permissions; the service re-checks them.
+    // System-call scopes proceed; no actor / no checker / no permission = 403.
+    // Writes use the fresh (cache-bypassing) check.
+    // ---------------------------------------------------------------------------
+
+    private const string ForbiddenCode = "orders.forbidden";
+    private const string ForbiddenMessage = "The current user does not have permission to perform this order operation.";
+    private const string TenantSuspendedCode = "orders.tenant_suspended";
+    private const string TenantSuspendedMessage = "The tenant is not active; order operations are unavailable.";
+    private const string NotFoundCode = "orders.not_found";
+    private const string NotFoundMessage = "The order was not found.";
+
+    private static bool IsSystemCall => OrdersSystemCall.IsActive;
+
+    private async Task<OrdersResult<T>?> GuardAsync<T>(string permission, bool fresh, CancellationToken ct)
+    {
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        var allowed = fresh
+            ? await _permissions.HasFreshPermissionAsync(permission, ct)
+            : await _permissions.HasPermissionAsync(permission, ct);
+        return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    /// <summary>Kitchen moves (start-preparing / mark-ready) accept kitchen.update
+    /// OR orders.update (design §10); both checks are fresh on this write path.</summary>
+    private async Task<OrdersResult<T>?> GuardKitchenWriteAsync<T>(CancellationToken ct)
+    {
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        if (await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.KitchenUpdate, ct)) return null;
+        if (await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.Update, ct)) return null;
+        return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    private async Task<bool> GuardListAsync(string permission, CancellationToken ct)
+    {
+        if (IsSystemCall) return true;
+        if (ActorId is null || _permissions is null) return false;
+        return await _permissions.HasPermissionAsync(permission, ct);
+    }
+
+    private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
+    {
+        if (_tenantStatus is null) return IsSystemCall;
+        try { return await _tenantStatus.IsActiveAsync(tenantId, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+    }
+
+    private async Task<OrdersResult<T>?> GuardTenantActiveAsync<T>(Guid tenantId, CancellationToken ct)
+        => await IsTenantActiveAsync(tenantId, ct)
+            ? null
+            : Fail<T>(TenantSuspendedCode, TenantSuspendedMessage, 403);
+
+    // Only a PostgreSQL unique violation (SQLSTATE 23505) proves a lost insert
+    // race; any other database failure surfaces instead (the D-036 discipline).
+    internal static bool IsUniqueViolation(DbUpdateException exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is Npgsql.PostgresException { SqlState: "23505" })
+                return true;
+        return false;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Creation (shared by the staff and public planes)
+    // ---------------------------------------------------------------------------
+
+    private sealed record CreationInput(
+        Guid TenantId, Guid StoreId, Guid BranchId, string BranchCode,
+        OrderChannel Channel, OrderType OrderType,
+        IReadOnlyList<OrderLineRequest> Lines, string CustomerName, string? CustomerPhoneRaw,
+        string IdempotencyKey, decimal? ExpectedTotal,
+        string? DeliveryAddress, string? DeliveryInstructions, string? Notes,
+        Guid? ActorUserId, OrderActorKind ActorKind);
+
+    public async Task<OrdersResult<OrderDetailDto>> CreateStaffOrderAsync(
+        CreateStaffOrderRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (await GuardAsync<OrderDetailDto>(OrdersPermissionNames.Create, fresh: true, ct) is { } guard)
+            return guard;
+        if (CurrentTenantId is not { } tenantId)
+            return Fail<OrderDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
+        if (await GuardTenantActiveAsync<OrderDetailDto>(tenantId, ct) is { } suspended)
+            return suspended;
+        if (request.Channel is not (OrderChannel.Staff or OrderChannel.WhatsApp))
+            return Fail<OrderDetailDto>("orders.validation",
+                "Staff-plane creation accepts the Staff or WhatsApp channel only.", 400);
+        if (_stores is null || _branches is null)
+            return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
+        var store = await _stores.GetStoreByTenantAsync(tenantId, ct);
+        if (store is null)
+            return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
+        var branch = await _branches.GetBranchAsync(tenantId, request.BranchId, ct);
+        if (branch is null || branch.StoreId != store.StoreId)
+            return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
+
+        var created = await CreateOrderAsync(new CreationInput(
+            tenantId, store.StoreId, branch.BranchId, branch.Code,
+            request.Channel, request.OrderType, request.Lines, request.CustomerName,
+            request.CustomerPhone, request.IdempotencyKey, ExpectedTotal: null,
+            request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
+            ActorId, OrderActorKind.Staff), ct);
+        if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
+        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
+    }
+
+    public async Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAsync(
+        string? slug, string? branchCode, PublicOrderRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        // Identical failure for every non-servable state (ST-09 discipline): a
+        // hidden/unknown store, an unknown branch and an ineligible branch are
+        // indistinguishable from the outside.
+        if (_publicLookup is null)
+            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
+        if (store is null)
+            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        var branch = await _publicLookup.GetPublicBranchIdentityAsync(slug, branchCode, ct);
+        if (branch is null)
+            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+
+        var created = await CreateOrderAsync(new CreationInput(
+            store.TenantId, store.StoreId, branch.BranchId, branch.Code,
+            OrderChannel.Website, request.OrderType, request.Lines, request.CustomerName,
+            request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
+            request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
+            ActorUserId: null, OrderActorKind.Customer), ct);
+        if (!created.IsSuccess)
+        {
+            // Channel-ineligibility on the public plane collapses into the same
+            // generic not-found, so the surface stays no existence oracle.
+            if (created.Failure!.Code == "orders.channel_not_eligible")
+                return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+            return Fail<PublicOrderPlacementDto>(created.Failure.Code, created.Failure.Message, created.Failure.HttpStatus);
+        }
+        var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .FirstAsync(x => x.Id == created.Value!.Value, ct);
+        return OrdersResult<PublicOrderPlacementDto>.Success(
+            new PublicOrderPlacementDto(order.OrderNumber, order.OrderStatus));
+    }
+
+    /// <summary>
+    /// The one creation path. Returns the new (or idempotently replayed) order's
+    /// id on success. Steps: request validation → idempotency pre-check →
+    /// eligibility → validator pricing → expected-total check → numbered insert
+    /// inside one transaction (advisory-locked counter) → unique-race re-read.
+    /// </summary>
+    private async Task<OrdersResult<Guid?>> CreateOrderAsync(CreationInput input, CancellationToken ct)
+    {
+        // -- Request validation -------------------------------------------------
+        if (input.Lines is null || input.Lines.Count == 0)
+            return Fail<Guid?>("orders.validation", "An order needs at least one line.", 400);
+        if (string.IsNullOrWhiteSpace(input.CustomerName) || input.CustomerName.Trim().Length > 160)
+            return Fail<Guid?>("orders.validation", "A customer name is required.", 400);
+        var phone = OrdersPhone.Normalize(input.CustomerPhoneRaw);
+        if (phone is null)
+            return Fail<Guid?>("orders.validation", "A valid Pakistani mobile number is required.", 400);
+        if (string.IsNullOrWhiteSpace(input.IdempotencyKey) || input.IdempotencyKey.Length > 120)
+            return Fail<Guid?>("orders.validation", "An idempotency key of at most 120 characters is required.", 400);
+        if (input.OrderType == OrderType.Delivery && string.IsNullOrWhiteSpace(input.DeliveryAddress))
+            return Fail<Guid?>("orders.validation", "A delivery address is required for a delivery order.", 400);
+        // Length guards (ORD-17 F-6): reject inputs that exceed the column
+        // maxima in OrdersDbContext instead of letting the insert fail at the
+        // database (DeliveryAddress/DeliveryInstructions/Notes 1000, line
+        // Notes 500). Lengths are measured on the trimmed value that is stored.
+        if ((input.DeliveryAddress?.Trim().Length ?? 0) > 1000
+            || (input.DeliveryInstructions?.Trim().Length ?? 0) > 1000
+            || (input.Notes?.Trim().Length ?? 0) > 1000
+            || input.Lines.Any(l => (l.Notes?.Trim().Length ?? 0) > 500))
+            return Fail<Guid?>("orders.validation",
+                "An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).", 400);
+        if (_validator is null || _availability is null)
+            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders right now.", 409);
+
+        var fingerprint = Fingerprint(input, phone);
+
+        // -- Idempotency pre-check (§14: same key + same details ⇒ existing) ---
+        var existing = await FindByIdempotencyKeyAsync(input.TenantId, input.IdempotencyKey, ct);
+        if (existing is not null)
+            return existing.IdempotencyFingerprint == fingerprint
+                ? OrdersResult<Guid?>.Success(existing.Id)
+                : Fail<Guid?>("orders.idempotency_conflict",
+                    "Idempotency key was already used with different order details.", 409);
+
+        // -- Eligibility (Store legs: entitled ∧ configured ∧ open) ------------
+        var branchChannel = BranchChannelFor(input.Channel, input.OrderType);
+        var eligibility = await _availability.GetBranchChannelEligibilityAsync(
+            input.TenantId, input.BranchId, branchChannel, UtcNow, ct);
+        if (eligibility is null || !eligibility.IsEligible)
+            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+
+        // -- Pricing: the validator is the ONLY price source --------------------
+        var validation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
+            input.TenantId, input.StoreId, input.BranchId, CatalogChannelFor(branchChannel),
+            input.Lines.Select(l => new CatalogOrderLineRequest(
+                l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
+        if (!validation.IsValid)
+            return Fail<Guid?>(validation.FailureCode ?? "catalog.not_found",
+                "The order could not be validated against the published menu.", 400);
+
+        // DeliveryCharge: no priced source exists today (design §9) — the
+        // server sets 0; a client-supplied charge is never an input.
+        const decimal deliveryCharge = 0m;
+        var total = validation.Total + deliveryCharge;
+        if (OrdersMoney.Validate(total, "total") is { } moneyError)
+            return Fail<Guid?>("orders.validation", moneyError, 400);
+
+        // -- Price-change guard (public placement, spec §7.1) -------------------
+        if (input.ExpectedTotal is { } expected && expected != total)
+            return Fail<Guid?>("orders.price_changed",
+                $"The menu prices have changed; the current total is {total:0.00}.", 409);
+
+        // -- Name snapshots from the Guid-bearing published read (§11 (a)) -----
+        var menu = _menuReader is null ? null
+            : await _menuReader.GetPublishedMenuAsync(input.TenantId, input.StoreId, input.BranchId, ct);
+        if (menu is null)
+            return Fail<Guid?>("catalog.menu_not_published",
+                "The order could not be validated against the published menu.", 400);
+        var menuById = menu.Items.ToDictionary(i => i.MenuItemId);
+
+        var now = UtcNow;
+        var order = new Order
+        {
+            Id = Guid.NewGuid(),
+            TenantId = input.TenantId,
+            StoreId = input.StoreId,
+            BranchId = input.BranchId,
+            Channel = input.Channel,
+            OrderType = input.OrderType,
+            OrderStatus = OrderStatus.PendingConfirmation,
+            PaymentStatus = PaymentStatus.Unpaid,
+            FulfillmentStatus = OrderStatusTransitions.InitialFulfillmentFor(input.OrderType),
+            CustomerName = input.CustomerName.Trim(),
+            CustomerPhone = phone,
+            DeliveryAddress = input.OrderType == OrderType.Delivery ? input.DeliveryAddress?.Trim() : null,
+            DeliveryInstructions = input.OrderType == OrderType.Delivery ? input.DeliveryInstructions?.Trim() : null,
+            Notes = string.IsNullOrWhiteSpace(input.Notes) ? null : input.Notes.Trim(),
+            Subtotal = validation.Total,
+            DeliveryCharge = deliveryCharge,
+            Total = total,
+            Currency = validation.Currency ?? "PKR",
+            AmountPaid = 0m,
+            CreatedByUserId = input.ActorUserId,
+            IdempotencyKey = input.IdempotencyKey,
+            IdempotencyFingerprint = fingerprint,
+            ConcurrencyStamp = Guid.NewGuid(),
+            CreatedAtUtc = now,
+        };
+        // The validator returns its lines in REQUEST order (CatalogResolver
+        // .ValidateAsync iterates request.Lines and appends in that order), so
+        // validated and request lines pair by ordinal index (ORD-17 F-2).
+        // Matching by (MenuItemId, VariantId) instead would snapshot the FIRST
+        // matching request line's modifiers/notes onto every duplicate line.
+        foreach (var (line, requestLine) in validation.Lines.Zip(input.Lines))
+        {
+            if (!menuById.TryGetValue(line.MenuItemId, out var menuItem))
+                return Fail<Guid?>("catalog.item_not_found",
+                    "The order could not be validated against the published menu.", 400);
+            var item = new OrderItem
+            {
+                Id = Guid.NewGuid(),
+                OrderId = order.Id,
+                MenuItemId = line.MenuItemId,
+                VariantId = line.VariantId,
+                ProductName = menuItem.Name,
+                ProductNameUrdu = menuItem.NameUrdu,
+                VariantName = line.VariantId is { } vid
+                    ? menuItem.Variants.FirstOrDefault(v => v.VariantId == vid)?.Name
+                    : null,
+                Quantity = line.Quantity,
+                UnitPrice = line.UnitPrice,
+                LineTotal = line.LineTotal,
+                Notes = string.IsNullOrWhiteSpace(requestLine.Notes) ? null : requestLine.Notes.Trim(),
+            };
+            foreach (var modifierId in (requestLine.ModifierIds ?? Array.Empty<Guid>()).Distinct())
+            {
+                var modifier = menuItem.Modifiers.FirstOrDefault(m => m.ModifierId == modifierId);
+                if (modifier is null) continue; // the validator already rejected unknown ids
+                item.Modifiers.Add(new OrderItemModifier
+                {
+                    Id = Guid.NewGuid(),
+                    OrderItemId = item.Id,
+                    ModifierId = modifier.ModifierId,
+                    ModifierName = modifier.Name,
+                    PriceDelta = modifier.PriceDelta,
+                });
+            }
+            order.Items.Add(item);
+        }
+        order.History.Add(new OrderStatusHistory
+        {
+            Id = Guid.NewGuid(),
+            OrderId = order.Id,
+            FromStatus = null,
+            ToStatus = OrderStatus.PendingConfirmation,
+            ActorUserId = input.ActorUserId,
+            ActorKind = input.ActorKind,
+            Reason = null,
+            CreatedAtUtc = now,
+        });
+
+        // -- Numbered insert in ONE transaction (§14) ---------------------------
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            order.OrderNumber = await AllocateOrderNumberAsync(input, now, ct);
+            _db.Orders.Add(order);
+            await _db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return OrdersResult<Guid?>.Success(order.Id);
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // Lost the insert race: re-read and mirror the §14 semantics — the
+            // winner's row decides replay vs conflict.
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            var winner = await FindByIdempotencyKeyAsync(input.TenantId, input.IdempotencyKey, ct);
+            if (winner is not null)
+                return winner.IdempotencyFingerprint == fingerprint
+                    ? OrdersResult<Guid?>.Success(winner.Id)
+                    : Fail<Guid?>("orders.idempotency_conflict",
+                        "Idempotency key was already used with different order details.", 409);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Allocates the next per-branch per-day sequence inside the creation
+    /// transaction: pg_advisory_xact_lock serializes allocators for the same
+    /// (tenant, branch, day) on PostgreSQL; the counter row's PK and the
+    /// UNIQUE (TenantId, OrderNumber) index are the backstops. The business
+    /// date is the UTC date (branch-local dating is a later refinement — the
+    /// sequence only needs to be unique and monotonic per day bucket).
+    /// </summary>
+    private async Task<string> AllocateOrderNumberAsync(CreationInput input, DateTime now, CancellationToken ct)
+    {
+        if (string.Equals(_db.Database.ProviderName, NpgsqlProviderName, StringComparison.Ordinal))
+        {
+            var lockKey = $"orders:number:{input.TenantId}:{input.BranchId}:{now:yyyyMMdd}";
+            await _db.Database.ExecuteSqlRawAsync(
+                "SELECT pg_advisory_xact_lock(hashtextextended({0}, 0))", new object[] { lockKey }, ct);
+        }
+        var businessDate = DateOnly.FromDateTime(now);
+        var counter = await _db.OrderCounters.FirstOrDefaultAsync(
+            x => x.TenantId == input.TenantId && x.BranchId == input.BranchId && x.BusinessDate == businessDate, ct);
+        if (counter is null)
+        {
+            counter = new OrderCounter
+            {
+                TenantId = input.TenantId,
+                BranchId = input.BranchId,
+                BusinessDate = businessDate,
+                LastSequence = 0,
+            };
+            _db.OrderCounters.Add(counter);
+        }
+        counter.LastSequence++;
+        return $"DK-{input.BranchCode}-{now:yyyyMMdd}-{counter.LastSequence:D4}";
+    }
+
+    private async Task<Order?> FindByIdempotencyKeyAsync(Guid tenantId, string key, CancellationToken ct)
+        => await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
+
+    /// <summary>The detail fingerprint an idempotent replay must match (§14
+    /// "same details"): a SHA-256 hex digest (64 lowercase chars) of the
+    /// canonical detail string — branch, channel, type, customer, delivery
+    /// fields, order notes and every line's item/variant/modifiers/quantity/
+    /// notes, order-insensitive per line set. Only the digest is stored
+    /// (ORD-17 F-1): the canonical string itself overflows the 200-char
+    /// IdempotencyFingerprint column for a normal multi-line order and
+    /// PostgreSQL rejected the insert (SQLSTATE 22001).</summary>
+    private static string Fingerprint(CreationInput input, string normalizedPhone)
+    {
+        var lines = input.Lines
+            .Select(l => $"{l.MenuItemId}:{l.VariantId}:{(l.ModifierIds is null ? "" : string.Join(",", l.ModifierIds.OrderBy(m => m)))}:{l.Quantity}:{l.Notes?.Trim() ?? ""}")
+            .OrderBy(s => s, StringComparer.Ordinal);
+        var canonical = string.Join("|",
+            input.BranchId, input.Channel, input.OrderType,
+            input.CustomerName.Trim(), normalizedPhone,
+            input.DeliveryAddress?.Trim() ?? "", input.DeliveryInstructions?.Trim() ?? "",
+            input.Notes?.Trim() ?? "",
+            string.Join(";", lines));
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    /// <summary>Channel mapping (design §8): WhatsApp provenance checks the
+    /// WhatsAppOrdering applicability; Website/Staff check Takeaway, or Delivery
+    /// when the order type is Delivery.</summary>
+    private static BranchChannel BranchChannelFor(OrderChannel channel, OrderType type)
+        => channel == OrderChannel.WhatsApp
+            ? BranchChannel.WhatsAppOrdering
+            : type == OrderType.Delivery ? BranchChannel.Delivery : BranchChannel.Takeaway;
+
+    private static CatalogChannel CatalogChannelFor(BranchChannel channel) => channel switch
+    {
+        BranchChannel.Delivery => CatalogChannel.Delivery,
+        BranchChannel.WhatsAppOrdering => CatalogChannel.WhatsAppOrdering,
+        _ => CatalogChannel.Takeaway,
+    };
+
+    // ---------------------------------------------------------------------------
+    // Reads
+    // ---------------------------------------------------------------------------
+
+    public async Task<OrdersPage<OrderSummaryDto>> ListOrdersAsync(OrderListQuery query, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null)
+            return new OrdersPage<OrderSummaryDto>(Array.Empty<OrderSummaryDto>(), 1, 0, 0);
+        var page = Math.Max(1, query.Page);
+        var pageSize = Math.Clamp(query.PageSize, 1, 100);
+        var q = _db.Orders.AsNoTracking().AsQueryable();
+        if (query.Status is { } status) q = q.Where(x => x.OrderStatus == status);
+        if (query.Channel is { } channel) q = q.Where(x => x.Channel == channel);
+        if (query.OrderType is { } type) q = q.Where(x => x.OrderType == type);
+        if (query.BranchId is { } branchId) q = q.Where(x => x.BranchId == branchId);
+        if (query.FromUtc is { } from) q = q.Where(x => x.CreatedAtUtc >= from);
+        if (query.ToUtc is { } to) q = q.Where(x => x.CreatedAtUtc <= to);
+        if (!string.IsNullOrWhiteSpace(query.Search))
+        {
+            var search = query.Search.Trim();
+            q = q.Where(x => x.OrderNumber.Contains(search) || x.CustomerPhone.Contains(search));
+        }
+        var totalCount = await q.CountAsync(ct);
+        var rows = await q
+            .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
+                x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc))
+            .ToListAsync(ct);
+        return new OrdersPage<OrderSummaryDto>(rows, page, pageSize, totalCount);
+    }
+
+    public async Task<OrdersResult<OrderDetailDto>> GetOrderAsync(Guid orderId, CancellationToken ct = default)
+    {
+        if (await GuardAsync<OrderDetailDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        var order = await LoadTrackedOrNullAsync(orderId, tracking: false, ct);
+        return order is null
+            ? Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404)
+            : OrdersResult<OrderDetailDto>.Success(ProjectDetail(order));
+    }
+
+    public async Task<OrdersResult<IReadOnlyList<KitchenOrderDto>>> GetKitchenQueueAsync(Guid branchId, CancellationToken ct = default)
+    {
+        if (await GuardAsync<IReadOnlyList<KitchenOrderDto>>(OrdersPermissionNames.KitchenView, fresh: false, ct) is { } guard)
+            return guard;
+        var rows = await _db.Orders.AsNoTracking()
+            .Where(x => x.BranchId == branchId
+                && (x.OrderStatus == OrderStatus.Confirmed || x.OrderStatus == OrderStatus.Preparing))
+            .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            // Bounded queue (ORD-17 F-8): the oldest 100 live orders — a
+            // kitchen display never pages beyond that, and an unbounded read
+            // must not grow with a stuck backlog.
+            .Take(100)
+            .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .ToListAsync(ct);
+        // The kitchen projection is need-to-know: item snapshots and the
+        // customer name only — no payment data, no phone, no address.
+        var queue = rows.Select(o => new KitchenOrderDto(
+            o.Id, o.OrderNumber, o.OrderType, o.OrderStatus, o.CustomerName, o.Notes, o.CreatedAtUtc,
+            o.Items.Select(ProjectItem).ToArray())).ToArray();
+        return OrdersResult<IReadOnlyList<KitchenOrderDto>>.Success(queue);
+    }
+
+    public async Task<OrdersResult<OrderSummaryReportDto>> GetOrderSummaryAsync(
+        DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<OrderSummaryReportDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        var q = _db.Orders.AsNoTracking()
+            .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc);
+        if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+        var rows = await q
+            .Select(x => new { x.OrderStatus, x.Channel, x.OrderType, x.Total, x.AmountPaid, x.Currency })
+            .ToListAsync(ct);
+        var live = rows.Where(r => r.OrderStatus is not (OrderStatus.Cancelled or OrderStatus.Rejected)).ToArray();
+        var report = new OrderSummaryReportDto(
+            fromUtc, toUtc, branchId, rows.Count,
+            rows.GroupBy(r => r.OrderStatus).ToDictionary(g => g.Key, g => g.Count()),
+            rows.GroupBy(r => r.Channel).ToDictionary(g => g.Key, g => g.Count()),
+            rows.GroupBy(r => r.OrderType).ToDictionary(g => g.Key, g => g.Count()),
+            // Sales count Completed only; collected is recorded money, kept
+            // distinct from order totals (design §10).
+            rows.Where(r => r.OrderStatus == OrderStatus.Completed).Sum(r => r.Total),
+            live.Sum(r => r.AmountPaid),
+            live.Sum(r => r.Total - r.AmountPaid),
+            rows.FirstOrDefault()?.Currency ?? "PKR");
+        return OrdersResult<OrderSummaryReportDto>.Success(report);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Transitions and fulfillment
+    // ---------------------------------------------------------------------------
+
+    public async Task<OrdersResult<OrderDetailDto>> TransitionAsync(
+        Guid orderId, OrderTransitionRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var isKitchenMove = request.TargetStatus is OrderStatus.Preparing or OrderStatus.Ready;
+        var guard = isKitchenMove
+            ? await GuardKitchenWriteAsync<OrderDetailDto>(ct)
+            : await GuardAsync<OrderDetailDto>(OrdersPermissionNames.Update, fresh: true, ct);
+        if (guard is not null) return guard;
+
+        var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
+        if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
+        if (request.ExpectedConcurrencyStamp is { } expected && expected != order.ConcurrencyStamp)
+            return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                "The order was changed by someone else; reload and retry.", 409);
+
+        var from = order.OrderStatus;
+        var to = request.TargetStatus;
+        if (!OrderStatusTransitions.IsAllowed(from, to))
+            return Fail<OrderDetailDto>("orders.invalid_transition",
+                $"An order in {from} cannot move to {to}.", 409);
+        if (OrderStatusTransitions.RequiresReason(from, to) && string.IsNullOrWhiteSpace(request.Reason))
+            return Fail<OrderDetailDto>("orders.validation",
+                "A reason is required for this transition.", 400);
+        // Length guard (ORD-17 F-6): Reason is stored in a 500-char column.
+        if ((request.Reason?.Trim().Length ?? 0) > 500)
+            return Fail<OrderDetailDto>("orders.validation",
+                "The reason exceeds its maximum length of 500 characters.", 400);
+        if (to == OrderStatus.Completed
+            && order.FulfillmentStatus != OrderStatusTransitions.TerminalFulfillmentFor(order.OrderType))
+            return Fail<OrderDetailDto>("orders.invalid_transition",
+                "The order cannot complete before its fulfillment is finished.", 409);
+
+        order.OrderStatus = to;
+        order.UpdatedAtUtc = UtcNow;
+        order.ConcurrencyStamp = Guid.NewGuid();
+        _db.OrderStatusHistory.Add(new OrderStatusHistory
+        {
+            Id = Guid.NewGuid(),
+            OrderId = order.Id,
+            FromStatus = from,
+            ToStatus = to,
+            ActorUserId = ActorId,
+            ActorKind = OrderActorKind.Staff,
+            Reason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim(),
+            CreatedAtUtc = UtcNow,
+        });
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                "The order was changed by someone else; reload and retry.", 409);
+        }
+        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+    }
+
+    public async Task<OrdersResult<OrderDetailDto>> AdvanceFulfillmentAsync(
+        Guid orderId, AdvanceFulfillmentRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (await GuardAsync<OrderDetailDto>(OrdersPermissionNames.Update, fresh: true, ct) is { } guard)
+            return guard;
+        var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
+        if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
+        if (request.ExpectedConcurrencyStamp is { } expected && expected != order.ConcurrencyStamp)
+            return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                "The order was changed by someone else; reload and retry.", 409);
+        // Fulfillment advances ONLY from Ready (design §8).
+        if (order.OrderStatus != OrderStatus.Ready
+            || !OrderStatusTransitions.IsFulfillmentAdvanceAllowed(order.FulfillmentStatus, request.TargetStatus))
+            return Fail<OrderDetailDto>("orders.invalid_transition",
+                "Fulfillment cannot advance from its current state.", 409);
+        order.FulfillmentStatus = request.TargetStatus;
+        order.UpdatedAtUtc = UtcNow;
+        order.ConcurrencyStamp = Guid.NewGuid();
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                "The order was changed by someone else; reload and retry.", 409);
+        }
+        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Payments (the ONLY path that moves PaymentStatus)
+    // ---------------------------------------------------------------------------
+
+    public async Task<OrdersResult<OrderDetailDto>> RecordPaymentAsync(
+        Guid orderId, RecordOrderPaymentRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (await GuardAsync<OrderDetailDto>(OrdersPermissionNames.PaymentsConfirm, fresh: true, ct) is { } guard)
+            return guard;
+        var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
+        if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
+
+        if (string.IsNullOrWhiteSpace(request.IdempotencyKey) || request.IdempotencyKey.Length > 120)
+            return Fail<OrderDetailDto>("orders.validation",
+                "An idempotency key of at most 120 characters is required.", 400);
+        // Length guard (ORD-17 F-6): Reference is stored in a 120-char column.
+        if ((request.Reference?.Trim().Length ?? 0) > 120)
+            return Fail<OrderDetailDto>("orders.validation",
+                "The payment reference exceeds its maximum length of 120 characters.", 400);
+        var moneyError = OrdersMoney.Validate(request.Amount, "amount")
+            ?? (request.Amount <= 0 ? "The amount must be greater than zero." : null);
+        if (moneyError is not null)
+            return Fail<OrderDetailDto>("orders.invalid_amount", moneyError, 400);
+
+        // Idempotent replay (§14, payments): same key + same details returns
+        // the existing recording; same key + different details conflicts.
+        var existingPayment = await _db.OrderPayments.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
+        if (existingPayment is not null)
+            return SamePaymentDetails(existingPayment, request)
+                ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct))
+                : Fail<OrderDetailDto>("orders.idempotency_conflict",
+                    "Idempotency key was already used with different payment details.", 409);
+
+        if (order.PaymentStatus == PaymentStatus.Paid)
+            return Fail<OrderDetailDto>("orders.payment_already_collected",
+                "This order has already been paid in full.", 409);
+        if (order.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected)
+            return Fail<OrderDetailDto>("orders.invalid_transition",
+                "A payment cannot be recorded against a cancelled or rejected order.", 409);
+
+        var outstanding = order.Total - order.AmountPaid;
+        if (request.Amount > outstanding)
+            return Fail<OrderDetailDto>("orders.invalid_amount",
+                "The amount exceeds the order's outstanding balance.", 400);
+        if (request.Amount < outstanding)
+            return Fail<OrderDetailDto>("orders.invalid_amount",
+                "Partial payments are not supported; record the full outstanding balance.", 400);
+
+        _db.OrderPayments.Add(new OrderPayment
+        {
+            Id = Guid.NewGuid(),
+            OrderId = order.Id,
+            Method = request.Method,
+            Amount = request.Amount,
+            Status = PaymentStatus.Paid,
+            RecordedByUserId = ActorId,
+            Reference = string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
+            IdempotencyKey = request.IdempotencyKey,
+            CreatedAtUtc = UtcNow,
+        });
+        order.AmountPaid += request.Amount;
+        order.PaymentStatus = PaymentStatus.Paid;
+        order.UpdatedAtUtc = UtcNow;
+        order.ConcurrencyStamp = Guid.NewGuid();
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                "The order was changed by someone else; reload and retry.", 409);
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // Lost the payment insert race: re-read and mirror the replay rule.
+            _db.ChangeTracker.Clear();
+            var winner = await _db.OrderPayments.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
+            if (winner is not null)
+                return SamePaymentDetails(winner, request)
+                    ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct))
+                    : Fail<OrderDetailDto>("orders.idempotency_conflict",
+                        "Idempotency key was already used with different payment details.", 409);
+            throw;
+        }
+        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+    }
+
+    /// <summary>Whether a stored payment is the SAME recording a replayed
+    /// request describes (§14): amount, method AND reference (ORD-17 F-5 —
+    /// the reference is part of the payment's details; a replay that changes
+    /// it is a key reuse with different details, not a replay). The stored
+    /// reference is the trimmed request value (null when blank), so the
+    /// request side is normalized the same way before comparing.</summary>
+    private static bool SamePaymentDetails(OrderPayment payment, RecordOrderPaymentRequest request)
+        => payment.Amount == request.Amount
+           && payment.Method == request.Method
+           && string.Equals(payment.Reference,
+               string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
+               StringComparison.Ordinal);
+
+    // ---------------------------------------------------------------------------
+    // Public status
+    // ---------------------------------------------------------------------------
+
+    public async Task<OrdersResult<PublicOrderStatusDto>> GetPublicOrderStatusAsync(
+        string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
+    {
+        // Every failure is the same orders.not_found: unknown store, unknown
+        // number and a phone mismatch are indistinguishable (no oracle).
+        if (_publicLookup is null)
+            return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
+        var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
+        var normalizedPhone = OrdersPhone.Normalize(phone);
+        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
+            return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
+        var number = orderNumber.Trim();
+        var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
+                && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
+        if (order is null)
+            return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
+        return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
+            order.OrderNumber, order.OrderStatus, order.PaymentStatus, order.FulfillmentStatus,
+            order.Total, order.Currency, order.CreatedAtUtc));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Projection helpers
+    // ---------------------------------------------------------------------------
+
+    private async Task<Order?> LoadTrackedOrNullAsync(Guid orderId, bool tracking, CancellationToken ct)
+    {
+        var q = _db.Orders.AsQueryable();
+        if (!tracking) q = q.AsNoTracking();
+        return await q
+            .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .Include(x => x.History)
+            .Include(x => x.Payments)
+            .FirstOrDefaultAsync(x => x.Id == orderId, ct);
+    }
+
+    private async Task<OrderDetailDto> LoadDetailAsync(Guid orderId, CancellationToken ct)
+    {
+        var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .Include(x => x.History)
+            .Include(x => x.Payments)
+            .FirstAsync(x => x.Id == orderId, ct);
+        return ProjectDetail(order);
+    }
+
+    private static OrderItemDto ProjectItem(OrderItem i) => new(
+        i.Id, i.MenuItemId, i.VariantId, i.ProductName, i.ProductNameUrdu, i.VariantName,
+        i.Quantity, i.UnitPrice, i.LineTotal, i.Notes,
+        i.Modifiers.Select(m => new OrderItemModifierDto(m.ModifierId, m.ModifierName, m.PriceDelta)).ToArray());
+
+    private static OrderDetailDto ProjectDetail(Order o) => new(
+        o.Id, o.TenantId, o.StoreId, o.BranchId, o.OrderNumber, o.Channel, o.OrderType,
+        o.OrderStatus, o.PaymentStatus, o.FulfillmentStatus,
+        o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions, o.Notes,
+        o.Subtotal, o.DeliveryCharge, o.Total, o.Currency, o.AmountPaid,
+        o.CreatedByUserId, o.CreatedAtUtc, o.UpdatedAtUtc, o.ConcurrencyStamp,
+        o.Items.Select(ProjectItem).ToArray(),
+        o.History.OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id)
+            .Select(h => new OrderStatusHistoryDto(h.Id, h.FromStatus, h.ToStatus,
+                h.ActorUserId, h.ActorKind, h.Reason, h.CreatedAtUtc)).ToArray(),
+        o.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
+            .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
+                p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray());
+}

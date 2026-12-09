@@ -198,6 +198,36 @@ public sealed class FakeSubscriptionEntitlementReader : ISubscriptionEntitlement
         => Task.FromResult<SubscriptionStatus?>(null);
 }
 
+/// <summary>
+/// Test double for Store's ordering-settings read port (D-118, F1): one
+/// configurable settings shape answered for every branch — the fee, tax
+/// rate, radius and marker are plain settable properties, so a test can
+/// also MUTATE them after an order is placed to prove the placed order's
+/// snapshots never move. <see cref="ReturnNull"/> models the composition
+/// failure the service must fail closed on.
+/// </summary>
+public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsReader
+{
+    public decimal DeliveryFeeAmount { get; set; }
+    public decimal TaxRatePercent { get; set; }
+    public decimal? DeliveryRadiusKm { get; set; }
+    public decimal? Latitude { get; set; }
+    public decimal? Longitude { get; set; }
+    public bool ReturnNull { get; set; }
+
+    /// <summary>Every (tenant, branch) the reader was asked for, in call order.</summary>
+    public List<(Guid TenantId, Guid BranchId)> Calls { get; } = new();
+
+    public Task<BranchOrderingSettingsDto?> GetBranchOrderingSettingsAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
+    {
+        Calls.Add((tenantId, branchId));
+        return Task.FromResult(ReturnNull
+            ? null
+            : new BranchOrderingSettingsDto(branchId, DeliveryFeeAmount, TaxRatePercent,
+                DeliveryRadiusKm, Latitude, Longitude));
+    }
+}
+
 public sealed class TestTenant : ICurrentTenant
 {
     public Guid? Id { get; set; }

@@ -105,7 +105,14 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     // dispatched per branch, so the fee is per branch); DeliveryRadiusKm is
     // the F4 service-area radius (null = no restriction), carried here
     // because the one delivery-settings operation writes both.
-    decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null);
+    decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null,
+    // D-125 (B-07): the branch's accepted payment methods, appended at the
+    // end. All three default ON (the pre-B-07 behaviour: every method was
+    // implicitly accepted); they change only through the dedicated
+    // payment-methods operation, and Orders validates a placement's stated
+    // payment intent against them at placement time.
+    bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
+    bool ManualTransferEnabled = true);
 
 /// <summary>
 /// Creates a branch under the tenant's one store. Code is optional: when omitted it
@@ -171,6 +178,20 @@ public sealed record UpdateStoreTaxRequest(decimal TaxRatePercent);
 /// against the branch's location marker.
 /// </summary>
 public sealed record UpdateBranchDeliverySettingsRequest(decimal DeliveryFeeAmount, decimal? DeliveryRadiusKm);
+
+/// <summary>
+/// One branch's accepted payment methods (D-125, B-07): three booleans —
+/// cash at the counter, cash on delivery, and manual bank transfer —
+/// carried by their OWN dedicated operation (STR-SEC-008), like the
+/// branch's channels and delivery settings. All three default ON at branch
+/// creation, preserving the pre-B-07 behaviour in which every method was
+/// implicitly accepted; turning one off refuses NEW placements that state
+/// that payment intent (orders.payment_method_not_eligible) — it never
+/// touches placed orders, and it never blocks recording a payment on an
+/// existing order (the intent is informational, not a payment gate).
+/// </summary>
+public sealed record UpdateBranchPaymentMethodsRequest(bool CashAtCounterEnabled,
+    bool CashOnDeliveryEnabled, bool ManualTransferEnabled);
 
 /// <summary>
 /// One ordering channel a branch can be configured for (ST-07). The four values are
@@ -481,7 +502,14 @@ public sealed record StorePublicChannelsDto(bool DineIn, bool Takeaway, bool Wha
 public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     StoreBranchAddressDto Address, decimal? Latitude, decimal? Longitude,
     string? Phone, string? WhatsAppNumber,
-    StorePublicAvailabilityDto Availability, StorePublicChannelsDto Channels);
+    StorePublicAvailabilityDto Availability, StorePublicChannelsDto Channels,
+    // D-125 (B-08): the branch's delivery economics, appended at the end —
+    // the flat delivery fee a Delivery order will be charged and the
+    // service-area radius (null = no geo restriction, the address-only
+    // posture), projected from the SAME columns Orders charges from, so
+    // the fee shown is the fee charged. DISPLAY ONLY: placement stays
+    // server-priced and never trusts a client-computed figure.
+    decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null);
 
 /// <summary>
 /// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by
@@ -505,7 +533,12 @@ public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusine
     string? DescriptionShort, string? DescriptionFull, string? LogoUrl, string? CoverUrl,
     string? Phone, string? WhatsAppNumber, string? WebsiteUrl,
     bool DigitalMenuEnabled,
-    IReadOnlyList<StorePublicBranchDto> Branches);
+    IReadOnlyList<StorePublicBranchDto> Branches,
+    // D-125 (B-08): the store-wide tax rate, appended at the end — the same
+    // rate Orders snapshots onto every order at placement, projected so a
+    // customer can see the tax that will apply BEFORE ordering. Display
+    // only, like the branch fee/radius beside it.
+    decimal TaxRatePercent = 0m);
 
 /// <summary>
 /// The public profile surface (ST-09, STR-INT-006): the ONE Store contract an
@@ -584,6 +617,13 @@ public interface IStorePublicLookup
     /// behind a slug, addressed by its public code; null indistinguishably for
     /// a hidden store, an unknown or malformed code, or a non-Active branch.</summary>
     Task<StorePublicBranchIdentity?> GetPublicBranchIdentityAsync(string? slug, string? branchCode, CancellationToken ct = default);
+
+    /// <summary>The identity of the publicly visible store's MAIN branch
+    /// (D-125, B-10): the branch the set-main operation designated, when it
+    /// is Active. Null indistinguishably for a hidden store or a store with
+    /// no Active main branch — the caller (Orders' default-branch route)
+    /// answers its one generic refusal either way.</summary>
+    Task<StorePublicBranchIdentity?> GetPublicMainBranchIdentityAsync(string? slug, CancellationToken ct = default);
 }
 
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
@@ -658,6 +698,13 @@ public interface IStoreService
     // a save or an audit row.
 
     Task<StoreResult<StoreBranchDto>> UpdateBranchDeliverySettingsAsync(Guid branchId, UpdateBranchDeliverySettingsRequest request, CancellationToken ct = default);
+
+    // Branch payment methods (D-125, B-07): the dedicated operation for the
+    // branch's accepted payment methods (cash at counter / cash on delivery
+    // / manual transfer). Fresh store.manage guard; a Closed branch is
+    // frozen; a no-change request succeeds without a save or an audit row.
+
+    Task<StoreResult<StoreBranchDto>> UpdateBranchPaymentMethodsAsync(Guid branchId, UpdateBranchPaymentMethodsRequest request, CancellationToken ct = default);
 
     // Branch channels (ST-07, STR-FR-017): the dedicated capability operation.
     // Every enable (false → true) requires the channel's entitlement through the
@@ -735,7 +782,14 @@ public interface IBranchResolver
 /// what it uses onto the order at placement.
 /// </summary>
 public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFeeAmount,
-    decimal TaxRatePercent, decimal? DeliveryRadiusKm, decimal? Latitude, decimal? Longitude);
+    decimal TaxRatePercent, decimal? DeliveryRadiusKm, decimal? Latitude, decimal? Longitude,
+    // D-125 (B-07): the branch's accepted payment methods, appended — Orders
+    // validates a placement's stated payment intent against these flags in
+    // the same settings read that supplies the fee/tax, so intent
+    // validation costs no extra cross-module call. Defaults keep every
+    // pre-B-07 composition answering "all methods accepted".
+    bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
+    bool ManualTransferEnabled = true);
 
 /// <summary>
 /// Server-side ordering-settings resolution for other modules (D-118), on

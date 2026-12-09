@@ -94,6 +94,13 @@ public sealed class Order
     public Guid? TableSessionId { get; set; }
     /// <summary>The table this dine-in order was placed for.</summary>
     public Guid? TableId { get; set; }
+    /// <summary>The customer's stated payment intent, snapshotted at
+    /// placement (D-125, B-07): validated against the branch's
+    /// payment-method settings before the insert and never rewritten.
+    /// Null = the placement stated no intent. INFORMATIONAL ONLY — it
+    /// never moves PaymentStatus; collection is still recorded staff-side
+    /// through the payment path.</summary>
+    public OrderPaymentIntent? PaymentIntent { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

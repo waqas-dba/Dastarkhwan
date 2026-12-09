@@ -66,12 +66,16 @@ public sealed class StorePublicArchitectureTests
             // "BusinessType" ('r' < 'u') under any comparer — the list as
             // originally written had the pair swapped and could never match.
             "Branches", "BusinessType", "CoverUrl", "DescriptionFull", "DescriptionShort",
-            "DigitalMenuEnabled", "LogoUrl", "Name", "Phone", "Slug", "WebsiteUrl", "WhatsAppNumber"
+            "DigitalMenuEnabled", "LogoUrl", "Name", "Phone", "Slug",
+            // D-125 (B-08): the store-wide tax rate joins the allow-list.
+            "TaxRatePercent", "WebsiteUrl", "WhatsAppNumber"
         }, PropertyNames(typeof(StorePublicProfileDto)));
 
         Assert.Equal(new[]
         {
-            "Address", "Availability", "Channels", "Code", "IsMain",
+            "Address", "Availability", "Channels", "Code",
+            // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
+            "DeliveryFeeAmount", "DeliveryRadiusKm", "IsMain",
             "Latitude", "Longitude", "Name", "Phone", "WhatsAppNumber"
         }, PropertyNames(typeof(StorePublicBranchDto)));
 
@@ -167,8 +171,12 @@ public sealed class StorePublicArchitectureTests
             // profile
             "slug", "name", "businessType", "descriptionShort", "descriptionFull", "logoUrl", "coverUrl",
             "phone", "whatsAppNumber", "websiteUrl", "digitalMenuEnabled", "branches",
+            // D-125 (B-08): the store-wide tax rate joins the allow-list.
+            "taxRatePercent",
             // branch
             "code", "isMain", "address", "latitude", "longitude", "availability", "channels",
+            // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
+            "deliveryFeeAmount", "deliveryRadiusKm",
             // address
             "country", "province", "district", "city", "locality", "street", "building", "landmark", "postalCode",
             // availability + interval

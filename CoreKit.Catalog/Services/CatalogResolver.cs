@@ -59,7 +59,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     // Public menu (CAT-09)
     // ---------------------------------------------------------------------------
 
-    public async Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CancellationToken ct = default)
+    public async Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CatalogChannel? channel = null, CancellationToken ct = default)
     {
         // Anonymous path (N-11): no tenant context exists, so the read runs
         // inside an explicit RLS system scope — the same wrap the background
@@ -70,11 +70,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var published = await LoadPublishedAsync(store, branch: null, ct);
         if (published is null) return null;
         var (menu, content) = published.Value;
-        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null);
+        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel);
     }
 
     public async Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(
-        string? slug, string? branchCode, CancellationToken ct = default)
+        string? slug, string? branchCode, CatalogChannel? channel = null, CancellationToken ct = default)
     {
         // Anonymous path (N-11): explicit RLS system scope, as GetPublicMenuAsync.
         using var _ = _rls?.EnterSystem();
@@ -85,7 +85,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var published = await LoadPublishedAsync(store, branch, ct);
         if (published is null) return null;
         var (menu, content) = published.Value;
-        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId);
+        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel);
     }
 
     /// <summary>Store visibility + the digital-menu entitlement: both legs must
@@ -151,15 +151,16 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
 
     private static CatalogPublicMenuDto ProjectPublicMenu(
         string storeName, string? branchCode, string? branchName,
-        CatalogMenu menu, CatalogPublishedContent content, Guid? branchId)
+        CatalogMenu menu, CatalogPublishedContent content, Guid? branchId,
+        CatalogChannel? channel)
     {
         var sections = new List<CatalogPublicMenuSectionDto>();
-        var unsectioned = ProjectItems(content.UnsectionedItems, branchId);
+        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, channel);
         if (unsectioned.Count > 0)
             sections.Add(new CatalogPublicMenuSectionDto(null, null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
         {
-            var items = ProjectItems(section.Items, branchId);
+            var items = ProjectItems(section.Items, branchId, channel);
             if (items.Count > 0)
                 sections.Add(new CatalogPublicMenuSectionDto(section.Name, section.NameUrdu, items));
         }
@@ -177,17 +178,33 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// variant prices and the lowest of them as its display ("from") price —
     /// exactly the set publish validation accepts and the order validator can
     /// sell; an item with no price leg at all stays excluded. Channel
-    /// applicability is NOT filtered here — the store-wide public menu is
-    /// channel-agnostic display; channel composition happens in order
-    /// validation, where a channel exists.
+    /// applicability is filtered ONLY when the caller supplies a channel
+    /// (D-125, B-09): the projection then applies the same per-channel leg
+    /// the order validator composes, so a customer browsing "for delivery"
+    /// never sees an item placement would refuse. With no channel supplied
+    /// the menu stays channel-agnostic display (the digital-menu use case) —
+    /// channel composition otherwise happens in order validation, where a
+    /// channel always exists.
     /// </summary>
     private static IReadOnlyList<CatalogPublicMenuItemDto> ProjectItems(
-        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId)
+        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId, CatalogChannel? channel)
     {
         var result = new List<CatalogPublicMenuItemDto>();
         foreach (var item in items)
         {
             if (!item.IsAvailable) continue;
+            // The channel leg (B-09): the identical switch the validator
+            // runs — an undefined channel value offers nothing, exactly as
+            // in validation.
+            if (channel is { } requested && requested switch
+                {
+                    CatalogChannel.DineIn => !item.DineIn,
+                    CatalogChannel.Takeaway => !item.Takeaway,
+                    CatalogChannel.WhatsAppOrdering => !item.WhatsAppOrdering,
+                    CatalogChannel.Delivery => !item.Delivery,
+                    _ => true
+                })
+                continue;
             CatalogPublishedBranchOverride? branchOverride = branchId is { } id
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                 : null;

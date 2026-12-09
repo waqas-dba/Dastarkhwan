@@ -62,6 +62,11 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.OrderStatus).HasConversion<string>().HasMaxLength(24);
             e.Property(x => x.PaymentStatus).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.FulfillmentStatus).HasConversion<string>().HasMaxLength(16);
+            // Payment intent (D-125, B-07): string-stored like every Orders
+            // enum, nullable — most orders state no intent. The longest
+            // member ("CashAtCounter"/"CashOnDelivery"/"ManualTransfer")
+            // fits the standard 16.
+            e.Property(x => x.PaymentIntent).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.CustomerName).HasMaxLength(160).IsRequired();
             e.Property(x => x.CustomerPhone).HasMaxLength(20).IsRequired();
             e.Property(x => x.DeliveryAddress).HasMaxLength(1000);

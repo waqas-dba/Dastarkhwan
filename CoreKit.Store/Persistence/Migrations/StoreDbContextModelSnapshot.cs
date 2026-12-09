@@ -418,6 +418,12 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
 
+                    b.Property<bool>("CashAtCounterEnabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("CashOnDeliveryEnabled")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("City")
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
@@ -482,6 +488,9 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<decimal?>("Longitude")
                         .HasPrecision(9, 6)
                         .HasColumnType("numeric(9,6)");
+
+                    b.Property<bool>("ManualTransferEnabled")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Name")
                         .IsRequired()

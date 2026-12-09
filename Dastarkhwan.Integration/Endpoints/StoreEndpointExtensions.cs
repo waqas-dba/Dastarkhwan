@@ -114,6 +114,12 @@ public static class StoreEndpointExtensions
         group.MapPut("/branches/{branchId:guid}/delivery-settings", async (Guid branchId, UpdateBranchDeliverySettingsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchDeliverySettingsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Branch payment methods (D-125, B-07): the dedicated operation for
+        // the branch's accepted payment methods (cash at counter / COD /
+        // manual transfer), same write discipline as every branch write.
+        group.MapPut("/branches/{branchId:guid}/payment-methods", async (Guid branchId, UpdateBranchPaymentMethodsRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchPaymentMethodsAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch sections & tables (ST-08, STR-API-003): dumb-label sections and
         // furniture tables under the branch, same discipline as every branch
         // surface — reads store.view, writes store.manage fresh + tenant.write,
@@ -292,19 +298,47 @@ public static class StoreEndpointExtensions
         // digital menu not entitled, nothing published, branch not assigned.
         // The handler is handed only ICatalogPublicMenu (Catalog's anonymous
         // surface), never a tenant-plane service.
+        // D-125 (B-09): both menu routes accept an optional ?channel= —
+        // when supplied, the projection applies the per-channel
+        // availability legs, so the customer sees only what that channel
+        // can actually order; when absent, the menu is the unchanged
+        // channel-agnostic display menu. The value is parsed BY HAND from
+        // the query: a present-but-unparseable channel answers the ONE
+        // identical 404 like every other non-servable state, never a
+        // framework binding 400 with its own shape.
         app.MapGet("/s/{slug}/menu", async (string slug, HttpContext http, ICatalogPublicMenu menu, CancellationToken ct) =>
         {
             NoStore(http);
-            var result = await menu.GetPublicMenuAsync(slug, ct);
+            if (!TryParseChannel(http, out var channel)) return StorefrontNotFound();
+            var result = await menu.GetPublicMenuAsync(slug, channel, ct);
             return result is null ? StorefrontNotFound() : Results.Ok(result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         app.MapGet("/s/{slug}/branches/{code}/menu", async (string slug, string code, HttpContext http, ICatalogPublicMenu menu, CancellationToken ct) =>
         {
             NoStore(http);
-            var result = await menu.GetPublicBranchMenuAsync(slug, code, ct);
+            if (!TryParseChannel(http, out var channel)) return StorefrontNotFound();
+            var result = await menu.GetPublicBranchMenuAsync(slug, code, channel, ct);
             return result is null ? StorefrontNotFound() : Results.Ok(result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
+    }
+
+    /// <summary>Parses the optional ?channel= query value (D-125, B-09):
+    /// absent (or blank) ⇒ true with a null channel (no filtering); a
+    /// defined CatalogChannel name (any case) ⇒ true with that channel;
+    /// anything else ⇒ false, and the caller answers the generic 404.</summary>
+    private static bool TryParseChannel(HttpContext http, out CatalogChannel? channel)
+    {
+        channel = null;
+        var raw = http.Request.Query["channel"].ToString();
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        if (Enum.TryParse<CatalogChannel>(raw.Trim(), ignoreCase: true, out var parsed)
+            && Enum.IsDefined(parsed))
+        {
+            channel = parsed;
+            return true;
+        }
+        return false;
     }
 
     /// <summary>Pins Cache-Control: no-store on every storefront response,

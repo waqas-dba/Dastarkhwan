@@ -188,6 +188,40 @@ public static class OrdersEndpointExtensions
             if (request is null) return InvalidPublicOrder();
             return ToHttp(await service.PlacePublicOrderAsync(slug, code, request, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        // D-125 (B-10): the default-branch route — POST /s/{slug}/orders
+        // places at the store's MAIN branch, delegating to the identical
+        // placement funnel (the service resolves the main branch through
+        // Store's public lookup). Single-branch businesses (the MVP norm)
+        // no longer force the customer client to resolve the main branch
+        // code first. Same discipline as the canonical route above: the
+        // body is read BY HAND under the same 16 KB cap with the same
+        // generic malformed-body failure, and a store with no Active main
+        // branch answers the service's one identical orders.not_found.
+        app.MapPost("/s/{slug}/orders", async (string slug, HttpContext http,
+            IOrderPublicService service, CancellationToken ct) =>
+        {
+            NoStore(http);
+            if (http.Request.ContentLength is > MaxPublicOrderRequestBytes) return InvalidPublicOrder();
+            PublicOrderRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicOrderRequestBytes) return InvalidPublicOrder();
+                }
+                request = JsonSerializer.Deserialize<PublicOrderRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return InvalidPublicOrder();
+            }
+            if (request is null) return InvalidPublicOrder();
+            return ToHttp(await service.PlacePublicOrderAtMainBranchAsync(slug, request, ct));
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         // D-115 (N-20): the status lookup is a POST with the phone in the
         // BODY — the previous GET took it as a query parameter, and URLs
         // (with query strings) are written into proxy, server and browser

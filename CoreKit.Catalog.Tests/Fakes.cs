@@ -250,4 +250,10 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
         string? slug, string? branchCode, CancellationToken ct = default)
         => Task.FromResult(slug is not null && branchCode is not null
             && _branches.TryGetValue((slug, branchCode), out var b) ? b : null);
+
+    public Task<StorePublicBranchIdentity?> GetPublicMainBranchIdentityAsync(
+        string? slug, CancellationToken ct = default)
+        => Task.FromResult(slug is not null && _stores.ContainsKey(slug)
+            ? _branches.Values.FirstOrDefault(b => b.IsMain)
+            : null);
 }

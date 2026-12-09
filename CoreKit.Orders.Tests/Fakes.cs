@@ -215,6 +215,13 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
     public decimal? Longitude { get; set; }
     public bool ReturnNull { get; set; }
 
+    /// <summary>The branch's payment-method toggles (D-125, B-07): all ON by
+    /// default, like a real pre-B-07 branch; a test turns one off to prove
+    /// the matching intent is refused.</summary>
+    public bool CashAtCounterEnabled { get; set; } = true;
+    public bool CashOnDeliveryEnabled { get; set; } = true;
+    public bool ManualTransferEnabled { get; set; } = true;
+
     /// <summary>Every (tenant, branch) the reader was asked for, in call order.</summary>
     public List<(Guid TenantId, Guid BranchId)> Calls { get; } = new();
 
@@ -224,7 +231,8 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
         return Task.FromResult(ReturnNull
             ? null
             : new BranchOrderingSettingsDto(branchId, DeliveryFeeAmount, TaxRatePercent,
-                DeliveryRadiusKm, Latitude, Longitude));
+                DeliveryRadiusKm, Latitude, Longitude,
+                CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled));
     }
 }
 
@@ -331,6 +339,16 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
         string? slug, string? branchCode, CancellationToken ct = default)
         => Task.FromResult(slug is not null && branchCode is not null
             && _branches.TryGetValue((slug, branchCode), out var b) ? b : null);
+
+    /// <summary>The registered main branch for a registered slug (D-125,
+    /// B-10): a branch registered with isMain: false never answers here,
+    /// exactly like the real lookup's IsMain ∧ Active rule.</summary>
+    public Task<StorePublicBranchIdentity?> GetPublicMainBranchIdentityAsync(
+        string? slug, CancellationToken ct = default)
+        => Task.FromResult(slug is not null && _stores.ContainsKey(slug)
+            ? _branches.Where(kv => kv.Key.Slug == slug).Select(kv => kv.Value)
+                .FirstOrDefault(b => b.IsMain)
+            : null);
 }
 
 /// <summary>

@@ -583,12 +583,19 @@ public sealed record CatalogPublicMenuDto(string StoreName, string? BranchCode, 
 public interface ICatalogPublicMenu
 {
     /// <summary>The store-wide published menu for a slug (prices resolved
-    /// without a branch context), or the generic null.</summary>
-    Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CancellationToken ct = default);
+    /// without a branch context), or the generic null. When
+    /// <paramref name="channel"/> is supplied (D-125, B-09), the projection
+    /// additionally applies the per-channel availability leg — an item not
+    /// offered on that channel is absent, exactly as order validation would
+    /// refuse it; when absent, the menu is the channel-agnostic display
+    /// menu (the digital-menu use case, unchanged).</summary>
+    Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CatalogChannel? channel = null, CancellationToken ct = default);
 
     /// <summary>The published menu for one branch of the store behind a slug,
-    /// prices resolved with that branch's overrides, or the generic null.</summary>
-    Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(string? slug, string? branchCode, CancellationToken ct = default);
+    /// prices resolved with that branch's overrides, or the generic null.
+    /// <paramref name="channel"/> behaves exactly as on
+    /// <see cref="GetPublicMenuAsync"/>.</summary>
+    Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(string? slug, string? branchCode, CatalogChannel? channel = null, CancellationToken ct = default);
 }
 
 /// <summary>One line an order wants to buy: the placement (menu item) it refers

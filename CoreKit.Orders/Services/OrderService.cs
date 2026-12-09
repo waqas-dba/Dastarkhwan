@@ -193,7 +193,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // paths (staff session add, customer QR add) construct this with a
         // session; a DineIn input WITHOUT one is rejected in CreateOrderAsync,
         // so no other caller can mint an unattached dine-in order.
-        Guid? TableSessionId = null, Guid? TableId = null);
+        Guid? TableSessionId = null, Guid? TableId = null,
+        // D-125 (B-07): the stated payment intent, threaded through the one
+        // creation path like the discount. Validated against the branch's
+        // payment-method settings (in the ordering-settings read) and
+        // snapshotted; the session paths construct this without one.
+        OrderPaymentIntent? PaymentIntent = null);
 
     public async Task<OrdersResult<OrderDetailDto>> CreateStaffOrderAsync(
         CreateStaffOrderRequest request, CancellationToken ct = default)
@@ -238,7 +243,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
             ActorId, OrderActorKind.Staff,
             request.DiscountType, request.DiscountValue, request.DiscountReason,
-            request.DeliveryLatitude, request.DeliveryLongitude), ct);
+            request.DeliveryLatitude, request.DeliveryLongitude,
+            PaymentIntent: request.PaymentIntent), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
     }
@@ -263,7 +269,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
             ActorUserId: null, OrderActorKind.Customer,
-            DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude), ct);
+            DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude,
+            PaymentIntent: request.PaymentIntent), ct);
         if (!created.IsSuccess)
         {
             // Channel-ineligibility on the public plane collapses into the same
@@ -280,6 +287,23 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .FirstAsync(x => x.Id == created.Value!.Value, ct);
         return OrdersResult<PublicOrderPlacementDto>.Success(
             new PublicOrderPlacementDto(order.OrderNumber, order.OrderStatus));
+    }
+
+    public async Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAtMainBranchAsync(
+        string? slug, PublicOrderRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        // B-10 (D-125): resolve the store's main branch through Store's
+        // public lookup (the same STR-FR-027 visibility gate as every
+        // public read) and delegate to the IDENTICAL placement funnel with
+        // the main branch's public code — the short route is sugar over
+        // the canonical code route, never a second placement path. No
+        // visible store, or no Active main branch, answers the one generic
+        // refusal, indistinguishable from an unknown branch code.
+        var main = await _publicLookup.GetPublicMainBranchIdentityAsync(slug, ct);
+        if (main is null)
+            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        return await PlacePublicOrderAsync(slug, main.Code, request, ct);
     }
 
     /// <summary>
@@ -353,6 +377,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (!Enum.IsDefined(input.DiscountType))
             return Fail<Guid?>("orders.validation",
                 "A discount type must be a defined discount type.", 400);
+        // Payment intent shape (D-125, B-07): an undefined intent value (a
+        // crafted number outside the enum) is a validation failure here, at
+        // Orders' own boundary — the branch-setting leg runs later, against
+        // the ordering-settings read, beside the service-area check.
+        if (input.PaymentIntent is { } statedIntent && !Enum.IsDefined(statedIntent))
+            return Fail<Guid?>("orders.validation",
+                "A payment intent must be a defined payment intent.", 400);
         if (input.DiscountType == OrderDiscountType.None)
         {
             if (input.DiscountValue is not null || !string.IsNullOrWhiteSpace(input.DiscountReason))
@@ -424,6 +455,30 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             input.TenantId, input.BranchId, ct);
         if (settings is null)
             return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+
+        // -- Payment-intent validation (D-125, B-07): a stated intent the
+        // branch has switched OFF is refused here — after eligibility, with
+        // the settings read that carries the toggles, before pricing. The
+        // refusal is channel_not_eligible-STYLE (409, placement refused,
+        // nothing created) under its own code, so clients can tell the
+        // customer "pick another way to pay" instead of a generic failure.
+        // On the public plane the code passes through (see
+        // PlacePublicOrderAsync): the branch's accepted methods are
+        // customer-facing configuration, not an existence signal. An ABSENT
+        // intent is never refused — it is the pre-B-07 behaviour.
+        if (input.PaymentIntent is { } intent)
+        {
+            var accepted = intent switch
+            {
+                OrderPaymentIntent.CashAtCounter => settings.CashAtCounterEnabled,
+                OrderPaymentIntent.CashOnDelivery => settings.CashOnDeliveryEnabled,
+                OrderPaymentIntent.ManualTransfer => settings.ManualTransferEnabled,
+                _ => false
+            };
+            if (!accepted)
+                return Fail<Guid?>("orders.payment_method_not_eligible",
+                    "This branch does not accept the stated payment method.", 409);
+        }
 
         // -- Service-area validation (D-120, F4): after eligibility and the
         // settings read, before pricing. Only a Delivery order against a
@@ -558,6 +613,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // placement fact; null for every non-dine-in order.
             TableSessionId = input.TableSessionId,
             TableId = input.TableId,
+            // Payment intent (D-125, B-07): frozen at placement — a later
+            // payment-methods change never rewrites what this customer
+            // stated. Informational only; PaymentStatus above stays Unpaid.
+            PaymentIntent = input.PaymentIntent,
             Currency = validation.Currency ?? "PKR",
             AmountPaid = 0m,
             CreatedByUserId = input.ActorUserId,
@@ -753,6 +812,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // the same key replayed against a DIFFERENT session is a key
             // reuse, not a replay.
             input.TableSessionId, input.TableId,
+            // D-125 (B-07): the stated payment intent is client-supplied,
+            // so it is part of "the same details" too (the D-118/D-120
+            // precedent) — a replay that changes how the customer says
+            // they will pay is a key reuse, not a replay.
+            input.PaymentIntent,
             string.Join(";", lines));
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
@@ -868,7 +932,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.CreatedAtUtc,
             order.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
                 .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
-                    p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray()));
+                    p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
+            order.PaymentIntent));
     }
 
     public async Task<OrdersResult<IReadOnlyList<KitchenOrderDto>>> GetKitchenQueueAsync(Guid branchId, CancellationToken ct = default)
@@ -1305,7 +1370,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.Subtotal, order.DiscountAmount, order.TaxRatePercent, order.TaxAmount,
             order.DeliveryCharge, order.Total, order.Currency, order.AmountPaid,
             order.Total - (order.AmountPaid - order.AmountRefunded),
-            order.CreatedAtUtc));
+            order.CreatedAtUtc, order.PaymentIntent));
     }
 
     /// <summary>
@@ -1388,5 +1453,29 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
         o.AssignedRiderUserId, o.AssignedRiderAtUtc, o.AssignedRiderByUserId,
         o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm,
-        o.TableSessionId, o.TableId);
+        o.TableSessionId, o.TableId,
+        o.PaymentIntent, CustomerWhatsAppUrl(o));
+
+    /// <summary>The staff one-tap WhatsApp contact for an order's customer
+    /// (D-125, B-11): the D-044 manual-share pattern applied to orders — a
+    /// wa.me click-to-chat URL prefilled with the order number and current
+    /// status, built from the customer's phone ON the order (no cross-module
+    /// contact resolution is needed, unlike the dues list, whose recipient
+    /// phone lives in Identity). The staff member opens it and presses send
+    /// personally; nothing is ever sent automatically (automated WhatsApp
+    /// sending stays a recorded deferral). Null when the order carries no
+    /// usable phone — defensive: placement requires a valid phone today,
+    /// but the projection must never mint a broken URL from a legacy or
+    /// imported row.</summary>
+    private static string? CustomerWhatsAppUrl(Order o)
+    {
+        if (string.IsNullOrWhiteSpace(o.CustomerPhone)) return null;
+        // wa.me requires digits only: the international number without '+'.
+        var digits = o.CustomerPhone.Trim().TrimStart('+');
+        if (digits.Length == 0 || digits.Any(c => c is < '0' or > '9')) return null;
+        var message =
+            $"Hello {o.CustomerName}, this is about your order {o.OrderNumber}. " +
+            $"Its current status is: {o.OrderStatus}. Thank you for ordering with us.";
+        return $"https://wa.me/{digits}?text={Uri.EscapeDataString(message)}";
+    }
 }

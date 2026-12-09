@@ -478,7 +478,8 @@ public sealed partial class StoreService
         row.Latitude, row.Longitude, row.Timezone,
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled, row.DeliveryEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
-        row.DeliveryFeeAmount, row.DeliveryRadiusKm);
+        row.DeliveryFeeAmount, row.DeliveryRadiusKm,
+        row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.ManualTransferEnabled);
 
     private static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
     {

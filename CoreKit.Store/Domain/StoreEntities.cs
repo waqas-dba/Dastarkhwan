@@ -145,6 +145,20 @@ public sealed class StoreBranch
     /// coordinates against the branch's location marker. Written through the
     /// same delivery-settings operation as <see cref="DeliveryFeeAmount"/>.</summary>
     public decimal? DeliveryRadiusKm { get; set; }
+    /// <summary>Whether the branch accepts cash at the counter (D-125,
+    /// B-07): one of the three payment-method toggles. Default TRUE — before
+    /// B-07 every method was implicitly accepted, so an existing branch must
+    /// wake up accepting all three. Written only through the dedicated
+    /// payment-methods operation; Orders reads the trio through
+    /// IBranchOrderingSettingsReader and validates a placement's stated
+    /// payment intent against them.</summary>
+    public bool CashAtCounterEnabled { get; set; } = true;
+    /// <summary>Whether the branch accepts cash on delivery (D-125, B-07).
+    /// See <see cref="CashAtCounterEnabled"/>.</summary>
+    public bool CashOnDeliveryEnabled { get; set; } = true;
+    /// <summary>Whether the branch accepts manual bank transfer (D-125,
+    /// B-07). See <see cref="CashAtCounterEnabled"/>.</summary>
+    public bool ManualTransferEnabled { get; set; } = true;
     public StoreBranchStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }

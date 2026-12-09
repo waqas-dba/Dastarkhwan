@@ -70,6 +70,21 @@ public enum FulfillmentStatus
 /// </summary>
 public enum OrderPaymentMethod { Cash = 0, BankTransferManual = 1 }
 
+/// <summary>
+/// How the customer SAYS they will pay (D-125, B-07): a placement-time
+/// INTENT, stated optionally on the public and staff placement requests,
+/// validated against the branch's payment-method settings (Store) and
+/// snapshotted onto the order. Intent is NOT payment: the order still
+/// starts Unpaid, and Paid still arrives only through the staff
+/// payment-recording path — the intent never auto-confirms anything. It
+/// exists so the branch can refuse a method it does not accept BEFORE the
+/// food is made, and so the receipt can tell the customer what to pay and
+/// how ("to pay: cash on delivery"). Distinct from
+/// <see cref="OrderPaymentMethod"/>, which records how money was actually
+/// collected.
+/// </summary>
+public enum OrderPaymentIntent { CashAtCounter = 0, CashOnDelivery = 1, ManualTransfer = 2 }
+
 /// <summary>Who performed a status transition, recorded on every history row.</summary>
 public enum OrderActorKind { Staff = 0, Customer = 1, System = 2 }
 
@@ -117,7 +132,13 @@ public sealed record CreateStaffOrderRequest(Guid BranchId, OrderChannel Channel
     // both-or-neither, range-checked like Store's branch-marker rules.
     // Consulted at placement only when the branch configures a delivery
     // radius; snapshotted onto the order with the computed distance.
-    decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null);
+    decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null,
+    // D-125 (B-07): the customer's stated payment intent, appended optional.
+    // Validated against the branch's payment-method settings at placement
+    // (a disabled method answers orders.payment_method_not_eligible) and
+    // snapshotted onto the order; absent = no intent stated, today's
+    // behaviour exactly.
+    OrderPaymentIntent? PaymentIntent = null);
 
 /// <summary>
 /// Places an order on the public plane (design §10): the anonymous Website
@@ -136,7 +157,13 @@ public sealed record PublicOrderRequest(IReadOnlyList<OrderLineRequest> Lines,
     // orders.not_found: it is not an existence signal (the customer
     // addressed the branch themselves), so it passes through like
     // orders.price_changed.
-    decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null);
+    decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null,
+    // D-125 (B-07): the customer's stated payment intent — same appended
+    // optional field as the staff request. A disabled-method refusal
+    // answers orders.payment_method_not_eligible and likewise does NOT
+    // collapse to orders.not_found: the branch's accepted methods are
+    // customer-facing configuration, not an existence signal.
+    OrderPaymentIntent? PaymentIntent = null);
 
 /// <summary>What a public placement returns: the speakable order number and its
 /// status — nothing else (no internal ids, no tenant/store detail).</summary>
@@ -203,7 +230,16 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     // belongs to and the table it was placed for (plain values; Store owns
     // the furniture, Orders owns the session). Null on every non-dine-in
     // order.
-    Guid? TableSessionId = null, Guid? TableId = null);
+    Guid? TableSessionId = null, Guid? TableId = null,
+    // D-125 (B-07): the placement-time payment intent snapshot, appended —
+    // null when the placement stated none.
+    OrderPaymentIntent? PaymentIntent = null,
+    // D-125 (B-11): the staff one-tap WhatsApp contact for this order's
+    // customer — a wa.me click-to-chat URL prefilled with the order number
+    // and current status, composed from the customer's phone ON the order
+    // (the D-044 manual-share pattern: staff press send personally, nothing
+    // is sent automatically). Null when the order carries no usable phone.
+    string? CustomerWhatsAppUrl = null);
 
 /// <summary>The list projection: header fields only — items are never loaded for a list.</summary>
 public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
@@ -286,7 +322,11 @@ public sealed record OrderReceiptDto(Guid OrderId, string OrderNumber, Guid Bran
     decimal Subtotal, OrderDiscountType DiscountType, decimal DiscountValue, decimal DiscountAmount, string? DiscountReason,
     decimal TaxRatePercent, decimal TaxAmount, decimal DeliveryCharge, decimal Total, string Currency,
     decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount,
-    DateTime CreatedAtUtc, IReadOnlyList<OrderPaymentDto> Payments);
+    DateTime CreatedAtUtc, IReadOnlyList<OrderPaymentDto> Payments,
+    // D-125 (B-07): the placement-time payment intent snapshot, appended —
+    // the receipt's "to pay: …" line renders from this (e.g. cash on
+    // delivery). Null when the placement stated no intent.
+    OrderPaymentIntent? PaymentIntent = null);
 
 /// <summary>One modifier on a public receipt line (D-119 review fix-up):
 /// name and price delta AS SOLD only — deliberately NO ModifierId, so the
@@ -319,7 +359,12 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     IReadOnlyList<PublicOrderReceiptItemDto> Items,
     decimal Subtotal, decimal DiscountAmount, decimal TaxRatePercent, decimal TaxAmount,
     decimal DeliveryCharge, decimal Total, string Currency, decimal AmountPaid, decimal OutstandingAmount,
-    DateTime CreatedAtUtc);
+    DateTime CreatedAtUtc,
+    // D-125 (B-07): the placement-time payment intent snapshot, appended —
+    // the customer's own receipt shows how they said they will pay. An
+    // intent enum name is not an internal identifier, so it is safe on
+    // this id-free surface.
+    OrderPaymentIntent? PaymentIntent = null);
 
 /// <summary>The public receipt-lookup request body: the customer's phone,
 /// in a POST body exactly like the status lookup (D-115, N-20) — never in
@@ -543,7 +588,8 @@ public sealed class OrdersResult<T>
 /// permission in-layer (the D-030 pattern Catalog/Store follow). Error codes are
 /// orders.* (orders.not_found, orders.invalid_transition,
 /// orders.concurrency_conflict, orders.idempotency_conflict,
-/// orders.price_changed, orders.channel_not_eligible, orders.invalid_amount,
+/// orders.price_changed, orders.channel_not_eligible,
+/// orders.payment_method_not_eligible, orders.invalid_amount,
 /// orders.payment_already_collected, orders.forbidden, orders.tenant_suspended,
 /// orders.delivery_out_of_area, orders.rider_not_member, orders.validation,
 /// orders.session_already_open, orders.session_not_open,
@@ -679,6 +725,16 @@ public interface IOrderPublicService
     /// via the Catalog validator only; an ExpectedTotal mismatch answers
     /// orders.price_changed and creates nothing. Idempotent per §14.</summary>
     Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAsync(string? slug, string? branchCode,
+        PublicOrderRequest request, CancellationToken ct = default);
+
+    /// <summary>Places a Website-channel order at the store's MAIN branch
+    /// (D-125, B-10): the default-branch sugar over
+    /// <see cref="PlacePublicOrderAsync"/> — the main branch is resolved
+    /// through Store's public lookup and the placement delegates to the
+    /// identical funnel with that branch's code. A store with no Active
+    /// main branch (or not publicly visible at all) answers the same
+    /// generic orders.not_found as every other non-servable state.</summary>
+    Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAtMainBranchAsync(string? slug,
         PublicOrderRequest request, CancellationToken ct = default);
 
     /// <summary>The minimal status projection; the customer's phone must match

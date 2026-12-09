@@ -69,7 +69,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     {
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new { x.StoreId, x.DeliveryFeeAmount, x.DeliveryRadiusKm, x.Latitude, x.Longitude })
+            .Select(x => new { x.StoreId, x.DeliveryFeeAmount, x.DeliveryRadiusKm, x.Latitude, x.Longitude,
+                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
         var taxRate = await _db.Stores.AsPlatformAdmin().AsNoTracking()
@@ -78,7 +79,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             .FirstOrDefaultAsync(ct);
         if (taxRate is null) return null;
         return new BranchOrderingSettingsDto(branchId, branch.DeliveryFeeAmount,
-            taxRate.Value, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude);
+            taxRate.Value, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude,
+            branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled, branch.ManualTransferEnabled);
     }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
@@ -312,7 +314,10 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         return new StorePublicProfileDto(store.Slug, store.Name, store.BusinessType,
             store.DescriptionShort, store.DescriptionFull, store.LogoUrl, store.CoverUrl,
             store.Phone, store.WhatsAppNumber, store.WebsiteUrl,
-            digitalMenu, branches);
+            digitalMenu, branches,
+            // B-08 (D-125): the store-wide tax rate joins the profile — the
+            // same value Orders snapshot at placement.
+            store.TaxRatePercent);
     }
 
     public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)
@@ -362,6 +367,25 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         if (store is null) return null;
         return await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.StoreId == store.Id && x.Code == code && x.Status == StoreBranchStatus.Active)
+            .Select(x => new StorePublicBranchIdentity(x.Id, x.Code, x.Name, x.IsMain, x.Timezone))
+            .FirstOrDefaultAsync(ct);
+    }
+
+    // B-10 (D-125): the main-branch leg of the lookup — the same visibility
+    // gate, answering the store's designated main branch when it is Active.
+    // The partial unique index guarantees at most one non-Closed main; the
+    // Active filter here is the public surface's own inclusion rule (the
+    // profile lists Active branches only), so a Suspended main answers the
+    // same null as no main at all.
+
+    public async Task<StorePublicBranchIdentity?> GetPublicMainBranchIdentityAsync(string? slug, CancellationToken ct = default)
+    {
+        // Anonymous path (N-11): explicit RLS system scope, as ResolveTableContextAsync.
+        using var _ = _rls?.EnterSystem();
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        return await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.StoreId == store.Id && x.IsMain && x.Status == StoreBranchStatus.Active)
             .Select(x => new StorePublicBranchIdentity(x.Id, x.Code, x.Name, x.IsMain, x.Timezone))
             .FirstOrDefaultAsync(ct);
     }
@@ -461,7 +485,11 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
                 branch.Phone ?? store.Phone, branch.WhatsAppNumber ?? store.WhatsAppNumber,
                 new StorePublicAvailabilityDto(verdict.IsOpen, verdict.TodayIntervals,
                     verdict.NextOpeningUtc, verdict.NextClosingUtc),
-                channels));
+                channels,
+                // B-08 (D-125): the branch's delivery fee + radius, from the
+                // SAME columns the ordering-settings reader charges from —
+                // the fee shown is the fee charged, by construction.
+                branch.DeliveryFeeAmount, branch.DeliveryRadiusKm));
         }
         return result;
     }

@@ -221,6 +221,11 @@ public static class ServiceComposition
             p.Add("orders.view", "See orders", AccessPermissionScope.TenantOnly);
             p.Add("orders.create", "Create orders", AccessPermissionScope.TenantOnly);
             p.Add("orders.update", "Change orders", AccessPermissionScope.TenantOnly);
+            // D-118 (F1): the APPLYING permission for order-level discounts.
+            // Deliberately separate from discounts.approve below, which names
+            // an approval-above-a-limit workflow that does not exist and is
+            // enforced nowhere; it stays untouched for a future owner ruling.
+            p.Add("orders.discount", "Apply an order discount", AccessPermissionScope.TenantOnly);
             p.Add("kitchen.view", "See the kitchen queue", AccessPermissionScope.TenantOnly);
             p.Add("kitchen.update", "Update kitchen item status", AccessPermissionScope.TenantOnly);
             p.Add("tables.view", "See tables", AccessPermissionScope.TenantOnly);
@@ -231,7 +236,7 @@ public static class ServiceComposition
             p.AddRoleTemplate(
                 "Manager", "Runs the shop day to day",
                 "sales.create", "sales.refund", "products.view", "products.manage",
-                "orders.view", "tables.manage", "discounts.approve",
+                "orders.view", "orders.discount", "tables.manage", "discounts.approve",
                 "tenants.members.read", "tenants.settings.read",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
             p.AddRoleTemplate("Cashier", "Rings up sales", "sales.create", "products.view", "billing.view", "payments.confirm");
@@ -262,7 +267,7 @@ public static class ServiceComposition
                 "store.view", "store.manage",
                 "catalog.view", "catalog.manage",
                 "billing.view", "payments.confirm",
-                "orders.view", "orders.create", "orders.update",
+                "orders.view", "orders.create", "orders.update", "orders.discount",
                 "tables.view", "tables.manage",
                 "kitchen.view", "kitchen.update");
         });

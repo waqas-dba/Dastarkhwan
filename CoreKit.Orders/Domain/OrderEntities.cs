@@ -62,6 +62,28 @@ public sealed class Order
     /// AmountPaid − AmountRefunded; a cancel/reject transition is refused
     /// while that figure is positive.</summary>
     public decimal AmountRefunded { get; set; }
+    // Delivery completion (D-120, F4): the placement geo snapshots and the
+    // rider assignment. Coordinates/distance are frozen at placement (the
+    // audit evidence for the service-area decision); the assignment is the
+    // one mutable group here — re-assignable while the order is
+    // non-terminal, with the assigning actor recorded alongside the stamp
+    // (the module's audit discipline: who + when on every staff action).
+    /// <summary>The customer's delivery latitude as supplied at placement
+    /// (Delivery orders only; null when none was supplied).</summary>
+    public decimal? DeliveryLatitude { get; set; }
+    /// <summary>See <see cref="DeliveryLatitude"/>.</summary>
+    public decimal? DeliveryLongitude { get; set; }
+    /// <summary>The branch→customer great-circle distance computed at
+    /// placement (km), when both the customer coordinates and the branch
+    /// marker were present.</summary>
+    public decimal? DeliveryDistanceKm { get; set; }
+    /// <summary>The staff member assigned to deliver this order; null =
+    /// unassigned. Assignment is NOT a dispatch gate (D-120).</summary>
+    public Guid? AssignedRiderUserId { get; set; }
+    /// <summary>When the current rider assignment was made (UTC).</summary>
+    public DateTime? AssignedRiderAtUtc { get; set; }
+    /// <summary>Which staff member made the current assignment.</summary>
+    public Guid? AssignedRiderByUserId { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

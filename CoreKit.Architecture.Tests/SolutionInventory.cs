@@ -35,6 +35,8 @@ internal static class SolutionInventory
         "CoreKit.Store/CoreKit.Store.csproj",
         "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
         "CoreKit.Catalog/CoreKit.Catalog.csproj",
+        "CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj",
+        "CoreKit.Orders/CoreKit.Orders.csproj",
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
 
@@ -54,6 +56,7 @@ internal static class SolutionInventory
         "CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj",
         "CoreKit.Store.Tests/CoreKit.Store.Tests.csproj",
         "CoreKit.Catalog.Tests/CoreKit.Catalog.Tests.csproj",
+        "CoreKit.Orders.Tests/CoreKit.Orders.Tests.csproj",
         "CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj",
         "CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj",
         "Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj",
@@ -74,6 +77,7 @@ internal static class SolutionInventory
             ["CoreKit.Subscription.Tests/CoreKit.Subscription.Tests.csproj"] = "CoreKit.Subscription.Tests",
             ["CoreKit.Store.Tests/CoreKit.Store.Tests.csproj"] = "CoreKit.Store.Tests",
             ["CoreKit.Catalog.Tests/CoreKit.Catalog.Tests.csproj"] = "CoreKit.Catalog.Tests",
+            ["CoreKit.Orders.Tests/CoreKit.Orders.Tests.csproj"] = "CoreKit.Orders.Tests",
             ["CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj"] = "CoreKit.PostgresSecurity.Tests",
             ["CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj"] = "CoreKit.Identity.Tests",
             ["Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj"] = "Dastarkhwan.Integration.Tests",
@@ -99,6 +103,8 @@ internal static class SolutionInventory
             ["CoreKit.Store/CoreKit.Store.csproj"] = "CoreKit.Store",
             ["CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj"] = "CoreKit.Catalog.Contracts",
             ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = "CoreKit.Catalog",
+            ["CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj"] = "CoreKit.Orders.Contracts",
+            ["CoreKit.Orders/CoreKit.Orders.csproj"] = "CoreKit.Orders",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",
         };
 

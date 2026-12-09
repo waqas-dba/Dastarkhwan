@@ -130,6 +130,53 @@ public sealed class OrdersHttpTests
         Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
     }
 
+    [Fact]
+    public async Task Discount_placement_without_any_tenant_permission_is_403()
+    {
+        // D-118 (F1): a discount-carrying placement from an authenticated
+        // user with NO tenant permissions is refused at the HTTP layer —
+        // the orders.create filter fires before the service's own
+        // orders.discount check ever runs.
+        var token = await RegisterVerifyLoginNoTenantAsync();
+
+        var (status, _) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
+            DiscountOrderBody(Guid.NewGuid(), "http-disc-noperm-1"));
+
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+    }
+
+    [Fact]
+    public async Task Discount_placement_by_the_owner_reaches_the_service()
+    {
+        // The tenant-A owner holds orders.discount through the Owner
+        // template (D-118): the discount fields bind, the service's fresh
+        // discount guard passes, and placement reaches branch resolution —
+        // an unknown branch is the service's own orders.not_found.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/", _fx.TenantAToken,
+            DiscountOrderBody(Guid.NewGuid(), "http-disc-owner-1"));
+
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    private static object DiscountOrderBody(Guid branchId, string idempotencyKey) => new
+    {
+        branchId,
+        channel = 1, // Staff
+        orderType = 0, // Takeaway
+        lines = new[]
+        {
+            new { menuItemId = Guid.NewGuid(), variantId = (Guid?)null, modifierIds = Array.Empty<Guid>(), quantity = 1, notes = (string?)null }
+        },
+        customerName = "Http Customer",
+        customerPhone = "03001234567",
+        idempotencyKey,
+        discountType = 1, // Percent (the host carries no string-enum converter)
+        discountValue = 10m,
+        discountReason = "HTTP discount test",
+    };
+
     // -- Public plane -------------------------------------------------------
 
     [Fact]

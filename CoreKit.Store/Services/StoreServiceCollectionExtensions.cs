@@ -33,6 +33,9 @@ public static class StoreServiceCollectionExtensions
         services.AddScoped<IStoreResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IBranchResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IStoreAvailability>(sp => sp.GetRequiredService<StoreResolver>());
+        // D-118: the ordering-settings read port Orders prices placements
+        // with — its own scoped interface, like the resolvers beside it.
+        services.AddScoped<IBranchOrderingSettingsReader>(sp => sp.GetRequiredService<StoreResolver>());
         // ST-08: registered as its OWN scoped interface so an anonymous handler
         // can be handed only this surface — never the cross-tenant id-based
         // resolvers beside it (STR-SEC-017).

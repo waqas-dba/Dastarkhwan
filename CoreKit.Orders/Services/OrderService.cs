@@ -38,25 +38,40 @@ public sealed class OrderService : IOrderService, IOrderPublicService
     private readonly ICurrentTenant _tenant;
     private readonly IHttpContextAccessor _http;
     private readonly TimeProvider _time;
-    private readonly IOrdersPermissionChecker? _permissions;
-    private readonly IOrdersTenantStatusChecker? _tenantStatus;
-    private readonly IStoreResolver? _stores;
-    private readonly IBranchResolver? _branches;
-    private readonly IStoreAvailability? _availability;
-    private readonly IStorePublicLookup? _publicLookup;
-    private readonly ICatalogOrderValidator? _validator;
-    private readonly ICatalogPublishedMenuReader? _menuReader;
+    private readonly IOrdersPermissionChecker _permissions;
+    private readonly IOrdersTenantStatusChecker _tenantStatus;
+    private readonly IStoreResolver _stores;
+    private readonly IBranchResolver _branches;
+    private readonly IStoreAvailability _availability;
+    private readonly IStorePublicLookup _publicLookup;
+    private readonly ICatalogOrderValidator _validator;
+    private readonly ICatalogPublishedMenuReader _menuReader;
 
+    // D-115 (N-26): every cross-module port is REQUIRED. They were optional
+    // nullable parameters, so a composition that forgot one still booted and
+    // only failed at runtime (a 409 channel_not_eligible on every placement,
+    // or fail-closed 403s) — the host registers all of them (Store/Catalog
+    // resolvers first-class, the permission/tenant-status bridges via
+    // Integration), so requiring them costs nothing and fails fast at
+    // construction, the standard DI posture.
     public OrderService(OrdersDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
-        IOrdersPermissionChecker? permissions = null, IOrdersTenantStatusChecker? tenantStatus = null,
-        IStoreResolver? stores = null, IBranchResolver? branches = null,
-        IStoreAvailability? availability = null, IStorePublicLookup? publicLookup = null,
-        ICatalogOrderValidator? validator = null, ICatalogPublishedMenuReader? menuReader = null)
+        IOrdersPermissionChecker permissions, IOrdersTenantStatusChecker tenantStatus,
+        IStoreResolver stores, IBranchResolver branches,
+        IStoreAvailability availability, IStorePublicLookup publicLookup,
+        ICatalogOrderValidator validator, ICatalogPublishedMenuReader menuReader)
     {
-        _db = db; _tenant = tenant; _http = http; _time = time; _permissions = permissions;
-        _tenantStatus = tenantStatus; _stores = stores; _branches = branches;
-        _availability = availability; _publicLookup = publicLookup;
-        _validator = validator; _menuReader = menuReader;
+        _db = db ?? throw new ArgumentNullException(nameof(db));
+        _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
+        _http = http ?? throw new ArgumentNullException(nameof(http));
+        _time = time ?? throw new ArgumentNullException(nameof(time));
+        _permissions = permissions ?? throw new ArgumentNullException(nameof(permissions));
+        _tenantStatus = tenantStatus ?? throw new ArgumentNullException(nameof(tenantStatus));
+        _stores = stores ?? throw new ArgumentNullException(nameof(stores));
+        _branches = branches ?? throw new ArgumentNullException(nameof(branches));
+        _availability = availability ?? throw new ArgumentNullException(nameof(availability));
+        _publicLookup = publicLookup ?? throw new ArgumentNullException(nameof(publicLookup));
+        _validator = validator ?? throw new ArgumentNullException(nameof(validator));
+        _menuReader = menuReader ?? throw new ArgumentNullException(nameof(menuReader));
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -95,7 +110,7 @@ public sealed class OrderService : IOrderService, IOrderPublicService
     private async Task<OrdersResult<T>?> GuardAsync<T>(string permission, bool fresh, CancellationToken ct)
     {
         if (IsSystemCall) return null;
-        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        if (ActorId is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
@@ -107,7 +122,7 @@ public sealed class OrderService : IOrderService, IOrderPublicService
     private async Task<OrdersResult<T>?> GuardKitchenWriteAsync<T>(CancellationToken ct)
     {
         if (IsSystemCall) return null;
-        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        if (ActorId is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         if (await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.KitchenUpdate, ct)) return null;
         if (await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.Update, ct)) return null;
         return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
@@ -116,13 +131,12 @@ public sealed class OrderService : IOrderService, IOrderPublicService
     private async Task<bool> GuardListAsync(string permission, CancellationToken ct)
     {
         if (IsSystemCall) return true;
-        if (ActorId is null || _permissions is null) return false;
+        if (ActorId is null) return false;
         return await _permissions.HasPermissionAsync(permission, ct);
     }
 
     private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
     {
-        if (_tenantStatus is null) return IsSystemCall;
         try { return await _tenantStatus.IsActiveAsync(tenantId, ct); }
         catch (Exception) when (!ct.IsCancellationRequested) { return false; }
     }
@@ -167,8 +181,6 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         if (request.Channel is not (OrderChannel.Staff or OrderChannel.WhatsApp))
             return Fail<OrderDetailDto>("orders.validation",
                 "Staff-plane creation accepts the Staff or WhatsApp channel only.", 400);
-        if (_stores is null || _branches is null)
-            return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
         var store = await _stores.GetStoreByTenantAsync(tenantId, ct);
         if (store is null)
             return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
@@ -193,8 +205,6 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         // Identical failure for every non-servable state (ST-09 discipline): a
         // hidden/unknown store, an unknown branch and an ineligible branch are
         // indistinguishable from the outside.
-        if (_publicLookup is null)
-            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
         if (store is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
@@ -233,6 +243,17 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         // -- Request validation -------------------------------------------------
         if (input.Lines is null || input.Lines.Count == 0)
             return Fail<Guid?>("orders.validation", "An order needs at least one line.", 400);
+        // Order-size caps (D-115, N-17): the same caps Catalog's validator
+        // enforces (MaxOrderLines / MaxLineQuantity there), checked here so
+        // an unreasonable quantity or line count is a 400 validation
+        // failure at Orders' own boundary too — never a decimal-overflow
+        // 500 from line-total multiplication downstream.
+        if (input.Lines.Count > MaxOrderLines)
+            return Fail<Guid?>("orders.validation",
+                $"An order may contain at most {MaxOrderLines} lines.", 400);
+        if (input.Lines.Any(l => l.Quantity > MaxLineQuantity))
+            return Fail<Guid?>("orders.validation",
+                $"A line quantity may not exceed {MaxLineQuantity}.", 400);
         if (string.IsNullOrWhiteSpace(input.CustomerName) || input.CustomerName.Trim().Length > 160)
             return Fail<Guid?>("orders.validation", "A customer name is required.", 400);
         var phone = OrdersPhone.Normalize(input.CustomerPhoneRaw);
@@ -252,9 +273,6 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             || input.Lines.Any(l => (l.Notes?.Trim().Length ?? 0) > 500))
             return Fail<Guid?>("orders.validation",
                 "An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).", 400);
-        if (_validator is null || _availability is null)
-            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders right now.", 409);
-
         var fingerprint = Fingerprint(input, phone);
 
         // -- Idempotency pre-check (§14: same key + same details ⇒ existing) ---
@@ -271,6 +289,21 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             input.TenantId, input.BranchId, branchChannel, UtcNow, ct);
         if (eligibility is null || !eligibility.IsEligible)
             return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+        // D-115 (N-03): a Delivery order must pass the DELIVERY legs as well,
+        // whatever channel it arrived on. Previously a WhatsApp order with
+        // OrderType=Delivery checked only the WhatsAppOrdering legs, so a
+        // branch with no delivery entitlement, no Delivery channel flag and
+        // items not offered for delivery could still take a delivery order.
+        // The check mirrors the website/staff delivery path exactly: Store
+        // eligibility for BranchChannel.Delivery here, and Catalog Delivery
+        // applicability in the second validation below.
+        if (input.OrderType == OrderType.Delivery && branchChannel != BranchChannel.Delivery)
+        {
+            var deliveryEligibility = await _availability.GetBranchChannelEligibilityAsync(
+                input.TenantId, input.BranchId, BranchChannel.Delivery, UtcNow, ct);
+            if (deliveryEligibility is null || !deliveryEligibility.IsEligible)
+                return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+        }
 
         // -- Pricing: the validator is the ONLY price source --------------------
         var validation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
@@ -280,6 +313,19 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         if (!validation.IsValid)
             return Fail<Guid?>(validation.FailureCode ?? "catalog.not_found",
                 "The order could not be validated against the published menu.", 400);
+        // D-115 (N-03, Catalog leg): every item must ALSO be offered for
+        // Delivery when the order type is Delivery and the source channel
+        // was not already validated as Delivery.
+        if (input.OrderType == OrderType.Delivery && branchChannel != BranchChannel.Delivery)
+        {
+            var deliveryValidation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
+                input.TenantId, input.StoreId, input.BranchId, CatalogChannel.Delivery,
+                input.Lines.Select(l => new CatalogOrderLineRequest(
+                    l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
+            if (!deliveryValidation.IsValid)
+                return Fail<Guid?>(deliveryValidation.FailureCode ?? "catalog.not_found",
+                    "The order could not be validated against the published menu.", 400);
+        }
 
         // DeliveryCharge: no priced source exists today (design §9) — the
         // server sets 0; a client-supplied charge is never an input.
@@ -294,8 +340,7 @@ public sealed class OrderService : IOrderService, IOrderPublicService
                 $"The menu prices have changed; the current total is {total:0.00}.", 409);
 
         // -- Name snapshots from the Guid-bearing published read (§11 (a)) -----
-        var menu = _menuReader is null ? null
-            : await _menuReader.GetPublishedMenuAsync(input.TenantId, input.StoreId, input.BranchId, ct);
+        var menu = await _menuReader.GetPublishedMenuAsync(input.TenantId, input.StoreId, input.BranchId, ct);
         if (menu is null)
             return Fail<Guid?>("catalog.menu_not_published",
                 "The order could not be validated against the published menu.", 400);
@@ -468,9 +513,24 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
+    /// <summary>Order-size caps (D-115, N-17): per-module copy of the caps
+    /// Catalog's validator enforces (CatalogResolver.MaxOrderLines /
+    /// MaxLineQuantity) — 100 lines, 1,000 units per line.</summary>
+    private const int MaxOrderLines = 100;
+    private const int MaxLineQuantity = 1000;
+
     /// <summary>Channel mapping (design §8): WhatsApp provenance checks the
     /// WhatsAppOrdering applicability; Website/Staff check Takeaway, or Delivery
-    /// when the order type is Delivery.</summary>
+    /// when the order type is Delivery. A Delivery order type ADDITIONALLY
+    /// checks the Delivery legs in CreateOrderAsync (D-115, N-03), whatever
+    /// the provenance.
+    /// WalkIn (D-115, N-07): a WalkIn order is a counter sale — the customer
+    /// is physically at the branch and is handed the order there, which IS
+    /// the Takeaway fulfilment shape (AwaitingPickup → HandedOver, the same
+    /// terminal fulfillment). It is therefore eligibility-checked against
+    /// the Takeaway legs deliberately, NOT as a dine-in proxy: dine-in
+    /// ordering remains excluded under D-004 and no DineIn order type
+    /// exists.</summary>
     private static BranchChannel BranchChannelFor(OrderChannel channel, OrderType type)
         => channel == OrderChannel.WhatsApp
             ? BranchChannel.WhatsAppOrdering
@@ -557,21 +617,35 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         var q = _db.Orders.AsNoTracking()
             .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc);
         if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
-        var rows = await q
-            .Select(x => new { x.OrderStatus, x.Channel, x.OrderType, x.Total, x.AmountPaid, x.Currency })
-            .ToListAsync(ct);
-        var live = rows.Where(r => r.OrderStatus is not (OrderStatus.Cancelled or OrderStatus.Rejected)).ToArray();
+        // D-115 (N-22): aggregation happens IN THE DATABASE (GroupBy +
+        // aggregate queries) — the previous implementation loaded the whole
+        // unbounded range into memory and summed there. The DTO contract is
+        // unchanged apart from the two D-115 money fields appended to it.
+        var totalOrders = await q.CountAsync(ct);
+        var byStatus = await q.GroupBy(x => x.OrderStatus)
+            .Select(g => new { g.Key, Count = g.Count() }).ToListAsync(ct);
+        var byChannel = await q.GroupBy(x => x.Channel)
+            .Select(g => new { g.Key, Count = g.Count() }).ToListAsync(ct);
+        var byType = await q.GroupBy(x => x.OrderType)
+            .Select(g => new { g.Key, Count = g.Count() }).ToListAsync(ct);
+        var live = q.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected);
+        var dead = q.Where(x => x.OrderStatus == OrderStatus.Cancelled || x.OrderStatus == OrderStatus.Rejected);
         var report = new OrderSummaryReportDto(
-            fromUtc, toUtc, branchId, rows.Count,
-            rows.GroupBy(r => r.OrderStatus).ToDictionary(g => g.Key, g => g.Count()),
-            rows.GroupBy(r => r.Channel).ToDictionary(g => g.Key, g => g.Count()),
-            rows.GroupBy(r => r.OrderType).ToDictionary(g => g.Key, g => g.Count()),
+            fromUtc, toUtc, branchId, totalOrders,
+            byStatus.ToDictionary(g => g.Key, g => g.Count),
+            byChannel.ToDictionary(g => g.Key, g => g.Count),
+            byType.ToDictionary(g => g.Key, g => g.Count),
             // Sales count Completed only; collected is recorded money, kept
             // distinct from order totals (design §10).
-            rows.Where(r => r.OrderStatus == OrderStatus.Completed).Sum(r => r.Total),
-            live.Sum(r => r.AmountPaid),
-            live.Sum(r => r.Total - r.AmountPaid),
-            rows.FirstOrDefault()?.Currency ?? "PKR");
+            await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.Total, ct) ?? 0m,
+            await live.SumAsync(x => (decimal?)(x.AmountPaid - x.AmountRefunded), ct) ?? 0m,
+            await live.SumAsync(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded)), ct) ?? 0m,
+            await q.Select(x => x.Currency).FirstOrDefaultAsync(ct) ?? "PKR",
+            // D-115 (N-04c): cash collected on cancelled/rejected orders and
+            // not yet refunded stays VISIBLE here instead of vanishing from
+            // every money figure; refunds handed back are reported too.
+            await dead.SumAsync(x => (decimal?)(x.AmountPaid - x.AmountRefunded), ct) ?? 0m,
+            await q.SumAsync(x => (decimal?)x.AmountRefunded, ct) ?? 0m);
         return OrdersResult<OrderSummaryReportDto>.Success(report);
     }
 
@@ -601,6 +675,15 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         if (!OrderStatusTransitions.IsAllowed(from, to))
             return Fail<OrderDetailDto>("orders.invalid_transition",
                 $"An order in {from} cannot move to {to}.", 409);
+        // D-115 (N-04): collected money blocks a cancel/reject until it has
+        // been handed back. Previously a fully-paid order could be cancelled
+        // with the cash simply stranded (PaymentStatus.Refunded was never
+        // assigned anywhere); now the refund path must run first, for the
+        // full collected amount.
+        if (to is OrderStatus.Cancelled or OrderStatus.Rejected
+            && order.AmountPaid - order.AmountRefunded > 0)
+            return Fail<OrderDetailDto>("orders.refund_required",
+                "A refund for the full collected amount must be recorded before this order can be cancelled or rejected.", 409);
         if (OrderStatusTransitions.RequiresReason(from, to) && string.IsNullOrWhiteSpace(request.Reason))
             return Fail<OrderDetailDto>("orders.validation",
                 "A reason is required for this transition.", 400);
@@ -704,19 +787,21 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         var existingPayment = await _db.OrderPayments.AsNoTracking()
             .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
         if (existingPayment is not null)
-            return SamePaymentDetails(existingPayment, request)
+            return existingPayment.Status == PaymentStatus.Paid && SamePaymentDetails(existingPayment, request)
                 ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct))
                 : Fail<OrderDetailDto>("orders.idempotency_conflict",
                     "Idempotency key was already used with different payment details.", 409);
 
-        if (order.PaymentStatus == PaymentStatus.Paid)
+        if (order.PaymentStatus == PaymentStatus.Paid && order.AmountPaid - order.AmountRefunded >= order.Total)
             return Fail<OrderDetailDto>("orders.payment_already_collected",
                 "This order has already been paid in full.", 409);
         if (order.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected)
             return Fail<OrderDetailDto>("orders.invalid_transition",
                 "A payment cannot be recorded against a cancelled or rejected order.", 409);
 
-        var outstanding = order.Total - order.AmountPaid;
+        // Outstanding is NET of refunds: money handed back on a live order
+        // becomes collectable again (review M-1 follow-up, D-115).
+        var outstanding = order.Total - (order.AmountPaid - order.AmountRefunded);
         if (request.Amount > outstanding)
             return Fail<OrderDetailDto>("orders.invalid_amount",
                 "The amount exceeds the order's outstanding balance.", 400);
@@ -757,7 +842,7 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             var winner = await _db.OrderPayments.AsNoTracking()
                 .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
             if (winner is not null)
-                return SamePaymentDetails(winner, request)
+                return winner.Status == PaymentStatus.Paid && SamePaymentDetails(winner, request)
                     ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct))
                     : Fail<OrderDetailDto>("orders.idempotency_conflict",
                         "Idempotency key was already used with different payment details.", 409);
@@ -765,6 +850,112 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         }
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
+
+    /// <summary>
+    /// Records a refund of money collected on an order (D-115, N-04): the
+    /// standard counterpart of <see cref="RecordPaymentAsync"/>, following
+    /// the same discipline — payments.confirm (fresh), append-only,
+    /// idempotency-keyed (§14), D-100 money validation. The refund is stored
+    /// as an OrderPayment row with Status = Refunded: that row is the audit
+    /// record (amount, method, reference, acting user, timestamp), exactly
+    /// as a collection row is. AmountRefunded accumulates; PaymentStatus
+    /// becomes Refunded only when the full collected amount has been handed
+    /// back. Refunding more than the un-refunded collected amount, or
+    /// refunding an order with nothing collected, is refused — a double
+    /// refund is impossible by construction.
+    /// </summary>
+    public async Task<OrdersResult<OrderDetailDto>> RefundPaymentAsync(
+        Guid orderId, RefundOrderPaymentRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (await GuardAsync<OrderDetailDto>(OrdersPermissionNames.PaymentsConfirm, fresh: true, ct) is { } guard)
+            return guard;
+        var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
+        if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
+
+        if (string.IsNullOrWhiteSpace(request.IdempotencyKey) || request.IdempotencyKey.Length > 120)
+            return Fail<OrderDetailDto>("orders.validation",
+                "An idempotency key of at most 120 characters is required.", 400);
+        if ((request.Reference?.Trim().Length ?? 0) > 120)
+            return Fail<OrderDetailDto>("orders.validation",
+                "The refund reference exceeds its maximum length of 120 characters.", 400);
+        var moneyError = OrdersMoney.Validate(request.Amount, "amount")
+            ?? (request.Amount <= 0 ? "The amount must be greater than zero." : null);
+        if (moneyError is not null)
+            return Fail<OrderDetailDto>("orders.invalid_amount", moneyError, 400);
+
+        // Idempotent replay (§14, refunds): the (order, key) unique index
+        // spans collections and refunds alike, so any existing row with this
+        // key decides — a matching REFUND row replays; anything else is a
+        // key reuse with different details.
+        var existing = await _db.OrderPayments.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
+        if (existing is not null)
+            return existing.Status == PaymentStatus.Refunded && SameRefundDetails(existing, request)
+                ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct))
+                : Fail<OrderDetailDto>("orders.idempotency_conflict",
+                    "Idempotency key was already used with different payment details.", 409);
+
+        var refundable = order.AmountPaid - order.AmountRefunded;
+        if (refundable <= 0)
+            return Fail<OrderDetailDto>("orders.nothing_to_refund",
+                "This order has no collected amount left to refund.", 409);
+        if (request.Amount > refundable)
+            return Fail<OrderDetailDto>("orders.invalid_amount",
+                "The refund exceeds the collected amount that has not already been refunded.", 400);
+
+        _db.OrderPayments.Add(new OrderPayment
+        {
+            Id = Guid.NewGuid(),
+            OrderId = order.Id,
+            Method = request.Method,
+            Amount = request.Amount,
+            Status = PaymentStatus.Refunded,
+            RecordedByUserId = ActorId,
+            Reference = string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
+            IdempotencyKey = request.IdempotencyKey,
+            CreatedAtUtc = UtcNow,
+        });
+        order.AmountRefunded += request.Amount;
+        if (order.AmountRefunded >= order.AmountPaid && order.AmountPaid > 0)
+            order.PaymentStatus = PaymentStatus.Refunded;
+        order.UpdatedAtUtc = UtcNow;
+        order.ConcurrencyStamp = Guid.NewGuid();
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                "The order was changed by someone else; reload and retry.", 409);
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            var winner = await _db.OrderPayments.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
+            if (winner is not null)
+                return winner.Status == PaymentStatus.Refunded && SameRefundDetails(winner, request)
+                    ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct))
+                    : Fail<OrderDetailDto>("orders.idempotency_conflict",
+                        "Idempotency key was already used with different payment details.", 409);
+            throw;
+        }
+        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+    }
+
+    /// <summary>Whether a stored REFUND row is the same recording a replayed
+    /// refund request describes (§14): amount, method and reference, with the
+    /// request reference normalized exactly as it was stored.</summary>
+    private static bool SameRefundDetails(OrderPayment payment, RefundOrderPaymentRequest request)
+        => payment.Amount == request.Amount
+           && payment.Method == request.Method
+           && string.Equals(payment.Reference,
+               string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
+               StringComparison.Ordinal);
 
     /// <summary>Whether a stored payment is the SAME recording a replayed
     /// request describes (§14): amount, method AND reference (ORD-17 F-5 —
@@ -788,8 +979,6 @@ public sealed class OrderService : IOrderService, IOrderPublicService
     {
         // Every failure is the same orders.not_found: unknown store, unknown
         // number and a phone mismatch are indistinguishable (no oracle).
-        if (_publicLookup is null)
-            return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
         var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
         var normalizedPhone = OrdersPhone.Normalize(phone);
         if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
@@ -839,7 +1028,7 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         o.Id, o.TenantId, o.StoreId, o.BranchId, o.OrderNumber, o.Channel, o.OrderType,
         o.OrderStatus, o.PaymentStatus, o.FulfillmentStatus,
         o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions, o.Notes,
-        o.Subtotal, o.DeliveryCharge, o.Total, o.Currency, o.AmountPaid,
+        o.Subtotal, o.DeliveryCharge, o.Total, o.Currency, o.AmountPaid, o.AmountRefunded,
         o.CreatedByUserId, o.CreatedAtUtc, o.UpdatedAtUtc, o.ConcurrencyStamp,
         o.Items.Select(ProjectItem).ToArray(),
         o.History.OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id)

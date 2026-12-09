@@ -12,7 +12,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStorePublicProfile, IStorePublicLookup
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -55,6 +55,31 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
             .FirstOrDefaultAsync(ct);
+
+    // Ordering settings (D-118, F1): the branch's delivery fee/radius and
+    // location marker, composed with the PARENT STORE's tax rate in one
+    // flat shape — the store leg is a second indexed probe on the branch's
+    // own StoreId (never request data), and a branch whose store row is
+    // somehow absent answers null like a missing branch (fail closed).
+    // Same resolver discipline as above: explicit tenant, missing = null,
+    // nothing cached — Orders re-reads at every placement so a settings
+    // change takes effect on the next order, never retroactively.
+
+    public async Task<BranchOrderingSettingsDto?> GetBranchOrderingSettingsAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
+    {
+        var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Id == branchId)
+            .Select(x => new { x.StoreId, x.DeliveryFeeAmount, x.DeliveryRadiusKm, x.Latitude, x.Longitude })
+            .FirstOrDefaultAsync(ct);
+        if (branch is null) return null;
+        var taxRate = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.Id == branch.StoreId && x.TenantId == tenantId)
+            .Select(x => (decimal?)x.TaxRatePercent)
+            .FirstOrDefaultAsync(ct);
+        if (taxRate is null) return null;
+        return new BranchOrderingSettingsDto(branchId, branch.DeliveryFeeAmount,
+            taxRate.Value, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude);
+    }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()

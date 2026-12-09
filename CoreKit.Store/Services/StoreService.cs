@@ -470,7 +470,23 @@ public sealed partial class StoreService : IStoreService
     private static StoreDto ToDto(Domain.Store row) => new(row.Id, row.TenantId, row.Name, row.Slug,
         row.DescriptionShort, row.DescriptionFull, row.LogoUrl, row.CoverUrl, row.Phone, row.WhatsAppNumber,
         row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
-        row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType, row.TaxRatePercent);
+
+    /// <summary>
+    /// The D-100 money rule (reject, never round) for Store's own money
+    /// columns, mirroring OrdersMoney/Catalog's per-module copies: a value
+    /// is valid iff it lies in [0, 9,999,999,999,999,999.99] and carries at
+    /// most two decimal places. Store previously held no money column, so
+    /// this copy arrives with the first one (the delivery fee, D-118).
+    /// </summary>
+    internal static string? ValidateStoreMoney(decimal value, string fieldLabel)
+    {
+        if (value < 0 || value > 9_999_999_999_999_999.99m)
+            return $"The {fieldLabel} must be between zero and the supported maximum.";
+        if (decimal.Round(value, 2) != value)
+            return $"The {fieldLabel} must have at most two decimal places.";
+        return null;
+    }
 
     private static string? ValidateProfile(UpdateStoreProfileRequest request)
     {

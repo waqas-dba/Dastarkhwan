@@ -22,6 +22,16 @@ public static class SeedData
     public static readonly Guid BranchB = Guid.Parse("31000000-0000-0000-0000-00000000000b");
     public static readonly Guid BranchTableA = Guid.Parse("32000000-0000-0000-0000-00000000000a");
     public static readonly Guid BranchTableQrA = Guid.Parse("33000000-0000-0000-0000-00000000000a");
+    public static readonly Guid StoreQrA = Guid.Parse("34000000-0000-0000-0000-00000000000a");
+    public static readonly Guid StoreQrB = Guid.Parse("34000000-0000-0000-0000-00000000000b");
+
+    /// <summary>Syntactically valid store-QR token hashes for the seeded
+    /// rows (D-134): the table's check constraint pins length = 64, and the
+    /// two scopes' partial uniques allow exactly one Active row each.</summary>
+    public const string StoreQrTokenHashA =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    public const string StoreQrTokenHashB =
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     /// <summary>A syntactically valid QR token hash for the seeded row: the
     /// table's check constraint pins length("TokenHash") = 64.</summary>
@@ -92,6 +102,9 @@ public static class SeedData
           ('{BranchTableA}','{BranchA}','Table 1',true,{Now},'{Stamp}');
         INSERT INTO store."STO_BranchTableQrs" ("Id","BranchId","TableId","TokenHash","Status","CreatedAtUtc") VALUES
           ('{BranchTableQrA}','{BranchA}','{BranchTableA}','{BranchTableQrTokenHashA}','Active',{Now});
+        INSERT INTO store."STO_StoreQrs" ("Id","StoreId","BranchId","Scope","TokenHash","Status","CreatedAtUtc") VALUES
+          ('{StoreQrA}','{StoreA}',NULL,'Store','{StoreQrTokenHashA}','Active',{Now}),
+          ('{StoreQrB}','{StoreB}','{BranchB}','Branch','{StoreQrTokenHashB}','Active',{Now});
 
         INSERT INTO catalog."CAT_Products" ("Id","TenantId","StoreId","Name","Currency","BasePrice","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{ProductA}','{TenantA}','{StoreA}','Burger A','PKR',500,true,{Now},'{Stamp}'),

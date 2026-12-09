@@ -55,6 +55,46 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     }
 
     [Fact]
+    public async Task StoreQrs_FollowTheirParentStore()
+    {
+        if (!Available) return;
+
+        // D-134 (A-02): STO_StoreQrs is classification (b) child via parent
+        // over STO_Stores (the always-present StoreId). Tenant A sees its
+        // own store-scope row and NOT tenant B's branch-scope row; tenant B
+        // the mirror; the system scope sees both.
+        var forA = await AsAppAsync((c, t) => CountAsync(c, t,
+            """SELECT count(*) FROM store."STO_StoreQrs" """), tenant: SeedData.TenantA);
+        Assert.Equal(1, forA);
+        var aRowUnderB = await AsAppAsync((c, t) => CountAsync(c, t,
+            $"""SELECT count(*) FROM store."STO_StoreQrs" WHERE "Id" = '{SeedData.StoreQrA}' """), tenant: SeedData.TenantB);
+        Assert.Equal(0, aRowUnderB);
+        var forSystem = await AsAppAsync((c, t) => CountAsync(c, t,
+            """SELECT count(*) FROM store."STO_StoreQrs" """), system: true);
+        Assert.Equal(2, forSystem);
+    }
+
+    [Fact]
+    public async Task ChildInsert_StoreQrUnderAnotherTenantsStore_IsRejected()
+    {
+        if (!Available) return;
+
+        // A store QR under tenant B's store, attempted from tenant A's
+        // context: the EXISTS-over-parent WITH CHECK fails even though the
+        // row carries no tenant id of its own.
+        var ex = await Assert.ThrowsAsync<PostgresException>(() => AsAppAsync(async (c, t) =>
+        {
+            await ExecAsync(c, t, $"""
+                INSERT INTO store."STO_StoreQrs" ("Id","StoreId","BranchId","Scope","TokenHash","Status","CreatedAtUtc")
+                VALUES (gen_random_uuid(), '{SeedData.StoreB}', NULL, 'Store', '{new string('d', 64)}', 'Active', now())
+                """);
+            return 0;
+        }, tenant: SeedData.TenantA));
+
+        Assert.Equal("42501", ex.SqlState);
+    }
+
+    [Fact]
     public async Task ChildInsert_WithAnotherTenantsParent_IsRejected()
     {
         if (!Available) return;

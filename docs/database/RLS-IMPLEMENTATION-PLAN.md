@@ -166,14 +166,15 @@ extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
 - **(d) Excluded** — no policy in this gate, with the reason stated. Per D-033 the
   Identity schema is excluded.
 
-**Counts: (a) 27 · (b) 23 · (c) 6 · (d) 6 · total 62 tables.**
-(Policy-bearing: the 27 (a) + 23 (b) + `ACCESS_PlatformMembers` via template
-(d) = 51 tables; the five (c) catalog/reference tables and the six (d) tables
+**Counts: (a) 27 · (b) 24 · (c) 6 · (d) 6 · total 63 tables.**
+(Policy-bearing: the 27 (a) + 24 (b) + `ACCESS_PlatformMembers` via template
+(d) = 52 tables; the five (c) catalog/reference tables and the six (d) tables
 carry no policy. The 46th policy is `ORD_OrderNotifications` (D-119); the
 47th is `ORD_TableSessions` (D-121); the 48th is
 `ORD_OrderNotificationReads` (D-124, B-06); the 49th is `ORD_DataErasureLogs`
 (D-128, B-21); the 50th and 51st are `ORD_Customers` and
-`ORD_CustomerAddresses` (D-131, A-01).)
+`ORD_CustomerAddresses` (D-131, A-01); the 52nd is `STO_StoreQrs`
+(D-134, A-02).)
 
 **Schema `identity`** (`IdentityDbContext`) — no tenant column exists; a user is a
 global identity that can belong to many tenants. Per D-033 the whole schema is
@@ -250,6 +251,7 @@ grandchild sets carry none and are reached through the tenant-filtered branch, a
 | `STO_BranchTables` | none — `BranchId` FK (+ optional `SectionId`) | **(b)** child via parent: `BranchId` → `STO_Branches.Id` (the branch is the tenant chain; the section is a sibling label, not a tenant parent) |
 | `STO_BranchTableQrs` | none — `BranchId` FK + `TableId` FK | **(b)** child via parent: `BranchId` → `STO_Branches.Id`. Note: QR validation is anonymous and establishes tenancy *from* the row's chain (D-052) — at activation it runs under the system branch or a dedicated resolver scope, never a tenant GUC (§7 proof 4 must cover this table explicitly) |
 | `STO_StoreSlugAliases` | none — `StoreId` FK | **(b)** child via parent: `StoreId` → `STO_Stores.Id` (store carries `TenantId`). Slug resolution itself is global by design; the policy governs row visibility, the resolver's system/platform path is §5 |
+| `STO_StoreQrs` | none — `StoreId` FK (+ optional `BranchId` FK) | **(b)** child via parent: `StoreId` → `STO_Stores.Id` (store carries `TenantId`). Added 2026-12-09 (D-134, A-02) with its policy in the `AddStoreQrs` migration that creates the table: policy count 51 → 52. Note: store/branch QR resolution is anonymous and establishes tenancy *from* the row's chain (D-134) — at activation it runs under the system branch, never a tenant GUC (same posture as `STO_BranchTableQrs` above) |
 
 **Schema `catalog`** (`CatalogDbContext`) — added 2026-12-06 (D-079, closing
 audit F-02; classification derived by the audit, §D.6, and verified against the

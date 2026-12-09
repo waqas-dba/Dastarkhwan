@@ -95,11 +95,20 @@ public sealed class StoreTableArchitectureTests
             .ToArray();
         Assert.Equal(new[] { Path.Combine("Services", "TableQrToken.cs") }, rng);
 
+        // A-02 (D-134): the store/branch QR service partial joins the
+        // sanctioned set — it reuses this same helper as-is (no rename, no
+        // second helper), so generation gains exactly one call-site file
+        // and hashing exactly one.
         var generate = files
             .Where(path => File.ReadAllText(path).Contains("TableQrToken.Generate", StringComparison.Ordinal))
             .Select(path => Path.GetRelativePath(storeDir, path))
+            .OrderBy(x => x)
             .ToArray();
-        Assert.Equal(new[] { Path.Combine("Services", "StoreService.Tables.cs") }, generate);
+        Assert.Equal(new[]
+        {
+            Path.Combine("Services", "StoreService.StoreQrs.cs"),
+            Path.Combine("Services", "StoreService.Tables.cs")
+        }, generate);
 
         var hash = files
             .Where(path => File.ReadAllText(path).Contains("TableQrToken.Hash", StringComparison.Ordinal))
@@ -109,6 +118,7 @@ public sealed class StoreTableArchitectureTests
         Assert.Equal(new[]
         {
             Path.Combine("Services", "StoreResolver.cs"),
+            Path.Combine("Services", "StoreService.StoreQrs.cs"),
             Path.Combine("Services", "StoreService.Tables.cs")
         }, hash);
     }

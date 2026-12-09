@@ -476,6 +476,79 @@ public sealed record IssueBranchTableQrResult(BranchTableQrDto Qr, string RawTok
 /// stays the closed server value "revoked" — client text never lands on it.</summary>
 public sealed record RevokeBranchTableQrRequest(string? Reason = null);
 
+/// <summary>Which level a store/branch QR code (A-02, D-134) belongs to:
+/// the store itself, or one of its branches. String-stored like every Store
+/// enum (STR-DB-001).</summary>
+public enum StoreQrScope { Store, Branch }
+
+/// <summary>The lifecycle of one issued store/branch QR code (A-02): Active
+/// from issue until Revoked — rotation is not a third state (a rotated
+/// predecessor is Revoked with RevocationReason "rotated"). No expiry.</summary>
+public enum StoreQrStatus { Active, Revoked }
+
+/// <summary>
+/// The metadata of one store/branch QR code (A-02, PRD §2.2). NEVER carries
+/// the token or its hash: the raw token is disclosed exactly once, in
+/// <see cref="IssueStoreQrResult"/>, and cannot be re-read — a lost token
+/// (or a lost print) is recovered by rotation, never by re-reading.
+/// RevocationReason is a closed, server-set value ("rotated", "revoked",
+/// "store_closed", "branch_closed"), never client input.
+/// </summary>
+public sealed record StoreQrDto(Guid Id, StoreQrScope Scope, Guid StoreId, Guid? BranchId,
+    StoreQrStatus Status, DateTime CreatedAtUtc, DateTime? RevokedAtUtc, string? RevocationReason);
+
+/// <summary>
+/// The result of issuing (or rotating) a store/branch QR code: the new
+/// code's metadata plus the RAW TOKEN, disclosed here and nowhere else,
+/// exactly once (43-char base64url; only its SHA-256 hash is stored).
+/// Issue and rotate are ONE operation: with no live code it issues; with a
+/// live code it revokes that code as "rotated" and issues the new one in
+/// the same save — no grace window.
+/// </summary>
+public sealed record IssueStoreQrResult(StoreQrDto Qr, string RawToken);
+
+/// <summary>Optional operator note for a store/branch QR revocation,
+/// recorded on the AUDIT row only. The QR row's own RevocationReason stays
+/// the closed server value "revoked" — client text never lands on it.</summary>
+public sealed record RevokeStoreQrRequest(string? Reason = null);
+
+/// <summary>
+/// The verified context a valid store/branch QR token resolves to (A-02):
+/// the chain token → store (→ branch), every link checked against its
+/// parent. TRUSTED-INTERNAL ONLY (STR-SEC-017), with the same sanctioned
+/// exception as <see cref="TableContextDto"/>: the sole input is the token
+/// itself, an opaque possession pointer, so no request data can steer its
+/// scope. The DTO carries ids and display names for trusted consumers and
+/// NEVER the token or its hash. The public resolve endpoint projects ONLY
+/// a redirect Location from it — no body DTO is ever projected anonymously.
+///
+/// Resolution requires: the code Active, the pairing intact (a store-scope
+/// row carries no BranchId; a branch-scope row's branch belongs to the
+/// row's store), the branch Active (branch scope), the store Active, and
+/// the tenant Active (T-3) — every failure answers the same null (no
+/// validity oracle). Deliberately NOT legs: no entitlement of any kind, no
+/// IsPublic (the storefront gate decides visibility AFTER the redirect),
+/// no hours/availability.
+/// </summary>
+public sealed record StoreQrContextDto(Guid TenantId, Guid StoreId, string StoreSlug, string StoreName,
+    Guid? BranchId, string? BranchCode, string? BranchName, StoreQrScope Scope);
+
+/// <summary>
+/// Store/branch QR resolution for the anonymous resolve surface (A-02):
+/// given the raw token from a scanned store/branch QR code, answer the
+/// verified context or null. EVERY rejection — malformed token, unknown
+/// hash, revoked/rotated code, pairing mismatch, non-Active branch,
+/// non-Active store, suspended tenant — answers the same null. Checks run
+/// cheap-first: a malformed token costs zero queries. Nothing is cached in
+/// either direction. Registered as its own scoped interface
+/// (ITableContextResolver precedent) so an anonymous handler can be handed
+/// ONLY this surface.
+/// </summary>
+public interface IStoreQrResolver
+{
+    Task<StoreQrContextDto?> ResolveStoreQrAsync(string? token, CancellationToken ct = default);
+}
+
 /// <summary>
 /// The verified table context a valid table QR token resolves to (ST-08,
 /// STR-INT-006): the chain slug → store → branch → table, every link checked
@@ -808,6 +881,22 @@ public interface IStoreService
     Task<StoreResult<BranchTableQrDto?>> GetTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
     Task<StoreResult<IssueBranchTableQrResult>> IssueTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
     Task<StoreResult<BranchTableQrDto>> RevokeTableQrAsync(Guid branchId, Guid tableId, RevokeBranchTableQrRequest request, CancellationToken ct = default);
+
+    // Store/branch QR codes (A-02, PRD §2.2, D-134): the permanent printed
+    // identity of the store and of each branch, on the ST-08 discipline —
+    // hash-only storage, issue-or-rotate as ONE operation per scope, the raw
+    // token returned by that operation only, revocation as a never-gated
+    // kill switch, and NO entitlement gate anywhere (a QR code is printed
+    // identity, not a capability; the capabilities a scan leads to are
+    // gated where they act). Codes may be issued to Draft/Suspended stores
+    // and branches (pre-printing); resolution is the visibility gate.
+
+    Task<StoreResult<StoreQrDto?>> GetStoreQrAsync(CancellationToken ct = default);
+    Task<StoreResult<IssueStoreQrResult>> IssueStoreQrAsync(CancellationToken ct = default);
+    Task<StoreResult<StoreQrDto>> RevokeStoreQrAsync(RevokeStoreQrRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreQrDto?>> GetBranchQrAsync(Guid branchId, CancellationToken ct = default);
+    Task<StoreResult<IssueStoreQrResult>> IssueBranchQrAsync(Guid branchId, CancellationToken ct = default);
+    Task<StoreResult<StoreQrDto>> RevokeBranchQrAsync(Guid branchId, RevokeStoreQrRequest request, CancellationToken ct = default);
 }
 
 /// <summary>The cross-module read view of a tenant's store: identity and lifecycle only,

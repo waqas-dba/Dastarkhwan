@@ -300,6 +300,46 @@ public sealed class BranchTableQr
 }
 
 /// <summary>
+/// One issued store/branch QR code (A-02, PRD §2.2, D-134), in the same
+/// append-only mould as <see cref="BranchTableQr"/>: issue appends a row,
+/// rotation revokes the live row (RevocationReason "rotated") and appends
+/// its successor, revocation closes the live row — history is never
+/// rewritten and a revoked code can never revive. ONE table carries both
+/// scopes: <see cref="StoreId"/> is always present (denormalized onto
+/// branch rows from their branch at issue, exactly as BranchTableQr
+/// denormalizes BranchId, and cross-checked at resolution);
+/// <see cref="BranchId"/> is present iff Scope is Branch — the pairing is
+/// a check constraint, not a convention. ONLY the SHA-256 hash of the token
+/// is stored (lowercase hex, 64 chars); UNIQUE(TokenHash) is the
+/// resolution hot path; at most one Active row per store (store scope) and
+/// per branch (branch scope), structurally (partial unique indexes). No
+/// TenantId, no tenant filter — the fourth sanctioned filter exception, on
+/// exactly the BranchTableQr grounds (STR-SEC-006): public resolution
+/// starts from the token; tenancy is established from the row's chain
+/// (StoreId → Store.TenantId). No navigation collections on Store or
+/// StoreBranch: the relationships are configured from this side only.
+/// </summary>
+public sealed class StoreQr
+{
+    public Guid Id { get; set; }
+    public Guid StoreId { get; set; }
+    public Store Store { get; set; } = null!;
+    public Guid? BranchId { get; set; }
+    public StoreBranch? Branch { get; set; }
+    public StoreQrScope Scope { get; set; }
+    public string TokenHash { get; set; } = null!;
+    public StoreQrStatus Status { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? RevokedAtUtc { get; set; }
+    /// <summary>Closed, server-set value only: "rotated", "revoked",
+    /// "store_closed" or "branch_closed". Client text never lands here (an
+    /// operator's free-text note goes to the audit row, never to this
+    /// column).</summary>
+    public string? RevocationReason { get; set; }
+}
+
+/// <summary>
 /// One weekly opening interval of a branch (ST-06, STR-DB-003): hours are ROWS,
 /// never a JSONB blob — the schedule is relational data with a uniqueness rule
 /// (one interval may not start twice on the same weekday), and a weekday with no

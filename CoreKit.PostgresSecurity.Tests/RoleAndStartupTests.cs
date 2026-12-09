@@ -38,7 +38,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             Assert.Equal(4, bySchema["tenant"]);
             Assert.Equal(6, bySchema["access"]);
             Assert.Equal(7, bySchema["subscription"]);
-            Assert.Equal(9, bySchema["store"]);
+            // D-134 (A-02): STO_StoreQrs (child-via-parent over STO_Stores)
+            // takes store 9 → 10.
+            Assert.Equal(10, bySchema["store"]);
             Assert.Equal(13, bySchema["catalog"]);
             // D-119: ORD_OrderNotifications (tenant-direct) takes orders 6 → 7.
             // D-121: ORD_TableSessions (tenant-direct) takes orders 7 → 8.
@@ -56,7 +58,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
               AND n.nspname IN ('tenant','access','subscription','store','catalog','orders')
             """, owner);
-        Assert.Equal(51L, (long)(await forced.ExecuteScalarAsync())!);
+        Assert.Equal(52L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

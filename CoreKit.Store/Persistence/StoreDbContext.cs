@@ -38,6 +38,7 @@ public sealed class StoreDbContext : DbContext
     public DbSet<BranchSection> BranchSections => Set<BranchSection>();
     public DbSet<BranchTable> BranchTables => Set<BranchTable>();
     public DbSet<BranchTableQr> BranchTableQrs => Set<BranchTableQr>();
+    public DbSet<StoreQr> StoreQrs => Set<StoreQr>();
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
 
@@ -270,6 +271,59 @@ public sealed class StoreDbContext : DbContext
             e.HasIndex(x => x.TableId).IsUnique().HasFilter("\"Status\" = 'Active'");
             e.HasIndex(x => x.BranchId);
             e.HasOne(x => x.Table).WithMany(x => x.Qrs).HasForeignKey(x => x.TableId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<StoreQr>(e =>
+        {
+            // No tenant filter BY DESIGN — the fourth sanctioned exception,
+            // on exactly the BranchTableQr grounds (STR-SEC-006, D-134):
+            // QR resolution starts from the token, not from a tenant
+            // context — the row's chain (StoreId → store) is what
+            // ESTABLISHES tenancy (see StoreResolver). Management access
+            // never touches this set directly: it resolves the
+            // tenant-filtered store/branch first, then loads QR rows by
+            // StoreId/BranchId (the branch-grandchild discipline).
+            e.ToTable("STO_StoreQrs", t =>
+            {
+                // The status/scope vocabularies, the hash shape and the
+                // scope/pairing rule as database backstops (the
+                // BranchTableQr precedent; length() exists on both
+                // PostgreSQL and SQLite, and the pairing check needs only
+                // NULL comparisons — provider-safe).
+                t.HasCheckConstraint("CK_STO_StoreQrs_Status",
+                    "\"Status\" IN ('Active','Revoked')");
+                t.HasCheckConstraint("CK_STO_StoreQrs_Scope",
+                    "\"Scope\" IN ('Store','Branch')");
+                t.HasCheckConstraint("CK_STO_StoreQrs_TokenHashLength",
+                    "length(\"TokenHash\") = 64");
+                t.HasCheckConstraint("CK_STO_StoreQrs_ScopePairing",
+                    "(\"Scope\" = 'Store' AND \"BranchId\" IS NULL) OR (\"Scope\" = 'Branch' AND \"BranchId\" IS NOT NULL)");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.TokenHash).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Scope).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.RevocationReason).HasMaxLength(80);
+            // The unique index IS the resolution hot path: one equality
+            // probe answers "was this token ever issued here".
+            e.HasIndex(x => x.TokenHash).IsUnique();
+            // One live code per scope target, structural: the partial
+            // uniques make a second Active row impossible on either
+            // provider. SQLite's filtered-index semantics need the Scope
+            // literal in the filter alongside the status (a nullable
+            // BranchId cannot be the store-scope filter there), so both
+            // filters carry their scope term.
+            e.HasIndex(x => x.StoreId).IsUnique()
+                .HasFilter("\"Scope\" = 'Store' AND \"Status\" = 'Active'");
+            e.HasIndex(x => x.BranchId).IsUnique()
+                .HasFilter("\"Scope\" = 'Branch' AND \"Status\" = 'Active'");
+            e.HasIndex(x => x.StoreId);
+            e.HasIndex(x => x.BranchId);
+            // Cascade mirrors the slug-alias cascade (stores are never
+            // hard-deleted in the service, so this is a backstop only);
+            // Restrict on the branch mirrors the table→section posture
+            // for optional parents.
+            e.HasOne(x => x.Store).WithMany().HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.Branch).WithMany().HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<StoreSlugAlias>(e =>
         {

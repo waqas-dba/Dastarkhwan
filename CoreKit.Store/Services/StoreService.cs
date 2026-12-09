@@ -408,6 +408,15 @@ public sealed partial class StoreService : IStoreService
         var fromStatus = row.Status;
         row.Status = target;
         Touch(row);
+        // A-02 lifecycle hook (D-134): Close kills the store's printed
+        // codes in the SAME save — the live store-scope QR and every live
+        // branch-scope QR are revoked with reason "store_closed", one
+        // staged audit row per QR under this single store.closed
+        // operation. Suspend does NOT revoke (suspension is reversible;
+        // the resolver gate darkens the codes while the store is not
+        // Active, and reactivation must not force a reprint).
+        if (target == StoreStatus.Closed)
+            await RevokeLiveStoreQrsOnStoreCloseAsync(row, ct);
         StageAudit(row, operation, request?.Reason);
         if (await TrySaveAsync<StoreDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Store {StoreId} of tenant {TenantId} changed status from {FromStatus} to {ToStatus}.",

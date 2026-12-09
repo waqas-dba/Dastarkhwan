@@ -34,4 +34,43 @@ public sealed class StorePublicRateLimitTests : IAsyncLifetime
         Assert.All(statuses.Take(60), s => Assert.Equal(HttpStatusCode.NotFound, s));
         Assert.Equal(HttpStatusCode.TooManyRequests, statuses[60]);
     }
+
+    [Fact]
+    public async Task Store_qr_resolution_draws_from_the_sixty_partition_not_the_strict_one()
+    {
+        // A-02 (D-134): the strict 20/min partition was narrowed to
+        // /qr/table… — a shop-wall store QR scanned by many customers
+        // behind one NAT IP must draw from the generous 60/min partition.
+        // Proof by boundary: if /qr/{token} still sat in the strict
+        // partition, request 21 would already be 429; here requests 1..60
+        // pass the limiter (and 404 on the unknown token) and only the
+        // 61st is rejected.
+        var token = new string('a', 43); // well-formed, never issued
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 61; i++)
+        {
+            using var response = await _host.Client.GetAsync($"/qr/{token}");
+            statuses.Add(response.StatusCode);
+        }
+
+        Assert.All(statuses.Take(60), s => Assert.Equal(HttpStatusCode.NotFound, s));
+        Assert.Equal(HttpStatusCode.TooManyRequests, statuses[60]);
+    }
+
+    [Fact]
+    public async Task Table_qr_validation_keeps_the_strict_twenty_partition()
+    {
+        // The other half of the A-02 split: /qr/table/validate keeps the
+        // strict 20/min/IP partition it was sized for — request 21 is 429.
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 21; i++)
+        {
+            using var content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
+            using var response = await _host.Client.PostAsync("/qr/table/validate", content);
+            statuses.Add(response.StatusCode);
+        }
+
+        Assert.All(statuses.Take(20), s => Assert.Equal(HttpStatusCode.NotFound, s));
+        Assert.Equal(HttpStatusCode.TooManyRequests, statuses[20]);
+    }
 }

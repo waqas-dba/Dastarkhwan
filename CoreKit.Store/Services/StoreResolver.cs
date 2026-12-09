@@ -12,7 +12,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -288,6 +288,87 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         return new TableContextDto(chain.BranchTenantId, chain.StoreId, chain.StoreSlug, chain.StoreName,
             chain.BranchId, chain.BranchCode, chain.BranchName,
             chain.TableId, chain.TableName, chain.SectionId, chain.SectionName);
+    }
+
+    // Store/branch QR resolution (A-02, PRD §2.2, D-134): the table
+    // resolver's oracle-free discipline applied to the store's printed
+    // identity. The token is the association; every rejection answers the
+    // same null — malformed (zero queries, the syntactic gate), unknown
+    // hash (one indexed lookup), revoked/rotated code, scope/pairing
+    // mismatch, branch-scope branch not belonging to the row's store,
+    // non-Active branch, non-Active store, non-Active tenant (T-3, on the
+    // resolver posture: unwired or throwing checker fails closed). Nothing
+    // is cached in either direction.
+    //
+    // Deliberate NON-legs (D-134): no entitlement leg of any kind; no
+    // IsPublic leg — resolution answers "which store is this printed code
+    // for", the storefront's own STR-FR-027 gate answers "may it be seen"
+    // after the redirect; no hours/availability (a valid code scanned at a
+    // closed hour still resolves).
+
+    public async Task<StoreQrContextDto?> ResolveStoreQrAsync(string? token, CancellationToken ct = default)
+    {
+        // Anonymous path (N-11): explicit RLS system scope, as
+        // ResolveTableContextAsync — resolution starts from the token with
+        // no tenant context.
+        using var _ = _rls?.EnterSystem();
+        if (!TableQrToken.IsWellFormed(token)) return null;
+        var tokenHash = TableQrToken.Hash(token!);
+
+        var chain = await (
+            from qr in _db.StoreQrs.AsNoTracking()
+            join store in _db.Stores.AsPlatformAdmin().AsNoTracking() on qr.StoreId equals store.Id
+            join branch in _db.Branches.AsPlatformAdmin().AsNoTracking() on qr.BranchId equals branch.Id into branches
+            from branch in branches.DefaultIfEmpty()
+            where qr.TokenHash == tokenHash
+            select new
+            {
+                QrStatus = qr.Status,
+                QrScope = qr.Scope,
+                QrStoreId = qr.StoreId,
+                QrBranchId = qr.BranchId,
+                StoreId = store.Id,
+                StoreTenantId = store.TenantId,
+                StoreSlug = store.Slug,
+                StoreName = store.Name,
+                StoreStatus = store.Status,
+                BranchId = branch != null ? (Guid?)branch.Id : null,
+                BranchStoreId = branch != null ? (Guid?)branch.StoreId : null,
+                BranchCode = branch != null ? branch.Code : null,
+                BranchName = branch != null ? branch.Name : null,
+                BranchStatus = branch != null ? (StoreBranchStatus?)branch.Status : null
+            }).FirstOrDefaultAsync(ct);
+
+        if (chain is null) return null;
+        if (chain.QrStatus != StoreQrStatus.Active) return null;
+        // Scope/pairing cross-check: a store-scope row carrying a BranchId,
+        // or a branch-scope row missing one, is a forged or corrupted row
+        // and fails closed like any other rejection.
+        if (chain.QrScope == StoreQrScope.Store && chain.QrBranchId is not null) return null;
+        if (chain.QrScope == StoreQrScope.Branch)
+        {
+            if (chain.QrBranchId is null || chain.BranchId is null) return null;
+            // The branch stamped on the row must belong to the row's store
+            // (the QrBranchId cross-check precedent in the table resolver).
+            if (chain.BranchStoreId != chain.QrStoreId) return null;
+            if (chain.BranchStatus != StoreBranchStatus.Active) return null;
+        }
+        if (chain.StoreStatus != StoreStatus.Active) return null;
+
+        // Tenant status (T-3) last, on the resolver posture (D-050):
+        // unwired checker, throwing checker and non-Active tenant all fail
+        // closed. There is NO entitlement leg after this — deliberately.
+        if (_tenantStatus is null) return null;
+        bool tenantActive;
+        try { tenantActive = await _tenantStatus.IsActiveAsync(chain.StoreTenantId, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        if (!tenantActive) return null;
+
+        return new StoreQrContextDto(chain.StoreTenantId, chain.StoreId, chain.StoreSlug, chain.StoreName,
+            chain.QrScope == StoreQrScope.Branch ? chain.BranchId : null,
+            chain.QrScope == StoreQrScope.Branch ? chain.BranchCode : null,
+            chain.QrScope == StoreQrScope.Branch ? chain.BranchName : null,
+            chain.QrScope);
     }
 
     // Public profile (ST-09, STR-FR-027 / §D.10): the anonymous slug surface.

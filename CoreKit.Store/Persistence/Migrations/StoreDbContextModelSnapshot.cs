@@ -585,6 +585,71 @@ namespace CoreKit.Store.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreQr", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RevocationReason")
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId")
+                        .IsUnique()
+                        .HasFilter("\"Scope\" = 'Branch' AND \"Status\" = 'Active'");
+
+                    b.HasIndex("StoreId")
+                        .IsUnique()
+                        .HasFilter("\"Scope\" = 'Store' AND \"Status\" = 'Active'");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.ToTable("STO_StoreQrs", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_StoreQrs_Scope", "\"Scope\" IN ('Store','Branch')");
+
+                            t.HasCheckConstraint("CK_STO_StoreQrs_ScopePairing", "(\"Scope\" = 'Store' AND \"BranchId\" IS NULL) OR (\"Scope\" = 'Branch' AND \"BranchId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_STO_StoreQrs_Status", "\"Status\" IN ('Active','Revoked')");
+
+                            t.HasCheckConstraint("CK_STO_StoreQrs_TokenHashLength", "length(\"TokenHash\") = 64");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.StoreSlugAlias", b =>
                 {
                     b.Property<Guid>("Id")
@@ -681,6 +746,24 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasForeignKey("StoreId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.Navigation("Store");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreQr", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Store.Domain.Store", "Store")
+                        .WithMany()
+                        .HasForeignKey("StoreId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Branch");
 
                     b.Navigation("Store");
                 });

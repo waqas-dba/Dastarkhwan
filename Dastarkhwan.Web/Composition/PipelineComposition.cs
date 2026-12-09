@@ -227,6 +227,7 @@ public static class PipelineComposition
         app.MapSubscription();
         app.MapStore();
         app.MapStoreQrValidation();
+        app.MapStoreQrResolution();
         app.MapStorefront();
         app.MapCatalog();
         app.MapOrders();

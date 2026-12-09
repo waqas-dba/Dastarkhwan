@@ -40,6 +40,10 @@ public static class StoreServiceCollectionExtensions
         // can be handed only this surface — never the cross-tenant id-based
         // resolvers beside it (STR-SEC-017).
         services.AddScoped<ITableContextResolver>(sp => sp.GetRequiredService<StoreResolver>());
+        // A-02: the same discipline for store/branch QR resolution — its
+        // own scoped interface, the only Store surface the anonymous
+        // resolve handler may be handed.
+        services.AddScoped<IStoreQrResolver>(sp => sp.GetRequiredService<StoreResolver>());
         // ST-09: the same discipline for the public profile — its own scoped
         // interface, the only Store surface an anonymous storefront handler
         // may be handed (its inputs are the public slug/code, its outputs are

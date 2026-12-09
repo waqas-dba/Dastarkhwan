@@ -430,6 +430,13 @@ public sealed partial class StoreService
                 row.Status = target;
                 if (target == StoreBranchStatus.Closed) row.IsMain = false;
                 Touch(row);
+                // A-02 lifecycle hook (D-134): Close kills the branch's
+                // printed code in the SAME save — its live branch-scope QR
+                // is revoked with reason "branch_closed", one staged audit
+                // row under this single branch.closed operation. Suspend
+                // does NOT revoke (see the store funnel's note).
+                if (target == StoreBranchStatus.Closed)
+                    await RevokeLiveBranchQrOnBranchCloseAsync(store, row, ct);
                 StageBranchAudit(store, row, operation, request?.Reason);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);

@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using QRCoder;
 
 namespace Dastarkhwan.Integration.Endpoints;
 
@@ -183,7 +184,115 @@ public static class StoreEndpointExtensions
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/revoke", async (Guid branchId, Guid tableId, RevokeBranchTableQrRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.RevokeTableQrAsync(branchId, tableId, request ?? new RevokeBranchTableQrRequest(), ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Store/branch QR codes (A-02, PRD §2.2, D-134): the store's and each
+        // branch's permanent printed identity. Same discipline as table QR —
+        // reads store.view, writes store.manage fresh + tenant.write — plus
+        // response shaping at THIS layer (composition above the module): the
+        // JSON issue endpoints wrap the service result in
+        // StoreQrIssueResponse carrying the composed PayloadUrl, and the
+        // image endpoints render that same payload to a downloadable PNG.
+        // The service result itself is unchanged and Store never renders.
+        group.MapGet("/qr", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetStoreQrAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapPost("/qr", async (HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
+        {
+            var result = await service.IssueStoreQrAsync(ct);
+            return result.IsSuccess
+                ? Results.Ok(new StoreQrIssueResponse(result.Value!.Qr, result.Value.RawToken,
+                    ComposePayloadUrl(http, options, result.Value.RawToken)))
+                : ToHttp(result);
+        }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/qr/revoke", async (RevokeStoreQrRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.RevokeStoreQrAsync(request ?? new RevokeStoreQrRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapGet("/branches/{branchId:guid}/qr", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetBranchQrAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapPost("/branches/{branchId:guid}/qr", async (Guid branchId, HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
+        {
+            var result = await service.IssueBranchQrAsync(branchId, ct);
+            return result.IsSuccess
+                ? Results.Ok(new StoreQrIssueResponse(result.Value!.Qr, result.Value.RawToken,
+                    ComposePayloadUrl(http, options, result.Value.RawToken)))
+                : ToHttp(result);
+        }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/qr/revoke", async (Guid branchId, RevokeStoreQrRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.RevokeBranchQrAsync(branchId, request ?? new RevokeStoreQrRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // QR images (A-02): because storage is hash-only, the raw token
+        // exists exactly once — at issue/rotate — so rendering is
+        // inseparable from issuance (the ST-08 lost-token doctrine applied
+        // to print: a lost PNG is recovered by rotating and reprinting,
+        // never by re-reading). These routes therefore perform
+        // issue-or-rotate through the same service methods and then render;
+        // on service failure they answer the normal Problem via ToHttp —
+        // the handler branches on IsSuccess BEFORE rendering, so no
+        // half-rendered success exists.
+        group.MapPost("/qr/image", async (HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
+        {
+            var result = await service.IssueStoreQrAsync(ct);
+            if (!result.IsSuccess) return ToHttp(result);
+            var store = await service.GetCurrentStoreAsync(ct);
+            var slug = store.IsSuccess ? store.Value!.Slug : result.Value!.Qr.StoreId.ToString("N");
+            NoStore(http);
+            return Results.File(RenderQrPng(ComposePayloadUrl(http, options, result.Value!.RawToken)),
+                "image/png", $"dastarkhwan-qr-store-{slug}.png");
+        }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/qr/image", async (Guid branchId, HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
+        {
+            var result = await service.IssueBranchQrAsync(branchId, ct);
+            if (!result.IsSuccess) return ToHttp(result);
+            var store = await service.GetCurrentStoreAsync(ct);
+            var slug = store.IsSuccess ? store.Value!.Slug : result.Value!.Qr.StoreId.ToString("N");
+            var branch = await service.GetBranchAsync(branchId, ct);
+            var code = branch.IsSuccess ? branch.Value!.Code : branchId.ToString("N");
+            NoStore(http);
+            return Results.File(RenderQrPng(ComposePayloadUrl(http, options, result.Value!.RawToken)),
+                "image/png", $"dastarkhwan-qr-branch-{slug}-{code}.png");
+        }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         return app;
+    }
+
+    /// <summary>Composes the absolute payload URL minted into print:
+    /// {PublicBaseUrl}/qr/{rawToken}. The base is the Web-composition
+    /// config value PublicStorefront:BaseUrl (absolute, no trailing slash)
+    /// — NEVER the request Host, so a request arriving via a merchant
+    /// custom domain still mints payloads on the Dastarkhwan-controlled
+    /// host (§11). Fallback when unset: the request scheme + host
+    /// (development only; production launch data sets it explicitly).</summary>
+    private static string ComposePayloadUrl(HttpContext http, PublicStorefrontOptions options, string rawToken)
+    {
+        var baseUrl = string.IsNullOrWhiteSpace(options.BaseUrl)
+            ? $"{http.Request.Scheme}://{http.Request.Host.Value}"
+            : options.BaseUrl.TrimEnd('/');
+        return $"{baseUrl}/qr/{rawToken}";
+    }
+
+    /// <summary>Renders a payload to PNG bytes with QRCoder's
+    /// PngByteQRCode (pure managed, no System.Drawing dependency — the
+    /// decisive property on this Linux-hosted stack), ECC level Q,
+    /// 20 px/module. QRCoder is referenced ONLY by Dastarkhwan.Integration
+    /// (D-134); CoreKit.Store never renders.</summary>
+    private static byte[] RenderQrPng(string payload)
+    {
+        using var generator = new QRCodeGenerator();
+        using var data = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.Q);
+        using var renderer = new PngByteQRCode(data);
+        return renderer.GetGraphic(20);
+    }
+
+    /// <summary>Registers the PublicStorefront options as a singleton from
+    /// Web-composition configuration (section "PublicStorefront", key
+    /// "BaseUrl"), consumed by the Integration endpoint layer above. The
+    /// production value is launch data; the build ships config + the
+    /// development fallback only.</summary>
+    public static IServiceCollection AddPublicStorefrontOptions(this IServiceCollection services, IConfiguration configuration)
+    {
+        var baseUrl = configuration.GetSection("PublicStorefront")["BaseUrl"];
+        services.AddSingleton(new PublicStorefrontOptions(
+            string.IsNullOrWhiteSpace(baseUrl) ? null : baseUrl.Trim().TrimEnd('/')));
+        return services;
     }
 
     /// <summary>The rate-limit policy every anonymous Store route carries
@@ -340,6 +449,38 @@ public static class StoreEndpointExtensions
         return app;
     }
 
+    /// <summary>
+    /// The public store/branch QR resolve route (A-02, PRD §2.2/§11): a
+    /// SEPARATE mapping beside MapStoreQrValidation. A store/branch QR is
+    /// scanned by a customer's camera app with no Dastarkhwan page loaded
+    /// yet, so the payload minted into print is a plain navigable GET URL —
+    /// {PublicStorefront:BaseUrl}/qr/{token} — and this route is its
+    /// landing. Anonymous is opted into on THIS endpoint only; the handler
+    /// is handed only IStoreQrResolver (STR-SEC-017). Every failure answers
+    /// one identical 404 Problem (store.qr_invalid, "The QR code is not
+    /// valid."); success answers 302 Found — never 301/308, because a
+    /// permanent redirect would be cached and would defeat revoke/rotate —
+    /// to the RELATIVE canonical storefront path (/s/{slug} or
+    /// /s/{slug}/branches/{code}) on whatever host served the request. The
+    /// storefront's own visibility gate then decides what the customer
+    /// sees; the resolver deliberately does not check IsPublic (D-134).
+    /// Cache-Control: no-store rides success and failure alike.
+    /// </summary>
+    public static IEndpointRouteBuilder MapStoreQrResolution(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/qr/{token}", async (string token, HttpContext http, IStoreQrResolver resolver, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var context = await resolver.ResolveStoreQrAsync(token, ct);
+            if (context is null) return StoreQrInvalid();
+            var location = context.Scope == StoreQrScope.Branch
+                ? $"/s/{context.StoreSlug}/branches/{context.BranchCode}"
+                : $"/s/{context.StoreSlug}";
+            return Results.Redirect(location);
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        return app;
+    }
+
     /// <summary>Parses the optional ?channel= query value (D-125, B-09):
     /// absent (or blank) ⇒ true with a null channel (no filtering); a
     /// defined CatalogChannel name (any case) ⇒ true with that channel;
@@ -377,6 +518,13 @@ public static class StoreEndpointExtensions
     private static IResult QrInvalid() => CanonicalProblem.Create(
         "store", "store.qr_invalid", "The table QR code is not valid.", StatusCodes.Status404NotFound);
 
+    /// <summary>The one generic store/branch QR resolve failure (A-02):
+    /// identical status, code, message and body shape for every rejection
+    /// reason (malformed, unknown, revoked, rotated, inactive, suspended —
+    /// there is no entitlement leg).</summary>
+    private static IResult StoreQrInvalid() => CanonicalProblem.Create(
+        "store", "store.qr_invalid", "The QR code is not valid.", StatusCodes.Status404NotFound);
+
     /// <summary>Registers the "store.public" policy beside the host's other
     /// rate-limit policies (the AddTenantRateLimiting precedent).</summary>
     public static IServiceCollection AddStorePublicRateLimiting(this IServiceCollection services, IConfiguration configuration)
@@ -396,7 +544,14 @@ public static class StoreEndpointExtensions
                 // online guessing of a 256-bit space a non-event. All other
                 // anonymous Store routes share the generous partition (a
                 // storefront page legitimately fans out).
-                return httpContext.Request.Path.StartsWithSegments("/qr")
+                // A-02 narrowing (D-134): the strict partition covers the
+                // TABLE token paths (/qr/table…) only. The store/branch
+                // resolve route /qr/{token} falls into the generous
+                // 60/min/IP partition with the rest of the storefront — a
+                // shop-wall QR is scanned by many customers behind one
+                // carrier-grade NAT egress IP, and 20/min would 429
+                // legitimate shoppers at a busy branch.
+                return httpContext.Request.Path.StartsWithSegments("/qr/table")
                     ? RateLimitPartition.GetFixedWindowLimiter(
                         $"store-public:qr:ip:{ip}",
                         _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 })
@@ -425,3 +580,18 @@ public sealed record ValidateTableQrRequest(string? Token);
 /// status fields, no entitlement or availability data (§D.10 allow-list).</summary>
 public sealed record TableQrValidationResponse(string StoreName, string BranchName, string TableName,
     string? SectionName, string StoreSlug);
+
+/// <summary>The Web-composition canonical base for minted QR payloads
+/// (A-02, D-134): section "PublicStorefront", key "BaseUrl" — absolute, no
+/// trailing slash, on the Dastarkhwan-controlled host. Null when unset, in
+/// which case the endpoint layer falls back to the request scheme + host
+/// (development only). Registered as a singleton; NOT Store-module config
+/// (Store returns tokens; URL composition is a host concern).</summary>
+public sealed record PublicStorefrontOptions(string? BaseUrl);
+
+/// <summary>The JSON issue response for a store/branch QR (A-02): the
+/// service's IssueStoreQrResult (metadata + the raw token, disclosed exactly
+/// once) plus the PayloadUrl composed at this endpoint layer — the absolute
+/// resolve URL a client renders into print if it does not use the PNG
+/// endpoint. Local to Integration: the service result itself is unchanged.</summary>
+public sealed record StoreQrIssueResponse(StoreQrDto Qr, string RawToken, string PayloadUrl);

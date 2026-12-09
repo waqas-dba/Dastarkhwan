@@ -158,6 +158,9 @@ public static class ServiceComposition
     {
         builder.Services.AddTenantRateLimiting(builder.Configuration);
         builder.Services.AddStorePublicRateLimiting(builder.Configuration);
+        // A-02 (D-134): the PublicStorefront:BaseUrl singleton the QR
+        // endpoint layer composes minted payloads from.
+        builder.Services.AddPublicStorefrontOptions(builder.Configuration);
         builder.Services.AddAccessRateLimiting();
         builder.Services.AddRateLimiter(options =>
         {

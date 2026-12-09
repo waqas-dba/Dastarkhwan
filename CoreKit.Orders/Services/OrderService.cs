@@ -32,7 +32,7 @@ namespace CoreKit.Orders.Services;
 /// Cross-module data is consumed only through contracts — never another
 /// module's DbContext.
 /// </summary>
-public sealed partial class OrderService : IOrderService, IOrderPublicService
+public sealed partial class OrderService : IOrderService, IOrderPublicService, ITableSessionService
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
 
@@ -50,6 +50,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
     private readonly ICatalogPublishedMenuReader _menuReader;
     private readonly IBranchOrderingSettingsReader _orderingSettings;
     private readonly IOrdersStaffMembershipChecker _membership;
+    private readonly ITableContextResolver _tableContexts;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -64,7 +65,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         IStoreAvailability availability, IStorePublicLookup publicLookup,
         ICatalogOrderValidator validator, ICatalogPublishedMenuReader menuReader,
         IBranchOrderingSettingsReader orderingSettings,
-        IOrdersStaffMembershipChecker membership)
+        IOrdersStaffMembershipChecker membership,
+        ITableContextResolver tableContexts)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -80,6 +82,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         _menuReader = menuReader ?? throw new ArgumentNullException(nameof(menuReader));
         _orderingSettings = orderingSettings ?? throw new ArgumentNullException(nameof(orderingSettings));
         _membership = membership ?? throw new ArgumentNullException(nameof(membership));
+        _tableContexts = tableContexts ?? throw new ArgumentNullException(nameof(tableContexts));
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -184,7 +187,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         // creation path like the discount. Both planes may supply them; the
         // service-area check in CreateOrderAsync decides whether they are
         // required (branch radius configured) or merely snapshotted.
-        decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null);
+        decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null,
+        // D-121: the dine-in session link, threaded through the one creation
+        // path like the discount and the coordinates. Only the two session
+        // paths (staff session add, customer QR add) construct this with a
+        // session; a DineIn input WITHOUT one is rejected in CreateOrderAsync,
+        // so no other caller can mint an unattached dine-in order.
+        Guid? TableSessionId = null, Guid? TableId = null);
 
     public async Task<OrdersResult<OrderDetailDto>> CreateStaffOrderAsync(
         CreateStaffOrderRequest request, CancellationToken ct = default)
@@ -199,6 +208,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         if (request.Channel is not (OrderChannel.Staff or OrderChannel.WhatsApp))
             return Fail<OrderDetailDto>("orders.validation",
                 "Staff-plane creation accepts the Staff or WhatsApp channel only.", 400);
+        // D-121 (F5): a dine-in order exists only ON a table session, and
+        // sessions are reached through the dedicated session paths
+        // (ITableSessionService.AddSessionOrderAsync / the customer QR add) —
+        // never through this generic create, where a client-supplied session
+        // id could attach an order to a session it does not own.
+        if (request.OrderType == OrderType.DineIn)
+            return Fail<OrderDetailDto>("orders.validation",
+                "A dine-in order is placed on a table session, not through staff order creation.", 400);
         // D-118: a discount is an additional privilege on top of creation —
         // applying one requires the orders.discount permission, fresh-checked
         // like every write, before any placement work runs. A caller without
@@ -271,9 +288,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
     /// eligibility → ordering-settings read → service-area validation (D-120,
     /// Delivery + configured radius only) → validator pricing → expected-total
     /// check → numbered insert inside one transaction (advisory-locked
-    /// counter) → unique-race re-read. Staff, public and WhatsApp placements
-    /// ALL pass through here, so the delivery legs (D-115) and the area check
-    /// land on every channel by construction.
+    /// counter), with the dine-in session re-validated inside that transaction
+    /// before the insert (D-121 review fix-up L-1) → unique-race re-read.
+    /// Staff, public and WhatsApp placements ALL pass through here, so the
+    /// delivery legs (D-115) and the area check land on every channel by
+    /// construction.
     /// </summary>
     private async Task<OrdersResult<Guid?>> CreateOrderAsync(CreationInput input, CancellationToken ct)
     {
@@ -351,6 +370,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
                 return Fail<Guid?>("orders.validation",
                     "A discount requires a reason of at most 500 characters.", 400);
         }
+        // Dine-in link (D-121): a DineIn order MUST ride on a table session —
+        // the two session paths are the only constructors that supply one,
+        // so this leg makes an unattached dine-in order structurally
+        // impossible on every other path (including the generic public
+        // placement, which is branch-addressed, not table-addressed).
+        if (input.OrderType == OrderType.DineIn && input.TableSessionId is null)
+            return Fail<Guid?>("orders.validation",
+                "A dine-in order requires an open table session.", 400);
         var fingerprint = Fingerprint(input, phone);
 
         // -- Idempotency pre-check (§14: same key + same details ⇒ existing) ---
@@ -527,6 +554,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             TaxRatePercent = settings.TaxRatePercent,
             TaxAmount = taxAmount,
             Total = total,
+            // Dine-in link (D-121): frozen at placement like every other
+            // placement fact; null for every non-dine-in order.
+            TableSessionId = input.TableSessionId,
+            TableId = input.TableId,
             Currency = validation.Currency ?? "PKR",
             AmountPaid = 0m,
             CreatedByUserId = input.ActorUserId,
@@ -592,6 +623,37 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
         try
         {
+            // D-121 review fix-up (L-1, N-1): the session link is re-validated
+            // INSIDE the placement transaction, immediately before the insert.
+            // The session paths pre-check Status == Open on a no-tracking read
+            // BEFORE delegating here, but a request-bill/close committed in the
+            // window between that pre-check and this insert would otherwise
+            // leave a live order attached to a BillRequested/Closed session.
+            // This read is the backstop: AsNoTracking (never a possibly stale
+            // tracked instance) under an explicit tenant — IgnoreQueryFilters
+            // + TenantId == input.TenantId, the FindByIdempotencyKeyAsync
+            // pattern this method already uses, so it works identically on
+            // the staff plane (ambient tenant) and the public QR plane (no
+            // ambient tenant) while still requiring the session to belong to
+            // the order's tenant. The check is also REFERENTIAL (N-1): the
+            // session must exist, sit on the input's branch, and — when the
+            // input carries a table — sit on that table. Any failure answers
+            // orders.session_not_open (409) before any row is written; the QR
+            // caller collapses it to its identical orders.not_found like its
+            // other non-passthrough failures, the staff path surfaces it.
+            if (input.TableSessionId is { } sessionId)
+            {
+                var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
+                    .FirstOrDefaultAsync(x => x.TenantId == input.TenantId && x.Id == sessionId, ct);
+                if (session is null || session.Status != TableSessionStatus.Open
+                    || session.BranchId != input.BranchId
+                    || (input.TableId is { } tableId && session.TableId != tableId))
+                {
+                    await tx.RollbackAsync(ct);
+                    return Fail<Guid?>("orders.session_not_open",
+                        "Orders can only be added to an open table session.", 409);
+                }
+            }
             order.OrderNumber = await AllocateOrderNumberAsync(input, now, ct);
             _db.Orders.Add(order);
             // D-119 (F3): the staff NewOrder notification is staged in the
@@ -687,6 +749,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             // a replay. The computed distance is NOT fingerprinted: it is
             // server-derived, exactly like prices and tax.
             input.DeliveryLatitude, input.DeliveryLongitude,
+            // D-121: the session link is part of "the same details" too —
+            // the same key replayed against a DIFFERENT session is a key
+            // reuse, not a replay.
+            input.TableSessionId, input.TableId,
             string.Join(";", lines));
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
@@ -706,16 +772,25 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
     /// is physically at the branch and is handed the order there, which IS
     /// the Takeaway fulfilment shape (AwaitingPickup → HandedOver, the same
     /// terminal fulfillment). It is therefore eligibility-checked against
-    /// the Takeaway legs deliberately, NOT as a dine-in proxy: dine-in
-    /// ordering remains excluded under D-004 and no DineIn order type
-    /// exists.</summary>
+    /// the Takeaway legs deliberately, NOT as a dine-in proxy.
+    /// DineIn (D-121, F5 — AMENDS D-004): a DineIn order type maps to the
+    /// DineIn legs (single-channel, unlike Delivery's dual leg): the
+    /// ordering.dine_in entitlement ∧ the branch DineIn flag ∧ open, and
+    /// Catalog item DineIn applicability. The mapping is checked BEFORE the
+    /// WhatsApp branch — a WhatsApp dine-in order never reaches here (the
+    /// staff plane requires Channel == Staff for session orders, and the
+    /// generic staff create rejects DineIn outright; the customer path is
+    /// the QR add, Channel == Website).</summary>
     private static BranchChannel BranchChannelFor(OrderChannel channel, OrderType type)
-        => channel == OrderChannel.WhatsApp
-            ? BranchChannel.WhatsAppOrdering
-            : type == OrderType.Delivery ? BranchChannel.Delivery : BranchChannel.Takeaway;
+        => type == OrderType.DineIn
+            ? BranchChannel.DineIn
+            : channel == OrderChannel.WhatsApp
+                ? BranchChannel.WhatsAppOrdering
+                : type == OrderType.Delivery ? BranchChannel.Delivery : BranchChannel.Takeaway;
 
     private static CatalogChannel CatalogChannelFor(BranchChannel channel) => channel switch
     {
+        BranchChannel.DineIn => CatalogChannel.DineIn,
         BranchChannel.Delivery => CatalogChannel.Delivery,
         BranchChannel.WhatsAppOrdering => CatalogChannel.WhatsAppOrdering,
         _ => CatalogChannel.Takeaway,
@@ -1312,5 +1387,6 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
                 p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
         o.AssignedRiderUserId, o.AssignedRiderAtUtc, o.AssignedRiderByUserId,
-        o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm);
+        o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm,
+        o.TableSessionId, o.TableId);
 }

@@ -5,6 +5,9 @@ using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Models;
+using Dastarkhwan.Integration.Endpoints;
+using Dastarkhwan.Integration.Validation;
+using FluentValidation;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -67,19 +70,24 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
     private readonly IAuthService _auth;
     private readonly IServiceProvider _services;
     private readonly ILogger<OnboardingBusinessService> _logger;
+    private readonly IValidator<CreateOnboardingBusinessRequest> _businessValidator;
 
     public OnboardingBusinessService(
         ITenantService tenantService,
         IAccessMaintenance maintenance,
         IAuthService auth,
         IServiceProvider services,
-        ILogger<OnboardingBusinessService> logger)
+        ILogger<OnboardingBusinessService> logger,
+        IValidator<CreateOnboardingBusinessRequest>? businessValidator = null)
     {
         _tenantService = tenantService;
         _maintenance = maintenance;
         _auth = auth;
         _services = services;
         _logger = logger;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validator (AddDastarkhwanIntegration).
+        _businessValidator = businessValidator ?? new CreateOnboardingBusinessRequestValidator();
     }
 
     public async Task<OnboardingBusinessResult> CreateBusinessAsync(
@@ -121,6 +129,30 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                 Error = "Please confirm your email address first.",
                 ErrorCode = "auth.email_not_confirmed",
                 StatusCode = 403
+            };
+        }
+
+        // Shape validation (FluentValidation Stage 4), at the position the
+        // check effectively ran until now — inside Tenant's
+        // EnsureOnboardingTenantAsync, whose core re-checks the name through
+        // TenantValidation. CreateOnboardingBusinessRequestValidator lifts
+        // those same name rules for Integration's own request shape; failure
+        // returns the identical result the Tenant path produced (Tenant's
+        // "validation.failed" code, 400, first message), which the endpoint
+        // renders through the same CanonicalProblem call as before. The
+        // authentication preconditions above still run first, exactly as
+        // they did when the name check lived downstream. Tenant's own
+        // re-check is retained (it also guards the platform create entry).
+        var validation = await _businessValidator.ValidateAsync(
+            new CreateOnboardingBusinessRequest { Name = name }, ct);
+        if (!validation.IsValid)
+        {
+            return new OnboardingBusinessResult
+            {
+                IsSuccess = false,
+                Error = validation.Errors[0].ErrorMessage,
+                ErrorCode = "validation.failed",
+                StatusCode = 400
             };
         }
 

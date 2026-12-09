@@ -18,6 +18,8 @@ using Dastarkhwan.Integration.Identity;
 using Dastarkhwan.Integration.Membership;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Dastarkhwan.Integration.Validation;
+using FluentValidation;
 
 namespace Dastarkhwan.Integration;
 
@@ -34,6 +36,14 @@ public static class IntegrationServiceCollectionExtensions
         // below, its permission declarations and its endpoint mapping. The
         // configuration parameter is retained for signature compatibility; this
         // composition no longer consumes it.
+        // Request-shape validators for Integration's OWN three request DTOs
+        // (FluentValidation Stage 4) — onboarding, tenant switching and the
+        // table-QR shape. Integration deliberately registers NO validators
+        // for other modules' DTOs: its Store/Catalog/Orders references are
+        // Contracts-only, and those modules' validators live in (and are
+        // registered by) their own implementation projects.
+        services.AddValidatorsFromAssemblyContaining<CreateOnboardingBusinessRequestValidator>();
+
         services.RemoveAll<IIdentityOutboxTransport>();
         services.AddScoped<IIdentityOutboxTransport, IdentityOutboxTransport>();
         services.Configure<IdentityOutboxOptions>(o => o.RequireConfiguredTransport = true);

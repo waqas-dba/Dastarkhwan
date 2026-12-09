@@ -4,6 +4,8 @@ using CoreKit.Access.Endpoints;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Authorization;
+using Dastarkhwan.Integration.Validation;
+using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -370,6 +372,21 @@ public static class StoreEndpointExtensions
             {
                 return QrInvalid();
             }
+            // Shape validation (FluentValidation Stage 4):
+            // ValidateTableQrRequestValidator is deliberately RULE-FREE
+            // (see its doc comment) — this route is oracle-free by design
+            // (ST-08), so no FV rule may ever produce a distinguishable
+            // failure here. The execution seam exists so that if a rule is
+            // ever added, its failure maps to the route's ONE singular
+            // result (QrInvalid) exactly like every other rejection above;
+            // today the validator passes every token and the resolver's
+            // syntactic gate remains the only shape check, as before. The
+            // direct-construction fallback mirrors the module services'
+            // optional validator injection.
+            var qrValidator = http.RequestServices.GetService<IValidator<ValidateTableQrRequest>>()
+                ?? new ValidateTableQrRequestValidator();
+            if (!(await qrValidator.ValidateAsync(new ValidateTableQrRequest(token), ct)).IsValid)
+                return QrInvalid();
             var context = await resolver.ResolveTableContextAsync(token, ct);
             return context is null
                 ? QrInvalid()

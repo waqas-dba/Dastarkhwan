@@ -7,6 +7,8 @@ using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Endpoints;
 using CoreKit.Tenant.Models;
 using Dastarkhwan.Integration.Authorization;
+using Dastarkhwan.Integration.Validation;
+using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -44,13 +46,28 @@ public static class TenantEndpointExtensions
         // user's default tenant, and mints a fresh access token carrying the new tenant_id claim.
         app.MapPost("/identity/auth/switch-tenant", async (
                 SwitchTenantRequest request,
+                HttpContext http,
                 ITenantActor actor,
                 ITenantMembershipService memberships,
                 CoreKit.Identity.Contracts.IUserAccessTokenIssuer tokenIssuer,
                 CancellationToken ct) =>
         {
-            if (request is null || request.TenantId == Guid.Empty)
+            if (request is null)
                 return CanonicalProblem.Create("tenant", "tenant.validation", "A valid tenantId is required.", StatusCodes.Status400BadRequest);
+            // Shape validation (FluentValidation Stage 4):
+            // SwitchTenantRequestValidator lifts the former inline
+            // empty-tenantId check verbatim — same code, same message, same
+            // first-message rendering through CanonicalProblem. The
+            // validator is resolved from the request services with the
+            // direct-construction fallback the module services use for
+            // optional validator injection, so a host that maps these
+            // routes without AddDastarkhwanIntegration keeps working. The
+            // membership check below is authorization and is untouched.
+            var switchValidator = http.RequestServices.GetService<IValidator<SwitchTenantRequest>>()
+                ?? new SwitchTenantRequestValidator();
+            var switchValidation = await switchValidator.ValidateAsync(request, ct);
+            if (!switchValidation.IsValid)
+                return CanonicalProblem.Create("tenant", "tenant.validation", switchValidation.Errors[0].ErrorMessage, StatusCodes.Status400BadRequest);
             if (actor.UserId is not { } userId || userId == Guid.Empty)
                 return CanonicalProblem.Create("auth", "auth.not_authenticated", "You are not signed in.", StatusCodes.Status401Unauthorized);
 

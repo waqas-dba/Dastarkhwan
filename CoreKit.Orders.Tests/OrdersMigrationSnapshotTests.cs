@@ -177,6 +177,49 @@ public sealed class OrdersMigrationSnapshotTests
         }
     }
 
+    [Fact]
+    public void DeliveryAssignmentAndGeoColumnsCarryTheirFacets()
+    {
+        // D-120 (F4), the N-12 lesson applied to the new columns in BOTH
+        // models: all six are nullable; the geo snapshots mirror Store's
+        // branch-marker precisions (latitude numeric(8,6), longitude
+        // numeric(9,6)) and the computed distance is numeric(18,2).
+        foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
+        {
+            var orders = ByTable(model, "ORD_Orders");
+
+            foreach (var name in new[] { "AssignedRiderUserId", "AssignedRiderByUserId" })
+            {
+                var rider = orders.FindProperty(name);
+                Assert.NotNull(rider);
+                Assert.Equal(typeof(Guid), rider!.ClrType);
+                Assert.True(rider.IsNullable);
+            }
+
+            var assignedAt = orders.FindProperty("AssignedRiderAtUtc");
+            Assert.NotNull(assignedAt);
+            Assert.True(assignedAt!.IsNullable);
+
+            var latitude = orders.FindProperty("DeliveryLatitude");
+            Assert.NotNull(latitude);
+            Assert.Equal(8, latitude!.GetPrecision());
+            Assert.Equal(6, latitude.GetScale());
+            Assert.True(latitude.IsNullable);
+
+            var longitude = orders.FindProperty("DeliveryLongitude");
+            Assert.NotNull(longitude);
+            Assert.Equal(9, longitude!.GetPrecision());
+            Assert.Equal(6, longitude.GetScale());
+            Assert.True(longitude.IsNullable);
+
+            var distance = orders.FindProperty("DeliveryDistanceKm");
+            Assert.NotNull(distance);
+            Assert.Equal(18, distance!.GetPrecision());
+            Assert.Equal(2, distance.GetScale());
+            Assert.True(distance.IsNullable);
+        }
+    }
+
     private static void AssertMoney(IModel model, string table, params string[] properties)
     {
         var entity = ByTable(model, table);

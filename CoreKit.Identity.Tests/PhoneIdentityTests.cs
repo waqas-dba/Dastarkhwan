@@ -241,6 +241,47 @@ public sealed class PhoneIdentityTests : IDisposable
     }
 
     [Fact]
+    public async Task CorrectPassword_ForUnverifiedAccount_DoesNotResetTheFailureCounter()
+    {
+        // N-18: the confirmed-email rejection must not run the success
+        // transition first. Previously a correct-password login for an
+        // unverified account reset AccessFailedCount (and cleared any
+        // lockout) and only then was rejected — softening brute-force
+        // accounting for exactly the accounts that cannot sign in yet.
+        ResultAssert.Ok(await _registration.RegisterAsync(Signup("counter@example.com", "03217654321")));
+
+        // Two wrong-password attempts put the counter at 2.
+        for (var i = 0; i < 2; i++)
+            ResultAssert.Fails(await _env.AuthService.LoginAsync(new LoginRequest
+            {
+                Email = "counter@example.com",
+                Password = "WrongPass123!"
+            }), IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+
+        var strict = new AuthService(
+            _env.UserRepository, _env.RefreshTokenRepository, _env.Hasher,
+            new FakeTokenService(), new FakeSessionIssuer(), _env.CurrentUser,
+            Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = true }),
+            _env.LockoutOptions, _env.Time, new FakeLoginRiskGate(),
+            NullLogger<AuthService>.Instance);
+
+        // The correct password is still rejected (email unconfirmed)…
+        var rejected = await strict.LoginAsync(new LoginRequest
+        {
+            Email = "counter@example.com",
+            Password = "SignupPass123!"
+        });
+        ResultAssert.Fails(rejected, IdentityErrorKind.Forbidden, "auth.email_not_confirmed");
+
+        // …and the rejection did not reset the failure counter.
+        using var db = _env.NewContext();
+        var user = await db.Users.SingleAsync(
+            u => u.NormalizedEmail == IdentityNormalizer.NormalizeEmail("counter@example.com"));
+        Assert.Equal(2, user.AccessFailedCount);
+        Assert.Null(user.LockoutEnd);
+    }
+
+    [Fact]
     public async Task FailedLogins_ByPhoneAndEmail_ShareOneLockout()
     {
         // D-045 pin (QA: phone-path lockout keying was unpinned): the lockout is

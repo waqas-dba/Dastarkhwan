@@ -34,8 +34,8 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
             ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
-            ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts" },
-            ["CoreKit.Catalog"] = new[] { "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts" },
+            ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Catalog"] = new[] { "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             // Orders (design §7): consumes the other modules' CONTRACTS only —
             // Catalog (validator + published-menu reader), Store (availability /
             // resolvers / public lookup) and Tenant (the current-tenant port its
@@ -96,14 +96,20 @@ internal static class ModuleBoundaryMatrix
             {
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
-                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope —
+                // the anonymous resolver paths enter the system scope (N-11).
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
             },
             ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = new[]
             {
                 "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
-                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope —
+                // the anonymous published-menu reads enter the system scope (N-11).
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
             },
             ["CoreKit.Orders/CoreKit.Orders.csproj"] = new[]
             {

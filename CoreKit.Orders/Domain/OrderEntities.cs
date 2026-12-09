@@ -1,0 +1,136 @@
+using CoreKit.Orders.Contracts;
+
+namespace CoreKit.Orders.Domain;
+
+/// <summary>
+/// One customer order (design §9): the central model for every channel (PR §4).
+/// StoreId/BranchId are plain values (Store-owned; no cross-schema FK), resolved
+/// and validated through Store's contracts at placement. Prices and names on the
+/// child rows are SNAPSHOTS taken at placement (D-006): later catalog changes
+/// never rewrite this order. DeliveryCharge has no priced source today, so it is
+/// server-set to 0 at placement — never client-supplied.
+/// </summary>
+public sealed class Order
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Guid BranchId { get; set; }
+    /// <summary>Human, staff-speakable number: DK-{branchCode}-{yyyyMMdd}-{seq:D4},
+    /// allocated per branch per day from ORD_OrderCounters under an advisory lock
+    /// (design §14 — a conscious deviation from Subscription's GUID-suffix invoice
+    /// numbers). UNIQUE (TenantId, OrderNumber) is the backstop.</summary>
+    public string OrderNumber { get; set; } = null!;
+    public OrderChannel Channel { get; set; }
+    public OrderType OrderType { get; set; }
+    public OrderStatus OrderStatus { get; set; } = OrderStatus.PendingConfirmation;
+    public PaymentStatus PaymentStatus { get; set; } = PaymentStatus.Unpaid;
+    public FulfillmentStatus FulfillmentStatus { get; set; }
+    public string CustomerName { get; set; } = null!;
+    /// <summary>Stored normalized to E.164 (+92…) by the same rule Identity's
+    /// MobileValidator applies (D-044); the public status lookup matches on it.</summary>
+    public string CustomerPhone { get; set; } = null!;
+    /// <summary>Delivery only; null for Takeaway/WalkIn.</summary>
+    public string? DeliveryAddress { get; set; }
+    public string? DeliveryInstructions { get; set; }
+    public string? Notes { get; set; }
+    /// <summary>The validator's total for the lines — the ONLY price source.</summary>
+    public decimal Subtotal { get; set; }
+    public decimal DeliveryCharge { get; set; }
+    public decimal Total { get; set; }
+    public string Currency { get; set; } = "PKR";
+    /// <summary>Sum of recorded payments; moves only through the payment path.</summary>
+    public decimal AmountPaid { get; set; }
+    public Guid? CreatedByUserId { get; set; }
+    public string IdempotencyKey { get; set; } = null!;
+    /// <summary>
+    /// The SHA-256 hex digest (64 lowercase chars) of the canonical fingerprint
+    /// string of the creation request's details, stored so an idempotent replay
+    /// can be told apart from a key REUSE with different details (the
+    /// Subscription precedent compares details; Orders stores the comparison,
+    /// §14). Only the digest is stored (ORD-17 F-1) — the canonical string
+    /// itself exceeds the column. Never projected into any DTO.
+    /// </summary>
+    public string IdempotencyFingerprint { get; set; } = null!;
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public ICollection<OrderItem> Items { get; set; } = new List<OrderItem>();
+    public ICollection<OrderStatusHistory> History { get; set; } = new List<OrderStatusHistory>();
+    public ICollection<OrderPayment> Payments { get; set; } = new List<OrderPayment>();
+}
+
+/// <summary>One order line with its placement-time snapshot (design §9).</summary>
+public sealed class OrderItem
+{
+    public Guid Id { get; set; }
+    public Guid OrderId { get; set; }
+    public Guid MenuItemId { get; set; }
+    public Guid? VariantId { get; set; }
+    public string ProductName { get; set; } = null!;
+    public string? ProductNameUrdu { get; set; }
+    public string? VariantName { get; set; }
+    public int Quantity { get; set; }
+    public decimal UnitPrice { get; set; }
+    public decimal LineTotal { get; set; }
+    public string? Notes { get; set; }
+    public Order Order { get; set; } = null!;
+    public ICollection<OrderItemModifier> Modifiers { get; set; } = new List<OrderItemModifier>();
+}
+
+/// <summary>One chosen modifier on a line, snapshotted as sold.</summary>
+public sealed class OrderItemModifier
+{
+    public Guid Id { get; set; }
+    public Guid OrderItemId { get; set; }
+    public Guid ModifierId { get; set; }
+    public string ModifierName { get; set; } = null!;
+    public decimal PriceDelta { get; set; }
+    public OrderItem OrderItem { get; set; } = null!;
+}
+
+/// <summary>Append-only audit of every status transition (design §8): written in
+/// the same transaction as the transition; never updated or deleted.</summary>
+public sealed class OrderStatusHistory
+{
+    public Guid Id { get; set; }
+    public Guid OrderId { get; set; }
+    /// <summary>Null only on the creation entry (there is no prior status).</summary>
+    public OrderStatus? FromStatus { get; set; }
+    public OrderStatus ToStatus { get; set; }
+    public Guid? ActorUserId { get; set; }
+    public OrderActorKind ActorKind { get; set; }
+    public string? Reason { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Order Order { get; set; } = null!;
+}
+
+/// <summary>Append-only record of one collected customer payment (design §9).
+/// UNIQUE (OrderId, IdempotencyKey) carries the §14 payment idempotency.</summary>
+public sealed class OrderPayment
+{
+    public Guid Id { get; set; }
+    public Guid OrderId { get; set; }
+    public OrderPaymentMethod Method { get; set; }
+    public decimal Amount { get; set; }
+    public PaymentStatus Status { get; set; }
+    public Guid? RecordedByUserId { get; set; }
+    public string? Reference { get; set; }
+    public string IdempotencyKey { get; set; } = null!;
+    public DateTime CreatedAtUtc { get; set; }
+    public Order Order { get; set; } = null!;
+}
+
+/// <summary>
+/// The per-branch per-day order-number sequence (design §9/§14): one row per
+/// (TenantId, BranchId, BusinessDate), incremented inside the creation
+/// transaction under pg_advisory_xact_lock so concurrent placements can never
+/// draw the same sequence value.
+/// </summary>
+public sealed class OrderCounter
+{
+    public Guid TenantId { get; set; }
+    public Guid BranchId { get; set; }
+    public DateOnly BusinessDate { get; set; }
+    public int LastSequence { get; set; }
+}

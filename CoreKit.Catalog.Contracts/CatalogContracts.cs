@@ -147,11 +147,23 @@ public sealed record CatalogFailure(string Code, string Message, int HttpStatus)
 
 public sealed class CatalogResult<T>
 {
-    private CatalogResult(T? value, CatalogFailure? failure) { Value = value; Failure = failure; }
+    private CatalogResult(T? value, CatalogFailure? failure, IReadOnlyList<string>? warnings = null)
+    {
+        Value = value;
+        Failure = failure;
+        Warnings = warnings ?? Array.Empty<string>();
+    }
     public bool IsSuccess => Failure is null;
     public T? Value { get; }
     public CatalogFailure? Failure { get; }
+
+    /// <summary>Non-blocking advisories carried by a successful result (today:
+    /// publish's zero-price warnings, N-19). A warning never changes success —
+    /// it surfaces a state the operator should confirm, not a state the gate
+    /// forbids. Empty for every operation that raises none.</summary>
+    public IReadOnlyList<string> Warnings { get; }
     public static CatalogResult<T> Success(T value) => new(value, null);
+    public static CatalogResult<T> Success(T value, IReadOnlyList<string> warnings) => new(value, null, warnings);
     public static CatalogResult<T> Fail(string code, string message, int httpStatus = 400)
         => new(default, new CatalogFailure(code, message, httpStatus));
 }

@@ -69,6 +69,16 @@ public enum OrderPaymentMethod { Cash = 0, BankTransferManual = 1 }
 /// <summary>Who performed a status transition, recorded on every history row.</summary>
 public enum OrderActorKind { Staff = 0, Customer = 1, System = 2 }
 
+/// <summary>
+/// The shape of an order-level discount (D-118, F1): None (no discount),
+/// Percent (DiscountValue is a percentage of the subtotal) or FixedAmount
+/// (DiscountValue is a money amount taken off the subtotal). One discount
+/// per order, staff-plane only, gated by the orders.discount permission —
+/// public customers can never self-discount. String-stored like every
+/// Orders enum.
+/// </summary>
+public enum OrderDiscountType { None = 0, Percent = 1, FixedAmount = 2 }
+
 // ---------------------------------------------------------------------------
 // Lines and creation
 // ---------------------------------------------------------------------------
@@ -91,7 +101,14 @@ public sealed record OrderLineRequest(Guid MenuItemId, Guid? VariantId,
 public sealed record CreateStaffOrderRequest(Guid BranchId, OrderChannel Channel, OrderType OrderType,
     IReadOnlyList<OrderLineRequest> Lines, string CustomerName, string CustomerPhone,
     string IdempotencyKey, string? DeliveryAddress = null, string? DeliveryInstructions = null,
-    string? Notes = null);
+    string? Notes = null,
+    // D-118 (F1): the optional order-level discount — staff plane ONLY (the
+    // public request carries no discount fields at all, so a customer can
+    // never self-discount). When DiscountType is not None, DiscountValue
+    // and a non-blank DiscountReason are required, and the caller must hold
+    // the orders.discount permission (fresh-checked in the service).
+    OrderDiscountType DiscountType = OrderDiscountType.None, decimal? DiscountValue = null,
+    string? DiscountReason = null);
 
 /// <summary>
 /// Places an order on the public plane (design §10): the anonymous Website
@@ -145,7 +162,15 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     string OrderNumber, OrderChannel Channel, OrderType OrderType,
     OrderStatus Status, PaymentStatus PaymentStatus, FulfillmentStatus FulfillmentStatus,
     string CustomerName, string CustomerPhone, string? DeliveryAddress, string? DeliveryInstructions,
-    string? Notes, decimal Subtotal, decimal DeliveryCharge, decimal Total, string Currency,
+    string? Notes, decimal Subtotal, decimal DeliveryCharge,
+    // D-118 (F1): the money snapshots, inserted after DeliveryCharge (the
+    // one constructor call is ProjectDetail in OrderService). DiscountValue
+    // is the percent or fixed amount AS ENTERED; DiscountAmount is the
+    // computed money taken off; TaxRatePercent/TaxAmount are the store rate
+    // at placement and the tax computed on the discounted base.
+    OrderDiscountType DiscountType, decimal DiscountValue, decimal DiscountAmount, string? DiscountReason,
+    decimal TaxRatePercent, decimal TaxAmount,
+    decimal Total, string Currency,
     decimal AmountPaid, decimal AmountRefunded, Guid? CreatedByUserId, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     Guid ConcurrencyStamp, IReadOnlyList<OrderItemDto> Items,
     IReadOnlyList<OrderStatusHistoryDto> History, IReadOnlyList<OrderPaymentDto> Payments);
@@ -188,7 +213,13 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
     // from reporting just because the order left the live set: it stays
     // visible here until a refund is recorded, and RefundedAmount tracks
     // what has already been handed back across the whole range.
-    decimal HeldOnCancelledAmount = 0m, decimal RefundedAmount = 0m);
+    decimal HeldOnCancelledAmount = 0m, decimal RefundedAmount = 0m,
+    // D-118 (F1): the money breakouts over COMPLETED orders only — the same
+    // set SalesTotal counts, so the report reconciles exactly:
+    // SalesTotal == SubtotalTotal − DiscountAmountTotal + TaxAmountTotal
+    // + DeliveryChargeTotal.
+    decimal SubtotalTotal = 0m, decimal DiscountAmountTotal = 0m,
+    decimal TaxAmountTotal = 0m, decimal DeliveryChargeTotal = 0m);
 
 /// <summary>The public status-lookup request body (D-115, N-20): the
 /// customer's phone travels in a POST body, never in a URL query string
@@ -348,6 +379,11 @@ public static class OrdersPermissionNames
     public const string View = "orders.view";
     /// <summary>Tenant scope: create staff / WhatsApp orders.</summary>
     public const string Create = "orders.create";
+    /// <summary>Tenant scope: apply an order-level discount at placement
+    /// (D-118, F1). Deliberately NOT the pre-existing discounts.approve —
+    /// that name belongs to an approval-above-a-limit workflow that does
+    /// not exist; it stays untouched for a future owner ruling.</summary>
+    public const string Discount = "orders.discount";
     /// <summary>Tenant scope: confirm, reject, cancel, complete and fulfillment moves.</summary>
     public const string Update = "orders.update";
     /// <summary>Tenant scope: view the kitchen queue.</summary>

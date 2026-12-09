@@ -254,6 +254,36 @@ public sealed class FakeOrdersStaffMembershipChecker : IOrdersStaffMembershipChe
     }
 }
 
+/// <summary>
+/// Test double for Store's table-context resolver (ST-08): a token maps to
+/// its registered context or answers null — EVERY unregistered token is
+/// null, exactly like the real resolver, whose every failure (malformed,
+/// unknown, revoked, inactive, not configured, not entitled) is the same
+/// null (no validity oracle). Every token asked about is recorded.
+/// </summary>
+public sealed class FakeTableContextResolver : ITableContextResolver
+{
+    private readonly Dictionary<string, TableContextDto> _contexts = new(StringComparer.Ordinal);
+
+    /// <summary>Every token the resolver was asked about, in call order.</summary>
+    public List<string?> Calls { get; } = new();
+
+    public TableContextDto AddTable(string token, Guid tenantId, Guid storeId, Guid branchId, Guid tableId,
+        string slug = "al-noor", string branchCode = "main")
+    {
+        var context = new TableContextDto(tenantId, storeId, slug, "Al Noor",
+            branchId, branchCode, "Main Branch", tableId, "Table 1", null, null);
+        _contexts[token] = context;
+        return context;
+    }
+
+    public Task<TableContextDto?> ResolveTableContextAsync(string? token, CancellationToken ct = default)
+    {
+        Calls.Add(token);
+        return Task.FromResult(token is not null && _contexts.TryGetValue(token, out var c) ? c : null);
+    }
+}
+
 public sealed class TestTenant : ICurrentTenant
 {
     public Guid? Id { get; set; }
@@ -331,9 +361,17 @@ public sealed class FakeCatalogOrderValidator : ICatalogOrderValidator
     /// <summary>Every validation request, in call order.</summary>
     public List<CatalogOrderValidationRequest> Requests { get; } = new();
 
+    /// <summary>Optional hook invoked on every validation, after the request
+    /// is recorded (D-121 review fix-up tests): lets a test commit a change
+    /// to the database MID-PLACEMENT — after a caller's pre-checks and before
+    /// the placement transaction inserts — modelling the concurrent-actor
+    /// window a placement backstop must close.</summary>
+    public Action? OnValidate { get; set; }
+
     public Task<CatalogOrderValidationResult> ValidateAsync(CatalogOrderValidationRequest request, CancellationToken ct = default)
     {
         Requests.Add(request);
+        OnValidate?.Invoke();
         if (FailureCode is not null)
             return Task.FromResult(CatalogOrderValidationResult.Invalid(FailureCode));
         if (FailChannels.Contains(request.Channel))

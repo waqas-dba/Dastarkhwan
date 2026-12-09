@@ -3,7 +3,9 @@ using System.Text;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using CoreKit.Store.Persistence;
+using CoreKit.Store.Validation;
 using CoreKit.Tenant.Abstractions;
+using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -23,17 +25,95 @@ public sealed partial class StoreService : IStoreService
     private readonly StoreEntitlementGate _entitlements;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
     private readonly ILogger<StoreService>? _logger;
+    private readonly IValidator<CreateStoreRequest> _createStoreValidator;
+    private readonly IValidator<UpdateStoreProfileRequest> _updateProfileValidator;
+    private readonly IValidator<UpdateStoreBrandingRequest> _updateBrandingValidator;
+    private readonly IValidator<ChangeStoreSlugRequest> _changeSlugValidator;
+    private readonly IValidator<ChangeStoreStatusRequest> _changeStoreStatusValidator;
+    private readonly IValidator<CreateBranchRequest> _createBranchValidator;
+    private readonly IValidator<UpdateBranchRequest> _updateBranchValidator;
+    private readonly IValidator<UpdateBranchAddressRequest> _updateBranchAddressValidator;
+    private readonly IValidator<UpdateBranchLocationRequest> _updateBranchLocationValidator;
+    private readonly IValidator<UpdateBranchChannelsRequest> _updateBranchChannelsValidator;
+    private readonly IValidator<UpdateStoreTaxRequest> _updateTaxValidator;
+    private readonly IValidator<UpdateStoreServiceChargeRequest> _updateServiceChargeValidator;
+    private readonly IValidator<UpdateStoreDiscountThresholdRequest> _updateDiscountThresholdValidator;
+    private readonly IValidator<UpdateBranchDeliverySettingsRequest> _updateDeliverySettingsValidator;
+    private readonly IValidator<UpdateBranchPaymentMethodsRequest> _updatePaymentMethodsValidator;
+    private readonly IValidator<UpdateBranchSessionSettingsRequest> _updateSessionSettingsValidator;
+    private readonly IValidator<ChangeBranchStatusRequest> _changeBranchStatusValidator;
+    private readonly IValidator<UpdateBranchHoursRequest> _updateHoursValidator;
+    private readonly IValidator<UpdateBranchSpecialHoursRequest> _updateSpecialHoursValidator;
+    private readonly IValidator<CreateBranchSectionRequest> _createSectionValidator;
+    private readonly IValidator<UpdateBranchSectionRequest> _updateSectionValidator;
+    private readonly IValidator<CreateBranchTableRequest> _createTableValidator;
+    private readonly IValidator<UpdateBranchTableRequest> _updateTableValidator;
+    private readonly IValidator<RevokeBranchTableQrRequest> _revokeTableQrValidator;
+    private readonly IValidator<RevokeStoreQrRequest> _revokeStoreQrValidator;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
         StoreEntitlementGate? entitlements = null, IStoreTenantStatusChecker? tenantStatus = null,
-        ILogger<StoreService>? logger = null)
+        ILogger<StoreService>? logger = null,
+        IValidator<CreateStoreRequest>? createStoreValidator = null,
+        IValidator<UpdateStoreProfileRequest>? updateProfileValidator = null,
+        IValidator<UpdateStoreBrandingRequest>? updateBrandingValidator = null,
+        IValidator<ChangeStoreSlugRequest>? changeSlugValidator = null,
+        IValidator<ChangeStoreStatusRequest>? changeStoreStatusValidator = null,
+        IValidator<CreateBranchRequest>? createBranchValidator = null,
+        IValidator<UpdateBranchRequest>? updateBranchValidator = null,
+        IValidator<UpdateBranchAddressRequest>? updateBranchAddressValidator = null,
+        IValidator<UpdateBranchLocationRequest>? updateBranchLocationValidator = null,
+        IValidator<UpdateBranchChannelsRequest>? updateBranchChannelsValidator = null,
+        IValidator<UpdateStoreTaxRequest>? updateTaxValidator = null,
+        IValidator<UpdateStoreServiceChargeRequest>? updateServiceChargeValidator = null,
+        IValidator<UpdateStoreDiscountThresholdRequest>? updateDiscountThresholdValidator = null,
+        IValidator<UpdateBranchDeliverySettingsRequest>? updateDeliverySettingsValidator = null,
+        IValidator<UpdateBranchPaymentMethodsRequest>? updatePaymentMethodsValidator = null,
+        IValidator<UpdateBranchSessionSettingsRequest>? updateSessionSettingsValidator = null,
+        IValidator<ChangeBranchStatusRequest>? changeBranchStatusValidator = null,
+        IValidator<UpdateBranchHoursRequest>? updateHoursValidator = null,
+        IValidator<UpdateBranchSpecialHoursRequest>? updateSpecialHoursValidator = null,
+        IValidator<CreateBranchSectionRequest>? createSectionValidator = null,
+        IValidator<UpdateBranchSectionRequest>? updateSectionValidator = null,
+        IValidator<CreateBranchTableRequest>? createTableValidator = null,
+        IValidator<UpdateBranchTableRequest>? updateTableValidator = null,
+        IValidator<RevokeBranchTableQrRequest>? revokeTableQrValidator = null,
+        IValidator<RevokeStoreQrRequest>? revokeStoreQrValidator = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
         // every question fail-closed (limit 0), which is exactly the ST-02 contract.
         _entitlements = entitlements ?? new StoreEntitlementGate(null);
         _tenantStatus = tenantStatus;
+        // Request-shape validators (FluentValidation Stage 4): optional so hand-built
+        // instances (tools, tests) keep working with the module's own validators;
+        // production composition supplies the registered instances (AddStore).
+        _createStoreValidator = createStoreValidator ?? new CreateStoreRequestValidator();
+        _updateProfileValidator = updateProfileValidator ?? new UpdateStoreProfileRequestValidator();
+        _updateBrandingValidator = updateBrandingValidator ?? new UpdateStoreBrandingRequestValidator();
+        _changeSlugValidator = changeSlugValidator ?? new ChangeStoreSlugRequestValidator();
+        _changeStoreStatusValidator = changeStoreStatusValidator ?? new ChangeStoreStatusRequestValidator();
+        _createBranchValidator = createBranchValidator ?? new CreateBranchRequestValidator();
+        _updateBranchValidator = updateBranchValidator ?? new UpdateBranchRequestValidator();
+        _updateBranchAddressValidator = updateBranchAddressValidator ?? new UpdateBranchAddressRequestValidator();
+        _updateBranchLocationValidator = updateBranchLocationValidator ?? new UpdateBranchLocationRequestValidator();
+        _updateBranchChannelsValidator = updateBranchChannelsValidator ?? new UpdateBranchChannelsRequestValidator();
+        _updateTaxValidator = updateTaxValidator ?? new UpdateStoreTaxRequestValidator();
+        _updateServiceChargeValidator = updateServiceChargeValidator ?? new UpdateStoreServiceChargeRequestValidator();
+        _updateDiscountThresholdValidator = updateDiscountThresholdValidator ?? new UpdateStoreDiscountThresholdRequestValidator();
+        _updateDeliverySettingsValidator = updateDeliverySettingsValidator ?? new UpdateBranchDeliverySettingsRequestValidator();
+        _updatePaymentMethodsValidator = updatePaymentMethodsValidator ?? new UpdateBranchPaymentMethodsRequestValidator();
+        _updateSessionSettingsValidator = updateSessionSettingsValidator ?? new UpdateBranchSessionSettingsRequestValidator();
+        _changeBranchStatusValidator = changeBranchStatusValidator ?? new ChangeBranchStatusRequestValidator();
+        _updateHoursValidator = updateHoursValidator ?? new UpdateBranchHoursRequestValidator();
+        _updateSpecialHoursValidator = updateSpecialHoursValidator ?? new UpdateBranchSpecialHoursRequestValidator();
+        _createSectionValidator = createSectionValidator ?? new CreateBranchSectionRequestValidator();
+        _updateSectionValidator = updateSectionValidator ?? new UpdateBranchSectionRequestValidator();
+        _createTableValidator = createTableValidator ?? new CreateBranchTableRequestValidator();
+        _updateTableValidator = updateTableValidator ?? new UpdateBranchTableRequestValidator();
+        _revokeTableQrValidator = revokeTableQrValidator ?? new RevokeBranchTableQrRequestValidator();
+        _revokeStoreQrValidator = revokeStoreQrValidator ?? new RevokeStoreQrRequestValidator();
         // Optional logger (D-060, Theme G / QA-8): the SubscriptionService precedent —
         // null in direct test construction, supplied by DI in the host. Logging sits at
         // lifecycle/mutation decision points only and complements the audit rows; it
@@ -56,6 +136,25 @@ public sealed partial class StoreService : IStoreService
 
     private static StoreResult<T> Fail<T>(string code, string message, int status = 400)
         => StoreResult<T>.Fail(code, message, status);
+
+    /// <summary>
+    /// The one service-boundary validation execution point (FluentValidation Stage 4,
+    /// plan §C.1): runs the request's validator and returns the FIRST failure message,
+    /// or null when the request's shape is valid — preserving the module's existing
+    /// single-message failure behaviour (D-059 canonical envelope). Each operation
+    /// calls it at exactly the position its former inline shape checks ran (after the
+    /// existing permission/tenant/store/branch gates those checks followed), and maps
+    /// a non-null message to the module's existing validation failure result
+    /// (store.validation, or the operation's dedicated code where one exists, e.g.
+    /// store.slug_invalid). Business, database and authorization checks are never in
+    /// validators and stay in the operations themselves.
+    /// </summary>
+    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+        IValidator<TRequest> validator, TRequest request, CancellationToken ct)
+    {
+        var validation = await validator.ValidateAsync(request, ct);
+        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
+    }
 
     // ---------------------------------------------------------------------------
     // Service-layer authorization (D-030 + B-02 fail-closed hardening). The
@@ -190,9 +289,12 @@ public sealed partial class StoreService : IStoreService
             return Fail<StoreDto>("store.tenant_not_found", "Tenant was not found.", 404);
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
 
-        var name = CleanText(request.Name);
-        if (name is null || name.Length > 160)
-            return Fail<StoreDto>("store.validation", "A store name of at most 160 characters is required.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline name check ran: CreateStoreRequestValidator lifts it verbatim.
+        // The slug checks below keep their dedicated codes and stay here.
+        if (await FirstValidationErrorAsync(_createStoreValidator, request, ct) is { } validation)
+            return Fail<StoreDto>("store.validation", validation);
+        var name = CleanText(request.Name)!;
         var slug = NormalizeSlug(request.Slug ?? name);
         if (slug is null)
             return Fail<StoreDto>("store.slug_invalid",
@@ -284,7 +386,11 @@ public sealed partial class StoreService : IStoreService
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
-        if (ValidateProfile(request) is { } error) return Fail<StoreDto>("store.validation", error);
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateProfile call ran: UpdateStoreProfileRequestValidator delegates
+        // to that same lifted helper, so the checks and messages are unchanged.
+        if (await FirstValidationErrorAsync(_updateProfileValidator, request, ct) is { } error)
+            return Fail<StoreDto>("store.validation", error);
         // Invariant (BL-2, D-066): Active ⇒ BusinessType set, at EVERY door. The
         // activation gate alone was not enough — clearing the type here while the
         // store was Suspended and then reactivating produced an Active store with
@@ -319,8 +425,10 @@ public sealed partial class StoreService : IStoreService
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
-        if (!IsAbsoluteHttpUrl(request.LogoUrl) || !IsAbsoluteHttpUrl(request.CoverUrl))
-            return Fail<StoreDto>("store.validation", "Logo and cover must be absolute http or https URLs.");
+        // Shape validation (FluentValidation Stage 4): UpdateStoreBrandingRequestValidator
+        // lifts the former inline IsAbsoluteHttpUrl checks verbatim.
+        if (await FirstValidationErrorAsync(_updateBrandingValidator, request, ct) is { } brandingError)
+            return Fail<StoreDto>("store.validation", brandingError);
 
         row.LogoUrl = CleanText(request.LogoUrl);
         row.CoverUrl = CleanText(request.CoverUrl);
@@ -339,8 +447,13 @@ public sealed partial class StoreService : IStoreService
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
 
-        var slug = NormalizeSlug(request.Slug);
-        if (slug is null) return Fail<StoreDto>("store.slug_invalid", "The slug must be 3-80 characters of letters, digits and hyphens.");
+        // Shape validation (FluentValidation Stage 4): ChangeStoreSlugRequestValidator
+        // lifts the former NormalizeSlug shape check; its failure keeps this
+        // operation's dedicated store.slug_invalid code and message. The reserved
+        // check keeps its own dedicated code and stays here.
+        if (await FirstValidationErrorAsync(_changeSlugValidator, request, ct) is { } slugError)
+            return Fail<StoreDto>("store.slug_invalid", slugError);
+        var slug = NormalizeSlug(request.Slug)!;
         if (ReservedSlugs.Contains(slug)) return Fail<StoreDto>("store.slug_reserved", "That slug is reserved for the platform and cannot be used for a store.");
         if (slug == row.Slug) return StoreResult<StoreDto>.Success(ToDto(row)); // no change requested
         if (await SlugTakenAsync(slug, row.Id, ct))
@@ -390,6 +503,12 @@ public sealed partial class StoreService : IStoreService
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
+        // Shape validation (FluentValidation Stage 4): ChangeStoreStatusRequestValidator
+        // is deliberately rule-free (the reason is truncated by CleanReason, never
+        // rejected), so this execution point can never fail today; it exists so the
+        // funnel validates through the same service-boundary point as every operation.
+        if (await FirstValidationErrorAsync(_changeStoreStatusValidator, request ?? new ChangeStoreStatusRequest(), ct) is { } statusValidation)
+            return Fail<StoreDto>("store.validation", statusValidation);
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
         if (!allowedFrom.Contains(row.Status))
@@ -498,7 +617,10 @@ public sealed partial class StoreService : IStoreService
         return null;
     }
 
-    private static string? ValidateProfile(UpdateStoreProfileRequest request)
+    // Internal (not private) since FluentValidation Stage 4: UpdateStoreProfileRequestValidator
+    // delegates to this lifted helper verbatim, so the validator and the former
+    // inline check can never diverge.
+    internal static string? ValidateProfile(UpdateStoreProfileRequest request)
     {
         var name = CleanText(request.Name);
         if (name is null || name.Length > 160) return "A store name of at most 160 characters is required.";
@@ -562,7 +684,8 @@ public sealed partial class StoreService : IStoreService
         return at > 0 && at == clean.LastIndexOf('@') && at < clean.Length - 1 && !clean.Contains(' ');
     }
 
-    private static bool IsAbsoluteHttpUrl(string? value)
+    // Internal since FluentValidation Stage 4: the branding/profile validators call it verbatim.
+    internal static bool IsAbsoluteHttpUrl(string? value)
     {
         var clean = CleanText(value);
         if (clean is null) return true;

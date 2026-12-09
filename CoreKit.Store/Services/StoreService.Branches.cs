@@ -88,25 +88,21 @@ public sealed partial class StoreService
         var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
 
-        var name = CleanText(request.Name);
-        if (name is null || name.Length > 160)
-            return Fail<StoreBranchDto>("store.validation", "A branch name of at most 160 characters is required.");
-        var code = NormalizeSlug(request.Code ?? name);
-        if (code is null)
-            return Fail<StoreBranchDto>("store.validation",
-                "The branch code must be 3-80 characters of letters, digits and hyphens; supply an explicit code if the name does not produce one.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline checks ran, in the same order: CreateBranchRequestValidator lifts
+        // the name, code-shape, contacts, address, location and timezone checks
+        // verbatim. The cleaned values are then recomputed with the same helpers
+        // (the validator has already proven they succeed). The reserved-code check
+        // keeps its dedicated code and stays here, as do code uniqueness and the
+        // branch-count entitlement below.
+        if (await FirstValidationErrorAsync(_createBranchValidator, request, ct) is { } validation)
+            return Fail<StoreBranchDto>("store.validation", validation);
+        var name = CleanText(request.Name)!;
+        var code = NormalizeSlug(request.Code ?? name)!;
         if (ReservedSlugs.Contains(code))
             return Fail<StoreBranchDto>("store.branch_code_reserved",
                 "That branch code is reserved for the platform and cannot be used for a branch.");
-        if (ValidateBranchContacts(request.Phone, request.WhatsAppNumber, request.Email) is { } contactError)
-            return Fail<StoreBranchDto>("store.validation", contactError);
-        if (request.Address is not null && ValidateAddress(request.Address) is { } addressError)
-            return Fail<StoreBranchDto>("store.validation", addressError);
-        if (ValidateLocation(request.Latitude, request.Longitude) is { } locationError)
-            return Fail<StoreBranchDto>("store.validation", locationError);
-        var timezone = NormalizeBranchTimezone(request.Timezone);
-        if (timezone is null)
-            return Fail<StoreBranchDto>("store.validation", "The branch timezone is not a recognized IANA timezone.");
+        var timezone = NormalizeBranchTimezone(request.Timezone)!;
 
         // Entitlement BEFORE the lock (STR-NFR-006). A resolved limit of zero is the
         // gate's fail-closed answer for unconfigured / mis-typed / unavailable —
@@ -231,14 +227,14 @@ public sealed partial class StoreService
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
 
-        var name = CleanText(request.Name);
-        if (name is null || name.Length > 160)
-            return Fail<StoreBranchDto>("store.validation", "A branch name of at most 160 characters is required.");
-        if (ValidateBranchContacts(request.Phone, request.WhatsAppNumber, request.Email) is { } contactError)
-            return Fail<StoreBranchDto>("store.validation", contactError);
-        var timezone = NormalizeBranchTimezone(request.Timezone);
-        if (timezone is null)
-            return Fail<StoreBranchDto>("store.validation", "The branch timezone is not a recognized IANA timezone.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline checks ran: UpdateBranchRequestValidator lifts the name, contacts
+        // and timezone checks verbatim; the cleaned values are recomputed with
+        // the same helpers below.
+        if (await FirstValidationErrorAsync(_updateBranchValidator, request, ct) is { } validation)
+            return Fail<StoreBranchDto>("store.validation", validation);
+        var name = CleanText(request.Name)!;
+        var timezone = NormalizeBranchTimezone(request.Timezone)!;
 
         // Full replace of the scalar fields (the request record documents it): a
         // null contact clears the branch's own copy and restores store inheritance.
@@ -263,7 +259,12 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
-        if (ValidateAddress(request.Address) is { } addressError)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateAddress call ran: UpdateBranchAddressRequestValidator carries
+        // the address through StoreBranchAddressDtoValidator, which delegates to
+        // that same lifted helper. (The request?.Address null guard above stays:
+        // it answers before store resolution, exactly as before.)
+        if (await FirstValidationErrorAsync(_updateBranchAddressValidator, request, ct) is { } addressError)
             return Fail<StoreBranchDto>("store.validation", addressError);
 
         ApplyAddress(row, request.Address);
@@ -282,7 +283,9 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
-        if (ValidateLocation(request.Latitude, request.Longitude) is { } locationError)
+        // Shape validation (FluentValidation Stage 4): UpdateBranchLocationRequestValidator
+        // delegates to the lifted ValidateLocation helper verbatim.
+        if (await FirstValidationErrorAsync(_updateBranchLocationValidator, request, ct) is { } locationError)
             return Fail<StoreBranchDto>("store.validation", locationError);
 
         row.Latitude = request.Latitude;
@@ -390,6 +393,12 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
         if (preambleFailure is not null) return preambleFailure;
+        // Shape validation (FluentValidation Stage 4): ChangeBranchStatusRequestValidator
+        // is deliberately rule-free (the reason is truncated by CleanReason, never
+        // rejected), so this execution point can never fail today; it exists so the
+        // funnel validates through the same service-boundary point as every operation.
+        if (await FirstValidationErrorAsync(_changeBranchStatusValidator, request ?? new ChangeBranchStatusRequest(), ct) is { } statusValidation)
+            return Fail<StoreBranchDto>("store.validation", statusValidation);
         var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
@@ -493,7 +502,8 @@ public sealed partial class StoreService
         row.DeliveryFeeAmount, row.DeliveryRadiusKm,
         row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.ManualTransferEnabled, row.TableSessionLifetimeHours);
 
-    private static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
+    // Internal since FluentValidation Stage 4: the branch validators delegate to it verbatim.
+    internal static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
     {
         if (!IsPlausibleContactNumber(phone)) return "The branch contact phone number is not a plausible phone number.";
         if (!IsPlausibleContactNumber(whatsApp)) return "The branch WhatsApp number is not a plausible phone number.";
@@ -506,7 +516,8 @@ public sealed partial class StoreService
     /// length-capped to its column. Country defaults to 'PK' and must be a
     /// two-letter code — the launch market is Pakistan/AJK, and the shape check
     /// keeps free text out of a field discovery will later filter on.</summary>
-    private static string? ValidateAddress(StoreBranchAddressDto address)
+    // Internal since FluentValidation Stage 4: StoreBranchAddressDtoValidator delegates to it verbatim.
+    internal static string? ValidateAddress(StoreBranchAddressDto address)
     {
         var country = (CleanText(address.Country) ?? "PK").ToUpperInvariant();
         if (country.Length != 2 || country.Any(c => c is < 'A' or > 'Z'))
@@ -542,7 +553,8 @@ public sealed partial class StoreService
     /// <summary>The marker rules (STR-FR-011): both coordinates or neither, inside
     /// their ranges, and never the (0,0) placeholder a client sends when it has no
     /// real fix. The database check constraints are the backstop, not the rule.</summary>
-    private static string? ValidateLocation(decimal? latitude, decimal? longitude)
+    // Internal since FluentValidation Stage 4: the location validators delegate to it verbatim.
+    internal static string? ValidateLocation(decimal? latitude, decimal? longitude)
     {
         if (latitude is null && longitude is null) return null;
         if (latitude is null || longitude is null)
@@ -557,7 +569,8 @@ public sealed partial class StoreService
     /// <summary>Branch timezone (STR-FR-013): blank means the platform default
     /// Asia/Karachi; a supplied value must resolve as an IANA id. Returns null for
     /// an unrecognized id — the caller turns that into store.validation.</summary>
-    private static string? NormalizeBranchTimezone(string? timezone)
+    // Internal since FluentValidation Stage 4: the branch validators call it verbatim.
+    internal static string? NormalizeBranchTimezone(string? timezone)
     {
         var clean = CleanText(timezone) ?? "Asia/Karachi";
         return TimeZoneInfo.TryFindSystemTimeZoneById(clean, out _) ? clean : null;

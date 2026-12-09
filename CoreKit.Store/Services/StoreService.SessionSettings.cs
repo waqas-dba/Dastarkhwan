@@ -33,9 +33,10 @@ public sealed partial class StoreService
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
 
-        if (request.TableSessionLifetimeHours is < 1 or > 720)
-            return Fail<StoreBranchDto>("store.validation",
-                "The table-session lifetime must be between 1 and 720 hours.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline range check ran: UpdateBranchSessionSettingsRequestValidator lifts it verbatim.
+        if (await FirstValidationErrorAsync(_updateSessionSettingsValidator, request, ct) is { } validation)
+            return Fail<StoreBranchDto>("store.validation", validation);
 
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<StoreBranchDto>("store.invalid_transition",

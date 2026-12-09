@@ -31,10 +31,10 @@ public sealed partial class StoreService
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
 
-        if (request.ServiceChargeRatePercent < 0m || request.ServiceChargeRatePercent > 100m
-            || decimal.Round(request.ServiceChargeRatePercent, 2) != request.ServiceChargeRatePercent)
-            return Fail<StoreDto>("store.validation",
-                "The service charge rate must be a percentage between 0 and 100 with at most two decimal places.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline range/scale check ran: UpdateStoreServiceChargeRequestValidator lifts it verbatim.
+        if (await FirstValidationErrorAsync(_updateServiceChargeValidator, request, ct) is { } validation)
+            return Fail<StoreDto>("store.validation", validation);
 
         // No change requested: success with no save and no audit row (the
         // standing dedicated-operation precedent).

@@ -63,6 +63,13 @@ public sealed partial class StoreService
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
 
+        // Shape validation (FluentValidation Stage 4): UpdateBranchChannelsRequestValidator
+        // is deliberately rule-free (four booleans, every combination a legal desired
+        // configuration), so this execution point can never fail today. The entitlement
+        // leg below is a subscription business rule and stays here verbatim.
+        if (await FirstValidationErrorAsync(_updateBranchChannelsValidator, request, ct) is { } validation)
+            return Fail<StoreBranchDto>("store.validation", validation);
+
         // Transitions are computed against the PERSISTED row, never the request:
         // a channel already on is not an enable, so a mid-cycle entitlement loss
         // can never freeze the branch's other channels or block a disable riding

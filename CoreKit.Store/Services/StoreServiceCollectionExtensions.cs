@@ -1,6 +1,8 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
+using CoreKit.Store.Validation;
 using CoreKit.Subscription.Contracts;
+using FluentValidation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,6 +29,9 @@ public static class StoreServiceCollectionExtensions
         services.AddDbContext<StoreDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema)));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        // Request-shape validators (FluentValidation Stage 4), executed at the
+        // service boundary by StoreService — mirroring Identity's registration.
+        services.AddValidatorsFromAssemblyContaining<CreateStoreRequestValidator>();
         services.AddScoped<StoreService>();
         services.AddScoped<IStoreService>(sp => sp.GetRequiredService<StoreService>());
         services.AddScoped<StoreResolver>();

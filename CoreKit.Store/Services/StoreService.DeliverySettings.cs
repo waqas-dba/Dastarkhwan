@@ -36,12 +36,12 @@ public sealed partial class StoreService
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
 
-        if (ValidateStoreMoney(request.DeliveryFeeAmount, "delivery fee") is { } feeError)
-            return Fail<StoreBranchDto>("store.validation", feeError);
-        if (request.DeliveryRadiusKm is { } radius
-            && (radius <= 0m || radius > 20000m || decimal.Round(radius, 2) != radius))
-            return Fail<StoreBranchDto>("store.validation",
-                "The delivery radius must be a positive number of kilometres up to 20,000 with at most two decimal places.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline checks ran, in the same order: UpdateBranchDeliverySettingsRequestValidator
+        // lifts the fee money rule (delegating to ValidateStoreMoney) and the radius
+        // range/scale rule verbatim.
+        if (await FirstValidationErrorAsync(_updateDeliverySettingsValidator, request, ct) is { } validation)
+            return Fail<StoreBranchDto>("store.validation", validation);
 
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<StoreBranchDto>("store.invalid_transition",

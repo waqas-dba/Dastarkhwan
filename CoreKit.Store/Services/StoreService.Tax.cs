@@ -30,10 +30,10 @@ public sealed partial class StoreService
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
 
-        if (request.TaxRatePercent < 0m || request.TaxRatePercent > 100m
-            || decimal.Round(request.TaxRatePercent, 2) != request.TaxRatePercent)
-            return Fail<StoreDto>("store.validation",
-                "The tax rate must be a percentage between 0 and 100 with at most two decimal places.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline range/scale check ran: UpdateStoreTaxRequestValidator lifts it verbatim.
+        if (await FirstValidationErrorAsync(_updateTaxValidator, request, ct) is { } validation)
+            return Fail<StoreDto>("store.validation", validation);
 
         // No change requested: success with no save and no audit row (the
         // standing dedicated-operation precedent).

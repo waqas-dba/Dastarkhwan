@@ -66,7 +66,9 @@ public sealed partial class StoreService
         if (branch is null) return BranchNotFound<BranchSectionDto>();
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchSectionDto>("store.invalid_transition", "A Closed branch's sections can no longer be changed.", 409);
-        if (ValidateSection(request.Name, request.DisplayOrder) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateSection call ran: CreateBranchSectionRequestValidator lifts it verbatim.
+        if (await FirstValidationErrorAsync(_createSectionValidator, request, ct) is { } error)
             return Fail<BranchSectionDto>("store.validation", error);
         var name = CleanText(request.Name)!;
         // The sections unique is NOT active-only (STR-DB-004): a deactivated
@@ -103,7 +105,9 @@ public sealed partial class StoreService
             return Fail<BranchSectionDto>("store.invalid_transition", "A Closed branch's sections can no longer be changed.", 409);
         var row = await SectionRowAsync(branch, sectionId, ct);
         if (row is null) return SectionNotFound<BranchSectionDto>();
-        if (ValidateSection(request.Name, request.DisplayOrder) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateSection call ran: UpdateBranchSectionRequestValidator lifts it verbatim.
+        if (await FirstValidationErrorAsync(_updateSectionValidator, request, ct) is { } error)
             return Fail<BranchSectionDto>("store.validation", error);
         var name = CleanText(request.Name)!;
         if (name == row.Name && request.DisplayOrder == row.DisplayOrder)
@@ -208,7 +212,10 @@ public sealed partial class StoreService
         if (branch is null) return BranchNotFound<BranchTableDto>();
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchTableDto>("store.invalid_transition", "A Closed branch's tables can no longer be changed.", 409);
-        if (ValidateTable(request.Name, request.Capacity, request.Notes) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateTable call ran: CreateBranchTableRequestValidator lifts it verbatim.
+        // The same-branch section resolution below stays (foreign ≡ missing, STR-SEC-003).
+        if (await FirstValidationErrorAsync(_createTableValidator, request, ct) is { } error)
             return Fail<BranchTableDto>("store.validation", error);
         BranchSection? section = null;
         if (request.SectionId is { } sectionId)
@@ -250,7 +257,9 @@ public sealed partial class StoreService
             return Fail<BranchTableDto>("store.invalid_transition", "A Closed branch's tables can no longer be changed.", 409);
         var row = await TableRowAsync(branch, tableId, ct);
         if (row is null) return TableNotFound<BranchTableDto>();
-        if (ValidateTable(request.Name, request.Capacity, request.Notes) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateTable call ran: UpdateBranchTableRequestValidator lifts it verbatim.
+        if (await FirstValidationErrorAsync(_updateTableValidator, request, ct) is { } error)
             return Fail<BranchTableDto>("store.validation", error);
         BranchSection? section = null;
         if (request.SectionId is { } sectionId)
@@ -531,6 +540,13 @@ public sealed partial class StoreService
         var table = await TableRowAsync(branch, tableId, ct);
         if (table is null) return TableNotFound<BranchTableQrDto>();
 
+        // Shape validation (FluentValidation Stage 4): RevokeBranchTableQrRequestValidator
+        // is deliberately rule-free by the ST-08 oracle-free design (the optional reason
+        // is truncated onto the audit row, never rejected, and no distinguishable
+        // per-field QR failure may exist), so this execution point can never fail today.
+        if (await FirstValidationErrorAsync(_revokeTableQrValidator, request ?? new RevokeBranchTableQrRequest(), ct) is { } qrValidation)
+            return Fail<BranchTableQrDto>("store.validation", qrValidation);
+
         // Revocation takes the same per-table lock as issue and deactivation
         // (ST-08 P2-2): a revoke racing a rotation must revoke the code that is
         // live when the lock is held — never stamp "revoked" over a row the
@@ -672,7 +688,8 @@ public sealed partial class StoreService
         row.ConcurrencyStamp = Guid.NewGuid();
     }
 
-    private static string? ValidateSection(string? name, int displayOrder)
+    // Internal since FluentValidation Stage 4: the section validators delegate to it verbatim.
+    internal static string? ValidateSection(string? name, int displayOrder)
     {
         var clean = CleanText(name);
         if (clean is null || clean.Length > 160) return "A section name of at most 160 characters is required.";
@@ -680,7 +697,8 @@ public sealed partial class StoreService
         return null;
     }
 
-    private static string? ValidateTable(string? name, int? capacity, string? notes)
+    // Internal since FluentValidation Stage 4: the table validators delegate to it verbatim.
+    internal static string? ValidateTable(string? name, int? capacity, string? notes)
     {
         var clean = CleanText(name);
         if (clean is null || clean.Length > 160) return "A table name of at most 160 characters is required.";

@@ -37,6 +37,13 @@ public sealed partial class StoreService
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
 
+        // Shape validation (FluentValidation Stage 4): UpdateBranchPaymentMethodsRequestValidator
+        // is deliberately rule-free (three booleans, every combination legal — see the
+        // file header), so this execution point can never fail today; it exists so the
+        // operation validates through the same service-boundary point as every operation.
+        if (await FirstValidationErrorAsync(_updatePaymentMethodsValidator, request, ct) is { } validation)
+            return Fail<StoreBranchDto>("store.validation", validation);
+
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<StoreBranchDto>("store.invalid_transition",
                 "A Closed branch's payment methods can no longer be changed.", 409);

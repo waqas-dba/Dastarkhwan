@@ -26,7 +26,7 @@ public sealed partial class StoreService
     /// patterns need at most three intervals (split shift = 2; a Ramadan special
     /// date = 2); four leaves headroom while keeping the 7-day evaluation scan
     /// and the storefront display list bounded.</summary>
-    private const int MaxIntervalsPerDay = 4;
+    internal const int MaxIntervalsPerDay = 4;
 
     public async Task<StoreResult<BranchHoursDto>> GetBranchHoursAsync(Guid branchId, CancellationToken ct = default)
     {
@@ -50,7 +50,12 @@ public sealed partial class StoreService
         if (row is null) return BranchNotFound<BranchHoursDto>();
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<BranchHoursDto>("store.invalid_transition", "A Closed branch's hours can no longer be changed.", 409);
-        if (ValidateWeeklyHours(request.Days) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateWeeklyHours call ran: UpdateBranchHoursRequestValidator delegates
+        // to that same lifted helper (plus RuleForEach child validators per day),
+        // so the checks and messages are unchanged. The stored-specials spill
+        // check below reads persisted state and stays here.
+        if (await FirstValidationErrorAsync(_updateHoursValidator, request, ct) is { } error)
             return Fail<BranchHoursDto>("store.validation", error);
         // The new week must also stay spill-consistent with the special dates
         // already stored: a special date's own set was validated against the
@@ -97,7 +102,11 @@ public sealed partial class StoreService
         if (row is null) return BranchNotFound<BranchHoursDto>();
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<BranchHoursDto>("store.invalid_transition", "A Closed branch's hours can no longer be changed.", 409);
-        if (ValidateSpecialHours(request) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateSpecialHours call ran: UpdateBranchSpecialHoursRequestValidator
+        // delegates to that same lifted helper. The write-window and neighbour-spill
+        // checks below depend on the branch/persisted state and stay here.
+        if (await FirstValidationErrorAsync(_updateSpecialHoursValidator, request, ct) is { } error)
             return Fail<BranchHoursDto>("store.validation", error);
         if (ValidateSpecialDateWindow(row, request.Date) is { } windowError)
             return Fail<BranchHoursDto>("store.validation", windowError);
@@ -313,7 +322,10 @@ public sealed partial class StoreService
     // that span, including the early hours of the NEXT day's own schedule.
     // ---------------------------------------------------------------------------
 
-    private static string? ValidateWeeklyHours(IReadOnlyList<BranchDayHoursDto> days)
+    // Internal since FluentValidation Stage 4: UpdateBranchHoursRequestValidator
+    // delegates to this lifted helper verbatim (ordering, caps and the cross-day
+    // overnight-spill checks can never diverge from the former inline check).
+    internal static string? ValidateWeeklyHours(IReadOnlyList<BranchDayHoursDto> days)
     {
         if (days.Any(d => d is null)) return "The weekly hours may not contain empty day entries.";
         // An undefined weekday (reachable as a numeric enum over the wire) would
@@ -343,7 +355,8 @@ public sealed partial class StoreService
         return null;
     }
 
-    private static string? ValidateSpecialHours(UpdateBranchSpecialHoursRequest request)
+    // Internal since FluentValidation Stage 4: UpdateBranchSpecialHoursRequestValidator delegates to it verbatim.
+    internal static string? ValidateSpecialHours(UpdateBranchSpecialHoursRequest request)
     {
         if (request.Intervals is not null && request.Intervals.Any(i => i is null))
             return "The special-date hours may not contain empty intervals.";
@@ -356,7 +369,8 @@ public sealed partial class StoreService
         return ValidateIntervalSet(request.Intervals, $"on {request.Date:yyyy-MM-dd}");
     }
 
-    private static string? ValidateIntervalSet(IReadOnlyList<BranchHoursIntervalDto>? intervals, string where)
+    // Internal since FluentValidation Stage 4: BranchDayHoursDtoValidator delegates to it verbatim.
+    internal static string? ValidateIntervalSet(IReadOnlyList<BranchHoursIntervalDto>? intervals, string where)
     {
         if (intervals is null) return null;
         if (intervals.Any(i => i is null)) return $"The intervals {where} may not contain empty entries.";

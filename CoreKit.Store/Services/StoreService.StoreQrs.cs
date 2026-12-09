@@ -121,6 +121,12 @@ public sealed partial class StoreService
         var (store, storeFailure) = await BranchStoreAsync<StoreQrDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
 
+        // Shape validation (FluentValidation Stage 4): RevokeStoreQrRequestValidator
+        // is deliberately rule-free by the oracle-free design (see its file), so
+        // this execution point can never fail today.
+        if (await FirstValidationErrorAsync(_revokeStoreQrValidator, request ?? new RevokeStoreQrRequest(), ct) is { } qrValidation)
+            return Fail<StoreQrDto>("store.validation", qrValidation);
+
         var strategy = _db.Database.CreateExecutionStrategy();
         try
         {
@@ -245,6 +251,12 @@ public sealed partial class StoreService
         if (branch is null) return BranchNotFound<StoreQrDto>();
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<StoreQrDto>("store.invalid_transition", "A Closed branch's QR code can no longer be changed.", 409);
+
+        // Shape validation (FluentValidation Stage 4): RevokeStoreQrRequestValidator
+        // is deliberately rule-free by the oracle-free design (see its file), so
+        // this execution point can never fail today.
+        if (await FirstValidationErrorAsync(_revokeStoreQrValidator, request ?? new RevokeStoreQrRequest(), ct) is { } qrValidation)
+            return Fail<StoreQrDto>("store.validation", qrValidation);
 
         var strategy = _db.Database.CreateExecutionStrategy();
         try

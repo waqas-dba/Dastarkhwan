@@ -499,4 +499,77 @@ public sealed class StoreServiceTests : IDisposable
         Assert.Equal("store.created", page.Items[1].Operation);
         Assert.All(page.Items, x => Assert.Equal(tenantA, x.TenantId));
     }
+
+    // ------------------------------------------------------------- store tax (D-118, F1)
+
+    [Fact]
+    public async Task Update_store_tax_sets_the_rate_persists_and_audits_once()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        var service = Service(AllowAll);
+
+        var result = await service.UpdateStoreTaxAsync(new UpdateStoreTaxRequest(16.5m));
+
+        Assert.True(result.IsSuccess, result.Failure?.Message);
+        Assert.Equal(16.5m, result.Value!.TaxRatePercent);
+        var reread = await service.GetCurrentStoreAsync();
+        Assert.Equal(16.5m, reread.Value!.TaxRatePercent); // persisted, not just echoed
+
+        var audit = await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.Operation == "store.tax_updated")
+            .ToListAsync();
+        Assert.Single(audit);
+    }
+
+    [Fact]
+    public async Task Update_store_tax_with_the_current_rate_is_a_no_change_success()
+    {
+        var tenantId = Guid.NewGuid();
+        var store = await CreateStoreAsync(tenantId);
+        Assert.Equal(0m, store.TaxRatePercent); // default: not configured charges nothing
+        var service = Service(AllowAll);
+
+        var result = await service.UpdateStoreTaxAsync(new UpdateStoreTaxRequest(0m));
+
+        Assert.True(result.IsSuccess, result.Failure?.Message);
+        var audits = await _db.AuditLogs.IgnoreQueryFilters()
+            .CountAsync(x => x.TenantId == tenantId && x.Operation == "store.tax_updated");
+        Assert.Equal(0, audits); // no change: no save, no audit row
+    }
+
+    [Fact]
+    public async Task Update_store_tax_rejects_out_of_range_and_three_decimal_rates()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        var service = Service(AllowAll);
+
+        foreach (var rate in new[] { -1m, 100.01m, 16.505m })
+        {
+            var result = await service.UpdateStoreTaxAsync(new UpdateStoreTaxRequest(rate));
+            Assert.False(result.IsSuccess, $"rate {rate} should fail");
+            Assert.Equal("store.validation", result.Failure!.Code);
+            Assert.Equal(400, result.Failure.HttpStatus);
+        }
+
+        // The boundary values themselves are legal.
+        Assert.True((await service.UpdateStoreTaxAsync(new UpdateStoreTaxRequest(100m))).IsSuccess);
+        Assert.True((await service.UpdateStoreTaxAsync(new UpdateStoreTaxRequest(0m))).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Update_store_tax_without_fresh_store_manage_is_forbidden()
+    {
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        var checker = new FakeStorePermissionChecker(allowAll: false, StorePermissionNames.View);
+
+        var result = await Service(checker).UpdateStoreTaxAsync(new UpdateStoreTaxRequest(16m));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.forbidden", result.Failure!.Code);
+        Assert.Equal(403, result.Failure.HttpStatus);
+        Assert.Contains(StorePermissionNames.Manage, checker.FreshChecks);
+    }
 }

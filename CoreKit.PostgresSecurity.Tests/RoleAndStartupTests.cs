@@ -2,6 +2,7 @@ using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Identity.Persistence;
+using CoreKit.Orders.Persistence;
 using CoreKit.PostgresSecurity.Tests.Support;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
@@ -39,6 +40,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             Assert.Equal(7, bySchema["subscription"]);
             Assert.Equal(9, bySchema["store"]);
             Assert.Equal(13, bySchema["catalog"]);
+            Assert.Equal(6, bySchema["orders"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -46,9 +48,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             SELECT count(*) FROM pg_class cl
             JOIN pg_namespace n ON n.oid = cl.relnamespace
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
-              AND n.nspname IN ('tenant','access','subscription','store','catalog')
+              AND n.nspname IN ('tenant','access','subscription','store','catalog','orders')
             """, owner);
-        Assert.Equal(39L, (long)(await forced.ExecuteScalarAsync())!);
+        Assert.Equal(45L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]
@@ -93,6 +95,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
 
         // Operational DML where the workflows need it.
         Assert.True(await Has("catalog.\"CAT_Products\"", "SELECT"));
+        Assert.True(await Has("orders.\"ORD_Orders\"", "SELECT"));
         Assert.True(await Has("subscription.\"SUB_PlanEntitlements\"", "DELETE")); // entitlement re-sync
         Assert.True(await Has("tenant.\"TENANT_Tenants\"", "DELETE"));               // archived-tenant deletion
 
@@ -105,6 +108,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         Assert.True(await Has("tenant.\"__TenantMigrationsHistory\"", "SELECT"));
         Assert.False(await Has("tenant.\"__TenantMigrationsHistory\"", "INSERT"));
         Assert.False(await Has("catalog.\"__CatalogMigrationsHistory\"", "UPDATE"));
+        Assert.True(await Has("orders.\"__OrdersMigrationsHistory\"", "SELECT"));
+        Assert.False(await Has("orders.\"__OrdersMigrationsHistory\"", "UPDATE"));
 
         // Reference data with no hard-delete workflow lost DELETE.
         Assert.False(await Has("subscription.\"SUB_Plans\"", "DELETE"));
@@ -116,11 +121,11 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
     {
         if (!Available) return;
 
-        // The Web host's composition shape (ServiceComposition): the six contexts over
+        // The Web host's composition shape (ServiceComposition): the seven contexts over
         // the runtime role's connection, AddAccessRls enabled, interceptors attached
         // to every context through the builder. Each context is registered through its
         // own module's production options wiring (configurator for Identity/Tenant/
-        // Access, the DI lambda for Subscription/Store/Catalog) — bare UseNpgsql
+        // Access, the DI lambda for Subscription/Store/Catalog/Orders) — bare UseNpgsql
         // registrations would make the pending-migration gate below read EF's default
         // history table, which a production-shaped database does not have, and report
         // every migration as pending (D-084).
@@ -143,13 +148,16 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             npgsql => npgsql.MigrationsHistoryTable(StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema)));
         services.AddDbContext<CatalogDbContext>(o => o.UseNpgsql(appConnectionString,
             npgsql => npgsql.MigrationsHistoryTable(CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema)));
+        services.AddDbContext<OrdersDbContext>(o => o.UseNpgsql(appConnectionString,
+            npgsql => npgsql.MigrationsHistoryTable(OrdersDbContext.MigrationsHistoryTable, OrdersDbContext.Schema)));
         services.AddAccessRls(configuration, rls => rls
             .On<IdentityDbContext>()
             .On<TenantDbContext>()
             .On<AccessDbContext>()
             .On<SubscriptionDbContext>()
             .On<StoreDbContext>()
-            .On<CatalogDbContext>());
+            .On<CatalogDbContext>()
+            .On<OrdersDbContext>());
 
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
@@ -163,6 +171,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         Assert.Empty(await sp.GetRequiredService<SubscriptionDbContext>().Database.GetPendingMigrationsAsync());
         Assert.Empty(await sp.GetRequiredService<StoreDbContext>().Database.GetPendingMigrationsAsync());
         Assert.Empty(await sp.GetRequiredService<CatalogDbContext>().Database.GetPendingMigrationsAsync());
+        Assert.Empty(await sp.GetRequiredService<OrdersDbContext>().Database.GetPendingMigrationsAsync());
 
         // A Catalog flow under the gate: tenant A's product is visible in A's scope and
         // invisible in B's, with EF filters bypassed so RLS alone draws the line.
@@ -179,6 +188,22 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         {
             var products = await catalog.Products.IgnoreQueryFilters().AsNoTracking().ToListAsync();
             Assert.Equal(new[] { SeedData.ProductB }, products.Select(p => p.Id));
+        }
+
+        // The same line for Orders: tenant A's order is visible in A's scope and
+        // invisible in B's, with EF filters bypassed so RLS alone draws the line.
+        var orders = sp.GetRequiredService<OrdersDbContext>();
+
+        using (rls.Enter(null, SeedData.TenantA, isPlatformAdmin: false))
+        {
+            var visible = await orders.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+            Assert.Equal(new[] { SeedData.OrderA }, visible.Select(o => o.Id));
+        }
+
+        using (rls.Enter(null, SeedData.TenantB, isPlatformAdmin: false))
+        {
+            var visible = await orders.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+            Assert.Equal(new[] { SeedData.OrderB }, visible.Select(o => o.Id));
         }
     }
 }

@@ -41,6 +41,11 @@ public sealed class Order
     public string Currency { get; set; } = "PKR";
     /// <summary>Sum of recorded payments; moves only through the payment path.</summary>
     public decimal AmountPaid { get; set; }
+    /// <summary>Sum of recorded refunds (D-115, N-04); moves only through the
+    /// refund path. Collected-but-unrefunded money on an order is
+    /// AmountPaid − AmountRefunded; a cancel/reject transition is refused
+    /// while that figure is positive.</summary>
+    public decimal AmountRefunded { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

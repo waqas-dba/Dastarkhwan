@@ -166,11 +166,11 @@ extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
 - **(d) Excluded** — no policy in this gate, with the reason stated. Per D-033 the
   Identity schema is excluded.
 
-**Counts: (a) 24 · (b) 21 · (c) 6 · (d) 6 · total 57 tables.**
-(Policy-bearing: the 24 (a) + 21 (b) + `ACCESS_PlatformMembers` via template
-(d) = 46 tables; the five (c) catalog/reference tables and the six (d) tables
+**Counts: (a) 25 · (b) 21 · (c) 6 · (d) 6 · total 58 tables.**
+(Policy-bearing: the 25 (a) + 21 (b) + `ACCESS_PlatformMembers` via template
+(d) = 47 tables; the five (c) catalog/reference tables and the six (d) tables
 carry no policy. The 46th policy is `ORD_OrderNotifications` (D-119); the
-47th, `ORD_TableSessions`, lands with D-121.)
+47th is `ORD_TableSessions` (D-121).)
 
 **Schema `identity`** (`IdentityDbContext`) — no tenant column exists; a user is a
 global identity that can belong to many tenants. Per D-033 the whole schema is
@@ -285,13 +285,17 @@ are reached through the filtered parent. `ORD_OrderCounters` carries
 isolation control). Policy count: 39 → 45. **D-119 (2026-12-09) adds
 `ORD_OrderNotifications`** — tenant-direct like `ORD_Orders`, WITH the
 fail-closed query filter — and its policy in the `AddOrderNotifications`
-migration that creates the table: policy count 45 → 46 (interim; D-121's
-`ORD_TableSessions` takes it to 47).
+migration that creates the table: policy count 45 → 46. **D-121 (2026-12-09)
+adds `ORD_TableSessions`** — tenant-direct like `ORD_Orders`, WITH the
+fail-closed query filter — and its policy in the
+`AddTableSessionsAndDineInOrderLink` migration that creates the table:
+policy count 46 → 47.
 
 | Table | Tenant key | Class |
 |---|---|---|
 | `ORD_Orders` | `TenantId` | (a) |
 | `ORD_OrderNotifications` | `TenantId` | (a) |
+| `ORD_TableSessions` | `TenantId` | (a) |
 | `ORD_OrderCounters` | `TenantId` (no EF query filter — see note above) | (a) |
 | `ORD_OrderItems` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |
 | `ORD_OrderStatusHistory` | none — `OrderId` FK | **(b)** child via parent: `OrderId` → `ORD_Orders.Id` |

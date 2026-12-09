@@ -14,7 +14,11 @@ public sealed class IdentityOutboxMessageConfiguration : IEntityTypeConfiguratio
         builder.Property(x => x.EventId).ValueGeneratedNever();
 
         builder.Property(x => x.EventType).IsRequired().HasMaxLength(128);
-        builder.Property(x => x.PayloadJson).IsRequired();
+        // Capped at 4000 like Tenant's outbox payload (N-25): the only Identity
+        // integration events are IdentityUserDeactivated / IdentityUserDeleted —
+        // a Guid plus a timestamp, ~90 bytes of JSON — so the cap is a backstop
+        // against a future unbounded producer, never a live constraint.
+        builder.Property(x => x.PayloadJson).IsRequired().HasMaxLength(4000);
         builder.Property(x => x.LeaseOwner).HasMaxLength(128);
         builder.Property(x => x.LastError).HasMaxLength(512);
 

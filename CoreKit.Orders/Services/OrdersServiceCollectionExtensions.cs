@@ -1,0 +1,35 @@
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+namespace CoreKit.Orders.Services;
+
+public static class OrdersServiceCollectionExtensions
+{
+    /// <summary>
+    /// Registers the Orders module FIRST-CLASS (design §7), mirroring
+    /// CatalogServiceCollectionExtensions: the Web host's composition root calls
+    /// this directly. Integration contributes only the permission/tenant-status
+    /// bridges and the endpoint mapping. One scoped OrderService sits behind
+    /// both the tenant plane (IOrderService) and the public plane
+    /// (IOrderPublicService), like Catalog's resolver surfaces.
+    /// </summary>
+    public static IServiceCollection AddOrders(this IServiceCollection services, IConfiguration configuration)
+    {
+        var connection = configuration.GetConnectionString("Default");
+        if (string.IsNullOrWhiteSpace(connection))
+            throw new InvalidOperationException("ConnectionStrings:Default is required for the Orders module.");
+        services.AddHttpContextAccessor();
+        services.AddMemoryCache();
+        services.AddDbContext<OrdersDbContext>(options => options.UseNpgsql(connection, npgsql =>
+            npgsql.MigrationsHistoryTable(OrdersDbContext.MigrationsHistoryTable, OrdersDbContext.Schema)));
+        services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        services.AddScoped<OrderService>();
+        services.AddScoped<IOrderService>(sp => sp.GetRequiredService<OrderService>());
+        services.AddScoped<IOrderPublicService>(sp => sp.GetRequiredService<OrderService>());
+        return services;
+    }
+}

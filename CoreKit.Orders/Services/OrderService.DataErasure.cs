@@ -39,14 +39,15 @@ public sealed partial class OrderService : IOrderDataErasureService, IOrderPlace
                     OrdersPermissionNames.PlatformDataErasure, ct))
                 return Fail<OrderDataErasureResultDto>(ForbiddenCode, ForbiddenMessage, 403);
         }
-        if (request is null || request.TenantId == Guid.Empty)
+        if (request is null)
             return Fail<OrderDataErasureResultDto>("orders.validation",
                 "A tenant must be named for the erasure.", 400);
-        // Irreversible-with-confirmation semantics at the API level: without
-        // the explicit confirmation flag nothing is touched.
-        if (!request.ConfirmIrreversible)
-            return Fail<OrderDataErasureResultDto>("orders.validation",
-                "Data erasure is irreversible; the request must confirm that explicitly.", 400);
+        // Shape (FluentValidation Stage 4), via
+        // EraseTenantCustomerDataRequestValidator at the former checks'
+        // position: a tenant must be named, and the irreversible operation
+        // must be explicitly confirmed — without the flag nothing is touched.
+        if (await FirstValidationErrorAsync(_eraseDataValidator, request, ct) is { } erasureValidation)
+            return Fail<OrderDataErasureResultDto>("orders.validation", erasureValidation, 400);
 
         var now = UtcNow;
         var strategy = _db.Database.CreateExecutionStrategy();

@@ -1,0 +1,34 @@
+using CoreKit.Orders.Contracts;
+using FluentValidation;
+
+namespace CoreKit.Orders.Validation;
+
+/// <summary>
+/// Validates an address-book write (A-01, D-131). Rules lifted verbatim
+/// from the ValidateAddressText helper both address operations shared, in
+/// its check order: the address text is required; its trimmed length fits
+/// 1000 chars (the contract's documented cap); the delivery instructions'
+/// trimmed length fits 1000 chars. Executed by AddCustomerAddressAsync and
+/// UpdateCustomerAddressAsync at exactly the positions the helper ran
+/// (after the customer load and suspended-tenant guard — on the update
+/// path also after the address resolution — and before the duplicate-text
+/// and concurrency checks). The duplicate-text refusal stays in the
+/// service: it reads the customer's loaded address book, a state fact.
+/// </summary>
+public sealed class SaveCustomerAddressRequestValidator : AbstractValidator<SaveCustomerAddressRequest>
+{
+    public SaveCustomerAddressRequestValidator()
+    {
+        RuleFor(request => request.AddressText)
+            .Must(text => !string.IsNullOrWhiteSpace(text))
+            .WithMessage("An address is required.");
+
+        RuleFor(request => request.AddressText)
+            .Must(text => (text?.Trim().Length ?? 0) <= 1000)
+            .WithMessage("The address must be at most 1000 characters.");
+
+        RuleFor(request => request.DeliveryInstructions)
+            .Must(instructions => (instructions?.Trim().Length ?? 0) <= 1000)
+            .WithMessage("The delivery instructions must be at most 1000 characters.");
+    }
+}

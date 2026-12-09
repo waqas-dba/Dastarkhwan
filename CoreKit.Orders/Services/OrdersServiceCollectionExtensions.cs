@@ -1,5 +1,7 @@
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Persistence;
+using CoreKit.Orders.Validation;
+using FluentValidation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,6 +29,9 @@ public static class OrdersServiceCollectionExtensions
         services.AddDbContext<OrdersDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(OrdersDbContext.MigrationsHistoryTable, OrdersDbContext.Schema)));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        // Request-shape validators (FluentValidation Stage 4), executed at the
+        // service boundary by OrderService — mirroring Identity's registration.
+        services.AddValidatorsFromAssemblyContaining<CreateStaffOrderRequestValidator>();
         services.AddScoped<OrderService>();
         services.AddScoped<IOrderService>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<IOrderPublicService>(sp => sp.GetRequiredService<OrderService>());

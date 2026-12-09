@@ -1,0 +1,65 @@
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Domain;
+using CoreKit.Orders.Services;
+using FluentValidation;
+
+namespace CoreKit.Orders.Validation;
+
+/// <summary>
+/// Validates the shape of a customer dine-in order placed by table-QR scan
+/// (D-121, F5). Rules lifted verbatim — checks, order and messages — from
+/// the request-validation block of the creation funnel
+/// (OrderService.CreateOrderAsync); this validator runs in
+/// PlacePublicDineInOrderAsync at that block's position for the QR plane:
+/// after the oracle-free token resolution, the open-session lookup and
+/// order-code line resolution, immediately before the funnel.
+///
+/// ORACLE-FREE (audit S-5): on this plane EVERY placement failure except
+/// orders.price_changed / orders.idempotency_conflict collapses to the one
+/// identical orders.not_found — including orders.validation. The service
+/// maps this validator's failure through that same collapse, so no
+/// per-field message ever reaches the anonymous caller, exactly as when
+/// the funnel produced the failure. The Token carries NO rule: it is the
+/// plane's credential, resolved (never shape-validated) through Store's
+/// ITableContextResolver. ExpectedTotal carries NO rule (audit S-1): the
+/// funnel's price_changed cross-check stays untouched.
+/// </summary>
+public sealed class PublicDineInOrderRequestValidator : AbstractValidator<PublicDineInOrderRequest>
+{
+    public PublicDineInOrderRequestValidator()
+    {
+        RuleFor(request => request.Lines)
+            .Must(lines => lines is not null && lines.Count > 0)
+            .WithMessage("An order needs at least one line.");
+
+        RuleFor(request => request.Lines)
+            .Must(lines => lines is null || lines.Count <= OrderService.MaxOrderLines)
+            .WithMessage($"An order may contain at most {OrderService.MaxOrderLines} lines.");
+
+        RuleForEach(request => request.Lines)
+            .SetValidator(new OrderLineRequestValidator());
+
+        RuleFor(request => request.CustomerName)
+            .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160)
+            .WithMessage("A customer name is required.");
+
+        RuleFor(request => request.CustomerPhone)
+            .Must(phone => OrdersPhone.Normalize(phone) is not null)
+            .WithMessage("A valid Pakistani mobile number is required.");
+
+        RuleFor(request => request.IdempotencyKey)
+            .Must(key => !string.IsNullOrWhiteSpace(key) && key.Length <= 120)
+            .WithMessage("An idempotency key of at most 120 characters is required.");
+
+        // Length guards (ORD-17 F-6): notes and line notes, one shared
+        // message, as in the funnel. (A dine-in add carries no delivery
+        // fields.)
+        RuleFor(request => request.Notes)
+            .Must(notes => (notes?.Trim().Length ?? 0) <= 1000)
+            .WithMessage("An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).");
+
+        RuleFor(request => request.Lines)
+            .Must(lines => lines is null || lines.All(line => (line?.Notes?.Trim().Length ?? 0) <= 500))
+            .WithMessage("An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).");
+    }
+}

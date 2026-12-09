@@ -256,9 +256,8 @@ public sealed partial class OrderService : IOrderCustomerService
             return Fail<CustomerDetailDto>(NotFoundCode, CustomerNotFoundMessage, 404);
         if (await GuardTenantActiveAsync<CustomerDetailDto>(customer.TenantId, ct) is { } suspended)
             return suspended;
-        if ((request.Notes?.Trim().Length ?? 0) > 1000 || (request.Preferences?.Trim().Length ?? 0) > 1000)
-            return Fail<CustomerDetailDto>("orders.validation",
-                "Notes and preferences must each be at most 1000 characters.", 400);
+        if (await FirstValidationErrorAsync(_updateCustomerValidator, request, ct) is { } updateValidation)
+            return Fail<CustomerDetailDto>("orders.validation", updateValidation, 400);
         if (request.ExpectedConcurrencyStamp is { } expected && expected != customer.ConcurrencyStamp)
             return Fail<CustomerDetailDto>("orders.concurrency_conflict",
                 "The customer was changed by someone else; reload and retry.", 409);
@@ -282,8 +281,8 @@ public sealed partial class OrderService : IOrderCustomerService
             return Fail<CustomerDetailDto>(NotFoundCode, CustomerNotFoundMessage, 404);
         if (await GuardTenantActiveAsync<CustomerDetailDto>(customer.TenantId, ct) is { } suspended)
             return suspended;
-        if (ValidateAddressText(request) is { } invalid)
-            return invalid;
+        if (await FirstValidationErrorAsync(_saveAddressValidator, request, ct) is { } addValidation)
+            return Fail<CustomerDetailDto>("orders.validation", addValidation, 400);
         var trimmed = request.AddressText.Trim();
         if (customer.Addresses.Any(x =>
                 string.Equals(x.AddressText.Trim(), trimmed, StringComparison.OrdinalIgnoreCase)))
@@ -329,8 +328,8 @@ public sealed partial class OrderService : IOrderCustomerService
         var address = customer.Addresses.FirstOrDefault(x => x.Id == addressId);
         if (address is null)
             return Fail<CustomerDetailDto>(NotFoundCode, AddressNotFoundMessage, 404);
-        if (ValidateAddressText(request) is { } invalid)
-            return invalid;
+        if (await FirstValidationErrorAsync(_saveAddressValidator, request, ct) is { } addressValidation)
+            return Fail<CustomerDetailDto>("orders.validation", addressValidation, 400);
         if (request.ExpectedConcurrencyStamp is { } expected && expected != address.ConcurrencyStamp)
             return Fail<CustomerDetailDto>("orders.concurrency_conflict",
                 "The address was changed by someone else; reload and retry.", 409);
@@ -376,18 +375,9 @@ public sealed partial class OrderService : IOrderCustomerService
     // Helpers
     // -------------------------------------------------------------------
 
-    private OrdersResult<CustomerDetailDto>? ValidateAddressText(SaveCustomerAddressRequest request)
-    {
-        if (string.IsNullOrWhiteSpace(request.AddressText))
-            return Fail<CustomerDetailDto>("orders.validation", "An address is required.", 400);
-        if (request.AddressText.Trim().Length > 1000)
-            return Fail<CustomerDetailDto>("orders.validation",
-                "The address must be at most 1000 characters.", 400);
-        if ((request.DeliveryInstructions?.Trim().Length ?? 0) > 1000)
-            return Fail<CustomerDetailDto>("orders.validation",
-                "The delivery instructions must be at most 1000 characters.", 400);
-        return null;
-    }
+    // The former ValidateAddressText helper's checks now live in
+    // SaveCustomerAddressRequestValidator (FluentValidation Stage 4),
+    // executed by both address operations at the positions the helper ran.
 
     private void ClearOtherDefaults(Customer customer, CustomerAddress? except)
     {

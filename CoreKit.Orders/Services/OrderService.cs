@@ -5,8 +5,10 @@ using CoreKit.Catalog.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
+using CoreKit.Orders.Validation;
 using CoreKit.Store.Contracts;
 using CoreKit.Tenant.Abstractions;
+using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 
@@ -52,6 +54,20 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IBranchOrderingSettingsReader _orderingSettings;
     private readonly IOrdersStaffMembershipChecker _membership;
     private readonly ITableContextResolver _tableContexts;
+    private readonly IValidator<CreateStaffOrderRequest> _createStaffOrderValidator;
+    private readonly IValidator<PublicOrderRequest> _publicOrderValidator;
+    private readonly IValidator<CreateSessionOrderRequest> _sessionOrderValidator;
+    private readonly IValidator<PublicDineInOrderRequest> _publicDineInValidator;
+    private readonly IValidator<OpenTableSessionRequest> _openSessionValidator;
+    private readonly IValidator<CancelTableSessionRequest> _cancelSessionValidator;
+    private readonly IValidator<OrderTransitionRequest> _transitionValidator;
+    private readonly IValidator<AdvanceFulfillmentRequest> _advanceFulfillmentValidator;
+    private readonly IValidator<RecordOrderPaymentRequest> _recordPaymentValidator;
+    private readonly IValidator<RefundOrderPaymentRequest> _refundPaymentValidator;
+    private readonly IValidator<UpdateCustomerRequest> _updateCustomerValidator;
+    private readonly IValidator<SaveCustomerAddressRequest> _saveAddressValidator;
+    private readonly IValidator<PublicOrderCancelRequest> _publicCancelValidator;
+    private readonly IValidator<EraseTenantCustomerDataRequest> _eraseDataValidator;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -68,7 +84,26 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         IBranchOrderingSettingsReader orderingSettings,
         IOrdersStaffMembershipChecker membership,
         ITableContextResolver tableContexts,
-        ICatalogPublicOrderResolver publicResolver)
+        ICatalogPublicOrderResolver publicResolver,
+        // Request-shape validators (FluentValidation Stage 4): optional
+        // trailing parameters, appended after the D-115 required ports so
+        // hand-built instances (tools, tests) keep working with the module's
+        // own validators; production composition supplies the registered
+        // instances (AddOrders).
+        IValidator<CreateStaffOrderRequest>? createStaffOrderValidator = null,
+        IValidator<PublicOrderRequest>? publicOrderValidator = null,
+        IValidator<CreateSessionOrderRequest>? sessionOrderValidator = null,
+        IValidator<PublicDineInOrderRequest>? publicDineInValidator = null,
+        IValidator<OpenTableSessionRequest>? openSessionValidator = null,
+        IValidator<CancelTableSessionRequest>? cancelSessionValidator = null,
+        IValidator<OrderTransitionRequest>? transitionValidator = null,
+        IValidator<AdvanceFulfillmentRequest>? advanceFulfillmentValidator = null,
+        IValidator<RecordOrderPaymentRequest>? recordPaymentValidator = null,
+        IValidator<RefundOrderPaymentRequest>? refundPaymentValidator = null,
+        IValidator<UpdateCustomerRequest>? updateCustomerValidator = null,
+        IValidator<SaveCustomerAddressRequest>? saveAddressValidator = null,
+        IValidator<PublicOrderCancelRequest>? publicCancelValidator = null,
+        IValidator<EraseTenantCustomerDataRequest>? eraseDataValidator = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -86,6 +121,20 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _membership = membership ?? throw new ArgumentNullException(nameof(membership));
         _tableContexts = tableContexts ?? throw new ArgumentNullException(nameof(tableContexts));
         _publicResolver = publicResolver ?? throw new ArgumentNullException(nameof(publicResolver));
+        _createStaffOrderValidator = createStaffOrderValidator ?? new CreateStaffOrderRequestValidator();
+        _publicOrderValidator = publicOrderValidator ?? new PublicOrderRequestValidator();
+        _sessionOrderValidator = sessionOrderValidator ?? new CreateSessionOrderRequestValidator();
+        _publicDineInValidator = publicDineInValidator ?? new PublicDineInOrderRequestValidator();
+        _openSessionValidator = openSessionValidator ?? new OpenTableSessionRequestValidator();
+        _cancelSessionValidator = cancelSessionValidator ?? new CancelTableSessionRequestValidator();
+        _transitionValidator = transitionValidator ?? new OrderTransitionRequestValidator();
+        _advanceFulfillmentValidator = advanceFulfillmentValidator ?? new AdvanceFulfillmentRequestValidator();
+        _recordPaymentValidator = recordPaymentValidator ?? new RecordOrderPaymentRequestValidator();
+        _refundPaymentValidator = refundPaymentValidator ?? new RefundOrderPaymentRequestValidator();
+        _updateCustomerValidator = updateCustomerValidator ?? new UpdateCustomerRequestValidator();
+        _saveAddressValidator = saveAddressValidator ?? new SaveCustomerAddressRequestValidator();
+        _publicCancelValidator = publicCancelValidator ?? new PublicOrderCancelRequestValidator();
+        _eraseDataValidator = eraseDataValidator ?? new EraseTenantCustomerDataRequestValidator();
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -104,6 +153,28 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
 
     private static OrdersResult<T> Fail<T>(string code, string message, int status = 400)
         => OrdersResult<T>.Fail(code, message, status);
+
+    /// <summary>
+    /// The one service-boundary validation execution point (FluentValidation
+    /// Stage 4, plan §C.1): runs the request's validator and returns the FIRST
+    /// failure message, or null when the request's shape is valid — preserving
+    /// the module's existing single-message failure behaviour (D-059 canonical
+    /// envelope). Each operation calls it at exactly the position its former
+    /// inline shape checks ran (after the same guards/resolution those checks
+    /// followed) and maps a non-null message to the module's existing
+    /// orders.validation failure — or to the operation's dedicated code where
+    /// one exists (orders.invalid_amount on the payment paths, chosen by the
+    /// first error's property name; the dine-in QR plane collapses it to
+    /// orders.not_found like every non-passthrough failure there). Business,
+    /// database and authorization checks are never in validators and stay in
+    /// the operations themselves.
+    /// </summary>
+    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+        IValidator<TRequest> validator, TRequest request, CancellationToken ct)
+    {
+        var validation = await validator.ValidateAsync(request, ct);
+        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
+    }
 
     // ---------------------------------------------------------------------------
     // Service-layer authorization (D-030 fail-closed, mirroring Catalog): the
@@ -238,6 +309,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var branch = await _branches.GetBranchAsync(tenantId, request.BranchId, ct);
         if (branch is null || branch.StoreId != store.StoreId)
             return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
+        // Request shape (FluentValidation Stage 4): the funnel's former
+        // request-validation block for this plane, executed here at exactly
+        // its position — after the guards and branch resolution above.
+        if (await FirstValidationErrorAsync(_createStaffOrderValidator, request, ct) is { } validation)
+            return Fail<OrderDetailDto>("orders.validation", validation, 400);
 
         var created = await CreateOrderAsync(new CreationInput(
             tenantId, store.StoreId, branch.BranchId, branch.Code,
@@ -274,6 +350,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             request.Lines, ct);
         if (!lines.IsSuccess)
             return Fail<PublicOrderPlacementDto>(lines.Failure!.Code, lines.Failure.Message, lines.Failure.HttpStatus);
+        // Request shape (FluentValidation Stage 4): the funnel's former
+        // request-validation block for this plane, executed here at exactly
+        // its position — after the public store/branch resolution above (an
+        // unknown store or branch still answers the identical not-found
+        // first) and after order-code line resolution. Failures surface as
+        // orders.validation exactly as the funnel's did.
+        if (await FirstValidationErrorAsync(_publicOrderValidator, request, ct) is { } validation)
+            return Fail<PublicOrderPlacementDto>("orders.validation", validation, 400);
 
         var created = await CreateOrderAsync(new CreationInput(
             store.TenantId, store.StoreId, branch.BranchId, branch.Code,
@@ -384,86 +468,24 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private async Task<OrdersResult<Guid?>> CreateOrderAsync(CreationInput input, CancellationToken ct)
     {
         // -- Request validation -------------------------------------------------
-        if (input.Lines is null || input.Lines.Count == 0)
-            return Fail<Guid?>("orders.validation", "An order needs at least one line.", 400);
-        // Order-size caps (D-115, N-17): the same caps Catalog's validator
-        // enforces (MaxOrderLines / MaxLineQuantity there), checked here so
-        // an unreasonable quantity or line count is a 400 validation
-        // failure at Orders' own boundary too — never a decimal-overflow
-        // 500 from line-total multiplication downstream.
-        if (input.Lines.Count > MaxOrderLines)
-            return Fail<Guid?>("orders.validation",
-                $"An order may contain at most {MaxOrderLines} lines.", 400);
-        if (input.Lines.Any(l => l.Quantity > MaxLineQuantity))
-            return Fail<Guid?>("orders.validation",
-                $"A line quantity may not exceed {MaxLineQuantity}.", 400);
+        // FluentValidation Stage 4: the request-shape legs of this block —
+        // lines present / ≤ MaxOrderLines (D-115, N-17), line quantities ≤
+        // MaxLineQuantity, the idempotency key, the delivery-address
+        // requirement, the D-120 coordinate rules, the ORD-17 F-6 length
+        // guards and the D-118 discount / D-125 payment-intent shape — now
+        // live in the four placement requests' validators, executed by each
+        // entry point at exactly this block's position for its plane. TWO
+        // legs are RETAINED here because no request validator can see the
+        // values they judge: the customer name and phone, which the session
+        // plane DEFAULTS from the session row (AddSessionOrderAsync) — the
+        // funnel validates the defaulted values. On the other three planes
+        // the request validators run the identical predicates first, so
+        // these legs are pass-through there.
         if (string.IsNullOrWhiteSpace(input.CustomerName) || input.CustomerName.Trim().Length > 160)
             return Fail<Guid?>("orders.validation", "A customer name is required.", 400);
         var phone = OrdersPhone.Normalize(input.CustomerPhoneRaw);
         if (phone is null)
             return Fail<Guid?>("orders.validation", "A valid Pakistani mobile number is required.", 400);
-        if (string.IsNullOrWhiteSpace(input.IdempotencyKey) || input.IdempotencyKey.Length > 120)
-            return Fail<Guid?>("orders.validation", "An idempotency key of at most 120 characters is required.", 400);
-        if (input.OrderType == OrderType.Delivery && string.IsNullOrWhiteSpace(input.DeliveryAddress))
-            return Fail<Guid?>("orders.validation", "A delivery address is required for a delivery order.", 400);
-        // Delivery coordinates (D-120): when supplied at all, they follow
-        // Store's branch-marker rules (StoreService.ValidateLocation) — both
-        // or neither, latitude in [-90, 90], longitude in [-180, 180], and
-        // never the (0, 0) placeholder. A malformed pair is a 400 here, at
-        // Orders' own boundary, never a database failure downstream.
-        if (input.DeliveryLatitude is null != (input.DeliveryLongitude is null)
-            || input.DeliveryLatitude is < -90m or > 90m
-            || input.DeliveryLongitude is < -180m or > 180m
-            || (input.DeliveryLatitude == 0m && input.DeliveryLongitude == 0m))
-            return Fail<Guid?>("orders.validation",
-                "Delivery latitude and longitude must be supplied together, in range, and not both zero.", 400);
-        // Length guards (ORD-17 F-6): reject inputs that exceed the column
-        // maxima in OrdersDbContext instead of letting the insert fail at the
-        // database (DeliveryAddress/DeliveryInstructions/Notes 1000, line
-        // Notes 500). Lengths are measured on the trimmed value that is stored.
-        if ((input.DeliveryAddress?.Trim().Length ?? 0) > 1000
-            || (input.DeliveryInstructions?.Trim().Length ?? 0) > 1000
-            || (input.Notes?.Trim().Length ?? 0) > 1000
-            || input.Lines.Any(l => (l.Notes?.Trim().Length ?? 0) > 500))
-            return Fail<Guid?>("orders.validation",
-                "An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).", 400);
-        // Discount shape (D-118): validated BEFORE any computation, on the
-        // reject-never-round posture — the value itself must be a clean
-        // ≤ 2dp number in range (percent: 0 < v ≤ 100; fixed: 0 < v, with
-        // the ≤ subtotal leg checked after pricing, when the subtotal
-        // exists). A discount without a reason (or with an over-long one)
-        // is a validation failure; stray discount fields riding on a
-        // None type are rejected rather than silently ignored. An
-        // undefined discount type (a crafted value outside the enum) is
-        // likewise rejected — otherwise it would compute a zero discount
-        // yet be stored with its unapplied value.
-        if (!Enum.IsDefined(input.DiscountType))
-            return Fail<Guid?>("orders.validation",
-                "A discount type must be a defined discount type.", 400);
-        // Payment intent shape (D-125, B-07): an undefined intent value (a
-        // crafted number outside the enum) is a validation failure here, at
-        // Orders' own boundary — the branch-setting leg runs later, against
-        // the ordering-settings read, beside the service-area check.
-        if (input.PaymentIntent is { } statedIntent && !Enum.IsDefined(statedIntent))
-            return Fail<Guid?>("orders.validation",
-                "A payment intent must be a defined payment intent.", 400);
-        if (input.DiscountType == OrderDiscountType.None)
-        {
-            if (input.DiscountValue is not null || !string.IsNullOrWhiteSpace(input.DiscountReason))
-                return Fail<Guid?>("orders.validation",
-                    "Discount value and reason require a discount type.", 400);
-        }
-        else
-        {
-            if (input.DiscountValue is not { } discountValue || discountValue <= 0m
-                || OrdersMoney.Validate(discountValue, "discount") is not null
-                || (input.DiscountType == OrderDiscountType.Percent && discountValue > 100m))
-                return Fail<Guid?>("orders.validation",
-                    "A discount requires a positive value with at most two decimal places (a percentage of at most 100).", 400);
-            if (string.IsNullOrWhiteSpace(input.DiscountReason) || input.DiscountReason.Trim().Length > 500)
-                return Fail<Guid?>("orders.validation",
-                    "A discount requires a reason of at most 500 characters.", 400);
-        }
         // Dine-in link (D-121): a DineIn order MUST ride on a table session —
         // the two session paths are the only constructors that supply one,
         // so this leg makes an unattached dine-in order structurally
@@ -1005,8 +1027,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     /// <summary>Order-size caps (D-115, N-17): per-module copy of the caps
     /// Catalog's validator enforces (CatalogResolver.MaxOrderLines /
     /// MaxLineQuantity) — 100 lines, 1,000 units per line.</summary>
-    private const int MaxOrderLines = 100;
-    private const int MaxLineQuantity = 1000;
+    // Internal since FluentValidation Stage 4: the Orders validators mirror
+    // these caps (OrderLineRequestValidator and the placement validators), so
+    // the boundary value can never diverge between the two.
+    internal const int MaxOrderLines = 100;
+    internal const int MaxLineQuantity = 1000;
 
     /// <summary>Channel mapping (design §8): WhatsApp provenance checks the
     /// WhatsAppOrdering applicability; Website/Staff check Takeaway, or Delivery
@@ -1248,10 +1273,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (OrderStatusTransitions.RequiresReason(from, to) && string.IsNullOrWhiteSpace(request.Reason))
             return Fail<OrderDetailDto>("orders.validation",
                 "A reason is required for this transition.", 400);
-        // Length guard (ORD-17 F-6): Reason is stored in a 500-char column.
-        if ((request.Reason?.Trim().Length ?? 0) > 500)
-            return Fail<OrderDetailDto>("orders.validation",
-                "The reason exceeds its maximum length of 500 characters.", 400);
+        // Length guard (ORD-17 F-6), via OrderTransitionRequestValidator
+        // (FluentValidation Stage 4) at the former check's position.
+        if (await FirstValidationErrorAsync(_transitionValidator, request, ct) is { } transitionValidation)
+            return Fail<OrderDetailDto>("orders.validation", transitionValidation, 400);
         if (to == OrderStatus.Completed
             && order.FulfillmentStatus != OrderStatusTransitions.TerminalFulfillmentFor(order.OrderType))
             return Fail<OrderDetailDto>("orders.invalid_transition",
@@ -1305,10 +1330,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (request.ExpectedConcurrencyStamp is { } expected && expected != order.ConcurrencyStamp)
             return Fail<OrderDetailDto>("orders.concurrency_conflict",
                 "The order was changed by someone else; reload and retry.", 409);
-        // Length guard (ORD-17 F-6): Reason is stored in a 500-char column.
-        if ((request.Reason?.Trim().Length ?? 0) > 500)
-            return Fail<OrderDetailDto>("orders.validation",
-                "The reason exceeds its maximum length of 500 characters.", 400);
+        // Length guard (ORD-17 F-6), via AdvanceFulfillmentRequestValidator
+        // (FluentValidation Stage 4) at the former check's position.
+        if (await FirstValidationErrorAsync(_advanceFulfillmentValidator, request, ct) is { } fulfillmentValidation)
+            return Fail<OrderDetailDto>("orders.validation", fulfillmentValidation, 400);
         // Fulfillment advances ONLY from Ready (design §8).
         if (order.OrderStatus != OrderStatus.Ready
             || !OrderStatusTransitions.IsFulfillmentAdvanceAllowed(order.FulfillmentStatus, request.TargetStatus))
@@ -1366,17 +1391,19 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
         if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
 
-        if (string.IsNullOrWhiteSpace(request.IdempotencyKey) || request.IdempotencyKey.Length > 120)
-            return Fail<OrderDetailDto>("orders.validation",
-                "An idempotency key of at most 120 characters is required.", 400);
-        // Length guard (ORD-17 F-6): Reference is stored in a 120-char column.
-        if ((request.Reference?.Trim().Length ?? 0) > 120)
-            return Fail<OrderDetailDto>("orders.validation",
-                "The payment reference exceeds its maximum length of 120 characters.", 400);
-        var moneyError = OrdersMoney.Validate(request.Amount, "amount")
-            ?? (request.Amount <= 0 ? "The amount must be greater than zero." : null);
-        if (moneyError is not null)
-            return Fail<OrderDetailDto>("orders.invalid_amount", moneyError, 400);
+        // Request shape (FluentValidation Stage 4), via
+        // RecordOrderPaymentRequestValidator at the former checks' position.
+        // The dedicated orders.invalid_amount code is preserved exactly: an
+        // Amount failure maps to it, key/reference failures to
+        // orders.validation — chosen by the first error's property name.
+        var paymentValidation = await _recordPaymentValidator.ValidateAsync(request, ct);
+        if (!paymentValidation.IsValid)
+        {
+            var first = paymentValidation.Errors[0];
+            return first.PropertyName == nameof(RecordOrderPaymentRequest.Amount)
+                ? Fail<OrderDetailDto>("orders.invalid_amount", first.ErrorMessage, 400)
+                : Fail<OrderDetailDto>("orders.validation", first.ErrorMessage, 400);
+        }
 
         // Idempotent replay (§14, payments): same key + same details returns
         // the existing recording; same key + different details conflicts.
@@ -1470,16 +1497,19 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
         if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
 
-        if (string.IsNullOrWhiteSpace(request.IdempotencyKey) || request.IdempotencyKey.Length > 120)
-            return Fail<OrderDetailDto>("orders.validation",
-                "An idempotency key of at most 120 characters is required.", 400);
-        if ((request.Reference?.Trim().Length ?? 0) > 120)
-            return Fail<OrderDetailDto>("orders.validation",
-                "The refund reference exceeds its maximum length of 120 characters.", 400);
-        var moneyError = OrdersMoney.Validate(request.Amount, "amount")
-            ?? (request.Amount <= 0 ? "The amount must be greater than zero." : null);
-        if (moneyError is not null)
-            return Fail<OrderDetailDto>("orders.invalid_amount", moneyError, 400);
+        // Request shape (FluentValidation Stage 4), via
+        // RefundOrderPaymentRequestValidator at the former checks' position,
+        // with the same dedicated-code mapping as the payment path: an
+        // Amount failure is orders.invalid_amount, key/reference failures
+        // are orders.validation.
+        var refundValidation = await _refundPaymentValidator.ValidateAsync(request, ct);
+        if (!refundValidation.IsValid)
+        {
+            var first = refundValidation.Errors[0];
+            return first.PropertyName == nameof(RefundOrderPaymentRequest.Amount)
+                ? Fail<OrderDetailDto>("orders.invalid_amount", first.ErrorMessage, 400)
+                : Fail<OrderDetailDto>("orders.validation", first.ErrorMessage, 400);
+        }
 
         // Idempotent replay (§14, refunds): the (order, key) unique index
         // spans collections and refunds alike, so any existing row with this
@@ -1659,13 +1689,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (order.AmountPaid - order.AmountRefunded > 0)
             return Fail<PublicOrderStatusDto>("orders.refund_required",
                 "A refund for the full collected amount must be recorded before this order can be cancelled or rejected.", 409);
-        // Length guard (ORD-17 F-6 pattern): Reason is stored in a
-        // 500-char column. No reason is REQUIRED (the table demands
-        // none from PendingConfirmation).
+        // Length guard (ORD-17 F-6 pattern), via
+        // PublicOrderCancelRequestValidator (FluentValidation Stage 4) at
+        // the former check's position. No reason is REQUIRED (the table
+        // demands none from PendingConfirmation).
         var reason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim();
-        if ((reason?.Length ?? 0) > 500)
-            return Fail<PublicOrderStatusDto>("orders.validation",
-                "The reason exceeds its maximum length of 500 characters.", 400);
+        if (await FirstValidationErrorAsync(_publicCancelValidator, request, ct) is { } cancelValidation)
+            return Fail<PublicOrderStatusDto>("orders.validation", cancelValidation, 400);
 
         var from = order.OrderStatus;
         order.OrderStatus = OrderStatus.Cancelled;

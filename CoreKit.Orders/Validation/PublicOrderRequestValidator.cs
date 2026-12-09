@@ -1,0 +1,91 @@
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Domain;
+using CoreKit.Orders.Services;
+using FluentValidation;
+
+namespace CoreKit.Orders.Validation;
+
+/// <summary>
+/// Validates the shape of a public (anonymous Website) order placement.
+/// Rules lifted verbatim — checks, order and messages — from the
+/// request-validation block of the creation funnel
+/// (OrderService.CreateOrderAsync); this validator runs in
+/// PlacePublicOrderAsync at exactly that block's position for the public
+/// plane: AFTER the store/branch public resolution (an unknown store or
+/// branch still answers the one identical orders.not_found first — the
+/// ST-09 no-oracle discipline, audit S-5) and after order-code line
+/// resolution, immediately before the funnel. Its failures surface as
+/// orders.validation exactly as the funnel's did — they are request-shape
+/// facts the customer supplied, not existence signals.
+///
+/// ExpectedTotal carries NO rule (audit S-1): it is never trusted as an
+/// input — the service's price_changed cross-check against the
+/// server-composed total stays in the funnel, untouched. The public request
+/// has no discount fields by design (a customer can never self-discount),
+/// so no discount rules exist here.
+/// </summary>
+public sealed class PublicOrderRequestValidator : AbstractValidator<PublicOrderRequest>
+{
+    public PublicOrderRequestValidator()
+    {
+        RuleFor(request => request.Lines)
+            .Must(lines => lines is not null && lines.Count > 0)
+            .WithMessage("An order needs at least one line.");
+
+        RuleFor(request => request.Lines)
+            .Must(lines => lines is null || lines.Count <= OrderService.MaxOrderLines)
+            .WithMessage($"An order may contain at most {OrderService.MaxOrderLines} lines.");
+
+        RuleForEach(request => request.Lines)
+            .SetValidator(new OrderLineRequestValidator());
+
+        RuleFor(request => request.CustomerName)
+            .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160)
+            .WithMessage("A customer name is required.");
+
+        RuleFor(request => request.CustomerPhone)
+            .Must(phone => OrdersPhone.Normalize(phone) is not null)
+            .WithMessage("A valid Pakistani mobile number is required.");
+
+        RuleFor(request => request.IdempotencyKey)
+            .Must(key => !string.IsNullOrWhiteSpace(key) && key.Length <= 120)
+            .WithMessage("An idempotency key of at most 120 characters is required.");
+
+        RuleFor(request => request)
+            .Must(request => request.OrderType != OrderType.Delivery
+                || !string.IsNullOrWhiteSpace(request.DeliveryAddress))
+            .WithMessage("A delivery address is required for a delivery order.");
+
+        // Delivery coordinates (D-120): Store's branch-marker rules — both
+        // or neither, latitude in [-90, 90], longitude in [-180, 180], never
+        // the (0, 0) placeholder.
+        RuleFor(request => request)
+            .Must(request => !((request.DeliveryLatitude is null) != (request.DeliveryLongitude is null)
+                || request.DeliveryLatitude is < -90m or > 90m
+                || request.DeliveryLongitude is < -180m or > 180m
+                || (request.DeliveryLatitude == 0m && request.DeliveryLongitude == 0m)))
+            .WithMessage("Delivery latitude and longitude must be supplied together, in range, and not both zero.");
+
+        // Length guards (ORD-17 F-6): the column maxima, measured on the
+        // trimmed value that is stored — one shared message, as in the funnel.
+        RuleFor(request => request.DeliveryAddress)
+            .Must(address => (address?.Trim().Length ?? 0) <= 1000)
+            .WithMessage("An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).");
+
+        RuleFor(request => request.DeliveryInstructions)
+            .Must(instructions => (instructions?.Trim().Length ?? 0) <= 1000)
+            .WithMessage("An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).");
+
+        RuleFor(request => request.Notes)
+            .Must(notes => (notes?.Trim().Length ?? 0) <= 1000)
+            .WithMessage("An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).");
+
+        RuleFor(request => request.Lines)
+            .Must(lines => lines is null || lines.All(line => (line?.Notes?.Trim().Length ?? 0) <= 500))
+            .WithMessage("An order field exceeds its maximum length (delivery fields and notes 1000 characters, line notes 500).");
+
+        RuleFor(request => request.PaymentIntent)
+            .Must(intent => intent is null || Enum.IsDefined(intent.Value))
+            .WithMessage("A payment intent must be a defined payment intent.");
+    }
+}

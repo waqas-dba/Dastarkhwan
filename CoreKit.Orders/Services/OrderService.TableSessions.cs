@@ -137,16 +137,13 @@ public sealed partial class OrderService
         // Customer defaults are validated now so a session never carries a
         // phone its orders cannot use: a supplied phone must normalize
         // (OrdersPhone, the order-phone rule), a supplied name must fit.
-        string? phone = null;
-        if (!string.IsNullOrWhiteSpace(request.CustomerPhone))
-        {
-            phone = OrdersPhone.Normalize(request.CustomerPhone);
-            if (phone is null)
-                return Fail<TableSessionDto>("orders.validation",
-                    "A valid Pakistani mobile number is required.", 400);
-        }
-        if ((request.CustomerName?.Trim().Length ?? 0) > 160)
-            return Fail<TableSessionDto>("orders.validation", "A customer name is required.", 400);
+        // Shape via OpenTableSessionRequestValidator (FluentValidation
+        // Stage 4) at the former checks' position.
+        if (await FirstValidationErrorAsync(_openSessionValidator, request, ct) is { } openValidation)
+            return Fail<TableSessionDto>("orders.validation", openValidation, 400);
+        var phone = string.IsNullOrWhiteSpace(request.CustomerPhone)
+            ? null
+            : OrdersPhone.Normalize(request.CustomerPhone);
         // The waiter, when named, must be a member of this tenant's staff —
         // the F4 membership port, with its own code (orders.rider_not_member
         // is deliberately NOT reused: a waiter is not a rider).
@@ -322,6 +319,13 @@ public sealed partial class OrderService
         var branch = await _branches.GetBranchAsync(session.TenantId, session.BranchId, ct);
         if (branch is null)
             return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
+        // Request shape (FluentValidation Stage 4): the funnel's former
+        // request-validation block for this plane, via
+        // CreateSessionOrderRequestValidator at exactly its position. (The
+        // name/phone legs stay in the funnel — they judge the
+        // session-defaulted values computed below.)
+        if (await FirstValidationErrorAsync(_sessionOrderValidator, request, ct) is { } sessionValidation)
+            return Fail<OrderDetailDto>("orders.validation", sessionValidation, 400);
         // Tenant/store/branch/table come from the SESSION ROW, never the
         // request; name/phone default from the session (CreateOrderAsync
         // validates whatever results — a session with no phone and a
@@ -389,6 +393,14 @@ public sealed partial class OrderService
             request.Lines, ct);
         if (!lines.IsSuccess)
             return Fail<PublicOrderPlacementDto>(lines.Failure!.Code, lines.Failure.Message, lines.Failure.HttpStatus);
+        // Request shape (FluentValidation Stage 4): the funnel's former
+        // request-validation block for this plane, via
+        // PublicDineInOrderRequestValidator at exactly its position. Its
+        // failure collapses to the identical not-found, exactly as the
+        // funnel's orders.validation did on this oracle-free plane — no
+        // per-field message ever reaches the anonymous caller.
+        if (await FirstValidationErrorAsync(_publicDineInValidator, request, ct) is not null)
+            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
 
         var created = await CreateOrderAsync(new CreationInput(
             context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
@@ -573,9 +585,8 @@ public sealed partial class OrderService
         if (request.ExpectedConcurrencyStamp is { } expected && expected != session.ConcurrencyStamp)
             return Fail<TableSessionDto>("orders.concurrency_conflict",
                 "The session was changed by someone else; reload and retry.", 409);
-        if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Trim().Length > 500)
-            return Fail<TableSessionDto>("orders.validation",
-                "A cancellation reason of at most 500 characters is required.", 400);
+        if (await FirstValidationErrorAsync(_cancelSessionValidator, request, ct) is { } cancelValidation)
+            return Fail<TableSessionDto>("orders.validation", cancelValidation, 400);
         if (session.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
             return Fail<TableSessionDto>("orders.invalid_transition",
                 "Only an open or bill-requested session can be cancelled.", 409);

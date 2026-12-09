@@ -182,9 +182,12 @@ public sealed class OrdersLifecycleTests : IDisposable
             Assert.Equal("orders.invalid_transition", result.Failure!.Code);
         }
 
-        // From Ready: no Cancelled, no going back.
+        // From Ready: no going back. (Cancelled is NOT in this list since
+        // D-115 / N-08: Ready -> Cancelled is the deliberate void exit,
+        // pinned by OrdersReadyExitTests — it requires a reason, so a
+        // reasonless attempt fails as orders.validation, not as a success.)
         var ready = await OrdersSeed.CreateReadyAsync(s, "life-forbid-4");
-        foreach (var target in new[] { OrderStatus.Cancelled, OrderStatus.Preparing, OrderStatus.Rejected })
+        foreach (var target in new[] { OrderStatus.Preparing, OrderStatus.Rejected })
         {
             var result = await TryTransition(s, ready, target);
             Assert.False(result.IsSuccess, $"Ready -> {target} must fail");

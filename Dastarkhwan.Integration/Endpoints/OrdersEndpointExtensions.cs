@@ -146,7 +146,8 @@ public static class OrdersEndpointExtensions
     /// are handed only IOrderPublicService — never IOrderService (its guards
     /// need an authenticated tenant context). Store/branch resolution, channel
     /// eligibility and pricing all happen inside the service via
-    /// IStorePublicLookup / IStoreAvailability / ICatalogOrderValidator, and
+    /// IStorePublicLookup / the Store availability contract / the Catalog
+    /// order validator, and
     /// every non-servable state (hidden store, unknown branch, ineligible
     /// channel) surfaces as the service's one identical orders.not_found
     /// failure — no existence oracle. The status lookup additionally requires
@@ -279,7 +280,7 @@ public static class OrdersEndpointExtensions
         app.MapPost("/qr/table/orders", async (HttpContext http, IOrderPublicService service, CancellationToken ct) =>
         {
             NoStore(http);
-            if (http.Request.ContentLength is > MaxPublicOrderRequestBytes) return NotFoundPublicOrder();
+            if (http.Request.ContentLength is > MaxPublicOrderRequestBytes) return NotFoundDineIn();
             PublicDineInOrderRequest? request;
             try
             {
@@ -289,15 +290,15 @@ public static class OrdersEndpointExtensions
                 while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
                 {
                     buffer.Write(chunk, 0, read);
-                    if (buffer.Length > MaxPublicOrderRequestBytes) return NotFoundPublicOrder();
+                    if (buffer.Length > MaxPublicOrderRequestBytes) return NotFoundDineIn();
                 }
                 request = JsonSerializer.Deserialize<PublicDineInOrderRequest>(buffer.ToArray(), PublicJsonOptions);
             }
             catch (JsonException)
             {
-                return NotFoundPublicOrder();
+                return NotFoundDineIn();
             }
-            if (request is null) return NotFoundPublicOrder();
+            if (request is null) return NotFoundDineIn();
             return ToHttp(await service.PlacePublicDineInOrderAsync(request, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         return app;
@@ -328,6 +329,15 @@ public static class OrdersEndpointExtensions
     /// so a malformed body is indistinguishable from an unknown order.</summary>
     private static IResult NotFoundPublicOrder() => CanonicalProblem.Create(
         "orders", "orders.not_found", "The order was not found.", StatusCodes.Status404NotFound);
+
+    /// <summary>The one identical dine-in failure — byte-for-byte the
+    /// service's own collapsed orders.not_found problem on the QR plane
+    /// (same code, message and 404), so a malformed body is
+    /// indistinguishable from a bad token or a table with no open
+    /// session. (The status-lookup shape above deliberately differs: it
+    /// mirrors the status service's own message.)</summary>
+    private static IResult NotFoundDineIn() => CanonicalProblem.Create(
+        "orders", "orders.not_found", "The store or branch could not be found.", StatusCodes.Status404NotFound);
 
     private static IResult ToHttp<T>(OrdersResult<T> result)
         => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(

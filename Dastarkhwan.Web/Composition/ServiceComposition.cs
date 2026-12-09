@@ -10,6 +10,8 @@ using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Persistence;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
+using CoreKit.Orders.Persistence;
+using CoreKit.Orders.Services;
 using CoreKit.Identity.Seeding;
 using CoreKit.Identity.Services;
 using CoreKit.Store.Persistence;
@@ -114,7 +116,8 @@ public static class ServiceComposition
             .On<AccessDbContext>()
             .On<SubscriptionDbContext>()
             .On<StoreDbContext>()
-            .On<CatalogDbContext>());
+            .On<CatalogDbContext>()
+            .On<OrdersDbContext>());
 
         // Subscription registers FIRST-CLASS from the composition root (D-058,
         // ARCH-1) — it previously arrived only as a side effect of
@@ -139,6 +142,14 @@ public static class ServiceComposition
         // same terms as Store: Integration contributes Catalog's permission bridge,
         // catalog declarations and endpoint mapping only.
         builder.Services.AddCatalog(builder.Configuration);
+
+        // Orders registers FIRST-CLASS from the composition root, on the same
+        // terms as Store and Catalog: Integration contributes Orders'
+        // permission bridge and endpoint mapping only. Placement after Catalog
+        // is load-bearing in the other direction too — Orders consumes
+        // Catalog's ICatalogOrderValidator and Store's availability contracts
+        // at runtime.
+        builder.Services.AddOrders(builder.Configuration);
         return builder;
     }
 

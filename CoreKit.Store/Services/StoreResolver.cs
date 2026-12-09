@@ -1,3 +1,4 @@
+using CoreKit.Access.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -16,13 +17,15 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
     private readonly StoreEntitlementGate? _entitlements;
+    private readonly IRlsSystemScope? _rls;
 
     public StoreResolver(StoreDbContext db, IStoreTenantStatusChecker? tenantStatus = null,
-        StoreEntitlementGate? entitlements = null)
+        StoreEntitlementGate? entitlements = null, IRlsSystemScope? rls = null)
     {
         _db = db;
         _tenantStatus = tenantStatus;
         _entitlements = entitlements;
+        _rls = rls;
     }
 
     public async Task<StoreSummary?> GetStoreByTenantAsync(Guid tenantId, CancellationToken ct = default)
@@ -174,6 +177,14 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
 
     public async Task<TableContextDto?> ResolveTableContextAsync(string? token, CancellationToken ct = default)
     {
+        // Anonymous path (N-11): QR validation starts from the token with no
+        // tenant context, so the chain read runs inside an explicit RLS system
+        // scope — the wrap the background workers use (IRlsSystemScope). The
+        // scope is registered only when Access:Rls:Enabled is true; while RLS
+        // is off the parameter is null and this is a no-op. Without the wrap,
+        // RLS activation would fail this surface closed to "no such code" for
+        // every table in every store.
+        using var _ = _rls?.EnterSystem();
         if (!TableQrToken.IsWellFormed(token)) return null;
         var tokenHash = TableQrToken.Hash(token!);
 
@@ -266,6 +277,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
 
     public async Task<StorePublicProfileDto?> GetPublicProfileAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)
     {
+        // Anonymous path (N-11): explicit RLS system scope, as ResolveTableContextAsync.
+        using var _ = _rls?.EnterSystem();
         var store = await ResolvePublicStoreAsync(slug, ct);
         if (store is null) return null;
         var branches = await BuildPublicBranchesAsync(store, utcInstant, onlyCode: null, ct);
@@ -279,6 +292,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
 
     public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)
     {
+        // Anonymous path (N-11): explicit RLS system scope, as ResolveTableContextAsync.
+        using var _ = _rls?.EnterSystem();
         var store = await ResolvePublicStoreAsync(slug, ct);
         if (store is null) return null;
         return await BuildPublicBranchesAsync(store, utcInstant, onlyCode: null, ct);
@@ -286,6 +301,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
 
     public async Task<StorePublicBranchDto?> GetPublicBranchAsync(string? slug, string? branchCode, DateTime utcInstant, CancellationToken ct = default)
     {
+        // Anonymous path (N-11): explicit RLS system scope, as ResolveTableContextAsync.
+        using var _ = _rls?.EnterSystem();
         // The code normalizes with the same single source the write path uses
         // (codes are stored normalized); a value that cannot normalize names
         // no branch and answers the generic null at zero query cost.
@@ -304,12 +321,16 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
 
     public async Task<StorePublicIdentity?> GetPublicStoreAsync(string? slug, CancellationToken ct = default)
     {
+        // Anonymous path (N-11): explicit RLS system scope, as ResolveTableContextAsync.
+        using var _ = _rls?.EnterSystem();
         var store = await ResolvePublicStoreAsync(slug, ct);
         return store is null ? null : new StorePublicIdentity(store.Id, store.TenantId, store.Slug, store.Name);
     }
 
     public async Task<StorePublicBranchIdentity?> GetPublicBranchIdentityAsync(string? slug, string? branchCode, CancellationToken ct = default)
     {
+        // Anonymous path (N-11): explicit RLS system scope, as ResolveTableContextAsync.
+        using var _ = _rls?.EnterSystem();
         var code = StoreService.NormalizeSlug(branchCode);
         if (code is null) return null;
         var store = await ResolvePublicStoreAsync(slug, ct);

@@ -10,10 +10,14 @@ namespace CoreKit.Orders.Contracts;
 /// </summary>
 public enum OrderChannel { Website = 0, Staff = 1, WhatsApp = 2 }
 
-/// <summary>How the order is fulfilled. There is deliberately no DineIn value:
-/// D-004's dine-in amendment is still pending, so dine-in ordering is excluded
-/// even though Store carries dine-in capability foundations.</summary>
-public enum OrderType { Takeaway = 0, WalkIn = 1, Delivery = 2 }
+/// <summary>How the order is fulfilled. DineIn was APPENDED as value 3 by
+/// D-121 (F5), which AMENDS D-004: D-004 excluded dine-in ordering from the
+/// original Orders build, and Waqas's 2026-12-09 MVP-gaps ruling lifted that
+/// exclusion — dine-in ordering is now built, on table sessions owned by
+/// Orders (see <see cref="TableSessionStatus"/>). Existing values are never
+/// renumbered; the enum is string-stored, so the append needs no data
+/// migration.</summary>
+public enum OrderType { Takeaway = 0, WalkIn = 1, Delivery = 2, DineIn = 3 }
 
 /// <summary>
 /// The order lifecycle (design §8): PendingConfirmation → Confirmed → Preparing →
@@ -194,7 +198,12 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     Guid? AssignedRiderUserId = null, DateTime? AssignedRiderAtUtc = null,
     Guid? AssignedRiderByUserId = null,
     decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null,
-    decimal? DeliveryDistanceKm = null);
+    decimal? DeliveryDistanceKm = null,
+    // D-121 (F5): the dine-in link, appended — the table session this order
+    // belongs to and the table it was placed for (plain values; Store owns
+    // the furniture, Orders owns the session). Null on every non-dine-in
+    // order.
+    Guid? TableSessionId = null, Guid? TableId = null);
 
 /// <summary>The list projection: header fields only — items are never loaded for a list.</summary>
 public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
@@ -357,6 +366,111 @@ public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, G
 public sealed record AssignOrderRiderRequest(Guid? RiderUserId);
 
 // ---------------------------------------------------------------------------
+// Dine-in table sessions (D-121, F5 — PRD §2.4/§6; amends D-004)
+// ---------------------------------------------------------------------------
+
+/// <summary>The lifecycle of a dine-in table session (D-121, F5): Open
+/// (orders may be added) → BillRequested (the bill has been asked for; adds
+/// are blocked) → Closed (every order terminal and settled). Cancelled is
+/// the staff void for a session that never carried a live order. Sessions
+/// are owned by Orders — Store's BranchTable carries no occupancy state
+/// and never will; a session is ordering state whose entire content is
+/// orders.</summary>
+public enum TableSessionStatus { Open = 0, BillRequested = 1, Closed = 2, Cancelled = 3 }
+
+/// <summary>
+/// Opens a table session on the staff plane (D-121, F5). Sessions are
+/// STAFF-opened only — the PRD §6 waiter-activation control: a customer
+/// scanning the table QR can add orders to an already-open session but can
+/// never open one, so a stray scan can never start a bill. BranchId/TableId
+/// are plain values staff read from Store's own table list; Orders holds no
+/// by-id table read (an accepted MVP seam, recorded in D-121 — a bogus id
+/// is tenant-contained and staff-supplied only, while the customer QR path
+/// is fully validated through Store's ITableContextResolver). WaiterUserId,
+/// when supplied, must be a member of the tenant's staff (validated through
+/// the F4 membership port) else orders.waiter_not_member. CustomerName /
+/// CustomerPhone are the session's defaults for its orders (an order still
+/// needs a phone — the §14 public-lookup key — from the session or its own
+/// request).
+/// </summary>
+public sealed record OpenTableSessionRequest(Guid BranchId, Guid TableId,
+    Guid? WaiterUserId = null, string? CustomerName = null, string? CustomerPhone = null);
+
+/// <summary>
+/// Adds one order to an open session (D-121, F5). Deliberately NOT
+/// CreateStaffOrderRequest: the session is server state, not a client
+/// field, so a client can never attach an order to another session (or
+/// another tenant's session) by guessing an id on the generic create path —
+/// the generic staff create rejects OrderType.DineIn outright. Name/phone
+/// default from the session; at least one of session/request must supply a
+/// phone, else orders.validation.
+/// </summary>
+public sealed record CreateSessionOrderRequest(IReadOnlyList<OrderLineRequest> Lines,
+    string IdempotencyKey, string? CustomerName = null, string? CustomerPhone = null,
+    string? Notes = null);
+
+/// <summary>Closes a session (D-121, F5): allowed from Open or
+/// BillRequested, only when every session order is terminal AND every
+/// Completed order is fully settled, else orders.session_not_settled.
+/// Payments are recorded per order through the existing payment path —
+/// there is no session-level payment operation and no split bill (PRD §8
+/// defers split bills).</summary>
+public sealed record CloseTableSessionRequest(Guid? ExpectedConcurrencyStamp = null);
+
+/// <summary>Cancels a session (D-121, F5): a reason is required (≤ 500);
+/// allowed only when the session has no orders, or all its orders are
+/// already Cancelled/Rejected, else orders.session_not_settled — live
+/// orders are cancelled individually through the existing transition path,
+/// with the D-115 refund guard applying per order.</summary>
+public sealed record CancelTableSessionRequest(string Reason, Guid? ExpectedConcurrencyStamp = null);
+
+/// <summary>One table session (D-121, F5): the staff-facing session header.
+/// OpenedByUserId is the staff opener (never null on the staff path — the
+/// only path that opens sessions); ClosedAtUtc/closed-by are recorded at
+/// closure.</summary>
+public sealed record TableSessionDto(Guid Id, Guid BranchId, Guid TableId, TableSessionStatus Status,
+    Guid? WaiterUserId, Guid? OpenedByUserId, string? CustomerName, string? CustomerPhone,
+    DateTime OpenedAtUtc, DateTime? BillRequestedAtUtc, DateTime? ClosedAtUtc, Guid ConcurrencyStamp);
+
+/// <summary>One order's line on the running bill (D-121, F5): the order's
+/// frozen F1 money snapshots — the bill sums snapshots, it never
+/// recomputes.</summary>
+public sealed record TableSessionBillOrderDto(Guid OrderId, string OrderNumber, OrderStatus Status,
+    PaymentStatus PaymentStatus, decimal Subtotal, decimal DiscountAmount, decimal TaxAmount,
+    decimal Total, decimal AmountPaid, decimal AmountRefunded);
+
+/// <summary>
+/// The running bill for a session (D-121, F5): the per-order F1 snapshots
+/// summed over the session's LIVE orders (Cancelled/Rejected orders are
+/// listed in Orders with their status but excluded from the sums — the
+/// summary-report live/dead split). DeliveryCharge is structurally 0 for
+/// dine-in and is carried so the bill shape is the receipt shape (F2).
+/// OutstandingAmount == Total − (AmountPaid − AmountRefunded).
+/// </summary>
+public sealed record TableSessionBillDto(Guid SessionId, Guid BranchId, Guid TableId,
+    TableSessionStatus Status, IReadOnlyList<TableSessionBillOrderDto> Orders,
+    decimal Subtotal, decimal DiscountAmount, decimal TaxAmount, decimal DeliveryCharge,
+    decimal Total, decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount);
+
+/// <summary>A session with its running bill (D-121, F5): the single staff
+/// read behind GET /orders/table-sessions/{id}.</summary>
+public sealed record TableSessionDetailDto(TableSessionDto Session, TableSessionBillDto Bill);
+
+/// <summary>
+/// A customer dine-in order placed by scanning the table QR (D-121, F5):
+/// the QR token travels in the BODY, exactly like /qr/table/validate. The
+/// token resolves through Store's ITableContextResolver (oracle-free:
+/// every failure is the identical orders.not_found), and the order can only
+/// join an already staff-opened Open session for that table — no session,
+/// or a BillRequested one, is the same orders.not_found on this plane.
+/// ExpectedTotal is honoured exactly like public placement
+/// (orders.price_changed passes through; it is not an existence signal).
+/// </summary>
+public sealed record PublicDineInOrderRequest(string Token, IReadOnlyList<OrderLineRequest> Lines,
+    string CustomerName, string CustomerPhone, string IdempotencyKey,
+    decimal? ExpectedTotal = null, string? Notes = null);
+
+// ---------------------------------------------------------------------------
 // Transitions and payments
 // ---------------------------------------------------------------------------
 
@@ -431,7 +545,9 @@ public sealed class OrdersResult<T>
 /// orders.concurrency_conflict, orders.idempotency_conflict,
 /// orders.price_changed, orders.channel_not_eligible, orders.invalid_amount,
 /// orders.payment_already_collected, orders.forbidden, orders.tenant_suspended,
-/// orders.delivery_out_of_area, orders.rider_not_member, orders.validation)
+/// orders.delivery_out_of_area, orders.rider_not_member, orders.validation,
+/// orders.session_already_open, orders.session_not_open,
+/// orders.session_not_settled, orders.waiter_not_member)
 /// plus pass-through of the catalog.* validator codes.
 /// </summary>
 public interface IOrderService
@@ -505,6 +621,54 @@ public interface IOrderService
 }
 
 /// <summary>
+/// Dine-in table sessions (D-121, F5 — PRD §2.4/§6; amends D-004),
+/// implemented by the same OrderService as <see cref="IOrderService"/>.
+/// Sessions are staff-opened only (the waiter-activation control); orders
+/// join a session only through AddSessionOrderAsync on this plane or the
+/// QR path on <see cref="IOrderPublicService"/> — never through the generic
+/// staff create, which rejects OrderType.DineIn. A foreign tenant's session
+/// is orders.not_found on every operation.
+/// </summary>
+public interface ITableSessionService
+{
+    /// <summary>Opens a session for a table (orders.create, fresh): at most
+    /// one live (Open/BillRequested) session per table — a second open
+    /// answers orders.session_already_open (409). A supplied waiter who is
+    /// not a tenant member answers orders.waiter_not_member (400).</summary>
+    Task<OrdersResult<TableSessionDto>> OpenTableSessionAsync(OpenTableSessionRequest request, CancellationToken ct = default);
+
+    /// <summary>Lists the tenant's sessions (orders.view) with bounded
+    /// paging; guard failure answers an empty page (the ListOrdersAsync
+    /// pattern).</summary>
+    Task<OrdersPage<TableSessionDto>> ListTableSessionsAsync(Guid branchId, TableSessionStatus? status, int page, int pageSize, CancellationToken ct = default);
+
+    /// <summary>One session with its running bill (orders.view): the bill
+    /// sums the session orders' frozen F1 snapshots.</summary>
+    Task<OrdersResult<TableSessionDetailDto>> GetTableSessionAsync(Guid sessionId, CancellationToken ct = default);
+
+    /// <summary>Adds a DineIn order to an Open session (orders.create,
+    /// fresh): a non-Open session answers orders.session_not_open (409).
+    /// Tenant/store/branch come from the session row, never the request.</summary>
+    Task<OrdersResult<OrderDetailDto>> AddSessionOrderAsync(Guid sessionId, CreateSessionOrderRequest request, CancellationToken ct = default);
+
+    /// <summary>Moves Open → BillRequested (orders.update, fresh) and
+    /// stamps BillRequestedAtUtc; blocks further adds on both planes.
+    /// Staff-only in MVP — PRD §2.4's customer bill request is served by
+    /// the waiter in person (recorded in D-121).</summary>
+    Task<OrdersResult<TableSessionDto>> RequestSessionBillAsync(Guid sessionId, CancellationToken ct = default);
+
+    /// <summary>Closes a session (orders.update, fresh) from Open or
+    /// BillRequested, only when every order is terminal and settled, else
+    /// orders.session_not_settled (409). Records ClosedAtUtc + closed-by.</summary>
+    Task<OrdersResult<TableSessionDto>> CloseTableSessionAsync(Guid sessionId, CloseTableSessionRequest request, CancellationToken ct = default);
+
+    /// <summary>Cancels a session (orders.update, fresh): reason required;
+    /// only with no orders, or all orders Cancelled/Rejected, else
+    /// orders.session_not_settled (409).</summary>
+    Task<OrdersResult<TableSessionDto>> CancelTableSessionAsync(Guid sessionId, CancelTableSessionRequest request, CancellationToken ct = default);
+}
+
+/// <summary>
 /// The anonymous public plane (design §10): slug + branch-code addressed,
 /// resolved through Store's public lookup with identical failures for hidden
 /// or unknown stores/branches (no existence oracle, the ST-09 discipline).
@@ -528,6 +692,18 @@ public interface IOrderPublicService
     /// composes it from Store's public profile (see PublicOrderReceiptDto).</summary>
     Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(string? slug, string? orderNumber,
         string? phone, CancellationToken ct = default);
+
+    /// <summary>Places a customer dine-in order from a table QR scan
+    /// (D-121, F5): the token resolves through Store's
+    /// ITableContextResolver and the order joins the table's already
+    /// staff-opened Open session. EVERY failure on this plane — bad token,
+    /// unknown table, no open session, BillRequested session, ineligible
+    /// branch, invalid items — is the one identical orders.not_found,
+    /// except orders.price_changed and orders.idempotency_conflict, which
+    /// pass through (the placement precedent: neither is an existence
+    /// signal).</summary>
+    Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicDineInOrderAsync(
+        PublicDineInOrderRequest request, CancellationToken ct = default);
 }
 
 // ---------------------------------------------------------------------------

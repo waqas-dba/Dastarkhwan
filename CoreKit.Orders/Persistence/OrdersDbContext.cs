@@ -39,6 +39,7 @@ public sealed class OrdersDbContext : DbContext
     public DbSet<OrderPayment> OrderPayments => Set<OrderPayment>();
     public DbSet<OrderCounter> OrderCounters => Set<OrderCounter>();
     public DbSet<OrderNotification> OrderNotifications => Set<OrderNotification>();
+    public DbSet<TableSession> TableSessions => Set<TableSession>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -102,6 +103,9 @@ public sealed class OrdersDbContext : DbContext
             e.HasIndex(x => new { x.TenantId, x.OrderNumber }).IsUnique();
             e.HasIndex(x => new { x.TenantId, x.BranchId, x.CreatedAtUtc });
             e.HasIndex(x => new { x.TenantId, x.OrderStatus, x.CreatedAtUtc });
+            // Dine-in (D-121): a session's orders are read through the
+            // session link (the running bill), never by scanning the table.
+            e.HasIndex(x => new { x.TenantId, x.TableSessionId });
             e.HasMany(x => x.Items).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.History).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.Payments).WithOne(x => x.Order).HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Cascade);
@@ -167,6 +171,31 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.HasIndex(x => new { x.TenantId, x.ReadAtUtc, x.CreatedAtUtc });
+        });
+        b.Entity<TableSession>(e =>
+        {
+            // Classification (a) tenant-direct (D-121): a session is a
+            // tenant-owned root like ORD_Orders, so it carries the same
+            // fail-closed filter. The public QR path has no ambient tenant
+            // and opts out per query with IgnoreQueryFilters() + an explicit
+            // tenant from the resolved table context (the public-plane
+            // discipline).
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("ORD_TableSessions"); e.HasKey(x => x.Id);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.CustomerName).HasMaxLength(160);
+            e.Property(x => x.CustomerPhone).HasMaxLength(20);
+            e.Property(x => x.CancelReason).HasMaxLength(500);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.TenantId, x.BranchId, x.Status });
+            e.HasIndex(x => new { x.TenantId, x.TableId, x.Status });
+            // At most one LIVE session per table (D-121): the partial
+            // unique index is the race backstop for the service's
+            // orders.session_already_open pre-check — the STO_Branches
+            // IsMain partial-index precedent. The filter names the stored
+            // (string-converted) status values.
+            e.HasIndex(x => new { x.TenantId, x.TableId }).IsUnique()
+                .HasFilter("\"Status\" IN ('Open', 'BillRequested')");
         });
         b.Entity<OrderCounter>(e =>
         {

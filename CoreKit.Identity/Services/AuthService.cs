@@ -163,19 +163,25 @@ public sealed class AuthService : IAuthService
 
         if (check != PasswordCheckResult.Failed && user.IsActive)
         {
+            // The confirmed-email gate runs BEFORE the success transition (N-18):
+            // TryCompleteSuccessfulLoginAsync resets the failure counter and
+            // clears any lockout, so completing first and rejecting afterwards
+            // would erase the brute-force accounting for an account that never
+            // actually signed in — and audit a failure against a recorded
+            // success transition. Only reached with the right password, so this
+            // message cannot be used to discover accounts.
+            if (_emailOptions.RequireConfirmedEmail && !user.EmailConfirmed)
+            {
+                _logger.LogInformation("Login blocked for user {UserId}: email not confirmed.", user.Id);
+                await _audit.RecordAsync(IdentityAuditEventTypes.LoginFailed, user.Id, attemptedIdentifier, ct);
+                return IdentityEmailErrors.EmailNotConfirmed;
+            }
+
             var completion = await _userRepository.TryCompleteSuccessfulLoginAsync(
                 user.Id, user.SecurityVersion, now, ct);
 
             if (completion == LoginCompletion.Completed)
             {
-                // Only reached with the right password, so this message cannot be used to discover accounts.
-                if (_emailOptions.RequireConfirmedEmail && !user.EmailConfirmed)
-                {
-                    _logger.LogInformation("Login blocked for user {UserId}: email not confirmed.", user.Id);
-                    await _audit.RecordAsync(IdentityAuditEventTypes.LoginFailed, user.Id, attemptedIdentifier, ct);
-                    return IdentityEmailErrors.EmailNotConfirmed;
-                }
-
                 // Conditional rehash: requires the expected hash and version, so it can never
                 // overwrite a password that changed concurrently, and it never bumps the version.
                 if (check == PasswordCheckResult.SuccessRehashNeeded)

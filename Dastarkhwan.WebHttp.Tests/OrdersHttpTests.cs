@@ -62,17 +62,22 @@ public sealed class OrdersHttpTests
     }
 
     [Fact]
-    public async Task Staff_placement_without_the_orders_permission_is_403()
+    public async Task Staff_placement_without_a_tenant_scope_is_refused_by_the_access_filter()
     {
-        // A registered, verified user who belongs to NO tenant holds no
-        // tenant permissions at all: the orders.create filter must refuse
-        // with 403 (not 401 — they ARE authenticated — and not 404/500).
-        var token = await RegisterVerifyLoginNoTenantAsync();
+        // A registered, verified user who belongs to NO tenant has no scope
+        // to evaluate orders.create against. The RequireAccess filter's
+        // documented contract (CoreKit.Access RequireAccess.cs) is: 400
+        // without a scope, 401 when not signed in, 403 without the
+        // permission — so a scopeless caller is refused with 400 before the
+        // service is ever reached (not 401: they ARE authenticated; the
+        // in-tenant 403 case is pinned at the service layer by
+        // CoreKit.Orders.Tests' permission-checker facts).
+        var token = await RegisterVerifyLoginNoTenantAsync("staff");
 
         var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
             StaffOrderBody(Guid.NewGuid(), "http-noperm-1"));
 
-        Assert.Equal(HttpStatusCode.Forbidden, status);
+        Assert.Equal(HttpStatusCode.BadRequest, status);
         Assert.DoesNotContain("orders.not_found", body, StringComparison.Ordinal);
     }
 
@@ -131,18 +136,21 @@ public sealed class OrdersHttpTests
     }
 
     [Fact]
-    public async Task Discount_placement_without_any_tenant_permission_is_403()
+    public async Task Discount_placement_without_any_tenant_permission_is_refused()
     {
         // D-118 (F1): a discount-carrying placement from an authenticated
         // user with NO tenant permissions is refused at the HTTP layer —
         // the orders.create filter fires before the service's own
-        // orders.discount check ever runs.
-        var token = await RegisterVerifyLoginNoTenantAsync();
+        // orders.discount check ever runs. Shape corrected by the D-115
+        // program: the caller has no tenant scope, and the RequireAccess
+        // filter's documented contract answers 400 without a scope (403 is
+        // the in-scope-without-permission shape).
+        var token = await RegisterVerifyLoginNoTenantAsync("discount");
 
         var (status, _) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
             DiscountOrderBody(Guid.NewGuid(), "http-disc-noperm-1"));
 
-        Assert.Equal(HttpStatusCode.Forbidden, status);
+        Assert.Equal(HttpStatusCode.BadRequest, status);
     }
 
     [Fact]
@@ -355,10 +363,18 @@ public sealed class OrdersHttpTests
         Assert.Equal(NormalizeTraceId(firstBody),
             NormalizeTraceId(await otherPhone.Content.ReadAsStringAsync()));
 
-        // The old GET-with-query-param route is gone.
+        // The old GET-with-query-param route is gone: the path now exists
+        // only as POST, so a GET serves no order data. The exact refusal
+        // shape is pipeline-dependent (the N-13 fallback policy challenges
+        // the method-mismatched request with 401 before a 405 can be
+        // produced; 404 is the other honest shape) — the invariant pinned
+        // here is that the phone-in-URL lookup is dead, not one shape.
         using var getResponse = await Client.GetAsync(
             $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001?phone=03001234567");
-        Assert.Equal(HttpStatusCode.NotFound, getResponse.StatusCode);
+        Assert.Contains(getResponse.StatusCode,
+            new[] { HttpStatusCode.Unauthorized, HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
+        Assert.DoesNotContain("orderNumber",
+            await getResponse.Content.ReadAsStringAsync(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -439,12 +455,18 @@ public sealed class OrdersHttpTests
     /// <summary>register → verify-email → login WITHOUT onboarding: a real
     /// authenticated user with no tenant membership and therefore no tenant
     /// permissions — the fixture's own flow, minus the tenant step.</summary>
-    private async Task<string> RegisterVerifyLoginNoTenantAsync()
+    private async Task<string> RegisterVerifyLoginNoTenantAsync(string caller)
     {
-        const string email = "webhttp.orders.noperm@example.com";
+        // One identity PER CALLER (D-115 program correction): the fixture is
+        // shared across the whole class, so two callers registering the same
+        // fixed email collide — the second caller's inbox read returns the
+        // first caller's already-consumed verification token and
+        // verify-email rightly rejects it as invalid.
+        var email = $"webhttp.orders.noperm+{caller}@example.com";
+        var mobile = caller == "discount" ? "03001110010" : "03001110009";
         const string password = "WebHttp!NoPerm-2026";
         var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/identity/auth/register", null,
-            new { email, password, displayName = "No Permissions", mobile = "03001110009" });
+            new { email, password, displayName = "No Permissions", mobile });
         Assert.True(status == HttpStatusCode.Accepted, $"register returned {(int)status}: {body}");
 
         var inbox = _fx.Host.Services.GetRequiredService<DevEmailInbox>();

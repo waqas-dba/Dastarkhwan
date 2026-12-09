@@ -2,9 +2,11 @@ using System.Security.Claims;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
 using CoreKit.Catalog.Persistence;
+using CoreKit.Catalog.Validation;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
+using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -26,16 +28,77 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly IBranchResolver? _branches;
     private readonly ISubscriptionEntitlementReader? _entitlements;
     private readonly ICatalogOrderedProductChecker? _orderedProducts;
+    private readonly IValidator<CreateCatalogProductRequest> _createProductValidator;
+    private readonly IValidator<UpdateCatalogProductRequest> _updateProductValidator;
+    private readonly IValidator<CreateCatalogMenuRequest> _createMenuValidator;
+    private readonly IValidator<UpdateCatalogMenuRequest> _updateMenuValidator;
+    private readonly IValidator<CreateCatalogMenuSectionRequest> _createSectionValidator;
+    private readonly IValidator<UpdateCatalogMenuSectionRequest> _updateSectionValidator;
+    private readonly IValidator<CreateCatalogMenuItemRequest> _createItemValidator;
+    private readonly IValidator<UpdateCatalogMenuItemRequest> _updateItemValidator;
+    private readonly IValidator<CreateCatalogVariantRequest> _createVariantValidator;
+    private readonly IValidator<UpdateCatalogVariantRequest> _updateVariantValidator;
+    private readonly IValidator<CreateCatalogModifierGroupRequest> _createGroupValidator;
+    private readonly IValidator<UpdateCatalogModifierGroupRequest> _updateGroupValidator;
+    private readonly IValidator<CreateCatalogModifierRequest> _createModifierValidator;
+    private readonly IValidator<UpdateCatalogModifierRequest> _updateModifierValidator;
+    private readonly IValidator<SetCatalogBranchOverrideRequest> _setOverrideValidator;
+    private readonly IValidator<SetCatalogMenuBranchesRequest> _setMenuBranchesValidator;
+    private readonly IValidator<BulkAvailabilityRequest> _bulkAvailabilityValidator;
+    private readonly IValidator<BulkPriceRequest> _bulkPriceValidator;
+    private readonly IValidator<StageCatalogImportRowsRequest> _stageImportRowsValidator;
 
     public CatalogService(CatalogDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         IStoreResolver? stores = null, ICatalogPermissionChecker? permissions = null,
         ICatalogTenantStatusChecker? tenantStatus = null, ILogger<CatalogService>? logger = null,
         IBranchResolver? branches = null, ISubscriptionEntitlementReader? entitlements = null,
-        ICatalogOrderedProductChecker? orderedProducts = null)
+        ICatalogOrderedProductChecker? orderedProducts = null,
+        IValidator<CreateCatalogProductRequest>? createProductValidator = null,
+        IValidator<UpdateCatalogProductRequest>? updateProductValidator = null,
+        IValidator<CreateCatalogMenuRequest>? createMenuValidator = null,
+        IValidator<UpdateCatalogMenuRequest>? updateMenuValidator = null,
+        IValidator<CreateCatalogMenuSectionRequest>? createSectionValidator = null,
+        IValidator<UpdateCatalogMenuSectionRequest>? updateSectionValidator = null,
+        IValidator<CreateCatalogMenuItemRequest>? createItemValidator = null,
+        IValidator<UpdateCatalogMenuItemRequest>? updateItemValidator = null,
+        IValidator<CreateCatalogVariantRequest>? createVariantValidator = null,
+        IValidator<UpdateCatalogVariantRequest>? updateVariantValidator = null,
+        IValidator<CreateCatalogModifierGroupRequest>? createGroupValidator = null,
+        IValidator<UpdateCatalogModifierGroupRequest>? updateGroupValidator = null,
+        IValidator<CreateCatalogModifierRequest>? createModifierValidator = null,
+        IValidator<UpdateCatalogModifierRequest>? updateModifierValidator = null,
+        IValidator<SetCatalogBranchOverrideRequest>? setOverrideValidator = null,
+        IValidator<SetCatalogMenuBranchesRequest>? setMenuBranchesValidator = null,
+        IValidator<BulkAvailabilityRequest>? bulkAvailabilityValidator = null,
+        IValidator<BulkPriceRequest>? bulkPriceValidator = null,
+        IValidator<StageCatalogImportRowsRequest>? stageImportRowsValidator = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
         _entitlements = entitlements;
+        // Request-shape validators (FluentValidation Stage 4): optional so
+        // hand-built instances (tools, tests) keep working with the module's
+        // own validators; production composition supplies the registered
+        // instances (AddCatalog).
+        _createProductValidator = createProductValidator ?? new CreateCatalogProductRequestValidator();
+        _updateProductValidator = updateProductValidator ?? new UpdateCatalogProductRequestValidator();
+        _createMenuValidator = createMenuValidator ?? new CreateCatalogMenuRequestValidator();
+        _updateMenuValidator = updateMenuValidator ?? new UpdateCatalogMenuRequestValidator();
+        _createSectionValidator = createSectionValidator ?? new CreateCatalogMenuSectionRequestValidator();
+        _updateSectionValidator = updateSectionValidator ?? new UpdateCatalogMenuSectionRequestValidator();
+        _createItemValidator = createItemValidator ?? new CreateCatalogMenuItemRequestValidator();
+        _updateItemValidator = updateItemValidator ?? new UpdateCatalogMenuItemRequestValidator();
+        _createVariantValidator = createVariantValidator ?? new CreateCatalogVariantRequestValidator();
+        _updateVariantValidator = updateVariantValidator ?? new UpdateCatalogVariantRequestValidator();
+        _createGroupValidator = createGroupValidator ?? new CreateCatalogModifierGroupRequestValidator();
+        _updateGroupValidator = updateGroupValidator ?? new UpdateCatalogModifierGroupRequestValidator();
+        _createModifierValidator = createModifierValidator ?? new CreateCatalogModifierRequestValidator();
+        _updateModifierValidator = updateModifierValidator ?? new UpdateCatalogModifierRequestValidator();
+        _setOverrideValidator = setOverrideValidator ?? new SetCatalogBranchOverrideRequestValidator();
+        _setMenuBranchesValidator = setMenuBranchesValidator ?? new SetCatalogMenuBranchesRequestValidator();
+        _bulkAvailabilityValidator = bulkAvailabilityValidator ?? new BulkAvailabilityRequestValidator();
+        _bulkPriceValidator = bulkPriceValidator ?? new BulkPriceRequestValidator();
+        _stageImportRowsValidator = stageImportRowsValidator ?? new StageCatalogImportRowsRequestValidator();
         // B-25(a): the hard-delete guard's Orders port — appended optional like
         // every other port; absent means the guard fails closed (no delete of
         // a placed product), never open.
@@ -66,7 +129,10 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// Returns the error message, or null when the value is valid (or absent —
     /// absence is the caller's own rule, not the money standard's).
     /// </summary>
-    private static string? ValidateMoney(decimal? value, string fieldLabel)
+    // Internal since FluentValidation Stage 4: the Catalog validators delegate
+    // to this lifted helper verbatim (the D-100 money standard can never
+    // diverge between the validators and the service's remaining call sites).
+    internal static string? ValidateMoney(decimal? value, string fieldLabel)
     {
         if (value is null) return null;
         if (value.Value < 0 || value.Value > MaxMoney)
@@ -90,6 +156,27 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
     private static CatalogResult<T> Fail<T>(string code, string message, int status = 400)
         => CatalogResult<T>.Fail(code, message, status);
+
+    /// <summary>
+    /// The one service-boundary validation execution point (FluentValidation
+    /// Stage 4, plan §C.1): runs the request's validator and returns the FIRST
+    /// failure message, or null when the request's shape is valid — preserving
+    /// the module's existing single-message failure behaviour (D-059 canonical
+    /// envelope). Each operation calls it at exactly the position its former
+    /// inline shape checks ran (after the same scope/resolution gates those
+    /// checks followed) and maps a non-null message to the module's existing
+    /// catalog.validation failure (or the operation's dedicated code where one
+    /// exists, e.g. the import envelope's). Business, database and
+    /// authorization checks are never in validators and stay in the operations
+    /// themselves. Import ROW content is deliberately NOT validated here: it
+    /// stays staged per-row by ValidateImportRow, by design.
+    /// </summary>
+    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+        IValidator<TRequest> validator, TRequest request, CancellationToken ct)
+    {
+        var validation = await validator.ValidateAsync(request, ct);
+        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
+    }
 
     // ---------------------------------------------------------------------------
     // Service-layer authorization (D-030 + B-02 fail-closed hardening). The
@@ -337,8 +424,10 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         Scope scope, CreateCatalogProductRequest request, CancellationToken ct)
     {
         if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
-        if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
-                request.ImageUrl, request.BasePrice, request.Currency, request.PrepNotes) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateProduct call ran: CreateCatalogProductRequestValidator
+        // delegates to that same lifted helper, so checks and messages are unchanged.
+        if (await FirstValidationErrorAsync(_createProductValidator, request, ct) is { } error)
             return Fail<CatalogProductDto>("catalog.validation", error);
 
         var row = new CatalogProduct
@@ -397,8 +486,10 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
         var row = await ProductRowAsync(scope, productId, ct);
         if (row is null) return Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404);
-        if (ValidateProduct(request.Name, request.NameUrdu, request.Description, request.DescriptionUrdu,
-                request.ImageUrl, request.BasePrice, request.Currency, request.PrepNotes) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateProduct call ran: UpdateCatalogProductRequestValidator
+        // delegates to that same lifted helper.
+        if (await FirstValidationErrorAsync(_updateProductValidator, request, ct) is { } error)
             return Fail<CatalogProductDto>("catalog.validation", error);
 
         // A price-bearing change is audited distinctly (spec §16): the audit trail
@@ -491,7 +582,9 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
         if (request is null) return Fail<CatalogMenuDto>("catalog.validation", "Menu details are required.");
-        if (ValidateMenu(request.Name, request.NameUrdu, request.Description) is { } error)
+        // Shape validation (FluentValidation Stage 4): CreateCatalogMenuRequestValidator
+        // delegates to the lifted ValidateMenu helper.
+        if (await FirstValidationErrorAsync(_createMenuValidator, request, ct) is { } error)
             return Fail<CatalogMenuDto>("catalog.validation", error);
         await EnsureDefaultMenuAsync(scope!, ct);
 
@@ -527,7 +620,10 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (menu is null) return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
         if (menu.Status == CatalogMenuStatus.Archived)
             return Fail<CatalogMenuDto>("catalog.menu_archived", "An archived menu cannot be edited.", 409);
-        if (ValidateMenu(request.Name, request.NameUrdu, request.Description) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateMenu call ran (after the archived freeze, as before):
+        // UpdateCatalogMenuRequestValidator delegates to that same lifted helper.
+        if (await FirstValidationErrorAsync(_updateMenuValidator, request, ct) is { } error)
             return Fail<CatalogMenuDto>("catalog.validation", error);
 
         menu.Name = CleanText(request.Name)!;
@@ -695,7 +791,9 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.DineIn, row.Takeaway, row.WhatsAppOrdering, row.Delivery,
         row.CreatedAtUtc, row.UpdatedAtUtc);
 
-    private static string? ValidateProduct(string? name, string? nameUrdu, string? description,
+    // Internal since FluentValidation Stage 4: the product request validators
+    // delegate to this lifted helper verbatim.
+    internal static string? ValidateProduct(string? name, string? nameUrdu, string? description,
         string? descriptionUrdu, string? imageUrl, decimal? basePrice, string? currency,
         string? prepNotes = null)
     {
@@ -716,7 +814,9 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return null;
     }
 
-    private static string? ValidateMenu(string? name, string? nameUrdu, string? description)
+    // Internal since FluentValidation Stage 4: the menu request validators
+    // delegate to this lifted helper verbatim.
+    internal static string? ValidateMenu(string? name, string? nameUrdu, string? description)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A menu name of at most 160 characters is required.";

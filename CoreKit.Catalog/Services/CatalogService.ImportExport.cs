@@ -35,7 +35,9 @@ public sealed partial class CatalogService
     /// <summary>The staged-row cap the import contract advertises (10,000 rows
     /// per session) — enforced by the parser (ERR-3: the claim previously had
     /// no code behind it; ParseCsv could never produce the failure).</summary>
-    private const int MaxStagedRows = 10_000;
+    // Internal since FluentValidation Stage 4: StageCatalogImportRowsRequestValidator
+    // mirrors this lifted cap verbatim for the stage-request envelope.
+    internal const int MaxStagedRows = 10_000;
     private const string CsvContentType = "text/csv";
 
     // ---------------------------------------------------------------------------
@@ -99,27 +101,29 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogImportSessionDetailDto>("catalog.validation", "Import rows are required.");
-        var input = request.Rows ?? Array.Empty<StageCatalogImportRowDto>();
-        // No rows at all is the JSON twin of an empty file: a request-level
-        // rejection, nothing staged (the CSV path rejects an unreadable file
-        // the same way, with the same code).
-        if (input.Count == 0)
-            return Fail<CatalogImportSessionDetailDto>("catalog.import_unreadable",
-                "The import contained no rows.", 400);
-        if (input.Count > MaxStagedRows)
-            return Fail<CatalogImportSessionDetailDto>("catalog.import_too_large",
-                "The import exceeds the import limits (10,000 staged rows).", 400);
+        // Envelope shape validation (FluentValidation Stage 4) at the position
+        // the former inline envelope checks ran: StageCatalogImportRowsRequestValidator
+        // lifts the no-rows, staged-row-cap and null-element rules verbatim, in
+        // the same order, each carrying the failure code the service answered
+        // with (import_unreadable / import_too_large / validation) — the first
+        // error's code and message are mapped through unchanged. ROW CONTENT
+        // is not validated here: it stays staged per-row by ValidateImportRow
+        // below, by design (a bad row stages with a visible error).
+        var envelope = await _stageImportRowsValidator.ValidateAsync(request, ct);
+        if (!envelope.IsValid)
+        {
+            var first = envelope.Errors[0];
+            return Fail<CatalogImportSessionDetailDto>(
+                string.IsNullOrWhiteSpace(first.ErrorCode) ? "catalog.validation" : first.ErrorCode,
+                first.ErrorMessage, 400);
+        }
+        var input = request.Rows;
         var name = CleanText(request.SourceLabel) ?? "client-import";
 
         var rows = new List<ParsedImportRow>(input.Count);
         for (var i = 0; i < input.Count; i++)
         {
             var row = input[i];
-            // A null element is a malformed request, not a stageable row:
-            // fail the request cleanly instead of throwing on materialization.
-            if (row is null)
-                return Fail<CatalogImportSessionDetailDto>("catalog.validation",
-                    "The import rows must not contain a null row.");
             var candidates = row.VariantCandidates ?? Array.Empty<CatalogImportVariantCandidateDto>();
             var productName = CleanText(row.ProductName) ?? string.Empty;
             var sheetName = CleanText(row.SheetName) ?? "Sheet1";

@@ -67,7 +67,9 @@ public sealed partial class CatalogService
     {
         if (request is null)
             return Fail<CatalogProductVariantDto>("catalog.validation", "Variant details are required.");
-        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.Price) is { } error)
+        // Shape validation (FluentValidation Stage 4): CreateCatalogVariantRequestValidator
+        // delegates to the lifted ValidateNamedPrice helper.
+        if (await FirstValidationErrorAsync(_createVariantValidator, request, ct) is { } error)
             return Fail<CatalogProductVariantDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope, productId, ct);
         if (product is null)
@@ -108,7 +110,9 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogProductVariantDto>("catalog.validation", "Variant details are required.");
-        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.Price) is { } error)
+        // Shape validation (FluentValidation Stage 4): UpdateCatalogVariantRequestValidator
+        // delegates to the lifted ValidateNamedPrice helper.
+        if (await FirstValidationErrorAsync(_updateVariantValidator, request, ct) is { } error)
             return Fail<CatalogProductVariantDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
@@ -187,8 +191,9 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogModifierGroupDto>("catalog.validation", "Modifier group details are required.");
-        if (ValidateGroup(request.Name, request.NameUrdu, request.IsRequired,
-                request.MinSelections, request.MaxSelections) is { } error)
+        // Shape validation (FluentValidation Stage 4): CreateCatalogModifierGroupRequestValidator
+        // delegates to the lifted ValidateGroup helper.
+        if (await FirstValidationErrorAsync(_createGroupValidator, request, ct) is { } error)
             return Fail<CatalogModifierGroupDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
@@ -230,8 +235,9 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogModifierGroupDto>("catalog.validation", "Modifier group details are required.");
-        if (ValidateGroup(request.Name, request.NameUrdu, request.IsRequired,
-                request.MinSelections, request.MaxSelections) is { } error)
+        // Shape validation (FluentValidation Stage 4): UpdateCatalogModifierGroupRequestValidator
+        // delegates to the lifted ValidateGroup helper.
+        if (await FirstValidationErrorAsync(_updateGroupValidator, request, ct) is { } error)
             return Fail<CatalogModifierGroupDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
@@ -310,7 +316,9 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogModifierDto>("catalog.validation", "Modifier details are required.");
-        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.PriceDelta) is { } error)
+        // Shape validation (FluentValidation Stage 4): CreateCatalogModifierRequestValidator
+        // delegates to the lifted ValidateNamedPrice helper.
+        if (await FirstValidationErrorAsync(_createModifierValidator, request, ct) is { } error)
             return Fail<CatalogModifierDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
@@ -354,7 +362,9 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogModifierDto>("catalog.validation", "Modifier details are required.");
-        if (ValidateNamedPrice(request.Name, request.NameUrdu, request.PriceDelta) is { } error)
+        // Shape validation (FluentValidation Stage 4): UpdateCatalogModifierRequestValidator
+        // delegates to the lifted ValidateNamedPrice helper.
+        if (await FirstValidationErrorAsync(_updateModifierValidator, request, ct) is { } error)
             return Fail<CatalogModifierDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
@@ -434,7 +444,9 @@ public sealed partial class CatalogService
     // Helpers
     // ---------------------------------------------------------------------------
 
-    private static string? ValidateNamedPrice(string? name, string? nameUrdu, decimal price)
+    // Internal since FluentValidation Stage 4: the variant/modifier request
+    // validators delegate to this lifted helper verbatim.
+    internal static string? ValidateNamedPrice(string? name, string? nameUrdu, decimal price)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 120)
@@ -445,7 +457,9 @@ public sealed partial class CatalogService
         return null;
     }
 
-    private static string? ValidateGroup(
+    // Internal since FluentValidation Stage 4: the modifier-group request
+    // validators delegate to this lifted helper verbatim.
+    internal static string? ValidateGroup(
         string? name, string? nameUrdu, bool isRequired, int min, int max)
     {
         var cleanName = CleanText(name);

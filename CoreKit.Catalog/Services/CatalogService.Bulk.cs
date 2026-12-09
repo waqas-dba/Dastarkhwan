@@ -34,7 +34,9 @@ public sealed partial class CatalogService
     /// real use case, and the operation is one bounded load + one save —
     /// no N+1 — so 200 sits deliberately above the house's 100 page/line
     /// caps.</summary>
-    private const int MaxBulkBatchSize = 200;
+    // Internal since FluentValidation Stage 4: the bulk request validators
+    // mirror this lifted cap verbatim.
+    internal const int MaxBulkBatchSize = 200;
 
     // ---------------------------------------------------------------------------
     // Bulk availability
@@ -48,20 +50,19 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<BulkOperationResultDto>("catalog.validation", "Bulk availability details are required.");
-        if (!Enum.IsDefined(request.Target))
-            return Fail<BulkOperationResultDto>("catalog.validation", "The bulk availability target is not recognized.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline checks ran: BulkAvailabilityRequestValidator lifts the target,
+        // branch-id and id-list rules (including ValidateBulkIds' empty/cap
+        // rules) verbatim, in the same order.
+        if (await FirstValidationErrorAsync(_bulkAvailabilityValidator, request, ct) is { } shapeError)
+            return Fail<BulkOperationResultDto>("catalog.validation", shapeError);
         var branchTarget = request.Target == BulkAvailabilityTarget.BranchOverride;
-        if (branchTarget && request.BranchId is null)
-            return Fail<BulkOperationResultDto>("catalog.validation",
-                "A branch is required for a branch-override bulk edit.");
-        if (!branchTarget && request.BranchId is not null)
-            return Fail<BulkOperationResultDto>("catalog.validation",
-                "A branch may only be named for a branch-override bulk edit.");
-        var (idsFailure, ids) = ValidateBulkIds(request.MenuItemIds);
-        if (idsFailure is not null) return idsFailure;
+        // De-duplicated BEFORE counting/use (the former ValidateBulkIds rule):
+        // a duplicated id is one row, not two.
+        var ids = request.MenuItemIds.Distinct().ToArray();
         var (menuFailure, menu) = await LoadEditableMenuAsync<BulkOperationResultDto>(scope!, request.MenuId, ct);
         if (menuFailure is not null) return menuFailure;
-        var (itemsFailure, items) = await LoadBulkItemsAsync(menu!, ids!, ct);
+        var (itemsFailure, items) = await LoadBulkItemsAsync(menu!, ids, ct);
         if (itemsFailure is not null) return itemsFailure;
 
         var changed = 0;
@@ -129,7 +130,7 @@ public sealed partial class CatalogService
             if (await TrySaveAsync<BulkOperationResultDto>(ct) is { } conflict) return conflict;
         }
         return CatalogResult<BulkOperationResultDto>.Success(new BulkOperationResultDto(
-            ids!.Length, changed, alreadyInState, Array.Empty<BulkPriceChangeDto>()));
+            ids.Length, changed, alreadyInState, Array.Empty<BulkPriceChangeDto>()));
     }
 
     private static bool GetAvailabilityLeg(CatalogMenuItem item, BulkAvailabilityTarget target) => target switch
@@ -172,23 +173,18 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<BulkOperationResultDto>("catalog.validation", "Bulk price details are required.");
-        if (!Enum.IsDefined(request.Target) || !Enum.IsDefined(request.Mode))
-            return Fail<BulkOperationResultDto>("catalog.validation", "The bulk price target or mode is not recognized.");
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // inline checks ran: BulkPriceRequestValidator lifts the target/mode,
+        // branch-id, percent-range and id-list rules (including ValidateBulkIds'
+        // empty/cap rules) verbatim, in the same order.
+        if (await FirstValidationErrorAsync(_bulkPriceValidator, request, ct) is { } shapeError)
+            return Fail<BulkOperationResultDto>("catalog.validation", shapeError);
         var branchTarget = request.Target == BulkPriceTarget.BranchOverridePrice;
-        if (branchTarget && request.BranchId is null)
-            return Fail<BulkOperationResultDto>("catalog.validation",
-                "A branch is required for a branch-override price edit.");
-        if (!branchTarget && request.BranchId is not null)
-            return Fail<BulkOperationResultDto>("catalog.validation",
-                "A branch may only be named for a branch-override price edit.");
-        if (request.Mode == BulkPriceMode.PercentDelta && (request.Value <= -100m || request.Value > 1000m))
-            return Fail<BulkOperationResultDto>("catalog.validation",
-                "The percent adjustment must be greater than -100 and at most 1000.");
-        var (idsFailure, ids) = ValidateBulkIds(request.MenuItemIds);
-        if (idsFailure is not null) return idsFailure;
+        // De-duplicated BEFORE counting/use (the former ValidateBulkIds rule).
+        var ids = request.MenuItemIds.Distinct().ToArray();
         var (menuFailure, menu) = await LoadEditableMenuAsync<BulkOperationResultDto>(scope!, request.MenuId, ct);
         if (menuFailure is not null) return menuFailure;
-        var (itemsFailure, items) = await LoadBulkItemsAsync(menu!, ids!, ct);
+        var (itemsFailure, items) = await LoadBulkItemsAsync(menu!, ids, ct);
         if (itemsFailure is not null) return itemsFailure;
 
         var changes = new List<BulkPriceChangeDto>();
@@ -206,7 +202,7 @@ public sealed partial class CatalogService
         {
             case BulkPriceTarget.MenuItemPrice:
             {
-                requested = ids!.Length;
+                requested = ids.Length;
                 // Compute + validate the WHOLE batch before mutating any row.
                 var planned = new List<(CatalogMenuItem Item, decimal? Old, decimal New)>();
                 foreach (var item in items!)
@@ -290,7 +286,7 @@ public sealed partial class CatalogService
 
             case BulkPriceTarget.BranchOverridePrice:
             {
-                requested = ids!.Length;
+                requested = ids.Length;
                 var branchId = request.BranchId!.Value;
                 if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
                     return Fail<BulkOperationResultDto>("catalog.not_found", "Branch was not found.", 404,
@@ -398,21 +394,10 @@ public sealed partial class CatalogService
     private static CatalogResult<T> Fail<T>(string code, string message, int status, IReadOnlyList<Guid> offendingIds)
         => CatalogResult<T>.Fail(code, message, status, offendingIds);
 
-    /// <summary>De-duplicates the selection BEFORE counting (a duplicated
-    /// id is one row, not two), then applies the empty and cap rules —
-    /// both catalog.validation.</summary>
-    private static (CatalogResult<BulkOperationResultDto>? Failure, Guid[]? Ids) ValidateBulkIds(
-        IReadOnlyList<Guid>? menuItemIds)
-    {
-        if (menuItemIds is null || menuItemIds.Count == 0)
-            return (Fail<BulkOperationResultDto>("catalog.validation",
-                "At least one menu item must be selected."), null);
-        var ids = menuItemIds.Distinct().ToArray();
-        if (ids.Length > MaxBulkBatchSize)
-            return (Fail<BulkOperationResultDto>("catalog.validation",
-                $"A bulk edit is limited to {MaxBulkBatchSize} menu items per request."), null);
-        return (null, ids);
-    }
+    // The former ValidateBulkIds helper (empty-list and de-duplicated-cap
+    // rules) was removed in FluentValidation Stage 4: BulkAvailabilityRequestValidator
+    // and BulkPriceRequestValidator lift those rules verbatim, and both
+    // operations de-duplicate the validated list before use.
 
     /// <summary>Loads the batch's placements of the menu in ONE query. Any
     /// id that does not resolve — foreign and missing are indistinguishable

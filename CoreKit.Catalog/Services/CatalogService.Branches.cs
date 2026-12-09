@@ -48,7 +48,9 @@ public sealed partial class CatalogService
         if (request is null)
             return Fail<CatalogBranchItemOverrideDto>(
                 "catalog.validation", "Branch override details are required.");
-        if (ValidateMoney(request.Price, "override price") is { } moneyError)
+        // Shape validation (FluentValidation Stage 4): SetCatalogBranchOverrideRequestValidator
+        // delegates to the lifted ValidateMoney helper under the same label.
+        if (await FirstValidationErrorAsync(_setOverrideValidator, request, ct) is { } moneyError)
             return Fail<CatalogBranchItemOverrideDto>("catalog.validation", moneyError);
         var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogBranchItemOverrideDto>(
             scope!, menuId, ct);
@@ -136,8 +138,13 @@ public sealed partial class CatalogService
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
             CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
-        if (request?.BranchIds is null)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // null guard ran: SetCatalogMenuBranchesRequestValidator lifts it
+        // verbatim (a null request answers the same message here first).
+        if (request is null)
             return Fail<CatalogMenuDto>("catalog.validation", "The branch assignment is required.");
+        if (await FirstValidationErrorAsync(_setMenuBranchesValidator, request, ct) is { } branchError)
+            return Fail<CatalogMenuDto>("catalog.validation", branchError);
         var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuDto>(scope!, menuId, ct);
         if (menuFailure is not null) return menuFailure;
 

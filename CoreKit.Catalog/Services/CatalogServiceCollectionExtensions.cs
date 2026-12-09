@@ -1,5 +1,7 @@
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Persistence;
+using CoreKit.Catalog.Validation;
+using FluentValidation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -26,6 +28,9 @@ public static class CatalogServiceCollectionExtensions
         services.AddDbContext<CatalogDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema)));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        // Request-shape validators (FluentValidation Stage 4), executed at the
+        // service boundary by CatalogService — mirroring Identity's registration.
+        services.AddValidatorsFromAssemblyContaining<CreateCatalogProductRequestValidator>();
         services.AddScoped<CatalogService>();
         services.AddScoped<ICatalogService>(sp => sp.GetRequiredService<CatalogService>());
         services.AddScoped<ICatalogExcelService>(sp => sp.GetRequiredService<CatalogService>());

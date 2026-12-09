@@ -30,7 +30,10 @@ public sealed partial class CatalogService
         if (request is null) return Fail<CatalogMenuSectionDto>("catalog.validation", "Section details are required.");
         var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuSectionDto>(scope, menuId, ct);
         if (menuFailure is not null) return menuFailure;
-        if (ValidateSection(request.Name, request.NameUrdu) is { } error)
+        // Shape validation (FluentValidation Stage 4) at the position the former
+        // ValidateSection call ran: CreateCatalogMenuSectionRequestValidator
+        // delegates to that same lifted helper.
+        if (await FirstValidationErrorAsync(_createSectionValidator, request, ct) is { } error)
             return Fail<CatalogMenuSectionDto>("catalog.validation", error);
 
         var name = CleanText(request.Name)!;
@@ -66,7 +69,9 @@ public sealed partial class CatalogService
         if (menuFailure is not null) return menuFailure;
         var row = await SectionRowAsync(menu!, sectionId, ct);
         if (row is null) return Fail<CatalogMenuSectionDto>("catalog.not_found", "Section was not found.", 404);
-        if (ValidateSection(request.Name, request.NameUrdu) is { } error)
+        // Shape validation (FluentValidation Stage 4): UpdateCatalogMenuSectionRequestValidator
+        // delegates to the lifted ValidateSection helper.
+        if (await FirstValidationErrorAsync(_updateSectionValidator, request, ct) is { } error)
             return Fail<CatalogMenuSectionDto>("catalog.validation", error);
 
         var name = CleanText(request.Name)!;
@@ -132,7 +137,9 @@ public sealed partial class CatalogService
         if (request is null) return Fail<CatalogMenuItemDto>("catalog.validation", "Menu item details are required.");
         var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuItemDto>(scope, menuId, ct);
         if (menuFailure is not null) return menuFailure;
-        if (ValidateItem(request.Price, request.Description, request.DescriptionUrdu) is { } error)
+        // Shape validation (FluentValidation Stage 4): CreateCatalogMenuItemRequestValidator
+        // delegates to the lifted ValidateItem helper.
+        if (await FirstValidationErrorAsync(_createItemValidator, request, ct) is { } error)
             return Fail<CatalogMenuItemDto>("catalog.validation", error);
 
         // The product must be one of the caller's own store's products; a foreign
@@ -193,7 +200,9 @@ public sealed partial class CatalogService
         if (menuFailure is not null) return menuFailure;
         var row = await ItemRowAsync(menu!, itemId, ct);
         if (row is null) return Fail<CatalogMenuItemDto>("catalog.not_found", "Menu item was not found.", 404);
-        if (ValidateItem(request.Price, request.Description, request.DescriptionUrdu) is { } error)
+        // Shape validation (FluentValidation Stage 4): UpdateCatalogMenuItemRequestValidator
+        // delegates to the lifted ValidateItem helper.
+        if (await FirstValidationErrorAsync(_updateItemValidator, request, ct) is { } error)
             return Fail<CatalogMenuItemDto>("catalog.validation", error);
         if (request.SectionId is { } sectionId && await SectionRowAsync(menu!, sectionId, ct) is null)
             return Fail<CatalogMenuItemDto>("catalog.not_found", "Section was not found.", 404);
@@ -258,7 +267,9 @@ public sealed partial class CatalogService
     private Task<CatalogMenuItem?> ItemRowAsync(CatalogMenu menu, Guid itemId, CancellationToken ct)
         => _db.MenuItems.FirstOrDefaultAsync(x => x.Id == itemId && x.MenuId == menu.Id, ct);
 
-    private static string? ValidateSection(string? name, string? nameUrdu)
+    // Internal since FluentValidation Stage 4: the section request validators
+    // delegate to this lifted helper verbatim.
+    internal static string? ValidateSection(string? name, string? nameUrdu)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 120) return "A section name of at most 120 characters is required.";
@@ -266,7 +277,9 @@ public sealed partial class CatalogService
         return null;
     }
 
-    private static string? ValidateItem(decimal? price, string? description, string? descriptionUrdu)
+    // Internal since FluentValidation Stage 4: the menu-item request
+    // validators delegate to this lifted helper verbatim.
+    internal static string? ValidateItem(decimal? price, string? description, string? descriptionUrdu)
     {
         if (ValidateMoney(price, "price") is { } moneyError) return moneyError;
         if (CleanText(description) is { Length: > 1000 }) return "The description must be at most 1000 characters.";

@@ -7,8 +7,9 @@ namespace CoreKit.Orders.Domain;
 /// StoreId/BranchId are plain values (Store-owned; no cross-schema FK), resolved
 /// and validated through Store's contracts at placement. Prices and names on the
 /// child rows are SNAPSHOTS taken at placement (D-006): later catalog changes
-/// never rewrite this order. DeliveryCharge has no priced source today, so it is
-/// server-set to 0 at placement — never client-supplied.
+/// never rewrite this order. DeliveryCharge is the branch's flat delivery fee,
+/// read through Store's IBranchOrderingSettingsReader at placement (D-118) —
+/// never client-supplied.
 /// </summary>
 public sealed class Order
 {
@@ -37,6 +38,21 @@ public sealed class Order
     /// <summary>The validator's total for the lines — the ONLY price source.</summary>
     public decimal Subtotal { get; set; }
     public decimal DeliveryCharge { get; set; }
+    // Money snapshots (D-118, F1): all set once at placement and never
+    // rewritten — later fee/tax settings changes never touch a placed order.
+    /// <summary>How the order's discount was expressed (None when none).</summary>
+    public OrderDiscountType DiscountType { get; set; } = OrderDiscountType.None;
+    /// <summary>The discount as entered: the percentage (10.00 = 10%) or the
+    /// fixed money amount, per <see cref="DiscountType"/>.</summary>
+    public decimal DiscountValue { get; set; }
+    /// <summary>The computed money taken off the subtotal.</summary>
+    public decimal DiscountAmount { get; set; }
+    /// <summary>Why the discount was given; required when a discount applies.</summary>
+    public string? DiscountReason { get; set; }
+    /// <summary>Snapshot of the store's tax rate (percent) at placement.</summary>
+    public decimal TaxRatePercent { get; set; }
+    /// <summary>The tax computed on the discounted base (subtotal − discount).</summary>
+    public decimal TaxAmount { get; set; }
     public decimal Total { get; set; }
     public string Currency { get; set; } = "PKR";
     /// <summary>Sum of recorded payments; moves only through the payment path.</summary>

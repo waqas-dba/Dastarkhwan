@@ -70,6 +70,16 @@ public sealed class OrdersDbContext : DbContext
             // on a decimal column (the Catalog/Store provider lesson).
             e.Property(x => x.Subtotal).HasPrecision(18, 2);
             e.Property(x => x.DeliveryCharge).HasPrecision(18, 2);
+            // Money snapshots (D-118): the discount/tax money columns are
+            // numeric(18,2) like every money column; the tax rate is a
+            // percentage, numeric(5,2); the discount type is string-stored
+            // like every Orders enum ("FixedAmount" is the longest member).
+            e.Property(x => x.DiscountType).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.DiscountValue).HasPrecision(18, 2);
+            e.Property(x => x.DiscountAmount).HasPrecision(18, 2);
+            e.Property(x => x.DiscountReason).HasMaxLength(500);
+            e.Property(x => x.TaxRatePercent).HasPrecision(5, 2);
+            e.Property(x => x.TaxAmount).HasPrecision(18, 2);
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.AmountPaid).HasPrecision(18, 2);
             e.Property(x => x.AmountRefunded).HasPrecision(18, 2);

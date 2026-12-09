@@ -1,0 +1,156 @@
+using CoreKit.Catalog.Contracts;
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Persistence;
+using CoreKit.Orders.Services;
+using CoreKit.Store.Contracts;
+using Xunit;
+
+namespace CoreKit.Orders.Tests;
+
+/// <summary>
+/// The shared Orders scenario: one tenant with its exactly-one store and one
+/// branch, registered consistently across every fake the service composes
+/// (Store resolvers, the public lookup, availability), plus the item ids the
+/// fake Catalog validator prices. Mirrors CatalogSeed: the scenario is built
+/// once per test class and every test drives the real OrderService over it.
+/// </summary>
+internal sealed record OrdersScenario(
+    Guid TenantId, Guid StoreId, Guid BranchId, string BranchCode,
+    Guid BurgerItemId, Guid FriesItemId, Guid LargeVariantId, Guid CheeseId, Guid ColaId,
+    OrderService Service);
+
+internal static class OrdersSeed
+{
+    public const string Slug = "al-noor";
+    public const string BranchCode = "main";
+
+    /// <summary>
+    /// The ONE construction site for the service under test: every dependency
+    /// is passed by name, so this factory is the single place to reconcile if
+    /// the built OrderService constructor shape ever moves — every test in the
+    /// suite goes through it.
+    /// </summary>
+    public static OrderService Service(
+        OrdersDbContext db, TestTenant tenant, TestTime time, Guid actor,
+        FakeStoreGateway stores, FakeStorePublicLookup lookup,
+        FakeCatalogOrderValidator validator, FakeStoreAvailability availability,
+        FakeCatalogPublishedMenuReader menuReader,
+        FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus)
+    {
+        return new OrderService(db, tenant, new TestHttpContextAccessor(actor), time,
+            permissions: permissions, tenantStatus: tenantStatus,
+            stores: stores, branches: stores, availability: availability,
+            publicLookup: lookup, validator: validator, menuReader: menuReader);
+    }
+
+    /// <summary>Registers a tenant, its store and its main branch in every fake,
+    /// registers the scenario's sellable items on the fake published-menu read
+    /// (a burger with a Large variant and Cheese/Cola modifiers, and fries),
+    /// points the tenant context at the tenant, and returns the scenario.</summary>
+    public static OrdersScenario Build(
+        OrdersDbContext db, TestTenant tenant, TestTime time, Guid actor,
+        FakeStoreGateway stores, FakeStorePublicLookup lookup,
+        FakeCatalogOrderValidator validator, FakeStoreAvailability availability,
+        FakeCatalogPublishedMenuReader menuReader,
+        FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus)
+    {
+        var tenantId = Guid.NewGuid();
+        tenant.Id = tenantId;
+        var store = stores.AddStore(tenantId, slug: Slug);
+        lookup.AddStore(tenantId, store.StoreId, Slug, "Al Noor");
+        var branch = stores.AddBranch(tenantId, store.StoreId, BranchCode, "Main Branch");
+        lookup.AddBranch(Slug, branch.BranchId, BranchCode, "Main Branch");
+
+        var service = Service(db, tenant, time, actor, stores, lookup, validator,
+            availability, menuReader, permissions, tenantStatus);
+
+        var burgerItemId = Guid.NewGuid();
+        var friesItemId = Guid.NewGuid();
+        var largeVariantId = Guid.NewGuid();
+        var cheeseId = Guid.NewGuid();
+        var colaId = Guid.NewGuid();
+        menuReader.AddItem(burgerItemId, "Chicken Burger",
+            variants: new[] { new CatalogPublishedVariantReadDto(largeVariantId, "Large", null) },
+            modifiers: new[]
+            {
+                new CatalogPublishedModifierReadDto(cheeseId, "Extra Cheese", null, 80m),
+                new CatalogPublishedModifierReadDto(colaId, "Cola", null, 60m)
+            });
+        menuReader.AddItem(friesItemId, "Fries");
+
+        return new OrdersScenario(tenantId, store.StoreId, branch.BranchId, BranchCode,
+            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service);
+    }
+
+    /// <summary>A valid staff-plane order: two burgers on the Takeaway type
+    /// through the Staff channel, priced by the fake validator.</summary>
+    public static CreateStaffOrderRequest StaffRequest(OrdersScenario s, string idempotencyKey,
+        OrderChannel channel = OrderChannel.Staff, OrderType orderType = OrderType.Takeaway, int quantity = 2)
+        => new(
+            BranchId: s.BranchId,
+            Channel: channel,
+            OrderType: orderType,
+            Lines: new[]
+            {
+                new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId, s.ColaId }, quantity)
+            },
+            CustomerName: "Walk-in Customer",
+            CustomerPhone: "03001234567",
+            IdempotencyKey: idempotencyKey);
+
+    /// <summary>A valid public-plane order against the scenario's slug/branch.</summary>
+    public static PublicOrderRequest PublicRequest(OrdersScenario s, string idempotencyKey,
+        decimal? expectedTotal = null, int quantity = 2)
+        => new(
+            Lines: new[]
+            {
+                new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId, s.ColaId }, quantity)
+            },
+            CustomerName: "Guest Customer",
+            CustomerPhone: "03007654321",
+            OrderType: OrderType.Takeaway,
+            IdempotencyKey: idempotencyKey,
+            ExpectedTotal: expectedTotal);
+
+    // -- Lifecycle drivers: each drives the real transition surface so the
+    // state a test starts from was reached through the rules it tests. -------
+
+    public static async Task<OrderDetailDto> CreatePendingAsync(OrdersScenario s, string key)
+    {
+        var result = await s.Service.CreateStaffOrderAsync(StaffRequest(s, key));
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        return result.Value!;
+    }
+
+    public static async Task<OrderDetailDto> TransitionAsync(OrdersScenario s, OrderDetailDto order,
+        OrderStatus target, string? reason = null)
+    {
+        var result = await s.Service.TransitionAsync(order.Id,
+            new OrderTransitionRequest(TargetStatus: target, Reason: reason, ExpectedConcurrencyStamp: order.ConcurrencyStamp));
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        return result.Value!;
+    }
+
+    public static async Task<OrderDetailDto> CreateConfirmedAsync(OrdersScenario s, string key)
+        => await TransitionAsync(s, await CreatePendingAsync(s, key), OrderStatus.Confirmed);
+
+    public static async Task<OrderDetailDto> CreatePreparingAsync(OrdersScenario s, string key)
+        => await TransitionAsync(s, await CreateConfirmedAsync(s, key), OrderStatus.Preparing);
+
+    public static async Task<OrderDetailDto> CreateReadyAsync(OrdersScenario s, string key)
+        => await TransitionAsync(s, await CreatePreparingAsync(s, key), OrderStatus.Ready);
+
+    /// <summary>A Ready order whose takeaway fulfillment has been handed over —
+    /// the only Ready state from which Completed is permitted (design §8).</summary>
+    public static async Task<OrderDetailDto> CreateHandedOverAsync(OrdersScenario s, string key)
+    {
+        var ready = await CreateReadyAsync(s, key);
+        var result = await s.Service.AdvanceFulfillmentAsync(ready.Id,
+            new AdvanceFulfillmentRequest(TargetStatus: FulfillmentStatus.HandedOver, ExpectedConcurrencyStamp: ready.ConcurrencyStamp));
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        return result.Value!;
+    }
+
+    public static async Task<OrderDetailDto> CreateCompletedAsync(OrdersScenario s, string key)
+        => await TransitionAsync(s, await CreateHandedOverAsync(s, key), OrderStatus.Completed);
+}

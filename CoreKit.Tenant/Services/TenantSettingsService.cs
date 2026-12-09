@@ -1,12 +1,16 @@
 ﻿using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
+using CoreKit.Tenant.Validation;
+using FluentValidation;
 using System.Text.RegularExpressions;
 
 namespace CoreKit.Tenant.Services;
 
 public sealed class TenantSettingsService : ITenantSettingsService
 {
-    private static readonly Regex KeyPattern = new(
+    // Internal (not private) so SetTenantSettingsRequestValidator reuses the exact
+    // pattern this service's ValidateKey applies — one definition, two consumers.
+    internal static readonly Regex KeyPattern = new(
         "^[a-z0-9]+([._-][a-z0-9]+)*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private readonly ITenantRepository _tenants;
@@ -18,6 +22,7 @@ public sealed class TenantSettingsService : ITenantSettingsService
     private readonly ITenantPermissionChecker _permissions;
     private readonly TenantOptions _options;
     private readonly TimeProvider _time;
+    private readonly IValidator<SetTenantSettingsRequest> _setSettingsValidator;
 
     public TenantSettingsService(
         ITenantRepository tenants,
@@ -28,7 +33,8 @@ public sealed class TenantSettingsService : ITenantSettingsService
         TenantAccessGuard guard,
         ITenantPermissionChecker permissions,
         IOptions<TenantOptions> options,
-        TimeProvider time)
+        TimeProvider time,
+        IValidator<SetTenantSettingsRequest>? setSettingsValidator = null)
     {
         _tenants = tenants;
         _settings = settings;
@@ -39,6 +45,9 @@ public sealed class TenantSettingsService : ITenantSettingsService
         _permissions = permissions;
         _options = options.Value;
         _time = time;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validator (AddTenant).
+        _setSettingsValidator = setSettingsValidator ?? new SetTenantSettingsRequestValidator();
     }
 
     public async Task<TenantResult<IReadOnlyList<TenantSettingDto>>> ListAsync(Guid tenantId, CancellationToken ct = default)
@@ -84,6 +93,10 @@ public sealed class TenantSettingsService : ITenantSettingsService
     public async Task<TenantResult<TenantSettingDto>> SetAsync(
         Guid tenantId, string key, SetTenantSettingRequest request, CancellationToken ct = default)
     {
+        // No separate validation here: this operation translates the single-setting
+        // request into a one-entry SetTenantSettingsRequest and delegates, so the
+        // shape is validated by SetTenantSettingsRequestValidator inside
+        // SetManyAsync (the Subscription round's translated-surface precedent).
         var result = await SetManyAsync(
             tenantId, new SetTenantSettingsRequest { Values = new Dictionary<string, string> { [key] = request.Value } }, ct);
 
@@ -101,27 +114,25 @@ public sealed class TenantSettingsService : ITenantSettingsService
         if (!await _permissions.HasPermissionAsync(TenantPermissionNames.SettingsUpdate, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.SettingsUpdate);
 
-        if (request.Values is null || request.Values.Count == 0)
-            return TenantErrors.Validation("At least one setting is required.");
+        // Shape validation (FluentValidation Stage 4) after the tenant-access guard
+        // and permission check above: SetTenantSettingsRequestValidator lifts this
+        // method's former checks verbatim — at least one setting; per entry the
+        // ValidateKey rules, the value-required and value-length checks with their
+        // key-bearing messages, and the duplicate-after-normalization check — in
+        // the same order with the same messages.
+        var validation = await _setSettingsValidator.ValidateAsync(request, ct);
 
+        if (!validation.IsValid)
+            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+
+        // The validator has already proven every entry passes; this loop only
+        // rebuilds the normalized key/value map the rest of the method uses.
         var wanted = new Dictionary<string, string>(StringComparer.Ordinal);
 
         foreach (var (rawKey, value) in request.Values)
         {
-            var keyError = ValidateKey(rawKey, out var key);
-
-            if (keyError is not null)
-                return keyError;
-
-            if (value is null)
-                return TenantErrors.Validation($"The setting '{key}' needs a value.");
-
-            if (value.Length > TenantValidation.MaxSettingValueLength)
-                return TenantErrors.Validation(
-                    $"The value of '{key}' is too long (max {TenantValidation.MaxSettingValueLength} characters).");
-
-            if (!wanted.TryAdd(key!, value))
-                return TenantErrors.Validation($"The setting '{key}' appears more than once.");
+            ValidateKey(rawKey, out var key);
+            wanted.TryAdd(key!, value);
         }
 
         var tenant = await _tenants.FindByIdAsync(tenantId, ct);

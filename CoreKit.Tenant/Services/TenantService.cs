@@ -4,6 +4,8 @@ using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Events;
 using CoreKit.Tenant.Persistence;
 using CoreKit.Tenant.Services;
+using CoreKit.Tenant.Validation;
+using FluentValidation;
 
 namespace CoreKit.Tenant.Services;
 
@@ -21,6 +23,9 @@ public sealed class TenantService : ITenantService
     private readonly TimeProvider _time;
     private readonly ITenantOutbox _outbox;
     private readonly IOwnerUserValidator? _ownerUserValidator;
+    private readonly IValidator<CreateTenantRequest> _createValidator;
+    private readonly IValidator<UpdateTenantRequest> _updateValidator;
+    private readonly IValidator<ChangeTenantStatusRequest> _changeStatusValidator;
 
     public TenantService(
         ITenantRepository tenants,
@@ -34,7 +39,10 @@ public sealed class TenantService : ITenantService
         IOptions<TenantOptions> options,
         TimeProvider time,
         ITenantOutbox outbox,
-        IOwnerUserValidator? ownerUserValidator = null)
+        IOwnerUserValidator? ownerUserValidator = null,
+        IValidator<CreateTenantRequest>? createValidator = null,
+        IValidator<UpdateTenantRequest>? updateValidator = null,
+        IValidator<ChangeTenantStatusRequest>? changeStatusValidator = null)
     {
         _tenants = tenants;
         _members = members;
@@ -48,6 +56,11 @@ public sealed class TenantService : ITenantService
         _time = time;
         _outbox = outbox;
         _ownerUserValidator = ownerUserValidator;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validators (AddTenant).
+        _createValidator = createValidator ?? new CreateTenantRequestValidator();
+        _updateValidator = updateValidator ?? new UpdateTenantRequestValidator();
+        _changeStatusValidator = changeStatusValidator ?? new ChangeTenantStatusRequestValidator();
     }
 
     public async Task<TenantResult<TenantPagedResult<TenantDto>>> ListAsync(
@@ -104,13 +117,16 @@ public sealed class TenantService : ITenantService
         if (!await _permissions.HasPlatformPermissionAsync(TenantPermissionNames.Create, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.Create);
 
-        var nameError = TenantValidation.ValidateName(request.Name, out var name);
+        // Shape validation (FluentValidation Stage 4) after the platform-scope and
+        // permission gates above: CreateTenantRequestValidator lifts the name check
+        // (TenantValidation.ValidateName) and the empty-owner check that followed it
+        // verbatim, in the same order with the same messages. CreateTenantCoreAsync
+        // re-checks the name below because the onboarding entry point
+        // (EnsureOnboardingTenantAsync) reaches it without passing through here.
+        var validation = await _createValidator.ValidateAsync(request, ct);
 
-        if (nameError is not null)
-            return nameError;
-
-        if (request.OwnerUserId == Guid.Empty)
-            return TenantErrors.Validation("The owner user id is not valid.");
+        if (!validation.IsValid)
+            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
 
         // Validate the owner user exists and is active (if validator is available)
         if (_ownerUserValidator is not null && request.OwnerUserId is { } ownerUserId)
@@ -268,15 +284,21 @@ public sealed class TenantService : ITenantService
             return TenantErrors.Forbidden(TenantPermissionNames.Update);
 
         // Validate everything first, then change anything, so a refused request leaves nothing half-done.
+        // Shape validation (FluentValidation Stage 4) after the access guard and
+        // permission check above: UpdateTenantRequestValidator applies the name
+        // rule only when a name is present, with the same limit and messages as
+        // TenantValidation.ValidateName.
+        var validation = await _updateValidator.ValidateAsync(request, ct);
+
+        if (!validation.IsValid)
+            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+
+        // The validator has already proven the name passes; the helper is re-run
+        // only to obtain the cleaned (trimmed) name the rest of the method uses.
         string? newName = null;
 
         if (request.Name is not null)
-        {
-            var nameError = TenantValidation.ValidateName(request.Name, out newName);
-
-            if (nameError is not null)
-                return nameError;
-        }
+            TenantValidation.ValidateName(request.Name, out newName);
 
         var tenant = await _tenants.FindForUpdateAsync(id, ct);
 
@@ -381,10 +403,21 @@ public sealed class TenantService : ITenantService
         if (!await _permissions.HasPlatformPermissionAsync(TenantPermissionNames.ManageStatus, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.ManageStatus);
 
-        var reasonError = TenantValidation.ValidateReason(reason, out var cleanReason);
+        // Shape validation (FluentValidation Stage 4) after the platform-scope and
+        // permission gates above. This private funnel receives the reason unwrapped
+        // (SuspendAsync/ArchiveAsync take ChangeTenantStatusRequest; ActivateAsync/
+        // RestoreAsync pass null), so the request is reconstituted for the
+        // validator, which lifts TenantValidation.ValidateReason's length check
+        // verbatim.
+        var validation = await _changeStatusValidator.ValidateAsync(
+            new ChangeTenantStatusRequest { Reason = reason }, ct);
 
-        if (reasonError is not null)
-            return reasonError;
+        if (!validation.IsValid)
+            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+
+        // The validator has already proven the reason passes; the helper is re-run
+        // only to obtain the cleaned (trimmed) reason the rest of the method uses.
+        TenantValidation.ValidateReason(reason, out var cleanReason);
 
         var tenant = await _tenants.FindForUpdateAsync(id, ct);
 

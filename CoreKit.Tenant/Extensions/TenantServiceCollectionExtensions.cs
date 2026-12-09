@@ -1,6 +1,8 @@
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Persistence;
+using CoreKit.Tenant.Validation;
+using FluentValidation;
 
 namespace CoreKit.Tenant.Extensions;
 
@@ -59,6 +61,10 @@ public static class TenantServiceCollectionExtensions
 
         services.TryAddSingleton(TimeProvider.System);
         services.AddMemoryCache();
+
+        // Request-shape validators (FluentValidation Stage 4), executed at the
+        // service boundary by the Tenant services — mirroring Identity's registration.
+        services.AddValidatorsFromAssemblyContaining<CreateTenantRequestValidator>();
 
         // Persistence
         services.AddScoped<ITenantUnitOfWork, TenantUnitOfWork>();

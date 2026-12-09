@@ -3,6 +3,8 @@ using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Events;
 using CoreKit.Tenant.Persistence;
+using CoreKit.Tenant.Validation;
+using FluentValidation;
 
 namespace CoreKit.Tenant.Services;
 
@@ -26,6 +28,8 @@ public sealed class TenantMembershipService : ITenantMembershipService
     private readonly ITenantMembershipCache _membershipCache;
     private readonly ITenantOutbox _outbox;
     private readonly IOwnerUserValidator? _ownerUserValidator;
+    private readonly IValidator<AddTenantMemberRequest> _addMemberValidator;
+    private readonly IValidator<SetTenantOwnerRequest> _setOwnerValidator;
 
     public TenantMembershipService(
         ITenantRepository tenants,
@@ -40,7 +44,9 @@ public sealed class TenantMembershipService : ITenantMembershipService
         TimeProvider time,
         ITenantMembershipCache membershipCache,
         ITenantOutbox outbox,
-        IOwnerUserValidator? ownerUserValidator = null)
+        IOwnerUserValidator? ownerUserValidator = null,
+        IValidator<AddTenantMemberRequest>? addMemberValidator = null,
+        IValidator<SetTenantOwnerRequest>? setOwnerValidator = null)
     {
         _tenants = tenants;
         _members = members;
@@ -55,6 +61,10 @@ public sealed class TenantMembershipService : ITenantMembershipService
         _membershipCache = membershipCache;
         _outbox = outbox;
         _ownerUserValidator = ownerUserValidator;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validators (AddTenant).
+        _addMemberValidator = addMemberValidator ?? new AddTenantMemberRequestValidator();
+        _setOwnerValidator = setOwnerValidator ?? new SetTenantOwnerRequestValidator();
     }
 
     public async Task<TenantResult<IReadOnlyList<TenantMemberDto>>> ListMembersAsync(Guid tenantId, CancellationToken ct = default)
@@ -89,8 +99,14 @@ public sealed class TenantMembershipService : ITenantMembershipService
                     return TenantErrors.Forbidden("Only a tenant owner or platform administrator can assign ownership.");
             }
         }
-        if (request.UserId == Guid.Empty)
-            return TenantErrors.Validation("A user id is required.");
+        // Shape validation (FluentValidation Stage 4) at exactly the position the
+        // manual check occupied: AFTER the ownership-authorization block above
+        // (actor identified, no self-promotion, owner-or-platform) — only the
+        // shape operand migrated to AddTenantMemberRequestValidator; every
+        // authorization operand stayed verbatim in this service.
+        var validation = await _addMemberValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
         if (_ownerUserValidator is not null
             && !await _ownerUserValidator.ValidateOwnerUserAsync(request.UserId, ct))
             return TenantErrors.Validation("The user does not exist or is not active.");
@@ -218,6 +234,14 @@ public sealed class TenantMembershipService : ITenantMembershipService
             return denied;
         if (!await _permissions.HasFreshPermissionAsync(TenantPermissionNames.MembersManage, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.MembersManage);
+
+        // Service-boundary validation point (FluentValidation Stage 4) after the
+        // guard and permission check above. The validator is deliberately
+        // rule-free (see SetTenantOwnerRequestValidator): ownership authority and
+        // the last-owner invariant are checked inside the lock below, verbatim.
+        var validation = await _setOwnerValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
 
         var changed = false;
         DateTime now = default;

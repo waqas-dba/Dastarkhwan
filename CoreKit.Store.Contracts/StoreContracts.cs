@@ -45,7 +45,12 @@ public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
     // the end. Null (the default) means no approval tier — any holder of
     // orders.discount may apply any discount, the pre-B-03 behaviour.
     // Changed only through the dedicated discount-threshold operation.
-    decimal? DiscountApprovalThresholdPercent = null);
+    decimal? DiscountApprovalThresholdPercent = null,
+    // D-133 (A-05): the store-wide service-charge rate, appended at the
+    // end. One business = one service-charge policy, so the rate lives
+    // on the store, never per branch. Changed only through the dedicated
+    // service-charge operation.
+    decimal ServiceChargeRatePercent = 0m);
 
 /// <summary>Creates the tenant's one store (D-048). Slug is optional: when omitted it is
 /// derived from the name; when supplied it is normalized the same way. The store starts
@@ -175,6 +180,18 @@ public sealed record UpdateBranchChannelsRequest(bool DineInEnabled, bool Takeaw
 /// Zero (the default) means "no tax configured — orders are charged none".
 /// </summary>
 public sealed record UpdateStoreTaxRequest(decimal TaxRatePercent);
+
+/// <summary>
+/// The store's service-charge rate (D-133, A-05): a percentage, 0–100
+/// with at most two decimal places, carried by its OWN dedicated
+/// operation (STR-SEC-008) — never a field on the full-replace profile
+/// record. Orders read the rate through
+/// <see cref="IBranchOrderingSettingsReader"/> and snapshot it onto
+/// each order at placement; changing the rate never rewrites placed
+/// orders. Zero (the default) means "no service charge configured —
+/// orders are charged none".
+/// </summary>
+public sealed record UpdateStoreServiceChargeRequest(decimal ServiceChargeRatePercent);
 
 /// <summary>
 /// The store's discount-approval threshold (D-124, B-03): a percentage,
@@ -730,6 +747,13 @@ public interface IStoreService
 
     Task<StoreResult<StoreDto>> UpdateStoreTaxAsync(UpdateStoreTaxRequest request, CancellationToken ct = default);
 
+    // Service charge (D-133, A-05): the dedicated operation for the
+    // store-wide service-charge rate. Fresh store.manage guard; a
+    // no-change request succeeds without a save or an audit row (the
+    // standing dedicated-operation discipline).
+
+    Task<StoreResult<StoreDto>> UpdateStoreServiceChargeAsync(UpdateStoreServiceChargeRequest request, CancellationToken ct = default);
+
     // Discount-approval threshold (D-124, B-03): the dedicated operation
     // for the store-wide threshold. Fresh store.manage guard; a no-change
     // request succeeds without a save or an audit row.
@@ -846,7 +870,12 @@ public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFe
     // D-124 (B-03): the parent store's discount-approval threshold,
     // resolved inside the reader like the tax rate (appended optional —
     // null = no approval tier).
-    decimal? DiscountApprovalThresholdPercent = null);
+    decimal? DiscountApprovalThresholdPercent = null,
+    // D-133 (A-05): the parent store's service-charge rate, resolved
+    // inside the reader from the SAME store probe that reads the tax
+    // rate (appended, defaulted — the resolver always supplies the
+    // real value).
+    decimal ServiceChargeRatePercent = 0m);
 
 /// <summary>
 /// Server-side ordering-settings resolution for other modules (D-118), on

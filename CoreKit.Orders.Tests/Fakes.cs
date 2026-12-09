@@ -210,6 +210,9 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
 {
     public decimal DeliveryFeeAmount { get; set; }
     public decimal TaxRatePercent { get; set; }
+    /// <summary>The store's service-charge rate (D-133, A-05): 0 (the
+    /// default) = no service charge, so pre-A-05 tests are unaffected.</summary>
+    public decimal ServiceChargeRatePercent { get; set; }
     /// <summary>The store's discount-approval threshold (D-124, B-03):
     /// null (the default) = no approval tier.</summary>
     public decimal? DiscountApprovalThresholdPercent { get; set; }
@@ -238,7 +241,7 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
             : new BranchOrderingSettingsDto(branchId, DeliveryFeeAmount, TaxRatePercent,
                 DeliveryRadiusKm, Latitude, Longitude,
                 CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled, TableSessionLifetimeHours,
-                DiscountApprovalThresholdPercent));
+                DiscountApprovalThresholdPercent, ServiceChargeRatePercent));
     }
 }
 

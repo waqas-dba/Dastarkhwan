@@ -140,3 +140,13 @@
 - `dotnet ef migrations has-pending-model-changes` — clean.
 - Backfill leg: reported complete, not independently verified (see
   §8) — no PostgreSQL was reachable at build time.
+
+## Addendum (2026-12-09, R2 review L-5)
+
+- §2's wording of the list-search phone-prefix rebase is narrower
+  than what landed: besides a leading `0` or `92`, the landed
+  normalisation also re-bases a bare `3…` prefix (a Pakistani mobile
+  written without trunk or country code, e.g. `3001234567`) onto
+  `+92` before the prefix match (`OrderService.Customers.cs`). The
+  behaviour is deliberate and stays; this note corrects the record,
+  not the code.

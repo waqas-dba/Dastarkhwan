@@ -100,7 +100,9 @@ public sealed class OrdersMigrationSnapshotTests
         {
             AssertMoney(model, "ORD_Orders", "Subtotal", "DeliveryCharge", "Total", "AmountPaid",
                 // D-118: the discount/tax money snapshots carry the same standard.
-                "DiscountValue", "DiscountAmount", "TaxAmount");
+                "DiscountValue", "DiscountAmount", "TaxAmount",
+                // D-133 (A-05): the service-charge amount snapshot likewise.
+                "ServiceChargeAmount");
             AssertMoney(model, "ORD_OrderItems", "UnitPrice", "LineTotal");
             AssertMoney(model, "ORD_OrderItemModifiers", "PriceDelta");
             AssertMoney(model, "ORD_OrderPayments", "Amount");
@@ -134,6 +136,14 @@ public sealed class OrdersMigrationSnapshotTests
             Assert.Equal(5, taxRate!.GetPrecision());
             Assert.Equal(2, taxRate.GetScale());
             Assert.False(taxRate.IsNullable);
+
+            // D-133 (A-05): the service-charge rate snapshot carries the
+            // tax rate's facets — a percentage, numeric(5,2), NOT NULL.
+            var serviceChargeRate = orders.FindProperty("ServiceChargeRatePercent");
+            Assert.NotNull(serviceChargeRate);
+            Assert.Equal(5, serviceChargeRate!.GetPrecision());
+            Assert.Equal(2, serviceChargeRate.GetScale());
+            Assert.False(serviceChargeRate.IsNullable);
         }
     }
 

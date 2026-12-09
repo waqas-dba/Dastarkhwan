@@ -600,10 +600,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
 
         // -- THE total computation (D-118): the one place order money is
         // composed, in the PRD §8 invoice order — subtotal, discount, tax
-        // on the discounted base, delivery fee (Delivery orders only; the
-        // fee itself is NOT taxed). The two decimal.Round calls below are
-        // the only rounding points in the module (AwayFromZero); the inputs
-        // themselves were reject-never-round validated (D-100).
+        // on the discounted base, service charge on the SAME discounted
+        // base (D-133, A-05: parallel to tax, never stacked — the charge
+        // is not taxed and tax is not charged on it), delivery fee
+        // (Delivery orders only; the fee itself is NOT taxed). The three
+        // decimal.Round calls below (percent discount, tax, service
+        // charge) are the only rounding points in the module
+        // (AwayFromZero); the inputs themselves were reject-never-round
+        // validated (D-100).
         var subtotal = validation.Total;
         var discountAmount = input.DiscountType switch
         {
@@ -651,8 +655,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var taxableBase = subtotal - discountAmount;
         var taxAmount = decimal.Round(
             taxableBase * settings.TaxRatePercent / 100m, 2, MidpointRounding.AwayFromZero);
+        // Service charge (D-133, A-05): computed on taxableBase — the
+        // same discounted base as tax — immediately after the tax
+        // computation; the module's third rounding point.
+        var serviceChargeAmount = decimal.Round(
+            taxableBase * settings.ServiceChargeRatePercent / 100m, 2, MidpointRounding.AwayFromZero);
         var deliveryCharge = input.OrderType == OrderType.Delivery ? settings.DeliveryFeeAmount : 0m;
-        var total = taxableBase + taxAmount + deliveryCharge;
+        var total = taxableBase + taxAmount + serviceChargeAmount + deliveryCharge;
         if (OrdersMoney.Validate(total, "total") is { } moneyError)
             return Fail<Guid?>("orders.validation", moneyError, 400);
 
@@ -721,6 +730,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             DiscountApprovalExercised = discountApprovalExercised,
             TaxRatePercent = settings.TaxRatePercent,
             TaxAmount = taxAmount,
+            // Service-charge snapshots (D-133, A-05): frozen at
+            // placement like the tax pair above.
+            ServiceChargeRatePercent = settings.ServiceChargeRatePercent,
+            ServiceChargeAmount = serviceChargeAmount,
             Total = total,
             // Dine-in link (D-121): frozen at placement like every other
             // placement fact; null for every non-dine-in order.
@@ -1107,7 +1120,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.CustomerName, order.CustomerPhone, order.DeliveryAddress, order.Notes,
             order.Items.Select(ProjectItem).ToArray(),
             order.Subtotal, order.DiscountType, order.DiscountValue, order.DiscountAmount, order.DiscountReason,
-            order.TaxRatePercent, order.TaxAmount, order.DeliveryCharge, order.Total, order.Currency,
+            order.TaxRatePercent, order.TaxAmount,
+            order.ServiceChargeRatePercent, order.ServiceChargeAmount,
+            order.DeliveryCharge, order.Total, order.Currency,
             order.AmountPaid, order.AmountRefunded,
             order.Total - (order.AmountPaid - order.AmountRefunded),
             order.CreatedAtUtc,
@@ -1181,10 +1196,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // (the N-22 pattern — never in-memory), so the report
             // reconciles: SalesTotal == SubtotalTotal − DiscountAmountTotal
             // + TaxAmountTotal + DeliveryChargeTotal.
+            // D-133 (A-05): ServiceChargeAmountTotal joins the breakouts
+            // on the same Completed-only DB-side pattern, and the identity
+            // becomes SalesTotal == SubtotalTotal − DiscountAmountTotal
+            // + TaxAmountTotal + ServiceChargeAmountTotal
+            // + DeliveryChargeTotal.
             SubtotalTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.Subtotal, ct) ?? 0m,
             DiscountAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DiscountAmount, ct) ?? 0m,
             TaxAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.TaxAmount, ct) ?? 0m,
-            DeliveryChargeTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DeliveryCharge, ct) ?? 0m);
+            DeliveryChargeTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DeliveryCharge, ct) ?? 0m,
+            ServiceChargeAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.ServiceChargeAmount, ct) ?? 0m);
         return OrdersResult<OrderSummaryReportDto>.Success(report);
     }
 
@@ -1577,6 +1598,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.OrderType, order.OrderStatus, order.PaymentStatus,
             order.Items.Select(ProjectPublicItem).ToArray(),
             order.Subtotal, order.DiscountAmount, order.TaxRatePercent, order.TaxAmount,
+            order.ServiceChargeRatePercent, order.ServiceChargeAmount,
             order.DeliveryCharge, order.Total, order.Currency, order.AmountPaid,
             order.Total - (order.AmountPaid - order.AmountRefunded),
             order.CreatedAtUtc, order.PaymentIntent,
@@ -1781,6 +1803,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             o.Subtotal, o.DeliveryCharge,
             o.DiscountType, o.DiscountValue, o.DiscountAmount, o.DiscountReason,
             o.TaxRatePercent, o.TaxAmount,
+            o.ServiceChargeRatePercent, o.ServiceChargeAmount,
             o.Total, o.Currency, o.AmountPaid, o.AmountRefunded,
             o.CreatedByUserId, o.CreatedAtUtc, o.UpdatedAtUtc, o.ConcurrencyStamp,
             o.Items.Select(ProjectItem).ToArray(),

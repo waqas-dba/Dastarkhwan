@@ -471,7 +471,7 @@ public sealed partial class StoreService : IStoreService
         row.DescriptionShort, row.DescriptionFull, row.LogoUrl, row.CoverUrl, row.Phone, row.WhatsAppNumber,
         row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
         row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType, row.TaxRatePercent,
-        row.DiscountApprovalThresholdPercent);
+        row.DiscountApprovalThresholdPercent, row.ServiceChargeRatePercent);
 
     /// <summary>
     /// The D-100 money rule (reject, never round) for Store's own money

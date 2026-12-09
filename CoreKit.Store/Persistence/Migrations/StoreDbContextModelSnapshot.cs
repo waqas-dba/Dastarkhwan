@@ -327,6 +327,10 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
 
+                    b.Property<decimal>("ServiceChargeRatePercent")
+                        .HasPrecision(5, 2)
+                        .HasColumnType("numeric(5,2)");
+
                     b.Property<string>("Slug")
                         .IsRequired()
                         .HasMaxLength(80)

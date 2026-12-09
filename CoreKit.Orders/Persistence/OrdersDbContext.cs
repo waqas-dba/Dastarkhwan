@@ -91,6 +91,11 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.DiscountReason).HasMaxLength(500);
             e.Property(x => x.TaxRatePercent).HasPrecision(5, 2);
             e.Property(x => x.TaxAmount).HasPrecision(18, 2);
+            // Service-charge snapshots (D-133, A-05): the rate is a
+            // percentage, numeric(5,2) like the tax rate; the amount is
+            // numeric(18,2) like every money column.
+            e.Property(x => x.ServiceChargeRatePercent).HasPrecision(5, 2);
+            e.Property(x => x.ServiceChargeAmount).HasPrecision(18, 2);
             // Discount-approval snapshot (D-124, B-03): the threshold is a
             // nullable percentage, numeric(5,2) like the tax rate.
             e.Property(x => x.DiscountApprovalThresholdPercent).HasPrecision(5, 2);

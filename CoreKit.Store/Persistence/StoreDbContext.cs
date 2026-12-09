@@ -66,6 +66,12 @@ public sealed class StoreDbContext : DbContext
             // enforced by the tax operation — no check constraint on a
             // decimal column (the house provider lesson).
             e.Property(x => x.TaxRatePercent).HasPrecision(5, 2);
+            // Service-charge rate (D-133, A-05): a percentage with two
+            // decimal places (numeric(5,2) holds 0.00–100.00 exactly),
+            // twin of the tax rate; range validity is enforced by the
+            // service-charge operation — no check constraint on a
+            // decimal column (the house provider lesson).
+            e.Property(x => x.ServiceChargeRatePercent).HasPrecision(5, 2);
             // Discount-approval threshold (D-124, B-03): a nullable
             // percentage, numeric(5,2) like the tax rate; null = no
             // approval tier. Range validity is enforced by the dedicated

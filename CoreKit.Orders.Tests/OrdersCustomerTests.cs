@@ -502,4 +502,28 @@ public sealed class OrdersCustomerTests : IDisposable
         var still = await _db.Customers.IgnoreQueryFilters().SingleAsync(x => x.Id == customer.Id);
         Assert.Equal(after.NormalizedPhone, still.NormalizedPhone);
     }
+
+    [Fact]
+    public async Task Erasure_of_two_customers_keeps_distinct_phone_placeholders()
+    {
+        // The single-row fact above cannot pin WHY the placeholders never
+        // collide on the unique (TenantId, NormalizedPhone) index: each
+        // placeholder is prefixed by the row's OWN Guid. Two customers in
+        // the same tenant must come out with two DIFFERENT placeholders.
+        var s = Build();
+        await PlaceAsync(s, Staff(s, "cust-18a"));
+        await PlaceAsync(s, Staff(s, "cust-18b", phone: "03007654321", name: "Second Customer"));
+
+        var erased = await s.Service.EraseTenantCustomerDataAsync(
+            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true));
+        Assert.True(erased.IsSuccess, erased.Failure?.Code);
+
+        var rows = await _db.Customers.IgnoreQueryFilters()
+            .Where(x => x.TenantId == s.TenantId).OrderBy(x => x.Id).ToListAsync();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.StartsWith("erased-", row.NormalizedPhone));
+        Assert.NotEqual(rows[0].NormalizedPhone, rows[1].NormalizedPhone);
+        Assert.All(rows, row => Assert.Equal(
+            "erased-" + row.Id.ToString("N")[..12], row.NormalizedPhone));
+    }
 }

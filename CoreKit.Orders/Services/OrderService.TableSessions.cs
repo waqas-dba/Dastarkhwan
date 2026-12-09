@@ -273,7 +273,8 @@ public sealed partial class OrderService
             .Where(x => x.TenantId == session.TenantId && x.TableSessionId == session.Id)
             .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Select(x => new TableSessionBillOrderDto(x.Id, x.OrderNumber, x.OrderStatus, x.PaymentStatus,
-                x.Subtotal, x.DiscountAmount, x.TaxAmount, x.Total, x.AmountPaid, x.AmountRefunded))
+                x.Subtotal, x.DiscountAmount, x.TaxAmount, x.Total, x.AmountPaid, x.AmountRefunded,
+                x.ServiceChargeAmount))
             .ToListAsync(ct);
         var live = orders.Where(o => o.Status is not (OrderStatus.Cancelled or OrderStatus.Rejected)).ToArray();
         var total = live.Sum(o => o.Total);
@@ -282,7 +283,10 @@ public sealed partial class OrderService
         return new TableSessionBillDto(session.Id, session.BranchId, session.TableId, session.Status,
             orders, live.Sum(o => o.Subtotal), live.Sum(o => o.DiscountAmount),
             live.Sum(o => o.TaxAmount), DeliveryCharge: 0m, total, paid, refunded,
-            total - (paid - refunded));
+            total - (paid - refunded),
+            // D-133 (A-05): the service-charge sum over the same LIVE
+            // orders only, from the frozen per-order snapshots.
+            ServiceChargeAmount: live.Sum(o => o.ServiceChargeAmount));
     }
 
     // -----------------------------------------------------------------------
@@ -445,9 +449,10 @@ public sealed partial class OrderService
             bill.Status,
             bill.Orders.Select(o => new PublicTableSessionBillOrderDto(o.OrderNumber, o.Status,
                 o.PaymentStatus, o.Subtotal, o.DiscountAmount, o.TaxAmount, o.Total,
-                o.AmountPaid, o.AmountRefunded)).ToArray(),
+                o.AmountPaid, o.AmountRefunded, o.ServiceChargeAmount)).ToArray(),
             bill.Subtotal, bill.DiscountAmount, bill.TaxAmount, bill.DeliveryCharge,
-            bill.Total, bill.AmountPaid, bill.AmountRefunded, bill.OutstandingAmount));
+            bill.Total, bill.AmountPaid, bill.AmountRefunded, bill.OutstandingAmount,
+            bill.ServiceChargeAmount));
     }
 
     // -----------------------------------------------------------------------

@@ -43,6 +43,15 @@ public sealed class Store
     /// only through the dedicated tax operation; Orders snapshot the rate
     /// onto each order at placement, so changing it never rewrites history.</summary>
     public decimal TaxRatePercent { get; set; }
+    /// <summary>The store-wide service-charge rate as a percentage
+    /// (D-133, A-05): one business = one service-charge policy, mirroring
+    /// the one-tax-registration argument, so the rate lives here and
+    /// never per branch. 0 (the default) means "not configured — orders
+    /// are charged no service charge", keeping every pre-A-05 store
+    /// back-compatible. Written only through the dedicated
+    /// service-charge operation; Orders snapshot the rate onto each
+    /// order at placement, so changing it never rewrites history.</summary>
+    public decimal ServiceChargeRatePercent { get; set; }
     /// <summary>The discount-approval threshold as a percentage (D-124,
     /// B-03): while set, an order discount whose effective percentage of
     /// the subtotal exceeds it requires the discounts.approve permission

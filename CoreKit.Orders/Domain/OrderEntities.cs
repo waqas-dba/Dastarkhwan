@@ -64,6 +64,10 @@ public sealed class Order
     public bool DiscountApprovalExercised { get; set; }
     /// <summary>The tax computed on the discounted base (subtotal − discount).</summary>
     public decimal TaxAmount { get; set; }
+    /// <summary>Snapshot of the store's service-charge rate (percent) at placement (D-133, A-05).</summary>
+    public decimal ServiceChargeRatePercent { get; set; }
+    /// <summary>The service charge computed on the discounted base (subtotal − discount); not itself taxed (D-133, A-05).</summary>
+    public decimal ServiceChargeAmount { get; set; }
     public decimal Total { get; set; }
     public string Currency { get; set; } = "PKR";
     /// <summary>Sum of recorded payments; moves only through the payment path.</summary>

@@ -241,6 +241,10 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     // at placement and the tax computed on the discounted base.
     OrderDiscountType DiscountType, decimal DiscountValue, decimal DiscountAmount, string? DiscountReason,
     decimal TaxRatePercent, decimal TaxAmount,
+    // D-133 (A-05): the service-charge snapshots, inserted beside the tax
+    // pair — the store's service-charge rate at placement and the charge
+    // computed on the discounted base (parallel to tax, never taxed).
+    decimal ServiceChargeRatePercent, decimal ServiceChargeAmount,
     decimal Total, string Currency,
     decimal AmountPaid, decimal AmountRefunded, Guid? CreatedByUserId, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     Guid ConcurrencyStamp, IReadOnlyList<OrderItemDto> Items,
@@ -333,9 +337,11 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
     // D-118 (F1): the money breakouts over COMPLETED orders only — the same
     // set SalesTotal counts, so the report reconciles exactly:
     // SalesTotal == SubtotalTotal − DiscountAmountTotal + TaxAmountTotal
-    // + DeliveryChargeTotal.
+    // + ServiceChargeAmountTotal + DeliveryChargeTotal (the
+    // ServiceChargeAmountTotal term is D-133, A-05).
     decimal SubtotalTotal = 0m, decimal DiscountAmountTotal = 0m,
-    decimal TaxAmountTotal = 0m, decimal DeliveryChargeTotal = 0m);
+    decimal TaxAmountTotal = 0m, decimal DeliveryChargeTotal = 0m,
+    decimal ServiceChargeAmountTotal = 0m);
 
 // ---------------------------------------------------------------------------
 // Reporting (A-04, D-130 — PRD §12)
@@ -445,7 +451,8 @@ public sealed record PublicOrderCancelRequest(string Phone, string? Reason = nul
 /// structurally (payments are ORD_OrderPayments rows; the receipt is the
 /// itemized rendering of one order + its payments). Every money figure is
 /// the snapshot taken at placement, never recomputed from live settings:
-/// Total == (Subtotal − DiscountAmount) + TaxAmount + DeliveryCharge, and
+/// Total == (Subtotal − DiscountAmount) + TaxAmount + ServiceChargeAmount
+/// + DeliveryCharge (the service-charge term is D-133, A-05), and
 /// OutstandingAmount == Total − (AmountPaid − AmountRefunded) — a negative
 /// outstanding would be change due, which the payment path's
 /// exact-balance rule makes unreachable in practice. BranchName and
@@ -459,7 +466,12 @@ public sealed record OrderReceiptDto(Guid OrderId, string OrderNumber, Guid Bran
     string CustomerName, string CustomerPhone, string? DeliveryAddress, string? Notes,
     IReadOnlyList<OrderItemDto> Items,
     decimal Subtotal, OrderDiscountType DiscountType, decimal DiscountValue, decimal DiscountAmount, string? DiscountReason,
-    decimal TaxRatePercent, decimal TaxAmount, decimal DeliveryCharge, decimal Total, string Currency,
+    decimal TaxRatePercent, decimal TaxAmount,
+    // D-133 (A-05): the service-charge snapshots, after TaxAmount in the
+    // PRD §8 invoice order (subtotal, discount, tax, service charge,
+    // delivery).
+    decimal ServiceChargeRatePercent, decimal ServiceChargeAmount,
+    decimal DeliveryCharge, decimal Total, string Currency,
     decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount,
     DateTime CreatedAtUtc, IReadOnlyList<OrderPaymentDto> Payments,
     // D-125 (B-07): the placement-time payment intent snapshot, appended —
@@ -497,6 +509,9 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     OrderType OrderType, OrderStatus Status, PaymentStatus PaymentStatus,
     IReadOnlyList<PublicOrderReceiptItemDto> Items,
     decimal Subtotal, decimal DiscountAmount, decimal TaxRatePercent, decimal TaxAmount,
+    // D-133 (A-05): the service-charge snapshots, after TaxAmount — the
+    // same printed-bill disclosure class as the tax rate/amount.
+    decimal ServiceChargeRatePercent, decimal ServiceChargeAmount,
     decimal DeliveryCharge, decimal Total, string Currency, decimal AmountPaid, decimal OutstandingAmount,
     DateTime CreatedAtUtc,
     // D-125 (B-07): the placement-time payment intent snapshot, appended —
@@ -662,7 +677,10 @@ public sealed record PublicTableBillRequest(string Token);
 /// or any other internal Guid (the PublicOrderReceiptDto discipline).</summary>
 public sealed record PublicTableSessionBillOrderDto(string OrderNumber, OrderStatus Status,
     PaymentStatus PaymentStatus, decimal Subtotal, decimal DiscountAmount, decimal TaxAmount,
-    decimal Total, decimal AmountPaid, decimal AmountRefunded);
+    decimal Total, decimal AmountPaid, decimal AmountRefunded,
+    // D-133 (A-05): the order's service-charge amount, appended — the
+    // public bill carries the same money breakouts as the staff bill.
+    decimal ServiceChargeAmount = 0m);
 
 /// <summary>
 /// The public (customer) running bill for a table's currently-live session
@@ -675,14 +693,22 @@ public sealed record PublicTableSessionBillOrderDto(string OrderNumber, OrderSta
 public sealed record PublicTableSessionBillDto(TableSessionStatus Status,
     IReadOnlyList<PublicTableSessionBillOrderDto> Orders,
     decimal Subtotal, decimal DiscountAmount, decimal TaxAmount, decimal DeliveryCharge,
-    decimal Total, decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount);
+    decimal Total, decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount,
+    // D-133 (A-05): the bill's service-charge sum over live orders,
+    // appended — same sums as the staff bill, so the customer's bill
+    // reconciles with it exactly.
+    decimal ServiceChargeAmount = 0m);
 
 /// <summary>One order's line on the running bill (D-121, F5): the order's
 /// frozen F1 money snapshots — the bill sums snapshots, it never
 /// recomputes.</summary>
 public sealed record TableSessionBillOrderDto(Guid OrderId, string OrderNumber, OrderStatus Status,
     PaymentStatus PaymentStatus, decimal Subtotal, decimal DiscountAmount, decimal TaxAmount,
-    decimal Total, decimal AmountPaid, decimal AmountRefunded);
+    decimal Total, decimal AmountPaid, decimal AmountRefunded,
+    // D-133 (A-05): the order's service-charge amount, appended after
+    // TaxAmount's position in the sums (amount only — like tax, the
+    // per-order bill line carries no rate).
+    decimal ServiceChargeAmount = 0m);
 
 /// <summary>
 /// The running bill for a session (D-121, F5): the per-order F1 snapshots
@@ -695,7 +721,10 @@ public sealed record TableSessionBillOrderDto(Guid OrderId, string OrderNumber, 
 public sealed record TableSessionBillDto(Guid SessionId, Guid BranchId, Guid TableId,
     TableSessionStatus Status, IReadOnlyList<TableSessionBillOrderDto> Orders,
     decimal Subtotal, decimal DiscountAmount, decimal TaxAmount, decimal DeliveryCharge,
-    decimal Total, decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount);
+    decimal Total, decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount,
+    // D-133 (A-05): the bill's service-charge sum over live orders,
+    // appended after TaxAmount's position in the sums.
+    decimal ServiceChargeAmount = 0m);
 
 /// <summary>A session with its running bill (D-121, F5): the single staff
 /// read behind GET /orders/table-sessions/{id}.</summary>

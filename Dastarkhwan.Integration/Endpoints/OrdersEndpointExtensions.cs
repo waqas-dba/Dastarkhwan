@@ -1,6 +1,7 @@
 using System.Text.Json;
 using CoreKit.Access.Endpoints;
 using CoreKit.Orders.Contracts;
+using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -35,8 +36,30 @@ public static class OrdersEndpointExtensions
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderSummaryAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
+        // Staff order-notification inbox (D-119, F3): the Orders mirror of
+        // the Subscription alert inbox routes — list and unread count are
+        // orders.view reads; mark-read is an orders.view operation riding
+        // the tenant.write rate limit, exactly like POST /subscription/
+        // alerts/{id}/read. The literal /notifications routes are mapped
+        // before /{orderId:guid} for readability (the :guid constraint
+        // already prevents any collision).
+        group.MapGet("/notifications", async (int? page, int? pageSize, Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            Results.Ok(await service.ListOrderNotificationsAsync(page ?? 1, pageSize ?? 20, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/notifications/unread-count", async (IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetUnreadNotificationCountAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapPost("/notifications/{notificationId:guid}/read", async (Guid notificationId, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.MarkOrderNotificationReadAsync(notificationId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view").RequireRateLimiting("tenant.write");
         group.MapGet("/{orderId:guid}", async (Guid orderId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderAsync(orderId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        // The itemized receipt (D-119, F2): a read model over the order's
+        // frozen snapshots, under the same orders.view read permission.
+        group.MapGet("/{orderId:guid}/receipt", async (Guid orderId, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetReceiptAsync(orderId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
         // Status transitions (design §8/§10): the permission depends on the
         // target — confirm / reject / cancel / complete are orders.update,
@@ -85,9 +108,8 @@ public static class OrdersEndpointExtensions
     /// (60/min/IP; no new policy), and no-store on every response. The handlers
     /// are handed only IOrderPublicService — never IOrderService (its guards
     /// need an authenticated tenant context). Store/branch resolution, channel
-    /// eligibility and pricing all happen inside the service via its Store
-    /// and Catalog contracts (the public lookup, the availability verdict and
-    /// the order validator), and
+    /// eligibility and pricing all happen inside the service via
+    /// IStorePublicLookup / IStoreAvailability / ICatalogOrderValidator, and
     /// every non-servable state (hidden store, unknown branch, ineligible
     /// channel) surfaces as the service's one identical orders.not_found
     /// failure — no existence oracle. The status lookup additionally requires
@@ -166,6 +188,45 @@ public static class OrdersEndpointExtensions
             }
             if (request is null) return NotFoundPublicOrder();
             return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber, request.Phone ?? string.Empty, ct));
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        // D-119 (F2): the public receipt — a clone of the status-lookup
+        // handler above, same discipline: POST with the phone in the body,
+        // read BY HAND under the same 4 KB cap, and a malformed/oversized
+        // body IS an unknown order (the one identical orders.not_found).
+        // The Orders projection carries no store display name (no
+        // cross-module contract exposes one), so the handler composes the
+        // final DTO with the name from Store's public profile — the ST-09
+        // composition-above-the-module pattern; a store that no longer
+        // resolves publicly collapses to the same not-found.
+        app.MapPost("/s/{slug}/orders/{orderNumber}/receipt", async (string slug, string orderNumber,
+            HttpContext http, IOrderPublicService service, IStorePublicProfile profile, TimeProvider time,
+            CancellationToken ct) =>
+        {
+            NoStore(http);
+            if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+            PublicOrderReceiptRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+                }
+                request = JsonSerializer.Deserialize<PublicOrderReceiptRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return NotFoundPublicOrder();
+            }
+            if (request is null) return NotFoundPublicOrder();
+            var receipt = await service.GetPublicReceiptAsync(slug, orderNumber, request.Phone ?? string.Empty, ct);
+            if (!receipt.IsSuccess) return ToHttp(receipt);
+            var publicProfile = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
+            if (publicProfile is null) return NotFoundPublicOrder();
+            return Results.Ok(receipt.Value! with { StoreName = publicProfile.Name });
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         return app;
     }

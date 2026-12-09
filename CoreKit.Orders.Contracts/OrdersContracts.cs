@@ -227,6 +227,96 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
 public sealed record PublicOrderStatusRequest(string Phone);
 
 // ---------------------------------------------------------------------------
+// Receipt (D-119, F2 — PRD §8)
+// ---------------------------------------------------------------------------
+
+/// <summary>
+/// The itemized bill for one order (D-119, F2): a pure READ MODEL over the
+/// order's frozen placement snapshots — there is no invoice table, because
+/// PRD §8's separate orders/invoices/payments are already satisfied
+/// structurally (payments are ORD_OrderPayments rows; the receipt is the
+/// itemized rendering of one order + its payments). Every money figure is
+/// the snapshot taken at placement, never recomputed from live settings:
+/// Total == (Subtotal − DiscountAmount) + TaxAmount + DeliveryCharge, and
+/// OutstandingAmount == Total − (AmountPaid − AmountRefunded) — a negative
+/// outstanding would be change due, which the payment path's
+/// exact-balance rule makes unreachable in practice. BranchName and
+/// StoreSlug are display identity resolved through Store's contracts;
+/// the staff plane carries no store NAME (the staff UI already knows its
+/// store) — the public receipt below composes it at the endpoint.
+/// </summary>
+public sealed record OrderReceiptDto(Guid OrderId, string OrderNumber, Guid BranchId, string BranchName,
+    string StoreSlug, OrderChannel Channel, OrderType OrderType, OrderStatus Status,
+    PaymentStatus PaymentStatus, FulfillmentStatus FulfillmentStatus,
+    string CustomerName, string CustomerPhone, string? DeliveryAddress, string? Notes,
+    IReadOnlyList<OrderItemDto> Items,
+    decimal Subtotal, OrderDiscountType DiscountType, decimal DiscountValue, decimal DiscountAmount, string? DiscountReason,
+    decimal TaxRatePercent, decimal TaxAmount, decimal DeliveryCharge, decimal Total, string Currency,
+    decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount,
+    DateTime CreatedAtUtc, IReadOnlyList<OrderPaymentDto> Payments);
+
+/// <summary>One modifier on a public receipt line (D-119 review fix-up):
+/// name and price delta AS SOLD only — deliberately NO ModifierId, so the
+/// anonymous surface never carries an internal Guid.</summary>
+public sealed record PublicOrderReceiptModifierDto(string ModifierName, decimal PriceDelta);
+
+/// <summary>One line on the public receipt (D-119 review fix-up): the item
+/// snapshot (names and prices as sold) with NO internal ids — no line Id,
+/// no MenuItemId, no VariantId. The staff receipt keeps using
+/// <see cref="OrderItemDto"/> unchanged; this projection exists so the
+/// anonymous endpoint can never serialize an internal Guid by accident.</summary>
+public sealed record PublicOrderReceiptItemDto(string ProductName, string? ProductNameUrdu,
+    string? VariantName, int Quantity, decimal UnitPrice, decimal LineTotal, string? Notes,
+    IReadOnlyList<PublicOrderReceiptModifierDto> Modifiers);
+
+/// <summary>
+/// The public (customer) receipt projection: the same snapshot figures as
+/// the staff receipt, on the public plane's need-to-know discipline — no
+/// internal Guids, no customer phone, no discount internals beyond the
+/// amount taken off. StoreName is NOT an Orders fact (no cross-module
+/// contract exposes the store display name): the service leaves it empty
+/// and the Integration endpoint composes the final DTO with the name from
+/// Store's IStorePublicProfile — composition above the module, the ST-09
+/// pattern. Its lines are the dedicated id-free
+/// <see cref="PublicOrderReceiptItemDto"/> projection (D-119 review
+/// fix-up), never the staff <see cref="OrderItemDto"/>.
+/// </summary>
+public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName, string StoreName,
+    OrderType OrderType, OrderStatus Status, PaymentStatus PaymentStatus,
+    IReadOnlyList<PublicOrderReceiptItemDto> Items,
+    decimal Subtotal, decimal DiscountAmount, decimal TaxRatePercent, decimal TaxAmount,
+    decimal DeliveryCharge, decimal Total, string Currency, decimal AmountPaid, decimal OutstandingAmount,
+    DateTime CreatedAtUtc);
+
+/// <summary>The public receipt-lookup request body: the customer's phone,
+/// in a POST body exactly like the status lookup (D-115, N-20) — never in
+/// a URL. The phone must match the order's phone; every mismatch answers
+/// the one identical orders.not_found.</summary>
+public sealed record PublicOrderReceiptRequest(string Phone);
+
+// ---------------------------------------------------------------------------
+// Staff notifications (D-119, F3 — PRD §14)
+// ---------------------------------------------------------------------------
+
+/// <summary>What a staff order notification reports (D-119, F3). NewOrder
+/// fires on every placement, on every channel; OrderCancelled fires when
+/// an order is cancelled through the staff transition path. Rejected is
+/// deliberately NOT notified: rejection is itself a staff act on a pending
+/// order the staff member is already looking at, while a cancel can hit a
+/// confirmed/preparing order other staff are working.</summary>
+public enum OrderNotificationKind { NewOrder = 0, OrderCancelled = 1 }
+
+/// <summary>One row of the staff order-notification inbox (D-119, F3): the
+/// Orders mirror of Subscription's TenantAlertDto (D-044). The facts are
+/// snapshots frozen at creation — a later order edit never rewrites the
+/// notification — and there is deliberately no message text: the client
+/// renders from Kind + facts, keeping Urdu/English rendering client-side
+/// (PRD §17). IsRead follows ReadAtUtc.</summary>
+public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, Guid OrderId, string OrderNumber,
+    Guid BranchId, OrderChannel Channel, OrderType OrderType, decimal Total, string Currency,
+    DateTime CreatedAtUtc, bool IsRead, DateTime? ReadAtUtc);
+
+// ---------------------------------------------------------------------------
 // Transitions and payments
 // ---------------------------------------------------------------------------
 
@@ -344,6 +434,26 @@ public interface IOrderService
     /// <summary>Counts and money summary over a date range (orders.view):
     /// sales from Completed only; collected kept separate from totals.</summary>
     Task<OrdersResult<OrderSummaryReportDto>> GetOrderSummaryAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
+
+    /// <summary>The itemized receipt for one order (orders.view, D-119/F2):
+    /// a projection over the order's frozen snapshots plus its payments.
+    /// A foreign tenant's order is orders.not_found.</summary>
+    Task<OrdersResult<OrderReceiptDto>> GetReceiptAsync(Guid orderId, CancellationToken ct = default);
+
+    /// <summary>Lists the tenant's staff order notifications (orders.view,
+    /// D-119/F3), newest first, with bounded paging and an optional branch
+    /// filter. Guard failure answers an empty page (the ListOrdersAsync
+    /// pattern).</summary>
+    Task<OrdersPage<OrderNotificationDto>> ListOrderNotificationsAsync(int page, int pageSize, Guid? branchId = null, CancellationToken ct = default);
+
+    /// <summary>The unread staff-notification count (orders.view, D-119/F3):
+    /// the badge figure for the in-portal inbox.</summary>
+    Task<OrdersResult<int>> GetUnreadNotificationCountAsync(CancellationToken ct = default);
+
+    /// <summary>Marks one staff notification read (orders.view, D-119/F3):
+    /// idempotent — re-marking changes nothing. A foreign tenant's
+    /// notification is orders.not_found.</summary>
+    Task<OrdersResult<OrderNotificationDto>> MarkOrderNotificationReadAsync(Guid notificationId, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -362,6 +472,13 @@ public interface IOrderPublicService
     /// <summary>The minimal status projection; the customer's phone must match
     /// the order's phone, and every mismatch answers the same orders.not_found.</summary>
     Task<OrdersResult<PublicOrderStatusDto>> GetPublicOrderStatusAsync(string? slug, string? orderNumber,
+        string? phone, CancellationToken ct = default);
+
+    /// <summary>The public itemized receipt (D-119, F2): the same
+    /// phone-matched, oracle-free lookup as the status projection. The
+    /// returned DTO's StoreName is left empty — the Integration endpoint
+    /// composes it from Store's public profile (see PublicOrderReceiptDto).</summary>
+    Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(string? slug, string? orderNumber,
         string? phone, CancellationToken ct = default);
 }
 

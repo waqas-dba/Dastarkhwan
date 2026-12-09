@@ -11,7 +11,7 @@ namespace CoreKit.Orders.Tests;
 /// Persistence facts (design §9), mirroring CatalogMigrationSnapshotTests: the
 /// committed Orders migration snapshot stays faithful to the live
 /// OrdersDbContext model, and the schema backstops the Orders rules depend on
-/// are present in BOTH models — the orders schema with its six ORD_* tables,
+/// are present in BOTH models — the orders schema with its seven ORD_* tables,
 /// the (TenantId, IdempotencyKey) and (TenantId, OrderNumber) unique indexes,
 /// numeric(18,2) money (the D-100 standard), the ConcurrencyStamp token, and
 /// the fail-closed tenant query filter on the tenant-root aggregate only
@@ -26,7 +26,8 @@ public sealed class OrdersMigrationSnapshotTests
     private static readonly string[] OrdersTables =
     {
         "ORD_Orders", "ORD_OrderItems", "ORD_OrderItemModifiers",
-        "ORD_OrderStatusHistory", "ORD_OrderPayments", "ORD_OrderCounters"
+        "ORD_OrderStatusHistory", "ORD_OrderPayments", "ORD_OrderCounters",
+        "ORD_OrderNotifications"
     };
 
     [Fact]
@@ -49,7 +50,7 @@ public sealed class OrdersMigrationSnapshotTests
     }
 
     [Fact]
-    public void TheOrdersSchemaCarriesExactlyTheSixOrdTables()
+    public void TheOrdersSchemaCarriesExactlyTheSevenOrdTables()
     {
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {
@@ -130,6 +131,52 @@ public sealed class OrdersMigrationSnapshotTests
         }
     }
 
+    [Fact]
+    public void NotificationTableCarriesItsFacets()
+    {
+        // D-119 (F3), the N-12 lesson applied to the new table in BOTH
+        // models: the kind/channel/type enums are string-stored at length
+        // 16 ("OrderCancelled" is the longest kind, 14), the order number
+        // matches ORD_Orders' 128, Total is D-100 money, and the
+        // (TenantId, ReadAtUtc, CreatedAtUtc) index serves the unread
+        // count + inbox list.
+        foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
+        {
+            var notifications = ByTable(model, "ORD_OrderNotifications");
+
+            foreach (var name in new[] { "Kind", "Channel", "OrderType" })
+            {
+                var property = notifications.FindProperty(name);
+                Assert.NotNull(property);
+                Assert.Equal(typeof(string), property!.GetProviderClrType() ?? property.ClrType);
+                Assert.Equal(16, property.GetMaxLength());
+                Assert.False(property.IsNullable);
+            }
+
+            var number = notifications.FindProperty("OrderNumber");
+            Assert.NotNull(number);
+            Assert.Equal(128, number!.GetMaxLength());
+            Assert.False(number.IsNullable);
+
+            var total = notifications.FindProperty("Total");
+            Assert.NotNull(total);
+            Assert.Equal(18, total!.GetPrecision());
+            Assert.Equal(2, total.GetScale());
+
+            var currency = notifications.FindProperty("Currency");
+            Assert.NotNull(currency);
+            Assert.Equal(3, currency!.GetMaxLength());
+
+            var readAt = notifications.FindProperty("ReadAtUtc");
+            Assert.NotNull(readAt);
+            Assert.True(readAt!.IsNullable);
+
+            Assert.Contains(notifications.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(
+                    new[] { "TenantId", "ReadAtUtc", "CreatedAtUtc" }));
+        }
+    }
+
     private static void AssertMoney(IModel model, string table, params string[] properties)
     {
         var entity = ByTable(model, table);
@@ -157,8 +204,11 @@ public sealed class OrdersMigrationSnapshotTests
         var model = BuildLiveModel();
 
         // Tenant-direct (classification (a), §9): the order root carries the
-        // fail-closed tenant filter.
+        // fail-closed tenant filter. So does the staff notification inbox
+        // (D-119): it is tenant-direct like the order root, NOT a child via
+        // parent — it is listed and counted directly, per tenant.
         Assert.NotEmpty(ByTable(model, "ORD_Orders").GetDeclaredQueryFilters());
+        Assert.NotEmpty(ByTable(model, "ORD_OrderNotifications").GetDeclaredQueryFilters());
 
         // Child via parent (classification (c)): no filter of their own —
         // reached only through the filtered parent. ORD_OrderCounters is

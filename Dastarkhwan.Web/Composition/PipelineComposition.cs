@@ -213,6 +213,8 @@ public static class PipelineComposition
         app.MapStoreQrValidation();
         app.MapStorefront();
         app.MapCatalog();
+        app.MapOrders();
+        app.MapOrdersPublic();
         app.MapOnboarding();
         app.MapOnboardingBusiness();
         app.MapAccess();

@@ -1,4 +1,7 @@
-﻿namespace CoreKit.Access.Services;
+﻿using CoreKit.Access.Validation;
+using FluentValidation;
+
+namespace CoreKit.Access.Services;
 
 internal sealed class AccessAssignmentService : IAccessAssignmentService
 {
@@ -12,6 +15,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
     private readonly IAccessCache _cache;
     private readonly AccessOptions _options;
     private readonly TimeProvider _time;
+    private readonly IValidator<SetAccessUserRolesRequest> _setRolesValidator;
 
     public AccessAssignmentService(
         AccessGuard guard,
@@ -23,7 +27,8 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         IAccessUnitOfWork unitOfWork,
         IAccessCache cache,
         IOptions<AccessOptions> options,
-        TimeProvider time)
+        TimeProvider time,
+        IValidator<SetAccessUserRolesRequest>? setRolesValidator = null)
     {
         _guard = guard;
         _access = access;
@@ -35,6 +40,9 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         _cache = cache;
         _options = options.Value;
         _time = time;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validator (AddAccess).
+        _setRolesValidator = setRolesValidator ?? new SetAccessUserRolesRequestValidator();
     }
 
     public async Task<AccessResult<IReadOnlyList<AccessRoleDto>>> GetRolesAsync(Guid userId, CancellationToken ct = default)
@@ -57,6 +65,15 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         if (call.IsFailure)
             return call.Error!;
         var (scope, actorId, _) = call.Value;
+        // Service-boundary validation point (FluentValidation Stage 4) after the
+        // authorization gate above. The validator is deliberately rule-free (see
+        // SetAccessUserRolesRequestValidator): a null list, empty ids and
+        // duplicates are tolerated and normalized below, and the per-user cap is
+        // an options-based conflict. The userId and membership checks that follow
+        // are authorization/state and are retained verbatim.
+        var validation = await _setRolesValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
         if (userId == Guid.Empty)
             return AccessErrors.Validation("A user id is required.");
         var member = await _membership.FindAsync(scope, userId, ct);

@@ -1,6 +1,8 @@
 using CoreKit.Access.Abstractions;
 using CoreKit.Access.Persistence;
 using CoreKit.Access.Services;
+using CoreKit.Access.Validation;
+using FluentValidation;
 using Microsoft.Extensions.Hosting;
 
 namespace CoreKit.Access.Extensions;
@@ -82,6 +84,10 @@ public static class AccessServiceCollectionExtensions
         // Scope membership providers (Access owns Platform; host/integration layers add domain scopes).
         services.TryAddEnumerable(
             ServiceDescriptor.Scoped<IScopeMembershipProvider, PlatformScopeMembershipProvider>());
+
+        // Request-shape validators (FluentValidation Stage 4), executed at the
+        // service boundary by the Access services — mirroring Identity's registration.
+        services.AddValidatorsFromAssemblyContaining<CreateAccessRoleRequestValidator>();
 
         // Services
         services.AddSingleton<IAccessCache, AccessCache>();

@@ -3,6 +3,8 @@ using CoreKit.Access.Abstractions;
 using CoreKit.Access.Constants;
 using CoreKit.Access.Entities;
 using CoreKit.Access.Persistence;
+using CoreKit.Access.Validation;
+using FluentValidation;
 using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Access.Services;
@@ -18,6 +20,7 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
     private readonly AccessGuard _guard;
     private readonly IAccessAssignmentRepository _assignments;
     private readonly IAccessUserDirectory? _users;
+    private readonly IValidator<AddPlatformMemberRequest> _addMemberValidator;
 
     public PlatformMembershipService(
         AccessDbContext db,
@@ -28,7 +31,8 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         TimeProvider time,
         AccessGuard guard,
         IAccessAssignmentRepository assignments,
-        IAccessUserDirectory? users = null)
+        IAccessUserDirectory? users = null,
+        IValidator<AddPlatformMemberRequest>? addMemberValidator = null)
     {
         _db = db;
         _unitOfWork = unitOfWork;
@@ -39,12 +43,22 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         _guard = guard;
         _assignments = assignments;
         _users = users;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validator (AddAccess).
+        _addMemberValidator = addMemberValidator ?? new AddPlatformMemberRequestValidator();
     }
 
     public async Task<PlatformMemberResult> AddMemberAsync(Guid userId, CancellationToken ct = default)
     {
-        if (userId == Guid.Empty)
-            return PlatformMemberResult.Fail(AccessErrorKind.Validation, "validation.failed", "A user id is required.");
+        // Shape validation (FluentValidation Stage 4): AddPlatformMemberRequestValidator
+        // lifts this method's former empty-user-id check verbatim — same position
+        // (before the authorization guard below), same kind, code and message. The
+        // service receives only the unwrapped id (the endpoint binds the request
+        // type), so the request is reconstituted for the validator.
+        var validation = await _addMemberValidator.ValidateAsync(
+            new AddPlatformMemberRequest { UserId = userId }, ct);
+        if (!validation.IsValid)
+            return PlatformMemberResult.Fail(AccessErrorKind.Validation, "validation.failed", validation.Errors[0].ErrorMessage);
         var guardResult = await _guard.RequirePlatformScopePermissionAsync(AccessPermissionNames.PlatformMembersManage, ct);
         if (guardResult.IsFailure)
             return PlatformMemberResult.Fail(guardResult.Error!.Kind, guardResult.Error!.Code, guardResult.Error!.Message);

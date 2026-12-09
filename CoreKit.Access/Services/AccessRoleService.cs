@@ -1,4 +1,7 @@
-﻿namespace CoreKit.Access.Services;
+﻿using CoreKit.Access.Validation;
+using FluentValidation;
+
+namespace CoreKit.Access.Services;
 
 internal sealed class AccessRoleService : IAccessRoleService
 {
@@ -17,6 +20,9 @@ internal sealed class AccessRoleService : IAccessRoleService
     private readonly AccessCatalog _catalog;
     private readonly AccessOptions _options;
     private readonly TimeProvider _time;
+    private readonly IValidator<CreateAccessRoleRequest> _createValidator;
+    private readonly IValidator<UpdateAccessRoleRequest> _updateValidator;
+    private readonly IValidator<SetAccessRolePermissionsRequest> _setPermissionsValidator;
 
     public AccessRoleService(
         AccessGuard guard,
@@ -27,7 +33,10 @@ internal sealed class AccessRoleService : IAccessRoleService
         IAccessCache cache,
         AccessCatalog catalog,
         IOptions<AccessOptions> options,
-        TimeProvider time)
+        TimeProvider time,
+        IValidator<CreateAccessRoleRequest>? createValidator = null,
+        IValidator<UpdateAccessRoleRequest>? updateValidator = null,
+        IValidator<SetAccessRolePermissionsRequest>? setPermissionsValidator = null)
     {
         _guard = guard;
         _roles = roles;
@@ -38,6 +47,11 @@ internal sealed class AccessRoleService : IAccessRoleService
         _catalog = catalog;
         _options = options.Value;
         _time = time;
+        // Optional so hand-built instances (tools, tests) keep working; production
+        // composition supplies the registered validators (AddAccess).
+        _createValidator = createValidator ?? new CreateAccessRoleRequestValidator();
+        _updateValidator = updateValidator ?? new UpdateAccessRoleRequestValidator();
+        _setPermissionsValidator = setPermissionsValidator ?? new SetAccessRolePermissionsRequestValidator();
     }
 
     public async Task<AccessResult<IReadOnlyList<AccessPermissionDto>>> ListPermissionsAsync(CancellationToken ct = default)
@@ -87,13 +101,21 @@ internal sealed class AccessRoleService : IAccessRoleService
 
         var (scope, _, access) = call.Value;
 
-        var nameError = AccessValidation.ValidateName(request.Name, out var name);
-        if (nameError is not null)
-            return nameError;
+        // Shape validation (FluentValidation Stage 4) after the authorization gate
+        // above: CreateAccessRoleRequestValidator lifts AccessValidation's name and
+        // description checks verbatim, in the same order with the same messages.
+        // Permission entries stay with ValidatePermissions below: existence in the
+        // catalog and allowance in this scope are catalog/business checks fused
+        // into that helper's single pass, and splitting its empty-entry check out
+        // would change which error surfaces first.
+        var validation = await _createValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
 
-        var descriptionError = AccessValidation.ValidateDescription(request.Description, out var description);
-        if (descriptionError is not null)
-            return descriptionError;
+        // The validator has already proven these pass; the helpers are re-run only
+        // to obtain the cleaned (trimmed) values the rest of the method uses.
+        AccessValidation.ValidateName(request.Name, out var name);
+        AccessValidation.ValidateDescription(request.Description, out var description);
 
         var permissionError = AccessValidation.ValidatePermissions(request.Permissions, _catalog, out var permissions, scope);
         if (permissionError is not null)
@@ -157,21 +179,23 @@ internal sealed class AccessRoleService : IAccessRoleService
 
         var (scope, _, access) = call.Value;
 
+        // Shape validation (FluentValidation Stage 4) after the authorization gate
+        // above, at the same position the conditional helper calls occupied:
+        // UpdateAccessRoleRequestValidator applies the name/description rules only
+        // when the property is present, with the same limits and messages.
+        var validation = await _updateValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
+
+        // The validator has already proven these pass; the helpers are re-run only
+        // to obtain the cleaned (trimmed) values the rest of the method uses.
         string? newName = null;
         if (request.Name is not null)
-        {
-            var nameError = AccessValidation.ValidateName(request.Name, out newName);
-            if (nameError is not null)
-                return nameError;
-        }
+            AccessValidation.ValidateName(request.Name, out newName);
 
         string? newDescription = null;
         if (request.Description is not null)
-        {
-            var descriptionError = AccessValidation.ValidateDescription(request.Description, out newDescription);
-            if (descriptionError is not null)
-                return descriptionError;
-        }
+            AccessValidation.ValidateDescription(request.Description, out newDescription);
 
         var role = await _roles.FindForUpdateAsync(scope, id, ct);
         if (role is null)
@@ -234,6 +258,15 @@ internal sealed class AccessRoleService : IAccessRoleService
             return call.Error!;
 
         var (scope, _, access) = call.Value;
+
+        // Service-boundary validation point (FluentValidation Stage 4). The
+        // validator is deliberately rule-free (see
+        // SetAccessRolePermissionsRequestValidator): the permission checks below
+        // (ValidatePermissions — catalog existence and scope allowance) and the
+        // concurrency-stamp check after the role load are retained verbatim.
+        var validation = await _setPermissionsValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
 
         var permissionError = AccessValidation.ValidatePermissions(request.Permissions, _catalog, out var wanted, scope);
         if (permissionError is not null)

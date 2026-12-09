@@ -6,6 +6,7 @@ using CoreKit.Identity.Security;
 using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IdentityModel.JsonWebTokens;
 
@@ -256,7 +257,23 @@ public static class ServiceCollectionExtensions
             .Configure<IOptions<JwtOptions>>((bearer, jwtOptions) =>
                 ConfigureJwtBearer(bearer, jwtOptions.Value, jwtOptions.Value.PlatformAudience));
 
-        services.AddAuthorization();
+        // Fallback policy (N-13): every endpoint requires an authenticated user
+        // unless it carries its own authorization metadata or an explicit
+        // AllowAnonymous. The endpoint audit (2026-12-09) found every current
+        // endpoint individually protected — the fallback exists so the NEXT
+        // forgotten endpoint ships authenticated instead of anonymous. The
+        // audited anonymous surface is: the auth endpoints (login, register,
+        // refresh, logout-by-token, verify/resend email, forgot/reset
+        // password, platform login/MFA enrolment), the Store public API
+        // (/s/{slug}…, /qr/table/validate), the public order placement/status
+        // endpoints, the public plan catalogue, and the health probes — each
+        // carries AllowAnonymous explicitly.
+        services.AddAuthorization(options =>
+        {
+            options.FallbackPolicy = new AuthorizationPolicyBuilder()
+                .RequireAuthenticatedUser()
+                .Build();
+        });
 
         services.AddRateLimiter(limiter =>
         {

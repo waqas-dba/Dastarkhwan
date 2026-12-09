@@ -79,6 +79,14 @@ public static class OrdersEndpointExtensions
         group.MapPost("/{orderId:guid}/fulfillment", async (Guid orderId, AdvanceFulfillmentRequest request, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.AdvanceFulfillmentAsync(orderId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        // Rider assignment (D-120, F4): assign / reassign / unassign the
+        // rider on a Delivery order under orders.update (the service
+        // re-checks fresh in-layer and validates tenant membership through
+        // the membership port). Deliberately no endpoint or service gate
+        // ties fulfillment advance to an assignment existing.
+        group.MapPost("/{orderId:guid}/delivery/assign", async (Guid orderId, AssignOrderRiderRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.AssignRiderAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         // Payment recording (design §9/§10): append-only cash / manual
         // bank-transfer collection; the order stays Unpaid until an authorized
         // staff member records it — Paid is never client input.

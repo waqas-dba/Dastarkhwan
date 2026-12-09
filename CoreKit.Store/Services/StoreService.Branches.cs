@@ -477,7 +477,8 @@ public sealed partial class StoreService
             row.Locality, row.Street, row.Building, row.Landmark, row.PostalCode),
         row.Latitude, row.Longitude, row.Timezone,
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled, row.DeliveryEnabled,
-        row.Status, row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
+        row.DeliveryFeeAmount, row.DeliveryRadiusKm);
 
     private static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
     {

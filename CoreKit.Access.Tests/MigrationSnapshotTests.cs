@@ -54,6 +54,19 @@ public sealed class MigrationSnapshotTests
         Assert.Equal(TableShape(BuildSnapshotModel()), TableShape(BuildLiveModel()));
     }
 
+    [Fact]
+    public void TheCommittedSnapshotMatchesTheLiveModelFacets()
+    {
+        // N-12: TableShape compares only table/column NAMES, so the most
+        // consequential drift class — a changed column type, length,
+        // precision/scale, required-ness, index uniqueness/filter or check
+        // constraint — would pass green. This companion compares those facets.
+        // The live model is built through the Npgsql provider (no connection
+        // is opened) so its computed store types are the same dialect the
+        // snapshot's scaffolded column types are written in.
+        Assert.Equal(FacetShape(BuildSnapshotModel()), FacetShape(BuildLiveFacetModel()));
+    }
+
     /// <summary>Every mapped table with its columns, independent of the database provider's store types.</summary>
     private static Dictionary<string, string[]> TableShape(IModel model)
         => model.GetEntityTypes()
@@ -115,6 +128,44 @@ public sealed class MigrationSnapshotTests
                 i.IsUnique);
 
         Assert.NotNull(index);
+    }
+
+
+    /// <summary>Every mapped table with its columns AND their facets (N-12):
+    /// store type, max length, precision/scale and required-ness per column,
+    /// plus each index's uniqueness and filter and each check constraint's
+    /// SQL — the drift classes TableShape cannot see.</summary>
+    private static Dictionary<string, string[]> FacetShape(IModel model)
+        => model.GetEntityTypes()
+            .Where(t => t.GetTableName() is not null)
+            .ToDictionary(
+                t => t.GetTableName()!,
+                t => t.GetProperties()
+                    .Select(p => $"col {p.GetColumnName()} : {p.GetColumnType() ?? "-"}"
+                        + $" len={p.GetMaxLength()?.ToString() ?? "-"}"
+                        + $" prec={p.GetPrecision()?.ToString() ?? "-"}"
+                        + $" scale={p.GetScale()?.ToString() ?? "-"}"
+                        + $" null={p.IsNullable}")
+                    .Concat(t.GetIndexes().Select(i =>
+                        $"idx ({string.Join(",", i.Properties.Select(p => p.GetColumnName()))})"
+                        + $" unique={i.IsUnique} filter={i.GetFilter() ?? "-"}"))
+                    .Concat(t.GetCheckConstraints().Select(c => $"chk {c.Name} : {c.Sql}"))
+                    .OrderBy(x => x, StringComparer.Ordinal)
+                    .ToArray(),
+                StringComparer.Ordinal);
+
+    private static IModel BuildLiveFacetModel()
+    {
+        // Npgsql options purely to shape the model's store types; building the
+        // design-time model never opens a connection (the Tenant suite's
+        // migration-script test uses the same device). IDesignTimeModel: the
+        // full model, which carries the index filters and check metadata the
+        // runtime model strips (D-070).
+        var options = new DbContextOptionsBuilder<AccessDbContext>()
+            .UseNpgsql("Host=localhost;Database=not-used;Username=not-used;Password=<redacted>")
+            .Options;
+        using var db = new AccessDbContext(options);
+        return db.GetService<IDesignTimeModel>().Model;
     }
 
     private static IModel BuildSnapshotModel()

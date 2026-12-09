@@ -9,6 +9,7 @@ using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Outbox;
 using CoreKit.Catalog.Contracts;
+using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using Microsoft.Extensions.Configuration;
@@ -83,6 +84,14 @@ public static class IntegrationServiceCollectionExtensions
             p.Add("catalog.view", "View the tenant's products, menus and catalog audit history", AccessPermissionScope.Both, platformAdministratorGrant: true);
             p.Add("catalog.manage", "Manage the tenant's products, menus, prices, variants, modifiers, publication and import/export", AccessPermissionScope.TenantOnly);
 
+            // Orders: NO permission declarations here — unlike store/catalog,
+            // the orders.* / kitchen.* / payments.confirm names were
+            // pre-registered by the Web host's product catalog
+            // (AddProductPermissions) ahead of the module, so declaring them
+            // again here would duplicate the registration. Integration
+            // contributes only the permission bridge below and the endpoint
+            // mapping.
+
             // No role templates are defined here (D-045): the "Owner" template is defined
             // ONCE, by the Web host's product catalog (AddProductPermissions), which grants
             // the tenant-management and subscription permissions declared above alongside
@@ -124,6 +133,10 @@ public static class IntegrationServiceCollectionExtensions
             new CatalogPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<ICatalogTenantStatusChecker>(sp =>
             new CatalogTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
+        services.TryAddScoped<IOrdersPermissionChecker>(sp =>
+            new OrdersPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        services.TryAddScoped<IOrdersTenantStatusChecker>(sp =>
+            new OrdersTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
@@ -219,6 +232,39 @@ public static class IntegrationServiceCollectionExtensions
         public async Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default)
             => _tenants is not null
                && (await _tenants.GetByIdAsync(tenantId, ct))?.Status == TenantStatus.Active;
+    }
+
+    // Tenant is the authority for tenant status; this adapter only gives the
+    // Orders module its own port for the T-3 suspended-tenant rule. Fail
+    // closed, exactly like the Store/Catalog bridges: no provider wired, an
+    // unknown tenant, or a non-Active status all answer "not active" — the
+    // Orders service treats that as orders.tenant_suspended.
+    private sealed class OrdersTenantStatusCheckerBridge : IOrdersTenantStatusChecker
+    {
+        private readonly ITenantInfoProvider? _tenants;
+        public OrdersTenantStatusCheckerBridge(ITenantInfoProvider? tenants) => _tenants = tenants;
+
+        public async Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default)
+            => _tenants is not null
+               && (await _tenants.GetByIdAsync(tenantId, ct))?.Status == TenantStatus.Active;
+    }
+
+    // Same bridge shape as StorePermissionCheckerBridge: Access's IPermissionChecker
+    // is the one authority; this adapter only gives the Orders module its own
+    // port.
+    private sealed class OrdersPermissionCheckerBridge : IOrdersPermissionChecker
+    {
+        private readonly IPermissionChecker _inner;
+        public OrdersPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPermissionAsync(permission, ct);
+
+        public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasFreshPermissionAsync(permission, ct);
+
+        public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPlatformPermissionAsync(permission, ct);
     }
 
     // Same bridge shape as StorePermissionCheckerBridge: Access's IPermissionChecker

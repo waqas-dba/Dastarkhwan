@@ -52,6 +52,8 @@ public static class SeedData
     public static readonly Guid OrderItemA = Guid.Parse("71000000-0000-0000-0000-00000000000a");
     public static readonly Guid OrderItemModifierA = Guid.Parse("72000000-0000-0000-0000-00000000000a");
     public static readonly Guid OrderPaymentA = Guid.Parse("73000000-0000-0000-0000-00000000000a");
+    public static readonly Guid OrderNotificationA = Guid.Parse("74000000-0000-0000-0000-00000000000a");
+    public static readonly Guid OrderNotificationB = Guid.Parse("74000000-0000-0000-0000-00000000000b");
 
     public static readonly Guid RoleTenantA = Guid.Parse("60000000-0000-0000-0000-00000000000a");
     public static readonly Guid RolePlatform = Guid.Parse("60000000-0000-0000-0000-0000000000ff");
@@ -146,6 +148,9 @@ public static class SeedData
         INSERT INTO orders."ORD_OrderCounters" ("TenantId","BranchId","BusinessDate","LastSequence") VALUES
           ('{TenantA}','{BranchA}',DATE '2026-12-01',1),
           ('{TenantB}','{BranchB}',DATE '2026-12-01',1);
+        INSERT INTO orders."ORD_OrderNotifications" ("Id","TenantId","Kind","OrderId","OrderNumber","BranchId","Channel","OrderType","Total","Currency","CreatedAtUtc") VALUES
+          ('{OrderNotificationA}','{TenantA}','NewOrder','{OrderA}','DK-main-20261201-0001','{BranchA}','Staff','Takeaway',500,'PKR',{Now}),
+          ('{OrderNotificationB}','{TenantB}','NewOrder','{OrderB}','DK-main-20261201-0001','{BranchB}','Website','Takeaway',700,'PKR',{Now});
 
         INSERT INTO access."ACCESS_Roles" ("Id","ScopeType","ScopeId","Name","NormalizedName","CreatedAt","ConcurrencyStamp") VALUES
           ('{RoleTenantA}','tenant','{TenantA}','Manager','MANAGER',{Now},'{Stamp}'),

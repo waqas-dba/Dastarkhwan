@@ -37,14 +37,16 @@ internal static class OrdersSeed
         FakeCatalogPublishedMenuReader menuReader,
         FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus,
         FakeBranchOrderingSettingsReader? orderingSettings = null,
-        FakeOrdersStaffMembershipChecker? membership = null)
+        FakeOrdersStaffMembershipChecker? membership = null,
+        FakeTableContextResolver? tableContexts = null)
     {
         return new OrderService(db, tenant, new TestHttpContextAccessor(actor), time,
             permissions: permissions, tenantStatus: tenantStatus,
             stores: stores, branches: stores, availability: availability,
             publicLookup: lookup, validator: validator, menuReader: menuReader,
             orderingSettings: orderingSettings ?? new FakeBranchOrderingSettingsReader(),
-            membership: membership ?? new FakeOrdersStaffMembershipChecker());
+            membership: membership ?? new FakeOrdersStaffMembershipChecker(),
+            tableContexts: tableContexts ?? new FakeTableContextResolver());
     }
 
     /// <summary>Registers a tenant, its store and its main branch in every fake,
@@ -58,7 +60,8 @@ internal static class OrdersSeed
         FakeCatalogPublishedMenuReader menuReader,
         FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus,
         FakeBranchOrderingSettingsReader? orderingSettings = null,
-        FakeOrdersStaffMembershipChecker? membership = null)
+        FakeOrdersStaffMembershipChecker? membership = null,
+        FakeTableContextResolver? tableContexts = null)
     {
         var tenantId = Guid.NewGuid();
         tenant.Id = tenantId;
@@ -68,7 +71,7 @@ internal static class OrdersSeed
         lookup.AddBranch(Slug, branch.BranchId, BranchCode, "Main Branch");
 
         var service = Service(db, tenant, time, actor, stores, lookup, validator,
-            availability, menuReader, permissions, tenantStatus, orderingSettings, membership);
+            availability, menuReader, permissions, tenantStatus, orderingSettings, membership, tableContexts);
 
         var burgerItemId = Guid.NewGuid();
         var friesItemId = Guid.NewGuid();

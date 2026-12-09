@@ -20,8 +20,10 @@ namespace CoreKit.Store.Tests;
 ///     relationship configuration — the ST-06/ST-08 scans' convention), the
 ///     service (slug changes, inside the caller's tenant scope) and the
 ///     resolver (the sanctioned slug-resolution path);
-/// (E) Integration consumes IStorePublicProfile in exactly one place, the
-///     storefront mapping (STR-SEC-017's grep-audit, brought forward);
+/// (E) Integration consumes IStorePublicProfile in exactly the sanctioned
+///     places: the storefront mapping (STR-SEC-017's grep-audit, brought
+///     forward) and, since D-119, the Orders public-receipt handler, which
+///     composes the receipt's store display name from the profile;
 /// (F) the store.digital_menu literal lives only in the contracts constants
 ///     (the ST-07 feature-literal pin, extended to the adopted key);
 /// (G) the generic storefront failure shape exists in exactly one place, so
@@ -214,14 +216,23 @@ public sealed class StorePublicArchitectureTests
     }
 
     [Fact]
-    public void Integration_consumes_the_public_profile_only_in_the_storefront_mapping()
+    public void Integration_consumes_the_public_profile_only_in_the_sanctioned_mappings()
     {
         var integrationDir = Path.Combine(RepoRoot().FullName, "Dastarkhwan.Integration");
         var consumers = ProductionFiles(integrationDir)
             .Where(path => File.ReadAllText(path).Contains("IStorePublicProfile", StringComparison.Ordinal))
             .Select(path => Path.GetRelativePath(integrationDir, path))
+            .OrderBy(x => x, StringComparer.Ordinal)
             .ToArray();
-        Assert.Equal(new[] { Path.Combine("Endpoints", "StoreEndpointExtensions.cs") }, consumers);
+        // The storefront mapping (ST-09) and the Orders public-receipt
+        // handler (D-119: the receipt's StoreName is composed from the
+        // profile at the endpoint, the one place a display name may enter
+        // an Orders surface). Any THIRD consumer fails this pin.
+        Assert.Equal(new[]
+        {
+            Path.Combine("Endpoints", "OrdersEndpointExtensions.cs"),
+            Path.Combine("Endpoints", "StoreEndpointExtensions.cs")
+        }, consumers);
     }
 
     [Fact]

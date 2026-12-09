@@ -1,0 +1,243 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Dastarkhwan.Web.Email;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Dastarkhwan.WebHttp.Tests;
+
+/// <summary>
+/// D-115 (N-05): the FIRST executed-HTTP coverage of the Orders surface.
+/// Until this class existed, Dastarkhwan.WebHttp.Tests carried zero Orders
+/// references: routing, the orders.* permission filters, the anonymous
+/// public placement/status routes, the 16 KB public body cap and the new
+/// refund route had never run over HTTP in any suite. The host now carries
+/// OrdersDbContext on SQLite like every other module context (WebHttpHost),
+/// so these tests exercise the real pipeline end to end.
+///
+/// Scope note: a full public-placement SUCCESS needs a sellable branch
+/// (branch + channels + hours + a published catalog menu + ordering
+/// entitlements from an active subscription), which this fixture does not
+/// seed for any module; placement success is proven at the service layer by
+/// CoreKit.Orders.Tests. What is proven here is everything the HTTP layer
+/// itself owns: auth, permission filtering, oracle-free public failures,
+/// the body cap, and the N-20 POST status lookup.
+/// </summary>
+[Collection(WebHttpCollection.Name)]
+public sealed class OrdersHttpTests
+{
+    private readonly WebHttpFixture _fx;
+
+    public OrdersHttpTests(WebHttpFixture fx) => _fx = fx;
+
+    private HttpClient Client => _fx.Client;
+
+    private static object StaffOrderBody(Guid branchId, string idempotencyKey) => new
+    {
+        branchId,
+        channel = 1, // Staff (the host carries no string-enum converter)
+        orderType = 0, // Takeaway
+        lines = new[]
+        {
+            new { menuItemId = Guid.NewGuid(), variantId = (Guid?)null, modifierIds = Array.Empty<Guid>(), quantity = 1, notes = (string?)null }
+        },
+        customerName = "Http Customer",
+        customerPhone = "03001234567",
+        idempotencyKey,
+    };
+
+    // -- Staff plane --------------------------------------------------------
+
+    [Fact]
+    public async Task Anonymous_staff_placement_is_401()
+    {
+        var (status, _) = await _fx.SendAsync(HttpMethod.Post, "/orders/", null,
+            StaffOrderBody(Guid.NewGuid(), "http-anon-1"));
+
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+    }
+
+    [Fact]
+    public async Task Staff_placement_without_the_orders_permission_is_403()
+    {
+        // A registered, verified user who belongs to NO tenant holds no
+        // tenant permissions at all: the orders.create filter must refuse
+        // with 403 (not 401 — they ARE authenticated — and not 404/500).
+        var token = await RegisterVerifyLoginNoTenantAsync();
+
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/", token,
+            StaffOrderBody(Guid.NewGuid(), "http-noperm-1"));
+
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        Assert.DoesNotContain("orders.not_found", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Staff_placement_with_permission_reaches_the_service_and_unknown_branch_is_404()
+    {
+        // The tenant-A owner holds orders.create (Owner template): the
+        // request passes auth + permission and reaches the service, which
+        // answers its own orders.not_found for a branch that does not exist.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/", _fx.TenantAToken,
+            StaffOrderBody(Guid.NewGuid(), "http-owner-1"));
+
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task The_orders_list_and_summary_answer_for_the_owner()
+    {
+        var (status, body) = await _fx.SendAsync(HttpMethod.Get, "/orders/", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using (var doc = JsonDocument.Parse(body))
+            Assert.Equal(0, doc.RootElement.GetProperty("totalCount").GetInt32());
+
+        (status, body) = await _fx.SendAsync(HttpMethod.Get,
+            "/orders/summary?fromUtc=2026-01-01T00:00:00Z&toUtc=2027-01-01T00:00:00Z", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using (var doc = JsonDocument.Parse(body))
+        {
+            // D-115 (N-04c): held cash on cancelled/rejected orders is a
+            // first-class summary figure over HTTP too.
+            Assert.Equal(0m, doc.RootElement.GetProperty("heldOnCancelledAmount").GetDecimal());
+            Assert.Equal(0m, doc.RootElement.GetProperty("refundedAmount").GetDecimal());
+        }
+    }
+
+    [Fact]
+    public async Task The_refund_route_is_mapped_and_guarded()
+    {
+        var orderId = Guid.NewGuid();
+        var refundBody = new { amount = 100m, method = 0, idempotencyKey = "http-refund-1", reference = (string?)null };
+
+        // Anonymous: refused by authorization before anything else.
+        var (status, _) = await _fx.SendAsync(HttpMethod.Post, $"/orders/{orderId}/payments/refund", null, refundBody);
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+
+        // The owner (payments.confirm via the Owner template) reaches the
+        // service: an unknown order is orders.not_found, proving the route,
+        // the permission filter and the service are all wired.
+        (status, var body) = await _fx.SendAsync(HttpMethod.Post, $"/orders/{orderId}/payments/refund",
+            _fx.TenantAToken, refundBody);
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    // -- Public plane -------------------------------------------------------
+
+    [Fact]
+    public async Task Public_placement_failures_are_oracle_free()
+    {
+        var unknownBranch = await PostPublicOrder(WebHttpSeed.PublicSlug, "no-such-branch", "http-pub-1");
+        var unknownStore = await PostPublicOrder(WebHttpSeed.UnknownSlug, "main", "http-pub-2");
+
+        Assert.Equal(HttpStatusCode.NotFound, unknownBranch.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, unknownStore.StatusCode);
+        Assert.Equal(
+            NormalizeTraceId(await unknownBranch.Content.ReadAsStringAsync()),
+            NormalizeTraceId(await unknownStore.Content.ReadAsStringAsync()));
+    }
+
+    [Fact]
+    public async Task Public_placement_over_the_body_cap_is_the_generic_400()
+    {
+        // The public placement route reads its body by hand under a 16 KB
+        // cap (design §12): an oversized body is the ONE generic
+        // orders.invalid_request, never a framework error shape.
+        var padded = new string('x', 20 * 1024);
+        var json = $$"""{"lines":[],"customerName":"{{padded}}","customerPhone":"03001234567","orderType":0,"idempotencyKey":"http-pub-big"}""";
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/branches/main/orders");
+        request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        using var response = await Client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal("orders.invalid_request", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task Public_status_lookup_is_a_post_with_the_phone_in_the_body_and_stays_oracle_free()
+    {
+        // D-115 (N-20): the phone travels in the POST body, never the URL.
+        var unknownNumber = await PostPublicStatus("DK-main-20261208-0001", "03001234567");
+        var otherPhone = await PostPublicStatus("DK-main-20261208-0001", "03007654321");
+
+        Assert.Equal(HttpStatusCode.NotFound, unknownNumber.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, otherPhone.StatusCode);
+        var firstBody = await unknownNumber.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(firstBody))
+            Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await otherPhone.Content.ReadAsStringAsync()));
+
+        // The old GET-with-query-param route is gone.
+        using var getResponse = await Client.GetAsync(
+            $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001?phone=03001234567");
+        Assert.Equal(HttpStatusCode.NotFound, getResponse.StatusCode);
+    }
+
+    // -- Helpers ------------------------------------------------------------
+
+    private async Task<HttpResponseMessage> PostPublicOrder(string slug, string branchCode, string idempotencyKey)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/s/{slug}/branches/{branchCode}/orders");
+        request.Content = JsonContent.Create(new
+        {
+            lines = new[]
+            {
+                new { menuItemId = Guid.NewGuid(), variantId = (Guid?)null, modifierIds = Array.Empty<Guid>(), quantity = 1, notes = (string?)null }
+            },
+            customerName = "Guest Customer",
+            customerPhone = "03001234567",
+            orderType = 0,
+            idempotencyKey,
+        });
+        return await Client.SendAsync(request);
+    }
+
+    private async Task<HttpResponseMessage> PostPublicStatus(string orderNumber, string phone)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/orders/{orderNumber}/status");
+        request.Content = JsonContent.Create(new { phone });
+        return await Client.SendAsync(request);
+    }
+
+    /// <summary>register → verify-email → login WITHOUT onboarding: a real
+    /// authenticated user with no tenant membership and therefore no tenant
+    /// permissions — the fixture's own flow, minus the tenant step.</summary>
+    private async Task<string> RegisterVerifyLoginNoTenantAsync()
+    {
+        const string email = "webhttp.orders.noperm@example.com";
+        const string password = "WebHttp!NoPerm-2026";
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/identity/auth/register", null,
+            new { email, password, displayName = "No Permissions", mobile = "03001110009" });
+        Assert.True(status == HttpStatusCode.Accepted, $"register returned {(int)status}: {body}");
+
+        var inbox = _fx.Host.Services.GetRequiredService<DevEmailInbox>();
+        string? token = null;
+        for (var attempt = 0; attempt < 300 && token is null; attempt++)
+        {
+            token = inbox.Get(email);
+            if (token is null) await Task.Delay(100);
+        }
+        Assert.NotNull(token);
+
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/identity/auth/verify-email", null, new { token });
+        Assert.True(status == HttpStatusCode.NoContent, $"verify-email returned {(int)status}: {body}");
+
+        return await _fx.LoginAsync(email, password);
+    }
+
+    private static string NormalizeTraceId(string problemJson)
+        => Regex.Replace(problemJson, "\"traceId\":\"[^\"]*\"", "\"traceId\":\"<per-request>\"");
+}

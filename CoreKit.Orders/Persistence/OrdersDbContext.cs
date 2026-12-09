@@ -81,6 +81,14 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.DiscountReason).HasMaxLength(500);
             e.Property(x => x.TaxRatePercent).HasPrecision(5, 2);
             e.Property(x => x.TaxAmount).HasPrecision(18, 2);
+            // Delivery completion (D-120): the geo snapshots mirror Store's
+            // branch-marker precisions (latitude numeric(8,6), longitude
+            // numeric(9,6)); the computed distance is a numeric(18,2) figure
+            // like the money columns (it is not money — no D-100 validation
+            // applies to it, the precision is storage shape only).
+            e.Property(x => x.DeliveryLatitude).HasPrecision(8, 6);
+            e.Property(x => x.DeliveryLongitude).HasPrecision(9, 6);
+            e.Property(x => x.DeliveryDistanceKm).HasPrecision(18, 2);
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.AmountPaid).HasPrecision(18, 2);
             e.Property(x => x.AmountRefunded).HasPrecision(18, 2);

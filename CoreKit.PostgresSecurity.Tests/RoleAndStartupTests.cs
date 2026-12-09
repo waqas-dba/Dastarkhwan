@@ -41,7 +41,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             Assert.Equal(9, bySchema["store"]);
             Assert.Equal(13, bySchema["catalog"]);
             // D-119: ORD_OrderNotifications (tenant-direct) takes orders 6 → 7.
-            Assert.Equal(7, bySchema["orders"]);
+            // D-121: ORD_TableSessions (tenant-direct) takes orders 7 → 8.
+            Assert.Equal(8, bySchema["orders"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -51,7 +52,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
               AND n.nspname IN ('tenant','access','subscription','store','catalog','orders')
             """, owner);
-        Assert.Equal(46L, (long)(await forced.ExecuteScalarAsync())!);
+        Assert.Equal(47L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

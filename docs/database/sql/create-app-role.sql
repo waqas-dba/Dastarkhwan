@@ -9,7 +9,7 @@
 --
 -- What it creates: the LOGIN role `dastarkhwan_app` used by the web application
 -- at runtime — no superuser, no createdb, no createrole, NO BYPASSRLS, owns
--- nothing — with USAGE on the six module schemas and least-privilege DML on
+-- nothing — with USAGE on the seven module schemas and least-privilege DML on
 -- their tables and sequences, plus ALTER DEFAULT PRIVILEGES so tables created
 -- by future owner-run migrations receive the same grants automatically.
 -- Least-privilege tightening (audit F-08): audit tables are append-only for
@@ -24,7 +24,7 @@
 -- deletion), and all operational tenant tables.
 --
 -- PRECONDITIONS AND CONSTRAINTS:
--- * Run against a database in which all six schemas are fully migrated —
+-- * Run against a database in which all seven schemas are fully migrated —
 --   the per-table REVOKEs below name tables that must already exist.
 -- * Migrations MUST run as the owner role `dastarkhwan`. The
 --   ALTER DEFAULT PRIVILEGES statements are FOR ROLE dastarkhwan: default
@@ -72,18 +72,18 @@ ALTER ROLE dastarkhwan_app WITH
     NOBYPASSRLS
     PASSWORD :'app_password';
 
--- Schema access for the six module schemas.
-GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog
+-- Schema access for the seven module schemas.
+GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders
     TO dastarkhwan_app;
 
 -- DML on all current tables in those schemas (no DDL, no ownership, no TRUNCATE).
 GRANT SELECT, INSERT, UPDATE, DELETE
-    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog
+    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders
     TO dastarkhwan_app;
 
 -- Sequences: defensive — keys are client-generated Guids today (plan §4).
 GRANT USAGE, SELECT
-    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog
+    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders
     TO dastarkhwan_app;
 
 -- ---------------------------------------------------------------------------
@@ -98,6 +98,10 @@ REVOKE UPDATE, DELETE ON access."ACCESS_AuditEntries" FROM dastarkhwan_app;
 REVOKE UPDATE, DELETE ON subscription."SUB_AuditLogs" FROM dastarkhwan_app;
 REVOKE UPDATE, DELETE ON store."STO_StoreAuditLogs" FROM dastarkhwan_app;
 REVOKE UPDATE, DELETE ON catalog."CAT_AuditLogs" FROM dastarkhwan_app;
+-- Orders history/payment ledgers are append-only at runtime (no service path
+-- updates or deletes them; status moves are new history rows).
+REVOKE UPDATE, DELETE ON orders."ORD_OrderStatusHistory" FROM dastarkhwan_app;
+REVOKE UPDATE, DELETE ON orders."ORD_OrderPayments" FROM dastarkhwan_app;
 
 -- Migrations-history tables: the runtime only reads them (startup
 -- pending-migration check); the owner writes them during migrations.
@@ -107,6 +111,7 @@ REVOKE INSERT, UPDATE, DELETE ON access."__AccessMigrationsHistory" FROM dastark
 REVOKE INSERT, UPDATE, DELETE ON subscription."__SubscriptionMigrationsHistory" FROM dastarkhwan_app;
 REVOKE INSERT, UPDATE, DELETE ON store."__StoreMigrationsHistory" FROM dastarkhwan_app;
 REVOKE INSERT, UPDATE, DELETE ON catalog."__CatalogMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON orders."__OrdersMigrationsHistory" FROM dastarkhwan_app;
 
 -- Platform reference data with no hard-delete workflow (verified against the
 -- services, audit §F.2 as confirmed at remediation): status-archived or
@@ -135,6 +140,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA store
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA catalog
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA orders
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA identity
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
@@ -147,4 +154,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA subscription
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA store
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA catalog
+    GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA orders
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;

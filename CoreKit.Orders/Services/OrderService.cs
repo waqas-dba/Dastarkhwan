@@ -32,7 +32,7 @@ namespace CoreKit.Orders.Services;
 /// Cross-module data is consumed only through contracts — never another
 /// module's DbContext.
 /// </summary>
-public sealed class OrderService : IOrderService, IOrderPublicService
+public sealed partial class OrderService : IOrderService, IOrderPublicService
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
 
@@ -523,6 +523,12 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         {
             order.OrderNumber = await AllocateOrderNumberAsync(input, now, ct);
             _db.Orders.Add(order);
+            // D-119 (F3): the staff NewOrder notification is staged in the
+            // SAME placement transaction — order and notification commit
+            // together or not at all (the TenantAlert discipline, D-044).
+            // An idempotent replay returns earlier and never reaches here,
+            // so a replay never duplicates the notification.
+            StageNotification(order, OrderNotificationKind.NewOrder);
             await _db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
             return OrdersResult<Guid?>.Success(order.Id);
@@ -682,6 +688,37 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             : OrdersResult<OrderDetailDto>.Success(ProjectDetail(order));
     }
 
+    // ---------------------------------------------------------------------------
+    // Receipt (D-119, F2): a read model over the frozen snapshots — no new
+    // table, no recomputation. Branch/store display identity comes through
+    // Store's resolver contracts, never Store's DbContext.
+    // ---------------------------------------------------------------------------
+
+    public async Task<OrdersResult<OrderReceiptDto>> GetReceiptAsync(Guid orderId, CancellationToken ct = default)
+    {
+        if (await GuardAsync<OrderReceiptDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        var order = await LoadTrackedOrNullAsync(orderId, tracking: false, ct);
+        if (order is null)
+            return Fail<OrderReceiptDto>(NotFoundCode, NotFoundMessage, 404);
+        var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
+        var store = await _stores.GetStoreByTenantAsync(order.TenantId, ct);
+        return OrdersResult<OrderReceiptDto>.Success(new OrderReceiptDto(
+            order.Id, order.OrderNumber, order.BranchId, branch?.Name ?? string.Empty,
+            store?.Slug ?? string.Empty, order.Channel, order.OrderType,
+            order.OrderStatus, order.PaymentStatus, order.FulfillmentStatus,
+            order.CustomerName, order.CustomerPhone, order.DeliveryAddress, order.Notes,
+            order.Items.Select(ProjectItem).ToArray(),
+            order.Subtotal, order.DiscountType, order.DiscountValue, order.DiscountAmount, order.DiscountReason,
+            order.TaxRatePercent, order.TaxAmount, order.DeliveryCharge, order.Total, order.Currency,
+            order.AmountPaid, order.AmountRefunded,
+            order.Total - (order.AmountPaid - order.AmountRefunded),
+            order.CreatedAtUtc,
+            order.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
+                .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
+                    p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray()));
+    }
+
     public async Task<OrdersResult<IReadOnlyList<KitchenOrderDto>>> GetKitchenQueueAsync(Guid branchId, CancellationToken ct = default)
     {
         if (await GuardAsync<IReadOnlyList<KitchenOrderDto>>(OrdersPermissionNames.KitchenView, fresh: false, ct) is { } guard)
@@ -803,6 +840,13 @@ public sealed class OrderService : IOrderService, IOrderPublicService
         order.OrderStatus = to;
         order.UpdatedAtUtc = UtcNow;
         order.ConcurrencyStamp = Guid.NewGuid();
+        // D-119 (F3): a cancel notifies the staff inbox in the same save —
+        // a cancel can hit a confirmed/preparing order other staff are
+        // working. Rejected is deliberately not notified (see
+        // OrderNotificationKind). There is no customer-cancel path in the
+        // module — every cancel arrives through this staff transition.
+        if (to == OrderStatus.Cancelled)
+            StageNotification(order, OrderNotificationKind.OrderCancelled);
         _db.OrderStatusHistory.Add(new OrderStatusHistory
         {
             Id = Guid.NewGuid(),
@@ -1075,27 +1119,65 @@ public sealed class OrderService : IOrderService, IOrderPublicService
                StringComparison.Ordinal);
 
     // ---------------------------------------------------------------------------
-    // Public status
+    // Public status and receipt (D-119: both consume the one phone-matched
+    // lookup below, so the two surfaces can never drift apart in what they
+    // treat as findable)
     // ---------------------------------------------------------------------------
 
     public async Task<OrdersResult<PublicOrderStatusDto>> GetPublicOrderStatusAsync(
         string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
     {
-        // Every failure is the same orders.not_found: unknown store, unknown
-        // number and a phone mismatch are indistinguishable (no oracle).
-        var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
-        var normalizedPhone = OrdersPhone.Normalize(phone);
-        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
-            return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
-        var number = orderNumber.Trim();
-        var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
-                && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
+        var order = await FindPublicOrderAsync(slug, orderNumber, phone, ct);
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
             order.OrderNumber, order.OrderStatus, order.PaymentStatus, order.FulfillmentStatus,
             order.Total, order.Currency, order.CreatedAtUtc));
+    }
+
+    public async Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(
+        string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
+    {
+        var order = await FindPublicOrderAsync(slug, orderNumber, phone, ct);
+        if (order is null)
+            return Fail<PublicOrderReceiptDto>(NotFoundCode, "The order was not found.", 404);
+        var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
+        return OrdersResult<PublicOrderReceiptDto>.Success(new PublicOrderReceiptDto(
+            order.OrderNumber, branch?.Name ?? string.Empty,
+            // StoreName is composed by the Integration endpoint from
+            // IStorePublicProfile (no Orders-reachable contract carries the
+            // store display name) — left empty here by design (D-119).
+            StoreName: string.Empty,
+            order.OrderType, order.OrderStatus, order.PaymentStatus,
+            order.Items.Select(ProjectPublicItem).ToArray(),
+            order.Subtotal, order.DiscountAmount, order.TaxRatePercent, order.TaxAmount,
+            order.DeliveryCharge, order.Total, order.Currency, order.AmountPaid,
+            order.Total - (order.AmountPaid - order.AmountRefunded),
+            order.CreatedAtUtc));
+    }
+
+    /// <summary>
+    /// The one public-plane order lookup (D-119 extraction): resolves the
+    /// store through Store's public lookup, normalizes the phone, and loads
+    /// the order (items/modifiers included, tracking-free) under
+    /// an explicit tenant — the public plane has no ambient tenant, so the
+    /// query opts out of the tenant filter and names its tenant itself.
+    /// Every failure — unknown store, blank number, un-normalizable phone,
+    /// unknown number, phone mismatch — answers the same null, so callers
+    /// surface the one identical orders.not_found (no oracle).
+    /// </summary>
+    private async Task<Order?> FindPublicOrderAsync(
+        string? slug, string? orderNumber, string? phone, CancellationToken ct)
+    {
+        var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
+        var normalizedPhone = OrdersPhone.Normalize(phone);
+        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
+            return null;
+        var number = orderNumber.Trim();
+        return await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
+                && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
     }
 
     // ---------------------------------------------------------------------------
@@ -1122,6 +1204,14 @@ public sealed class OrderService : IOrderService, IOrderPublicService
             .FirstAsync(x => x.Id == orderId, ct);
         return ProjectDetail(order);
     }
+
+    /// <summary>The public receipt's line projection (D-119 review fix-up):
+    /// the same snapshot names/prices as <see cref="ProjectItem"/>, minus
+    /// every internal id — the anonymous surface must never carry a Guid.</summary>
+    private static PublicOrderReceiptItemDto ProjectPublicItem(OrderItem i) => new(
+        i.ProductName, i.ProductNameUrdu, i.VariantName,
+        i.Quantity, i.UnitPrice, i.LineTotal, i.Notes,
+        i.Modifiers.Select(m => new PublicOrderReceiptModifierDto(m.ModifierName, m.PriceDelta)).ToArray());
 
     private static OrderItemDto ProjectItem(OrderItem i) => new(
         i.Id, i.MenuItemId, i.VariantId, i.ProductName, i.ProductNameUrdu, i.VariantName,

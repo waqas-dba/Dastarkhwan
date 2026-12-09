@@ -62,6 +62,13 @@ public static class OrdersEndpointExtensions
         group.MapPost("/{orderId:guid}/payments", async (Guid orderId, RecordOrderPaymentRequest request, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.RecordPaymentAsync(orderId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("payments.confirm").RequireRateLimiting("tenant.write");
+        // Refund recording (D-115, N-04): handing collected money back is a
+        // money movement, so it sits under the same payments.confirm
+        // permission as collection, on its own route onto the refund
+        // operation; the service re-checks the permission in-layer.
+        group.MapPost("/{orderId:guid}/payments/refund", async (Guid orderId, RefundOrderPaymentRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.RefundPaymentAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("payments.confirm").RequireRateLimiting("tenant.write");
         // Kitchen queue (design §10): confirmed / preparing orders with item
         // snapshots only — the service projection carries no payment data and
         // no customer PII beyond what handover needs.
@@ -120,11 +127,18 @@ public static class OrdersEndpointExtensions
             if (request is null) return InvalidPublicOrder();
             return ToHttp(await service.PlacePublicOrderAsync(slug, code, request, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
-        app.MapGet("/s/{slug}/orders/{orderNumber}", async (string slug, string orderNumber, string? phone,
-            HttpContext http, IOrderPublicService service, CancellationToken ct) =>
+        // D-115 (N-20): the status lookup is a POST with the phone in the
+        // BODY — the previous GET took it as a query parameter, and URLs
+        // (with query strings) are written into proxy, server and browser
+        // logs, leaking customer phone numbers. The old GET route is gone
+        // (pre-production, no external consumers). Oracle-free behaviour is
+        // unchanged: the service answers the one identical orders.not_found
+        // for unknown store, unknown number and phone mismatch alike.
+        app.MapPost("/s/{slug}/orders/{orderNumber}/status", async (string slug, string orderNumber,
+            PublicOrderStatusRequest request, HttpContext http, IOrderPublicService service, CancellationToken ct) =>
         {
             NoStore(http);
-            return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber, phone ?? string.Empty, ct));
+            return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber, request.Phone ?? string.Empty, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         return app;
     }

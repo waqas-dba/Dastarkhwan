@@ -3,9 +3,10 @@ namespace CoreKit.PostgresSecurity.Tests.Support;
 /// <summary>
 /// The two-tenant fixture every scenario runs against (RLS plan §7): tenants A and B, each
 /// with a store, a branch, a catalog (product, menu, item, modifier chain, published
-/// snapshot), a subscription with an invoice and line, Tenant-registry rows, and Access
-/// rows in tenant and platform scopes. Inserted as the owner before any scenario runs;
-/// the scenarios themselves connect as <c>dastarkhwan_app</c>.
+/// snapshot), a subscription with an invoice and line, an order with its item /
+/// modifier / history / payment children and its number counter, Tenant-registry
+/// rows, and Access rows in tenant and platform scopes. Inserted as the owner
+/// before any scenario runs; the scenarios themselves connect as <c>dastarkhwan_app</c>.
 /// </summary>
 public static class SeedData
 {
@@ -38,6 +39,12 @@ public static class SeedData
     public static readonly Guid InvoiceA = Guid.Parse("52000000-0000-0000-0000-00000000000a");
     public static readonly Guid InvoiceB = Guid.Parse("52000000-0000-0000-0000-00000000000b");
     public static readonly Guid InvoiceLineA = Guid.Parse("53000000-0000-0000-0000-00000000000a");
+
+    public static readonly Guid OrderA = Guid.Parse("70000000-0000-0000-0000-00000000000a");
+    public static readonly Guid OrderB = Guid.Parse("70000000-0000-0000-0000-00000000000b");
+    public static readonly Guid OrderItemA = Guid.Parse("71000000-0000-0000-0000-00000000000a");
+    public static readonly Guid OrderItemModifierA = Guid.Parse("72000000-0000-0000-0000-00000000000a");
+    public static readonly Guid OrderPaymentA = Guid.Parse("73000000-0000-0000-0000-00000000000a");
 
     public static readonly Guid RoleTenantA = Guid.Parse("60000000-0000-0000-0000-00000000000a");
     public static readonly Guid RolePlatform = Guid.Parse("60000000-0000-0000-0000-0000000000ff");
@@ -113,6 +120,21 @@ public static class SeedData
           ('{InvoiceLineA}','{InvoiceA}','Standard monthly',1,1000,1000);
         INSERT INTO subscription."SUB_Overrides" ("SubscriptionId","FeatureKey","NumericValue","Unlimited","UpdatedAtUtc","UpdatedBy") VALUES
           ('{SubscriptionA}','store.max_branches',3,false,{Now},'{UserA}');
+
+        INSERT INTO orders."ORD_Orders" ("Id","TenantId","StoreId","BranchId","OrderNumber","Channel","OrderType","OrderStatus","PaymentStatus","FulfillmentStatus","CustomerName","CustomerPhone","Subtotal","DeliveryCharge","Total","Currency","AmountPaid","IdempotencyKey","IdempotencyFingerprint","ConcurrencyStamp","CreatedAtUtc","UpdatedAtUtc") VALUES
+          ('{OrderA}','{TenantA}','{StoreA}','{BranchA}','DK-main-20261201-0001','Staff','Takeaway','Confirmed','Paid','AwaitingPickup','Customer A','03001234567',500,0,500,'PKR',500,'seed-order-a','seed-fingerprint-a','{Stamp}',{Now},{Now}),
+          ('{OrderB}','{TenantB}','{StoreB}','{BranchB}','DK-main-20261201-0001','Website','Takeaway','PendingConfirmation','Unpaid','AwaitingPickup','Customer B','03007654321',700,0,700,'PKR',0,'seed-order-b','seed-fingerprint-b','{Stamp}',{Now},{Now});
+        INSERT INTO orders."ORD_OrderItems" ("Id","OrderId","MenuItemId","ProductName","Quantity","UnitPrice","LineTotal") VALUES
+          ('{OrderItemA}','{OrderA}','{MenuItemA}','Burger A',1,500,500);
+        INSERT INTO orders."ORD_OrderItemModifiers" ("Id","OrderItemId","ModifierId","ModifierName","PriceDelta") VALUES
+          ('{OrderItemModifierA}','{OrderItemA}','{ModifierA}','Extra cheese',50);
+        INSERT INTO orders."ORD_OrderStatusHistory" ("Id","OrderId","FromStatus","ToStatus","ActorUserId","ActorKind","CreatedAtUtc") VALUES
+          (gen_random_uuid(),'{OrderA}','PendingConfirmation','Confirmed','{UserA}','Staff',{Now});
+        INSERT INTO orders."ORD_OrderPayments" ("Id","OrderId","Method","Amount","Status","RecordedByUserId","IdempotencyKey","CreatedAtUtc") VALUES
+          ('{OrderPaymentA}','{OrderA}','Cash',500,'Paid','{UserA}','seed-payment-a',{Now});
+        INSERT INTO orders."ORD_OrderCounters" ("TenantId","BranchId","BusinessDate","LastSequence") VALUES
+          ('{TenantA}','{BranchA}',DATE '2026-12-01',1),
+          ('{TenantB}','{BranchB}',DATE '2026-12-01',1);
 
         INSERT INTO access."ACCESS_Roles" ("Id","ScopeType","ScopeId","Name","NormalizedName","CreatedAt","ConcurrencyStamp") VALUES
           ('{RoleTenantA}','tenant','{TenantA}','Manager','MANAGER',{Now},'{Stamp}'),

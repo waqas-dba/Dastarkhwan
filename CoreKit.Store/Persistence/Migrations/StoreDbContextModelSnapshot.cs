@@ -327,6 +327,10 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(16)
                         .HasColumnType("character varying(16)");
 
+                    b.Property<decimal>("TaxRatePercent")
+                        .HasPrecision(5, 2)
+                        .HasColumnType("numeric(5,2)");
+
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
@@ -440,6 +444,14 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.Property<bool>("DeliveryEnabled")
                         .HasColumnType("boolean");
+
+                    b.Property<decimal>("DeliveryFeeAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<decimal?>("DeliveryRadiusKm")
+                        .HasPrecision(8, 2)
+                        .HasColumnType("numeric(8,2)");
 
                     b.Property<bool>("DineInEnabled")
                         .HasColumnType("boolean");

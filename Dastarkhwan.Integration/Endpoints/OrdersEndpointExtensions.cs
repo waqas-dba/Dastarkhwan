@@ -85,8 +85,9 @@ public static class OrdersEndpointExtensions
     /// (60/min/IP; no new policy), and no-store on every response. The handlers
     /// are handed only IOrderPublicService — never IOrderService (its guards
     /// need an authenticated tenant context). Store/branch resolution, channel
-    /// eligibility and pricing all happen inside the service via
-    /// IStorePublicLookup / IStoreAvailability / ICatalogOrderValidator, and
+    /// eligibility and pricing all happen inside the service via its Store
+    /// and Catalog contracts (the public lookup, the availability verdict and
+    /// the order validator), and
     /// every non-servable state (hidden store, unknown branch, ineligible
     /// channel) surfaces as the service's one identical orders.not_found
     /// failure — no existence oracle. The status lookup additionally requires

@@ -574,6 +574,20 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 "The order could not be validated against the published menu.", 400);
         var menuById = menu.Items.ToDictionary(i => i.MenuItemId);
 
+        // -- Duplicate detection (D-126, B-15, detection-lite) ----------------
+        // Soft flag only, NEVER a refusal (PRD §6: "flag for review, not
+        // auto-fraud"): an identical (branch, phone, line-set) order inside
+        // the 10-minute window marks this placement a possible duplicate.
+        // The probe reuses the fingerprint machinery's hashing discipline
+        // over the narrower duplicate inputs; an idempotent replay returned
+        // earlier and never reaches here, so a replay is never flagged.
+        var duplicateHash = DuplicateHash(input, phone);
+        var windowStart = UtcNow.AddMinutes(-10);
+        var isPossibleDuplicate = await _db.Orders.IgnoreQueryFilters().AsNoTracking().AnyAsync(
+            x => x.TenantId == input.TenantId && x.BranchId == input.BranchId
+                && x.CustomerPhone == phone && x.DuplicateLineHash == duplicateHash
+                && x.CreatedAtUtc >= windowStart && x.CreatedAtUtc <= UtcNow, ct);
+
         var now = UtcNow;
         var order = new Order
         {
@@ -617,6 +631,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // payment-methods change never rewrites what this customer
             // stated. Informational only; PaymentStatus above stays Unpaid.
             PaymentIntent = input.PaymentIntent,
+            // Duplicate detection (D-126, B-15): frozen at placement like
+            // every placement fact; the flag rides the NewOrder notification
+            // staged below and the staff detail projection.
+            IsPossibleDuplicate = isPossibleDuplicate,
+            DuplicateLineHash = duplicateHash,
             Currency = validation.Currency ?? "PKR",
             AmountPaid = 0m,
             CreatedByUserId = input.ActorUserId,
@@ -705,6 +724,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
                     .FirstOrDefaultAsync(x => x.TenantId == input.TenantId && x.Id == sessionId, ct);
                 if (session is null || session.Status != TableSessionStatus.Open
+                    // D-126 (B-14): a past-expiry session is not open, even
+                    // if no touch has lazily cancelled it yet.
+                    || (session.ExpiresAtUtc is { } expires && expires <= UtcNow)
                     || session.BranchId != input.BranchId
                     || (input.TableId is { } tableId && session.TableId != tableId))
                 {
@@ -818,6 +840,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // they will pay is a key reuse, not a replay.
             input.PaymentIntent,
             string.Join(";", lines));
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    /// <summary>The duplicate-detection hash (D-126, B-15): a SHA-256 hex
+    /// digest of the duplicate canonical string — branch, normalized phone
+    /// and the order-insensitive line set (item/variant/modifiers/quantity,
+    /// the Fingerprint line encoding) — deliberately NARROWER than the
+    /// idempotency fingerprint: a re-order with a different name, notes or
+    /// channel is still the same duplicate suspect, while a changed line
+    /// set is not.</summary>
+    private static string DuplicateHash(CreationInput input, string normalizedPhone)
+    {
+        var lines = input.Lines
+            .Select(l => $"{l.MenuItemId}:{l.VariantId}:{(l.ModifierIds is null ? "" : string.Join(",", l.ModifierIds.OrderBy(m => m)))}:{l.Quantity}")
+            .OrderBy(s => s, StringComparer.Ordinal);
+        var canonical = string.Join("|", input.BranchId, normalizedPhone, string.Join(";", lines));
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
@@ -1454,7 +1492,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         o.AssignedRiderUserId, o.AssignedRiderAtUtc, o.AssignedRiderByUserId,
         o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm,
         o.TableSessionId, o.TableId,
-        o.PaymentIntent, CustomerWhatsAppUrl(o));
+        o.PaymentIntent, CustomerWhatsAppUrl(o), o.IsPossibleDuplicate);
 
     /// <summary>The staff one-tap WhatsApp contact for an order's customer
     /// (D-125, B-11): the D-044 manual-share pattern applied to orders — a

@@ -112,7 +112,10 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     // payment-methods operation, and Orders validates a placement's stated
     // payment intent against them at placement time.
     bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
-    bool ManualTransferEnabled = true);
+    bool ManualTransferEnabled = true,
+    // D-126 (B-14): the branch's dine-in table-session lifetime in hours,
+    // appended — written by the dedicated session-settings operation.
+    int TableSessionLifetimeHours = 12);
 
 /// <summary>
 /// Creates a branch under the tenant's one store. Code is optional: when omitted it
@@ -192,6 +195,14 @@ public sealed record UpdateBranchDeliverySettingsRequest(decimal DeliveryFeeAmou
 /// </summary>
 public sealed record UpdateBranchPaymentMethodsRequest(bool CashAtCounterEnabled,
     bool CashOnDeliveryEnabled, bool ManualTransferEnabled);
+/// One branch's dine-in table-session settings (D-126, B-14): the session
+/// lifetime in hours, carried by its OWN dedicated operation (STR-SEC-008)
+/// like the delivery settings. Orders read the value through
+/// <see cref="IBranchOrderingSettingsReader"/> when a session is opened and
+/// snapshot the resulting expiry onto the session, so changing it never
+/// moves a session already open. Range 1–720 hours; the default is 12.
+/// </summary>
+public sealed record UpdateBranchSessionSettingsRequest(int TableSessionLifetimeHours);
 
 /// <summary>
 /// One ordering channel a branch can be configured for (ST-07). The four values are
@@ -374,7 +385,11 @@ public sealed record UpdateBranchSectionRequest(string Name, int DisplayOrder);
 /// </summary>
 public sealed record BranchTableDto(Guid Id, Guid BranchId, Guid? SectionId, string? SectionName,
     string Name, int? Capacity, string? Notes, bool IsActive, bool HasActiveQr,
-    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    // D-126 (B-15): failed QR validation attempts recorded against this
+    // table's issued tokens (summed over its QR rows), appended — staff can
+    // see a table code being probed without any public-surface change.
+    int FailedQrAttemptCount = 0);
 
 /// <summary>Creates a table under a branch. SectionId, when supplied, must name a
 /// section OF THE SAME BRANCH — a foreign section answers exactly like a missing
@@ -705,6 +720,12 @@ public interface IStoreService
     // frozen; a no-change request succeeds without a save or an audit row.
 
     Task<StoreResult<StoreBranchDto>> UpdateBranchPaymentMethodsAsync(Guid branchId, UpdateBranchPaymentMethodsRequest request, CancellationToken ct = default);
+    // Branch session settings (D-126, B-14): the dedicated operation for the
+    // branch's dine-in table-session lifetime. Fresh store.manage guard; a
+    // Closed branch is frozen; a no-change request succeeds without a save
+    // or an audit row.
+
+    Task<StoreResult<StoreBranchDto>> UpdateBranchSessionSettingsAsync(Guid branchId, UpdateBranchSessionSettingsRequest request, CancellationToken ct = default);
 
     // Branch channels (ST-07, STR-FR-017): the dedicated capability operation.
     // Every enable (false → true) requires the channel's entitlement through the
@@ -789,7 +810,10 @@ public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFe
     // validation costs no extra cross-module call. Defaults keep every
     // pre-B-07 composition answering "all methods accepted".
     bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
-    bool ManualTransferEnabled = true);
+    bool ManualTransferEnabled = true,
+    // D-126 (B-14): the branch's table-session lifetime in hours, appended —
+    // Orders snapshots ExpiresAtUtc from it at session open.
+    int TableSessionLifetimeHours = 12);
 
 /// <summary>
 /// Server-side ordering-settings resolution for other modules (D-118), on

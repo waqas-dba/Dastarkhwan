@@ -239,7 +239,10 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     // and current status, composed from the customer's phone ON the order
     // (the D-044 manual-share pattern: staff press send personally, nothing
     // is sent automatically). Null when the order carries no usable phone.
-    string? CustomerWhatsAppUrl = null);
+    string? CustomerWhatsAppUrl = null,
+    // D-126 (B-15): the soft duplicate flag, appended — staff detail shows
+    // a possible duplicate without opening anything else.
+    bool IsPossibleDuplicate = false);
 
 /// <summary>The list projection: header fields only — items are never loaded for a list.</summary>
 public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
@@ -392,7 +395,10 @@ public enum OrderNotificationKind { NewOrder = 0, OrderCancelled = 1 }
 /// (PRD §17). IsRead follows ReadAtUtc.</summary>
 public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, Guid OrderId, string OrderNumber,
     Guid BranchId, OrderChannel Channel, OrderType OrderType, decimal Total, string Currency,
-    DateTime CreatedAtUtc, bool IsRead, DateTime? ReadAtUtc);
+    DateTime CreatedAtUtc, bool IsRead, DateTime? ReadAtUtc,
+    // D-126 (B-15): the soft duplicate flag rides the NewOrder notification,
+    // appended.
+    bool IsPossibleDuplicate = false);
 
 // ---------------------------------------------------------------------------
 // Delivery completion (D-120, F4 — PRD §2.6)
@@ -475,7 +481,47 @@ public sealed record CancelTableSessionRequest(string Reason, Guid? ExpectedConc
 /// closure.</summary>
 public sealed record TableSessionDto(Guid Id, Guid BranchId, Guid TableId, TableSessionStatus Status,
     Guid? WaiterUserId, Guid? OpenedByUserId, string? CustomerName, string? CustomerPhone,
-    DateTime OpenedAtUtc, DateTime? BillRequestedAtUtc, DateTime? ClosedAtUtc, Guid ConcurrencyStamp);
+    DateTime OpenedAtUtc, DateTime? BillRequestedAtUtc, DateTime? ClosedAtUtc, Guid ConcurrencyStamp,
+    // D-126 (B-14/B-13): the snapshotted expiry and the waiter-assignment
+    // audit (who + when), appended.
+    DateTime? ExpiresAtUtc = null, DateTime? WaiterAssignedAtUtc = null,
+    Guid? WaiterAssignedByUserId = null);
+
+/// <summary>
+/// Reassigns the waiter of a table session (D-126, B-13 — PRD §5's
+/// assign/**reassign** leg, the session counterpart of
+/// <see cref="AssignOrderRiderRequest"/>). A null <see cref="WaiterUserId"/>
+/// unassigns. The waiter must be a member of the session's tenant — the
+/// same open-time validation, answering orders.waiter_not_member.
+/// Reassignment is allowed only while the session is Open or BillRequested.
+/// </summary>
+public sealed record AssignSessionWaiterRequest(Guid? WaiterUserId);
+
+/// <summary>The public session-bill lookup body (D-126, B-12): the table QR
+/// token, in a POST body exactly like the dine-in placement — never in a
+/// URL. The token is the only credential: it authorizes adding items, so
+/// it authorizes reading the bill those items compose.</summary>
+public sealed record PublicTableBillRequest(string Token);
+
+/// <summary>One order's line on the PUBLIC session bill (D-126, B-12): the
+/// order number and its frozen money snapshots — deliberately NO order id
+/// or any other internal Guid (the PublicOrderReceiptDto discipline).</summary>
+public sealed record PublicTableSessionBillOrderDto(string OrderNumber, OrderStatus Status,
+    PaymentStatus PaymentStatus, decimal Subtotal, decimal DiscountAmount, decimal TaxAmount,
+    decimal Total, decimal AmountPaid, decimal AmountRefunded);
+
+/// <summary>
+/// The public (customer) running bill for a table's currently-live session
+/// (D-126, B-12): the id-free projection of TableSessionBillDto — same
+/// sums over the same frozen snapshots, so the customer's bill always
+/// matches the staff bill totals. No session id, no table/branch ids, no
+/// customer phone. Read-only: this plane never changes session state
+/// (expiry evaluation aside, which only closes a dead session).
+/// </summary>
+public sealed record PublicTableSessionBillDto(TableSessionStatus Status,
+    IReadOnlyList<PublicTableSessionBillOrderDto> Orders,
+    decimal Subtotal, decimal DiscountAmount, decimal TaxAmount, decimal DeliveryCharge,
+    decimal Total, decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount);
 
 /// <summary>One order's line on the running bill (D-121, F5): the order's
 /// frozen F1 money snapshots — the bill sums snapshots, it never
@@ -712,6 +758,13 @@ public interface ITableSessionService
     /// only with no orders, or all orders Cancelled/Rejected, else
     /// orders.session_not_settled (409).</summary>
     Task<OrdersResult<TableSessionDto>> CancelTableSessionAsync(Guid sessionId, CancelTableSessionRequest request, CancellationToken ct = default);
+
+    /// <summary>Assigns, reassigns or (null) unassigns the session's waiter
+    /// (orders.update, fresh; D-126/B-13): allowed only while the session
+    /// is Open or BillRequested, else orders.invalid_transition (409); a
+    /// waiter who is not a tenant member answers orders.waiter_not_member
+    /// (400) — the open-time validation and failure shape, reused.</summary>
+    Task<OrdersResult<TableSessionDto>> AssignSessionWaiterAsync(Guid sessionId, AssignSessionWaiterRequest request, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -760,6 +813,15 @@ public interface IOrderPublicService
     /// signal).</summary>
     Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicDineInOrderAsync(
         PublicDineInOrderRequest request, CancellationToken ct = default);
+
+    /// <summary>The public running bill for a table's live session
+    /// (D-126, B-12): the QR token resolves through Store's
+    /// ITableContextResolver and the bill composes the session's frozen
+    /// snapshots. EVERY failure — bad token, unknown table, no live
+    /// session, a Closed/Cancelled/expired session — is the one identical
+    /// orders.not_found, exactly like placement on this plane.</summary>
+    Task<OrdersResult<PublicTableSessionBillDto>> GetPublicTableSessionBillAsync(
+        PublicTableBillRequest request, CancellationToken ct = default);
 }
 
 // ---------------------------------------------------------------------------

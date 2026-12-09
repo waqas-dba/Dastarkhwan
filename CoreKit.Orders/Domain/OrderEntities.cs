@@ -101,6 +101,16 @@ public sealed class Order
     /// never moves PaymentStatus; collection is still recorded staff-side
     /// through the payment path.</summary>
     public OrderPaymentIntent? PaymentIntent { get; set; }
+    /// <summary>Soft duplicate flag (D-126, B-15, detection-lite): true when
+    /// an identical (branch, phone, line-set) order was placed inside the
+    /// 10-minute window before this one. FLAG ONLY — placement is never
+    /// refused for it (PRD §6: flag for review, not auto-fraud).</summary>
+    public bool IsPossibleDuplicate { get; set; }
+    /// <summary>The SHA-256 hex digest of the duplicate-detection canonical
+    /// string (branch + normalized phone + sorted line set) — the same
+    /// hashing discipline as IdempotencyFingerprint, over the narrower
+    /// duplicate inputs. Null on orders placed before the field existed.</summary>
+    public string? DuplicateLineHash { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

@@ -175,6 +175,15 @@ public sealed partial class StoreService
             .Select(x => x.TableId)
             .ToListAsync(ct);
         var liveSet = liveQrTableIds.ToHashSet();
+        // D-126 (B-15): failed QR attempts per table, summed over the
+        // table's QR rows (current and rotated/revoked alike — probing a
+        // dead code is exactly what staff need to see), in ONE grouped
+        // query for the whole list.
+        var failedByTable = await _db.BranchTableQrs
+            .Where(x => x.BranchId == branch.Id && x.FailedAttemptCount > 0)
+            .GroupBy(x => x.TableId)
+            .Select(g => new { TableId = g.Key, Count = g.Sum(x => x.FailedAttemptCount) })
+            .ToDictionaryAsync(x => x.TableId, x => x.Count, ct);
         // Unsectioned tables lead (they are the default floor), then sections in
         // display order, tables by name inside each group — a stable, explainable
         // order for the owner's phone screen.
@@ -183,7 +192,8 @@ public sealed partial class StoreService
             .ThenBy(x => x.Section?.DisplayOrder ?? 0)
             .ThenBy(x => x.Name).ThenBy(x => x.Id);
         return StoreResult<IReadOnlyList<BranchTableDto>>.Success(
-            ordered.Select(x => ToTableDto(x, liveSet.Contains(x.Id))).ToArray());
+            ordered.Select(x => ToTableDto(x, liveSet.Contains(x.Id),
+                failedByTable.TryGetValue(x.Id, out var failed) ? failed : 0)).ToArray());
     }
 
     public async Task<StoreResult<BranchTableDto>> CreateTableAsync(
@@ -694,9 +704,9 @@ public sealed partial class StoreService
     private static BranchSectionDto ToSectionDto(BranchSection row) => new(
         row.Id, row.BranchId, row.Name, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
 
-    private static BranchTableDto ToTableDto(BranchTable row, bool hasActiveQr) => new(
+    private static BranchTableDto ToTableDto(BranchTable row, bool hasActiveQr, int failedQrAttemptCount = 0) => new(
         row.Id, row.BranchId, row.SectionId, row.Section?.Name, row.Name, row.Capacity, row.Notes,
-        row.IsActive, hasActiveQr, row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.IsActive, hasActiveQr, row.CreatedAtUtc, row.UpdatedAtUtc, failedQrAttemptCount);
 
     private static BranchTableQrDto ToQrDto(BranchTableQr row) => new(
         row.Id, row.TableId, row.Status, row.CreatedAtUtc, row.RevokedAtUtc, row.RevocationReason);

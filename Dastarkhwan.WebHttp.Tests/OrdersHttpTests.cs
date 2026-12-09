@@ -280,6 +280,40 @@ public sealed class OrdersHttpTests
             NormalizeTraceId(await malformedResponse.Content.ReadAsStringAsync()));
     }
 
+    [Fact]
+    public async Task The_public_bill_and_assign_waiter_routes_are_mapped()
+    {
+        // D-126 (B-12/B-13): POST /qr/table/bill is anonymous and collapses
+        // a bad token and a malformed body to the ONE identical
+        // orders.not_found; POST /orders/table-sessions/{id}/assign-waiter
+        // is an authenticated orders.update route reaching the service.
+        using var billRequest = new HttpRequestMessage(HttpMethod.Post, "/qr/table/bill");
+        billRequest.Content = JsonContent.Create(new { token = "no-such-token" });
+        using var billResponse = await Client.SendAsync(billRequest);
+        Assert.Equal(HttpStatusCode.NotFound, billResponse.StatusCode);
+        var billBody = await billResponse.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(billBody))
+            Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+
+        using var malformedRequest = new HttpRequestMessage(HttpMethod.Post, "/qr/table/bill");
+        malformedRequest.Content = new StringContent("{not json", Encoding.UTF8, "application/json");
+        using var malformedResponse = await Client.SendAsync(malformedRequest);
+        Assert.Equal(HttpStatusCode.NotFound, malformedResponse.StatusCode);
+        Assert.Equal(NormalizeTraceId(billBody),
+            NormalizeTraceId(await malformedResponse.Content.ReadAsStringAsync()));
+
+        var sessionId = Guid.NewGuid();
+        var (status, _) = await _fx.SendAsync(HttpMethod.Post,
+            $"/orders/table-sessions/{sessionId}/assign-waiter", null, new { waiterUserId = (Guid?)null });
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        (status, var body) = await _fx.SendAsync(HttpMethod.Post,
+            $"/orders/table-sessions/{sessionId}/assign-waiter", _fx.TenantAToken,
+            new { waiterUserId = (Guid?)null });
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        using var assignDoc = JsonDocument.Parse(body);
+        Assert.Equal("orders.not_found", assignDoc.RootElement.GetProperty("errorCode").GetString());
+    }
+
     private async Task<HttpResponseMessage> PostQrDineIn(string token, string idempotencyKey)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "/qr/table/orders");

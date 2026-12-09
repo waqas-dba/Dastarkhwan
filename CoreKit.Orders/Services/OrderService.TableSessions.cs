@@ -43,7 +43,76 @@ public sealed partial class OrderService
     private static TableSessionDto ToSessionDto(TableSession s) => new(
         s.Id, s.BranchId, s.TableId, s.Status, s.WaiterUserId, s.OpenedByUserId,
         s.CustomerName, s.CustomerPhone, s.OpenedAtUtc, s.BillRequestedAtUtc,
-        s.ClosedAtUtc, s.ConcurrencyStamp);
+        s.ClosedAtUtc, s.ConcurrencyStamp,
+        s.ExpiresAtUtc, s.WaiterAssignedAtUtc, s.WaiterAssignedByUserId);
+
+    // -----------------------------------------------------------------------
+    // Lazy expiry (D-126, B-14)
+    // -----------------------------------------------------------------------
+
+    /// <summary>The system cancel reason stamped on an auto-expired session.</summary>
+    private const string SessionExpiredReason = "Session expired.";
+
+    private bool IsPastExpiry(TableSession s)
+        => s.Status is TableSessionStatus.Open or TableSessionStatus.BillRequested
+            && s.ExpiresAtUtc is { } expires && expires <= UtcNow;
+
+    /// <summary>
+    /// Lazy expiry evaluation (D-126, B-14): there is NO background worker.
+    /// A live session whose snapshotted ExpiresAtUtc has passed is
+    /// auto-cancelled with the system reason the first time anything
+    /// touches it, and the (possibly reloaded, tracked) session is
+    /// returned so the caller continues against the expired state — the
+    /// table is freed (the partial unique live index no longer sees the
+    /// row), while the session's orders are untouched: unsettled orders on
+    /// an expired session remain payable and visible on the staff plane.
+    /// </summary>
+    private async Task<TableSession> ExpireSessionIfPastAsync(TableSession session, CancellationToken ct)
+    {
+        if (!IsPastExpiry(session)) return session;
+        var tracked = await _db.TableSessions.IgnoreQueryFilters()
+            .FirstOrDefaultAsync(x => x.TenantId == session.TenantId && x.Id == session.Id, ct);
+        if (tracked is null || !IsPastExpiry(tracked)) return tracked ?? session;
+        tracked.Status = TableSessionStatus.Cancelled;
+        tracked.CancelReason = SessionExpiredReason;
+        tracked.UpdatedAtUtc = UtcNow;
+        tracked.ConcurrencyStamp = Guid.NewGuid();
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Another touch expired or moved it first; the caller's status
+            // checks re-read through this same helper's return, so reload.
+            _db.ChangeTracker.Clear();
+            return await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
+                .FirstOrDefaultAsync(x => x.TenantId == session.TenantId && x.Id == session.Id, ct) ?? tracked;
+        }
+        return tracked;
+    }
+
+    /// <summary>Expires every past-expiry live session of the ambient
+    /// tenant (the list/open touches): each is auto-cancelled with the
+    /// system reason in one save.</summary>
+    private async Task ExpireLiveSessionsAsync(CancellationToken ct, Guid? tableId = null)
+    {
+        var now = UtcNow;
+        var q = _db.TableSessions.Where(x =>
+            (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested)
+            && x.ExpiresAtUtc != null && x.ExpiresAtUtc <= now);
+        if (tableId is { } tid) q = q.Where(x => x.TableId == tid);
+        var stale = await q.ToListAsync(ct);
+        if (stale.Count == 0) return;
+        foreach (var s in stale)
+        {
+            s.Status = TableSessionStatus.Cancelled;
+            s.CancelReason = SessionExpiredReason;
+            s.UpdatedAtUtc = now;
+            s.ConcurrencyStamp = Guid.NewGuid();
+        }
+        await _db.SaveChangesAsync(ct);
+    }
 
     // -----------------------------------------------------------------------
     // Open (staff only — the waiter-activation control)
@@ -102,6 +171,10 @@ public sealed partial class OrderService
         if (eligibility is null || !eligibility.IsEligible)
             return Fail<TableSessionDto>("orders.channel_not_eligible",
                 "This branch cannot accept orders for this channel right now.", 409);
+        // Lazy expiry (D-126, B-14): a forgotten session past its expiry
+        // must not block its table forever — opening a new session is a
+        // touch, so stale live sessions for this table expire first.
+        await ExpireLiveSessionsAsync(ct, request.TableId);
         // One live session per table: the friendly pre-check; the partial
         // unique index on (TenantId, TableId) over live statuses is the
         // race backstop (its violation re-read below mirrors placement).
@@ -111,6 +184,14 @@ public sealed partial class OrderService
         if (live)
             return Fail<TableSessionDto>("orders.session_already_open",
                 "This table already has an open session.", 409);
+
+        // The session lifetime (D-126, B-14): the branch's configured value
+        // through Store's ordering-settings port (the Store settings
+        // pattern), snapshotted as an absolute expiry at open — a later
+        // settings change never moves a live session. A missing settings
+        // read falls back to the recorded 12-hour default.
+        var settings = await _orderingSettings.GetBranchOrderingSettingsAsync(tenantId, branch.BranchId, ct);
+        var lifetimeHours = settings?.TableSessionLifetimeHours is { } hours and >= 1 and <= 720 ? hours : 12;
 
         var now = UtcNow;
         var session = new TableSession
@@ -122,6 +203,9 @@ public sealed partial class OrderService
             TableId = request.TableId,
             Status = TableSessionStatus.Open,
             WaiterUserId = request.WaiterUserId,
+            WaiterAssignedAtUtc = request.WaiterUserId is null ? null : now,
+            WaiterAssignedByUserId = request.WaiterUserId is null ? null : ActorId,
+            ExpiresAtUtc = now.AddHours(lifetimeHours),
             OpenedByUserId = ActorId,
             CustomerName = string.IsNullOrWhiteSpace(request.CustomerName) ? null : request.CustomerName.Trim(),
             CustomerPhone = phone,
@@ -153,6 +237,7 @@ public sealed partial class OrderService
     {
         if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null)
             return new OrdersPage<TableSessionDto>(Array.Empty<TableSessionDto>(), 1, 0, 0);
+        await ExpireLiveSessionsAsync(ct);
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
         var q = _db.TableSessions.AsNoTracking().Where(x => x.BranchId == branchId);
@@ -171,6 +256,7 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: false, ct);
         if (session is null)
             return Fail<TableSessionDetailDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        session = await ExpireSessionIfPastAsync(session, ct);
         return OrdersResult<TableSessionDetailDto>.Success(
             new TableSessionDetailDto(ToSessionDto(session), await BuildBillAsync(session, ct)));
     }
@@ -212,6 +298,7 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: false, ct);
         if (session is null)
             return Fail<OrderDetailDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        session = await ExpireSessionIfPastAsync(session, ct);
         if (await GuardTenantActiveAsync<OrderDetailDto>(session.TenantId, ct) is { } suspended)
             return suspended;
         // Open only: BillRequested has asked for the bill, Closed/Cancelled
@@ -265,6 +352,12 @@ public sealed partial class OrderService
                 && x.Status == TableSessionStatus.Open, ct);
         if (session is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // Lazy expiry (D-126, B-14): a past-expiry session is not open —
+        // this touch auto-cancels it and the placement collapses to the
+        // identical not-found, like every dead session on this plane.
+        session = await ExpireSessionIfPastAsync(session, ct);
+        if (session.Status != TableSessionStatus.Open)
+            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
 
         var created = await CreateOrderAsync(new CreationInput(
             context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
@@ -290,6 +383,91 @@ public sealed partial class OrderService
     }
 
     // -----------------------------------------------------------------------
+    // The public running bill (D-126, B-12)
+    // -----------------------------------------------------------------------
+
+    public async Task<OrdersResult<PublicTableSessionBillDto>> GetPublicTableSessionBillAsync(
+        PublicTableBillRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        // The same oracle-free discipline as placement on this plane: the
+        // resolver answers null for EVERY token failure, and a table with
+        // no live session — or a closed/cancelled/expired one — is
+        // indistinguishable from all of them: one identical orders.not_found.
+        var context = await _tableContexts.ResolveTableContextAsync(request.Token, ct);
+        if (context is null)
+            return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == context.TenantId && x.TableId == context.TableId
+                && (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested))
+            .OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+        if (session is null)
+            return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // Lazy expiry (D-126, B-14): this read is a touch — a past-expiry
+        // session auto-cancels and the bill collapses to the same not-found.
+        session = await ExpireSessionIfPastAsync(session, ct);
+        if (session.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
+            return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // The bill composes through the SAME BuildBillAsync the staff read
+        // uses — same frozen snapshots, same live/dead split — so the
+        // customer's totals always match the staff bill; only the
+        // projection differs (id-free, the PublicOrderReceiptDto discipline).
+        var bill = await BuildBillAsync(session, ct);
+        return OrdersResult<PublicTableSessionBillDto>.Success(new PublicTableSessionBillDto(
+            bill.Status,
+            bill.Orders.Select(o => new PublicTableSessionBillOrderDto(o.OrderNumber, o.Status,
+                o.PaymentStatus, o.Subtotal, o.DiscountAmount, o.TaxAmount, o.Total,
+                o.AmountPaid, o.AmountRefunded)).ToArray(),
+            bill.Subtotal, bill.DiscountAmount, bill.TaxAmount, bill.DeliveryCharge,
+            bill.Total, bill.AmountPaid, bill.AmountRefunded, bill.OutstandingAmount));
+    }
+
+    // -----------------------------------------------------------------------
+    // Waiter reassignment (D-126, B-13)
+    // -----------------------------------------------------------------------
+
+    public async Task<OrdersResult<TableSessionDto>> AssignSessionWaiterAsync(
+        Guid sessionId, AssignSessionWaiterRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (await GuardAsync<TableSessionDto>(OrdersPermissionNames.Update, fresh: true, ct) is { } guard)
+            return guard;
+        var session = await LoadSessionAsync(sessionId, tracking: true, ct);
+        if (session is null)
+            return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
+        session = await ExpireSessionIfPastAsync(session, ct);
+        // Reassignment is a live-service operation (PRD §5): only while the
+        // sitting is still being served — Open or BillRequested. A closed,
+        // cancelled or just-expired session's waiter is history.
+        if (session.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
+            return Fail<TableSessionDto>("orders.invalid_transition",
+                "A waiter can only be assigned while the session is open or bill-requested.", 409);
+        // The open-time membership validation, reused verbatim (the F4
+        // membership port, orders.waiter_not_member — a waiter is not a
+        // rider, so the rider code is deliberately NOT reused).
+        if (request.WaiterUserId is { } waiterId)
+        {
+            bool isMember;
+            try { isMember = await _membership.IsTenantMemberAsync(session.TenantId, waiterId, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { isMember = false; }
+            if (!isMember)
+                return Fail<TableSessionDto>("orders.waiter_not_member",
+                    "The assigned waiter is not a member of this tenant's staff.", 400);
+        }
+        // Audit via the session's own pattern (the rider-assignment
+        // precedent): who was assigned, when, and by whom, on the row.
+        // A null WaiterUserId unassigns — all three clear together.
+        session.WaiterUserId = request.WaiterUserId;
+        session.WaiterAssignedAtUtc = request.WaiterUserId is null ? null : UtcNow;
+        session.WaiterAssignedByUserId = request.WaiterUserId is null ? null : ActorId;
+        session.UpdatedAtUtc = UtcNow;
+        session.ConcurrencyStamp = Guid.NewGuid();
+        return await SaveSessionAsync(session, ct);
+    }
+
+    // -----------------------------------------------------------------------
     // Request-bill / close / cancel
     // -----------------------------------------------------------------------
 
@@ -302,6 +480,7 @@ public sealed partial class OrderService
         if (session is null)
             return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
+        session = await ExpireSessionIfPastAsync(session, ct);
         if (session.Status != TableSessionStatus.Open)
             return Fail<TableSessionDto>("orders.invalid_transition",
                 "Only an open session can move to bill-requested.", 409);
@@ -322,6 +501,7 @@ public sealed partial class OrderService
         if (session is null)
             return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
+        session = await ExpireSessionIfPastAsync(session, ct);
         if (request.ExpectedConcurrencyStamp is { } expected && expected != session.ConcurrencyStamp)
             return Fail<TableSessionDto>("orders.concurrency_conflict",
                 "The session was changed by someone else; reload and retry.", 409);
@@ -357,6 +537,7 @@ public sealed partial class OrderService
         if (session is null)
             return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
+        session = await ExpireSessionIfPastAsync(session, ct);
         if (request.ExpectedConcurrencyStamp is { } expected && expected != session.ConcurrencyStamp)
             return Fail<TableSessionDto>("orders.concurrency_conflict",
                 "The session was changed by someone else; reload and retry.", 409);

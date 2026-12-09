@@ -26,6 +26,11 @@ public sealed class OrderNotification
     public OrderType OrderType { get; set; }
     public decimal Total { get; set; }
     public string Currency { get; set; } = "PKR";
+    /// <summary>The placed order's soft-duplicate flag (D-126, B-15),
+    /// snapshotted at staging like every fact here: a NewOrder notification
+    /// for a possible duplicate carries the flag so staff see it in the
+    /// inbox without opening the order.</summary>
+    public bool IsPossibleDuplicate { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public DateTime? ReadAtUtc { get; set; }
 }

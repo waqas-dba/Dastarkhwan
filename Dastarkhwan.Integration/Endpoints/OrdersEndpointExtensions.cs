@@ -76,6 +76,13 @@ public static class OrdersEndpointExtensions
         group.MapPost("/table-sessions/{sessionId:guid}/request-bill", async (Guid sessionId, ITableSessionService service, CancellationToken ct) =>
             ToHttp(await service.RequestSessionBillAsync(sessionId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        // Waiter reassignment (D-126, B-13): assign / reassign / unassign
+        // the session's waiter under orders.update (the service re-checks
+        // fresh in-layer and validates tenant membership through the
+        // membership port — the rider-assignment route's shape precedent).
+        group.MapPost("/table-sessions/{sessionId:guid}/assign-waiter", async (Guid sessionId, AssignSessionWaiterRequest request, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.AssignSessionWaiterAsync(sessionId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         group.MapPost("/table-sessions/{sessionId:guid}/close", async (Guid sessionId, CloseTableSessionRequest request, ITableSessionService service, CancellationToken ct) =>
             ToHttp(await service.CloseTableSessionAsync(sessionId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
@@ -334,6 +341,38 @@ public static class OrdersEndpointExtensions
             }
             if (request is null) return NotFoundDineIn();
             return ToHttp(await service.PlacePublicDineInOrderAsync(request, ct));
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        // D-126 (B-12): the customer running bill — POST /qr/table/bill.
+        // Same plane, same discipline as the dine-in add above: the token
+        // travels in the BODY, read BY HAND under the 4 KB status-lookup
+        // cap (a token envelope is tens of bytes), a malformed/oversized
+        // body IS the one identical orders.not_found, and the /qr prefix
+        // lands it in the stricter 20/min/IP partition. Read-only: the
+        // service never changes session state from this plane beyond lazy
+        // expiry of a dead session.
+        app.MapPost("/qr/table/bill", async (HttpContext http, IOrderPublicService service, CancellationToken ct) =>
+        {
+            NoStore(http);
+            if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundDineIn();
+            PublicTableBillRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicStatusRequestBytes) return NotFoundDineIn();
+                }
+                request = JsonSerializer.Deserialize<PublicTableBillRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return NotFoundDineIn();
+            }
+            if (request is null) return NotFoundDineIn();
+            return ToHttp(await service.GetPublicTableSessionBillAsync(request, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         return app;
     }

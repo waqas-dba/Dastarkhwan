@@ -216,6 +216,12 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<Guid?>("CreatedBy")
                         .HasColumnType("uuid");
 
+                    b.Property<int>("FailedAttemptCount")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("LastFailedAttemptAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("RevocationReason")
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
@@ -520,6 +526,9 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<string>("Street")
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");
+
+                    b.Property<int>("TableSessionLifetimeHours")
+                        .HasColumnType("integer");
 
                     b.Property<bool>("TakeawayEnabled")
                         .HasColumnType("boolean");

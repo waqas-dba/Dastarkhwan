@@ -213,6 +213,8 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
     public decimal? DeliveryRadiusKm { get; set; }
     public decimal? Latitude { get; set; }
     public decimal? Longitude { get; set; }
+    /// <summary>The branch's table-session lifetime in hours (D-126, B-14).</summary>
+    public int TableSessionLifetimeHours { get; set; } = 12;
     public bool ReturnNull { get; set; }
 
     /// <summary>The branch's payment-method toggles (D-125, B-07): all ON by
@@ -232,7 +234,7 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
             ? null
             : new BranchOrderingSettingsDto(branchId, DeliveryFeeAmount, TaxRatePercent,
                 DeliveryRadiusKm, Latitude, Longitude,
-                CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled));
+                CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled, TableSessionLifetimeHours));
     }
 }
 

@@ -479,7 +479,7 @@ public sealed partial class StoreService
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled, row.DeliveryEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
         row.DeliveryFeeAmount, row.DeliveryRadiusKm,
-        row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.ManualTransferEnabled);
+        row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.ManualTransferEnabled, row.TableSessionLifetimeHours);
 
     private static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
     {

@@ -70,7 +70,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
             .Select(x => new { x.StoreId, x.DeliveryFeeAmount, x.DeliveryRadiusKm, x.Latitude, x.Longitude,
-                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled })
+                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled, x.TableSessionLifetimeHours })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
         var taxRate = await _db.Stores.AsPlatformAdmin().AsNoTracking()
@@ -80,7 +80,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         if (taxRate is null) return null;
         return new BranchOrderingSettingsDto(branchId, branch.DeliveryFeeAmount,
             taxRate.Value, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude,
-            branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled, branch.ManualTransferEnabled);
+            branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled, branch.ManualTransferEnabled,
+            branch.TableSessionLifetimeHours);
     }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
@@ -225,6 +226,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             where qr.TokenHash == tokenHash
             select new
             {
+                QrId = qr.Id,
                 QrStatus = qr.Status,
                 QrBranchId = qr.BranchId,
                 TableId = table.Id,
@@ -246,29 +248,41 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             }).FirstOrDefaultAsync(ct);
 
         if (chain is null) return null;
+        // D-126 (B-15, detection-lite): every failure from here on is a
+        // failed attempt against a token that EXISTS (its hash matched this
+        // row), so it is counted on that row before answering the same null
+        // — the count is staff-visible on the table read and changes nothing
+        // about the answer (failures still collapse; no new oracle).
+        // Malformed and unknown tokens never reach here and are counted
+        // nowhere: attributing them would need attacker-steered rows.
+        async Task<TableContextDto?> Fail()
+        {
+            await RecordFailedQrAttemptAsync(chain.QrId, ct);
+            return null;
+        }
         // The denormalized BranchId stamped on the QR row at issue must agree
         // with the table's actual branch: a disagreement means the row was
         // forged or corrupted, and a forged row fails closed like any other
         // rejection (STR-SEC-003's verified chain).
-        if (chain.QrStatus != BranchTableQrStatus.Active) return null;
-        if (chain.QrBranchId != chain.TableBranchId) return null;
-        if (!chain.TableIsActive) return null;
-        if (chain.BranchStatus != StoreBranchStatus.Active) return null;
-        if (!chain.BranchDineInEnabled) return null;
-        if (chain.StoreStatus != StoreStatus.Active) return null;
+        if (chain.QrStatus != BranchTableQrStatus.Active) return await Fail();
+        if (chain.QrBranchId != chain.TableBranchId) return await Fail();
+        if (!chain.TableIsActive) return await Fail();
+        if (chain.BranchStatus != StoreBranchStatus.Active) return await Fail();
+        if (!chain.BranchDineInEnabled) return await Fail();
+        if (chain.StoreStatus != StoreStatus.Active) return await Fail();
 
         // Tenant status (T-3) on the resolver posture (D-050): unwired checker,
         // throwing checker and non-Active tenant all fail closed.
-        if (_tenantStatus is null) return null;
+        if (_tenantStatus is null) return await Fail();
         bool tenantActive;
         try { tenantActive = await _tenantStatus.IsActiveAsync(chain.BranchTenantId, ct); }
-        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
-        if (!tenantActive) return null;
+        catch (Exception) when (!ct.IsCancellationRequested) { return await Fail(); }
+        if (!tenantActive) return await Fail();
 
         // Entitlement LAST (STR-NFR-002): the gate is the sole reader call site
         // and fails closed on every non-grant shape, an unwired gate included.
-        if (_entitlements is null) return null;
-        if (!await _entitlements.HasFeatureAsync(chain.BranchTenantId, StoreFeatureKeys.DineIn, ct)) return null;
+        if (_entitlements is null) return await Fail();
+        if (!await _entitlements.HasFeatureAsync(chain.BranchTenantId, StoreFeatureKeys.DineIn, ct)) return await Fail();
 
         return new TableContextDto(chain.BranchTenantId, chain.StoreId, chain.StoreSlug, chain.StoreName,
             chain.BranchId, chain.BranchCode, chain.BranchName,
@@ -501,6 +515,26 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         (BranchChannel.WhatsAppOrdering, StoreFeatureKeys.WhatsAppOrdering),
         (BranchChannel.Delivery, StoreFeatureKeys.Delivery)
     };
+
+    /// <summary>Increments the failed-attempt counter on one QR row
+    /// (D-126, B-15). Best-effort by design: a counter write must never
+    /// change the resolver's answer or surface an error on the anonymous
+    /// plane, so any failure is swallowed and the identical null stands.</summary>
+    private async Task RecordFailedQrAttemptAsync(Guid qrId, CancellationToken ct)
+    {
+        try
+        {
+            var row = await _db.BranchTableQrs.FirstOrDefaultAsync(x => x.Id == qrId, ct);
+            if (row is null) return;
+            row.FailedAttemptCount++;
+            row.LastFailedAttemptAtUtc = DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            _db.ChangeTracker.Clear();
+        }
+    }
 
     private static DateOnly LocalDate(string timezone, DateTime utcInstant)
     {

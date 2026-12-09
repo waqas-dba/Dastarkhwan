@@ -120,6 +120,11 @@ public static class StoreEndpointExtensions
         group.MapPut("/branches/{branchId:guid}/payment-methods", async (Guid branchId, UpdateBranchPaymentMethodsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchPaymentMethodsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Branch session settings (D-126, B-14): the dedicated operation for
+        // the branch's dine-in table-session lifetime, same write discipline.
+        group.MapPut("/branches/{branchId:guid}/session-settings", async (Guid branchId, UpdateBranchSessionSettingsRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchSessionSettingsAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch sections & tables (ST-08, STR-API-003): dumb-label sections and
         // furniture tables under the branch, same discipline as every branch
         // surface — reads store.view, writes store.manage fresh + tenant.write,

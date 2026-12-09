@@ -159,6 +159,13 @@ public sealed class StoreBranch
     /// <summary>Whether the branch accepts manual bank transfer (D-125,
     /// B-07). See <see cref="CashAtCounterEnabled"/>.</summary>
     public bool ManualTransferEnabled { get; set; } = true;
+    /// <summary>The branch's dine-in table-session lifetime in hours (D-126,
+    /// B-14): how long an Open/BillRequested table session may live before
+    /// Orders treats it as expired on next touch. Written only through the
+    /// dedicated session-settings operation; Orders reads it through
+    /// IBranchOrderingSettingsReader at session open and snapshots the
+    /// resulting ExpiresAtUtc onto the session. Default 12.</summary>
+    public int TableSessionLifetimeHours { get; set; } = 12;
     public StoreBranchStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
@@ -263,6 +270,15 @@ public sealed class BranchTableQr
     /// "table_deactivated". Client text never lands here (an operator's free-text
     /// note goes to the audit row, never to this column).</summary>
     public string? RevocationReason { get; set; }
+    /// <summary>Failed validation attempts against THIS token (D-126, B-15):
+    /// incremented by the resolver on every failure path where the presented
+    /// token's hash matched this row (revoked, inactive chain, not entitled…).
+    /// Unknown/malformed tokens match no row and are counted nowhere — the
+    /// counter must never become a reason to create attacker-steered rows.
+    /// Staff-visible through BranchTableDto.FailedQrAttemptCount.</summary>
+    public int FailedAttemptCount { get; set; }
+    /// <summary>When the most recent failed attempt against this token landed.</summary>
+    public DateTime? LastFailedAttemptAtUtc { get; set; }
 }
 
 /// <summary>

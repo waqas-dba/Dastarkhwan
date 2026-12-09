@@ -101,6 +101,10 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
             e.Property(x => x.IdempotencyFingerprint).HasMaxLength(200).IsRequired();
+            // Duplicate detection (D-126, B-15): the line-set hash the
+            // 10-minute window probe matches on, indexed with branch+time.
+            e.Property(x => x.DuplicateLineHash).HasMaxLength(64);
+            e.HasIndex(x => new { x.TenantId, x.BranchId, x.DuplicateLineHash, x.CreatedAtUtc });
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // Idempotency (§14): one order per (tenant, key); the service's
             // pre-insert lookup is the friendly path, this is the arbitrator.

@@ -36,6 +36,8 @@ public sealed partial class OrderService
             OrderType = order.OrderType,
             Total = order.Total,
             Currency = order.Currency,
+            // D-126 (B-15): the duplicate flag rides the notification.
+            IsPossibleDuplicate = order.IsPossibleDuplicate,
             CreatedAtUtc = UtcNow,
             ReadAtUtc = null,
         });
@@ -90,5 +92,5 @@ public sealed partial class OrderService
     private static OrderNotificationDto ToNotificationDto(OrderNotification row)
         => new(row.Id, row.Kind, row.OrderId, row.OrderNumber, row.BranchId, row.Channel,
             row.OrderType, row.Total, row.Currency, row.CreatedAtUtc,
-            row.ReadAtUtc is not null, row.ReadAtUtc);
+            row.ReadAtUtc is not null, row.ReadAtUtc, row.IsPossibleDuplicate);
 }

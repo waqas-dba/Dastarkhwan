@@ -120,6 +120,10 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
 
+                    b.Property<string>("DuplicateLineHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<string>("FulfillmentStatus")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -134,6 +138,9 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .IsRequired()
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
+
+                    b.Property<bool>("IsPossibleDuplicate")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Notes")
                         .HasMaxLength(1000)
@@ -207,6 +214,8 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.HasIndex("TenantId", "BranchId", "CreatedAtUtc");
 
                     b.HasIndex("TenantId", "OrderStatus", "CreatedAtUtc");
+
+                    b.HasIndex("TenantId", "BranchId", "DuplicateLineHash", "CreatedAtUtc");
 
                     b.ToTable("ORD_Orders", "orders");
                 });
@@ -329,6 +338,9 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .IsRequired()
                         .HasMaxLength(3)
                         .HasColumnType("character varying(3)");
+
+                    b.Property<bool>("IsPossibleDuplicate")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Kind")
                         .IsRequired()
@@ -490,6 +502,9 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)");
 
+                    b.Property<DateTime?>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime>("OpenedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -512,6 +527,12 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.Property<DateTime?>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("WaiterAssignedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("WaiterAssignedByUserId")
+                        .HasColumnType("uuid");
 
                     b.Property<Guid?>("WaiterUserId")
                         .HasColumnType("uuid");

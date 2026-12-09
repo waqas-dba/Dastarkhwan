@@ -124,7 +124,7 @@ public sealed class CrossModuleDbContextSourceScanTests
     }
 
     [Fact]
-    public void Web_references_all_five_module_contracts_directly()
+    public void Web_references_all_seven_module_contracts_directly()
     {
         var webProjectPath = Path.Combine(SolutionInventory.SolutionDir, "Dastarkhwan.Web", "Dastarkhwan.Web.csproj");
         Assert.True(File.Exists(webProjectPath), $"Expected Web project file is missing: {webProjectPath}");
@@ -137,6 +137,8 @@ public sealed class CrossModuleDbContextSourceScanTests
             "CoreKit.Tenant.Contracts",
             "CoreKit.Subscription.Contracts",
             "CoreKit.Store.Contracts",
+            "CoreKit.Catalog.Contracts",
+            "CoreKit.Orders.Contracts",
         };
 
         // Direct references in the project file (ARCH-8's symmetric set)…
@@ -145,7 +147,7 @@ public sealed class CrossModuleDbContextSourceScanTests
                 $@"ProjectReference Include=""..\{contract}\{contract}.csproj""",
                 webProject, StringComparison.Ordinal);
 
-        // …and the same five in the boundary matrix's Web row, so the
+        // …and the same seven in the boundary matrix's Web row, so the
         // evaluated-reference fence and the project file cannot drift apart.
         var allowed = ModuleBoundaryMatrix.ProjectReferenceAllowlist["Dastarkhwan.Web/Dastarkhwan.Web.csproj"];
         foreach (var contract in contracts)

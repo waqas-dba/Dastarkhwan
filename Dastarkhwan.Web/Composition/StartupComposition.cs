@@ -5,6 +5,7 @@ using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Normalization;
 using CoreKit.Identity.Persistence;
 using CoreKit.Catalog.Persistence;
+using CoreKit.Orders.Persistence;
 using CoreKit.Identity.Seeding;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
@@ -37,6 +38,7 @@ public static class StartupComposition
             await scope.ServiceProvider.GetRequiredService<SubscriptionDbContext>().Database.MigrateAsync();
             await scope.ServiceProvider.GetRequiredService<StoreDbContext>().Database.MigrateAsync();
             await scope.ServiceProvider.GetRequiredService<CatalogDbContext>().Database.MigrateAsync();
+            await scope.ServiceProvider.GetRequiredService<OrdersDbContext>().Database.MigrateAsync();
         }
         else
         {
@@ -49,7 +51,8 @@ public static class StartupComposition
                 sp.GetRequiredService<AccessDbContext>(),
                 sp.GetRequiredService<SubscriptionDbContext>(),
                 sp.GetRequiredService<StoreDbContext>(),
-                sp.GetRequiredService<CatalogDbContext>()
+                sp.GetRequiredService<CatalogDbContext>(),
+                sp.GetRequiredService<OrdersDbContext>()
             })
             {
                 if (!await context.Database.CanConnectAsync())

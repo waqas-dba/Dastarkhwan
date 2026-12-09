@@ -61,6 +61,11 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.WebsiteUrl).HasMaxLength(500);
             e.Property(x => x.DefaultCurrency).HasMaxLength(3).IsRequired();
             e.Property(x => x.DefaultLocale).HasMaxLength(16).IsRequired();
+            // Tax rate (D-118): a percentage with two decimal places
+            // (numeric(5,2) holds 0.00–100.00 exactly); range validity is
+            // enforced by the tax operation — no check constraint on a
+            // decimal column (the house provider lesson).
+            e.Property(x => x.TaxRatePercent).HasPrecision(5, 2);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // The model's cardinal rule (D-048): exactly one store per tenant.
@@ -111,6 +116,11 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.PostalCode).HasMaxLength(16);
             e.Property(x => x.Latitude).HasPrecision(8, 6);
             e.Property(x => x.Longitude).HasPrecision(9, 6);
+            // Delivery settings (D-118): the fee is D-100 money
+            // (numeric(18,2)); the radius is a distance, not money —
+            // numeric(8,2) kilometres, nullable (null = unrestricted).
+            e.Property(x => x.DeliveryFeeAmount).HasPrecision(18, 2);
+            e.Property(x => x.DeliveryRadiusKm).HasPrecision(8, 2);
             e.Property(x => x.Timezone).HasMaxLength(64).IsRequired();
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();

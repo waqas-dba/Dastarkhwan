@@ -228,7 +228,9 @@ public sealed class OrdersMigrationSnapshotTests
             {
                 var property = orders.FindProperty(link);
                 Assert.NotNull(property);
-                Assert.Equal(typeof(Guid), property!.ClrType);
+                // Nullable Guid columns carry ClrType Guid? (the Tenant
+                // suite's facet pattern); IsNullable pins the same fact.
+                Assert.Equal(typeof(Guid?), property!.ClrType);
                 Assert.True(property.IsNullable);
             }
             Assert.Contains(orders.GetIndexes(), i => !i.IsUnique
@@ -252,7 +254,8 @@ public sealed class OrdersMigrationSnapshotTests
             {
                 var rider = orders.FindProperty(name);
                 Assert.NotNull(rider);
-                Assert.Equal(typeof(Guid), rider!.ClrType);
+                // Nullable Guid columns carry ClrType Guid? (see above).
+                Assert.Equal(typeof(Guid?), rider!.ClrType);
                 Assert.True(rider.IsNullable);
             }
 

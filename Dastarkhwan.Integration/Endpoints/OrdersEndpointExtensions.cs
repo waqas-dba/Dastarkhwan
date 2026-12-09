@@ -1,0 +1,151 @@
+using System.Text.Json;
+using CoreKit.Access.Endpoints;
+using CoreKit.Orders.Contracts;
+using Dastarkhwan.Integration.Authorization;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+
+namespace Dastarkhwan.Integration.Endpoints;
+
+/// <summary>Composes Orders use cases with the host's Access permissions; the module never depends on Access.</summary>
+public static class OrdersEndpointExtensions
+{
+    public static IEndpointRouteBuilder MapOrders(this IEndpointRouteBuilder app, string prefix = "/orders")
+    {
+        var group = app.MapGroup(prefix).WithTags("Orders");
+
+        // Tenant plane (design §10/§18): reads require orders.view, order writes
+        // require orders.create / orders.update plus the tenant.write rate limit,
+        // payment recording requires payments.confirm, and the service layer
+        // re-checks every permission in-layer (fresh on writes) — the Catalog /
+        // Store endpoint discipline verbatim. Tenant identity comes from the
+        // trusted context inside the service, never from the request body.
+        group.MapPost("/", async (CreateStaffOrderRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.CreateStaffOrderAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.create").RequireRateLimiting("tenant.write");
+        group.MapGet("/", async (int? page, int? pageSize, OrderStatus? status, OrderChannel? channel,
+                OrderType? orderType, Guid? branchId, DateTime? fromUtc, DateTime? toUtc, string? search,
+                IOrderService service, CancellationToken ct) =>
+            Results.Ok(await service.ListOrdersAsync(
+                new OrderListQuery(Status: status, Channel: channel, OrderType: orderType, BranchId: branchId,
+                    FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: page ?? 1, PageSize: pageSize ?? 20), ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/summary", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetOrderSummaryAsync(fromUtc, toUtc, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/{orderId:guid}", async (Guid orderId, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetOrderAsync(orderId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        // Status transitions (design §8/§10): the permission depends on the
+        // target — confirm / reject / cancel / complete are orders.update,
+        // start-preparing / mark-ready are kitchen.update. One endpoint filter
+        // can name only one permission, so the two families are two routes
+        // onto the SAME service operation; the service enforces the transition
+        // table and the per-target permission again in-layer.
+        group.MapPost("/{orderId:guid}/transition", async (Guid orderId, OrderTransitionRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.TransitionAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        group.MapPost("/kitchen/{orderId:guid}/transition", async (Guid orderId, OrderTransitionRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.TransitionAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("kitchen.update").RequireRateLimiting("tenant.write");
+        // Fulfillment advance (design §8): legal only from Ready, along the
+        // chain for the order's type — HandedOver for Takeaway/WalkIn,
+        // Dispatched/Delivered for Delivery. Folds under orders.update.
+        group.MapPost("/{orderId:guid}/fulfillment", async (Guid orderId, AdvanceFulfillmentRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.AdvanceFulfillmentAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        // Payment recording (design §9/§10): append-only cash / manual
+        // bank-transfer collection; the order stays Unpaid until an authorized
+        // staff member records it — Paid is never client input.
+        group.MapPost("/{orderId:guid}/payments", async (Guid orderId, RecordOrderPaymentRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.RecordPaymentAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("payments.confirm").RequireRateLimiting("tenant.write");
+        // Kitchen queue (design §10): confirmed / preparing orders with item
+        // snapshots only — the service projection carries no payment data and
+        // no customer PII beyond what handover needs.
+        group.MapGet("/kitchen/queue", async (Guid branchId, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetKitchenQueueAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("kitchen.view");
+        return app;
+    }
+
+    /// <summary>
+    /// The public ordering surface (design §10/§12): a SEPARATE mapping under
+    /// <c>/s</c>, riding the same storefront discipline as ST-09 — anonymous
+    /// opted into PER ENDPOINT, the shared "store.public" rate-limit policy
+    /// (60/min/IP; no new policy), and no-store on every response. The handlers
+    /// are handed only IOrderPublicService — never IOrderService (its guards
+    /// need an authenticated tenant context). Store/branch resolution, channel
+    /// eligibility and pricing all happen inside the service via
+    /// IStorePublicLookup / IStoreAvailability / ICatalogOrderValidator, and
+    /// every non-servable state (hidden store, unknown branch, ineligible
+    /// channel) surfaces as the service's one identical orders.not_found
+    /// failure — no existence oracle. The status lookup additionally requires
+    /// the customer's phone to match, enforced inside the service.
+    /// </summary>
+    public static IEndpointRouteBuilder MapOrdersPublic(this IEndpointRouteBuilder app)
+    {
+        app.MapPost("/s/{slug}/branches/{code}/orders", async (string slug, string code, HttpContext http,
+            IOrderPublicService service, CancellationToken ct) =>
+        {
+            NoStore(http);
+            // Request-size discipline mirroring the public QR validation
+            // route (design §12): the body is read BY HAND, bounded — the
+            // QR route's 4 KB cap fits a ~60-byte token; an order body
+            // legitimately carries order lines, so the cap here is 16 KB,
+            // still a few orders of magnitude below anything abusive. A body
+            // that cannot be read, parsed or shaped as a PublicOrderRequest
+            // is one generic orders.invalid_request failure; framework model
+            // binding never gets to answer with its own 400 shape.
+            if (http.Request.ContentLength is > MaxPublicOrderRequestBytes) return InvalidPublicOrder();
+            PublicOrderRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicOrderRequestBytes) return InvalidPublicOrder();
+                }
+                request = JsonSerializer.Deserialize<PublicOrderRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return InvalidPublicOrder();
+            }
+            if (request is null) return InvalidPublicOrder();
+            return ToHttp(await service.PlacePublicOrderAsync(slug, code, request, ct));
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        app.MapGet("/s/{slug}/orders/{orderNumber}", async (string slug, string orderNumber, string? phone,
+            HttpContext http, IOrderPublicService service, CancellationToken ct) =>
+        {
+            NoStore(http);
+            return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber, phone ?? string.Empty, ct));
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        return app;
+    }
+
+    /// <summary>The bounded public-placement body cap (see MapOrdersPublic):
+    /// 16 KB — generous for a real order's lines, far below abuse.</summary>
+    private const long MaxPublicOrderRequestBytes = 16L * 1024;
+
+    private static readonly JsonSerializerOptions PublicJsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+    /// <summary>Pins Cache-Control: no-store on every public ordering response,
+    /// success and failure alike — the ST-09 storefront posture (a cached
+    /// placement or status answer is a correctness bug).</summary>
+    private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
+
+    /// <summary>The one generic malformed-placement failure: identical status,
+    /// code and message for every unreadable / oversized / wrong-shaped body.</summary>
+    private static IResult InvalidPublicOrder() => CanonicalProblem.Create(
+        "orders", "orders.invalid_request", "The order request is not valid.", StatusCodes.Status400BadRequest);
+
+    private static IResult ToHttp<T>(OrdersResult<T> result)
+        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
+            "orders", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+}

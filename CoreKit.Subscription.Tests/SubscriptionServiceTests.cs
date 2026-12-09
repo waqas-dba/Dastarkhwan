@@ -315,6 +315,56 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Pending_payment_sla_warning_fires_before_expiry_and_only_once()
+    {
+        // N-09: the SLA warning window is the stretch BEFORE expiry (default
+        // expiry 7 days, warning 2 days → warn once the submission is 5–7 days
+        // old), the reported days-until-expiry is the real remainder, and the
+        // warning is written even when the sweep has no expiries or overdues.
+        // The previous set named submissions aged 7–9 days — all already
+        // expired by Step 1 of the same sweep — so no warning ever fired.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("SLAWARN", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "SLA-1", _time.Now.UtcDateTime, 1000m, null, "sla-key-1"));
+        Assert.True(submitted.IsSuccess);
+
+        // Age the submission into the warning window (6 of 7 days elapsed);
+        // the clock stays put so no subscription rollover interferes.
+        var row = await _db.Payments.SingleAsync(x => x.Id == submitted.Value!.Id);
+        row.SubmittedAtUtc = _time.Now.AddDays(-6).UtcDateTime;
+        await _db.SaveChangesAsync();
+
+        await _service.ProcessDueAsync(50);
+
+        var warnings = (await _db.AuditLogs.IgnoreQueryFilters().ToListAsync())
+            .Where(x => x.Operation == "payment.sla_warning").ToList();
+        var warning = Assert.Single(warnings);
+        Assert.Contains("expires in 1 day(s)", warning.Reason);
+        // Warned, not expired: the payment is still awaiting review.
+        Assert.Equal(ManualPaymentStatus.PendingReview,
+            (await _service.ListTenantPaymentsAsync(1, 10)).Items.Single().Status);
+
+        // A repeated sweep inside the window does not warn twice.
+        await _service.ProcessDueAsync(50);
+        Assert.Single((await _db.AuditLogs.IgnoreQueryFilters().ToListAsync())
+            .Where(x => x.Operation == "payment.sla_warning").ToList());
+
+        // Past the window the payment expires as before, with no further warning.
+        row = await _db.Payments.SingleAsync(x => x.Id == submitted.Value!.Id);
+        row.SubmittedAtUtc = _time.Now.AddDays(-8).UtcDateTime;
+        await _db.SaveChangesAsync();
+        await _service.ProcessDueAsync(50);
+        Assert.Equal(ManualPaymentStatus.Expired,
+            (await _service.ListTenantPaymentsAsync(1, 10)).Items.Single().Status);
+        Assert.Single((await _db.AuditLogs.IgnoreQueryFilters().ToListAsync())
+            .Where(x => x.Operation == "payment.sla_warning").ToList());
+    }
+
+    [Fact]
     public async Task Payment_instructions_are_maintained_by_the_platform_and_listed_for_tenants()
     {
         // D-037: the platform maintains one instruction row per payment method;

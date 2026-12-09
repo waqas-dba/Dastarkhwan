@@ -64,23 +64,38 @@ public sealed class OrdersRefundTests : IDisposable
     public async Task A_paid_order_cannot_be_cancelled_or_rejected_until_the_money_is_refunded()
     {
         var s = Build(new FakeOrdersPermissionChecker(allowAll: true));
-        var paid = await CreatePaidAsync(s, "ref-block");
 
+        // Cancel leg: a paid CONFIRMED order (Confirmed -> Cancelled is a
+        // legal transition) is blocked by the refund guard.
+        var paid = await CreatePaidAsync(s, "ref-block");
         var cancel = await s.Service.TransitionAsync(paid.Id,
             new OrderTransitionRequest(TargetStatus: OrderStatus.Cancelled, Reason: "Customer asked",
                 ExpectedConcurrencyStamp: paid.ConcurrencyStamp));
         Assert.False(cancel.IsSuccess);
         Assert.Equal("orders.refund_required", cancel.Failure!.Code);
 
-        var reject = await s.Service.TransitionAsync(paid.Id,
-            new OrderTransitionRequest(TargetStatus: OrderStatus.Rejected, Reason: "Cannot serve",
-                ExpectedConcurrencyStamp: paid.ConcurrencyStamp));
-        Assert.False(reject.IsSuccess);
-        Assert.Equal("orders.refund_required", reject.Failure!.Code);
-
         var after = await s.Service.GetOrderAsync(paid.Id);
         Assert.Equal(OrderStatus.Confirmed, after.Value!.Status);
         Assert.Equal(PaymentStatus.Paid, after.Value.PaymentStatus);
+
+        // Reject leg: rejection is legal only from PendingConfirmation, and
+        // payment is collectable in that state (review N-04) — a paid
+        // pending order is blocked by the same guard.
+        var pending = await OrdersSeed.CreatePendingAsync(s, "ref-block-reject");
+        var pendingPaid = await s.Service.RecordPaymentAsync(pending.Id,
+            new RecordOrderPaymentRequest(Amount: pending.Total, Method: OrderPaymentMethod.Cash,
+                IdempotencyKey: "ref-block-reject-collection"));
+        Assert.True(pendingPaid.IsSuccess, pendingPaid.Failure?.Code);
+
+        var reject = await s.Service.TransitionAsync(pending.Id,
+            new OrderTransitionRequest(TargetStatus: OrderStatus.Rejected, Reason: "Cannot serve",
+                ExpectedConcurrencyStamp: pendingPaid.Value!.ConcurrencyStamp));
+        Assert.False(reject.IsSuccess);
+        Assert.Equal("orders.refund_required", reject.Failure!.Code);
+
+        var afterReject = await s.Service.GetOrderAsync(pending.Id);
+        Assert.Equal(OrderStatus.PendingConfirmation, afterReject.Value!.Status);
+        Assert.Equal(PaymentStatus.Paid, afterReject.Value.PaymentStatus);
     }
 
     [Fact]
@@ -195,7 +210,7 @@ public sealed class OrdersRefundTests : IDisposable
 
         var repaid = await s.Service.RecordPaymentAsync(paid.Id,
             new RecordOrderPaymentRequest(Amount: paid.Total, Method: OrderPaymentMethod.Cash,
-                IdempotencyKey: "ref-repay-collection"));
+                IdempotencyKey: "ref-repay-second-collection"));
 
         Assert.True(repaid.IsSuccess, repaid.Failure?.Code);
         Assert.Equal(PaymentStatus.Paid, repaid.Value!.PaymentStatus);

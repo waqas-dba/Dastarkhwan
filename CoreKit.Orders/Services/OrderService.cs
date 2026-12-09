@@ -49,6 +49,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
     private readonly ICatalogOrderValidator _validator;
     private readonly ICatalogPublishedMenuReader _menuReader;
     private readonly IBranchOrderingSettingsReader _orderingSettings;
+    private readonly IOrdersStaffMembershipChecker _membership;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -62,7 +63,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         IStoreResolver stores, IBranchResolver branches,
         IStoreAvailability availability, IStorePublicLookup publicLookup,
         ICatalogOrderValidator validator, ICatalogPublishedMenuReader menuReader,
-        IBranchOrderingSettingsReader orderingSettings)
+        IBranchOrderingSettingsReader orderingSettings,
+        IOrdersStaffMembershipChecker membership)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -77,6 +79,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         _validator = validator ?? throw new ArgumentNullException(nameof(validator));
         _menuReader = menuReader ?? throw new ArgumentNullException(nameof(menuReader));
         _orderingSettings = orderingSettings ?? throw new ArgumentNullException(nameof(orderingSettings));
+        _membership = membership ?? throw new ArgumentNullException(nameof(membership));
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -176,7 +179,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
         // path. The public path constructs this with None — structurally
         // incapable of discounting.
         OrderDiscountType DiscountType = OrderDiscountType.None,
-        decimal? DiscountValue = null, string? DiscountReason = null);
+        decimal? DiscountValue = null, string? DiscountReason = null,
+        // D-120: the customer delivery coordinates, threaded through the one
+        // creation path like the discount. Both planes may supply them; the
+        // service-area check in CreateOrderAsync decides whether they are
+        // required (branch radius configured) or merely snapshotted.
+        decimal? DeliveryLatitude = null, decimal? DeliveryLongitude = null);
 
     public async Task<OrdersResult<OrderDetailDto>> CreateStaffOrderAsync(
         CreateStaffOrderRequest request, CancellationToken ct = default)
@@ -212,7 +220,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             request.CustomerPhone, request.IdempotencyKey, ExpectedTotal: null,
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
             ActorId, OrderActorKind.Staff,
-            request.DiscountType, request.DiscountValue, request.DiscountReason), ct);
+            request.DiscountType, request.DiscountValue, request.DiscountReason,
+            request.DeliveryLatitude, request.DeliveryLongitude), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
     }
@@ -236,11 +245,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             OrderChannel.Website, request.OrderType, request.Lines, request.CustomerName,
             request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
-            ActorUserId: null, OrderActorKind.Customer), ct);
+            ActorUserId: null, OrderActorKind.Customer,
+            DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude), ct);
         if (!created.IsSuccess)
         {
             // Channel-ineligibility on the public plane collapses into the same
             // generic not-found, so the surface stays no existence oracle.
+            // orders.delivery_out_of_area (D-120) deliberately does NOT
+            // collapse: it is not an existence signal — the customer addressed
+            // the branch themselves — so it passes through below like
+            // orders.price_changed.
             if (created.Failure!.Code == "orders.channel_not_eligible")
                 return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
             return Fail<PublicOrderPlacementDto>(created.Failure.Code, created.Failure.Message, created.Failure.HttpStatus);
@@ -254,8 +268,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
     /// <summary>
     /// The one creation path. Returns the new (or idempotently replayed) order's
     /// id on success. Steps: request validation → idempotency pre-check →
-    /// eligibility → validator pricing → expected-total check → numbered insert
-    /// inside one transaction (advisory-locked counter) → unique-race re-read.
+    /// eligibility → ordering-settings read → service-area validation (D-120,
+    /// Delivery + configured radius only) → validator pricing → expected-total
+    /// check → numbered insert inside one transaction (advisory-locked
+    /// counter) → unique-race re-read. Staff, public and WhatsApp placements
+    /// ALL pass through here, so the delivery legs (D-115) and the area check
+    /// land on every channel by construction.
     /// </summary>
     private async Task<OrdersResult<Guid?>> CreateOrderAsync(CreationInput input, CancellationToken ct)
     {
@@ -282,6 +300,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             return Fail<Guid?>("orders.validation", "An idempotency key of at most 120 characters is required.", 400);
         if (input.OrderType == OrderType.Delivery && string.IsNullOrWhiteSpace(input.DeliveryAddress))
             return Fail<Guid?>("orders.validation", "A delivery address is required for a delivery order.", 400);
+        // Delivery coordinates (D-120): when supplied at all, they follow
+        // Store's branch-marker rules (StoreService.ValidateLocation) — both
+        // or neither, latitude in [-90, 90], longitude in [-180, 180], and
+        // never the (0, 0) placeholder. A malformed pair is a 400 here, at
+        // Orders' own boundary, never a database failure downstream.
+        if (input.DeliveryLatitude is null != (input.DeliveryLongitude is null)
+            || input.DeliveryLatitude is < -90m or > 90m
+            || input.DeliveryLongitude is < -180m or > 180m
+            || (input.DeliveryLatitude == 0m && input.DeliveryLongitude == 0m))
+            return Fail<Guid?>("orders.validation",
+                "Delivery latitude and longitude must be supplied together, in range, and not both zero.", 400);
         // Length guards (ORD-17 F-6): reject inputs that exceed the column
         // maxima in OrdersDbContext instead of letting the insert fail at the
         // database (DeliveryAddress/DeliveryInstructions/Notes 1000, line
@@ -354,6 +383,54 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
                 return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
         }
 
+        // -- Ordering settings (D-118): the branch's delivery fee and the
+        // store's tax rate, read through Store's port — Orders never touches
+        // Store's DbContext. Read BEFORE pricing (D-120): the service-area
+        // check below needs the radius and marker, and an out-of-area order
+        // must fail cheap, before the validator does any work. The branch
+        // was already resolved, so a null answer here is a composition
+        // failure: fail closed with the same placement-refusal code
+        // eligibility uses (on the public plane the caller collapses it to
+        // orders.not_found like every eligibility failure — no oracle
+        // difference).
+        var settings = await _orderingSettings.GetBranchOrderingSettingsAsync(
+            input.TenantId, input.BranchId, ct);
+        if (settings is null)
+            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+
+        // -- Service-area validation (D-120, F4): after eligibility and the
+        // settings read, before pricing. Only a Delivery order against a
+        // branch that configured a radius is geo-checked; with no radius
+        // configured there is no validation at all and coordinates stay
+        // optional (the address-only PRD §2.6 minimum). The computed
+        // distance is kept for the placement snapshot below whenever it can
+        // be computed (customer coordinates + branch marker both present),
+        // radius or not — it is the audit evidence for the decision.
+        double? deliveryDistance = null;
+        if (input.OrderType == OrderType.Delivery
+            && input.DeliveryLatitude is { } customerLat && input.DeliveryLongitude is { } customerLon
+            && settings.Latitude is { } branchLat && settings.Longitude is { } branchLon)
+            deliveryDistance = GeoDistance.DistanceKm(branchLat, branchLon, customerLat, customerLon);
+        // The snapshot rounds the computed distance to the column's 2dp;
+        // the radius COMPARISON below uses the unrounded value, so an
+        // order a few metres outside the radius can never round its way in.
+        decimal? deliveryDistanceKm = deliveryDistance is { } distance
+            ? decimal.Round((decimal)distance, 2, MidpointRounding.AwayFromZero)
+            : null;
+        if (input.OrderType == OrderType.Delivery && settings.DeliveryRadiusKm is { } radius)
+        {
+            // The branch opted into geo-validation, so a location-less
+            // order cannot be accepted blind.
+            if (input.DeliveryLatitude is null || input.DeliveryLongitude is null)
+                return Fail<Guid?>("orders.validation",
+                    "A delivery location is required for this branch.", 400);
+            // A radius with no branch marker is a configuration error: fail
+            // closed with the area refusal, never silently pass.
+            if (deliveryDistance is null || deliveryDistance.Value > (double)radius)
+                return Fail<Guid?>("orders.delivery_out_of_area",
+                    "The delivery address is outside this branch's delivery area.", 409);
+        }
+
         // -- Pricing: the validator is the ONLY price source --------------------
         var validation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
             input.TenantId, input.StoreId, input.BranchId, CatalogChannelFor(branchChannel),
@@ -375,18 +452,6 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
                 return Fail<Guid?>(deliveryValidation.FailureCode ?? "catalog.not_found",
                     "The order could not be validated against the published menu.", 400);
         }
-
-        // -- Ordering settings (D-118): the branch's delivery fee and the
-        // store's tax rate, read through Store's port — Orders never touches
-        // Store's DbContext. The branch was already resolved, so a null
-        // answer here is a composition failure: fail closed with the same
-        // placement-refusal code eligibility uses (on the public plane the
-        // caller collapses it to orders.not_found like every eligibility
-        // failure — no oracle difference).
-        var settings = await _orderingSettings.GetBranchOrderingSettingsAsync(
-            input.TenantId, input.BranchId, ct);
-        if (settings is null)
-            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
 
         // -- THE total computation (D-118): the one place order money is
         // composed, in the PRD §8 invoice order — subtotal, discount, tax
@@ -443,6 +508,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             CustomerPhone = phone,
             DeliveryAddress = input.OrderType == OrderType.Delivery ? input.DeliveryAddress?.Trim() : null,
             DeliveryInstructions = input.OrderType == OrderType.Delivery ? input.DeliveryInstructions?.Trim() : null,
+            // Geo snapshots (D-120): the coordinates as supplied and the
+            // distance computed above, frozen at placement — Delivery only,
+            // exactly like the delivery address fields.
+            DeliveryLatitude = input.OrderType == OrderType.Delivery ? input.DeliveryLatitude : null,
+            DeliveryLongitude = input.OrderType == OrderType.Delivery ? input.DeliveryLongitude : null,
+            DeliveryDistanceKm = input.OrderType == OrderType.Delivery ? deliveryDistanceKm : null,
             Notes = string.IsNullOrWhiteSpace(input.Notes) ? null : input.Notes.Trim(),
             Subtotal = subtotal,
             DeliveryCharge = deliveryCharge,
@@ -610,6 +681,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             // replay. Tax and fee are NOT fingerprinted: they are
             // server-derived from settings, exactly like prices.
             input.DiscountType, input.DiscountValue, input.DiscountReason?.Trim() ?? "",
+            // D-120: the client-supplied delivery coordinates are part of
+            // "the same details" too (the D-118 discount precedent) — a
+            // replay that moves the delivery location is a key reuse, not
+            // a replay. The computed distance is NOT fingerprinted: it is
+            // server-derived, exactly like prices and tax.
+            input.DeliveryLatitude, input.DeliveryLongitude,
             string.Join(";", lines));
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
@@ -673,7 +750,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
-                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc))
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, x.AssignedRiderUserId))
             .ToListAsync(ct);
         return new OrdersPage<OrderSummaryDto>(rows, page, pageSize, totalCount);
     }
@@ -1233,5 +1310,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService
                 h.ActorUserId, h.ActorKind, h.Reason, h.CreatedAtUtc)).ToArray(),
         o.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
             .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
-                p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray());
+                p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
+        o.AssignedRiderUserId, o.AssignedRiderAtUtc, o.AssignedRiderByUserId,
+        o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm);
 }

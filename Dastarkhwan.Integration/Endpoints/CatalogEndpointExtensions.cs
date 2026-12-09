@@ -106,6 +106,17 @@ public static class CatalogEndpointExtensions
             ToHttp(await service.RemoveMenuItemAsync(menuId, itemId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
+        // Bulk edits (A-08, D-132): all-or-nothing batch availability and
+        // price edits over one menu's placements — drafts only, one
+        // transaction, catalog.manage + tenant.write like every Catalog
+        // write; the service re-checks fresh.
+        group.MapPost("/bulk/availability", async (BulkAvailabilityRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.BulkSetAvailabilityAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/bulk/prices", async (BulkPriceRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.BulkAdjustPricesAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
         // Product detail: the product with its variants and modifier groups —
         // the Menu Builder's product editor read (Phase 3).
         group.MapGet("/products/{productId:guid}/detail", async (Guid productId, ICatalogService service, CancellationToken ct) =>
@@ -224,8 +235,15 @@ public static class CatalogEndpointExtensions
     }
 
     private static IResult ToHttp<T>(CatalogResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
-            "catalog", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+        => result.IsSuccess ? Results.Ok(result.Value) : result.Failure!.OffendingIds is { Count: > 0 } offending
+            // A-08 (D-132): a whole-batch failure names the offending ids in
+            // the problem's extension data — ids only, nothing else about
+            // the rows (foreign ≡ missing, reported identically).
+            ? CanonicalProblem.Create(
+                "catalog", result.Failure.Code, result.Failure.Message, result.Failure.HttpStatus,
+                new Dictionary<string, object?> { ["itemIds"] = offending.Select(id => id.ToString("N")).ToArray() })
+            : CanonicalProblem.Create(
+                "catalog", result.Failure.Code, result.Failure.Message, result.Failure.HttpStatus);
 
     private static IResult ToFile(CatalogResult<CatalogFileDto> result)
         => result.IsSuccess

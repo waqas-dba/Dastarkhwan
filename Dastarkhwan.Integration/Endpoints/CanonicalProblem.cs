@@ -22,16 +22,27 @@ namespace Dastarkhwan.Integration.Endpoints;
 internal static class CanonicalProblem
 {
     public static IResult Create(string module, string code, string message, int statusCode)
-        => Results.Problem(
+        => Create(module, code, message, statusCode, null);
+
+    /// <summary>The same canonical envelope with caller-supplied extension
+    /// data merged in (A-08, D-132: a whole-batch failure's offending ids —
+    /// ids only). The canonical errorCode/traceId extensions always win
+    /// over a colliding caller key.</summary>
+    public static IResult Create(string module, string code, string message, int statusCode,
+        IReadOnlyDictionary<string, object?>? extraExtensions)
+    {
+        var extensions = new Dictionary<string, object?>();
+        if (extraExtensions is not null)
+            foreach (var pair in extraExtensions) extensions[pair.Key] = pair.Value;
+        extensions["errorCode"] = code;
+        extensions["traceId"] = Activity.Current?.Id;
+        return Results.Problem(
             detail: message,
             statusCode: statusCode,
             title: TitleForStatus(statusCode),
             type: $"urn:corekit:{module}:error:{code}",
-            extensions: new Dictionary<string, object?>
-            {
-                ["errorCode"] = code,
-                ["traceId"] = Activity.Current?.Id
-            });
+            extensions: extensions);
+    }
 
     /// <summary>
     /// The degenerate case of a failure that carries no machine code at all:

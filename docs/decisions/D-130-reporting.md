@@ -109,6 +109,31 @@
   HTTP as `orders.validation`; `paymentStatus` passes through on
   `GET /orders/`; a report route without a tenant scope is refused
   by the Access filter.
+## Addendum — Round 3 pre-step (2026-12-09)
+
+- **WebHttp fixture change (R1, recorded late).** R1's HTTP facts needed
+  a no-tenant caller for the report routes; the shared
+  `RegisterVerifyLoginNoTenantAsync` helper in
+  `Dastarkhwan.WebHttp.Tests/OrdersHttpTests.cs` gives each caller its
+  own identity, and the `"reports"` caller got its own mobile
+  **03001110011** — because mobile is a unique LOGIN identifier
+  (D-044), reusing another caller's number makes the registration fail
+  validation. (The `"customers"` caller added in R2 took 03001110012
+  for the same reason.) No production code changed; this records the
+  fixture fact where a future reader of the R1 diff will look for it.
+- **Verification wording made true (L1).** The Verification section
+  above claims inverted and >366-day ranges answer
+  `orders.validation` on all five operations; as landed in R1 the
+  >366-day leg asserted only daily + top-products (the inverted leg
+  did cover all five). The range-guard fact now asserts the >366-day
+  case on all five operations, so the claim stands as written.
+- **Two further R1-review pins (L2, L4)** landed with this addendum: a
+  staff-activity test proving a `Kind = Fulfillment` history row whose
+  `ToStatus` is Completed never counts as a completion (the Kind leg
+  in §5 is load-bearing), and a deterministic customer-cancel race
+  test (staff confirm landing first → `orders.invalid_transition`, no
+  Customer cancel history row, no duplicate notification).
+
 - **EF translation (§A-04.7 of the design):** the payment-method,
   staff-money, staff-history, top-products and daily query shapes
   were replicated verbatim against the Npgsql provider in a scratch

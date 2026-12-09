@@ -151,7 +151,13 @@ public sealed record CatalogAuditDto(Guid Id, Guid TenantId, string Operation, s
 
 public sealed record CatalogPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
-public sealed record CatalogFailure(string Code, string Message, int HttpStatus);
+public sealed record CatalogFailure(string Code, string Message, int HttpStatus,
+    // A-08 (D-132): the ids a whole-batch failure blames — the offending
+    // item/product/branch ids ONLY (foreign ids are indistinguishable from
+    // missing ones and are reported identically, so nothing cross-tenant
+    // can leak). The endpoint maps them into the problem's extension data.
+    // Null for every failure that blames no specific ids.
+    IReadOnlyList<Guid>? OffendingIds = null);
 
 public sealed class CatalogResult<T>
 {
@@ -174,6 +180,12 @@ public sealed class CatalogResult<T>
     public static CatalogResult<T> Success(T value, IReadOnlyList<string> warnings) => new(value, null, warnings);
     public static CatalogResult<T> Fail(string code, string message, int httpStatus = 400)
         => new(default, new CatalogFailure(code, message, httpStatus));
+
+    /// <summary>A failure that names the offending ids (A-08 whole-batch
+    /// validation, D-132): ids only, carried on the failure and mapped by
+    /// the endpoint into the problem's extension data.</summary>
+    public static CatalogResult<T> Fail(string code, string message, int httpStatus, IReadOnlyList<Guid> offendingIds)
+        => new(default, new CatalogFailure(code, message, httpStatus, offendingIds));
 }
 
 /// <summary>
@@ -272,6 +284,18 @@ public interface ICatalogService
     // Branch assignment (Phase 4) ----------------------------------------------
 
     Task<CatalogResult<CatalogMenuDto>> SetMenuBranchesAsync(Guid menuId, SetCatalogMenuBranchesRequest request, CancellationToken ct = default);
+
+    // Bulk edits (A-08, D-132) ----------------------------------------------
+
+    /// <summary>Sets one availability leg on up to 200 placements of one
+    /// menu in ONE transaction (catalog.manage, fresh re-check): drafts
+    /// only, all-or-nothing — see <see cref="BulkAvailabilityRequest"/>.</summary>
+    Task<CatalogResult<BulkOperationResultDto>> BulkSetAvailabilityAsync(BulkAvailabilityRequest request, CancellationToken ct = default);
+
+    /// <summary>Adjusts one price leg on up to 200 placements of one menu
+    /// in ONE transaction (catalog.manage, fresh re-check): drafts only,
+    /// all-or-nothing — see <see cref="BulkPriceRequest"/>.</summary>
+    Task<CatalogResult<BulkOperationResultDto>> BulkAdjustPricesAsync(BulkPriceRequest request, CancellationToken ct = default);
 
     // Branch item overrides (Phase 3) -----------------------------------------
 
@@ -413,6 +437,110 @@ public sealed record CatalogBranchItemOverrideDto(Guid Id, Guid MenuItemId, Guid
 
 /// <summary>Sets (creates or replaces) a branch's override for one menu item.</summary>
 public sealed record SetCatalogBranchOverrideRequest(decimal? Price, bool IsAvailable = true);
+
+// ---------------------------------------------------------------------------
+// Bulk menu edits (A-08, D-132 — PRD §3)
+// ---------------------------------------------------------------------------
+
+/// <summary>Which availability leg a bulk availability edit writes (A-08,
+/// D-132). The four channel members name the placement's channel
+/// APPLICABILITY booleans (D-076 decision 4): there is no per-channel
+/// availability flag separate from applicability — flipping a channel
+/// member changes whether the item is offered on that channel at all,
+/// and the naming must never suggest anything softer.</summary>
+public enum BulkAvailabilityTarget
+{
+    /// <summary>The placement's own availability leg (sold out today).</summary>
+    Overall,
+    /// <summary>Channel applicability: offered for dine-in.</summary>
+    DineIn,
+    /// <summary>Channel applicability: offered for takeaway.</summary>
+    Takeaway,
+    /// <summary>Channel applicability: offered for WhatsApp ordering.</summary>
+    WhatsAppOrdering,
+    /// <summary>Channel applicability: offered for delivery.</summary>
+    Delivery,
+    /// <summary>One branch's override availability leg (upsert).</summary>
+    BranchOverride
+}
+
+/// <summary>Which of the three existing price legs (D-076 decision 3:
+/// branch override &gt; menu-item price &gt; product base price) a bulk
+/// price adjustment writes (A-08, D-132). Variant and modifier prices are
+/// NOT bulk targets — they carry their own editors.</summary>
+public enum BulkPriceTarget
+{
+    /// <summary>The placements' own prices, on the one named menu.</summary>
+    MenuItemPrice,
+    /// <summary>The DISTINCT products behind the named placements: their
+    /// shared base prices — this reprices every menu placing them (the
+    /// result's Changes make that cross-menu effect visible).</summary>
+    ProductBasePrice,
+    /// <summary>One branch's override prices (upsert).</summary>
+    BranchOverridePrice
+}
+
+/// <summary>How a bulk price adjustment computes each new price (A-08,
+/// D-132).</summary>
+public enum BulkPriceMode
+{
+    /// <summary>new = old + Value (Value may be negative).</summary>
+    FixedDelta,
+    /// <summary>new = old × (1 + Value/100), Value in (−100, +1000];
+    /// the computed result rounds to 2 dp (MidpointRounding.AwayFromZero)
+    /// and must then pass the D-100 money standard.</summary>
+    PercentDelta,
+    /// <summary>new = Value for every item — the only mode allowed on a
+    /// currently-null price leg (it CREATES that leg's price).</summary>
+    SetFixed
+}
+
+/// <summary>
+/// One bulk availability edit over placements of ONE menu (A-08, D-132).
+/// Batches are all-or-nothing: at most 200 item ids (duplicates are
+/// de-duplicated before counting; an empty list is catalog.validation);
+/// any id that does not resolve inside the caller's store/menu fails the
+/// WHOLE request with the single catalog.not_found, the offending ids
+/// named in the problem's extension data (ids only). BranchId is required
+/// iff Target is BranchOverride and forbidden otherwise. Drafts only —
+/// nothing reaches customers until the next explicit publish (D-076
+/// decision 5). Product activation (CatalogProduct.IsActive) is NOT a
+/// target: it is store-wide and already has an idempotent single
+/// operation.
+/// </summary>
+public sealed record BulkAvailabilityRequest(Guid MenuId, IReadOnlyList<Guid> MenuItemIds,
+    BulkAvailabilityTarget Target, bool IsAvailable, Guid? BranchId = null);
+
+/// <summary>One bulk price adjustment over placements of ONE menu (A-08,
+/// D-132); the same all-or-nothing batch discipline as
+/// <see cref="BulkAvailabilityRequest"/>. BranchId is required iff Target
+/// is BranchOverridePrice and forbidden otherwise. A delta mode against a
+/// currently-null price leg fails the WHOLE batch at validation, naming
+/// the item — a base is never invented, because inventing one would
+/// silently change which fallback leg prices the item.</summary>
+public sealed record BulkPriceRequest(Guid MenuId, IReadOnlyList<Guid> MenuItemIds,
+    BulkPriceTarget Target, BulkPriceMode Mode, decimal Value, Guid? BranchId = null);
+
+/// <summary>One row of a bulk price result's change list (A-08, D-132):
+/// the affected row's id (the menu-item id for the MenuItemPrice and
+/// BranchOverridePrice targets; the PRODUCT id for ProductBasePrice,
+/// whose rows are per affected product), the price before (null when
+/// SetFixed created the leg) and after. OtherMenusBumped is meaningful
+/// only for ProductBasePrice: how many OTHER menus placing the product
+/// had their draft revision bumped by the change — the cross-menu effect
+/// of a shared-base-price edit, stated rather than hidden. It is 0 for
+/// the other targets.</summary>
+public sealed record BulkPriceChangeDto(Guid ItemId, decimal? OldPrice, decimal NewPrice,
+    int OtherMenusBumped = 0);
+
+/// <summary>The outcome of a bulk edit (A-08, D-132): Requested counts
+/// the de-duplicated selection (for ProductBasePrice, the DISTINCT
+/// affected products); Changed rows were actually mutated (and audited,
+/// one row each); AlreadyInState rows already held the target state and
+/// are no-ops (never failures, never audited). Changes lists the price
+/// changes (empty for availability edits and for no-op rows).</summary>
+public sealed record BulkOperationResultDto(int Requested, int Changed, int AlreadyInState,
+    IReadOnlyList<BulkPriceChangeDto> Changes);
 
 /// <summary>
 /// THE price rules (D-076 decisions 2 and 3), as pure functions every Catalog

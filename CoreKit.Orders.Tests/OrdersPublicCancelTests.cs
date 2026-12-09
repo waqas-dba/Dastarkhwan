@@ -151,6 +151,52 @@ public sealed class OrdersPublicCancelTests : IDisposable
     }
 
     [Fact]
+    public async Task A_staff_confirm_landing_first_leaves_the_cancel_invalid_transition_with_no_customer_writes()
+    {
+        // R3 pre-step L4 — the deterministic form of the D-129 race: a
+        // competing staff transition (confirm) lands before the customer's
+        // cancel is attempted, rotating the order's concurrency stamp.
+        // The harness cannot interleave INSIDE the cancel's own
+        // load→save (the operation exposes no seam, and both service
+        // instances share one harness database), so the confirm is
+        // executed first through a second, staff-actor service instance —
+        // the cancel then observes exactly the post-confirm state that
+        // CancelPublicOrderAsync's in-method race re-read reports as
+        // orders.invalid_transition. Pinned outcome: invalid_transition,
+        // and NO customer-side writes — no Customer cancel history row
+        // and no (duplicate) OrderCancelled notification.
+        var s = Build();
+        var placed = await PlacePublicAsync(s, "cx-race");
+        var detail = await FindByNumberAsync(s, placed.OrderNumber);
+
+        var staffService = OrdersSeed.Service(_db, _tenant, _time, Guid.NewGuid(), _stores, _lookup,
+            _validator, _availability, _menuReader, _permissions, _tenantStatus, _settings,
+            _membership, _tableContexts);
+        var confirmed = await staffService.TransitionAsync(detail.Id,
+            new OrderTransitionRequest(TargetStatus: OrderStatus.Confirmed,
+                ExpectedConcurrencyStamp: detail.ConcurrencyStamp));
+        Assert.True(confirmed.IsSuccess, confirmed.Failure?.Code);
+        Assert.NotEqual(detail.ConcurrencyStamp, confirmed.Value!.ConcurrencyStamp);
+
+        var cancel = await s.Service.CancelPublicOrderAsync(OrdersSeed.Slug, placed.OrderNumber,
+            new PublicOrderCancelRequest("03007654321", "Changed my mind"));
+        Assert.False(cancel.IsSuccess);
+        Assert.Equal("orders.invalid_transition", cancel.Failure!.Code);
+        Assert.Equal(409, cancel.Failure.HttpStatus);
+
+        var after = await FindByNumberAsync(s, placed.OrderNumber);
+        Assert.Equal(OrderStatus.Confirmed, after.Status);
+        // No Customer CANCEL row: the only Customer-actor entry in the
+        // history is the public placement's own creation row — the
+        // refused cancel wrote nothing.
+        Assert.DoesNotContain(after.History,
+            h => h.ActorKind == OrderActorKind.Customer && h.ToStatus == OrderStatus.Cancelled);
+        var inbox = await s.Service.ListOrderNotificationsAsync(1, 50);
+        Assert.DoesNotContain(inbox.Items,
+            n => n.OrderId == after.Id && n.Kind == OrderNotificationKind.OrderCancelled);
+    }
+
+    [Fact]
     public async Task A_paid_pending_order_is_refund_gated_until_staff_refund_it()
     {
         var s = Build();

@@ -55,6 +55,32 @@ public sealed class WebHttpSurfaceTests
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    // A-08 (D-132): the bulk availability route exists and refuses
+    // anonymous callers at the authorization middleware (a missing route
+    // would answer 404 instead).
+    [Fact]
+    public async Task Catalog_bulk_availability_route_rejects_anonymous_with_401()
+    {
+        using var content = new StringContent(
+            "{\"menuId\":\"00000000-0000-0000-0000-000000000001\",\"menuItemIds\":[],\"target\":0,\"isAvailable\":false}",
+            Encoding.UTF8, "application/json");
+        using var response = await Client.PostAsync("/catalog/bulk/availability", content);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    // A-08 (D-132): the bulk prices route, same discipline.
+    [Fact]
+    public async Task Catalog_bulk_prices_route_rejects_anonymous_with_401()
+    {
+        using var content = new StringContent(
+            "{\"menuId\":\"00000000-0000-0000-0000-000000000001\",\"menuItemIds\":[],\"target\":0,\"mode\":2,\"value\":100}",
+            Encoding.UTF8, "application/json");
+        using var response = await Client.PostAsync("/catalog/bulk/prices", content);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
     // Coverage item 2: the public profile of an Active, public store answers
     // 200 with the sanitized §D.10 projection — and nothing internal leaks:
     // neither the store's nor the tenant's Guid appears anywhere in the body,

@@ -1,4 +1,5 @@
 using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
 using Microsoft.Data.Sqlite;
 using Xunit;
@@ -363,6 +364,55 @@ public sealed class OrdersReportingTests : IDisposable
     }
 
     [Fact]
+    public async Task Staff_activity_ignores_a_fulfillment_row_whose_to_status_is_completed()
+    {
+        // R3 pre-step L2 — the pin for the completion query's
+        // Kind == OrderHistoryKind.Status leg (OrderService.Reporting.cs):
+        // fulfillment rows carry the order's UNCHANGED status as ToStatus,
+        // so without the Kind leg a fulfillment row recorded while the
+        // order's status is Completed would be counted as a completion.
+        // No landed service path writes such a row today
+        // (AdvanceFulfillmentAsync advances only from Ready), so the row
+        // is written directly — in exactly the field shape that
+        // operation's fulfillment-audit block produces (Kind =
+        // Fulfillment, FromStatus = ToStatus = the order's status at the
+        // move, the fulfillment legs beside them, a Staff actor) — for a
+        // SECOND actor, on an order the first actor genuinely completed.
+        var s = Build();
+        SetDay(7);
+        var completed = await OrdersSeed.CreateCompletedAsync(s, "act-kind");
+
+        var actor2 = Guid.NewGuid();
+        _db.OrderStatusHistory.Add(new OrderStatusHistory
+        {
+            Id = Guid.NewGuid(),
+            OrderId = completed.Id,
+            Kind = OrderHistoryKind.Fulfillment,
+            FromStatus = OrderStatus.Completed,
+            ToStatus = OrderStatus.Completed,
+            FromFulfillmentStatus = FulfillmentStatus.HandedOver,
+            ToFulfillmentStatus = FulfillmentStatus.HandedOver,
+            ActorUserId = actor2,
+            ActorKind = OrderActorKind.Staff,
+            Reason = null,
+            CreatedAtUtc = _time.Now.UtcDateTime,
+        });
+        await _db.SaveChangesAsync();
+
+        var result = await s.Service.GetStaffActivityAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        // The genuine Status-row completion still counts for its actor…
+        Assert.Equal(1, Assert.Single(result.Value!, r => r.UserId == _actor).OrdersCompleted);
+        // …and the fulfillment row counts for NOBODY: actor2 has no
+        // completion (and, having no other recorded activity, may have
+        // no row at all). If the Kind leg were removed, actor2 would
+        // appear here with OrdersCompleted == 1 and this test would fail.
+        var theirs = result.Value!.SingleOrDefault(r => r.UserId == actor2);
+        Assert.True(theirs is null || theirs.OrdersCompleted == 0,
+            "A Fulfillment-kind history row must never count as a completion.");
+    }
+
+    [Fact]
     public async Task Staff_activity_counts_rider_assignments_and_waiter_sessions()
     {
         var s = Build();
@@ -433,7 +483,9 @@ public sealed class OrdersReportingTests : IDisposable
         };
         Assert.All(inverted, code => Assert.Equal("orders.validation", code));
 
-        // 367 days: one day over the cap.
+        // 367 days: one day over the cap — on ALL FIVE operations (R3
+        // pre-step L1: the >366-day leg previously asserted only daily +
+        // top-products while D-130's verification claimed all five).
         var wideFrom = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var wideTo = new DateTime(2027, 1, 3, 0, 0, 0, DateTimeKind.Utc);
         var daily = await s.Service.GetDailySalesAsync(wideFrom, wideTo);
@@ -443,6 +495,12 @@ public sealed class OrdersReportingTests : IDisposable
         var top = await s.Service.GetTopProductsAsync(wideFrom, wideTo);
         Assert.False(top.IsSuccess);
         Assert.Equal("orders.validation", top.Failure!.Code);
+        Assert.Equal("orders.validation",
+            (await s.Service.GetBranchComparisonAsync(wideFrom, wideTo)).Failure?.Code);
+        Assert.Equal("orders.validation",
+            (await s.Service.GetPaymentMethodTotalsAsync(wideFrom, wideTo)).Failure?.Code);
+        Assert.Equal("orders.validation",
+            (await s.Service.GetStaffActivityAsync(wideFrom, wideTo)).Failure?.Code);
 
         // Exactly 366 days is allowed.
         var edge = await s.Service.GetDailySalesAsync(wideFrom, new DateTime(2027, 1, 2, 0, 0, 0, DateTimeKind.Utc));

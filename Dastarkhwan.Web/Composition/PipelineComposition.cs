@@ -3,6 +3,7 @@ using CoreKit.Access.Endpoints;
 using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
+using CoreKit.Orders.Persistence;
 using CoreKit.Identity.Constants;
 using CoreKit.Identity.Endpoints;
 using CoreKit.Identity.Persistence;
@@ -34,7 +35,12 @@ public static class PipelineComposition
 {
     public static WebApplication MapHealthEndpoints(this WebApplication app)
     {
-        app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+        // Health probes are intentionally anonymous (N-13 audit): load
+        // balancers and orchestrators poll them without credentials. The
+        // explicit AllowAnonymous keeps them reachable under the fallback
+        // authorization policy.
+        app.MapGet("/health/live", () => Results.Ok(new { status = "live" }))
+            .AllowAnonymous();
 
         // FIX (low): unauthenticated and previously made three sequential database round-trips on every call.
         // The answer is cached briefly (5s when healthy, 1s when unhealthy) and all probes run concurrently,
@@ -52,6 +58,9 @@ public static class PipelineComposition
             // D-076: startup migrates six contexts; readiness probes all six — a
             // dead Catalog database must not report "ready" (the QA-6 rule).
             CatalogDbContext catalog,
+            // D-115 (N-02): startup migrates seven contexts; readiness probes
+            // all seven — a dead Orders database must not report "ready".
+            OrdersDbContext orders,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -66,7 +75,8 @@ public static class PipelineComposition
                         access.Database.CanConnectAsync(timeout.Token),
                         subscription.Database.CanConnectAsync(timeout.Token),
                         store.Database.CanConnectAsync(timeout.Token),
-                        catalog.Database.CanConnectAsync(timeout.Token));
+                        catalog.Database.CanConnectAsync(timeout.Token),
+                        orders.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;
@@ -83,7 +93,7 @@ public static class PipelineComposition
             });
 
             return reachable ? Results.Ok(new { status = "ready" }) : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-        });
+        }).AllowAnonymous();
 
         return app;
     }
@@ -226,8 +236,13 @@ public static class PipelineComposition
     {
         if (app.Environment.IsDevelopment())
         {
-            app.MapGet("/", () => "Identity + Tenant + Access sample host is running.");
-            app.MapGet("/demo/public", () => "Anyone can read this.");
+            // Development-only sample endpoints: the two anonymous ones carry
+            // AllowAnonymous explicitly so the fallback policy (N-13) keeps
+            // their documented behaviour; they never exist outside Development.
+            app.MapGet("/", () => "Identity + Tenant + Access sample host is running.")
+                .AllowAnonymous();
+            app.MapGet("/demo/public", () => "Anyone can read this.")
+                .AllowAnonymous();
             app.MapGet("/demo/needs-login", () => "You are signed in.")
                 .RequireAuthorization();
             app.MapGet("/demo/needs-users-read", async (CoreKit.Access.Contracts.IPermissionChecker checker, CancellationToken ct) =>
@@ -252,7 +267,10 @@ public static class PipelineComposition
         // (Dev:EnableTokenEndpoints=true) + loopback callers only.
         if (app.Environment.IsDevelopment() && app.Configuration.GetValue<bool>("Dev:EnableTokenEndpoints"))
         {
-            var dev = app.MapGroup("/dev");
+            // AllowAnonymous: the loopback endpoint filter below is this
+            // surface's access control (Development + opt-in + loopback only);
+            // the fallback policy must not replace it with bearer auth (N-13).
+            var dev = app.MapGroup("/dev").AllowAnonymous();
             dev.AddEndpointFilter(async (ctx, next) =>
             {
                 if (ctx.HttpContext.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip))

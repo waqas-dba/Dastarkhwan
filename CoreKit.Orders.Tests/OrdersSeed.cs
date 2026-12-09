@@ -35,12 +35,14 @@ internal static class OrdersSeed
         FakeStoreGateway stores, FakeStorePublicLookup lookup,
         FakeCatalogOrderValidator validator, FakeStoreAvailability availability,
         FakeCatalogPublishedMenuReader menuReader,
-        FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus)
+        FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus,
+        FakeBranchOrderingSettingsReader? orderingSettings = null)
     {
         return new OrderService(db, tenant, new TestHttpContextAccessor(actor), time,
             permissions: permissions, tenantStatus: tenantStatus,
             stores: stores, branches: stores, availability: availability,
-            publicLookup: lookup, validator: validator, menuReader: menuReader);
+            publicLookup: lookup, validator: validator, menuReader: menuReader,
+            orderingSettings: orderingSettings ?? new FakeBranchOrderingSettingsReader());
     }
 
     /// <summary>Registers a tenant, its store and its main branch in every fake,
@@ -52,7 +54,8 @@ internal static class OrdersSeed
         FakeStoreGateway stores, FakeStorePublicLookup lookup,
         FakeCatalogOrderValidator validator, FakeStoreAvailability availability,
         FakeCatalogPublishedMenuReader menuReader,
-        FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus)
+        FakeOrdersPermissionChecker permissions, FakeOrdersTenantStatusChecker tenantStatus,
+        FakeBranchOrderingSettingsReader? orderingSettings = null)
     {
         var tenantId = Guid.NewGuid();
         tenant.Id = tenantId;
@@ -62,7 +65,7 @@ internal static class OrdersSeed
         lookup.AddBranch(Slug, branch.BranchId, BranchCode, "Main Branch");
 
         var service = Service(db, tenant, time, actor, stores, lookup, validator,
-            availability, menuReader, permissions, tenantStatus);
+            availability, menuReader, permissions, tenantStatus, orderingSettings);
 
         var burgerItemId = Guid.NewGuid();
         var friesItemId = Guid.NewGuid();

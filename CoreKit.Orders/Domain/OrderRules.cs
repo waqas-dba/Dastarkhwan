@@ -20,7 +20,14 @@ public static class OrderStatusTransitions
             },
             [OrderStatus.Confirmed] = new[] { OrderStatus.Preparing, OrderStatus.Cancelled },
             [OrderStatus.Preparing] = new[] { OrderStatus.Ready, OrderStatus.Cancelled },
-            [OrderStatus.Ready] = new[] { OrderStatus.Completed },
+            // D-115 (N-08): Ready is not a trap — an order that can no
+            // longer be handed over (customer gone, delivery permanently
+            // failed) must be voidable. Cancel from Ready requires a
+            // reason (RequiresReason already demands one for every cancel
+            // except from PendingConfirmation), and Completed still
+            // requires the terminal-for-type fulfillment, so this exit
+            // cannot skip the lifecycle.
+            [OrderStatus.Ready] = new[] { OrderStatus.Completed, OrderStatus.Cancelled },
             [OrderStatus.Completed] = Array.Empty<OrderStatus>(),
             [OrderStatus.Rejected] = Array.Empty<OrderStatus>(),
             [OrderStatus.Cancelled] = Array.Empty<OrderStatus>(),

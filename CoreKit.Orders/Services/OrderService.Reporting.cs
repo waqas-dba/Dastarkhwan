@@ -1,0 +1,327 @@
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Orders.Services;
+
+public sealed partial class OrderService
+{
+    // Reporting (A-04, D-130 — PRD §12): five grouped read operations
+    // beside the existing range summary, which is NOT touched — every
+    // measure below reuses the summary's definitions exactly
+    // (Completed-only sales; collected = AmountPaid − AmountRefunded
+    // over LIVE orders; dead orders count in totals only), so every
+    // report reconciles with GetOrderSummaryAsync over the same range.
+    //
+    // Aggregation discipline (D-115, N-22): ALL math is GroupBy /
+    // SumAsync / CountAsync IN THE DATABASE. The only in-memory steps
+    // are the payment-method zero-fill (two enum members) and the
+    // staff-activity merge (bounded by the tenant's staff count) —
+    // neither aggregates an order range.
+    //
+    // Authorization: orders.view at the endpoint filter AND re-checked
+    // in-layer (GuardAsync, fresh: false — the summary's own pattern).
+    // Branch scoping is the tenant query filter plus the optional
+    // branchId argument, identical to the summary (no branch-scoped
+    // role assignment exists yet — that is A-07's seam, not invented
+    // here).
+    //
+    // Tenancy on the child legs: ORD_OrderPayments / ORD_OrderItems /
+    // ORD_OrderStatusHistory carry no tenant query filter of their own
+    // (classification (b) child via parent), so those legs scope through
+    // a correlated parent-order predicate — the parent leg carries the
+    // tenant filter, the range and the branch filter in one place.
+
+    /// <summary>The report range cap (D-130): grouped reports are the
+    /// first unbounded-by-paging reads in the module, so the range is
+    /// bounded — inverted, or spanning more than 366 days, answers
+    /// orders.validation on every report operation. The existing
+    /// summary is deliberately NOT retro-fitted (recorded asymmetry).</summary>
+    private const int MaxReportRangeDays = 366;
+
+    private OrdersResult<T>? GuardReportRange<T>(DateTime fromUtc, DateTime toUtc)
+        => toUtc < fromUtc || toUtc - fromUtc > TimeSpan.FromDays(MaxReportRangeDays)
+            ? Fail<T>("orders.validation",
+                "The report range is invalid: the end must not precede the start, and the span must not exceed 366 days.", 400)
+            : null;
+
+    /// <summary>The range-scoped order set every order-based report leg
+    /// starts from (the tenant query filter applies on top).</summary>
+    private IQueryable<Order> ReportOrders(DateTime fromUtc, DateTime toUtc, Guid? branchId)
+    {
+        var q = _db.Orders.AsNoTracking()
+            .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc);
+        if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+        return q;
+    }
+
+    /// <summary>The summary's currency rule: the first order's currency
+    /// in range, else "PKR".</summary>
+    private async Task<string> ReportCurrencyAsync(IQueryable<Order> orders, CancellationToken ct)
+        => await orders.Select(x => x.Currency).FirstOrDefaultAsync(ct) ?? "PKR";
+
+    public async Task<OrdersResult<IReadOnlyList<DailySalesDto>>> GetDailySalesAsync(
+        DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<IReadOnlyList<DailySalesDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        if (GuardReportRange<IReadOnlyList<DailySalesDto>>(fromUtc, toUtc) is { } range)
+            return range;
+        var q = ReportOrders(fromUtc, toUtc, branchId);
+        var currency = await ReportCurrencyAsync(q, ct);
+        // Bucketed by UTC date of CreatedAtUtc (D-130): the module's
+        // existing date semantics — the summary's range is UTC and the
+        // order-number business date is already UTC; branch-local
+        // bucketing waits for a Store timezone port and is not
+        // improvised per-endpoint.
+        var groups = await q.GroupBy(x => x.CreatedAtUtc.Date)
+            .Select(g => new
+            {
+                Date = g.Key,
+                TotalOrders = g.Count(),
+                CompletedOrders = g.Count(x => x.OrderStatus == OrderStatus.Completed),
+                SalesTotal = g.Where(x => x.OrderStatus == OrderStatus.Completed)
+                    .Sum(x => (decimal?)x.Total),
+                CollectedAmount = g.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected)
+                    .Sum(x => (decimal?)(x.AmountPaid - x.AmountRefunded)),
+                OutstandingAmount = g.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected)
+                    .Sum(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded))),
+            })
+            .OrderBy(g => g.Date)
+            .ToListAsync(ct);
+        // Sparse by design (D-130): days without orders are absent; the
+        // client zero-fills for charting.
+        var rows = groups.Select(g => new DailySalesDto(
+            DateOnly.FromDateTime(g.Date), g.TotalOrders, g.CompletedOrders,
+            g.SalesTotal ?? 0m, g.CollectedAmount ?? 0m, g.OutstandingAmount ?? 0m,
+            currency)).ToArray();
+        return OrdersResult<IReadOnlyList<DailySalesDto>>.Success(rows);
+    }
+
+    public async Task<OrdersResult<IReadOnlyList<BranchSalesDto>>> GetBranchComparisonAsync(
+        DateTime fromUtc, DateTime toUtc, CancellationToken ct = default)
+    {
+        if (await GuardAsync<IReadOnlyList<BranchSalesDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        if (GuardReportRange<IReadOnlyList<BranchSalesDto>>(fromUtc, toUtc) is { } range)
+            return range;
+        var q = ReportOrders(fromUtc, toUtc, branchId: null);
+        var currency = await ReportCurrencyAsync(q, ct);
+        var groups = await q.GroupBy(x => x.BranchId)
+            .Select(g => new
+            {
+                BranchId = g.Key,
+                TotalOrders = g.Count(),
+                SalesTotal = g.Where(x => x.OrderStatus == OrderStatus.Completed)
+                    .Sum(x => (decimal?)x.Total),
+                CollectedAmount = g.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected)
+                    .Sum(x => (decimal?)(x.AmountPaid - x.AmountRefunded)),
+                OutstandingAmount = g.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected)
+                    .Sum(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded))),
+            })
+            .ToListAsync(ct);
+        var statusCounts = await q.GroupBy(x => new { x.BranchId, x.OrderStatus })
+            .Select(g => new { g.Key.BranchId, g.Key.OrderStatus, Count = g.Count() })
+            .ToListAsync(ct);
+        var countsByBranch = statusCounts
+            .GroupBy(x => x.BranchId)
+            .ToDictionary(g => g.Key, g => (IReadOnlyDictionary<OrderStatus, int>)g.ToDictionary(x => x.OrderStatus, x => x.Count));
+        var rows = groups
+            .OrderBy(g => g.BranchId)
+            .Select(g => new BranchSalesDto(g.BranchId, g.TotalOrders,
+                countsByBranch.TryGetValue(g.BranchId, out var counts)
+                    ? counts
+                    : new Dictionary<OrderStatus, int>(),
+                g.SalesTotal ?? 0m, g.CollectedAmount ?? 0m, g.OutstandingAmount ?? 0m,
+                currency)).ToArray();
+        return OrdersResult<IReadOnlyList<BranchSalesDto>>.Success(rows);
+    }
+
+    public async Task<OrdersResult<IReadOnlyList<PaymentMethodTotalDto>>> GetPaymentMethodTotalsAsync(
+        DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<IReadOnlyList<PaymentMethodTotalDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        if (GuardReportRange<IReadOnlyList<PaymentMethodTotalDto>>(fromUtc, toUtc) is { } range)
+            return range;
+        var currency = await ReportCurrencyAsync(ReportOrders(fromUtc, toUtc, branchId), ct);
+        // Bucketed by the day the money MOVED (the payment row's own
+        // CreatedAtUtc — D-130), unlike the order-date-based summary:
+        // this is the day-end cash-reconciliation question. The branch
+        // leg rides the parent order (child-via-parent correlation).
+        var groups = await _db.OrderPayments.AsNoTracking()
+            .Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc <= toUtc)
+            .Where(p => _db.Orders.Any(o => o.Id == p.OrderId
+                && (branchId == null || o.BranchId == branchId)))
+            .GroupBy(p => p.Method)
+            .Select(g => new
+            {
+                Method = g.Key,
+                CollectedAmount = g.Where(p => p.Status == PaymentStatus.Paid)
+                    .Sum(p => (decimal?)p.Amount),
+                RefundedAmount = g.Where(p => p.Status == PaymentStatus.Refunded)
+                    .Sum(p => (decimal?)p.Amount),
+            })
+            .ToListAsync(ct);
+        // Both enum members are always present (zero-filled): two rows
+        // maximum — filling them is not range aggregation.
+        var rows = Enum.GetValues<OrderPaymentMethod>().Select(method =>
+        {
+            var group = groups.FirstOrDefault(g => g.Method == method);
+            var collected = group?.CollectedAmount ?? 0m;
+            var refunded = group?.RefundedAmount ?? 0m;
+            return new PaymentMethodTotalDto(method, collected, refunded, collected - refunded, currency);
+        }).ToArray();
+        return OrdersResult<IReadOnlyList<PaymentMethodTotalDto>>.Success(rows);
+    }
+
+    public async Task<OrdersResult<IReadOnlyList<TopProductDto>>> GetTopProductsAsync(
+        DateTime fromUtc, DateTime toUtc, Guid? branchId = null, int limit = 10, CancellationToken ct = default)
+    {
+        if (await GuardAsync<IReadOnlyList<TopProductDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        if (GuardReportRange<IReadOnlyList<TopProductDto>>(fromUtc, toUtc) is { } range)
+            return range;
+        var take = Math.Clamp(limit, 1, 50);
+        // The LIVE order set (the summary's: Cancelled/Rejected
+        // excluded — a cancelled order's items were never sold), read
+        // from the item SNAPSHOTS through the parent-order correlation.
+        // Grouping carries the snapshot name beside the id: one
+        // MenuItemId carries one snapshot name per order, so a
+        // mid-range rename reads as two rows — the snapshot is the
+        // truth of what was sold under that name (D-130).
+        var rows = await _db.OrderItems.AsNoTracking()
+            .Where(i => _db.Orders.Any(o => o.Id == i.OrderId
+                && o.CreatedAtUtc >= fromUtc && o.CreatedAtUtc <= toUtc
+                && (branchId == null || o.BranchId == branchId)
+                && o.OrderStatus != OrderStatus.Cancelled && o.OrderStatus != OrderStatus.Rejected))
+            .GroupBy(i => new { i.MenuItemId, i.ProductName, i.VariantName })
+            .OrderByDescending(g => g.Sum(i => i.Quantity))
+            .ThenByDescending(g => g.Sum(i => i.LineTotal))
+            .ThenBy(g => g.Key.ProductName)
+            .Take(take)
+            .Select(g => new TopProductDto(g.Key.MenuItemId, g.Key.ProductName, g.Key.VariantName,
+                g.Sum(i => i.Quantity), g.Sum(i => i.LineTotal),
+                g.Select(i => i.OrderId).Distinct().Count()))
+            .ToListAsync(ct);
+        return OrdersResult<IReadOnlyList<TopProductDto>>.Success(rows);
+    }
+
+    public async Task<OrdersResult<IReadOnlyList<StaffActivityDto>>> GetStaffActivityAsync(
+        DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<IReadOnlyList<StaffActivityDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        if (GuardReportRange<IReadOnlyList<StaffActivityDto>>(fromUtc, toUtc) is { } range)
+            return range;
+        var byUser = new Dictionary<Guid, StaffActivityAccumulator>();
+        StaffActivityAccumulator For(Guid userId)
+            => byUser.TryGetValue(userId, out var acc) ? acc : byUser[userId] = new StaffActivityAccumulator();
+
+        var orders = ReportOrders(fromUtc, toUtc, branchId);
+
+        // Created: orders grouped by their creator (public/session
+        // placements carry no staff creator and are excluded by the
+        // null filter).
+        var created = await orders
+            .Where(x => x.CreatedByUserId != null)
+            .GroupBy(x => x.CreatedByUserId!.Value)
+            .Select(g => new { UserId = g.Key, Count = g.Count() })
+            .ToListAsync(ct);
+        foreach (var row in created) For(row.UserId).OrdersCreated = row.Count;
+
+        // Completed: the B-05 history stream's STATUS rows into
+        // Completed, by their actor (fulfillment rows carry the order's
+        // unchanged status as ToStatus, so the Kind leg is what keeps
+        // this a lifecycle count). The branch leg rides the parent
+        // order, like every child leg here.
+        var completed = await _db.OrderStatusHistory.AsNoTracking()
+            .Where(h => h.Kind == OrderHistoryKind.Status
+                && h.ActorKind == OrderActorKind.Staff
+                && h.ActorUserId != null
+                && h.ToStatus == OrderStatus.Completed
+                && h.CreatedAtUtc >= fromUtc && h.CreatedAtUtc <= toUtc)
+            .Where(h => _db.Orders.Any(o => o.Id == h.OrderId
+                && (branchId == null || o.BranchId == branchId)))
+            .GroupBy(h => h.ActorUserId!.Value)
+            .Select(g => new { UserId = g.Key, Count = g.Count() })
+            .ToListAsync(ct);
+        foreach (var row in completed) For(row.UserId).OrdersCompleted = row.Count;
+
+        // Money: payment rows grouped by their recorder, split by
+        // status, bucketed by the day the money moved (the
+        // payment-method leg's rule). PaymentsRecorded counts Paid rows
+        // (collections); refund rows surface in RefundsRecordedAmount.
+        var money = await _db.OrderPayments.AsNoTracking()
+            .Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc <= toUtc
+                && p.RecordedByUserId != null)
+            .Where(p => _db.Orders.Any(o => o.Id == p.OrderId
+                && (branchId == null || o.BranchId == branchId)))
+            .GroupBy(p => p.RecordedByUserId!.Value)
+            .Select(g => new
+            {
+                UserId = g.Key,
+                Recorded = g.Count(p => p.Status == PaymentStatus.Paid),
+                CollectedAmount = g.Where(p => p.Status == PaymentStatus.Paid)
+                    .Sum(p => (decimal?)p.Amount),
+                RefundedAmount = g.Where(p => p.Status == PaymentStatus.Refunded)
+                    .Sum(p => (decimal?)p.Amount),
+            })
+            .ToListAsync(ct);
+        foreach (var row in money)
+        {
+            var acc = For(row.UserId);
+            acc.PaymentsRecorded = row.Recorded;
+            acc.PaymentsCollectedAmount = row.CollectedAmount ?? 0m;
+            acc.RefundsRecordedAmount = row.RefundedAmount ?? 0m;
+        }
+
+        // Deliveries: the CURRENT rider assignment on orders placed in
+        // range (a snapshot of who holds deliveries now — D-130),
+        // grouped by the rider, not the assigner.
+        var deliveries = await orders
+            .Where(x => x.AssignedRiderUserId != null)
+            .GroupBy(x => x.AssignedRiderUserId!.Value)
+            .Select(g => new { UserId = g.Key, Count = g.Count() })
+            .ToListAsync(ct);
+        foreach (var row in deliveries) For(row.UserId).DeliveriesAssigned = row.Count;
+
+        // Sessions: table sessions opened in range, grouped by their
+        // waiter (sessions carry their own BranchId).
+        var sessions = _db.TableSessions.AsNoTracking()
+            .Where(x => x.OpenedAtUtc >= fromUtc && x.OpenedAtUtc <= toUtc
+                && x.WaiterUserId != null);
+        if (branchId is { } sessionBranch) sessions = sessions.Where(x => x.BranchId == sessionBranch);
+        var served = await sessions
+            .GroupBy(x => x.WaiterUserId!.Value)
+            .Select(g => new { UserId = g.Key, Count = g.Count() })
+            .ToListAsync(ct);
+        foreach (var row in served) For(row.UserId).SessionsServed = row.Count;
+
+        // The merge is over at most the tenant's staff count of rows —
+        // not range aggregation (D-130).
+        var rows = byUser
+            .OrderBy(kv => kv.Key)
+            .Select(kv => new StaffActivityDto(kv.Key,
+                kv.Value.OrdersCreated, kv.Value.OrdersCompleted,
+                kv.Value.PaymentsRecorded, kv.Value.PaymentsCollectedAmount,
+                kv.Value.RefundsRecordedAmount, kv.Value.DeliveriesAssigned,
+                kv.Value.SessionsServed))
+            .ToArray();
+        return OrdersResult<IReadOnlyList<StaffActivityDto>>.Success(rows);
+    }
+
+    /// <summary>Mutable per-user accumulator for the staff-activity
+    /// merge: each grouped leg fills its own fields, so a user who
+    /// appears in only one leg still surfaces with the rest zero.</summary>
+    private sealed class StaffActivityAccumulator
+    {
+        public int OrdersCreated;
+        public int OrdersCompleted;
+        public int PaymentsRecorded;
+        public decimal PaymentsCollectedAmount;
+        public decimal RefundsRecordedAmount;
+        public int DeliveriesAssigned;
+        public int SessionsServed;
+    }
+}

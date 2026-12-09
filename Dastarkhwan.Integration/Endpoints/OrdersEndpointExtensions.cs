@@ -27,14 +27,41 @@ public static class OrdersEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("orders.create").RequireRateLimiting("tenant.write");
         group.MapGet("/", async (int? page, int? pageSize, OrderStatus? status, OrderChannel? channel,
                 OrderType? orderType, Guid? branchId, DateTime? fromUtc, DateTime? toUtc, string? search,
+                PaymentStatus? paymentStatus,
                 IOrderService service, CancellationToken ct) =>
             Results.Ok(await service.ListOrdersAsync(
                 new OrderListQuery(Status: status, Channel: channel, OrderType: orderType, BranchId: branchId,
-                    FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: page ?? 1, PageSize: pageSize ?? 20), ct)))
+                    FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: page ?? 1, PageSize: pageSize ?? 20,
+                    PaymentStatus: paymentStatus), ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
         group.MapGet("/summary", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderSummaryAsync(fromUtc, toUtc, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        // Reporting (A-04, D-130): the five grouped reads beside the
+        // summary — same orders.view permission (endpoint filter; the
+        // service re-checks in-layer), same range parameters. Literal
+        // /reports/* routes, mapped with the other literals above
+        // /{orderId:guid}.
+        group.MapGet("/reports/daily", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetDailySalesAsync(fromUtc, toUtc, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/reports/branches", async (DateTime fromUtc, DateTime toUtc,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetBranchComparisonAsync(fromUtc, toUtc, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/reports/payment-methods", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetPaymentMethodTotalsAsync(fromUtc, toUtc, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/reports/top-products", async (DateTime fromUtc, DateTime toUtc, Guid? branchId, int? limit,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetTopProductsAsync(fromUtc, toUtc, branchId, limit ?? 10, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapGet("/reports/staff-activity", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetStaffActivityAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
         // Orders CSV export (D-127, B-19): the list query's own filters,
         // exported under the same orders.view read permission; the service
@@ -44,10 +71,12 @@ public static class OrdersEndpointExtensions
         // the other literal routes above it for readability.
         group.MapGet("/export.csv", async (OrderStatus? status, OrderChannel? channel,
                 OrderType? orderType, Guid? branchId, DateTime? fromUtc, DateTime? toUtc, string? search,
+                PaymentStatus? paymentStatus,
                 IOrderExportService service, CancellationToken ct) =>
             ToFile(await service.ExportOrdersCsvAsync(
                 new OrderListQuery(Status: status, Channel: channel, OrderType: orderType, BranchId: branchId,
-                    FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: 1, PageSize: 1), ct)))
+                    FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: 1, PageSize: 1,
+                    PaymentStatus: paymentStatus), ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
         // Staff order-notification inbox (D-119, F3): the Orders mirror of
         // the Subscription alert inbox routes — list and unread count are
@@ -293,6 +322,42 @@ public static class OrdersEndpointExtensions
             }
             if (request is null) return NotFoundPublicOrder();
             return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber, request.Phone ?? string.Empty, ct));
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        // A-11 (D-129): the customer self-cancel — a clone of the
+        // status-lookup handler above, discipline for discipline:
+        // anonymous, the store.public rate limit, no-store, the body
+        // read BY HAND under the same 4 KB cap into
+        // PublicOrderCancelRequest, and a malformed/oversized/null body
+        // IS an unknown order (the one identical orders.not_found).
+        // The service owns every other answer (invalid_transition for a
+        // found-but-no-longer-pending order, refund_required for a paid
+        // one) — neither is an existence signal beyond what the status
+        // lookup already shows the number+phone credential holder.
+        app.MapPost("/s/{slug}/orders/{orderNumber}/cancel", async (string slug, string orderNumber,
+            HttpContext http, IOrderPublicService service, CancellationToken ct) =>
+        {
+            NoStore(http);
+            if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+            PublicOrderCancelRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+                }
+                request = JsonSerializer.Deserialize<PublicOrderCancelRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return NotFoundPublicOrder();
+            }
+            if (request is null) return NotFoundPublicOrder();
+            return ToHttp(await service.CancelPublicOrderAsync(slug, orderNumber,
+                request with { Phone = request.Phone ?? string.Empty }, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         // D-119 (F2): the public receipt — a clone of the status-lookup
         // handler above, same discipline: POST with the phone in the body,

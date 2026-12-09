@@ -451,6 +451,134 @@ public sealed class OrdersHttpTests
             NormalizeTraceId(await oversizedResponse.Content.ReadAsStringAsync()));
     }
 
+    [Fact]
+    public async Task Public_cancel_is_anonymous_and_oracle_free_including_malformed_bodies()
+    {
+        // A-11 (D-129): the customer self-cancel is a clone of the status
+        // lookup — POST, phone in the body, hand-read under the 4 KB cap,
+        // anonymous — and EVERY lookup failure (unknown number, wrong
+        // phone, unknown store, malformed or oversized body) is the one
+        // identical orders.not_found. (A full cancel SUCCESS needs a
+        // sellable branch this fixture does not seed; it is proven at
+        // the service layer by OrdersPublicCancelTests.)
+        var unknownNumber = await PostPublicCancel("DK-main-20261208-0001", "03001234567");
+        var otherPhone = await PostPublicCancel("DK-main-20261208-0001", "03007654321");
+
+        Assert.Equal(HttpStatusCode.NotFound, unknownNumber.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, otherPhone.StatusCode);
+        var firstBody = await unknownNumber.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(firstBody))
+            Assert.Equal("orders.not_found", doc.RootElement.GetProperty("errorCode").GetString());
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await otherPhone.Content.ReadAsStringAsync()));
+
+        using var unknownStoreRequest = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.UnknownSlug}/orders/DK-main-20261208-0001/cancel");
+        unknownStoreRequest.Content = JsonContent.Create(new { phone = "03001234567" });
+        using var unknownStoreResponse = await Client.SendAsync(unknownStoreRequest);
+        Assert.Equal(HttpStatusCode.NotFound, unknownStoreResponse.StatusCode);
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await unknownStoreResponse.Content.ReadAsStringAsync()));
+
+        // A malformed body is indistinguishable from an unknown order —
+        // never a framework 400 shape.
+        using var malformedRequest = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001/cancel");
+        malformedRequest.Content = new StringContent("{not json", Encoding.UTF8, "application/json");
+        using var malformedResponse = await Client.SendAsync(malformedRequest);
+        Assert.Equal(HttpStatusCode.NotFound, malformedResponse.StatusCode);
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await malformedResponse.Content.ReadAsStringAsync()));
+
+        // An oversized body (> 4 KB) collapses to the same not-found.
+        var padded = new string('x', 5 * 1024);
+        using var oversizedRequest = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001/cancel");
+        oversizedRequest.Content = new StringContent(
+            $$"""{"phone":"{{padded}}"}""", Encoding.UTF8, "application/json");
+        using var oversizedResponse = await Client.SendAsync(oversizedRequest);
+        Assert.Equal(HttpStatusCode.NotFound, oversizedResponse.StatusCode);
+        Assert.Equal(NormalizeTraceId(firstBody),
+            NormalizeTraceId(await oversizedResponse.Content.ReadAsStringAsync()));
+    }
+
+    [Fact]
+    public async Task Public_cancel_exists_only_as_a_post_with_the_phone_in_the_body()
+    {
+        // The cancel path exists only as POST (the phone-in-URL shape is
+        // dead, exactly like the status lookup): a GET serves no order
+        // data. The exact refusal shape is pipeline-dependent (401 from
+        // the fallback policy, 404 or 405) — the invariant is that no
+        // cancel or order data is reachable by GET.
+        using var getResponse = await Client.GetAsync(
+            $"/s/{WebHttpSeed.PublicSlug}/orders/DK-main-20261208-0001/cancel?phone=03001234567");
+        Assert.Contains(getResponse.StatusCode,
+            new[] { HttpStatusCode.Unauthorized, HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
+        Assert.DoesNotContain("orderNumber",
+            await getResponse.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
+    // -- Reporting (A-04) ---------------------------------------------------
+
+    private static readonly string[] ReportRoutes =
+    {
+        "/orders/reports/daily?fromUtc=2026-01-01T00:00:00Z&toUtc=2026-12-31T00:00:00Z",
+        "/orders/reports/branches?fromUtc=2026-01-01T00:00:00Z&toUtc=2026-12-31T00:00:00Z",
+        "/orders/reports/payment-methods?fromUtc=2026-01-01T00:00:00Z&toUtc=2026-12-31T00:00:00Z",
+        "/orders/reports/top-products?fromUtc=2026-01-01T00:00:00Z&toUtc=2026-12-31T00:00:00Z",
+        "/orders/reports/staff-activity?fromUtc=2026-01-01T00:00:00Z&toUtc=2026-12-31T00:00:00Z",
+    };
+
+    [Fact]
+    public async Task The_report_routes_answer_for_the_owner_and_reject_anonymous_callers()
+    {
+        foreach (var route in ReportRoutes)
+        {
+            var (status, body) = await _fx.SendAsync(HttpMethod.Get, route, _fx.TenantAToken);
+            Assert.Equal(HttpStatusCode.OK, status);
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal(JsonValueKind.Array, doc.RootElement.ValueKind);
+
+            var (anonStatus, _) = await _fx.SendAsync(HttpMethod.Get, route, null);
+            Assert.Equal(HttpStatusCode.Unauthorized, anonStatus);
+        }
+
+        // The range guard rides through HTTP: an inverted range is the
+        // service's orders.validation, not a framework shape.
+        var (badStatus, badBody) = await _fx.SendAsync(HttpMethod.Get,
+            "/orders/reports/daily?fromUtc=2026-12-31T00:00:00Z&toUtc=2026-01-01T00:00:00Z", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.BadRequest, badStatus);
+        using var badDoc = JsonDocument.Parse(badBody);
+        Assert.Equal("orders.validation", badDoc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task The_payment_status_parameter_passes_through_on_the_orders_list()
+    {
+        // A-04 (D-130): "unpaid bills" is the existing list with
+        // paymentStatus bound (0 = Unpaid — the host carries no
+        // string-enum converter).
+        var (status, body) = await _fx.SendAsync(HttpMethod.Get,
+            "/orders/?paymentStatus=0", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal(0, doc.RootElement.GetProperty("totalCount").GetInt32());
+    }
+
+    [Fact]
+    public async Task A_report_route_without_a_tenant_scope_is_refused_by_the_access_filter()
+    {
+        // Same RequireAccess contract as the staff routes: an
+        // authenticated user with NO tenant scope is refused (400)
+        // before the service is reached.
+        var token = await RegisterVerifyLoginNoTenantAsync("reports");
+
+        var (status, body) = await _fx.SendAsync(HttpMethod.Get, ReportRoutes[0], token);
+
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.DoesNotContain("salesTotal", body, StringComparison.Ordinal);
+    }
+
     // -- Helpers ------------------------------------------------------------
 
     private async Task<HttpResponseMessage> PostPublicOrder(string slug, string branchCode, string idempotencyKey)
@@ -478,6 +606,14 @@ public sealed class OrdersHttpTests
         return await Client.SendAsync(request);
     }
 
+    private async Task<HttpResponseMessage> PostPublicCancel(string orderNumber, string phone)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"/s/{WebHttpSeed.PublicSlug}/orders/{orderNumber}/cancel");
+        request.Content = JsonContent.Create(new { phone });
+        return await Client.SendAsync(request);
+    }
+
     private async Task<HttpResponseMessage> PostPublicReceipt(string orderNumber, string phone)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post,
@@ -497,7 +633,15 @@ public sealed class OrdersHttpTests
         // first caller's already-consumed verification token and
         // verify-email rightly rejects it as invalid.
         var email = $"webhttp.orders.noperm+{caller}@example.com";
-        var mobile = caller == "discount" ? "03001110010" : "03001110009";
+        var mobile = caller switch
+        {
+            "discount" => "03001110010",
+            // A-04: the reports caller needs its OWN mobile too — the
+            // number is a unique login identifier, so reusing the staff
+            // caller's number makes this registration fail validation.
+            "reports" => "03001110011",
+            _ => "03001110009",
+        };
         const string password = "WebHttp!NoPerm-2026";
         var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/identity/auth/register", null,
             new { email, password, displayName = "No Permissions", mobile });

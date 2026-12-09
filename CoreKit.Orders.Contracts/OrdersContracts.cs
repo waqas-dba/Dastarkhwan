@@ -297,7 +297,12 @@ public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
 /// search over order number / customer phone. Paging is bounded by the service.</summary>
 public sealed record OrderListQuery(OrderStatus? Status = null, OrderChannel? Channel = null,
     OrderType? OrderType = null, Guid? BranchId = null, DateTime? FromUtc = null, DateTime? ToUtc = null,
-    string? Search = null, int Page = 1, int PageSize = 20);
+    string? Search = null, int Page = 1, int PageSize = 20,
+    // A-04 (D-130): the payment-status filter, appended — "unpaid bills"
+    // is this list with PaymentStatus = Unpaid. The B-19 CSV export runs
+    // over the same ApplyListFilters predicates, so it inherits the
+    // filter unchanged.
+    PaymentStatus? PaymentStatus = null);
 
 /// <summary>
 /// One kitchen-queue entry (design §10.4): item snapshots and the customer NAME
@@ -332,10 +337,62 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
     decimal SubtotalTotal = 0m, decimal DiscountAmountTotal = 0m,
     decimal TaxAmountTotal = 0m, decimal DeliveryChargeTotal = 0m);
 
+// ---------------------------------------------------------------------------
+// Reporting (A-04, D-130 — PRD §12)
+// ---------------------------------------------------------------------------
+
+/// <summary>One UTC day of trading. SalesTotal/CollectedAmount use the
+/// EXACT GetOrderSummaryAsync definitions (Completed-only sales;
+/// collected = AmountPaid − AmountRefunded over the day's live orders),
+/// so the series sums to the range summary over the same range. The
+/// series is SPARSE: only days with at least one order appear; the
+/// client zero-fills for charting.</summary>
+public sealed record DailySalesDto(DateOnly Date, int TotalOrders, int CompletedOrders,
+    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency);
+
+/// <summary>One branch's figures over the range — the summary's measure
+/// set, grouped by branch instead of collapsed. BranchName is NOT an
+/// Orders fact (D-119 boundary): ids only; the client composes names
+/// from Store's staff branch list, which it already holds.</summary>
+public sealed record BranchSalesDto(Guid BranchId, int TotalOrders,
+    IReadOnlyDictionary<OrderStatus, int> CountByStatus,
+    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency);
+
+/// <summary>Money actually moved, grouped by method, over PAYMENT rows
+/// whose CreatedAtUtc falls in the range (the day the money moved — the
+/// day-end cash-reconciliation question). Collected sums Status=Paid
+/// rows; Refunded sums Status=Refunded rows; Net = Collected − Refunded.
+/// Both enum members are always present (zero-filled).</summary>
+public sealed record PaymentMethodTotalDto(OrderPaymentMethod Method,
+    decimal CollectedAmount, decimal RefundedAmount, decimal NetAmount, string Currency);
+
+/// <summary>One best-seller row over the order-item SNAPSHOTS (names and
+/// prices as sold — no Catalog read, D-006). Quantity is the ranking
+/// key; ties break by revenue, then product name.</summary>
+public sealed record TopProductDto(Guid MenuItemId, string ProductName, string? VariantName,
+    int QuantitySold, decimal Revenue, int OrderCount);
+
+/// <summary>One staff member's activity over the range, from the actor
+/// facts already recorded on orders/history/payments/sessions. UserId
+/// only — Identity owns display names (module boundary).
+/// DeliveriesAssigned is the CURRENT assignment snapshot (who holds
+/// deliveries placed in the range), not a historical assignment log.</summary>
+public sealed record StaffActivityDto(Guid UserId, int OrdersCreated, int OrdersCompleted,
+    int PaymentsRecorded, decimal PaymentsCollectedAmount, decimal RefundsRecordedAmount,
+    int DeliveriesAssigned, int SessionsServed);
+
 /// <summary>The public status-lookup request body (D-115, N-20): the
 /// customer's phone travels in a POST body, never in a URL query string
 /// (URLs are logged by proxies and browsers; a phone number is PII).</summary>
 public sealed record PublicOrderStatusRequest(string Phone);
+
+/// <summary>The public cancel request body (A-11, D-129): the customer's
+/// phone, in a POST body exactly like the status/receipt lookups (D-115,
+/// N-20) — never in a URL. Reason is optional: the transition table
+/// requires no reason for a cancel from PendingConfirmation, and a
+/// customer who mis-ordered owes no explanation; when given it is stored
+/// on the history row (≤500, the history column's limit).</summary>
+public sealed record PublicOrderCancelRequest(string Phone, string? Reason = null);
 
 // ---------------------------------------------------------------------------
 // Receipt (D-119, F2 — PRD §8)
@@ -749,6 +806,36 @@ public interface IOrderService
     /// sales from Completed only; collected kept separate from totals.</summary>
     Task<OrdersResult<OrderSummaryReportDto>> GetOrderSummaryAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
 
+    /// <summary>Daily sales series over a range (orders.view; A-04,
+    /// D-130): the summary's measures bucketed by UTC day, sparse,
+    /// ascending. An inverted range or a span over 366 days answers
+    /// orders.validation.</summary>
+    Task<OrdersResult<IReadOnlyList<DailySalesDto>>> GetDailySalesAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
+
+    /// <summary>Branch comparison over a range (orders.view; A-04,
+    /// D-130): the summary's measures grouped by branch. A branch with
+    /// no orders in range is absent. Same range guard as the daily
+    /// series.</summary>
+    Task<OrdersResult<IReadOnlyList<BranchSalesDto>>> GetBranchComparisonAsync(DateTime fromUtc, DateTime toUtc, CancellationToken ct = default);
+
+    /// <summary>Cash/digital totals over a range (orders.view; A-04,
+    /// D-130): payment rows grouped by method, bucketed by the day the
+    /// money moved (payment CreatedAtUtc). Both methods always present,
+    /// zero-filled. Same range guard.</summary>
+    Task<OrdersResult<IReadOnlyList<PaymentMethodTotalDto>>> GetPaymentMethodTotalsAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
+
+    /// <summary>Best sellers over a range (orders.view; A-04, D-130):
+    /// item snapshots of LIVE orders (Cancelled/Rejected excluded),
+    /// ranked by quantity sold. Limit defaults to 10, clamped to
+    /// [1, 50]. Same range guard.</summary>
+    Task<OrdersResult<IReadOnlyList<TopProductDto>>> GetTopProductsAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, int limit = 10, CancellationToken ct = default);
+
+    /// <summary>Staff/waiter activity over a range (orders.view; A-04,
+    /// D-130): counts and amounts from the actor facts already recorded
+    /// on orders, status history, payments and table sessions. User ids
+    /// only. Same range guard.</summary>
+    Task<OrdersResult<IReadOnlyList<StaffActivityDto>>> GetStaffActivityAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
+
     /// <summary>The itemized receipt for one order (orders.view, D-119/F2):
     /// a projection over the order's frozen snapshots plus its payments.
     /// A foreign tenant's order is orders.not_found.</summary>
@@ -907,6 +994,20 @@ public interface IOrderPublicService
     /// composes it from Store's public profile (see PublicOrderReceiptDto).</summary>
     Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(string? slug, string? orderNumber,
         string? phone, CancellationToken ct = default);
+
+    /// <summary>Cancels a customer's own order from the public plane
+    /// (A-11, D-129): the order number + phone credential of the status
+    /// lookup, only from PendingConfirmation, only while no collected
+    /// money is outstanding (the D-115 refund gate — a paid order stays
+    /// staff-handled). Success returns the same minimal projection as
+    /// the status lookup. Lookup failures are the one identical
+    /// orders.not_found; a found order that can no longer be
+    /// customer-cancelled answers orders.invalid_transition, and a
+    /// paid one orders.refund_required — neither is an existence
+    /// signal beyond what the status lookup already shows the
+    /// credential holder.</summary>
+    Task<OrdersResult<PublicOrderStatusDto>> CancelPublicOrderAsync(string? slug, string? orderNumber,
+        PublicOrderCancelRequest request, CancellationToken ct = default);
 
     /// <summary>Places a customer dine-in order from a table QR scan
     /// (D-121, F5): the token resolves through Store's

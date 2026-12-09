@@ -1041,6 +1041,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private static IQueryable<Order> ApplyListFilters(IQueryable<Order> q, OrderListQuery query)
     {
         if (query.Status is { } status) q = q.Where(x => x.OrderStatus == status);
+        // A-04 (D-130): the payment-status leg — "unpaid bills" is the
+        // list (and, through this shared method, the export) filtered
+        // to PaymentStatus.Unpaid.
+        if (query.PaymentStatus is { } paymentStatus) q = q.Where(x => x.PaymentStatus == paymentStatus);
         if (query.Channel is { } channel) q = q.Where(x => x.Channel == channel);
         if (query.OrderType is { } type) q = q.Where(x => x.OrderType == type);
         if (query.BranchId is { } branchId) q = q.Where(x => x.BranchId == branchId);
@@ -1210,8 +1214,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // D-119 (F3): a cancel notifies the staff inbox in the same save —
         // a cancel can hit a confirmed/preparing order other staff are
         // working. Rejected is deliberately not notified (see
-        // OrderNotificationKind). There is no customer-cancel path in the
-        // module — every cancel arrives through this staff transition.
+        // OrderNotificationKind). This is the STAFF cancel; the customer
+        // self-cancel (A-11, D-129) performs the same writes on the
+        // public plane beside GetPublicOrderStatusAsync, with
+        // ActorKind = Customer.
         if (to == OrderStatus.Cancelled)
             StageNotification(order, OrderNotificationKind.OrderCancelled);
         _db.OrderStatusHistory.Add(new OrderStatusHistory
@@ -1553,6 +1559,110 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     }
 
     /// <summary>
+    /// Customer self-service cancellation (A-11, D-129 — PRD §4): the
+    /// public plane's one WRITE. The credential is the status lookup's
+    /// (order number + phone, resolved through the same
+    /// <see cref="FindPublicOrderAsync"/> discipline, tracked), so every
+    /// lookup failure is the one identical orders.not_found — including a
+    /// suspended tenant's order, whose store does not resolve publicly
+    /// in the first place (the ST-09 hidden-store discipline inside
+    /// IStorePublicLookup; deliberately NO tenant-status check here).
+    /// A FOUND order answers honestly: dine-in session orders and any
+    /// order past PendingConfirmation answer orders.invalid_transition,
+    /// and a paid pending order answers the D-115 orders.refund_required
+    /// — the caller holds the credential and the status lookup already
+    /// reveals the state to it, so neither answer discloses anything.
+    /// The writes mirror TransitionAsync's cancel block in the same
+    /// transaction (status + stamp rotation, a Kind=Status history row
+    /// with ActorKind = Customer — the enum value's first use — and the
+    /// same staged OrderCancelled staff notification), but are performed
+    /// here rather than through TransitionAsync: that operation is
+    /// permission-guarded staff machinery with a hard-coded staff actor,
+    /// and the public plane has no authenticated actor. The transition
+    /// TABLE and the refund gate remain the single shared definitions.
+    /// </summary>
+    public async Task<OrdersResult<PublicOrderStatusDto>> CancelPublicOrderAsync(
+        string? slug, string? orderNumber, PublicOrderCancelRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var order = await FindPublicOrderAsync(slug, orderNumber, request.Phone, ct, tracked: true);
+        if (order is null)
+            return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
+        // Dine-in exclusion (D-129): a session order is one line of a
+        // running bill staff manage; cancelling it from the public plane
+        // would corrupt the bill's bookkeeping — the session/staff path
+        // owns it.
+        if (order.TableSessionId is not null)
+            return Fail<PublicOrderStatusDto>("orders.invalid_transition",
+                "A dine-in order belongs to a table session and cannot be cancelled here.", 409);
+        // State gate (D-129): customer-cancel lives only in the window
+        // before staff confirmation. The IsAllowed re-check is defence
+        // in depth — the equality above already implies it, and the
+        // table stays the single definition of legal moves.
+        if (order.OrderStatus != OrderStatus.PendingConfirmation
+            || !OrderStatusTransitions.IsAllowed(order.OrderStatus, OrderStatus.Cancelled))
+            return Fail<PublicOrderStatusDto>("orders.invalid_transition",
+                $"An order in {order.OrderStatus} cannot be cancelled by the customer.", 409);
+        // Refund gate (D-115, verbatim rule): collected, unrefunded
+        // money keeps the order staff-handled — staff record the refund,
+        // then cancel. The public plane never moves money.
+        if (order.AmountPaid - order.AmountRefunded > 0)
+            return Fail<PublicOrderStatusDto>("orders.refund_required",
+                "A refund for the full collected amount must be recorded before this order can be cancelled or rejected.", 409);
+        // Length guard (ORD-17 F-6 pattern): Reason is stored in a
+        // 500-char column. No reason is REQUIRED (the table demands
+        // none from PendingConfirmation).
+        var reason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim();
+        if ((reason?.Length ?? 0) > 500)
+            return Fail<PublicOrderStatusDto>("orders.validation",
+                "The reason exceeds its maximum length of 500 characters.", 400);
+
+        var from = order.OrderStatus;
+        order.OrderStatus = OrderStatus.Cancelled;
+        order.UpdatedAtUtc = UtcNow;
+        order.ConcurrencyStamp = Guid.NewGuid();
+        StageNotification(order, OrderNotificationKind.OrderCancelled);
+        _db.OrderStatusHistory.Add(new OrderStatusHistory
+        {
+            Id = Guid.NewGuid(),
+            OrderId = order.Id,
+            // B-05's discriminator: a lifecycle transition is a Status
+            // row (the default), never a Fulfillment row.
+            Kind = OrderHistoryKind.Status,
+            FromStatus = from,
+            ToStatus = OrderStatus.Cancelled,
+            ActorUserId = null,
+            ActorKind = OrderActorKind.Customer,
+            Reason = reason,
+            CreatedAtUtc = UtcNow,
+        });
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // The race guard (D-129): a competing write rotated the
+            // stamp first. Re-read the status — if staff confirmed the
+            // order in the window, the honest answer is
+            // invalid_transition; anything else is the plain conflict.
+            _db.ChangeTracker.Clear();
+            var current = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.Id == order.Id)
+                .Select(x => (OrderStatus?)x.OrderStatus)
+                .FirstOrDefaultAsync(ct);
+            if (current is { } status && status != OrderStatus.PendingConfirmation)
+                return Fail<PublicOrderStatusDto>("orders.invalid_transition",
+                    $"An order in {status} cannot be cancelled by the customer.", 409);
+            return Fail<PublicOrderStatusDto>("orders.concurrency_conflict",
+                "The order was changed by someone else; reload and retry.", 409);
+        }
+        return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
+            order.OrderNumber, order.OrderStatus, order.PaymentStatus, order.FulfillmentStatus,
+            order.Total, order.Currency, order.CreatedAtUtc));
+    }
+
+    /// <summary>
     /// The one public-plane order lookup (D-119 extraction): resolves the
     /// store through Store's public lookup, normalizes the phone, and loads
     /// the order (items/modifiers included, tracking-free) under
@@ -1563,15 +1673,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     /// surface the one identical orders.not_found (no oracle).
     /// </summary>
     private async Task<Order?> FindPublicOrderAsync(
-        string? slug, string? orderNumber, string? phone, CancellationToken ct)
+        string? slug, string? orderNumber, string? phone, CancellationToken ct, bool tracked = false)
     {
         var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
         var normalizedPhone = OrdersPhone.Normalize(phone);
         if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
             return null;
         var number = orderNumber.Trim();
-        return await _db.Orders.IgnoreQueryFilters().AsNoTracking()
-            .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+        var query = _db.Orders.IgnoreQueryFilters();
+        if (!tracked)
+            query = query.AsNoTracking()
+                .Include(x => x.Items).ThenInclude(i => i.Modifiers);
+        // The tracked variant (A-11's cancel — the one public-plane
+        // WRITE) loads the bare order row: the transition needs no
+        // navigation properties, and tracking is what lets its save
+        // carry the concurrency stamp.
+        return await query
             .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
                 && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
     }

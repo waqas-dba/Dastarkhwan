@@ -1,0 +1,472 @@
+using CoreKit.Orders.Contracts;
+using CoreKit.Orders.Persistence;
+using Microsoft.Data.Sqlite;
+using Xunit;
+using CoreKit.Orders.Tests.Support;
+
+namespace CoreKit.Orders.Tests;
+
+/// <summary>
+/// Reporting (A-04, D-130 — PRD §12): the five grouped reads beside the
+/// existing summary. Every measure reuses the summary's definitions
+/// (Completed-only sales; collected = AmountPaid − AmountRefunded over
+/// live orders), payment-method totals bucket by the day the money
+/// MOVED, top products rank the live set's item snapshots, and staff
+/// activity reads the already-recorded actor facts. All scenarios are
+/// driven through the real creation / transition / payment surfaces
+/// with the scenario clock moved between days — never seeded rows.
+/// </summary>
+public sealed class OrdersReportingTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+    private readonly TestDb _testDb = TestDb.Create();
+    private readonly OrdersDbContext _db;
+    private readonly TestTenant _tenant = new();
+    private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero) };
+    private readonly Guid _actor = Guid.NewGuid();
+    private readonly FakeStoreGateway _stores = new();
+    private readonly FakeStorePublicLookup _lookup = new();
+    private readonly FakeCatalogOrderValidator _validator = new();
+    private readonly FakeStoreAvailability _availability = new();
+    private readonly FakeOrdersPermissionChecker _permissions = new(allowAll: true);
+    private readonly FakeOrdersTenantStatusChecker _tenantStatus = new();
+    private readonly FakeCatalogPublishedMenuReader _menuReader = new();
+    private readonly FakeBranchOrderingSettingsReader _settings = new();
+    private readonly FakeOrdersStaffMembershipChecker _membership = new();
+
+    private static readonly DateTime From = new(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime To = new(2026, 12, 8, 23, 59, 59, DateTimeKind.Utc);
+
+    public OrdersReportingTests()
+    {
+        _connection.Open();
+        _db = new OrdersDbContext(_testDb.Builder<OrdersDbContext>(_connection).Options, _tenant);
+        _db.Database.EnsureCreated();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
+
+    private OrdersScenario Build() => OrdersSeed.Build(_db, _tenant, _time, _actor, _stores, _lookup,
+        _validator, _availability, _menuReader, _permissions, _tenantStatus, _settings, _membership);
+
+    private void SetDay(int day) =>
+        _time.Now = new DateTimeOffset(2026, 12, day, 10, 0, 0, TimeSpan.Zero);
+
+    private static CreateStaffOrderRequest Lines(OrdersScenario s, string key, params OrderLineRequest[] lines)
+        => OrdersSeed.StaffRequest(s, key) with { Lines = lines };
+
+    private async Task PayAsync(OrdersScenario s, OrderDetailDto order, OrderPaymentMethod method, string key)
+    {
+        var paid = await s.Service.RecordPaymentAsync(order.Id,
+            new RecordOrderPaymentRequest(order.Total, method, key));
+        Assert.True(paid.IsSuccess, paid.Failure?.Code);
+    }
+
+    // -- Daily series ----------------------------------------------------
+
+    [Fact]
+    public async Task The_daily_series_groups_orders_by_utc_day()
+    {
+        var s = Build();
+        SetDay(6);
+        await OrdersSeed.CreatePendingAsync(s, "day-6");
+        SetDay(7);
+        await OrdersSeed.CreateCompletedAsync(s, "day-7");
+        SetDay(8);
+        var day8 = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "day-8", quantity: 1));
+        Assert.True(day8.IsSuccess, day8.Failure?.Code);
+
+        var result = await s.Service.GetDailySalesAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var rows = result.Value!;
+        Assert.Equal(3, rows.Count);
+        Assert.Equal(new[] { new DateOnly(2026, 12, 6), new DateOnly(2026, 12, 7), new DateOnly(2026, 12, 8) },
+            rows.Select(r => r.Date).ToArray());
+        Assert.All(rows, r => Assert.Equal(1, r.TotalOrders));
+        // Only day 7 has a sale (Completed-only); the completed order is
+        // unpaid, so its 1000 sits in day 7's outstanding, not collected.
+        Assert.Equal(0m, rows[0].SalesTotal);
+        Assert.Equal(1000m, rows[1].SalesTotal);
+        Assert.Equal(1, rows[1].CompletedOrders);
+        Assert.Equal(0m, rows[2].SalesTotal);
+        Assert.Equal(1000m, rows[0].OutstandingAmount);
+        Assert.Equal(1000m, rows[1].OutstandingAmount);
+        Assert.Equal(500m, rows[2].OutstandingAmount);
+        Assert.All(rows, r => Assert.Equal("PKR", r.Currency));
+    }
+
+    [Fact]
+    public async Task The_daily_series_reconciles_with_the_range_summary()
+    {
+        var s = Build();
+        SetDay(7);
+        var completed = await OrdersSeed.CreateCompletedAsync(s, "rec-a");
+        await PayAsync(s, completed, OrderPaymentMethod.Cash, "rec-a-pay");
+        var confirmed = await OrdersSeed.CreateConfirmedAsync(s, "rec-b");
+        Assert.Equal(1000m, confirmed.Total);
+        var cancelled = await OrdersSeed.CreatePendingAsync(s, "rec-c");
+        await OrdersSeed.TransitionAsync(s, cancelled, OrderStatus.Cancelled);
+
+        var daily = await s.Service.GetDailySalesAsync(From, To);
+        Assert.True(daily.IsSuccess, daily.Failure?.Code);
+        var summary = await s.Service.GetOrderSummaryAsync(From, To);
+        Assert.True(summary.IsSuccess, summary.Failure?.Code);
+
+        var dailyRows = daily.Value!;
+        Assert.Equal(summary.Value!.TotalOrders, dailyRows.Sum(r => r.TotalOrders));
+        Assert.Equal(summary.Value.SalesTotal, dailyRows.Sum(r => r.SalesTotal));
+        Assert.Equal(summary.Value.CollectedAmount, dailyRows.Sum(r => r.CollectedAmount));
+        Assert.Equal(summary.Value.OutstandingAmount, dailyRows.Sum(r => r.OutstandingAmount));
+    }
+
+    [Fact]
+    public async Task The_daily_series_counts_dead_orders_in_totals_only()
+    {
+        var s = Build();
+        SetDay(7);
+        var cancelled = await OrdersSeed.CreatePendingAsync(s, "dead-a");
+        await OrdersSeed.TransitionAsync(s, cancelled, OrderStatus.Cancelled);
+        var rejected = await OrdersSeed.CreatePendingAsync(s, "dead-b");
+        await OrdersSeed.TransitionAsync(s, rejected, OrderStatus.Rejected, reason: "No stock");
+
+        var result = await s.Service.GetDailySalesAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var row = Assert.Single(result.Value!);
+        Assert.Equal(2, row.TotalOrders);
+        Assert.Equal(0, row.CompletedOrders);
+        Assert.Equal(0m, row.SalesTotal);
+        Assert.Equal(0m, row.CollectedAmount);
+        Assert.Equal(0m, row.OutstandingAmount);
+    }
+
+    // -- Branch comparison -------------------------------------------------
+
+    [Fact]
+    public async Task The_branch_comparison_reports_each_branchs_figures()
+    {
+        var s = Build();
+        var east = _stores.AddBranch(s.TenantId, s.StoreId, "east", "East Branch");
+        SetDay(7);
+        await OrdersSeed.CreateCompletedAsync(s, "br-main");
+        var eastOrder = await s.Service.CreateStaffOrderAsync(
+            OrdersSeed.StaffRequest(s, "br-east", quantity: 1) with { BranchId = east.BranchId });
+        Assert.True(eastOrder.IsSuccess, eastOrder.Failure?.Code);
+
+        var result = await s.Service.GetBranchComparisonAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var rows = result.Value!;
+        Assert.Equal(2, rows.Count);
+        var main = Assert.Single(rows, r => r.BranchId == s.BranchId);
+        Assert.Equal(1, main.TotalOrders);
+        Assert.Equal(1, main.CountByStatus[OrderStatus.Completed]);
+        Assert.Equal(1000m, main.SalesTotal);
+        var eastRow = Assert.Single(rows, r => r.BranchId == east.BranchId);
+        Assert.Equal(1, eastRow.TotalOrders);
+        Assert.Equal(1, eastRow.CountByStatus[OrderStatus.PendingConfirmation]);
+        Assert.Equal(0m, eastRow.SalesTotal);
+        Assert.Equal(500m, eastRow.OutstandingAmount);
+    }
+
+    // -- Payment-method totals ----------------------------------------------
+
+    [Fact]
+    public async Task Payment_method_totals_group_collections_and_refunds_by_method()
+    {
+        var s = Build();
+        SetDay(7);
+        var cash = await OrdersSeed.CreatePendingAsync(s, "pm-cash");
+        await PayAsync(s, cash, OrderPaymentMethod.Cash, "pm-cash-pay");
+        var bank = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "pm-bank", quantity: 1));
+        Assert.True(bank.IsSuccess, bank.Failure?.Code);
+        await PayAsync(s, bank.Value!, OrderPaymentMethod.BankTransferManual, "pm-bank-pay");
+        var refunded = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "pm-ref", quantity: 1));
+        Assert.True(refunded.IsSuccess, refunded.Failure?.Code);
+        await PayAsync(s, refunded.Value!, OrderPaymentMethod.Cash, "pm-ref-pay");
+        var refund = await s.Service.RefundPaymentAsync(refunded.Value!.Id,
+            new RefundOrderPaymentRequest(refunded.Value.Total, OrderPaymentMethod.Cash, "pm-ref-refund"));
+        Assert.True(refund.IsSuccess, refund.Failure?.Code);
+
+        var result = await s.Service.GetPaymentMethodTotalsAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var rows = result.Value!;
+        Assert.Equal(2, rows.Count);
+        var cashRow = Assert.Single(rows, r => r.Method == OrderPaymentMethod.Cash);
+        Assert.Equal(1500m, cashRow.CollectedAmount);
+        Assert.Equal(500m, cashRow.RefundedAmount);
+        Assert.Equal(1000m, cashRow.NetAmount);
+        var bankRow = Assert.Single(rows, r => r.Method == OrderPaymentMethod.BankTransferManual);
+        Assert.Equal(500m, bankRow.CollectedAmount);
+        Assert.Equal(0m, bankRow.RefundedAmount);
+        Assert.Equal(500m, bankRow.NetAmount);
+    }
+
+    [Fact]
+    public async Task Payment_method_totals_use_the_payment_date_not_the_order_date()
+    {
+        var s = Build();
+        SetDay(6);
+        var order = await OrdersSeed.CreatePendingAsync(s, "pm-date");
+        SetDay(7);
+        await PayAsync(s, order, OrderPaymentMethod.Cash, "pm-date-pay");
+
+        // The money moved on day 7: a day-7 report sees it...
+        var day7 = await s.Service.GetPaymentMethodTotalsAsync(
+            new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 7, 23, 59, 59, DateTimeKind.Utc));
+        Assert.True(day7.IsSuccess, day7.Failure?.Code);
+        Assert.Equal(1000m, Assert.Single(day7.Value!, r => r.Method == OrderPaymentMethod.Cash).CollectedAmount);
+
+        // ...a day-6 report does not — but still returns both methods,
+        // zero-filled.
+        var day6 = await s.Service.GetPaymentMethodTotalsAsync(
+            new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 6, 23, 59, 59, DateTimeKind.Utc));
+        Assert.True(day6.IsSuccess, day6.Failure?.Code);
+        Assert.Equal(2, day6.Value!.Count);
+        Assert.All(day6.Value, r => Assert.Equal(0m, r.NetAmount));
+    }
+
+    [Fact]
+    public async Task Payment_method_totals_honour_the_branch_filter_via_the_parent_order()
+    {
+        var s = Build();
+        var east = _stores.AddBranch(s.TenantId, s.StoreId, "east", "East Branch");
+        SetDay(7);
+        var main = await OrdersSeed.CreatePendingAsync(s, "pm-br-main");
+        await PayAsync(s, main, OrderPaymentMethod.Cash, "pm-br-main-pay");
+        var eastOrder = await s.Service.CreateStaffOrderAsync(
+            OrdersSeed.StaffRequest(s, "pm-br-east", quantity: 1) with { BranchId = east.BranchId });
+        Assert.True(eastOrder.IsSuccess, eastOrder.Failure?.Code);
+        await PayAsync(s, eastOrder.Value!, OrderPaymentMethod.Cash, "pm-br-east-pay");
+
+        var eastOnly = await s.Service.GetPaymentMethodTotalsAsync(From, To, east.BranchId);
+        Assert.True(eastOnly.IsSuccess, eastOnly.Failure?.Code);
+        Assert.Equal(500m, Assert.Single(eastOnly.Value!, r => r.Method == OrderPaymentMethod.Cash).CollectedAmount);
+
+        var all = await s.Service.GetPaymentMethodTotalsAsync(From, To);
+        Assert.True(all.IsSuccess, all.Failure?.Code);
+        Assert.Equal(1500m, Assert.Single(all.Value!, r => r.Method == OrderPaymentMethod.Cash).CollectedAmount);
+    }
+
+    // -- Top products ---------------------------------------------------------
+
+    [Fact]
+    public async Task Top_products_rank_by_quantity_over_live_orders_only()
+    {
+        var s = Build();
+        _validator.UnitPrices[s.FriesItemId] = 100m;
+        SetDay(7);
+        var first = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-1",
+            new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId, s.ColaId }, 2),
+            new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 2)));
+        Assert.True(first.IsSuccess, first.Failure?.Code);
+        var second = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-2",
+            new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId, s.ColaId }, 3)));
+        Assert.True(second.IsSuccess, second.Failure?.Code);
+        var third = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-3",
+            new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 5)));
+        Assert.True(third.IsSuccess, third.Failure?.Code);
+        // A cancelled order's items were never sold: its 10 burgers must
+        // not appear anywhere in the ranking.
+        var cancelled = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-dead",
+            new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId, s.ColaId }, 10)));
+        Assert.True(cancelled.IsSuccess, cancelled.Failure?.Code);
+        await OrdersSeed.TransitionAsync(s, cancelled.Value!, OrderStatus.Cancelled);
+
+        var result = await s.Service.GetTopProductsAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var rows = result.Value!;
+        Assert.Equal(2, rows.Count);
+        // Fries win on quantity (7 vs 5) despite lower revenue.
+        Assert.Equal(s.FriesItemId, rows[0].MenuItemId);
+        Assert.Equal(7, rows[0].QuantitySold);
+        Assert.Equal(700m, rows[0].Revenue);
+        Assert.Equal(2, rows[0].OrderCount);
+        Assert.Equal(s.BurgerItemId, rows[1].MenuItemId);
+        Assert.Equal(5, rows[1].QuantitySold);
+        Assert.Equal(2500m, rows[1].Revenue);
+        Assert.Equal(2, rows[1].OrderCount);
+        Assert.Equal("Large", rows[1].VariantName);
+    }
+
+    [Fact]
+    public async Task Top_products_break_ties_by_revenue_then_name()
+    {
+        var s = Build();
+        SetDay(7);
+        // Equal quantities (2 each): the burger's higher revenue ranks it
+        // first.
+        _validator.UnitPrices[s.FriesItemId] = 100m;
+        var mixed = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-tie-1",
+            new OrderLineRequest(s.BurgerItemId, null, Array.Empty<Guid>(), 2),
+            new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 2)));
+        Assert.True(mixed.IsSuccess, mixed.Failure?.Code);
+        var byRevenue = await s.Service.GetTopProductsAsync(From, To);
+        Assert.True(byRevenue.IsSuccess, byRevenue.Failure?.Code);
+        Assert.Equal(s.BurgerItemId, byRevenue.Value![0].MenuItemId);
+        Assert.Equal(s.FriesItemId, byRevenue.Value[1].MenuItemId);
+    }
+
+    [Fact]
+    public async Task Top_products_limit_is_clamped()
+    {
+        var s = Build();
+        SetDay(7);
+        var order = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-clamp",
+            new OrderLineRequest(s.BurgerItemId, null, Array.Empty<Guid>(), 1),
+            new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 1)));
+        Assert.True(order.IsSuccess, order.Failure?.Code);
+
+        // 0 clamps up to 1; an oversized limit clamps to the [1, 50]
+        // band and simply returns everything there is.
+        var clampedLow = await s.Service.GetTopProductsAsync(From, To, null, 0);
+        Assert.True(clampedLow.IsSuccess, clampedLow.Failure?.Code);
+        Assert.Single(clampedLow.Value!);
+        var clampedHigh = await s.Service.GetTopProductsAsync(From, To, null, 999);
+        Assert.True(clampedHigh.IsSuccess, clampedHigh.Failure?.Code);
+        Assert.Equal(2, clampedHigh.Value!.Count);
+    }
+
+    // -- Staff activity -------------------------------------------------------
+
+    [Fact]
+    public async Task Staff_activity_reports_each_actor_separately()
+    {
+        var s = Build();
+        SetDay(7);
+        await OrdersSeed.CreatePendingAsync(s, "act-a1");
+        var completed = await OrdersSeed.CreateCompletedAsync(s, "act-a2");
+        await PayAsync(s, completed, OrderPaymentMethod.Cash, "act-a2-pay");
+
+        // A second staff member on the same tenant, through a second
+        // service instance carrying their actor id.
+        var actor2 = Guid.NewGuid();
+        var service2 = OrdersSeed.Service(_db, _tenant, _time, actor2, _stores, _lookup,
+            _validator, _availability, _menuReader, _permissions, _tenantStatus, _settings);
+        var other = await service2.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "act-b1"));
+        Assert.True(other.IsSuccess, other.Failure?.Code);
+
+        var result = await s.Service.GetStaffActivityAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var rows = result.Value!;
+        Assert.Equal(2, rows.Count);
+        var mine = Assert.Single(rows, r => r.UserId == _actor);
+        Assert.Equal(2, mine.OrdersCreated);
+        Assert.Equal(1, mine.OrdersCompleted);
+        Assert.Equal(1, mine.PaymentsRecorded);
+        Assert.Equal(1000m, mine.PaymentsCollectedAmount);
+        Assert.Equal(0m, mine.RefundsRecordedAmount);
+        var theirs = Assert.Single(rows, r => r.UserId == actor2);
+        Assert.Equal(1, theirs.OrdersCreated);
+        Assert.Equal(0, theirs.OrdersCompleted);
+        Assert.Equal(0, theirs.PaymentsRecorded);
+    }
+
+    [Fact]
+    public async Task Staff_activity_counts_rider_assignments_and_waiter_sessions()
+    {
+        var s = Build();
+        SetDay(7);
+        var rider = Guid.NewGuid();
+        _membership.AddMember(s.TenantId, rider);
+        var delivery = await s.Service.CreateStaffOrderAsync(
+            OrdersSeed.StaffRequest(s, "act-del", orderType: OrderType.Delivery) with
+            { DeliveryAddress = "House 1, Street 2" });
+        Assert.True(delivery.IsSuccess, delivery.Failure?.Code);
+        var assigned = await s.Service.AssignRiderAsync(delivery.Value!.Id, new AssignOrderRiderRequest(rider));
+        Assert.True(assigned.IsSuccess, assigned.Failure?.Code);
+
+        var waiter = Guid.NewGuid();
+        _membership.AddMember(s.TenantId, waiter);
+        var session = await s.Service.OpenTableSessionAsync(new OpenTableSessionRequest(
+            s.BranchId, Guid.NewGuid(), WaiterUserId: waiter, CustomerName: "Family",
+            CustomerPhone: "03001234567"));
+        Assert.True(session.IsSuccess, session.Failure?.Code);
+
+        var result = await s.Service.GetStaffActivityAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        Assert.Equal(1, Assert.Single(result.Value!, r => r.UserId == rider).DeliveriesAssigned);
+        Assert.Equal(1, Assert.Single(result.Value!, r => r.UserId == waiter).SessionsServed);
+    }
+
+    // -- Unpaid bills (list filter) --------------------------------------------
+
+    [Fact]
+    public async Task The_payment_status_filter_lists_unpaid_bills_and_composes()
+    {
+        var s = Build();
+        SetDay(7);
+        await OrdersSeed.CreatePendingAsync(s, "unpaid-a");
+        var paid = await OrdersSeed.CreatePendingAsync(s, "unpaid-b");
+        await PayAsync(s, paid, OrderPaymentMethod.Cash, "unpaid-b-pay");
+        await OrdersSeed.CreateConfirmedAsync(s, "unpaid-c");
+
+        var unpaid = await s.Service.ListOrdersAsync(new OrderListQuery(PaymentStatus: PaymentStatus.Unpaid));
+        Assert.Equal(2, unpaid.TotalCount);
+        Assert.All(unpaid.Items, i => Assert.Equal(PaymentStatus.Unpaid, i.PaymentStatus));
+
+        var paidPage = await s.Service.ListOrdersAsync(new OrderListQuery(PaymentStatus: PaymentStatus.Paid));
+        Assert.Equal(1, paidPage.TotalCount);
+        Assert.Equal(paid.Id, paidPage.Items[0].Id);
+
+        // The filter composes with the existing status filter.
+        var unpaidConfirmed = await s.Service.ListOrdersAsync(new OrderListQuery(
+            Status: OrderStatus.Confirmed, PaymentStatus: PaymentStatus.Unpaid));
+        Assert.Equal(1, unpaidConfirmed.TotalCount);
+        Assert.Equal(OrderStatus.Confirmed, unpaidConfirmed.Items[0].Status);
+    }
+
+    // -- Guards -------------------------------------------------------------------
+
+    [Fact]
+    public async Task Inverted_and_over_long_ranges_answer_validation_on_every_report()
+    {
+        var s = Build();
+
+        var inverted = new[]
+        {
+            (await s.Service.GetDailySalesAsync(To, From)).Failure?.Code,
+            (await s.Service.GetBranchComparisonAsync(To, From)).Failure?.Code,
+            (await s.Service.GetPaymentMethodTotalsAsync(To, From)).Failure?.Code,
+            (await s.Service.GetTopProductsAsync(To, From)).Failure?.Code,
+            (await s.Service.GetStaffActivityAsync(To, From)).Failure?.Code,
+        };
+        Assert.All(inverted, code => Assert.Equal("orders.validation", code));
+
+        // 367 days: one day over the cap.
+        var wideFrom = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var wideTo = new DateTime(2027, 1, 3, 0, 0, 0, DateTimeKind.Utc);
+        var daily = await s.Service.GetDailySalesAsync(wideFrom, wideTo);
+        Assert.False(daily.IsSuccess);
+        Assert.Equal("orders.validation", daily.Failure!.Code);
+        Assert.Equal(400, daily.Failure.HttpStatus);
+        var top = await s.Service.GetTopProductsAsync(wideFrom, wideTo);
+        Assert.False(top.IsSuccess);
+        Assert.Equal("orders.validation", top.Failure!.Code);
+
+        // Exactly 366 days is allowed.
+        var edge = await s.Service.GetDailySalesAsync(wideFrom, new DateTime(2027, 1, 2, 0, 0, 0, DateTimeKind.Utc));
+        Assert.True(edge.IsSuccess, edge.Failure?.Code);
+    }
+
+    [Fact]
+    public async Task Without_orders_view_the_reports_fail_and_the_list_answers_empty()
+    {
+        var s = Build();
+        SetDay(7);
+        await OrdersSeed.CreatePendingAsync(s, "perm-a");
+
+        var denied = OrdersSeed.Service(_db, _tenant, _time, _actor, _stores, _lookup,
+            _validator, _availability, _menuReader, new FakeOrdersPermissionChecker(), _tenantStatus, _settings);
+
+        Assert.Equal("orders.forbidden", (await denied.GetDailySalesAsync(From, To)).Failure?.Code);
+        Assert.Equal("orders.forbidden", (await denied.GetBranchComparisonAsync(From, To)).Failure?.Code);
+        Assert.Equal("orders.forbidden", (await denied.GetPaymentMethodTotalsAsync(From, To)).Failure?.Code);
+        Assert.Equal("orders.forbidden", (await denied.GetTopProductsAsync(From, To)).Failure?.Code);
+        Assert.Equal("orders.forbidden", (await denied.GetStaffActivityAsync(From, To)).Failure?.Code);
+
+        var page = await denied.ListOrdersAsync(new OrderListQuery(PaymentStatus: PaymentStatus.Unpaid));
+        Assert.Equal(0, page.TotalCount);
+        Assert.Empty(page.Items);
+    }
+}

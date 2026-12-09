@@ -142,58 +142,66 @@ public sealed partial class SubscriptionService
         VerifyManualPaymentRequest request, CancellationToken ct = default)
     {
         if (await GuardPlatformAsync<ManualPaymentDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
-        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        var payment = await _db.Payments.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == paymentId, ct);
-        if (payment is null) return Fail<ManualPaymentDto>("subscription.payment_not_found", "Payment was not found.", 404);
-        if (payment.Status != ManualPaymentStatus.PendingReview)
-            return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment has already been reviewed.", 409);
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == payment.InvoiceId && x.TenantId == payment.TenantId, ct);
-        if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Payment invoice was not found.", 409);
-        payment.Status = approve ? ManualPaymentStatus.Approved : ManualPaymentStatus.Rejected;
-        payment.VerifiedAtUtc = UtcNow; payment.VerifiedBy = ActorId; payment.VerificationReason = CleanReason(request.Reason);
-        // The tenant-visible rejection reason (D-037): set from the operator's reason on
-        // rejection so the tenant can correct the resubmission; an approval clears it,
-        // so a payment that ends Approved never carries a stale rejection explanation.
-        payment.RejectionReason = approve ? null : CleanReason(request.Reason);
-        payment.ConcurrencyStamp = Guid.NewGuid();
-        if (approve)
+        // R-25: the transaction must run inside the execution strategy — a bare
+        // BeginTransactionAsync outside it throws under a retrying strategy
+        // (EnableRetryOnFailure) and can never be replayed as one unit of work.
+        // Same wrap as ExecuteWithAdvisoryLockAsync in SubscriptionService.
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
         {
-            var failure = await SettleApprovedPaymentAsync(payment, invoice, ct);
-            if (failure is not null) return failure;
-        }
-        await AddAuditAsync(payment.TenantId, approve ? "payment.approved" : "payment.rejected", "payment", payment.Id, request.Reason, ct);
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-            await transaction.CommitAsync(ct);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            await transaction.RollbackAsync(ct);
-            _db.ChangeTracker.Clear();
-            // Corrects the record when a staged settlement line was already emitted
-            // inside the rolled-back transaction (D-060).
-            _logger?.LogWarning("Payment review for payment {PaymentId} rolled back: the payment or invoice changed concurrently.", paymentId);
-            return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before reviewing again.", 409);
-        }
-        // The review decision (D-060): an approval's outcome is logged by the
-        // settlement itself; a rejection is logged here, after the commit, as the
-        // operator decision it is. Ids and amount only — never the payment
-        // reference or the operator's free-text reason.
-        if (!approve)
-            _logger?.LogInformation("Payment {PaymentId} for tenant {TenantId} rejected at review ({Amount} {Currency}).",
-                payment.Id, payment.TenantId, payment.Amount, payment.Currency);
-        // D-101: an approval settled the payment above (SettleApprovedPaymentAsync)
-        // and the transaction has now committed, so the tenant's entitlement
-        // change is signalled here — at the commit point of this path. The cash
-        // path signals at its own commit point in RecordCashPaymentAsync; the
-        // two paths share the settlement operation but own separate transactions,
-        // so each signals exactly once, post-commit. A rejection settles nothing
-        // and changes no entitlement, so it does not signal.
-        if (approve) NotifyEntitlementChanged(payment.TenantId);
-        return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+            await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            var payment = await _db.Payments.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == paymentId, ct);
+            if (payment is null) return Fail<ManualPaymentDto>("subscription.payment_not_found", "Payment was not found.", 404);
+            if (payment.Status != ManualPaymentStatus.PendingReview)
+                return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment has already been reviewed.", 409);
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == payment.InvoiceId && x.TenantId == payment.TenantId, ct);
+            if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Payment invoice was not found.", 409);
+            payment.Status = approve ? ManualPaymentStatus.Approved : ManualPaymentStatus.Rejected;
+            payment.VerifiedAtUtc = UtcNow; payment.VerifiedBy = ActorId; payment.VerificationReason = CleanReason(request.Reason);
+            // The tenant-visible rejection reason (D-037): set from the operator's reason on
+            // rejection so the tenant can correct the resubmission; an approval clears it,
+            // so a payment that ends Approved never carries a stale rejection explanation.
+            payment.RejectionReason = approve ? null : CleanReason(request.Reason);
+            payment.ConcurrencyStamp = Guid.NewGuid();
+            if (approve)
+            {
+                var failure = await SettleApprovedPaymentAsync(payment, invoice, ct);
+                if (failure is not null) return failure;
+            }
+            await AddAuditAsync(payment.TenantId, approve ? "payment.approved" : "payment.rejected", "payment", payment.Id, request.Reason, ct);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await transaction.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                // Corrects the record when a staged settlement line was already emitted
+                // inside the rolled-back transaction (D-060).
+                _logger?.LogWarning("Payment review for payment {PaymentId} rolled back: the payment or invoice changed concurrently.", paymentId);
+                return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment or invoice changed concurrently; reload before reviewing again.", 409);
+            }
+            // The review decision (D-060): an approval's outcome is logged by the
+            // settlement itself; a rejection is logged here, after the commit, as the
+            // operator decision it is. Ids and amount only — never the payment
+            // reference or the operator's free-text reason.
+            if (!approve)
+                _logger?.LogInformation("Payment {PaymentId} for tenant {TenantId} rejected at review ({Amount} {Currency}).",
+                    payment.Id, payment.TenantId, payment.Amount, payment.Currency);
+            // D-101: an approval settled the payment above (SettleApprovedPaymentAsync)
+            // and the transaction has now committed, so the tenant's entitlement
+            // change is signalled here — at the commit point of this path. The cash
+            // path signals at its own commit point in RecordCashPaymentAsync; the
+            // two paths share the settlement operation but own separate transactions,
+            // so each signals exactly once, post-commit. A rejection settles nothing
+            // and changes no entitlement, so it does not signal.
+            if (approve) NotifyEntitlementChanged(payment.TenantId);
+            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+        });
     }
 
     // Cash received in person is recorded by the platform operator (D-029). The recording

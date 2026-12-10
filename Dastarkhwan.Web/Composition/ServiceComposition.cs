@@ -255,8 +255,19 @@ public static class ServiceComposition
                 // picker and no add-food menu (tables.view/manage are
                 // enforced by no endpoint; table CRUD stays store.manage,
                 // deliberately NOT granted here — it also carries slug,
-                // lifecycle and domains). Read-only grants only.
+                // lifecycle and domains).
                 "store.view", "catalog.view",
+                // Owner directive 2026-12-10 (lane D2): each branch manager
+                // handles the menu and other settings — the owner hires
+                // employees for that, it is not essential the owner does it.
+                // Menu writes/publish/import enforce catalog.manage, so the
+                // Manager template gains it. The menu is store-wide in the
+                // model (no per-branch menu, no branch-scoped RBAC), so a
+                // tenant-wide catalog.manage grant matches the model.
+                // store.manage stays ungranted (owner decision pending): it
+                // would also expose store close/slug/domains/theme to every
+                // manager. products.manage above stays as unenforced intent.
+                "catalog.manage",
                 "tenants.members.read", "tenants.settings.read",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
             p.AddRoleTemplate("Cashier", "Rings up sales",

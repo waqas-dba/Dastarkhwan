@@ -29,6 +29,11 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// tenants are provision-once: they are reached by the launch data pack's
 /// role-refresh SQL extended to these deltas (the D-123 precedent), not
 /// by re-provisioning.
+/// Lane D2 (owner directive 2026-12-10): the branch manager handles the
+/// menu — menu writes/publish/import enforce catalog.manage, so Manager
+/// gains it (the menu is store-wide, so tenant-wide matches the model).
+/// store.manage stays ungranted: it also carries store close/slug/
+/// domains/theme, and widening it is an owner decision.
 /// </summary>
 [Collection(WebHttpCollection.Name)]
 public sealed class RoleTemplateCompositionTests
@@ -65,7 +70,13 @@ public sealed class RoleTemplateCompositionTests
             ("apply a discount", "orders.discount"),
             ("list branches / tables on the tables page", "store.view"),
             ("read the default menu to add food", "catalog.view"),
-            ("see tables (nav gate)", "tables.view"));
+            ("see tables (nav gate)", "tables.view"),
+            ("edit / publish / import the menu (owner directive 2026-12-10)", "catalog.manage"));
+
+        // store.manage deliberately NOT granted (owner decision pending):
+        // it carries store close/slug/domains/theme, not just settings.
+        Assert.False(manager.Permissions.Contains("store.manage"),
+            "Manager must not hold store.manage until the owner rules on it.");
     }
 
     [Fact]

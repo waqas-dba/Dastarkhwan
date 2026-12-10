@@ -144,6 +144,15 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch hours (ST-06, STR-API-002): the weekly schedule and the
         // special-date override sets, same write discipline as every branch write.
+        // The management read (overhaul 2026-12-10): GetBranchHoursAsync was
+        // service-level only because no UI needed it yet; the branch-hours
+        // editor now does — without this GET the editor opened blank and its
+        // full-replace save could wipe hours it never showed. Same read
+        // discipline as every branch read (store.view, re-checked in the
+        // service); the response is the BranchHoursDto both PUTs answer with.
+        group.MapGet("/branches/{branchId:guid}/hours", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetBranchHoursAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapPut("/branches/{branchId:guid}/hours", async (Guid branchId, UpdateBranchHoursRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchHoursAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
@@ -352,8 +361,9 @@ public static class StoreEndpointExtensions
     /// or the id-based resolvers (STR-SEC-017) — and every failure, whatever its
     /// reason, returns one identical 404 Problem (OD-10 ruling (a): no oracle,
     /// no 410, no reason field). The success body is a minimal projection of
-    /// the resolved context: display names and the slug only — no ids, no
-    /// status, no entitlement or availability data (§D.10 / STR-SEC-010).
+    /// the resolved context: display names, the slug and the (already public)
+    /// branch code only — no ids, no status, no entitlement or availability
+    /// data (§D.10 / STR-SEC-010).
     /// </summary>
     public static IEndpointRouteBuilder MapStoreQrValidation(this IEndpointRouteBuilder app)
     {
@@ -425,7 +435,8 @@ public static class StoreEndpointExtensions
             return context is null
                 ? QrInvalid()
                 : Results.Ok(new TableQrValidationResponse(
-                    context.StoreName, context.BranchName, context.TableName, context.SectionName, context.StoreSlug));
+                    context.StoreName, context.BranchName, context.TableName, context.SectionName, context.StoreSlug,
+                    context.BranchCode));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
@@ -660,10 +671,15 @@ public static class StoreEndpointExtensions
 public sealed record ValidateTableQrRequest(string? Token);
 
 /// <summary>The validate success body: only what the customer's phone needs to
-/// render the table landing — display names and the store slug. No ids, no
-/// status fields, no entitlement or availability data (§D.10 allow-list).</summary>
+/// render the table landing — display names, the store slug and (overhaul
+/// 2026-12-10) the branch code, so the guest menu can be the branch menu
+/// (GET /s/{slug}/branches/{code}/menu?channel=DineIn) instead of the
+/// store-context menu whose prices/availability placement then contradicts.
+/// The code is already public — it is the branch's segment in every public
+/// branch URL — so this widens the §D.10 allow-list by no new information.
+/// Still no ids, no status fields, no entitlement or availability data.</summary>
 public sealed record TableQrValidationResponse(string StoreName, string BranchName, string TableName,
-    string? SectionName, string StoreSlug);
+    string? SectionName, string StoreSlug, string BranchCode);
 
 /// <summary>The Web-composition canonical base for minted QR payloads
 /// (A-02, D-134): section "PublicStorefront", key "BaseUrl" — absolute, no

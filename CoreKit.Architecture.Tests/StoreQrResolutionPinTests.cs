@@ -53,6 +53,20 @@ public sealed class StoreQrResolutionPinTests
     }
 
     [Fact]
+    public void The_table_validate_success_projection_carries_the_branch_code()
+    {
+        // Overhaul 2026-12-10: without branchCode the guest page could only
+        // fetch the store-context menu, whose prices/availability placement
+        // (against the real branch) then contradicts. The code is already
+        // public (every public branch URL carries it); ids stay out. The
+        // executed happy path needs a seeded table QR, which the WebHttp
+        // harness cannot create (no entitlements) — hence the source pin.
+        var endpoints = ReadProduction("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");
+        Assert.Contains("context.BranchCode", endpoints, StringComparison.Ordinal);
+        Assert.Contains("string StoreSlug, string BranchCode", endpoints, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void The_strict_rate_limit_partition_covers_qr_table_paths_only()
     {
         var endpoints = ReadProduction("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");

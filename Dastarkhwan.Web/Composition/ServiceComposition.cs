@@ -248,7 +248,15 @@ public static class ServiceComposition
                 // a rider, close a table session, or record cash, so the core
                 // operations workflow was blocked out of the box.
                 "orders.view", "orders.create", "orders.update", "orders.discount",
-                "payments.confirm", "tables.manage", "discounts.approve",
+                "payments.confirm", "tables.view", "tables.manage", "discounts.approve",
+                // Overhaul 2026-12-10: the tables page reads branches/tables
+                // under store.view and the default menu under catalog.view —
+                // without both, a Manager-only login got an empty branch
+                // picker and no add-food menu (tables.view/manage are
+                // enforced by no endpoint; table CRUD stays store.manage,
+                // deliberately NOT granted here — it also carries slug,
+                // lifecycle and domains). Read-only grants only.
+                "store.view", "catalog.view",
                 "tenants.members.read", "tenants.settings.read",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
             p.AddRoleTemplate("Cashier", "Rings up sales",
@@ -259,7 +267,14 @@ public static class ServiceComposition
                 "Waiter", "Serves tables and takes orders",
                 // D-123 (B-02): payments.confirm joins the set — PRD §5/§8's
                 // authorized waiter cash collection was impossible without it.
+                // Overhaul 2026-12-10: store.view + catalog.view join for the
+                // same reason — the tables page's branch/table reads enforce
+                // store.view and its add-food menu read enforces catalog.view,
+                // so a Waiter-only login could not use the page its
+                // tables.view nav entry opens. Both are tenant-scoped reads;
+                // no write permission is widened.
                 "orders.view", "orders.create", "orders.update", "tables.view", "products.view",
+                "store.view", "catalog.view",
                 "payments.confirm");
             p.AddRoleTemplate(
                 "Kitchen", "Works the kitchen queue",

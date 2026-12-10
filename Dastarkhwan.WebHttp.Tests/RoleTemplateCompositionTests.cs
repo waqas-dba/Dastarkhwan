@@ -20,6 +20,15 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// lacked payments.confirm (PRD §5/§8 authorized waiter cash was impossible)
 /// and the Cashier lacked orders.view (could not open an order to take its
 /// payment).
+/// Overhaul 2026-12-10 adds the tables page's reads, enforced by
+/// StoreEndpointExtensions / CatalogEndpointExtensions:
+///   list branches / list tables → store.view
+///   read the default menu       → catalog.view
+/// Neither Waiter nor Manager held them (tables.view/manage are enforced
+/// by no endpoint), so both roles got an empty tables page. Existing
+/// tenants are provision-once: they are reached by the launch data pack's
+/// role-refresh SQL extended to these deltas (the D-123 precedent), not
+/// by re-provisioning.
 /// </summary>
 [Collection(WebHttpCollection.Name)]
 public sealed class RoleTemplateCompositionTests
@@ -53,7 +62,10 @@ public sealed class RoleTemplateCompositionTests
             ("close a table session", "orders.update"),
             ("record cash", "payments.confirm"),
             ("open an order", "orders.view"),
-            ("apply a discount", "orders.discount"));
+            ("apply a discount", "orders.discount"),
+            ("list branches / tables on the tables page", "store.view"),
+            ("read the default menu to add food", "catalog.view"),
+            ("see tables (nav gate)", "tables.view"));
     }
 
     [Fact]
@@ -65,7 +77,9 @@ public sealed class RoleTemplateCompositionTests
             ("create an order", "orders.create"),
             ("add items / update the order", "orders.update"),
             ("record cash (PRD §5/§8 authorized waiter cash)", "payments.confirm"),
-            ("open an order", "orders.view"));
+            ("open an order", "orders.view"),
+            ("list branches / tables on the tables page", "store.view"),
+            ("read the default menu to add food", "catalog.view"));
     }
 
     [Fact]

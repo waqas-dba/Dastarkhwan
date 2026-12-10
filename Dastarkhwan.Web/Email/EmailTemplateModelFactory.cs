@@ -11,5 +11,6 @@ internal static class EmailTemplateModelFactory
 
     public static PasswordResetTemplateModel ForPasswordReset(string baseUrl, PasswordResetMessage message)
         => new(message.DisplayName ?? message.Email,
-            $"{baseUrl.TrimEnd('/')}/reset-password?token={Uri.EscapeDataString(message.Token)}", message.ExpiresAt);
+            $"{baseUrl.TrimEnd('/')}/reset-password?token={Uri.EscapeDataString(message.Token)}"
+                + (message.ReturnTo == "platform" ? "&return=platform" : string.Empty), message.ExpiresAt);
 }

@@ -8,19 +8,39 @@ public sealed class AccessPlatformAdministratorProvider : IPlatformAdministrator
 {
     private readonly IAccessService _access;
     private readonly IPlatformMembershipService _members;
-    public AccessPlatformAdministratorProvider(IAccessService access, IPlatformMembershipService members) { _access = access; _members = members; }
+    private readonly IRlsSystemScope? _rls;
 
-    public Task<bool> IsPlatformMemberAsync(Guid userId, CancellationToken ct = default) => _members.IsMemberAsync(userId, ct);
-
-    public Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
+    public AccessPlatformAdministratorProvider(
+        IAccessService access, IPlatformMembershipService members, IRlsSystemScope? rls = null)
     {
-        var scope = AccessScope.ForPlatform(AccessScope.PlatformId);
-        return _access.ListUserIdsWithRoleAsync(scope, "Administrator", null, ct);
+        _access = access;
+        _members = members;
+        _rls = rls;
     }
 
-    public Task<bool> IsPlatformAdministratorAsync(Guid userId, CancellationToken ct = default)
+    // Platform sign-in is anonymous: no tenant/platform GUC can exist yet, so
+    // under FORCE RLS the platform_isolation policy hid the caller's own
+    // membership/assignment rows and every platform login (and MFA setup)
+    // failed as "invalid credentials" even with the correct password. These
+    // pre-scope reads enter the system scope (RLS plan §5), the same fix the
+    // onboarding membership paths took. No-op while RLS is disabled.
+    public async Task<bool> IsPlatformMemberAsync(Guid userId, CancellationToken ct = default)
     {
+        using var _ = _rls?.EnterSystem();
+        return await _members.IsMemberAsync(userId, ct);
+    }
+
+    public async Task<IReadOnlyList<Guid>> GetPlatformAdministratorUserIdsAsync(CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
         var scope = AccessScope.ForPlatform(AccessScope.PlatformId);
-        return _access.UserHasRoleAsync(scope, userId, "Administrator", null, ct);
+        return await _access.ListUserIdsWithRoleAsync(scope, "Administrator", null, ct);
+    }
+
+    public async Task<bool> IsPlatformAdministratorAsync(Guid userId, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var scope = AccessScope.ForPlatform(AccessScope.PlatformId);
+        return await _access.UserHasRoleAsync(scope, userId, "Administrator", null, ct);
     }
 }

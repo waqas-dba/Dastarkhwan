@@ -233,8 +233,17 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
             return IdentityErrors.InvalidCredentials;
         var user = await AuthenticateAndRevokeAsync(request, ct);
-        if (user?.PlatformTotpEnabled != true || string.IsNullOrWhiteSpace(user.PlatformTotpSecret) ||
-            !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: false, ct))
+        if (user is null)
+            return IdentityErrors.InvalidCredentials;
+        if (!user.PlatformTotpEnabled || string.IsNullOrWhiteSpace(user.PlatformTotpSecret))
+        {
+            // Diagnosable in the server log; the caller still gets the generic error.
+            _logger.LogWarning(
+                "Platform sign-in refused for user {UserId}: MFA is not enrolled yet — the account must complete authenticator setup first.",
+                user.Id);
+            return IdentityErrors.InvalidCredentials;
+        }
+        if (!await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: false, ct))
             return IdentityErrors.InvalidCredentials;
         return IssuePlatformToken(user);
     }
@@ -324,11 +333,19 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             Password = request.Password ?? string.Empty,
             CaptchaToken = request.CaptchaToken
         }, ct);
-        if (login.IsFailure) return null;
+        if (login.IsFailure)
+        {
+            _logger.LogWarning("Platform sign-in refused: password authentication failed (wrong password, lockout, or inactive account).");
+            return null;
+        }
         await _refreshTokens.RevokeByHashAsync(_tokens.HashRefreshToken(login.Value.RefreshToken), "platform_login", _time.GetUtcNow().UtcDateTime, ct);
         var user = await _users.FindForUpdateAsync(login.Value.User.Id, ct);
         if (user is null || !await _members.IsPlatformMemberAsync(user.Id, ct))
+        {
+            _logger.LogWarning(
+                "Platform sign-in refused for user {UserId}: not a platform member.", login.Value.User.Id);
             return null;
+        }
         return user;
     }
 

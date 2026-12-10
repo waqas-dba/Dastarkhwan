@@ -14,7 +14,8 @@ public sealed record PasswordResetMessage(
     string Email,
     string? DisplayName,
     string Token,
-    DateTime ExpiresAt);
+    DateTime ExpiresAt,
+    string? ReturnTo = null);
 
 /// <summary>
 /// Identity never sends email itself. The host app implements this with its own provider

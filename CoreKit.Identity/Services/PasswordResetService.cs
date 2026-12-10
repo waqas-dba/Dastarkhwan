@@ -84,8 +84,13 @@ public sealed class PasswordResetService : IPasswordResetService
         }
 
         var expiresAt = Now().AddMinutes(_options.TokenMinutes);
+        // Allow-list: only the staff surface may be carried into the emailed
+        // link; any other value is dropped, never echoed into a URL.
+        var returnTo = string.Equals(request.ReturnTo?.Trim(), "platform", StringComparison.OrdinalIgnoreCase)
+            ? "platform"
+            : null;
         var message = new PasswordResetMessage(
-            user.Id, user.Email, user.DisplayName, _protector.Create(user, expiresAt), expiresAt);
+            user.Id, user.Email, user.DisplayName, _protector.Create(user, expiresAt), expiresAt, returnTo);
 
         // The send happens off the request path so response time does not reveal whether the account exists.
         var queued = _work.TryEnqueue(async (sp, token) =>

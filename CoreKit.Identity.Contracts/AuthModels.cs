@@ -39,6 +39,11 @@ public sealed class LoginResponse
 public sealed class ForgotPasswordRequest
 {
     public string Email { get; set; } = string.Empty;
+
+    /// <summary>Optional sign-in surface to return to after the reset.
+    /// Allow-listed server-side: only "platform" is honoured (staff sign-in);
+    /// anything else is ignored — never an open redirect.</summary>
+    public string? ReturnTo { get; set; }
 }
 
 public sealed class ResetPasswordRequest

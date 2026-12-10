@@ -51,7 +51,17 @@ What Development mode does for you automatically:
 - **RLS interceptors ON** (`appsettings.Development.json` sets `Access:Rls:Enabled: true`) — this is deliberate dev/production parity: tenant queries behave exactly as they will after production activation, with the owner connection from §2 (no separate app role needed in dev). The shipped default in `appsettings.json` stays `false`; production activation remains your separate checklist decision. (Fixed 2026-12-10: business creation and the membership checks originally failed under this posture with SQLSTATE 42501 / "You are not a member of this tenant" because the pre-tenant provisioning and membership lookups did not enter the RLS system scope the design prescribes — they do now. The same defect also emptied "my businesses", broke tenant switching, and silently dropped the `tenant_id` claim from sign-in tokens, which surfaced on the dashboard as "This request needs a scope…" — all fixed in the same change. A fresh database + fresh user now completes signup → business → store → dashboard (including after reload and re-login) with no database workarounds such as `NO FORCE`.)
 - **Cookie session relaxed for localhost** — `Identity:CookieSession:RequireSecure: false` in Development only, because a Secure cookie would never persist over plain http on localhost. Production keeps `RequireSecure: true`.
 - **Email**: signup verification is by **email only**. In dev there is no real mailbox — the dev/log email sender writes the message (including the verification link) to the **API console log**. To verify a test account, copy the link from the API window after registering.
-- **Platform admin seed (optional)**: seeding is off by default. To create a platform admin in dev, set `Identity:Seed:Enabled = true` and override `AdminEmail` / `AdminPassword` via environment variables or user-secrets — never in Production.
+- **Platform admin seed (optional)**: seeding is off by default and creates the **first** platform admin only. Set all four via environment variables (never commit the password, never in Production), then restart the API:
+  ```
+  Identity__Seed__Enabled=true
+  Identity__Seed__AdminEmail=you@example.com
+  Identity__Seed__AdminPassword=YourStrongPassword
+  Identity__Seed__AdminMobile=03xxxxxxxxx
+  ```
+  `AdminMobile` is required — without it the seeder refuses. The seed is create-only: if that email already exists, changing the variables later does **not** change the password (use Forgot password instead). After the admin exists, remove `Identity__Seed__Enabled`.
+  **First sign-in needs MFA setup:** staff sign-in requires email + password + authenticator code, and a fresh admin has no authenticator yet — email and password alone will be refused. Open **http://localhost:5173/platform/login** (staff only; not linked from public pages), use **"Set up my authenticator"**, enter the staff email/password, add the setup key to an authenticator app (Google/Microsoft Authenticator → "Enter a setup key"), then enter the 6-digit code — you are signed in. Every later sign-in needs the code.
+  **Forgot password** on the staff sign-in page returns you to the staff sign-in after the reset (the link in the API console carries `&return=platform`).
+  **More platform admins** are never seeded and never self-register: the person registers a normal account, then an existing admin adds them in the platform portal (**Users** page shows their ID → **Members & roles** → Add member → assign role). They then do the same first-time authenticator setup.
 
 Ports (from `Properties/launchSettings.json`): **HTTPS 5000, HTTP 5001**. Remember this pair — it matters in §5.
 

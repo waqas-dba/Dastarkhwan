@@ -52,13 +52,18 @@ public static class ServiceComposition
             {
                 if (builder.Environment.IsDevelopment() && allowedOrigins.Length == 0)
                 {
-                    policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader();
+                    // The SPA sends credentials (refresh cookie), and browsers
+                    // reject credentialed responses whose Allow-Origin is the
+                    // wildcard — so dev defaults to the Vite origins by name,
+                    // never AllowAnyOrigin.
+                    policy.WithOrigins("http://localhost:5173", "http://127.0.0.1:5173")
+                        .AllowAnyMethod().AllowAnyHeader().AllowCredentials();
                 }
                 else
                 {
                     foreach (var origin in allowedOrigins)
                         policy.WithOrigins(origin);
-                    policy.AllowAnyMethod().AllowAnyHeader();
+                    policy.AllowAnyMethod().AllowAnyHeader().AllowCredentials();
                 }
             });
         });

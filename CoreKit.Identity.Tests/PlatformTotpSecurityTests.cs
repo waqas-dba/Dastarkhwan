@@ -90,6 +90,45 @@ public sealed class PlatformTotpSecurityTests : IDisposable
         Assert.Equal(0, (await ReadStaffAsync()).PlatformTotpFailedCount);
     }
 
+    // ---- Optional MFA (D-145, owner decision 2026-12-10) ----
+
+    [Fact]
+    public async Task PlatformLogin_NotEnrolled_MfaOptional_SucceedsWithPasswordOnly()
+    {
+        // Staff user has no TOTP enrollment; RequireMfa defaults false.
+        var result = await CreatePlatformAuthService()
+            .LoginAsync(new PlatformAuthRequest(StaffEmail, StaffPassword));
+        ResultAssert.Ok(result);
+        Assert.NotNull(result.Value.AccessToken);
+    }
+
+    [Fact]
+    public async Task PlatformLogin_NotEnrolled_MfaRequired_Refused()
+    {
+        ResultAssert.Fails(
+            await CreatePlatformAuthService(requireMfa: true)
+                .LoginAsync(new PlatformAuthRequest(StaffEmail, StaffPassword)),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+    }
+
+    [Fact]
+    public async Task PlatformLogin_Enrolled_MfaOptional_CodeStillRequired()
+    {
+        var secret = await EnrollStaffTotpAsync(CreateTotp());
+
+        // Enrolled accounts are never weakened by the optional flag:
+        // no code and a wrong code both fail, the right code succeeds.
+        ResultAssert.Fails(
+            await CreatePlatformAuthService()
+                .LoginAsync(new PlatformAuthRequest(StaffEmail, StaffPassword)),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        ResultAssert.Fails(
+            await CreatePlatformAuthService().LoginAsync(LoginRequest(WrongCode(secret))),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        ResultAssert.Ok(
+            await CreatePlatformAuthService().LoginAsync(LoginRequest(CurrentCode(secret))));
+    }
+
     // ---- TOTP key separation (S4) ----
 
     [Fact]
@@ -162,7 +201,7 @@ public sealed class PlatformTotpSecurityTests : IDisposable
         ]);
     }
 
-    private IPlatformAuthService CreatePlatformAuthService()
+    private IPlatformAuthService CreatePlatformAuthService(bool requireMfa = false)
     {
         var db = _env.NewContext();
         var userRepository = new UserRepository(db);
@@ -191,7 +230,7 @@ public sealed class PlatformTotpSecurityTests : IDisposable
             auth, userRepository, refreshTokenRepository, new FakeTokenService(),
             CreateTotp(), new FakePlatformMemberProvider(), db,
             Options.Create(new JwtOptions { SigningKey = TestJwtKey }),
-            Options.Create(new PlatformTotpOptions()),
+            Options.Create(new PlatformTotpOptions { RequireMfa = requireMfa }),
             _env.Time, new FakeIdentityAdminAuthorizer(), new FakeCurrentUserService(),
             nullLogger, new StubAuditRecorder(),
             new PlatformTokenRevocation(new MemoryCache(new MemoryCacheOptions())),

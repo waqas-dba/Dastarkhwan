@@ -235,11 +235,31 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         var user = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null)
             return IdentityErrors.InvalidCredentials;
-        if (!user.PlatformTotpEnabled || string.IsNullOrWhiteSpace(user.PlatformTotpSecret))
+        if (!user.PlatformTotpEnabled)
         {
-            // Diagnosable in the server log; the caller still gets the generic error.
-            _logger.LogWarning(
-                "Platform sign-in refused for user {UserId}: MFA is not enrolled yet — the account must complete authenticator setup first.",
+            // D-145 (owner decision): MFA is optional for platform admins.
+            // Not enrolled + not required = email + password sign-in succeeds.
+            // Not enrolled + required (production posture) = refuse, with the
+            // true reason in the server log; the caller still gets the
+            // generic error. An ENROLLED admin always needs the code below.
+            if (_totpOptions.RequireMfa)
+            {
+                _logger.LogWarning(
+                    "Platform sign-in refused for user {UserId}: MFA is not enrolled yet and Identity:PlatformTotp:RequireMfa is on — the account must complete authenticator setup first.",
+                    user.Id);
+                return IdentityErrors.InvalidCredentials;
+            }
+            _logger.LogInformation(
+                "Platform sign-in for user {UserId}: MFA not enrolled and not required (D-145) — password-only sign-in.",
+                user.Id);
+            return IssuePlatformToken(user);
+        }
+        if (string.IsNullOrWhiteSpace(user.PlatformTotpSecret))
+        {
+            // Enrolled flag set but no secret stored: corrupt state, never
+            // fall back to password-only for an enrolled account.
+            _logger.LogError(
+                "Platform sign-in refused for user {UserId}: MFA is marked enabled but no secret is stored.",
                 user.Id);
             return IdentityErrors.InvalidCredentials;
         }

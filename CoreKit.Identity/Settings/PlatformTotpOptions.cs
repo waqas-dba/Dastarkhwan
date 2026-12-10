@@ -10,6 +10,18 @@ public sealed class PlatformTotpOptions
     public const string SectionName = "Identity:PlatformTotp";
 
     /// <summary>
+    /// Whether platform sign-in REQUIRES an enrolled authenticator (D-145,
+    /// owner decision 2026-12-10: MFA is optional for platform admins).
+    /// Default false: an admin who has not enrolled signs in with email +
+    /// password alone. An admin who HAS enrolled always needs the code,
+    /// whatever this flag says — enrollment is never silently weakened.
+    /// Production configuration sets this true so a live deployment can
+    /// demand enrollment before the first sign-in; Development leaves it
+    /// false so local testing needs no authenticator app.
+    /// </summary>
+    public bool RequireMfa { get; set; }
+
+    /// <summary>
     /// Base64-encoded 32-byte AES key used to protect newly stored platform TOTP secrets
     /// (stored with a "v2." envelope prefix). Supply it via environment variable or a secrets
     /// manager (Identity__PlatformTotp__EncryptionKey); never commit a real value.

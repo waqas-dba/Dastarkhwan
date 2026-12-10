@@ -157,19 +157,36 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     {
         // The projected sections (D-123): the unsectioned items lead (when any
         // are orderable), then the named sections in display order — sections
-        // with no orderable items do not appear. Section and item indices in
-        // THIS list are the order-code address space, shared verbatim with
-        // the public-order resolver so a code always names the option the
-        // customer saw in this projection.
-        var projected = ProjectSections(content, branchId, channel);
+        // with no orderable items do not appear.
+        //
+        // Order codes are minted from the CHANNEL-AGNOSTIC projection
+        // (D-143), never from this read's channel-filtered one: a
+        // ?channel=Delivery menu excludes items not offered for delivery,
+        // which shifts every later position, while placement resolves codes
+        // against the agnostic projection (ResolveAsync) — minting from the
+        // filtered list silently re-pointed a code at a different dish.
+        // The agnostic projection is therefore the one address space for
+        // every read of this branch context; a channel menu is a filtered
+        // VIEW of it, carrying the same codes the agnostic menu issued.
+        // (Branch context still applies to both projections identically:
+        // an item not sold at this branch is in neither, so no code for it
+        // is ever minted here.)
+        var codeByItem = new Dictionary<CatalogPublishedItem, string>(
+            ReferenceEqualityComparer.Instance);
+        var agnostic = ProjectSections(content, branchId, channel: null);
+        for (var s = 0; s < agnostic.Count; s++)
+            for (var i = 0; i < agnostic[s].Items.Count; i++)
+                codeByItem[agnostic[s].Items[i]] =
+                    ItemOrderCode(menu.PublishedVersion, s, i);
+        var projected = channel is null
+            ? agnostic
+            : ProjectSections(content, branchId, channel);
         var sections = new List<CatalogPublicMenuSectionDto>();
-        for (var sectionIdx = 0; sectionIdx < projected.Count; sectionIdx++)
+        foreach (var (name, nameUrdu, items) in projected)
         {
-            var (name, nameUrdu, items) = projected[sectionIdx];
             var dtos = new List<CatalogPublicMenuItemDto>();
-            for (var itemIdx = 0; itemIdx < items.Count; itemIdx++)
+            foreach (var item in items)
             {
-                var item = items[itemIdx];
                 CatalogPublishedBranchOverride? branchOverride = branchId is { } id
                     ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                     : null;
@@ -177,8 +194,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
                     item.Variants.Select(v => v.Price));
                 // ProjectSections already applied the price leg: an item is
-                // present only when a display price resolved.
-                var itemCode = ItemOrderCode(menu.PublishedVersion, sectionIdx, itemIdx);
+                // present only when a display price resolved. The code is
+                // the item's agnostic-projection address (D-143 above); the
+                // channel-filtered projection is a subset of the agnostic
+                // one, so the lookup cannot miss.
+                var itemCode = codeByItem[item];
                 dtos.Add(new CatalogPublicMenuItemDto(
                     item.Name, item.NameUrdu, item.Description, item.DescriptionUrdu, item.ImageUrl,
                     price!.Value, item.Currency,

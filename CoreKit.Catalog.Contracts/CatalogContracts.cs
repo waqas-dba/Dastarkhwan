@@ -770,9 +770,13 @@ public sealed record CatalogPublicModifierGroupDto(string Name, string? NameUrdu
 /// product/menu/item Guids — the snapshot's own ordering is the address,
 /// made explicit by OrderCode (D-123, B-01): an opaque token encoding the
 /// item's position (section, item) within the PUBLISHED VERSION it was read
-/// from. Codes are not stable across republishes — placement re-resolves
-/// them against the current published version and a version mismatch is a
-/// refusal, never a wrong-item order.
+/// from. The position is taken from the CHANNEL-AGNOSTIC projection of
+/// this branch context (D-143): a channel-filtered menu (?channel=…)
+/// carries the SAME codes as the unfiltered menu, so a code names the same
+/// dish on every channel view and placement resolves it against that one
+/// address space. Codes are not stable across republishes — placement
+/// re-resolves them against the current published version and a version
+/// mismatch is a refusal, never a wrong-item order.
 /// </summary>
 public sealed record CatalogPublicMenuItemDto(string Name, string? NameUrdu, string? Description,
     string? DescriptionUrdu, string? ImageUrl, decimal Price, string Currency,
@@ -812,7 +816,9 @@ public interface ICatalogPublicMenu
     /// additionally applies the per-channel availability leg — an item not
     /// offered on that channel is absent, exactly as order validation would
     /// refuse it; when absent, the menu is the channel-agnostic display
-    /// menu (the digital-menu use case, unchanged).</summary>
+    /// menu (the digital-menu use case, unchanged). Order codes are minted
+    /// from the agnostic projection either way (D-143), so filtering never
+    /// re-points a code at another item.</summary>
     Task<CatalogPublicMenuDto?> GetPublicMenuAsync(string? slug, CatalogChannel? channel = null, CancellationToken ct = default);
 
     /// <summary>The published menu for one branch of the store behind a slug,

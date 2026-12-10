@@ -100,7 +100,11 @@ public sealed partial class SubscriptionService
         // the effective-date check below is relative to now and stays a service rule).
         if (await FirstValidationErrorAsync(_publishPlanValidator, request, ct) is { } validation)
             return Fail<PlanDto>("subscription.validation", validation);
+        // ThenInclude Feature: the inactive-feature guard below dereferences
+        // entitlement.Feature — without the include it is null on a fresh
+        // context and publishing any plan WITH entitlements 500s.
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements)
+            .ThenInclude(x => x.Feature)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);

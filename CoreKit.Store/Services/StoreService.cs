@@ -50,6 +50,9 @@ public sealed partial class StoreService : IStoreService
     private readonly IValidator<UpdateBranchTableRequest> _updateTableValidator;
     private readonly IValidator<RevokeBranchTableQrRequest> _revokeTableQrValidator;
     private readonly IValidator<RevokeStoreQrRequest> _revokeStoreQrValidator;
+    private readonly IValidator<SaveStorefrontConfigDraftRequest> _saveStorefrontDraftValidator;
+    private readonly IValidator<CreateStoreDomainRequest> _createDomainValidator;
+    private readonly IDomainTxtResolver? _txtResolver;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
@@ -79,7 +82,10 @@ public sealed partial class StoreService : IStoreService
         IValidator<CreateBranchTableRequest>? createTableValidator = null,
         IValidator<UpdateBranchTableRequest>? updateTableValidator = null,
         IValidator<RevokeBranchTableQrRequest>? revokeTableQrValidator = null,
-        IValidator<RevokeStoreQrRequest>? revokeStoreQrValidator = null)
+        IValidator<RevokeStoreQrRequest>? revokeStoreQrValidator = null,
+        IValidator<SaveStorefrontConfigDraftRequest>? saveStorefrontDraftValidator = null,
+        IValidator<CreateStoreDomainRequest>? createDomainValidator = null,
+        IDomainTxtResolver? txtResolver = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
@@ -114,6 +120,12 @@ public sealed partial class StoreService : IStoreService
         _updateTableValidator = updateTableValidator ?? new UpdateBranchTableRequestValidator();
         _revokeTableQrValidator = revokeTableQrValidator ?? new RevokeBranchTableQrRequestValidator();
         _revokeStoreQrValidator = revokeStoreQrValidator ?? new RevokeStoreQrRequestValidator();
+        _saveStorefrontDraftValidator = saveStorefrontDraftValidator ?? new SaveStorefrontConfigDraftRequestValidator();
+        _createDomainValidator = createDomainValidator ?? new CreateStoreDomainRequestValidator();
+        // A5b: the DNS TXT port — optional so hand-built instances keep
+        // working; an unwired resolver makes Verify answer the retryable
+        // dns_unreachable failure, never a false "not verified".
+        _txtResolver = txtResolver;
         // Optional logger (D-060, Theme G / QA-8): the SubscriptionService precedent —
         // null in direct test construction, supplied by DI in the host. Logging sits at
         // lifecycle/mutation decision points only and complements the audit rows; it

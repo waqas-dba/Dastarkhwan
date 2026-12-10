@@ -171,6 +171,25 @@ public static class OrdersEndpointExtensions
         group.MapGet("/{orderId:guid}/receipt", async (Guid orderId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetReceiptAsync(orderId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
+        // WhatsApp composition (D-1xx, completion A3): the staff-plane
+        // wa.me link — same orders.view authorization and tenant isolation
+        // as the order read above (the service re-checks in-layer through
+        // GetOrderAsync). The message is composed server-side from the
+        // order detail and addressed to the CUSTOMER's phone on the order;
+        // staff open the link and press send themselves (D-044 manual
+        // share — nothing is sent automatically). An order with no usable
+        // customer phone answers one canonical error and no link.
+        group.MapGet("/{orderId:guid}/whatsapp-link", async (Guid orderId, IOrderService service, CancellationToken ct) =>
+        {
+            var detail = await service.GetOrderAsync(orderId, ct);
+            if (!detail.IsSuccess) return ToHttp(detail);
+            var url = WhatsAppLinkComposer.BuildLink(detail.Value!.CustomerPhone,
+                WhatsAppLinkComposer.ComposeOrderMessage(detail.Value));
+            return url is null
+                ? CanonicalProblem.Create("orders", "orders.whatsapp_unavailable",
+                    "This order has no customer phone number to message.", StatusCodes.Status400BadRequest)
+                : Results.Ok(new { url });
+        }).RequireAuthorization().RequireAccessPermission("orders.view");
         // Status transitions (design §8/§10): the permission depends on the
         // target — confirm / reject / cancel / complete are orders.update,
         // start-preparing / mark-ready are kitchen.update. One endpoint filter
@@ -429,6 +448,57 @@ public static class OrdersEndpointExtensions
             var publicProfile = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
             if (publicProfile is null) return NotFoundPublicOrder();
             return Results.Ok(receipt.Value! with { StoreName = publicProfile.Name });
+        }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
+        // WhatsApp composition (D-1xx, completion A3): the customer-plane
+        // wa.me link — a clone of the receipt handler above, discipline for
+        // discipline: anonymous, the store.public rate limit, no-store, the
+        // body read BY HAND under the same 4 KB cap into
+        // PublicOrderStatusRequest, and a malformed/oversized/null body IS
+        // an unknown order. The phone gate is the receipt's own
+        // (GetPublicReceiptAsync — order number + matching phone, every
+        // failure the one identical orders.not_found, no oracle). The
+        // composed message is addressed to the STORE's WhatsApp number:
+        // the order branch's resolved number on the public profile (branch
+        // override → store fallback, the D-048 contact model), falling back
+        // to the store-level number when the branch cannot be matched; a
+        // store with NO usable WhatsApp number answers the SAME generic
+        // orders.not_found, so the surface never distinguishes "order not
+        // found" from "store unreachable on WhatsApp". The customer opens
+        // the link and presses send themselves (D-044 manual share).
+        app.MapPost("/s/{slug}/orders/{orderNumber}/whatsapp-link", async (string slug, string orderNumber,
+            HttpContext http, IOrderPublicService service, IStorePublicProfile profile, TimeProvider time,
+            CancellationToken ct) =>
+        {
+            NoStore(http);
+            if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+            PublicOrderStatusRequest? request;
+            try
+            {
+                using var buffer = new MemoryStream();
+                var chunk = new byte[1024];
+                int read;
+                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
+                }
+                request = JsonSerializer.Deserialize<PublicOrderStatusRequest>(buffer.ToArray(), PublicJsonOptions);
+            }
+            catch (JsonException)
+            {
+                return NotFoundPublicOrder();
+            }
+            if (request is null) return NotFoundPublicOrder();
+            var receipt = await service.GetPublicReceiptAsync(slug, orderNumber, request.Phone ?? string.Empty, ct);
+            if (!receipt.IsSuccess) return ToHttp(receipt);
+            var publicProfile = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
+            if (publicProfile is null) return NotFoundPublicOrder();
+            var branch = publicProfile.Branches.FirstOrDefault(
+                b => string.Equals(b.Name, receipt.Value!.BranchName, StringComparison.Ordinal));
+            var storeWhatsApp = branch?.WhatsAppNumber ?? publicProfile.WhatsAppNumber;
+            var url = WhatsAppLinkComposer.BuildLink(storeWhatsApp,
+                WhatsAppLinkComposer.ComposeOrderMessage(receipt.Value!, publicProfile.Name));
+            return url is null ? NotFoundPublicOrder() : Results.Ok(new { url });
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         // D-121 (F5): the customer dine-in add — POST /qr/table/orders. The
         // QR token travels in the BODY (like /qr/table/validate), the body

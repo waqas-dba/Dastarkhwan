@@ -1,0 +1,3 @@
+# D-139 — Manual payment submissions accept an optional proof URL (2026-12-09)
+
+`SubmitManualPaymentRequest` gains an optional `ProofUrl` (URL-shaped, length-capped, validated with the module's FluentValidation conventions), persisted on the payment record (migration `20261209185639_AddManualPaymentProofUrl`) and exposed to the platform payment-review surface. The tenant client uploads the proof image/PDF through `POST /media/upload` with purpose `payment-proof` (D-137) and submits the returned URL. Proof stays optional — a submission without proof behaves exactly as before; verification/activation policy (D-029) is unchanged.

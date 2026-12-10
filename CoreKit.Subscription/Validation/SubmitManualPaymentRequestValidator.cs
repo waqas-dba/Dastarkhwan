@@ -43,5 +43,27 @@ public sealed class SubmitManualPaymentRequestValidator : AbstractValidator<Subm
         RuleFor(request => request.InvoiceId)
             .Must(id => id != Guid.Empty)
             .WithMessage("Invoice id is required.");
+
+        // Payment proof (D-1xx, completion program): optional — but when a
+        // proof URL is supplied it must be URL-shaped and within the column
+        // cap: either one of this API's own media URLs (the /media/upload
+        // result, a same-origin path under /media/files/) or an absolute
+        // http/https URL. Anything else (relative junk, other schemes such
+        // as javascript:) is refused here rather than stored and later
+        // rendered as a link in the operator's review queue.
+        RuleFor(request => request.ProofUrl)
+            .Must(IsAcceptableProofUrl)
+            .WithMessage("Payment proof must be an uploaded media URL or an absolute http/https URL of at most 2048 characters.");
+    }
+
+    private static bool IsAcceptableProofUrl(string? proofUrl)
+    {
+        if (string.IsNullOrWhiteSpace(proofUrl)) return true;
+        var value = proofUrl.Trim();
+        if (value.Length > 2048) return false;
+        if (value.Contains("..", StringComparison.Ordinal)) return false;
+        if (value.StartsWith("/media/files/", StringComparison.Ordinal)) return true;
+        return Uri.TryCreate(value, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
     }
 }

@@ -77,7 +77,7 @@ public sealed class CatalogRequestValidatorTests
             ImageUrl: "https://example.com/burger.png")).IsValid);
         var result = _createProduct.Validate(new CreateCatalogProductRequest("Burger", ImageUrl: "burger.png"));
         Assert.False(result.IsValid);
-        Assert.Equal("The product image must be an absolute http or https URL.", result.Errors[0].ErrorMessage);
+        Assert.Equal("The product image must be an uploaded media URL or an absolute http or https URL.", result.Errors[0].ErrorMessage);
     }
 
     [Fact]

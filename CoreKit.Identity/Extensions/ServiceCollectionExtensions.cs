@@ -176,6 +176,9 @@ public static class ServiceCollectionExtensions
             catch (FormatException) { return false; }
         }
 
+        services.AddOptions<IdentityCookieSessionOptions>()
+            .Bind(configuration.GetSection(IdentityCookieSessionOptions.SectionName));
+
         services.AddOptions<IdentityLockoutOptions>()
             .Bind(configuration.GetSection(IdentityLockoutOptions.SectionName))
             .Validate(o => o.Threshold is >= 1 and <= 100 && o.DurationMinutes is >= 1 and <= 1440,

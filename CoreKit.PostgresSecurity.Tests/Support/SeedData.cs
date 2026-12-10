@@ -105,6 +105,12 @@ public static class SeedData
         INSERT INTO store."STO_StoreQrs" ("Id","StoreId","BranchId","Scope","TokenHash","Status","CreatedAtUtc") VALUES
           ('{StoreQrA}','{StoreA}',NULL,'Store','{StoreQrTokenHashA}','Active',{Now}),
           ('{StoreQrB}','{StoreB}','{BranchB}','Branch','{StoreQrTokenHashB}','Active',{Now});
+        INSERT INTO store."STO_StorefrontConfigs" ("Id","TenantId","StoreId","DraftJson","PublishedJson","CreatedAtUtc","ConcurrencyStamp") VALUES
+          (gen_random_uuid(),'{TenantA}','{StoreA}','seed-draft','seed-published',{Now},'{Stamp}'),
+          (gen_random_uuid(),'{TenantB}','{StoreB}',NULL,NULL,{Now},'{Stamp}');
+        INSERT INTO store."STO_StoreDomains" ("Id","TenantId","StoreId","Host","VerificationTokenHash","Status","IsPrimary","CreatedAtUtc","ConcurrencyStamp") VALUES
+          (gen_random_uuid(),'{TenantA}','{StoreA}','shop-a.example.com','dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd','Active',true,{Now},'{Stamp}'),
+          (gen_random_uuid(),'{TenantB}','{StoreB}','shop-b.example.com','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','Pending',false,{Now},'{Stamp}');
 
         INSERT INTO catalog."CAT_Products" ("Id","TenantId","StoreId","Name","Currency","BasePrice","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{ProductA}','{TenantA}','{StoreA}','Burger A','PKR',500,true,{Now},'{Stamp}'),

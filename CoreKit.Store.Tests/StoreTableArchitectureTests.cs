@@ -106,6 +106,11 @@ public sealed class StoreTableArchitectureTests
             .ToArray();
         Assert.Equal(new[]
         {
+            // Completion program (A5b): the custom-domain service partial
+            // joins the sanctioned set — it reuses this same helper as-is
+            // for the domain verification token (no second helper), so
+            // generation and hashing each gain exactly one call-site file.
+            Path.Combine("Services", "StoreService.Domains.cs"),
             Path.Combine("Services", "StoreService.StoreQrs.cs"),
             Path.Combine("Services", "StoreService.Tables.cs")
         }, generate);
@@ -118,6 +123,7 @@ public sealed class StoreTableArchitectureTests
         Assert.Equal(new[]
         {
             Path.Combine("Services", "StoreResolver.cs"),
+            Path.Combine("Services", "StoreService.Domains.cs"),
             Path.Combine("Services", "StoreService.StoreQrs.cs"),
             Path.Combine("Services", "StoreService.Tables.cs")
         }, hash);

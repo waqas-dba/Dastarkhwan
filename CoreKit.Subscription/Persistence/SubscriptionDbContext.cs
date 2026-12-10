@@ -152,6 +152,7 @@ public sealed class SubscriptionDbContext : DbContext
             e.Property(x => x.Reference).HasMaxLength(120).IsRequired(); e.Property(x => x.Remarks).HasMaxLength(1000);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20); e.Property(x => x.VerificationReason).HasMaxLength(500);
             e.Property(x => x.RejectionReason).HasMaxLength(500);
+            e.Property(x => x.ProofUrl).HasMaxLength(2048);
             e.Property(x => x.Source).HasConversion<string>().HasMaxLength(20);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.Property(x => x.Amount).HasPrecision(18, 2); e.HasIndex(x => new { x.TenantId, x.IdempotencyKey }).IsUnique();

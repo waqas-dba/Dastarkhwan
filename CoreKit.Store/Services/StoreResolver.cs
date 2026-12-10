@@ -12,7 +12,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -70,7 +70,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
             .Select(x => new { x.StoreId, x.DeliveryFeeAmount, x.DeliveryRadiusKm, x.Latitude, x.Longitude,
-                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled, x.TableSessionLifetimeHours })
+                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled, x.TableSessionLifetimeHours,
+                x.DeliveryAreaType, x.DeliveryPolygonJson })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
         var storeLeg = await _db.Stores.AsPlatformAdmin().AsNoTracking()
@@ -82,7 +83,10 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             storeLeg.TaxRatePercent, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude,
             branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled, branch.ManualTransferEnabled,
             branch.TableSessionLifetimeHours, storeLeg.DiscountApprovalThresholdPercent,
-            storeLeg.ServiceChargeRatePercent);
+            storeLeg.ServiceChargeRatePercent,
+            // A6: the service-area shape + ring join the same read — Orders'
+            // placement seam branches on them, no extra cross-module call.
+            branch.DeliveryAreaType, StoreService.ParseDeliveryPolygon(branch.DeliveryPolygonJson));
     }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
@@ -385,7 +389,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     //
     // Query budget (STR-NFR-001): slug (1, +1 on alias miss) → branches (1) →
     // weekly hours batched by BranchId IN (…) (1) → special hours batched the
-    // same way (1). Availability is composed IN MEMORY from those batched
+    // same way (1) → the published theme config (1, A5a — one indexed probe
+    // on UNIQUE(StoreId), constant for any branch count). Availability is composed IN MEMORY from those batched
     // rows through the pure evaluator — looping GetBranchAvailabilityAsync
     // per branch would be the forbidden 2+2N shape. The composition is the
     // ST-06 verdict by construction: the lifecycle legs the verdict checks
@@ -407,13 +412,22 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         var branches = await BuildPublicBranchesAsync(store, utcInstant, onlyCode: null, ct);
         var digitalMenu = _entitlements is not null
             && await _entitlements.HasFeatureAsync(store.TenantId, StoreFeatureKeys.DigitalMenu, ct);
+        // A5a: the PUBLISHED theme config joins the profile — one extra
+        // indexed probe on the store's config row (present only when the
+        // store has ever saved a draft). The DRAFT column is never read
+        // here: unpublished edits must not leak to customers.
+        var publishedThemeJson = await _db.StorefrontConfigs.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.StoreId == store.Id)
+            .Select(x => x.PublishedJson)
+            .FirstOrDefaultAsync(ct);
         return new StorePublicProfileDto(store.Slug, store.Name, store.BusinessType,
             store.DescriptionShort, store.DescriptionFull, store.LogoUrl, store.CoverUrl,
             store.Phone, store.WhatsAppNumber, store.WebsiteUrl,
             digitalMenu, branches,
             // B-08 (D-125): the store-wide tax rate joins the profile — the
             // same value Orders snapshot at placement.
-            store.TaxRatePercent);
+            store.TaxRatePercent,
+            StoreService.ParseThemeConfig(publishedThemeJson));
     }
 
     public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)
@@ -484,6 +498,48 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             .Where(x => x.StoreId == store.Id && x.IsMain && x.Status == StoreBranchStatus.Active)
             .Select(x => new StorePublicBranchIdentity(x.Id, x.Code, x.Name, x.IsMain, x.Timezone))
             .FirstOrDefaultAsync(ct);
+    }
+
+    // Custom-domain resolution (A5b): the anonymous host → slug lookup.
+    // Exact match only, after the one normalization funnel — no wildcard
+    // or suffix matching, so a lookalike host can never resolve to a
+    // store it merely resembles. Only an ACTIVE domain resolves (a
+    // Verified-but-not-primary domain is proven but not canonical, and
+    // answers the same null as an unknown host). The storefront's own
+    // visibility gate (STR-FR-027) still decides what a customer sees
+    // at the slug — resolution only names the store, exactly like the
+    // store/branch QR resolver. Nothing is cached (STR-NFR-004): a
+    // demoted or deleted domain must stop resolving immediately.
+
+    public async Task<string?> ResolveSlugByHostAsync(string? host, CancellationToken ct = default)
+    {
+        // Anonymous path: explicit RLS system scope, as ResolveTableContextAsync.
+        using var _ = _rls?.EnterSystem();
+        if (!StoreDomainHostRules.TryNormalize(host, out var normalized)) return null;
+        return await (
+            from domain in _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
+            join store in _db.Stores.AsPlatformAdmin().AsNoTracking()
+                on domain.StoreId equals store.Id
+            where domain.Host == normalized && domain.Status == StoreDomainStatus.Active
+            select store.Slug).FirstOrDefaultAsync(ct);
+    }
+
+    // Platform oversight (A5b): every registered domain, newest first,
+    // with its owning store's slug — trusted platform-plane composition
+    // only (the endpoint gates on the platform permission).
+
+    public async Task<IReadOnlyList<PlatformStoreDomainDto>> ListAllDomainsAsync(CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var rows = await (
+            from domain in _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
+            join store in _db.Stores.AsPlatformAdmin().AsNoTracking()
+                on domain.StoreId equals store.Id
+            orderby domain.CreatedAtUtc descending, domain.Id
+            select new PlatformStoreDomainDto(domain.Id, domain.TenantId, domain.StoreId, store.Slug,
+                domain.Host, domain.Status, domain.IsPrimary, domain.CreatedAtUtc, domain.VerifiedAtUtc))
+            .ToListAsync(ct);
+        return rows;
     }
 
     /// <summary>The visibility gate shared by all three public reads: resolve

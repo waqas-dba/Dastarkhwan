@@ -68,7 +68,11 @@ public sealed class StorePublicArchitectureTests
             "Branches", "BusinessType", "CoverUrl", "DescriptionFull", "DescriptionShort",
             "DigitalMenuEnabled", "LogoUrl", "Name", "Phone", "Slug",
             // D-125 (B-08): the store-wide tax rate joins the allow-list.
-            "TaxRatePercent", "WebsiteUrl", "WhatsAppNumber"
+            "TaxRatePercent",
+            // Completion program (A5a): the PUBLISHED theme config joins
+            // the allow-list (the draft is never projected — it is not a
+            // property of this DTO at all).
+            "Theme", "WebsiteUrl", "WhatsAppNumber"
         }, PropertyNames(typeof(StorePublicProfileDto)));
 
         Assert.Equal(new[]
@@ -173,6 +177,12 @@ public sealed class StorePublicArchitectureTests
             "phone", "whatsAppNumber", "websiteUrl", "digitalMenuEnabled", "branches",
             // D-125 (B-08): the store-wide tax rate joins the allow-list.
             "taxRatePercent",
+            // Completion program (A5a): the published theme config joins
+            // the allow-list — the theme object itself plus its eight
+            // allow-listed fields (never the draft: it is not serialized
+            // here at all).
+            "theme", "template", "primaryColor", "accentColor",
+            "showCover", "showHours", "showAbout", "showBranches", "sectionOrder",
             // branch
             "code", "isMain", "address", "latitude", "longitude", "availability", "channels",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.

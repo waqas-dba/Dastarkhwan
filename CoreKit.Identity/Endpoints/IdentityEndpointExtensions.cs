@@ -1,7 +1,12 @@
 ﻿using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
+using CoreKit.Identity.Settings;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Identity.Endpoints;
 
@@ -56,16 +61,68 @@ public static class IdentityEndpointExtensions
 
         var limited = auth.MapGroup("").RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
 
-        limited.MapPost("/login", async (LoginRequest r, IAuthService s, CancellationToken ct) =>
-                (await s.LoginAsync(r, ct)).ToHttpResult())
+        // Login ALSO sets the dk_refresh cookie when the cookie session is
+        // enabled (Option A, D-1xx); the JSON body is unchanged, so existing
+        // bearer clients are unaffected.
+        limited.MapPost("/login", async (LoginRequest r, IAuthService s, HttpContext http,
+                IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                var result = await s.LoginAsync(r, ct);
+                if (result.IsSuccess)
+                    RefreshCookieSession.Append(http, result.Value, cookieOptions.Value);
+                return result.ToHttpResult();
+            })
             .AllowAnonymous();
 
-        limited.MapPost("/refresh", async (RefreshTokenRequest r, IAuthService s, CancellationToken ct) =>
-                (await s.RefreshAsync(r, ct)).ToHttpResult())
+        // Refresh: a body token always wins (back-compat). With no body
+        // token, the token comes from the dk_refresh cookie — and then the
+        // CSRF header is required (see RefreshCookieSession). On success the
+        // service has already rotated the token; the new one is set as the
+        // cookie, replacing the presented (now revoked) one.
+        limited.MapPost("/refresh", async (
+                [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] RefreshTokenRequest? r,
+                IAuthService s, HttpContext http,
+                IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                var request = r ?? new RefreshTokenRequest();
+                if (string.IsNullOrWhiteSpace(request.RefreshToken)
+                    && RefreshCookieSession.TryRead(http, cookieOptions.Value, out var cookieToken))
+                {
+                    if (!RefreshCookieSession.HasCsrfHeader(http))
+                        return Common.IdentityResult.Failure(IdentityErrors.CsrfCheckFailed).ToHttpResult();
+                    request = new RefreshTokenRequest { RefreshToken = cookieToken };
+                }
+
+                var result = await s.RefreshAsync(request, ct);
+                if (result.IsSuccess)
+                    RefreshCookieSession.Append(http, result.Value, cookieOptions.Value);
+                return result.ToHttpResult();
+            })
             .AllowAnonymous();
 
-        limited.MapPost("/logout", async (RefreshTokenRequest r, IAuthService s, CancellationToken ct) =>
-                (await s.LogoutAsync(r, ct)).ToHttpResult())
+        // Logout: revokes the token's family (body token, or the cookie's
+        // token under the same CSRF rule as refresh) and always clears the
+        // cookie on a processed request, so the browser drops it even when
+        // the presented token was already unknown/revoked.
+        limited.MapPost("/logout", async (
+                [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] RefreshTokenRequest? r,
+                IAuthService s, HttpContext http,
+                IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                var request = r ?? new RefreshTokenRequest();
+                if (string.IsNullOrWhiteSpace(request.RefreshToken)
+                    && RefreshCookieSession.TryRead(http, cookieOptions.Value, out var cookieToken))
+                {
+                    if (!RefreshCookieSession.HasCsrfHeader(http))
+                        return Common.IdentityResult.Failure(IdentityErrors.CsrfCheckFailed).ToHttpResult();
+                    request = new RefreshTokenRequest { RefreshToken = cookieToken };
+                }
+
+                var result = await s.LogoutAsync(request, ct);
+                if (result.IsSuccess)
+                    RefreshCookieSession.Clear(http, cookieOptions.Value);
+                return result.ToHttpResult();
+            })
             .AllowAnonymous();
 
         limited.MapPost("/change-password", async (ChangePasswordRequest r, IAuthService s, CancellationToken ct) =>

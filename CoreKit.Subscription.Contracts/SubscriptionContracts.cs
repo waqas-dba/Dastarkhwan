@@ -52,7 +52,14 @@ public sealed record CancelSubscriptionRequest(bool AtPeriodEnd = true, string? 
 public sealed record ChangeSubscriptionRequest(string? Reason = null);
 public sealed record SetSubscriptionOverridesRequest(IReadOnlyList<EntitlementInput> Overrides, string? Reason = null);
 public sealed record SubmitManualPaymentRequest(Guid InvoiceId, string Method, string Reference, DateTime PaidAtUtc,
-    decimal Amount, string? Remarks, string IdempotencyKey);
+    decimal Amount, string? Remarks, string IdempotencyKey,
+    // D-1xx (completion program): the optional payment-proof URL — the tenant
+    // uploads the transfer receipt first (POST /media/upload, purpose
+    // payment-proof) and submits the returned URL here; it is stored on the
+    // payment row and exposed on the platform review queue so the operator
+    // can open the proof while verifying. URL-shaped and length-capped by
+    // SubmitManualPaymentRequestValidator.
+    string? ProofUrl = null);
 public sealed record VerifyManualPaymentRequest(string? Reason = null);
 /// <summary>Platform operator recording cash received in person against a tenant's open
 /// invoice (D-029). The method is fixed to Cash by the endpoint; Note is the operator's
@@ -94,7 +101,12 @@ public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, s
     string Reference, DateTime PaidAtUtc, ManualPaymentStatus Status, DateTime SubmittedAtUtc, string? Remarks,
     PaymentSource Source = PaymentSource.TenantSubmitted,
     Guid? TenantId = null, string? InvoiceNumber = null, string? PlanName = null,
-    string? RejectionReason = null);
+    string? RejectionReason = null,
+    // D-1xx (completion program): the tenant-submitted payment-proof URL,
+    // appended — populated on tenant submissions that carried one and on the
+    // platform pending-review queue (the operator's proof link); null for
+    // operator-recorded cash and legacy rows.
+    string? ProofUrl = null);
 /// <summary>Platform-maintained instructions telling tenants how to pay by a given method
 /// (account title/number for a transfer, wallet number for JazzCash/Easypaisa). One row
 /// per method; Method carries the canonical PaymentMethod name (D-037).</summary>

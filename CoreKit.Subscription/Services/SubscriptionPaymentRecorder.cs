@@ -65,7 +65,8 @@ internal sealed class SubscriptionPaymentRecorder
 
     private static ManualPaymentDto ToPaymentDto(ManualPayment row)
         => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
-            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason);
+            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason,
+            ProofUrl: row.ProofUrl);
 
     // Cash received in person by a platform operator (D-029): the tenant chose the plan,
     // the operator takes the cash against that plan's open invoice and records it here —

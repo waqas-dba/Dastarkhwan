@@ -803,7 +803,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (CleanText(description) is { Length: > 2000 }) return "The description must be at most 2000 characters.";
         if (CleanText(descriptionUrdu) is { Length: > 2000 }) return "The Urdu description must be at most 2000 characters.";
         if (CleanText(prepNotes) is { Length: > 1000 }) return "The prep notes must be at most 1000 characters.";
-        if (!IsAbsoluteHttpUrl(imageUrl)) return "The product image must be an absolute http or https URL.";
+        if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be an uploaded media URL or an absolute http or https URL.";
         if (ValidateMoney(basePrice, "base price") is { } moneyError) return moneyError;
         var normalized = NormalizeCurrency(currency);
         if (normalized.Length != 3 || normalized.Any(c => c is < 'A' or > 'Z'))
@@ -830,12 +830,19 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private static string NormalizeCurrency(string? currency)
         => string.IsNullOrWhiteSpace(currency) ? "PKR" : currency.Trim().ToUpperInvariant();
 
-    private static bool IsAbsoluteHttpUrl(string? value)
+    // A product image is either an absolute http/https URL or one of this
+    // API's own media URLs — the /media/upload result is a same-origin path
+    // under /media/files/ (the SubmitManualPaymentRequestValidator precedent
+    // for payment proof). Before this widening, an image uploaded through
+    // POST /media/upload could never be attached to a product at all.
+    private static bool IsAcceptableImageUrl(string? value)
     {
         var clean = CleanText(value);
         if (clean is null) return true;
-        return clean.Length <= 500
-            && Uri.TryCreate(clean, UriKind.Absolute, out var uri)
+        if (clean.Length > 500) return false;
+        if (clean.Contains("..", StringComparison.Ordinal)) return false;
+        if (clean.StartsWith("/media/files/", StringComparison.Ordinal)) return true;
+        return Uri.TryCreate(clean, UriKind.Absolute, out var uri)
             && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
     }
 

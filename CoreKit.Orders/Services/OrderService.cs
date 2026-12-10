@@ -565,11 +565,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     "This branch does not accept the stated payment method.", 409);
         }
 
-        // -- Service-area validation (D-120, F4): after eligibility and the
-        // settings read, before pricing. Only a Delivery order against a
-        // branch that configured a radius is geo-checked; with no radius
-        // configured there is no validation at all and coordinates stay
-        // optional (the address-only PRD §2.6 minimum). The computed
+        // -- Service-area validation (D-120, F4; A6 polygon extension):
+        // after eligibility and the settings read, before pricing. Only a
+        // Delivery order against a branch that configured a service area
+        // is geo-checked — a radius (D-120) or, when the branch's area
+        // type is polygon, its drawn ring (A6, the branch below); with
+        // neither configured there is no validation at all and
+        // coordinates stay optional (the address-only PRD §2.6 minimum). The computed
         // distance is kept for the placement snapshot below whenever it can
         // be computed (customer coordinates + branch marker both present),
         // radius or not — it is the audit evidence for the decision.
@@ -584,7 +586,27 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         decimal? deliveryDistanceKm = deliveryDistance is { } distance
             ? decimal.Round((decimal)distance, 2, MidpointRounding.AwayFromZero)
             : null;
-        if (input.OrderType == OrderType.Delivery && settings.DeliveryRadiusKm is { } radius)
+        if (input.OrderType == OrderType.Delivery && settings.DeliveryAreaType == DeliveryAreaTypes.Polygon)
+        {
+            // Polygon service area (completion program, A6): the SAME
+            // seam, the SAME two failures — the branch opted into
+            // geo-validation by drawing an area, so a location-less
+            // order cannot be accepted blind, and a missing/unusable
+            // polygon (never stored, or a ring GeoPolygon cannot
+            // honour) is a configuration error that fails closed with
+            // the area refusal, exactly like a radius with no marker.
+            // The point-in-polygon verdict is GeoPolygon.Contains
+            // (Store.Contracts, beside GeoDistance): a point on the
+            // drawn boundary counts as inside.
+            if (input.DeliveryLatitude is null || input.DeliveryLongitude is null)
+                return Fail<Guid?>("orders.validation",
+                    "A delivery location is required for this branch.", 400);
+            if (!GeoPolygon.Contains(settings.DeliveryPolygon,
+                    input.DeliveryLatitude.Value, input.DeliveryLongitude.Value))
+                return Fail<Guid?>("orders.delivery_out_of_area",
+                    "The delivery address is outside this branch's delivery area.", 409);
+        }
+        else if (input.OrderType == OrderType.Delivery && settings.DeliveryRadiusKm is { } radius)
         {
             // The branch opted into geo-validation, so a location-less
             // order cannot be accepted blind.

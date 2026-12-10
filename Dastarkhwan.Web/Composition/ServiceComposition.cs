@@ -25,6 +25,7 @@ using Dastarkhwan.Integration;
 using Dastarkhwan.Integration.Endpoints;
 using Dastarkhwan.Web.Configuration;
 using Dastarkhwan.Web.Email;
+using Dastarkhwan.Web.Media;
 using Microsoft.AspNetCore.HttpOverrides;
 using System.Threading.RateLimiting;
 
@@ -196,6 +197,8 @@ public static class ServiceComposition
     {
         builder.Services.AddHostedService<ForwardedHeadersStartupCheck>();
         builder.Services.AddEmailSender();
+        // Media (D-1xx, completion A1): local-disk file storage behind IFileStorage.
+        builder.Services.AddMediaStorage(builder.Configuration);
 
         if (builder.Environment.IsDevelopment())
         {

@@ -16,6 +16,7 @@ using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration.Endpoints;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.ErrorHandling;
+using Dastarkhwan.Web.Media;
 using Dastarkhwan.Web.Middleware;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
@@ -191,6 +192,7 @@ public static class PipelineComposition
             // (tenant detail, store and order reads) and the operations
             // health aggregate — GET routes only, platform.support.read.
             platform.MapPlatformSupport();
+            platform.MapPlatformStoreDomains();
             platform.MapPlatformOperations();
             platform.MapGroup("/users").UsePlatformScope().MapPlatformIdentityUsers("", "/platform/users");
             platform.MapPlatformAuth("/auth");
@@ -226,6 +228,7 @@ public static class PipelineComposition
         app.MapTenants();
         app.MapSubscription();
         app.MapStore();
+        app.MapStoreDomainResolution();
         app.MapStoreQrValidation();
         app.MapStoreQrResolution();
         app.MapStorefront();
@@ -235,6 +238,8 @@ public static class PipelineComposition
         app.MapOnboarding();
         app.MapOnboardingBusiness();
         app.MapAccess();
+        // Media (D-1xx, completion A1): host-owned upload + file serving.
+        app.MapMedia();
 
         return app;
     }

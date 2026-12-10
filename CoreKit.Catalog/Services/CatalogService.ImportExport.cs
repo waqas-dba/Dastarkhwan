@@ -877,11 +877,11 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
         IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups = null)
     {
         // B-22: the richer fields validate with the row — the image URL under
-        // the product rule (absolute http/https), the prep notes under the
+        // the product rule (media URL or absolute http/https), the prep notes under the
         // product cap, and every modifier-group spec under the product CRUD
         // selection rules, so review shows the problem instead of confirm
         // silently dropping the spec.
-        if (!IsAbsoluteHttpUrl(imageUrl)) return "The product image must be an absolute http or https URL.";
+        if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be an uploaded media URL or an absolute http or https URL.";
         if (prepNotes is not null && prepNotes.Trim().Length > 1000)
             return "The prep notes are longer than 1000 characters.";
         if (modifierGroups is not null)

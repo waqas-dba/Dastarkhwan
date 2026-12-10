@@ -87,6 +87,25 @@ public static class PlatformSupportEndpointExtensions
         return app;
     }
 
+    /// <summary>
+    /// Platform oversight for custom domains (completion program, A5b):
+    /// GET /platform/domains — every registered domain across tenants
+    /// with its store/tenant/status, read through Store's platform
+    /// contract (IPlatformStoreDomainReader) under the same
+    /// platform.support.read gate as the rest of this surface.
+    /// READ-ONLY, like the whole file: no verify/promote/delete route
+    /// exists on the platform plane — domain lifecycle stays the
+    /// tenant's own act.
+    /// </summary>
+    public static IEndpointRouteBuilder MapPlatformStoreDomains(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/domains", async (IPlatformStoreDomainReader domains, CancellationToken ct) =>
+            Results.Ok(await domains.ListAllDomainsAsync(ct)))
+            .WithTags("Platform.Support")
+            .RequirePlatformScopePermission(SupportReadPermission);
+        return app;
+    }
+
     private static async Task<PlatformTenantStoreDto?> ComposeStoreAsync(
         Guid tenantId, IStoreResolver stores, IBranchResolver branches, CancellationToken ct)
     {

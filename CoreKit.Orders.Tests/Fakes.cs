@@ -219,6 +219,11 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
     public decimal? DeliveryRadiusKm { get; set; }
     public decimal? Latitude { get; set; }
     public decimal? Longitude { get; set; }
+    /// <summary>The branch's delivery service-area shape (completion
+    /// program, A6): "radius" by default (the D-120 behaviour); a test
+    /// sets "polygon" plus a ring to exercise the polygon seam.</summary>
+    public string DeliveryAreaType { get; set; } = "radius";
+    public IReadOnlyList<GeoPointDto>? DeliveryPolygon { get; set; }
     /// <summary>The branch's table-session lifetime in hours (D-126, B-14).</summary>
     public int TableSessionLifetimeHours { get; set; } = 12;
     public bool ReturnNull { get; set; }
@@ -241,7 +246,8 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
             : new BranchOrderingSettingsDto(branchId, DeliveryFeeAmount, TaxRatePercent,
                 DeliveryRadiusKm, Latitude, Longitude,
                 CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled, TableSessionLifetimeHours,
-                DiscountApprovalThresholdPercent, ServiceChargeRatePercent));
+                DiscountApprovalThresholdPercent, ServiceChargeRatePercent,
+                DeliveryAreaType, DeliveryPolygon));
     }
 }
 

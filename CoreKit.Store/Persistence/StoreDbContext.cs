@@ -39,6 +39,8 @@ public sealed class StoreDbContext : DbContext
     public DbSet<BranchTable> BranchTables => Set<BranchTable>();
     public DbSet<BranchTableQr> BranchTableQrs => Set<BranchTableQr>();
     public DbSet<StoreQr> StoreQrs => Set<StoreQr>();
+    public DbSet<StorefrontConfig> StorefrontConfigs => Set<StorefrontConfig>();
+    public DbSet<StoreDomain> StoreDomains => Set<StoreDomain>();
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
 
@@ -97,6 +99,10 @@ public sealed class StoreDbContext : DbContext
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("STO_Branches", t =>
             {
+                // The A6 area-type vocabulary as a database backstop
+                // (a text IN-list — provider-safe, the DayOfWeek precedent).
+                t.HasCheckConstraint("CK_STO_Branches_DeliveryAreaType",
+                    "\"DeliveryAreaType\" IN ('radius','polygon')");
                 // The marker rules the service validates (STR-FR-011), restated as
                 // database backstops: ranges, and both-or-neither pairing.
                 t.HasCheckConstraint("CK_STO_Branches_CoordinatesPaired",
@@ -133,6 +139,11 @@ public sealed class StoreDbContext : DbContext
             // numeric(8,2) kilometres, nullable (null = unrestricted).
             e.Property(x => x.DeliveryFeeAmount).HasPrecision(18, 2);
             e.Property(x => x.DeliveryRadiusKm).HasPrecision(8, 2);
+            // Delivery-area shape (A6): the two-word vocabulary as a
+            // database backstop (text comparison — provider-safe), and
+            // the polygon JSON as unbounded portable text.
+            e.Property(x => x.DeliveryAreaType).HasMaxLength(16).IsRequired();
+            e.Property(x => x.DeliveryPolygonJson);
             e.Property(x => x.Timezone).HasMaxLength(64).IsRequired();
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
@@ -324,6 +335,48 @@ public sealed class StoreDbContext : DbContext
             // for optional parents.
             e.HasOne(x => x.Store).WithMany().HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
             e.HasOne(x => x.Branch).WithMany().HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<StorefrontConfig>(e =>
+        {
+            // Denormalized TenantId carries the same fail-closed filter as
+            // the branch rows (STR-SEC-004). Classification (a)
+            // tenant-direct for the RLS gate package.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("STO_StorefrontConfigs");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // One config row per store, structurally.
+            e.HasIndex(x => x.StoreId).IsUnique();
+            e.HasIndex(x => x.TenantId);
+            e.HasOne(x => x.Store).WithMany().HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<StoreDomain>(e =>
+        {
+            // Tenant filter for the tenant plane; anonymous resolution and
+            // the platform read bypass it deliberately with IgnoreQueryFilters
+            // + an explicit host/tenant predicate (the resolver discipline).
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("STO_StoreDomains", t =>
+            {
+                // The status vocabulary and the hash shape as database
+                // backstops (the StoreQr precedent).
+                t.HasCheckConstraint("CK_STO_StoreDomains_Status",
+                    "\"Status\" IN ('Pending','Verified','Active')");
+                t.HasCheckConstraint("CK_STO_StoreDomains_TokenHashLength",
+                    "length(\"VerificationTokenHash\") = 64");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Host).HasMaxLength(253).IsRequired();
+            e.Property(x => x.VerificationTokenHash).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // A hostname names exactly one store on the whole platform.
+            e.HasIndex(x => x.Host).IsUnique();
+            e.HasIndex(x => x.TenantId);
+            // At most one primary per store, structurally (bare-boolean
+            // filter — the portable form the table-name index ships).
+            e.HasIndex(x => x.StoreId).IsUnique().HasFilter("\"IsPrimary\"");
+            e.HasOne(x => x.Store).WithMany().HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<StoreSlugAlias>(e =>
         {

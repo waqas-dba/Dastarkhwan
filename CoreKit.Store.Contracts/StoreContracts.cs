@@ -116,6 +116,14 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     // the F4 service-area radius (null = no restriction), carried here
     // because the one delivery-settings operation writes both.
     decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null,
+    // Completion program (A6): the branch's delivery service-area shape,
+    // appended at the end. DeliveryAreaType is DeliveryAreaTypes.Radius
+    // (the default — the D-118 radius behaviour, unchanged) or
+    // DeliveryAreaTypes.Polygon, in which case DeliveryPolygon is the
+    // ring of [lat,lng] pairs placement validates against (GeoPolygon).
+    // Both change only through the dedicated delivery-settings operation,
+    // which now carries all four values.
+    string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null,
     // D-125 (B-07): the branch's accepted payment methods, appended at the
     // end. All three default ON (the pre-B-07 behaviour: every method was
     // implicitly accepted); they change only through the dedicated
@@ -217,7 +225,26 @@ public sealed record UpdateStoreDiscountThresholdRequest(decimal? DiscountApprov
 /// branch delivers address-only); a set radius is validated at placement
 /// against the branch's location marker.
 /// </summary>
-public sealed record UpdateBranchDeliverySettingsRequest(decimal DeliveryFeeAmount, decimal? DeliveryRadiusKm);
+public sealed record UpdateBranchDeliverySettingsRequest(decimal DeliveryFeeAmount, decimal? DeliveryRadiusKm,
+    // Completion program (A6): the service-area shape, appended as optional
+    // parameters so every pre-A6 caller keeps compiling and behaving
+    // identically — a null DeliveryAreaType means "radius" (the default),
+    // and a null DeliveryPolygon leaves any stored polygon untouched in
+    // radius mode. In polygon mode the polygon is REQUIRED: at least
+    // three [lat,lng] points, each in range; the ring is treated as
+    // closed (the last point connects back to the first).
+    string? DeliveryAreaType = null, IReadOnlyList<GeoPointDto>? DeliveryPolygon = null);
+
+/// <summary>The two delivery service-area shapes (completion program, A6):
+/// the wire values of the branch's DeliveryAreaType. Radius is the D-118
+/// behaviour (a circle around the branch marker, or no restriction when
+/// the radius is null); Polygon replaces the circle with the branch's own
+/// drawn ring (<see cref="GeoPolygon"/>). Stored and compared lowercase.</summary>
+public static class DeliveryAreaTypes
+{
+    public const string Radius = "radius";
+    public const string Polygon = "polygon";
+}
 
 /// <summary>
 /// One branch's accepted payment methods (D-125, B-07): three booleans —
@@ -663,7 +690,14 @@ public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusine
     // rate Orders snapshots onto every order at placement, projected so a
     // customer can see the tax that will apply BEFORE ordering. Display
     // only, like the branch fee/radius beside it.
-    decimal TaxRatePercent = 0m);
+    decimal TaxRatePercent = 0m,
+    // Completion program (A5a): the store's PUBLISHED storefront theme
+    // config, appended at the end — the only theme state the public
+    // surface may ever carry. The DRAFT is never projected here (or
+    // anywhere anonymous): an unpublished edit must not leak to
+    // customers. Null when the store has never published a config (the
+    // storefront renders its built-in default look).
+    StorefrontThemeConfig? Theme = null);
 
 /// <summary>
 /// The public profile surface (ST-09, STR-INT-006): the ONE Store contract an
@@ -749,6 +783,235 @@ public interface IStorePublicLookup
     /// no Active main branch — the caller (Orders' default-branch route)
     /// answers its one generic refusal either way.</summary>
     Task<StorePublicBranchIdentity?> GetPublicMainBranchIdentityAsync(string? slug, CancellationToken ct = default);
+}
+
+/// <summary>
+/// One storefront theme configuration (completion program, A5a): a
+/// closed, allow-listed design choice set — NEVER arbitrary CSS, JS,
+/// hex colours, fonts or markup (the planning package §18 rule). The
+/// template names one of the storefront's curated layouts; the colours
+/// name contrast-verified palette entries; the four booleans toggle
+/// whole sections; SectionOrder is the tenant's ordering of the five
+/// known sections (a subset is allowed — an omitted section keeps its
+/// default position after the listed ones, as the storefront renders
+/// it). Every value is validated against
+/// <see cref="StorefrontThemeRules"/> at the service boundary; anything
+/// outside the allow-list is a canonical store.validation error.
+/// </summary>
+public sealed record StorefrontThemeConfig(string Template, string PrimaryColor, string AccentColor,
+    bool ShowCover, bool ShowHours, bool ShowAbout, bool ShowBranches,
+    IReadOnlyList<string> SectionOrder);
+
+/// <summary>
+/// The theme allow-list and its one validation funnel (A5a): the sets
+/// below are the COMPLETE design vocabulary a tenant may choose from.
+/// Validation is total and side-effect-free (the BranchHoursEvaluator /
+/// GeoDistance precedent: pure shared logic in Contracts). Matching is
+/// case-insensitive and the service stores the normalized (lowercase)
+/// form, so "Modern" and "modern" are one value, never two spellings of
+/// a config. SectionOrder entries must be distinct members of
+/// <see cref="Sections"/>; an empty order is invalid (a config that
+/// orders nothing is a data-entry error, not a choice).
+/// </summary>
+public static class StorefrontThemeRules
+{
+    public static readonly IReadOnlySet<string> Templates =
+        new HashSet<string>(StringComparer.Ordinal) { "classic", "modern" };
+
+    public static readonly IReadOnlySet<string> Colors =
+        new HashSet<string>(StringComparer.Ordinal) { "green", "teal", "maroon", "charcoal", "saffron-dark" };
+
+    public static readonly IReadOnlySet<string> Sections =
+        new HashSet<string>(StringComparer.Ordinal) { "menu", "about", "hours", "branches", "contact" };
+
+    /// <summary>Returns the config with every value normalized to its
+    /// canonical lowercase spelling. Callers validate first; values that
+    /// fail validation normalize to their trimmed lowercase form anyway
+    /// (harmless — the config is rejected, never stored).</summary>
+    public static StorefrontThemeConfig Normalize(StorefrontThemeConfig config) => new(
+        NormalizeValue(config.Template), NormalizeValue(config.PrimaryColor), NormalizeValue(config.AccentColor),
+        config.ShowCover, config.ShowHours, config.ShowAbout, config.ShowBranches,
+        (config.SectionOrder ?? Array.Empty<string>()).Select(NormalizeValue).ToArray());
+
+    private static string NormalizeValue(string? value) => value?.Trim().ToLowerInvariant() ?? string.Empty;
+
+    /// <summary>The first allow-list violation, or null when the config
+    /// is fully inside the vocabulary.</summary>
+    public static string? Validate(StorefrontThemeConfig? config)
+    {
+        if (config is null) return "A theme configuration is required.";
+        var normalized = Normalize(config);
+        if (!Templates.Contains(normalized.Template))
+            return "The theme template must be one of: classic, modern.";
+        if (!Colors.Contains(normalized.PrimaryColor))
+            return "The primary colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
+        if (!Colors.Contains(normalized.AccentColor))
+            return "The accent colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
+        if (config.SectionOrder is null || config.SectionOrder.Count == 0)
+            return "The section order must list at least one section.";
+        if (config.SectionOrder.Count > Sections.Count)
+            return "The section order may list each section at most once.";
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var section in normalized.SectionOrder)
+        {
+            if (!Sections.Contains(section))
+                return "The section order may only contain: menu, about, hours, branches, contact.";
+            if (!seen.Add(section))
+                return "The section order may list each section at most once.";
+        }
+        return null;
+    }
+}
+
+/// <summary>
+/// The tenant-plane read of the store's theme state (A5a): the working
+/// DRAFT and the live PUBLISHED config side by side (either may be null —
+/// no config row exists until the first draft save), plus the last
+/// change instant. This shape is tenant-plane only (store.view); the
+/// public profile projects ONLY <see cref="Published"/> (as
+/// StorePublicProfileDto.Theme) — the draft never leaves this surface.
+/// </summary>
+public sealed record StorefrontConfigDto(StorefrontThemeConfig? Draft, StorefrontThemeConfig? Published,
+    DateTime? UpdatedAtUtc);
+
+/// <summary>The draft-save body (A5a): PUT /store/storefront-config/draft
+/// carries { config } — one full theme config, validated against the
+/// allow-list as a whole (full-replace semantics, like every dedicated
+/// Store operation).</summary>
+public sealed record SaveStorefrontConfigDraftRequest(StorefrontThemeConfig Config);
+
+/// <summary>The lifecycle of one custom domain (A5b): Pending (registered,
+/// waiting for the DNS TXT proof) → Verified (the proof was seen) →
+/// Active (promoted to primary — the store's canonical public host).
+/// Only Active domains resolve anonymously, and only an Active domain
+/// may be a store's primary. String-stored like every Store enum.</summary>
+public enum StoreDomainStatus { Pending, Verified, Active }
+
+/// <summary>
+/// One custom domain of the tenant's store (A5b), tenant-plane shape.
+/// NEVER carries the verification token or its hash: the raw token is
+/// disclosed exactly once, in <see cref="CreateStoreDomainResult"/> at
+/// registration (the QR doctrine) — a lost token is recovered by
+/// deleting and re-registering the domain, never by re-reading.
+/// </summary>
+public sealed record StoreDomainDto(Guid Id, string Host, StoreDomainStatus Status, bool IsPrimary,
+    DateTime CreatedAtUtc, DateTime? VerifiedAtUtc);
+
+/// <summary>Registers a custom domain for the tenant's store. The host is
+/// normalized server-side (lowercase, no scheme/port/path, no trailing
+/// dot) and must be globally unique across the platform.</summary>
+public sealed record CreateStoreDomainRequest(string Host);
+
+/// <summary>The DNS proof a tenant must publish for a domain (A5b): a TXT
+/// record named _dastarkhwan.{host} whose value is the token, verbatim.
+/// The token is 256 bits of CSPRNG output, base64url (43 chars); only its
+/// SHA-256 hash is ever stored.</summary>
+public sealed record StoreDomainVerificationDto(string RecordType, string RecordName, string RecordValue);
+
+/// <summary>The registration result (A5b): the domain's metadata plus the
+/// verification instructions carrying the RAW TOKEN — disclosed here and
+/// nowhere else, exactly once.</summary>
+public sealed record CreateStoreDomainResult(StoreDomainDto Domain, StoreDomainVerificationDto Verification);
+
+/// <summary>One custom domain on the platform oversight surface (A5b):
+/// the domain plus the owning store/tenant identity a platform operator
+/// needs. Platform-plane only — never projected to tenants or anonymous
+/// callers.</summary>
+public sealed record PlatformStoreDomainDto(Guid Id, Guid TenantId, Guid StoreId, string StoreSlug,
+    string Host, StoreDomainStatus Status, bool IsPrimary, DateTime CreatedAtUtc, DateTime? VerifiedAtUtc);
+
+/// <summary>
+/// Custom-domain resolution for the anonymous surface (A5b): given a
+/// presented host, answer the slug of the store whose ACTIVE domain it
+/// is, or null. EVERY other state — unknown host, malformed host,
+/// Pending or Verified-but-not-primary domain, a domain whose store is
+/// gone — answers the same null, so the surface is no existence oracle.
+/// Matching is EXACT after normalization (lowercase, one trailing dot
+/// stripped, a :port suffix stripped — a Host header may carry one):
+/// no wildcards, no suffix matching, so a host like
+/// "shop.example.com.evil.test" can never resolve to shop.example.com's
+/// store (host-header injection safety). Registered as its own scoped
+/// interface, like <see cref="IStoreQrResolver"/>, so an anonymous
+/// handler can be handed ONLY this surface.
+/// </summary>
+public interface IStoreDomainResolver
+{
+    Task<string?> ResolveSlugByHostAsync(string? host, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Platform oversight read for custom domains (A5b): every registered
+/// domain across tenants, newest first. Trusted server code only (the
+/// platform endpoint gates on the platform permission); a module
+/// contract, never a DbContext reach.
+/// </summary>
+public interface IPlatformStoreDomainReader
+{
+    Task<IReadOnlyList<PlatformStoreDomainDto>> ListAllDomainsAsync(CancellationToken ct = default);
+}
+
+/// <summary>
+/// The DNS TXT lookup port for domain verification (A5b), in Contracts
+/// on the IStoreTenantStatusChecker precedent (an external authority
+/// Store consumes but never implements against directly in the service):
+/// the production implementation is DnsClient-based (free, no API keys)
+/// in the Store module; tests inject a scripted resolver, so the
+/// verification path is fully exercised without live DNS. An
+/// implementation answers the TXT strings published for a name (empty
+/// when none) and throws on transport failure — the service maps a throw
+/// to a retryable failure, never to "not verified".
+/// </summary>
+public interface IDomainTxtResolver
+{
+    Task<IReadOnlyList<string>> GetTxtRecordsAsync(string recordName, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Hostname normalization and shape rules for custom domains (A5b): the
+/// one funnel registration and resolution both pass through, so a host
+/// is stored in exactly the spelling resolution looks up. Normalization:
+/// trim, lowercase, strip ONE trailing dot (the FQDN root dot), strip a
+/// :port suffix (a presented Host header may carry one; a registration
+/// body may not — a port in a registration is rejected by the shape
+/// rules because ':' never survives normalization there... see
+/// <see cref="TryNormalize"/>: the port strip applies ONLY when the
+/// remainder is a valid host and the port is numeric).
+/// Shape: 2+ dot-separated labels of [a-z0-9-], 1–63 chars each, never
+/// starting or ending with a hyphen; total ≤ 253; the final label not
+/// all-numeric (that is an IP literal, not a domain); no underscores,
+/// no scheme, no path, no userinfo.
+/// </summary>
+public static class StoreDomainHostRules
+{
+    public static bool TryNormalize(string? raw, out string host)
+    {
+        host = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var candidate = raw.Trim().ToLowerInvariant();
+        // Strip a numeric :port suffix (presented Host headers carry one).
+        var colon = candidate.LastIndexOf(':');
+        if (colon >= 0)
+        {
+            var port = candidate[(colon + 1)..];
+            if (port.Length == 0 || port.Any(c => c is < '0' or > '9')) return false;
+            candidate = candidate[..colon];
+            if (candidate.Contains(':')) return false; // IPv6 literal — not a domain.
+        }
+        if (candidate.EndsWith('.')) candidate = candidate[..^1];
+        if (candidate.Length is 0 or > 253) return false;
+        if (candidate.Any(c => char.IsWhiteSpace(c) || c is '/' or '\\' or '@' or '_' or '*')) return false;
+        var labels = candidate.Split('.');
+        if (labels.Length < 2) return false;
+        foreach (var label in labels)
+        {
+            if (label.Length is 0 or > 63) return false;
+            if (label[0] == '-' || label[^1] == '-') return false;
+            if (label.Any(c => c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '-'))) return false;
+        }
+        if (labels[^1].All(c => c is >= '0' and <= '9')) return false; // IP literal, not a domain.
+        host = candidate;
+        return true;
+    }
 }
 
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
@@ -897,6 +1160,31 @@ public interface IStoreService
     Task<StoreResult<StoreQrDto?>> GetBranchQrAsync(Guid branchId, CancellationToken ct = default);
     Task<StoreResult<IssueStoreQrResult>> IssueBranchQrAsync(Guid branchId, CancellationToken ct = default);
     Task<StoreResult<StoreQrDto>> RevokeBranchQrAsync(Guid branchId, RevokeStoreQrRequest request, CancellationToken ct = default);
+
+    // Storefront theme config (completion program, A5a): draft/publish
+    // over ONE config row per store. Reads need store.view; both writes
+    // need fresh store.manage AND the storefront.customization
+    // entitlement (fail closed — StoreEntitlementGate, the ST-07
+    // discipline). Publish copies the draft over the published config;
+    // the public profile projects the published config only.
+
+    Task<StoreResult<StorefrontConfigDto>> GetStorefrontConfigAsync(CancellationToken ct = default);
+    Task<StoreResult<StorefrontConfigDto>> SaveStorefrontConfigDraftAsync(SaveStorefrontConfigDraftRequest request, CancellationToken ct = default);
+    Task<StoreResult<StorefrontConfigDto>> PublishStorefrontConfigAsync(CancellationToken ct = default);
+
+    // Custom domains (completion program, A5b): the store's own public
+    // hostnames. Every id resolves strictly inside the caller's own
+    // store (a foreign domain is indistinguishable from a missing one).
+    // Reads need store.view; writes need fresh store.manage. Verify does
+    // a real DNS TXT lookup through IDomainTxtResolver; SetPrimary is
+    // the Verified → Active transition and demotes the previous primary
+    // in the same save.
+
+    Task<StoreResult<IReadOnlyList<StoreDomainDto>>> ListDomainsAsync(CancellationToken ct = default);
+    Task<StoreResult<CreateStoreDomainResult>> CreateDomainAsync(CreateStoreDomainRequest request, CancellationToken ct = default);
+    Task<StoreResult<StoreDomainDto>> VerifyDomainAsync(Guid domainId, CancellationToken ct = default);
+    Task<StoreResult<StoreDomainDto>> SetPrimaryDomainAsync(Guid domainId, CancellationToken ct = default);
+    Task<StoreResult<StoreDomainDto>> DeleteDomainAsync(Guid domainId, CancellationToken ct = default);
 }
 
 /// <summary>The cross-module read view of a tenant's store: identity and lifecycle only,
@@ -964,7 +1252,14 @@ public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFe
     // inside the reader from the SAME store probe that reads the tax
     // rate (appended, defaulted — the resolver always supplies the
     // real value).
-    decimal ServiceChargeRatePercent = 0m);
+    decimal ServiceChargeRatePercent = 0m,
+    // Completion program (A6): the branch's delivery service-area shape,
+    // appended — Orders' placement seam branches on it: "polygon"
+    // validates the customer's coordinates against DeliveryPolygon
+    // (GeoPolygon.Contains) instead of the radius, with the SAME
+    // orders.delivery_out_of_area refusal. Defaults keep every pre-A6
+    // composition answering "radius".
+    string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null);
 
 /// <summary>
 /// Server-side ordering-settings resolution for other modules (D-118), on
@@ -1042,6 +1337,21 @@ public static class StoreFeatureKeys
     /// reads false by design.
     /// </summary>
     public const string DigitalMenu = "store.digital_menu";
+
+    /// <summary>
+    /// Boolean feature (completion program, A5a): the tenant's plan grants
+    /// storefront theme customization — saving a draft theme config and
+    /// publishing it. Consumed ONLY through
+    /// <c>StoreEntitlementGate.HasFeatureAsync</c>, fail closed like every
+    /// key: absent ⇒ the write operations answer
+    /// store.storefront_not_entitled 403 and no config can be created or
+    /// changed (a previously published config stays live — entitlement
+    /// loss never rewrites configuration, the ST-07 doctrine). Catalogue
+    /// data note, same as every key: the launch data pack must add this
+    /// key to plans (via the CreateFeature API / plan data) before any
+    /// tenant can customize; until then the feature reads false by design.
+    /// </summary>
+    public const string StorefrontCustomization = "storefront.customization";
 }
 
 /// <summary>

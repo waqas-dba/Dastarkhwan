@@ -500,6 +500,9 @@ public sealed partial class StoreService
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled, row.DeliveryEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
         row.DeliveryFeeAmount, row.DeliveryRadiusKm,
+        // A6: the service-area shape + ring, projected from the same
+        // columns Orders validates against.
+        row.DeliveryAreaType, ParseDeliveryPolygon(row.DeliveryPolygonJson),
         row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.ManualTransferEnabled, row.TableSessionLifetimeHours);
 
     // Internal since FluentValidation Stage 4: the branch validators delegate to it verbatim.

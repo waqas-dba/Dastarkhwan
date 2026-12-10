@@ -185,6 +185,11 @@ public sealed class ManualPayment
     // the operator's review note for either outcome and is not tenant-facing; this one
     // is set only on rejection and cleared if the payment is ever approved afterwards.
     public string? RejectionReason { get; set; }
+    // The tenant-submitted payment-proof URL (D-1xx, completion program):
+    // the /media/upload URL (or an absolute URL) of the transfer receipt the
+    // tenant attached to this submission, shown to the platform operator in
+    // the review queue. Null for operator-recorded cash and older rows.
+    public string? ProofUrl { get; set; }
 }
 
 /// <summary>

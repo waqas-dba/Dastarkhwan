@@ -1,0 +1,310 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Dastarkhwan.Web.Email;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Dastarkhwan.WebHttp.Tests;
+
+/// <summary>
+/// The HttpOnly refresh-cookie session (frontend planning package §17.1
+/// Option A, completion-program decision D-1xx) over real HTTP.
+///
+/// This suite gets its OWN host, like the rate-limit suites: it needs full
+/// control of Cookie headers, so every request goes through a raw
+/// HttpClient with UseCookies = false — the shared fixture's client would
+/// otherwise merge its own cookie container into the requests and the
+/// presented cookie would no longer be the one under test. The host runs
+/// in Development, so appsettings.Development.json relaxes
+/// Identity:CookieSession:RequireSecure to false (a Secure cookie would
+/// never persist over the harness's plain-http loopback); the production
+/// default (RequireSecure = true) is the options class default and the
+/// value in appsettings.json.
+///
+/// Seeding registers + verifies one tenant user through the real HTTP
+/// surface, reading the verification token from the host's Development
+/// inbox — the same seam WebHttpFixture uses.
+/// </summary>
+public sealed class CookieSessionHttpTests : IAsyncLifetime
+{
+    private const string Email = "webhttp.cookie@example.com";
+    private const string Password = "WebHttp!Cookie-2026";
+    private const string Mobile = "03002220001";
+    private const string CsrfHeader = "X-Requested-With";
+    private const string CsrfValue = "XMLHttpRequest";
+
+    private WebHttpHost _host = null!;
+    private HttpClient _raw = null!;
+
+    public async Task InitializeAsync()
+    {
+        _host = await WebHttpHost.StartAsync();
+        _raw = new HttpClient(new HttpClientHandler { UseCookies = false })
+        {
+            BaseAddress = _host.Client.BaseAddress,
+        };
+        await RegisterAndVerifyAsync();
+    }
+
+    public async Task DisposeAsync()
+    {
+        _raw.Dispose();
+        await _host.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Login_sets_the_cookie_with_the_contract_attributes_and_keeps_the_body()
+    {
+        using var response = await PostJsonAsync("/identity/auth/login",
+            new { email = Email, password = Password });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        var bodyRefreshToken = doc.RootElement.GetProperty("refreshToken").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(bodyRefreshToken), $"Login body carried no refresh token: {body}");
+        Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("accessToken").GetString()));
+
+        var setCookie = SingleSetCookie(response);
+        // The cookie carries exactly the body's refresh token (bearer clients
+        // and cookie clients share one session), with the contract flags:
+        // HttpOnly, SameSite=Lax, Path=/identity/auth, a positive Max-Age.
+        Assert.Equal(bodyRefreshToken, CookieValue(setCookie));
+        Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=lax", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("path=/identity/auth", setCookie, StringComparison.OrdinalIgnoreCase);
+        var maxAge = Regex.Match(setCookie, @"max-age=(\d+)", RegexOptions.IgnoreCase);
+        Assert.True(maxAge.Success && long.Parse(maxAge.Groups[1].Value) > 0,
+            $"Set-Cookie carried no positive max-age: {setCookie}");
+        // Development relaxes RequireSecure for local http; production keeps it on.
+        Assert.DoesNotContain("secure", setCookie, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Refresh_via_cookie_rotates_and_the_old_cookie_token_is_rejected()
+    {
+        var first = await LoginForCookieAsync();
+
+        using var refreshed = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: first, csrf: true);
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        var second = CookieValue(SingleSetCookie(refreshed));
+        Assert.NotEqual(first, second);
+        var refreshedBody = await refreshed.Content.ReadAsStringAsync();
+        using (var doc = JsonDocument.Parse(refreshedBody))
+            Assert.Equal(second, doc.RootElement.GetProperty("refreshToken").GetString());
+
+        // Replaying the rotated-out token is refused (401). It lands inside
+        // the reuse-grace window, so the family stays alive — proven by the
+        // current cookie still refreshing afterwards.
+        using var replay = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: first, csrf: true);
+        Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
+
+        using var stillAlive = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: second, csrf: true);
+        Assert.Equal(HttpStatusCode.OK, stillAlive.StatusCode);
+    }
+
+    [Fact]
+    public async Task Refresh_via_cookie_with_no_body_at_all_works()
+    {
+        var cookie = await LoginForCookieAsync();
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/identity/auth/refresh");
+        request.Headers.Add("Cookie", $"dk_refresh={cookie}");
+        request.Headers.Add(CsrfHeader, CsrfValue);
+        using var response = await _raw.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Refresh_via_body_still_works_with_no_cookie_and_no_csrf_header()
+    {
+        string bodyToken;
+        using (var login = await PostJsonAsync("/identity/auth/login",
+                   new { email = Email, password = Password }))
+        {
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
+            bodyToken = doc.RootElement.GetProperty("refreshToken").GetString()!;
+        }
+
+        using var refreshed = await PostJsonAsync("/identity/auth/refresh",
+            new { refreshToken = bodyToken });
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        using var refreshedDoc = JsonDocument.Parse(await refreshed.Content.ReadAsStringAsync());
+        Assert.NotEqual(bodyToken, refreshedDoc.RootElement.GetProperty("refreshToken").GetString());
+    }
+
+    [Fact]
+    public async Task Cookie_refresh_without_the_csrf_header_is_rejected_and_does_not_rotate()
+    {
+        var cookie = await LoginForCookieAsync();
+
+        using var rejected = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: cookie, csrf: false);
+        Assert.Equal(HttpStatusCode.Forbidden, rejected.StatusCode);
+        var problem = await rejected.Content.ReadAsStringAsync();
+        Assert.Contains("auth.csrf_check_failed", problem);
+
+        // The rejection happened before the service ran: the same cookie
+        // still refreshes once the header is presented.
+        using var accepted = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: cookie, csrf: true);
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+    }
+
+    [Fact]
+    public async Task Logout_via_cookie_clears_the_cookie_and_revokes_the_session()
+    {
+        var cookie = await LoginForCookieAsync();
+
+        using var logout = await PostJsonAsync("/identity/auth/logout", new { },
+            cookie: cookie, csrf: true);
+        Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+        var clearing = SingleSetCookie(logout);
+        Assert.Equal(string.Empty, CookieValue(clearing));
+        Assert.True(
+            clearing.Contains("max-age=0", StringComparison.OrdinalIgnoreCase)
+            || clearing.Contains("expires=Thu, 01 Jan 1970", StringComparison.OrdinalIgnoreCase),
+            $"Logout Set-Cookie did not expire the cookie: {clearing}");
+        Assert.Contains("httponly", clearing, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("path=/identity/auth", clearing, StringComparison.OrdinalIgnoreCase);
+
+        // The revoked family refuses the logged-out token afterwards.
+        using var after = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: cookie, csrf: true);
+        Assert.Equal(HttpStatusCode.Unauthorized, after.StatusCode);
+    }
+
+    [Fact]
+    public async Task Logout_via_body_still_works_and_clears_the_cookie()
+    {
+        string bodyToken;
+        using (var login = await PostJsonAsync("/identity/auth/login",
+                   new { email = Email, password = Password }))
+        {
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
+            bodyToken = doc.RootElement.GetProperty("refreshToken").GetString()!;
+        }
+
+        using var logout = await PostJsonAsync("/identity/auth/logout",
+            new { refreshToken = bodyToken });
+        Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+        Assert.Equal(string.Empty, CookieValue(SingleSetCookie(logout)));
+
+        using var after = await PostJsonAsync("/identity/auth/refresh",
+            new { refreshToken = bodyToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, after.StatusCode);
+    }
+
+    [Fact]
+    public async Task Platform_login_sets_no_refresh_cookie()
+    {
+        // The platform scheme (PlatformBearer + TOTP) is a separate flow and
+        // must NOT gain the tenant cookie. Full enrolment mirrors
+        // WebHttpSurfaceTests: setup → confirm → login.
+        var (status, body) = await SendFormAsync("/platform/auth/mfa/setup", PlatformCredentials());
+        Assert.Equal(HttpStatusCode.OK, status);
+        string secret;
+        using (var doc = JsonDocument.Parse(body))
+        {
+            var enrollmentUri = doc.RootElement.GetProperty("enrollmentUri").GetString()!;
+            secret = Regex.Match(enrollmentUri, "[?&]secret=([^&]+)").Groups[1].Value;
+        }
+        Assert.False(string.IsNullOrWhiteSpace(secret));
+
+        (status, _) = await SendFormAsync("/platform/auth/mfa/confirm",
+            PlatformCredentials(Totp.ComputeCode(secret, stepOffset: 0)));
+        Assert.Equal(HttpStatusCode.OK, status);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/platform/auth/login")
+        {
+            Content = JsonContent.Create(PlatformCredentials(Totp.ComputeCode(secret, stepOffset: 1))),
+        };
+        using var login = await _raw.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var setCookies = login.Headers.TryGetValues("Set-Cookie", out var values)
+            ? string.Join("\n", values)
+            : string.Empty;
+        Assert.DoesNotContain("dk_refresh", setCookies);
+    }
+
+    // -----------------------------------------------------------------------
+
+    private async Task RegisterAndVerifyAsync()
+    {
+        using var register = await PostJsonAsync("/identity/auth/register",
+            new { email = Email, password = Password, displayName = "Cookie Owner", mobile = Mobile });
+        Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
+
+        var inbox = _host.Services.GetRequiredService<DevEmailInbox>();
+        string? token = null;
+        for (var attempt = 0; attempt < 300 && token is null; attempt++)
+        {
+            token = inbox.Get(Email);
+            if (token is null)
+                await Task.Delay(100);
+        }
+        Assert.False(token is null, "No verification token reached the DevEmailInbox.");
+
+        using var verify = await PostJsonAsync("/identity/auth/verify-email", new { token });
+        Assert.Equal(HttpStatusCode.NoContent, verify.StatusCode);
+    }
+
+    /// <summary>Logs in and returns the dk_refresh cookie value the login set.</summary>
+    private async Task<string> LoginForCookieAsync()
+    {
+        using var login = await PostJsonAsync("/identity/auth/login",
+            new { email = Email, password = Password });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        return CookieValue(SingleSetCookie(login));
+    }
+
+    private async Task<HttpResponseMessage> PostJsonAsync(
+        string url, object body, string? cookie = null, bool csrf = false)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
+        };
+        if (cookie is not null)
+            request.Headers.Add("Cookie", $"dk_refresh={cookie}");
+        if (csrf)
+            request.Headers.Add(CsrfHeader, CsrfValue);
+        return await _raw.SendAsync(request);
+    }
+
+    private async Task<(HttpStatusCode Status, string Body)> SendFormAsync(string url, object body)
+    {
+        using var response = await PostJsonAsync(url, body);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    private static object PlatformCredentials(string? code = null)
+        => code is null
+            ? new { email = WebHttpSeed.PlatformAdminEmail, password = WebHttpSeed.PlatformAdminPassword }
+            : new { email = WebHttpSeed.PlatformAdminEmail, password = WebHttpSeed.PlatformAdminPassword, code };
+
+    private static string SingleSetCookie(HttpResponseMessage response)
+    {
+        Assert.True(response.Headers.TryGetValues("Set-Cookie", out var values),
+            "Response carried no Set-Cookie header.");
+        var cookie = values!.SingleOrDefault(v => v.StartsWith("dk_refresh=", StringComparison.Ordinal));
+        Assert.False(cookie is null, $"No dk_refresh Set-Cookie among: {string.Join(" | ", values!)}");
+        return cookie!;
+    }
+
+    private static string CookieValue(string setCookie)
+    {
+        var first = setCookie.Split(';')[0];
+        Assert.StartsWith("dk_refresh=", first);
+        return first["dk_refresh=".Length..];
+    }
+}

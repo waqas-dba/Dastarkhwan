@@ -58,6 +58,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<DateTime>("PaidAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("ProofUrl")
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)");
+
                     b.Property<string>("Reference")
                         .IsRequired()
                         .HasMaxLength(120)

@@ -58,6 +58,17 @@ public static class StoreServiceCollectionExtensions
         // same visibility gate, internal identities for trusted composition
         // code (never projected into an anonymous response).
         services.AddScoped<IStorePublicLookup>(sp => sp.GetRequiredService<StoreResolver>());
+        // A5b: custom-domain resolution — its own scoped interface, the
+        // only Store surface the anonymous resolve handler may be handed;
+        // and the platform oversight reader, composed by the platform
+        // support surface.
+        services.AddScoped<IStoreDomainResolver>(sp => sp.GetRequiredService<StoreResolver>());
+        services.AddScoped<IPlatformStoreDomainReader>(sp => sp.GetRequiredService<StoreResolver>());
+        // A5b: the DNS TXT port for domain verification — a singleton
+        // (the DnsClient LookupClient is thread-safe and stateless);
+        // tests and alternate hosts may replace it with a scripted
+        // resolver (TryAdd, so a prior registration wins).
+        services.TryAddSingleton<IDomainTxtResolver, DnsTxtResolver>();
         // D-101 entitlement generations: SINGLETON on purpose — the counters are
         // the freshness state every scoped gate instance reads and the one
         // IEntitlementChangeNotifier Subscription signals after a committed

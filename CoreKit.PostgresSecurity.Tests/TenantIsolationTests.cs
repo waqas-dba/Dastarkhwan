@@ -35,6 +35,8 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             ("""SELECT count(*) FROM orders."ORD_OrderCounters" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "order counters other-tenant rows"),
             ("""SELECT count(*) FROM orders."ORD_OrderNotifications" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "order notifications other-tenant rows"),
             ("""SELECT count(*) FROM orders."ORD_TableSessions" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "table sessions other-tenant rows"),
+            ("""SELECT count(*) FROM store."STO_StorefrontConfigs" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "storefront configs other-tenant rows"),
+            ("""SELECT count(*) FROM store."STO_StoreDomains" WHERE "TenantId" = '10000000-0000-0000-0000-00000000000b'""", "store domains other-tenant rows"),
         })
         {
             var other = await AsAppAsync((c, t) => CountAsync(c, t, sql), tenant: SeedData.TenantA);
@@ -54,6 +56,16 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         var ownNotifications = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM orders."ORD_OrderNotifications" """), tenant: SeedData.TenantA);
         Assert.Equal(1, ownNotifications);
+
+        // Completion program (A5a/A5b): the storefront config and custom
+        // domain tables are tenant-direct — tenant A sees exactly its
+        // own seeded row of each.
+        var ownConfigs = await AsAppAsync((c, t) => CountAsync(c, t,
+            """SELECT count(*) FROM store."STO_StorefrontConfigs" """), tenant: SeedData.TenantA);
+        Assert.Equal(1, ownConfigs);
+        var ownDomains = await AsAppAsync((c, t) => CountAsync(c, t,
+            """SELECT count(*) FROM store."STO_StoreDomains" """), tenant: SeedData.TenantA);
+        Assert.Equal(1, ownDomains);
     }
 
     [Fact]

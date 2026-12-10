@@ -12,6 +12,14 @@ public static class IdentityErrors
     public static readonly IdentityError NotAuthenticated = new(
         IdentityErrorKind.Unauthorized, "auth.not_authenticated", "You are not signed in.");
 
+    /// <summary>
+    /// A cookie-sourced refresh/logout request arrived without the required
+    /// X-Requested-With header (Option A CSRF guard, D-1xx). 403: the request
+    /// was understood and refused on policy, not on credentials.
+    /// </summary>
+    public static readonly IdentityError CsrfCheckFailed = new(
+        IdentityErrorKind.Forbidden, "auth.csrf_check_failed", "The request is missing a required header.");
+
     // 400, not 401: a clients treats 401 as "your session ended", which is not what happened here.
     public static readonly IdentityError WrongCurrentPassword = new(
         IdentityErrorKind.Validation, "auth.wrong_current_password", "The current password is incorrect.");

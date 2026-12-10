@@ -462,12 +462,20 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<Guid?>("CreatedBy")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("DeliveryAreaType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
                     b.Property<bool>("DeliveryEnabled")
                         .HasColumnType("boolean");
 
                     b.Property<decimal>("DeliveryFeeAmount")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
+
+                    b.Property<string>("DeliveryPolygonJson")
+                        .HasColumnType("text");
 
                     b.Property<decimal?>("DeliveryRadiusKm")
                         .HasPrecision(8, 2)
@@ -579,9 +587,79 @@ namespace CoreKit.Store.Persistence.Migrations
                         {
                             t.HasCheckConstraint("CK_STO_Branches_CoordinatesPaired", "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" IS NOT NULL AND \"Longitude\" IS NOT NULL)");
 
+                            t.HasCheckConstraint("CK_STO_Branches_DeliveryAreaType", "\"DeliveryAreaType\" IN ('radius','polygon')");
+
                             t.HasCheckConstraint("CK_STO_Branches_LatitudeRange", "\"Latitude\" IS NULL OR (CAST(\"Latitude\" AS NUMERIC) >= -90 AND CAST(\"Latitude\" AS NUMERIC) <= 90)");
 
                             t.HasCheckConstraint("CK_STO_Branches_LongitudeRange", "\"Longitude\" IS NULL OR (CAST(\"Longitude\" AS NUMERIC) >= -180 AND CAST(\"Longitude\" AS NUMERIC) <= 180)");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreDomain", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Host")
+                        .IsRequired()
+                        .HasMaxLength(253)
+                        .HasColumnType("character varying(253)");
+
+                    b.Property<bool>("IsPrimary")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("VerificationTokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime?>("VerifiedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Host")
+                        .IsUnique();
+
+                    b.HasIndex("StoreId")
+                        .IsUnique()
+                        .HasFilter("\"IsPrimary\"");
+
+                    b.HasIndex("TenantId");
+
+                    b.ToTable("STO_StoreDomains", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_StoreDomains_Status", "\"Status\" IN ('Pending','Verified','Active')");
+
+                            t.HasCheckConstraint("CK_STO_StoreDomains_TokenHashLength", "length(\"VerificationTokenHash\") = 64");
                         });
                 });
 
@@ -677,6 +755,50 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.ToTable("STO_StoreSlugAliases", "store");
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.StorefrontConfig", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("DraftJson")
+                        .HasColumnType("text");
+
+                    b.Property<string>("PublishedJson")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("StoreId")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId");
+
+                    b.ToTable("STO_StorefrontConfigs", "store");
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.BranchHours", b =>
                 {
                     b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
@@ -750,6 +872,17 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Navigation("Store");
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreDomain", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.Store", "Store")
+                        .WithMany()
+                        .HasForeignKey("StoreId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Store");
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.StoreQr", b =>
                 {
                     b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
@@ -772,6 +905,17 @@ namespace CoreKit.Store.Persistence.Migrations
                 {
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
                         .WithMany("SlugAliases")
+                        .HasForeignKey("StoreId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Store");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StorefrontConfig", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.Store", "Store")
+                        .WithMany()
                         .HasForeignKey("StoreId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();

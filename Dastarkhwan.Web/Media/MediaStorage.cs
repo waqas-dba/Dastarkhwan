@@ -1,0 +1,202 @@
+using Microsoft.Extensions.Options;
+
+namespace Dastarkhwan.Web.Media;
+
+/// <summary>
+/// Media storage configuration (D-1xx, completion program A1): uploaded files
+/// live on local disk under <see cref="StoragePath"/> — free and self-hosted,
+/// no paid service, no API keys and NO database table (the returned URL is
+/// stored by the existing features in their existing URL fields, exactly like
+/// an externally hosted URL was before). Relative paths resolve against the
+/// host's content root. Env: Media__StoragePath / Media__MaxBytes.
+/// </summary>
+public sealed class MediaOptions
+{
+    public const string SectionName = "Media";
+
+    /// <summary>Root directory for stored files. Default: "media" under the content root.</summary>
+    public string StoragePath { get; set; } = "media";
+
+    /// <summary>Per-file size ceiling in bytes (default 5 MB, mirroring the frontend's MAX_UPLOAD_BYTES).</summary>
+    public long MaxBytes { get; set; } = 5L * 1024 * 1024;
+}
+
+/// <summary>
+/// The file-storage seam (D-1xx): endpoints and validation depend only on this
+/// abstraction, so the local-disk implementation can later be swapped for an
+/// S3-compatible object store without any endpoint or contract change.
+/// Keys are server-generated relative paths ("{tenantScope}/{guid}.{ext}") —
+/// never client-supplied names.
+/// </summary>
+public interface IFileStorage
+{
+    /// <summary>Persists content under the given storage key, creating directories as needed.</summary>
+    Task SaveAsync(string key, byte[] content, CancellationToken ct = default);
+
+    /// <summary>Opens stored content for the key, or null when it does not exist.</summary>
+    Task<(byte[] Content, string ContentType)?> ReadAsync(string key, CancellationToken ct = default);
+}
+
+/// <summary>Local-disk <see cref="IFileStorage"/>: one directory per tenant scope under the configured root.</summary>
+public sealed class LocalFileStorage : IFileStorage
+{
+    private readonly string _root;
+
+    public LocalFileStorage(IOptions<MediaOptions> options, IHostEnvironment environment)
+    {
+        var path = options.Value.StoragePath;
+        _root = Path.IsPathFullyQualified(path)
+            ? path
+            : Path.GetFullPath(Path.Combine(environment.ContentRootPath, path));
+        Directory.CreateDirectory(_root);
+    }
+
+    public async Task SaveAsync(string key, byte[] content, CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        await File.WriteAllBytesAsync(full, content, ct);
+    }
+
+    public async Task<(byte[] Content, string ContentType)?> ReadAsync(string key, CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key);
+        if (!File.Exists(full)) return null;
+        var content = await File.ReadAllBytesAsync(full, ct);
+        // The content type is re-derived from the stored bytes' magic numbers,
+        // never from the extension or a stored claim — a renamed file cannot
+        // change what it is served as.
+        var kind = MediaFileValidator.Detect(content);
+        return kind is { } k ? (content, MediaFileValidator.ContentTypeOf(k)) : null;
+    }
+
+    /// <summary>
+    /// Resolves a storage key to a full path and guarantees the result stays
+    /// under the storage root: any traversal ("..", rooted paths, separators
+    /// beyond the one scope separator) is refused, so a crafted URL can never
+    /// read outside the media root.
+    /// </summary>
+    private string ResolveFullPath(string key)
+    {
+        var full = Path.GetFullPath(Path.Combine(_root, key.Replace('/', Path.DirectorySeparatorChar)));
+        if (!full.StartsWith(_root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new InvalidOperationException("Media key escapes the storage root.");
+        return full;
+    }
+}
+
+/// <summary>The file kinds the upload surface can store, identified by magic bytes only.</summary>
+public enum MediaKind { Jpeg, Png, WebP, Pdf }
+
+/// <summary>The outcome of validating one upload: either the detected kind or one canonical refusal.</summary>
+public sealed record MediaValidation(MediaKind? Kind, string? ErrorCode, string? ErrorMessage, int StatusCode)
+{
+    public bool IsValid => Kind is not null;
+    public static MediaValidation Ok(MediaKind kind) => new(kind, null, null, StatusCodes.Status200OK);
+    public static MediaValidation Fail(string code, string message, int status = StatusCodes.Status400BadRequest)
+        => new(null, code, message, status);
+}
+
+/// <summary>
+/// Pure upload validation (D-1xx): purpose vocabulary, size ceiling and —
+/// the load-bearing rule — MAGIC-BYTE verification. The stored/served type is
+/// whatever the bytes actually are; a claimed Content-Type or file extension
+/// that disagrees with the bytes is rejected, so a renamed executable or HTML
+/// file can never be stored and later served as an image. SVG is REJECTED
+/// entirely for every purpose: SVG is XML that can carry script, and serving
+/// tenant-supplied SVG same-origin would be a stored-XSS vector — raster
+/// formats only. Kept static and dependency-free so it is unit-testable
+/// without a host or a database.
+/// </summary>
+public static class MediaFileValidator
+{
+    public const string PurposeStoreLogo = "store-logo";
+    public const string PurposeStoreCover = "store-cover";
+    public const string PurposeMenuItem = "menu-item";
+    public const string PurposePaymentProof = "payment-proof";
+
+    private static readonly string[] Purposes =
+        { PurposeStoreLogo, PurposeStoreCover, PurposeMenuItem, PurposePaymentProof };
+
+    public static bool IsKnownPurpose(string? purpose)
+        => purpose is not null && Purposes.Contains(purpose, StringComparer.Ordinal);
+
+    /// <summary>Identifies the real type from the leading bytes, or null when they match nothing servable.</summary>
+    public static MediaKind? Detect(ReadOnlySpan<byte> content)
+    {
+        // JPEG: FF D8 FF
+        if (content.Length >= 3 && content[0] == 0xFF && content[1] == 0xD8 && content[2] == 0xFF)
+            return MediaKind.Jpeg;
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if (content.Length >= 8 && content[0] == 0x89 && content[1] == 0x50 && content[2] == 0x4E && content[3] == 0x47
+            && content[4] == 0x0D && content[5] == 0x0A && content[6] == 0x1A && content[7] == 0x0A)
+            return MediaKind.Png;
+        // WebP: "RIFF" .... "WEBP"
+        if (content.Length >= 12 && content[0] == (byte)'R' && content[1] == (byte)'I' && content[2] == (byte)'F'
+            && content[3] == (byte)'F' && content[8] == (byte)'W' && content[9] == (byte)'E'
+            && content[10] == (byte)'B' && content[11] == (byte)'P')
+            return MediaKind.WebP;
+        // PDF: "%PDF-"
+        if (content.Length >= 5 && content[0] == (byte)'%' && content[1] == (byte)'P' && content[2] == (byte)'D'
+            && content[3] == (byte)'F' && content[4] == (byte)'-')
+            return MediaKind.Pdf;
+        return null;
+    }
+
+    public static string ContentTypeOf(MediaKind kind) => kind switch
+    {
+        MediaKind.Jpeg => "image/jpeg",
+        MediaKind.Png => "image/png",
+        MediaKind.WebP => "image/webp",
+        MediaKind.Pdf => "application/pdf",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    public static string ExtensionOf(MediaKind kind) => kind switch
+    {
+        MediaKind.Jpeg => ".jpg",
+        MediaKind.Png => ".png",
+        MediaKind.WebP => ".webp",
+        MediaKind.Pdf => ".pdf",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    /// <summary>Whether a detected kind may be stored for a purpose: images everywhere; PDF only as payment proof.</summary>
+    public static bool IsAllowedFor(MediaKind kind, string purpose)
+        => kind != MediaKind.Pdf || purpose == PurposePaymentProof;
+
+    /// <summary>
+    /// Validates one upload end to end. <paramref name="claimedContentType"/> is
+    /// the multipart part's declared type: when present it must agree with the
+    /// detected magic-byte type (a mismatch is a refusal, never a silent
+    /// re-label). An SVG claim is refused with its own message so the reason
+    /// is on record at the point of refusal.
+    /// </summary>
+    public static MediaValidation Validate(string? purpose, string? claimedContentType, ReadOnlySpan<byte> content, long maxBytes)
+    {
+        if (!IsKnownPurpose(purpose))
+            return MediaValidation.Fail("media.invalid_purpose",
+                "Purpose must be one of: store-logo, store-cover, menu-item, payment-proof.");
+        if (content.Length == 0)
+            return MediaValidation.Fail("media.empty_file", "The file is empty.");
+        if (content.Length > maxBytes)
+            return MediaValidation.Fail("media.file_too_large",
+                $"The file exceeds the {maxBytes} byte limit.", StatusCodes.Status413PayloadTooLarge);
+        if (string.Equals(claimedContentType?.Trim(), "image/svg+xml", StringComparison.OrdinalIgnoreCase))
+            return MediaValidation.Fail("media.svg_not_allowed",
+                "SVG files are not accepted; please upload a JPG, PNG or WebP image.");
+        var kind = Detect(content);
+        if (kind is null)
+            return MediaValidation.Fail("media.unsupported_type",
+                "Only JPG, PNG and WebP images are accepted (PDF also for payment proof).");
+        if (!IsAllowedFor(kind.Value, purpose!))
+            return MediaValidation.Fail("media.unsupported_type",
+                "PDF files are accepted only as payment proof.");
+        if (!string.IsNullOrWhiteSpace(claimedContentType)
+            && !string.Equals(claimedContentType.Trim(), ContentTypeOf(kind.Value), StringComparison.OrdinalIgnoreCase)
+            && !(kind.Value == MediaKind.Jpeg && string.Equals(claimedContentType.Trim(), "image/jpg", StringComparison.OrdinalIgnoreCase)))
+            return MediaValidation.Fail("media.type_mismatch",
+                "The file content does not match its declared type.");
+        return MediaValidation.Ok(kind.Value);
+    }
+}

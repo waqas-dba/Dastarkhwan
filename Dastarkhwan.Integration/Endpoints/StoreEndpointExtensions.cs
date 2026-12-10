@@ -71,6 +71,40 @@ public static class StoreEndpointExtensions
         group.MapGet("/audit", async (int? page, int? pageSize, IStoreService service, CancellationToken ct) =>
             Results.Ok(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
+        // Storefront theme config (completion program, A5a): draft/publish
+        // over the store's one config row. The read is store.view; both
+        // writes are store.manage + tenant.write, and the service
+        // additionally requires the storefront.customization entitlement
+        // (fail closed) before it changes anything. Publish takes no
+        // body: it promotes the saved draft verbatim.
+        group.MapGet("/storefront-config", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetStorefrontConfigAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapPut("/storefront-config/draft", async (SaveStorefrontConfigDraftRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SaveStorefrontConfigDraftAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/storefront-config/publish", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.PublishStorefrontConfigAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Custom domains (completion program, A5b): the store's own
+        // public hostnames. Same discipline — reads store.view, writes
+        // store.manage fresh + tenant.write; the registration response
+        // is the ONLY response that ever carries a verification token.
+        group.MapGet("/domains", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ListDomainsAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapPost("/domains", async (CreateStoreDomainRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.CreateDomainAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/domains/{domainId:guid}/verify", async (Guid domainId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.VerifyDomainAsync(domainId, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/domains/{domainId:guid}/primary", async (Guid domainId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SetPrimaryDomainAsync(domainId, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/domains/{domainId:guid}", async (Guid domainId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteDomainAsync(domainId, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
 
         // Branch surface (ST-03, STR-API-002): same group, same discipline — reads
         // require store.view, writes require store.manage plus the tenant.write
@@ -542,6 +576,39 @@ public static class StoreEndpointExtensions
     private static IResult StoreQrInvalid() => CanonicalProblem.Create(
         "store", "store.qr_invalid", "The QR code is not valid.", StatusCodes.Status404NotFound);
 
+    /// <summary>
+    /// The anonymous custom-domain resolution route (completion program,
+    /// A5b): GET /domains/resolve?host={host} answers 200 { slug } ONLY
+    /// for an Active custom domain; every other state — unknown host,
+    /// malformed host, Pending/Verified domain — answers ONE identical
+    /// 404 Problem (no existence oracle, the STR-FR-027 discipline).
+    /// Anonymous is opted into on THIS endpoint only; the handler is
+    /// handed only IStoreDomainResolver (STR-SEC-017). The host comes
+    /// from the QUERY, never the Host header: the header is transport
+    /// data the caller does not choose on this route, and resolution by
+    /// query keeps the lookup explicit, testable and immune to
+    /// host-header injection (the resolver additionally matches exactly,
+    /// after normalization — no suffix or wildcard matching). Same
+    /// store.public rate limit and no-store posture as the rest of the
+    /// anonymous Store surface. Canonical rule (for the frontend/host):
+    /// the /s/{slug} URL stays canonical UNLESS an Active primary custom
+    /// domain exists, in which case the custom domain is canonical and
+    /// the slug URL is the duplicate — this route only exposes the data
+    /// that decision needs.
+    /// </summary>
+    public static IEndpointRouteBuilder MapStoreDomainResolution(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/domains/resolve", async (string? host, HttpContext http, IStoreDomainResolver resolver, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var slug = await resolver.ResolveSlugByHostAsync(host, ct);
+            return slug is null
+                ? StorefrontNotFound()
+                : Results.Ok(new DomainResolveResponse(slug));
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        return app;
+    }
+
     /// <summary>Registers the "store.public" policy beside the host's other
     /// rate-limit policies (the AddTenantRateLimiting precedent).</summary>
     public static IServiceCollection AddStorePublicRateLimiting(this IServiceCollection services, IConfiguration configuration)
@@ -605,6 +672,11 @@ public sealed record TableQrValidationResponse(string StoreName, string BranchNa
 /// (development only). Registered as a singleton; NOT Store-module config
 /// (Store returns tokens; URL composition is a host concern).</summary>
 public sealed record PublicStorefrontOptions(string? BaseUrl);
+
+/// <summary>The domain-resolve success body (A5b): the store's canonical
+/// slug, and nothing else — no ids, no store data (the caller follows to
+/// /s/{slug} or the custom-domain storefront for everything else).</summary>
+public sealed record DomainResolveResponse(string Slug);
 
 /// <summary>The JSON issue response for a store/branch QR (A-02): the
 /// service's IssueStoreQrResult (metadata + the raw token, disclosed exactly

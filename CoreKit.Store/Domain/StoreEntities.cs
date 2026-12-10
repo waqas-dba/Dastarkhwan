@@ -163,6 +163,25 @@ public sealed class StoreBranch
     /// coordinates against the branch's location marker. Written through the
     /// same delivery-settings operation as <see cref="DeliveryFeeAmount"/>.</summary>
     public decimal? DeliveryRadiusKm { get; set; }
+    /// <summary>The branch's delivery service-area SHAPE (completion
+    /// program, A6): "radius" (the default — the D-118 behaviour,
+    /// byte-for-byte) or "polygon". A plain string column, stored
+    /// lowercase, backstopped by a check constraint — the value set is
+    /// two words and the DTO contract is the string itself, so no enum
+    /// conversion layer earns its keep here. Written only through the
+    /// dedicated delivery-settings operation.</summary>
+    public string DeliveryAreaType { get; set; } = "radius";
+    /// <summary>The branch's delivery-area polygon (A6): the ring as a
+    /// JSON array of [lat,lng] pairs (GeoPointDto's pinned wire shape),
+    /// stored as portable text — the geometry is a small drawn ring read
+    /// whole at placement, never queried by coordinate, so no spatial
+    /// type or jsonb indexing earns its keep (the DEC-06 no-PostGIS
+    /// posture). Null when no polygon is stored. Consulted only when
+    /// <see cref="DeliveryAreaType"/> is "polygon"; validated (≥ 3
+    /// points, in-range) by the delivery-settings operation at write
+    /// time and re-parsed defensively at read time (an unparseable ring
+    /// fails closed in Orders' seam, exactly like a missing marker).</summary>
+    public string? DeliveryPolygonJson { get; set; }
     /// <summary>Whether the branch accepts cash at the counter (D-125,
     /// B-07): one of the three payment-method toggles. Default TRUE — before
     /// B-07 every method was implicitly accepted, so an existing branch must
@@ -384,6 +403,77 @@ public sealed class BranchSpecialHours
     /// <summary>Optional operator note stored with the date's set (Eid, Ramadan,
     /// renovation) — display data only, never evaluated.</summary>
     public string? Reason { get; set; }
+}
+
+/// <summary>
+/// The store's storefront theme configuration (completion program, A5a):
+/// ONE row per store (UNIQUE(StoreId)), created lazily by the first
+/// draft save. The config is stored as JSON text in its pinned contract
+/// shape (StorefrontThemeConfig) — the whole value is always read and
+/// written whole, validated against the allow-list in code before every
+/// write, and never queried by field, so portable text beats a column
+/// per field or a provider-specific jsonb. Draft and published are two
+/// columns on the ONE row (not two rows): publish is a column copy in
+/// the same save, and the pair can never disagree about which store
+/// they belong to. TenantId is denormalized like the branch rows
+/// (STR-SEC-004) so the fail-closed tenant filter applies directly —
+/// classification (a) tenant-direct for RLS. A store with no row has
+/// never customized: both configs read null.
+/// </summary>
+public sealed class StorefrontConfig
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Store Store { get; set; } = null!;
+    /// <summary>The working draft as JSON (StorefrontThemeConfig), or
+    /// null when no draft exists.</summary>
+    public string? DraftJson { get; set; }
+    /// <summary>The live published config as JSON, or null when nothing
+    /// has been published. This is the ONLY theme state the public
+    /// profile ever projects.</summary>
+    public string? PublishedJson { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
+/// One custom domain of a store (completion program, A5b): a hostname
+/// the tenant owns elsewhere, pointed at this store. Host is stored
+/// normalized (lowercase, no trailing dot — StoreDomainHostRules is the
+/// one funnel) and is GLOBALLY unique: a hostname can name exactly one
+/// store on the platform, so UNIQUE(Host) is the registration race
+/// backstop. ONLY the SHA-256 hash of the verification token is stored
+/// (lowercase hex, 64 chars — the TableQrToken pattern); the raw token
+/// is disclosed exactly once, in the registration response, and
+/// verification compares the hash of each published TXT string against
+/// this column, so the raw value never needs to be re-readable.
+/// TenantId is denormalized (STR-SEC-004, classification (a)
+/// tenant-direct); anonymous resolution starts from the host and
+/// establishes tenancy FROM this row's chain (the resolver runs in the
+/// RLS system scope, like QR resolution). At most one primary per store
+/// (partial unique index); the primary is always Active, and setting a
+/// new primary demotes the old one to Verified in the same save.
+/// </summary>
+public sealed class StoreDomain
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Store Store { get; set; } = null!;
+    public string Host { get; set; } = null!;
+    public string VerificationTokenHash { get; set; } = null!;
+    public StoreDomainStatus Status { get; set; }
+    public bool IsPrimary { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? VerifiedAtUtc { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
 }
 
 /// <summary>

@@ -18,6 +18,9 @@ public sealed partial class SubscriptionService
         if (await FirstValidationErrorAsync(_submitManualPaymentValidator, request, ct) is { } validation)
             return Fail<ManualPaymentDto>("subscription.validation", validation);
         var method = request.Method?.Trim(); var reference = request.Reference?.Trim(); var key = request.IdempotencyKey?.Trim();
+        // Payment proof (D-1xx): normalized once — blank is no proof; the
+        // stored value is the trimmed URL the validator already accepted.
+        var proofUrl = string.IsNullOrWhiteSpace(request.ProofUrl) ? null : request.ProofUrl.Trim();
         // The CASH- prefix is reserved for operator-recorded cash payments (D-029/D-035):
         // SubscriptionPaymentRecorder mints its references as CASH-<invoice number>, and the
         // global (method, reference) unique index (D-031) would let a tenant who learned
@@ -48,7 +51,7 @@ public sealed partial class SubscriptionService
             // payment, not a replay. Stored methods are canonical (parsed enum
             // names), so the comparison is exact against the canonical spelling.
             if (existing.InvoiceId != request.InvoiceId || existing.Amount != request.Amount || existing.Reference != reference
-                || existing.Method != canonicalMethod)
+                || existing.Method != canonicalMethod || existing.ProofUrl != proofUrl)
                 return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
             return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing));
         }
@@ -95,6 +98,7 @@ public sealed partial class SubscriptionService
             Amount = request.Amount, Currency = invoice.Currency, Method = canonicalMethod, Reference = reference!,
             PaidAtUtc = paidAt,
             Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
+            ProofUrl = proofUrl,
             Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
             SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
         };
@@ -399,7 +403,7 @@ public sealed partial class SubscriptionService
                            join s in _db.Subscriptions.IgnoreQueryFilters().AsNoTracking() on i.SubscriptionId equals s.Id
                            orderby p.SubmittedAtUtc
                            select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
-                               p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot, p.RejectionReason))
+                               p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot, p.RejectionReason, p.ProofUrl))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
@@ -439,12 +443,13 @@ public sealed partial class SubscriptionService
         var query = _db.Payments.AsNoTracking().Where(x => x.TenantId == tenantId);
         var total = await query.CountAsync(ct);
         var items = await query.OrderByDescending(x => x.SubmittedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks, x.Source, null, null, null, x.RejectionReason))
+            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks, x.Source, null, null, null, x.RejectionReason, x.ProofUrl))
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
     }
 
     private static ManualPaymentDto ToPaymentDto(ManualPayment row)
         => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
-            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason);
+            row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason,
+            ProofUrl: row.ProofUrl);
 }

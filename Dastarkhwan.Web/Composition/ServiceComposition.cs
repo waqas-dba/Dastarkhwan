@@ -312,6 +312,14 @@ public static class ServiceComposition
                 "catalog.view", "catalog.manage",
                 "billing.view", "payments.confirm",
                 "orders.view", "orders.create", "orders.update", "orders.discount",
+                // Integration lane 2026-12-10 (live-found): assignment is
+                // subset-checked against the assigner's own permissions, and
+                // Manager holds discounts.approve — without it here the Owner
+                // could not give anyone the Manager job at all ("You can only
+                // give or change permissions that you hold yourself"). The
+                // Owner set must stay a superset of every stock template;
+                // RoleTemplateCompositionTests pins that invariant.
+                "discounts.approve",
                 "tables.view", "tables.manage",
                 "kitchen.view", "kitchen.update");
         });

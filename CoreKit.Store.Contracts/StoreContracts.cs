@@ -697,7 +697,14 @@ public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusine
     // anywhere anonymous): an unpublished edit must not leak to
     // customers. Null when the store has never published a config (the
     // storefront renders its built-in default look).
-    StorefrontThemeConfig? Theme = null);
+    StorefrontThemeConfig? Theme = null,
+    // Integration lane 2026-12-10 (live-found): the service-charge rate
+    // joins the allow-list on the tax rate's precedent (D-125). Orders
+    // charges it on EVERY order type, but the profile never projected
+    // it, so the storefront checkout estimate omitted it and every
+    // placement from a service-charging shop was refused
+    // orders.price_changed. Display only; placement stays server-priced.
+    decimal ServiceChargeRatePercent = 0m);
 
 /// <summary>
 /// The public profile surface (ST-09, STR-INT-006): the ONE Store contract an

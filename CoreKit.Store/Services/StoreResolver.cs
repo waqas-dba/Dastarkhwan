@@ -427,7 +427,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             // B-08 (D-125): the store-wide tax rate joins the profile — the
             // same value Orders snapshot at placement.
             store.TaxRatePercent,
-            StoreService.ParseThemeConfig(publishedThemeJson));
+            StoreService.ParseThemeConfig(publishedThemeJson),
+            store.ServiceChargeRatePercent);
     }
 
     public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)

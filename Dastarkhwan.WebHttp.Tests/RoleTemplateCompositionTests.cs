@@ -1,3 +1,4 @@
+using System.Linq;
 using CoreKit.Access.Catalog;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -101,5 +102,22 @@ public sealed class RoleTemplateCompositionTests
         AssertCanPerform(cashier,
             ("open an order", "orders.view"),
             ("record its payment", "payments.confirm"));
+    }
+
+    [Fact]
+    public void Owner_is_a_superset_of_every_stock_template_so_the_owner_can_assign_any_job()
+    {
+        // Assignment is subset-checked against the assigner's effective
+        // permissions. Live-found 2026-12-10: Manager held
+        // discounts.approve and Owner did not, so the owner could not give
+        // anyone the Manager job. Pin the invariant for every template.
+        var owner = Template("Owner");
+        var catalog = _fx.Host.Services.GetRequiredService<AccessCatalog>();
+        foreach (var template in catalog.RoleTemplates.Where(t => t.Name != "Owner" && t.ScopeType == "tenant"))
+        {
+            var missing = template.Permissions.Where(p => !owner.Permissions.Contains(p)).ToArray();
+            Assert.True(missing.Length == 0,
+                $"Owner cannot assign the {template.Name} job: Owner lacks {string.Join(", ", missing)}.");
+        }
     }
 }

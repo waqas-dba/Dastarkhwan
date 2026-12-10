@@ -66,7 +66,9 @@ public sealed class StorePublicArchitectureTests
             // "BusinessType" ('r' < 'u') under any comparer — the list as
             // originally written had the pair swapped and could never match.
             "Branches", "BusinessType", "CoverUrl", "DescriptionFull", "DescriptionShort",
-            "DigitalMenuEnabled", "LogoUrl", "Name", "Phone", "Slug",
+            "DigitalMenuEnabled", "LogoUrl", "Name", "Phone",
+            // Integration lane 2026-12-10: service-charge rate (tax precedent).
+            "ServiceChargeRatePercent", "Slug",
             // D-125 (B-08): the store-wide tax rate joins the allow-list.
             "TaxRatePercent",
             // Completion program (A5a): the PUBLISHED theme config joins
@@ -177,6 +179,9 @@ public sealed class StorePublicArchitectureTests
             "phone", "whatsAppNumber", "websiteUrl", "digitalMenuEnabled", "branches",
             // D-125 (B-08): the store-wide tax rate joins the allow-list.
             "taxRatePercent",
+            // Integration lane 2026-12-10: the service-charge rate joins
+            // the allow-list on the tax rate's precedent.
+            "serviceChargeRatePercent",
             // Completion program (A5a): the published theme config joins
             // the allow-list — the theme object itself plus its eight
             // allow-listed fields (never the draft: it is not serialized

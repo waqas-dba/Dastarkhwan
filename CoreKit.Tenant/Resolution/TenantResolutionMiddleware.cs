@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Claims;
 using CoreKit.Tenant.Settings;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -126,7 +127,14 @@ public sealed class TenantResolutionMiddleware
                 await WriteErrorAsync(context, TenantErrors.Forbidden("Invalid user identity."));
                 return;
             }
-            var member = await membershipReader.FindFreshAsync(tenant.Id, userId.Value, ct);
+            // The membership lookup runs as "system" (RLS plan §5, the
+            // RlsMiddleware platform-lookup precedent): TENANT_Members is a
+            // policy table and the tenant GUC is only published AFTER this
+            // check passes, so under the RLS interceptors the lookup would
+            // see zero rows and refuse every genuine member. IRlsSystemScope
+            // is resolved per-request and is null while RLS is disabled, so
+            // the check runs identically then.
+            var member = await FindMembershipAsync(context, membershipReader, tenant.Id, userId.Value, ct);
             if (member is null)
             {
                 _logger.LogWarning("User {UserId} is not a member of tenant {TenantId}", userId, tenant.Id);
@@ -149,6 +157,18 @@ public sealed class TenantResolutionMiddleware
         _logger.LogDebug("Tenant {TenantId} set for anonymous request", tenant.Id);
 
         await _next(context);
+    }
+
+    private static async Task<TenantMemberInfo?> FindMembershipAsync(
+        HttpContext context,
+        ITenantMembershipReader membershipReader,
+        Guid tenantId,
+        Guid userId,
+        CancellationToken ct)
+    {
+        using var systemScope = context.RequestServices
+            .GetService<CoreKit.Access.Contracts.IRlsSystemScope>()?.EnterSystem();
+        return await membershipReader.FindFreshAsync(tenantId, userId, ct);
     }
 
     private static async Task WriteErrorAsync(HttpContext context, TenantError error)

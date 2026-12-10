@@ -71,6 +71,7 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
     private readonly IServiceProvider _services;
     private readonly ILogger<OnboardingBusinessService> _logger;
     private readonly IValidator<CreateOnboardingBusinessRequest> _businessValidator;
+    private readonly IRlsSystemScope? _rls;
 
     public OnboardingBusinessService(
         ITenantService tenantService,
@@ -78,13 +79,18 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         IAuthService auth,
         IServiceProvider services,
         ILogger<OnboardingBusinessService> logger,
-        IValidator<CreateOnboardingBusinessRequest>? businessValidator = null)
+        IValidator<CreateOnboardingBusinessRequest>? businessValidator = null,
+        IRlsSystemScope? rls = null)
     {
         _tenantService = tenantService;
         _maintenance = maintenance;
         _auth = auth;
         _services = services;
         _logger = logger;
+        // Optional so hand-built instances (tools, tests) keep working and the
+        // service runs identically while RLS is disabled (the parameter is null
+        // then, and ?.EnterSystem() is a no-op) — the IRlsSystemScope pattern.
+        _rls = rls;
         // Optional so hand-built instances (tools, tests) keep working; production
         // composition supplies the registered validator (AddDastarkhwanIntegration).
         _businessValidator = businessValidator ?? new CreateOnboardingBusinessRequestValidator();
@@ -93,6 +99,19 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
     public async Task<OnboardingBusinessResult> CreateBusinessAsync(
         string name, CancellationToken ct = default)
     {
+        // RLS system scope for the whole provisioning workflow (RLS plan §5):
+        // onboarding is Integration/system composition — it creates the tenant
+        // scope itself, so no app.current_tenant_id exists yet when the tenant,
+        // owner-member, audit and outbox rows are written, and the caller's own
+        // membership rows (read for idempotency) are likewise invisible under a
+        // tenant GUC. Without the system branch those writes violate the
+        // tenant_isolation WITH CHECK policy (SQLSTATE 42501) and the reads
+        // silently return nothing whenever the RLS interceptors are enabled
+        // (Development parity, and production after the SEC-01 activation).
+        // TenantRoleReconciliation in this project enters the same scope for
+        // the same reason. No-op while RLS is disabled (_rls is null then).
+        using var _ = _rls?.EnterSystem();
+
         var current = await _auth.GetCurrentUserAsync(ct);
         if (current.IsFailure)
         {

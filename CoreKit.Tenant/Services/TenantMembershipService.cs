@@ -1,4 +1,5 @@
-﻿using CoreKit.Tenant.Abstractions;
+﻿using CoreKit.Access.Contracts;
+using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Events;
@@ -30,6 +31,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
     private readonly IOwnerUserValidator? _ownerUserValidator;
     private readonly IValidator<AddTenantMemberRequest> _addMemberValidator;
     private readonly IValidator<SetTenantOwnerRequest> _setOwnerValidator;
+    private readonly IRlsSystemScope? _rls;
 
     public TenantMembershipService(
         ITenantRepository tenants,
@@ -46,7 +48,8 @@ public sealed class TenantMembershipService : ITenantMembershipService
         ITenantOutbox outbox,
         IOwnerUserValidator? ownerUserValidator = null,
         IValidator<AddTenantMemberRequest>? addMemberValidator = null,
-        IValidator<SetTenantOwnerRequest>? setOwnerValidator = null)
+        IValidator<SetTenantOwnerRequest>? setOwnerValidator = null,
+        IRlsSystemScope? rls = null)
     {
         _tenants = tenants;
         _members = members;
@@ -65,6 +68,9 @@ public sealed class TenantMembershipService : ITenantMembershipService
         // composition supplies the registered validators (AddTenant).
         _addMemberValidator = addMemberValidator ?? new AddTenantMemberRequestValidator();
         _setOwnerValidator = setOwnerValidator ?? new SetTenantOwnerRequestValidator();
+        // Optional, the IRlsSystemScope pattern: null (and a no-op) while RLS
+        // is disabled, so the service constructs and runs identically.
+        _rls = rls;
     }
 
     public async Task<TenantResult<IReadOnlyList<TenantMemberDto>>> ListMembersAsync(Guid tenantId, CancellationToken ct = default)
@@ -294,6 +300,13 @@ public sealed class TenantMembershipService : ITenantMembershipService
 
     public async Task<TenantResult<IReadOnlyList<TenantMembershipDto>>> ListForUserAsync(Guid userId, CancellationToken ct = default)
     {
+        // By-user, pre-tenant-scope read (RLS plan §5): it lists the caller's
+        // OWN memberships across tenants before any tenant GUC can exist, so
+        // it takes the system branch — under the tenant_isolation policy the
+        // rows are otherwise invisible and the list is always empty. The
+        // self-or-platform guard above still authorizes the read. No-op
+        // while RLS is disabled (_rls is null then).
+        using var _ = _rls?.EnterSystem();
         if (await _guard.EnsureSelfOrPlatformAsync(userId, ct) is { } denied)
             return denied;
         var memberships = await _members.ListForUserAsync(userId, ct);
@@ -303,6 +316,15 @@ public sealed class TenantMembershipService : ITenantMembershipService
 
     public async Task<TenantResult> SetDefaultTenantAsync(Guid userId, Guid tenantId, CancellationToken ct = default)
     {
+        // By-user, pre-tenant-scope write (RLS plan §5): switching the
+        // caller's default tenant reads and updates their OWN membership
+        // rows across tenants, and writes the audit row for the target
+        // tenant — none of which the tenant_isolation policy can see before
+        // a tenant scope exists (the read found nothing and the save
+        // violated WITH CHECK, SQLSTATE 42501). System branch, like
+        // ListForUserAsync above; the self-or-platform guard still
+        // authorizes the change. No-op while RLS is disabled.
+        using var _ = _rls?.EnterSystem();
         if (await _guard.EnsureSelfOrPlatformAsync(userId, ct) is { } denied)
             return denied;
         var memberships = await _members.ListForUserForUpdateAsync(userId, ct);

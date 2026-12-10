@@ -79,6 +79,15 @@ internal static class TenantRouteScope
         if (current.IsResolved && current.Id != tenantId)
             return TenantErrors.Mismatch;
 
+        // The membership lookups below run as "system" (RLS plan §5, the
+        // RlsMiddleware precedent): TENANT_Members is a policy table and the
+        // tenant GUC is only published at the END of this method, once
+        // membership is proven — under the RLS interceptors the lookups
+        // would otherwise see zero rows and refuse every genuine member.
+        // IRlsSystemScope is null while RLS is disabled (identical run).
+        using var systemScope = services
+            .GetService<CoreKit.Access.Contracts.IRlsSystemScope>()?.EnterSystem();
+
         // One generic message for "no such shop" and "not your shop" so shop ids cannot be probed.
         var notAMember = TenantErrors.Forbidden("You are not a member of this tenant.");
 

@@ -1,3 +1,4 @@
+using CoreKit.Access.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Entities;
@@ -19,17 +20,30 @@ public sealed class OnboardingStatusService : IOnboardingStatusService
     private readonly IAuthService _auth;
     private readonly ITenantMembershipQuery _memberships;
     private readonly ITenantInfoProvider _tenants;
+    private readonly IRlsSystemScope? _rls;
 
     public OnboardingStatusService(
-        IAuthService auth, ITenantMembershipQuery memberships, ITenantInfoProvider tenants)
+        IAuthService auth, ITenantMembershipQuery memberships, ITenantInfoProvider tenants,
+        IRlsSystemScope? rls = null)
     {
         _auth = auth;
         _memberships = memberships;
         _tenants = tenants;
+        // Optional, the IRlsSystemScope pattern: null (and a no-op) while RLS
+        // is disabled, so the service constructs and runs identically.
+        _rls = rls;
     }
 
     public async Task<OnboardingStatus?> GetAsync(CancellationToken ct = default)
     {
+        // RLS system scope (RLS plan §5): the status read lists the caller's
+        // OWN memberships before any tenant scope exists for the request —
+        // under the tenant_isolation policy those rows are invisible without
+        // the system branch, so a user who already has a business would be
+        // told forever that they still need to create one. Same treatment as
+        // OnboardingBusinessService and TenantRoleReconciliation.
+        using var _ = _rls?.EnterSystem();
+
         var current = await _auth.GetCurrentUserAsync(ct);
         if (current.IsFailure)
             return null;

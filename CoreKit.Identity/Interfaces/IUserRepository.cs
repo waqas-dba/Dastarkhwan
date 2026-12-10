@@ -8,6 +8,21 @@ public interface IUserRepository
     /// <summary>Read-only, without roles.</summary>
     Task<User?> FindByIdAsync(Guid id, CancellationToken ct = default);
 
+    /// <summary>Read-only batch lookup by id (D-146A member-name enrichment).
+    /// Default loops <see cref="FindByIdAsync"/>; the EF repository overrides
+    /// with a single IN query.</summary>
+    async Task<IReadOnlyList<User>> FindByIdsAsync(
+        IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+    {
+        var users = new List<User>();
+        foreach (var id in ids.Distinct())
+        {
+            if (await FindByIdAsync(id, ct) is { } user)
+                users.Add(user);
+        }
+        return users;
+    }
+
     /// <summary>Read-only, without roles.</summary>
     Task<User?> FindByNormalizedEmailAsync(string normalizedEmail, CancellationToken ct = default);
 

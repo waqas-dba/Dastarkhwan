@@ -306,7 +306,8 @@ public sealed partial class SubscriptionService
             {
                 var pending = await _db.PlanVersions.Include(x => x.Plan)
                     .FirstOrDefaultAsync(x => x.Id == pendingId, ct);
-                if (pending is not null && pending.Status == PlanStatus.Published && pending.Plan.Status == PlanStatus.Published)
+                if (pending is not null && pending.Status == PlanStatus.Published
+                    && pending.Plan.Status is PlanStatus.Published or PlanStatus.Inactive)
                 {
                     subscription.PlanVersionId = pending.Id; subscription.PlanId = pending.PlanId;
                     subscription.PlanVersionNumber = pending.VersionNumber; subscription.PlanNameSnapshot = pending.Name;
@@ -339,7 +340,7 @@ public sealed partial class SubscriptionService
             if (!hadPendingChange && invoice.Purpose == "Renewal"
                 && subscription.CurrentPeriodEndsAtUtc is { } periodEnd && invoice.PeriodStartUtc >= periodEnd)
             {
-                var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct);
+                var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct, allowPausedPlan: true);
                 if (newest is not null && newest.Id != subscription.PlanVersionId)
                 {
                     var customAgreement = await IsCustomAgreementAsync(subscription, ct);

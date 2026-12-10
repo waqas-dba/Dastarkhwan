@@ -195,6 +195,23 @@ public sealed partial class StoreService : IStoreService
         return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
+    /// <summary>Any-of variant (D-146A, table surface): allowed when the caller
+    /// holds ANY of the named permissions, each checked with the same
+    /// fresh-on-writes discipline as the single-permission guard.</summary>
+    private async Task<StoreResult<T>?> GuardTenantAnyAsync<T>(bool fresh, CancellationToken ct, params string[] permissions)
+    {
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        foreach (var permission in permissions)
+        {
+            var allowed = fresh
+                ? await _permissions.HasFreshPermissionAsync(permission, ct)
+                : await _permissions.HasPermissionAsync(permission, ct);
+            if (allowed) return null;
+        }
+        return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
     /// <summary>The same guard for the paged audit list, whose return type has no failure
     /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
     private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
@@ -526,15 +543,16 @@ public sealed partial class StoreService : IStoreService
         if (!allowedFrom.Contains(row.Status))
             return Fail<StoreDto>("store.invalid_transition",
                 $"A {row.Status} store cannot become {target}; the transition is not part of the store lifecycle.", 409);
-        // Activation gate (STR-FR-001/028): a store may sit in Draft without a
-        // business type, but it may not go Active until one is recorded — there is
-        // deliberately no silent OtherFoodBusiness default. The gate guards EVERY
+        // Activation gate (STR-FR-001/028 + completeness-before-public, owner
+        // directive 2026-12-10): a store may sit in Draft incomplete, but it
+        // may not go Active — activation IS publishing, the row is created
+        // IsPublic — until it is complete: business type recorded (no silent
+        // OtherFoodBusiness default) and a public contact
+        // (StoreService.Completeness). The gate guards EVERY
         // entry into Active, first activation and reactivation alike (BL-2,
-        // D-066): a Suspended store's type could have been cleared by paths that
-        // predated the profile-side invariant, so "it was Active before" is not
-        // proof the type is still set.
-        if (requireBusinessType && row.BusinessType is null)
-            return Fail<StoreDto>("store.validation", "Set the store's business type before activating the store.");
+        // D-066): "it was Active before" is not proof it is still complete.
+        if (requireBusinessType && await StoreMissingAsync(row, ct) is { Count: > 0 } missing)
+            return Fail<StoreDto>("store.incomplete", IncompleteMessage("Your shop", missing), 409);
 
         var fromStatus = row.Status;
         row.Status = target;
@@ -641,7 +659,7 @@ public sealed partial class StoreService : IStoreService
         if (!IsPlausibleContactNumber(request.Phone)) return "The contact phone number is not a plausible phone number.";
         if (!IsPlausibleContactNumber(request.WhatsAppNumber)) return "The WhatsApp number is not a plausible phone number.";
         if (!IsPlausibleEmail(request.Email)) return "The public email address is not a valid email address.";
-        if (!IsAbsoluteHttpUrl(request.WebsiteUrl)) return "The website must be an absolute http or https URL.";
+        if (!IsAbsoluteHttpUrl(request.WebsiteUrl)) return "The website must be an absolute https URL.";
         var currency = NormalizeCurrency(request.DefaultCurrency);
         if (currency.Length != 3 || currency.Any(c => c is < 'A' or > 'Z')) return "The default currency must be a three-letter currency code.";
         // STR-FR-032 (elevated to MVP-mandatory by the standards addendum A3): both
@@ -696,14 +714,60 @@ public sealed partial class StoreService : IStoreService
         return at > 0 && at == clean.LastIndexOf('@') && at < clean.Length - 1 && !clean.Contains(' ');
     }
 
-    // Internal since FluentValidation Stage 4: the branding/profile validators call it verbatim.
+    // Internal since FluentValidation Stage 4: the profile validator calls it verbatim.
+    // Website URLs stay absolute-https only (a public link the storefront
+    // renders); the message now says so instead of promising http.
     internal static bool IsAbsoluteHttpUrl(string? value)
     {
         var clean = CleanText(value);
         if (clean is null) return true;
         return clean.Length <= 500
             && Uri.TryCreate(clean, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttps);
+            && uri.Scheme == Uri.UriSchemeHttps
+            && !string.IsNullOrEmpty(uri.Host);
+    }
+
+    /// <summary>
+    /// A branding image reference (D-146B): either an absolute https URL
+    /// (externally hosted logo/cover) or one of THIS platform's own uploaded
+    /// media URLs — the relative "/media/files/{tenantScope}/{guid}.{ext}"
+    /// shape POST /media/upload returns (D-137). Before this, the upload
+    /// result could never be saved as branding: the validator demanded
+    /// absolute https, so on any http/dev origin the primary upload path
+    /// always failed store.validation. The relative form is matched
+    /// STRICTLY to the upload shape (32-hex scope, GUID file name, raster
+    /// extension — no PDF, no query/fragment, no traversal, no other
+    /// same-origin path), so accepting it opens no new surface: it names
+    /// exactly the files the anonymous media route already serves. Other
+    /// schemes (http, data:, javascript:), protocol-relative URLs and
+    /// arbitrary relative paths stay refused.
+    /// </summary>
+    internal static bool IsAcceptableBrandingUrl(string? value)
+    {
+        var clean = CleanText(value);
+        if (clean is null) return true;
+        if (clean.Length > 500) return false;
+        if (IsPlatformMediaUrl(clean)) return true;
+        return Uri.TryCreate(clean, UriKind.Absolute, out var uri)
+            && uri.Scheme == Uri.UriSchemeHttps
+            && !string.IsNullOrEmpty(uri.Host);
+    }
+
+    private static bool IsPlatformMediaUrl(string value)
+    {
+        const string prefix = "/media/files/";
+        if (!value.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var rest = value[prefix.Length..];
+        var slash = rest.IndexOf('/');
+        if (slash < 0) return false;
+        var scope = rest[..slash];
+        var fileName = rest[(slash + 1)..];
+        if (scope.Length != 32 || !scope.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+            return false;
+        var dot = fileName.LastIndexOf('.');
+        if (dot <= 0) return false;
+        if (fileName[dot..] is not (".jpg" or ".png" or ".webp")) return false;
+        return Guid.TryParseExact(fileName[..dot], "N", out _);
     }
 
     /// <summary>

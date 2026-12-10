@@ -144,7 +144,7 @@ public sealed class StorePublicProfileTests : IDisposable
         var branch = await Service().CreateBranchAsync(new CreateBranchRequest(name));
         Assert.True(branch.IsSuccess, branch.Failure?.Message);
         if (activate)
-            Assert.True((await Service().ActivateBranchAsync(branch.Value!.Id, new ChangeBranchStatusRequest())).IsSuccess);
+            await CompletenessSeed.OpenBranchAsync(Service(), _entitlements, branch.Value!.Id);
         return branch.Value!;
     }
 
@@ -488,7 +488,7 @@ public sealed class StorePublicProfileTests : IDisposable
         var dubai = await Service().CreateBranchAsync(new CreateBranchRequest(
             "Dubai Branch", Timezone: "Asia/Dubai"));
         Assert.True(dubai.IsSuccess, dubai.Failure?.Message);
-        Assert.True((await Service().ActivateBranchAsync(dubai.Value!.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenBranchAsync(Service(), _entitlements, dubai.Value!.Id);
         var dubaiHours = await Service().UpdateBranchHoursAsync(dubai.Value.Id, new UpdateBranchHoursRequest(
             new[]
             {
@@ -585,7 +585,7 @@ public sealed class StorePublicProfileTests : IDisposable
         var withOverride = await Service().CreateBranchAsync(
             new CreateBranchRequest("Override Branch", Phone: "03215556666", WhatsAppNumber: "03217778888"));
         Assert.True(withOverride.IsSuccess, withOverride.Failure?.Message);
-        Assert.True((await Service().ActivateBranchAsync(withOverride.Value!.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenBranchAsync(Service(), _entitlements, withOverride.Value!.Id);
 
         var profile = await Public().GetPublicProfileAsync(slug, Instant);
 
@@ -810,6 +810,10 @@ public sealed class StorePublicProfileTests : IDisposable
         var (_, slugB) = await SetupStoreAsync();
         var branchB = await AddBranchAsync("Main Branch");
         await SetSaturdayHoursAsync(branchB.Id);
+        // Opening required a configured channel (completeness gate); turn
+        // them all back off so B is again "never configured" in public shape.
+        Assert.True((await Service().UpdateBranchChannelsAsync(branchB.Id,
+            new UpdateBranchChannelsRequest(false, false, false, false))).IsSuccess);
 
         var a = await Public().GetPublicProfileAsync(slugA, Instant);
         var b = await Public().GetPublicProfileAsync(slugB, Instant);

@@ -505,7 +505,7 @@ public sealed class StoreSectionTableServiceTests : IDisposable
         Assert.True((await Service().ListTablesAsync(branch.Id)).IsSuccess);
 
         var (_, branch2) = await SetupAsync();
-        Assert.True((await Service().ActivateBranchAsync(branch2.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenBranchAsync(Service(), _entitlements, branch2.Id);
         Assert.True((await Service().SuspendBranchAsync(branch2.Id, new ChangeBranchStatusRequest())).IsSuccess);
         var onSuspended = await Service().CreateTableAsync(branch2.Id, new CreateBranchTableRequest("T-1"));
         Assert.True(onSuspended.IsSuccess, onSuspended.Failure?.Message);

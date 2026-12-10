@@ -38,7 +38,7 @@ public sealed class CatalogMenuAssignmentTests : IDisposable
     {
         var accessor = new TestHttpContextAccessor(_actor);
         return new CatalogService(_db, _tenant, accessor, _time, _stores,
-            new FakeCatalogPermissionChecker(allowAll: true), _tenantStatus, branches: _stores);
+            new FakeCatalogPermissionChecker(allowAll: true), _tenantStatus, branches: _stores, entitlements: new FakeEntitlementReader());
     }
 
     [Fact]

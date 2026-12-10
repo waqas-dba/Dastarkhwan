@@ -76,7 +76,7 @@ public sealed class StoreStorefrontConfigTests : IDisposable
         var store = await Service().CreateStoreAsync(new CreateStoreRequest("Karachi Kitchen", slug));
         Assert.True(store.IsSuccess, store.Failure?.Message);
         var profile = await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
-            "Karachi Kitchen", null, null, null, null, null, null,
+            "Karachi Kitchen", null, null, "+92 300 1234567", null, null, null,
             "PKR", "en-PK", true, StoreBusinessType.Restaurant));
         Assert.True(profile.IsSuccess, profile.Failure?.Message);
         Assert.True((await Service().ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);

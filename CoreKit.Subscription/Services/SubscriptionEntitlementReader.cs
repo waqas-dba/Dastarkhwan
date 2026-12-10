@@ -49,9 +49,9 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             .Select(o => new { o.Unlimited, o.BooleanValue, o.NumericValue })
             .FirstOrDefaultAsync(ct);
         if (over is not null)
-            return new EffectiveEntitlementDto(key, featureType.Value, true, over.Unlimited, over.BooleanValue, over.NumericValue);
+            return new EffectiveEntitlementDto(key, featureType.Value, true, over.Unlimited, over.BooleanValue, over.NumericValue, EntitlementSources.Override);
         if (plan is not null)
-            return new EffectiveEntitlementDto(key, featureType.Value, true, plan.Unlimited, plan.BooleanValue, plan.NumericValue);
+            return new EffectiveEntitlementDto(key, featureType.Value, true, plan.Unlimited, plan.BooleanValue, plan.NumericValue, EntitlementSources.Plan);
         return new EffectiveEntitlementDto(key, featureType.Value, false, false, null, null);
     }
 

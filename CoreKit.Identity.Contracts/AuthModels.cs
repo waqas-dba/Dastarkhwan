@@ -36,6 +36,17 @@ public sealed class LoginResponse
     public UserDto User { get; set; } = null!;
 }
 
+/// <summary>Self-service profile edit (D-146A): display name only. Email is
+/// immutable after account creation (the UpdateUserRequest rule) and the
+/// mobile is a login identifier with no verification flow to confirm a
+/// change, so neither is self-service editable; an administrator can still
+/// correct a mobile through platform user administration. An empty string
+/// clears the display name.</summary>
+public sealed class UpdateProfileRequest
+{
+    public string? DisplayName { get; set; }
+}
+
 public sealed class ForgotPasswordRequest
 {
     public string Email { get; set; } = string.Empty;

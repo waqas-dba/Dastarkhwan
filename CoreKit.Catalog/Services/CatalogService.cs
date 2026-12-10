@@ -241,6 +241,16 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private static CatalogResult<T> ConcurrencyConflict<T>()
         => Fail<T>(ConcurrencyConflictCode, ConcurrencyConflictMessage, 409);
 
+    /// <summary>The full-replace stamp guard (D-146B): when the caller
+    /// supplies the stamp it loaded and the row has moved since, the update
+    /// is a 409 — a stale editor must reload, never silently revert the
+    /// intervening change. A null stamp is a legacy caller and skips the
+    /// check (the EF concurrency token still arbitrates simultaneous
+    /// saves); an empty stamp can never match a real row, so it conflicts
+    /// rather than passing as "no stamp".</summary>
+    private static CatalogResult<T>? CheckStamp<T>(Guid? supplied, Guid current)
+        => supplied is { } stamp && stamp != current ? ConcurrencyConflict<T>() : null;
+
     /// <summary>Saves the pending changes, returning the 409 concurrency failure to
     /// return to the caller, or null when the save succeeded. Callers whose save can
     /// also lose a unique-index race keep their own catch for that case.</summary>
@@ -296,8 +306,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// requested Subscription entitlement, or null when the operation may proceed.
     /// System calls bypass this check (trusted composition only). Enforcement keys
     /// are defined by the Project Owner via StoreFeatureKeys; this helper is the
-    /// single point through which Catalog write operations should validate
-    /// Subscription entitlements before mutating data.</summary>
+    /// single point through which Catalog write operations validate Subscription
+    /// entitlements before mutating data (D-146F: no plan, no menu operations).
+    /// Fail closed on every non-granting shape — reader absent, key unconfigured,
+    /// Boolean false, numeric zero — exactly like StoreEntitlementGate.HasFeatureAsync.
+    /// Before D-146F this helper had no call sites and checked Configured only, so
+    /// a tenant with no subscription at all could build and publish a menu.</summary>
     private async Task<CatalogResult<T>?> EnsureEntitlementAsync<T>(string featureKey, CancellationToken ct)
     {
         if (IsSystemCall) return null;
@@ -305,9 +319,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<T>("catalog.entitlement_unavailable",
                 "Entitlement reader is not configured.", 500);
         var entitlement = await _entitlements.GetEntitlementAsync(CurrentTenantId ?? Guid.Empty, featureKey, ct);
-        if (!entitlement.Configured)
+        var granted = entitlement.Configured && (entitlement.Type == EntitlementType.Boolean
+            ? entitlement.BooleanValue == true
+            : entitlement.Unlimited || entitlement.NumericValue > 0m);
+        if (!granted)
             return Fail<T>("catalog.entitlement_not_configured",
-                $"The entitlement '{featureKey}' is not configured for this tenant.", 403);
+                "Your plan does not include the online menu. Choose a plan under Plan & bills to build and publish your menu.", 403);
         return null;
     }
 
@@ -321,7 +338,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private sealed record Scope(Guid TenantId, StoreSummary Store);
 
     private async Task<(CatalogResult<T>? Failure, Scope? Scope)> ResolveScopeAsync<T>(
-        string permission, bool fresh, CancellationToken ct)
+        string permission, bool fresh, CancellationToken ct, bool requireMenuEntitlement = true)
     {
         if (await GuardTenantAsync<T>(permission, fresh, ct) is { } denied) return (denied, null);
         if (CurrentTenantId is not { } tenantId)
@@ -330,6 +347,21 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var store = _stores is null ? null : await _stores.GetStoreByTenantAsync(tenantId, ct);
         if (store is null)
             return (Fail<T>("catalog.store_not_found", "This tenant has no store; a catalog belongs to a store.", 404), null);
+        // D-146F (owner directive 2026-12-10): menu WRITE operations (every
+        // catalog.manage surface — products, menus, items, variants, publish,
+        // import, branch overrides) require the plan's digital-menu
+        // entitlement, fail closed. A tenant with no plan, an unpaid Pending
+        // plan, or an expired/cancelled/suspended one gets no entitlement
+        // from the reader, so building or publishing a menu is refused
+        // server-side. Reads (catalog.view) stay open: looking at an existing
+        // menu is not a subscription operation.
+        // requireMenuEntitlement:false is reserved for the two Manage-permission
+        // surfaces that are not menu building: menu CSV export (the owner's own
+        // data stays portable without a plan) and discarding a staged import
+        // (cleanup). Everything else that mutates the menu is gated.
+        if (requireMenuEntitlement && permission == CatalogPermissionNames.Manage
+            && await EnsureEntitlementAsync<T>(StoreFeatureKeys.DigitalMenu, ct) is { } notEntitled)
+            return (notEntitled, null);
         return (null, new Scope(tenantId, store));
     }
 
@@ -491,6 +523,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // delegates to that same lifted helper.
         if (await FirstValidationErrorAsync(_updateProductValidator, request, ct) is { } error)
             return Fail<CatalogProductDto>("catalog.validation", error);
+        if (CheckStamp<CatalogProductDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
 
         // A price-bearing change is audited distinctly (spec §16): the audit trail
         // must show WHEN a product's base price moved, not merely that it was edited.
@@ -625,6 +659,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // UpdateCatalogMenuRequestValidator delegates to that same lifted helper.
         if (await FirstValidationErrorAsync(_updateMenuValidator, request, ct) is { } error)
             return Fail<CatalogMenuDto>("catalog.validation", error);
+        if (CheckStamp<CatalogMenuDto>(request.ConcurrencyStamp, menu.ConcurrencyStamp) is { } stale)
+            return stale;
 
         menu.Name = CleanText(request.Name)!;
         menu.NameUrdu = CleanText(request.NameUrdu);
@@ -781,7 +817,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.PrepNotes);
 
     private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
-        row.NameUrdu, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.NameUrdu, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc,
+        row.ConcurrencyStamp);
 
     private static CatalogMenuItemDto ToDto(CatalogMenuItem row, CatalogProduct? product) => new(row.Id, row.MenuId,
         row.SectionId, row.ProductId,
@@ -789,7 +826,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.DisplayOrder, row.Price, row.Price ?? product?.BasePrice, product?.Currency ?? "PKR",
         row.Description, row.DescriptionUrdu, row.IsAvailable,
         row.DineIn, row.Takeaway, row.WhatsAppOrdering, row.Delivery,
-        row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
     // Internal since FluentValidation Stage 4: the product request validators
     // delegate to this lifted helper verbatim.

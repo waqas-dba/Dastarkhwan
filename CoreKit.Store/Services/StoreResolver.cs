@@ -642,7 +642,12 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
                 // B-08 (D-125): the branch's delivery fee + radius, from the
                 // SAME columns the ordering-settings reader charges from —
                 // the fee shown is the fee charged, by construction.
-                branch.DeliveryFeeAmount, branch.DeliveryRadiusKm));
+                branch.DeliveryFeeAmount, branch.DeliveryRadiusKm,
+                // D-146B: accepted payment methods from the SAME toggle
+                // columns Orders checks a stated intent against.
+                new StorePublicPaymentMethodsDto(
+                    branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled,
+                    branch.ManualTransferEnabled)));
         }
         return result;
     }

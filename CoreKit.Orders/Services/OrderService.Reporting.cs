@@ -60,6 +60,22 @@ public sealed partial class OrderService
     private async Task<string> ReportCurrencyAsync(IQueryable<Order> orders, CancellationToken ct)
         => await orders.Select(x => x.Currency).FirstOrDefaultAsync(ct) ?? "PKR";
 
+    /// <summary>The reporting timezone's UTC offset in hours at the range
+    /// midpoint (D-146C). An unknown configured zone falls back to
+    /// Asia/Karachi rather than failing every report read — the default
+    /// market zone is the safe answer, and the misconfiguration stays
+    /// visible as PKT bucketing instead of an outage.</summary>
+    private double ReportingOffsetHours(DateTime fromUtc, DateTime toUtc)
+    {
+        var midpoint = new DateTimeOffset(fromUtc.AddTicks((toUtc - fromUtc).Ticks / 2), TimeSpan.Zero);
+        foreach (var id in new[] { _options.ReportingTimeZoneId, "Asia/Karachi" })
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById(id).GetUtcOffset(midpoint).TotalHours; }
+            catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException) { }
+        }
+        return 5d; // Asia/Karachi is UTC+5 with no DST.
+    }
+
     public async Task<OrdersResult<IReadOnlyList<DailySalesDto>>> GetDailySalesAsync(
         DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default)
     {
@@ -69,12 +85,16 @@ public sealed partial class OrderService
             return range;
         var q = ReportOrders(fromUtc, toUtc, branchId);
         var currency = await ReportCurrencyAsync(q, ct);
-        // Bucketed by UTC date of CreatedAtUtc (D-130): the module's
-        // existing date semantics — the summary's range is UTC and the
-        // order-number business date is already UTC; branch-local
-        // bucketing waits for a Store timezone port and is not
-        // improvised per-endpoint.
-        var groups = await q.GroupBy(x => x.CreatedAtUtc.Date)
+        // Bucketed by SHOP-LOCAL date (D-146C, superseding D-130's UTC
+        // buckets): CreatedAtUtc shifted by the reporting timezone's UTC
+        // offset, so the series counts the trading day the shop lived.
+        // The offset is taken at the range midpoint — exact for zones
+        // without DST (Asia/Karachi, the default) and off by at most the
+        // DST step for orders near a transition in zones that have one.
+        // Ranges stay caller-supplied UTC instants; only the bucketing
+        // changed, so the series still reconciles with the summary.
+        var offsetHours = ReportingOffsetHours(fromUtc, toUtc);
+        var groups = await q.GroupBy(x => x.CreatedAtUtc.AddHours(offsetHours).Date)
             .Select(g => new
             {
                 Date = g.Key,
@@ -126,6 +146,13 @@ public sealed partial class OrderService
         var countsByBranch = statusCounts
             .GroupBy(x => x.BranchId)
             .ToDictionary(g => g.Key, g => (IReadOnlyDictionary<OrderStatus, int>)g.ToDictionary(x => x.OrderStatus, x => x.Count));
+        // D-146C: branch names composed server-side through Store's
+        // resolver contract (one list read for the tenant), so clients no
+        // longer join names from a second list they may not even be
+        // permitted to read.
+        var branchNames = CurrentTenantId is { } tenantId
+            ? (await _branches.ListBranchesAsync(tenantId, ct)).ToDictionary(b => b.BranchId, b => b.Name)
+            : new Dictionary<Guid, string>();
         var rows = groups
             .OrderBy(g => g.BranchId)
             .Select(g => new BranchSalesDto(g.BranchId, g.TotalOrders,
@@ -133,7 +160,8 @@ public sealed partial class OrderService
                     ? counts
                     : new Dictionary<OrderStatus, int>(),
                 g.SalesTotal ?? 0m, g.CollectedAmount ?? 0m, g.OutstandingAmount ?? 0m,
-                currency)).ToArray();
+                currency,
+                branchNames.TryGetValue(g.BranchId, out var branchName) ? branchName : null)).ToArray();
         return OrdersResult<IReadOnlyList<BranchSalesDto>>.Success(rows);
     }
 

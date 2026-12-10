@@ -18,6 +18,16 @@ public sealed class UserDto
 
     public bool EmailConfirmed { get; set; }
 
+    /// <summary>True when the user has an authenticator (TOTP) enrolled for
+    /// platform sign-in (D-146A). The platform Users page previously read a
+    /// field the backend never sent and showed every user as MFA "Off".</summary>
+    public bool MfaEnrolled { get; set; }
+
+    /// <summary>True when the user is an active platform member (D-146A).
+    /// Populated on platform user administration reads; false elsewhere
+    /// unless the composition supplied the membership check.</summary>
+    public bool IsPlatformMember { get; set; }
+
     public DateTime CreatedAt { get; set; }
 
     public DateTime? UpdatedAt { get; set; }

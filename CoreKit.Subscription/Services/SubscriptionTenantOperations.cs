@@ -232,7 +232,18 @@ public sealed partial class SubscriptionService
         if (status == SubscriptionStatus.Active && row.Status == SubscriptionStatus.Expired
             && row.CurrentPeriodEndsAtUtc is { } periodEnd && periodEnd <= UtcNow)
             return Fail<SubscriptionSummaryDto>("subscription.transition", "An expired subscription whose period has ended cannot be reactivated directly; extend its grace period or let the tenant renew it.", 409);
-        row.Status = status; row.GraceEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
+        // Lane D: reactivating a subscription suspended DURING its trial
+        // returns it to Trialing while the trial window is still open —
+        // landing on Active silently converted a free trial into a paid
+        // period the tenant never bought (and then ExtendTrial refused,
+        // "no active trial"). The trial end is the period end for a
+        // trialing row, so the dates still identify it after suspension.
+        row.Status = status == SubscriptionStatus.Active
+                && row.TrialEndsAtUtc is { } trialEnd && trialEnd > UtcNow
+                && row.CurrentPeriodEndsAtUtc == row.TrialEndsAtUtc
+            ? SubscriptionStatus.Trialing
+            : status;
+        row.GraceEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(tenantId, status == SubscriptionStatus.Suspended ? "subscription.suspended" : "subscription.reactivated", "subscription", row.Id, reason, ct);
         await _db.SaveChangesAsync(ct);
         NotifyEntitlementChanged(tenantId);
@@ -381,7 +392,8 @@ public sealed partial class SubscriptionService
         {
             var pending = await _db.PlanVersions.Include(x => x.Plan)
                 .FirstOrDefaultAsync(x => x.Id == pendingVersionId, ct);
-            if (pending is null || pending.Status != PlanStatus.Published || pending.Plan.Status != PlanStatus.Published)
+            if (pending is null || pending.Status != PlanStatus.Published
+                || pending.Plan.Status is not (PlanStatus.Published or PlanStatus.Inactive))
                 return Fail<InvoiceDto>("subscription.plan_unavailable", "The scheduled plan change targets a plan version that is no longer available.", 409);
             renewalCycle = subscription.PendingBillingCycle ?? subscription.BillingCycle;
             renewalPrice = PriceFor(pending, renewalCycle);
@@ -399,7 +411,7 @@ public sealed partial class SubscriptionService
             // published effective version left, no renewal invoice is issued at stale
             // terms — the lifecycle's renewal-blocked outcome, surfaced here as the same
             // plan-unavailable failure the scheduled-change path above already returns.
-            var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct);
+            var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct, allowPausedPlan: true);
             if (newest is null)
                 return Fail<InvoiceDto>("subscription.plan_unavailable", "The current plan is no longer available for renewal.", 409);
             if (!await IsCustomAgreementAsync(subscription, ct))
@@ -539,9 +551,20 @@ public sealed partial class SubscriptionService
         return Page(items, page, pageSize, total);
     }
 
-    private async Task<SubscriptionPlanVersion?> PublishedVersionAsync(Guid id, CancellationToken ct, bool requirePublic = false)
+    // Lane D (2026-12-10): pausing a plan (Inactive) stops NEW agreements
+    // only. Renewal resolution passes allowPausedPlan so existing
+    // subscribers keep renewing on the plan's current terms — previously a
+    // pause silently blocked every renewal (RenewAsync 409, lifecycle
+    // renewal_blocked → PastDue → Expired), contradicting the pause
+    // wording shown to the owner. Archived still blocks renewal (archive
+    // is refused while current subscriptions exist, so this only bites a
+    // pending-change target archived after scheduling).
+    private async Task<SubscriptionPlanVersion?> PublishedVersionAsync(Guid id, CancellationToken ct,
+        bool requirePublic = false, bool allowPausedPlan = false)
         => await _db.PlanVersions.Include(x => x.Plan).Include(x => x.Entitlements).ThenInclude(x => x.Feature)
-            .Where(x => x.Id == id && x.Status == PlanStatus.Published && x.EffectiveAtUtc <= UtcNow && x.Plan.Status == PlanStatus.Published)
+            .Where(x => x.Id == id && x.Status == PlanStatus.Published && x.EffectiveAtUtc <= UtcNow
+                && (x.Plan.Status == PlanStatus.Published
+                    || allowPausedPlan && x.Plan.Status == PlanStatus.Inactive))
             .Where(x => !requirePublic || x.Plan.Visibility == PlanVisibility.Public)
             // Only the newest effective published version of a plan may start a NEW agreement.
             // Older published versions stay immutable and keep serving the subscriptions that
@@ -557,14 +580,17 @@ public sealed partial class SubscriptionService
     // than a second, divergent reading of the same rule. Returns null when the plan has no
     // published effective version right now (plan deactivated or archived, every version
     // unpublished, or the newest version not yet effective with no earlier one effective).
-    private async Task<SubscriptionPlanVersion?> NewestPublishedVersionAsync(Guid planId, CancellationToken ct)
+    private async Task<SubscriptionPlanVersion?> NewestPublishedVersionAsync(Guid planId, CancellationToken ct,
+        bool allowPausedPlan = false)
     {
         var candidateId = await _db.PlanVersions
             .Where(x => x.PlanId == planId && x.Status == PlanStatus.Published && x.EffectiveAtUtc <= UtcNow)
             .OrderByDescending(x => x.VersionNumber)
             .Select(x => (Guid?)x.Id)
             .FirstOrDefaultAsync(ct);
-        return candidateId is { } id ? await PublishedVersionAsync(id, ct) : null;
+        return candidateId is { } id
+            ? await PublishedVersionAsync(id, ct, allowPausedPlan: allowPausedPlan)
+            : null;
     }
 
     // Whether the subscription's price is a negotiated custom agreement (platform Assign

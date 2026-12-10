@@ -73,6 +73,8 @@ public sealed partial class CatalogService
         // delegates to the lifted ValidateSection helper.
         if (await FirstValidationErrorAsync(_updateSectionValidator, request, ct) is { } error)
             return Fail<CatalogMenuSectionDto>("catalog.validation", error);
+        if (CheckStamp<CatalogMenuSectionDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
 
         var name = CleanText(request.Name)!;
         if (await _db.MenuSections.AnyAsync(x => x.MenuId == menu!.Id && x.Name == name && x.Id != row.Id, ct))
@@ -204,6 +206,8 @@ public sealed partial class CatalogService
         // delegates to the lifted ValidateItem helper.
         if (await FirstValidationErrorAsync(_updateItemValidator, request, ct) is { } error)
             return Fail<CatalogMenuItemDto>("catalog.validation", error);
+        if (CheckStamp<CatalogMenuItemDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
         if (request.SectionId is { } sectionId && await SectionRowAsync(menu!, sectionId, ct) is null)
             return Fail<CatalogMenuItemDto>("catalog.not_found", "Section was not found.", 404);
         if (await _db.MenuItems.AnyAsync(

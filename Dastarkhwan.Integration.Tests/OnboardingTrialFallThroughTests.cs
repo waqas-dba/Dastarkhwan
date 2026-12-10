@@ -15,33 +15,16 @@ using Xunit;
 namespace Dastarkhwan.Integration.Tests;
 
 /// <summary>
-/// Theme H pins for BL-8 (D-058) — Deep Independent Review 2026-12-05. Signup's
-/// trial auto-start walks the candidate plans Recommended first, then
-/// DisplayOrder (D-026); a failed AssignAsync used to abandon the trial
-/// outright, so one misconfigured recommended plan silently denied the trial
-/// to every new signup. These tests pin the fall-through at the level the
-/// Integration suite supports: the real OnboardingBusinessService composed
-/// over fakes for its module ports (the trial path is best-effort by design,
-/// so every scenario still expects the business creation itself to succeed).
+/// D-146F (owner directive 2026-12-10) pins: business creation starts NO
+/// subscription. Plan selection is the owner's explicit onboarding step
+/// (POST /subscription/plans), superseding D-026's automatic
+/// recommended-plan trial (and the BL-8 fall-through walk it needed).
+/// These tests pin that CreateBusinessAsync never lists plans and never
+/// assigns one, while still creating the business.
 /// </summary>
 public sealed class OnboardingTrialFallThroughTests
 {
     private static readonly Guid TenantId = Guid.NewGuid();
-
-    private static PlanDto Plan(string name, bool recommended, int displayOrder, Guid versionId)
-        => new(Guid.NewGuid(), name.ToUpperInvariant(), name, null, "Standard", PlanVisibility.Public,
-            PlanStatus.Published, displayOrder, recommended, versionId, 1,
-            1000m, 10000m, "PKR", 14, 3, Array.Empty<EntitlementInput>());
-
-    private static PlanVersionDto Version(Guid id)
-        => new(id, 1, "Version 1", PlanStatus.Published, 1000m, 10000m, "PKR", 14, 3,
-            DateTime.UtcNow.AddDays(-1), Array.Empty<EntitlementInput>());
-
-    private static SubscriptionSummaryDto Summary(Guid tenantId, Guid planVersionId)
-        => new(Guid.NewGuid(), tenantId, Guid.NewGuid(), planVersionId, "Plan", 1,
-            SubscriptionStatus.Trialing, BillingCycle.Monthly, 0m, "PKR",
-            DateTime.UtcNow, null, DateTime.UtcNow.AddDays(14), null, 0, null,
-            Array.Empty<EntitlementInput>());
 
     private static OnboardingBusinessService ServiceWith(FakeSubscriptionService subscriptions)
     {
@@ -54,117 +37,18 @@ public sealed class OnboardingTrialFallThroughTests
     }
 
     [Fact]
-    public async Task Failed_assignment_falls_through_to_the_next_candidate_plan()
+    public async Task Business_creation_starts_no_subscription_and_never_assigns_a_plan()
     {
-        // Recommended plan first (despite its higher DisplayOrder), then the rest.
-        var recommendedVersion = Guid.NewGuid();
-        var fallbackVersion = Guid.NewGuid();
-        var recommended = Plan("Recommended", recommended: true, displayOrder: 9, recommendedVersion);
-        var fallback = Plan("Fallback", recommended: false, displayOrder: 1, fallbackVersion);
-        var subscriptions = new FakeSubscriptionService
-        {
-            Plans = new[] { fallback, recommended },
-            CurrentVersions = new Dictionary<Guid, PlanVersionDto?>
-            {
-                [recommended.Id] = Version(recommendedVersion),
-                [fallback.Id] = Version(fallbackVersion)
-            },
-            Assign = request => request.PlanVersionId == recommendedVersion
-                ? SubscriptionResult<SubscriptionSummaryDto>.Fail("subscription.validation", "Misconfigured plan.")
-                : SubscriptionResult<SubscriptionSummaryDto>.Success(Summary(request.TenantId, request.PlanVersionId))
-        };
+        var subscriptions = new FakeSubscriptionService();
 
         var result = await ServiceWith(subscriptions).CreateBusinessAsync("Corner Shop");
 
-        Assert.True(result.IsSuccess);
-        Assert.True(result.SubscriptionStarted);
-        Assert.Equal("Fallback", result.PlanName);
-        // Both candidates were tried, recommended first.
-        Assert.Equal(new[] { recommendedVersion, fallbackVersion }, subscriptions.AssignAttempts);
-    }
-
-    [Fact]
-    public async Task When_every_candidate_fails_the_business_is_still_created_without_a_trial()
-    {
-        var firstVersion = Guid.NewGuid();
-        var secondVersion = Guid.NewGuid();
-        var first = Plan("First", recommended: true, displayOrder: 1, firstVersion);
-        var second = Plan("Second", recommended: false, displayOrder: 2, secondVersion);
-        var subscriptions = new FakeSubscriptionService
-        {
-            Plans = new[] { first, second },
-            CurrentVersions = new Dictionary<Guid, PlanVersionDto?>
-            {
-                [first.Id] = Version(firstVersion),
-                [second.Id] = Version(secondVersion)
-            },
-            Assign = _ => SubscriptionResult<SubscriptionSummaryDto>.Fail("subscription.validation", "No good.")
-        };
-
-        var result = await ServiceWith(subscriptions).CreateBusinessAsync("Corner Shop");
-
-        // Best effort by design (D-026): creation succeeds, no trial started,
-        // and only after BOTH candidates were attempted.
         Assert.True(result.IsSuccess);
         Assert.Equal(TenantId, result.TenantId);
         Assert.False(result.SubscriptionStarted);
         Assert.Null(result.PlanName);
-        Assert.Equal(new[] { firstVersion, secondVersion }, subscriptions.AssignAttempts);
-    }
-
-    [Fact]
-    public async Task Plan_without_a_current_version_is_skipped_without_an_assignment_attempt()
-    {
-        var skippedVersion = Guid.NewGuid();
-        var usableVersion = Guid.NewGuid();
-        var skipped = Plan("FutureOnly", recommended: true, displayOrder: 1, skippedVersion);
-        var usable = Plan("Usable", recommended: false, displayOrder: 2, usableVersion);
-        var subscriptions = new FakeSubscriptionService
-        {
-            Plans = new[] { skipped, usable },
-            CurrentVersions = new Dictionary<Guid, PlanVersionDto?>
-            {
-                // Subscription's contract resolves no current version for the
-                // recommended plan (e.g. its newest version is future-dated).
-                [skipped.Id] = null,
-                [usable.Id] = Version(usableVersion)
-            },
-            Assign = request => SubscriptionResult<SubscriptionSummaryDto>.Success(Summary(request.TenantId, request.PlanVersionId))
-        };
-
-        var result = await ServiceWith(subscriptions).CreateBusinessAsync("Corner Shop");
-
-        Assert.True(result.IsSuccess);
-        Assert.True(result.SubscriptionStarted);
-        Assert.Equal("Usable", result.PlanName);
-        Assert.Equal(new[] { usableVersion }, subscriptions.AssignAttempts);
-    }
-
-    [Fact]
-    public async Task Existing_subscription_stops_the_walk_and_counts_as_started()
-    {
-        var firstVersion = Guid.NewGuid();
-        var secondVersion = Guid.NewGuid();
-        var first = Plan("First", recommended: true, displayOrder: 1, firstVersion);
-        var second = Plan("Second", recommended: false, displayOrder: 2, secondVersion);
-        var subscriptions = new FakeSubscriptionService
-        {
-            Plans = new[] { first, second },
-            CurrentVersions = new Dictionary<Guid, PlanVersionDto?>
-            {
-                [first.Id] = Version(firstVersion),
-                [second.Id] = Version(secondVersion)
-            },
-            Assign = _ => SubscriptionResult<SubscriptionSummaryDto>.Fail("subscription.exists", "Already subscribed.", 409)
-        };
-
-        var result = await ServiceWith(subscriptions).CreateBusinessAsync("Corner Shop");
-
-        Assert.True(result.IsSuccess);
-        Assert.True(result.SubscriptionStarted);
-        Assert.Null(result.PlanName);
-        // The walk stops: the second candidate is never attempted.
-        Assert.Equal(new[] { firstVersion }, subscriptions.AssignAttempts);
+        Assert.Equal(0, subscriptions.ListPlansCalls);
+        Assert.Empty(subscriptions.AssignAttempts);
     }
 
     private sealed class FakeAuthService : IAuthService
@@ -183,6 +67,8 @@ public sealed class OnboardingTrialFallThroughTests
         public Task<IdentityResult> LogoutAsync(RefreshTokenRequest request, CancellationToken ct = default)
             => throw new NotImplementedException();
         public Task<IdentityResult> ChangePasswordAsync(ChangePasswordRequest request, CancellationToken ct = default)
+            => throw new NotImplementedException();
+        public Task<IdentityResult<UserDto>> UpdateProfileAsync(UpdateProfileRequest request, CancellationToken ct = default)
             => throw new NotImplementedException();
     }
 
@@ -248,9 +134,13 @@ public sealed class OnboardingTrialFallThroughTests
         public Func<AssignSubscriptionRequest, SubscriptionResult<SubscriptionSummaryDto>> Assign { get; init; }
             = _ => throw new InvalidOperationException("Assign behaviour not configured.");
         public List<Guid> AssignAttempts { get; } = new();
+        public int ListPlansCalls { get; private set; }
 
         public Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default)
-            => Task.FromResult(new SubscriptionPage<PlanDto>(Plans, page, pageSize, Plans.Count));
+        {
+            ListPlansCalls++;
+            return Task.FromResult(new SubscriptionPage<PlanDto>(Plans, page, pageSize, Plans.Count));
+        }
 
         public Task<PlanVersionDto?> GetCurrentPlanVersionAsync(Guid planId, CancellationToken ct = default)
             => Task.FromResult(CurrentVersions.TryGetValue(planId, out var version) ? version : null);

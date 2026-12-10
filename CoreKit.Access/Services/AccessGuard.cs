@@ -12,17 +12,20 @@ internal sealed class AccessGuard
     private readonly IAccessCurrentUser _actor;
     private readonly IAccessService _access;
     private readonly IAuthorityPolicy _authority;
+    private readonly IRlsSystemScope? _rls;
 
     public AccessGuard(
         IAccessScopeContext scopeContext,
         IAccessCurrentUser actor,
         IAccessService access,
-        IAuthorityPolicy authority)
+        IAuthorityPolicy authority,
+        IRlsSystemScope? rls = null)
     {
         _scopeContext = scopeContext;
         _actor = actor;
         _access = access;
         _authority = authority;
+        _rls = rls;
     }
 
     public Task<AccessResult<AccessCall>> RequireAsync(string permission, CancellationToken ct)
@@ -32,9 +35,23 @@ internal sealed class AccessGuard
         return RequireAsync(scope, permission, ct);
     }
 
-    public Task<AccessResult<AccessCall>> RequirePlatformScopePermissionAsync(
+    public async Task<AccessResult<AccessCall>> RequirePlatformScopePermissionAsync(
         string permission, CancellationToken ct)
-        => RequireAsync(AccessScope.ForPlatform(AccessScope.PlatformId), permission, ct);
+    {
+        // The check itself runs in RLS system scope (the RlsMiddleware
+        // lookup precedent). By design (F-06/D-081) platform scope is only
+        // established AFTER this check passes, and RlsMiddleware grants the
+        // platform GUC only to holders of platform.members.manage — so
+        // without this, FORCE RLS hides a limited member's own platform
+        // role/assignment rows from the very query that must prove their
+        // permission, and every fresh-authority platform permission
+        // (subscriptions, tenants, identity users) is unpassable for
+        // limited roles. Only the caller's own access rows are read here;
+        // the endpoint's data queries still run under the normal posture.
+        // Null (no-op) while RLS is disabled.
+        using var system = _rls?.EnterSystem();
+        return await RequireAsync(AccessScope.ForPlatform(AccessScope.PlatformId), permission, ct);
+    }
 
     private async Task<AccessResult<AccessCall>> RequireAsync(
         AccessScope scope, string permission, CancellationToken ct)

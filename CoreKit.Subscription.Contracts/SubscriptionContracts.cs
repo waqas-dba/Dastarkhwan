@@ -17,7 +17,25 @@ public enum PaymentMethod { BankTransfer, JazzCash, Easypaisa, Cash }
 /// provider confirmations; no gateway path exists yet (D-029).</summary>
 public enum PaymentSource { TenantSubmitted, PlatformRecorded, Gateway }
 
-public sealed record EntitlementInput(string FeatureKey, bool? BooleanValue = null, decimal? NumericValue = null, bool Unlimited = false);
+/// <summary>One entitlement value. Source is an OUTPUT-only marker (D-146C):
+/// projections stamp "Plan" or "Override" so a reader can tell a plan value
+/// from a tenant override without re-deriving it; it is ignored on input
+/// (write paths map the value fields explicitly and never persist Source).</summary>
+public sealed record EntitlementInput(string FeatureKey, bool? BooleanValue = null, decimal? NumericValue = null, bool Unlimited = false,
+    string? Source = null,
+    // Lane D (2026-12-10): OUTPUT-only feature display name, stamped by
+    // projections from the feature catalogue so pricing/tenant screens can
+    // show the words the owner typed on the Features page instead of
+    // deriving a label from the key. Ignored on input, like Source.
+    string? FeatureName = null);
+
+/// <summary>The Source vocabulary for <see cref="EntitlementInput"/> and
+/// <see cref="EffectiveEntitlementDto"/> (D-146C).</summary>
+public static class EntitlementSources
+{
+    public const string Plan = "Plan";
+    public const string Override = "Override";
+}
 public sealed record FeatureInput(string Key, string Name, string? Description, EntitlementType Type, string? Unit = null, bool PubliclyDisplayed = true, bool UnlimitedAllowed = false);
 public sealed record CreatePlanRequest(string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
@@ -26,20 +44,40 @@ public sealed record UpdateDraftPlanRequest(string Name, string? Description, st
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
     int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
 public sealed record CreateFeatureRequest(FeatureInput Feature);
+/// <summary>Edit a feature's display facts (Lane D): name, description,
+/// unit, pricing visibility and unlimited-allowed. Key and kind are
+/// immutable and therefore absent.</summary>
+public sealed record UpdateFeatureRequest(string Name, string? Description, string? Unit = null,
+    bool PubliclyDisplayed = true, bool UnlimitedAllowed = false);
 public sealed record PublishPlanRequest(DateTime EffectiveAtUtc);
 public sealed record PlanDto(Guid Id, string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
     PlanStatus Status, int DisplayOrder, bool Recommended, Guid? PublishedVersionId, int? PublishedVersionNumber,
     decimal? MonthlyPrice, decimal? AnnualPrice, string? Currency, int? TrialDays, int? GracePeriodDays,
-    IReadOnlyList<EntitlementInput> Entitlements, PlanVersionDto? DraftVersion = null);
+    IReadOnlyList<EntitlementInput> Entitlements, PlanVersionDto? DraftVersion = null,
+    // Lane D: when the projected published version actually goes live, so
+    // platform wording can distinguish "published, starts on X" from live.
+    DateTime? PublishedVersionEffectiveAtUtc = null);
 public sealed record FeatureDto(string Key, string Name, string? Description, EntitlementType Type, string? Unit,
     bool PubliclyDisplayed, bool UnlimitedAllowed, bool Active);
 public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, PlanStatus Status,
     decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays, int GracePeriodDays,
     DateTime? EffectiveAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
+/// <summary>One subscription episode. The trailing fields are additive
+/// (D-146C): TenantName is composed by the Integration endpoint layer from
+/// Tenant's contract (Subscription never resolves tenant names, mirroring
+/// DuePaymentDto.OwnerWhatsAppUrl) and stays null on service-only rows and
+/// mutation responses; the Pending* fields project the model's pending
+/// plan-change markers — PendingPlanChangeStatus is "Pending" exactly when a
+/// change is recorded (the model holds no other status), else null, and
+/// PendingPlanName is the target version's name snapshot.</summary>
 public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId, Guid PlanVersionId, string PlanName,
     int PlanVersion, SubscriptionStatus Status, BillingCycle BillingCycle, decimal AgreedPrice, string Currency,
     DateTime StartsAtUtc, DateTime? CurrentPeriodEndsAtUtc, DateTime? TrialEndsAtUtc, DateTime? GraceEndsAtUtc,
-    int GraceExtensionDays, DateTime? CancelAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
+    int GraceExtensionDays, DateTime? CancelAtUtc, IReadOnlyList<EntitlementInput> Entitlements,
+    string? TenantName = null,
+    Guid? PendingPlanVersionId = null, string? PendingPlanName = null,
+    BillingCycle? PendingBillingCycle = null, DateTime? PendingChangeAtUtc = null,
+    DateTime? PendingChangeRequestedAtUtc = null, string? PendingPlanChangeStatus = null);
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = true);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
@@ -87,7 +125,10 @@ public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, Dat
 public sealed record DuePaymentDto(Guid TenantId, Guid InvoiceId, string InvoiceNumber, string Purpose,
     DateTime IssuedAtUtc, DateTime DueAtUtc, string Currency, decimal Total, decimal Paid,
     decimal AmountDue, bool IsOverdue, int DaysOverdue,
-    string? OwnerWhatsAppUrl = null);
+    string? OwnerWhatsAppUrl = null,
+    // D-146C: composed by the Integration endpoint layer from Tenant's
+    // contract, like OwnerWhatsAppUrl; null on the service's own rows.
+    string? TenantName = null);
 /// <summary>One row of the tenant's portal alert inbox (D-044): the in-portal copy of a
 /// D-043 payment alert, persisted when the alert was raised. DaysRemaining is the value
 /// computed at creation, not a live countdown; IsRead follows ReadAtUtc.</summary>
@@ -106,7 +147,10 @@ public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, s
     // appended — populated on tenant submissions that carried one and on the
     // platform pending-review queue (the operator's proof link); null for
     // operator-recorded cash and legacy rows.
-    string? ProofUrl = null);
+    string? ProofUrl = null,
+    // D-146C: composed by the Integration endpoint layer from Tenant's
+    // contract on operator-facing views; null elsewhere.
+    string? TenantName = null);
 /// <summary>Platform-maintained instructions telling tenants how to pay by a given method
 /// (account title/number for a transfer, wallet number for JazzCash/Easypaisa). One row
 /// per method; Method carries the canonical PaymentMethod name (D-037).</summary>
@@ -114,8 +158,11 @@ public sealed record PaymentInstructionDto(Guid Id, string Method, string Accoun
     string? Instructions, bool Active, DateTime UpdatedAtUtc);
 public sealed record UpsertPaymentInstructionRequest(string Method, string AccountTitle, string AccountNumber,
     string? Instructions, bool Active = true);
+/// <summary>Source (D-146C) marks where the effective value came from:
+/// EntitlementSources.Override when a tenant override supplied it, Plan when
+/// the plan version did, null when nothing is configured.</summary>
 public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType Type, bool Configured,
-    bool Unlimited, bool? BooleanValue, decimal? NumericValue);
+    bool Unlimited, bool? BooleanValue, decimal? NumericValue, string? Source = null);
 public sealed record SubscriptionPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 public sealed record SubscriptionAuditDto(Guid Id, Guid? TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
@@ -158,6 +205,9 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<PlanDto>> PublishAsync(Guid planId, PublishPlanRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<PlanDto>> SetPlanStatusAsync(Guid planId, PlanStatus status, CancellationToken ct = default);
     Task<SubscriptionResult<FeatureDto>> CreateFeatureAsync(CreateFeatureRequest request, CancellationToken ct = default);
+    // Default body keeps test fakes compiling; SubscriptionService implements it.
+    Task<SubscriptionResult<FeatureDto>> UpdateFeatureAsync(string key, UpdateFeatureRequest request, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<FeatureDto>.Fail("subscription.not_found", "Feature was not found.", 404));
     Task<SubscriptionResult<FeatureDto>> SetFeatureActiveAsync(string key, bool active, CancellationToken ct = default);
     Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default);
     Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default);
@@ -186,6 +236,10 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<DuePaymentDto>> ListDuePaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(UpsertPaymentInstructionRequest request, CancellationToken ct = default);
+    /// <summary>Deletes one payment instruction outright (D-146C) — distinct
+    /// from hiding it (Active=false upsert). PlatformManage-guarded and
+    /// audited like the upsert; 404 when the row does not exist.</summary>
+    Task<SubscriptionResult<bool>> DeletePaymentInstructionAsync(Guid id, CancellationToken ct = default);
     Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);

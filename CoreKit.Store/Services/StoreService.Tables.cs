@@ -8,7 +8,10 @@ namespace CoreKit.Store.Services;
 /// <summary>
 /// Branch sections, tables and table QR codes (ST-08, STR-FR-020/021/022), split
 /// from StoreService following the established partial-class pattern. The three
-/// surfaces share the module's disciplines — fresh store.manage on writes, the
+/// surfaces share the module's disciplines — fresh tables.manage (or the
+/// broader store.manage) on writes, tables.view (or store.view) on reads
+/// (D-146A: tables.* were catalogue-only and enforced by no endpoint, so a
+/// Manager holding tables.manage still could not set up a table), the
 /// T-3 suspended-tenant check, store-scoped branch resolution, branch-scoped
 /// section/table resolution (a foreign id is indistinguishable from a missing
 /// one, STR-SEC-002/003), one staged audit row per actual mutation, and the
@@ -41,7 +44,7 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<IReadOnlyList<BranchSectionDto>>> ListSectionsAsync(Guid branchId, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<IReadOnlyList<BranchSectionDto>>(StorePermissionNames.View, fresh: false, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<IReadOnlyList<BranchSectionDto>>(fresh: false, ct, StorePermissionNames.TablesView, StorePermissionNames.View);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<IReadOnlyList<BranchSectionDto>>(tenantId, forWrite: false, ct);
         if (storeFailure is not null) return storeFailure;
@@ -57,7 +60,7 @@ public sealed partial class StoreService
     public async Task<StoreResult<BranchSectionDto>> CreateSectionAsync(
         Guid branchId, CreateBranchSectionRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchSectionDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchSectionDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<BranchSectionDto>("store.validation", "Section details are required.");
         var (store, storeFailure) = await BranchStoreAsync<BranchSectionDto>(tenantId, forWrite: true, ct);
@@ -94,7 +97,7 @@ public sealed partial class StoreService
     public async Task<StoreResult<BranchSectionDto>> UpdateSectionAsync(
         Guid branchId, Guid sectionId, UpdateBranchSectionRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchSectionDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchSectionDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<BranchSectionDto>("store.validation", "Section details are required.");
         var (store, storeFailure) = await BranchStoreAsync<BranchSectionDto>(tenantId, forWrite: true, ct);
@@ -139,7 +142,7 @@ public sealed partial class StoreService
     private async Task<StoreResult<BranchSectionDto>> SetSectionActiveAsync(
         Guid branchId, Guid sectionId, bool active, CancellationToken ct)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchSectionDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchSectionDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<BranchSectionDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
@@ -164,7 +167,7 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<IReadOnlyList<BranchTableDto>>> ListTablesAsync(Guid branchId, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<IReadOnlyList<BranchTableDto>>(StorePermissionNames.View, fresh: false, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<IReadOnlyList<BranchTableDto>>(fresh: false, ct, StorePermissionNames.TablesView, StorePermissionNames.View);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<IReadOnlyList<BranchTableDto>>(tenantId, forWrite: false, ct);
         if (storeFailure is not null) return storeFailure;
@@ -203,7 +206,7 @@ public sealed partial class StoreService
     public async Task<StoreResult<BranchTableDto>> CreateTableAsync(
         Guid branchId, CreateBranchTableRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchTableDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<BranchTableDto>("store.validation", "Table details are required.");
         var (store, storeFailure) = await BranchStoreAsync<BranchTableDto>(tenantId, forWrite: true, ct);
@@ -246,7 +249,7 @@ public sealed partial class StoreService
     public async Task<StoreResult<BranchTableDto>> UpdateTableAsync(
         Guid branchId, Guid tableId, UpdateBranchTableRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchTableDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<BranchTableDto>("store.validation", "Table details are required.");
         var (store, storeFailure) = await BranchStoreAsync<BranchTableDto>(tenantId, forWrite: true, ct);
@@ -298,7 +301,7 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<BranchTableDto>> DeactivateTableAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchTableDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<BranchTableDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
@@ -375,7 +378,7 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<BranchTableDto>> ActivateTableAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchTableDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<BranchTableDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
@@ -413,7 +416,7 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<BranchTableQrDto?>> GetTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchTableQrDto?>(StorePermissionNames.View, fresh: false, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableQrDto?>(fresh: false, ct, StorePermissionNames.TablesView, StorePermissionNames.View);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<BranchTableQrDto?>(tenantId, forWrite: false, ct);
         if (storeFailure is not null) return storeFailure;
@@ -441,7 +444,7 @@ public sealed partial class StoreService
     /// </summary>
     public async Task<StoreResult<IssueBranchTableQrResult>> IssueTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<IssueBranchTableQrResult>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<IssueBranchTableQrResult>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<IssueBranchTableQrResult>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
@@ -529,7 +532,7 @@ public sealed partial class StoreService
     public async Task<StoreResult<BranchTableQrDto>> RevokeTableQrAsync(
         Guid branchId, Guid tableId, RevokeBranchTableQrRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchTableQrDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableQrDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<BranchTableQrDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;

@@ -41,7 +41,7 @@ public sealed class CatalogBranchOverrideTests : IDisposable
     {
         var accessor = new TestHttpContextAccessor(_actor);
         return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus,
-            branches: _stores);
+            branches: _stores, entitlements: new FakeEntitlementReader());
     }
 
     private static FakeCatalogPermissionChecker AllowAll => new(allowAll: true);

@@ -83,6 +83,18 @@ public static class AccessEndpointExtensions
         var createdPath = EndpointRoutes.NormalizePrefix(locationPrefix ?? prefix);
         var platform = app.MapGroup(basePath).WithTags("Platform.Access");
 
+        // What the signed-in platform member may do right now (platform
+        // counterpart of GET /access/me): the portal needs the caller's own
+        // effective permissions to show only their scope — a limited role
+        // must not see screens it cannot open. No specific permission is
+        // required beyond platform sign-in: the answer describes only the
+        // caller, and a revoked member simply gets IsMember=false with no
+        // permissions (fail-closed). UsePlatformScope is safe here because
+        // the service reads the caller's own access and nothing else.
+        platform.MapGet("/me", async (IAccessService s, CancellationToken ct) =>
+            (await s.GetMyAccessAsync(ct)).ToHttpResult())
+            .UsePlatformScope();
+
         platform.MapGet("/permissions", async (IAccessRoleService s, CancellationToken ct) =>
             (await s.ListPermissionsAsync(ct)).ToHttpResult())
             .RequirePlatformScopePermission(AccessPermissionNames.RolesRead);

@@ -51,7 +51,7 @@ public sealed class CatalogImportExportTests : IDisposable
     private CatalogService Service(ICatalogPermissionChecker? checker, bool withActor = true)
     {
         var accessor = withActor ? new TestHttpContextAccessor(_actor) : new TestHttpContextAccessor();
-        return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus);
+        return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus, entitlements: new FakeEntitlementReader());
     }
 
     private static FakeCatalogPermissionChecker AllowAll => new(allowAll: true);
@@ -762,6 +762,51 @@ public sealed class CatalogImportExportTests : IDisposable
         var candidate = Assert.Single(row.VariantCandidates);
         Assert.Equal("Large", candidate.ColumnName);
         Assert.Equal(650m, candidate.Price);
+    }
+
+    [Fact]
+    public async Task Export_then_import_round_trips_modifiers()
+    {
+        // D-146B: extras used to vanish on export. The Modifiers JSON column
+        // stages back as the row's modifier-group spec.
+        var tenantId = Guid.NewGuid();
+        var (service, product) = await BuildExportMenuAsync(
+            tenantId, "Chicken Burger", null, 450m);
+        var group = await service.CreateModifierGroupAsync(product.Id,
+            new CreateCatalogModifierGroupRequest("Extras", null, false, 0, 2));
+        Assert.True(group.IsSuccess);
+        Assert.True((await service.CreateModifierAsync(product.Id, group.Value!.Id,
+            new CreateCatalogModifierRequest("Extra Cheese", PriceDelta: 80m))).IsSuccess);
+        Assert.True((await service.CreateModifierAsync(product.Id, group.Value.Id,
+            new CreateCatalogModifierRequest("Extra Sauce", PriceDelta: 30m, DisplayOrder: 1))).IsSuccess);
+
+        var exported = await service.ExportMenuCsvAsync(null);
+        Assert.True(exported.IsSuccess);
+        Assert.Contains("Modifiers", Encoding.UTF8.GetString(exported.Value!.Content));
+
+        var staged = await service.StageImportAsync(
+            new MemoryStream(exported.Value.Content), exported.Value.FileName);
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Null(row.Error);
+        var spec = Assert.Single(row.ModifierGroups!);
+        Assert.Equal("Extras", spec.Name);
+        Assert.Equal(2, spec.MaxSelections);
+        Assert.Equal(new[] { "Extra Cheese", "Extra Sauce" },
+            spec.Modifiers.Select(m => m.Name).ToArray());
+        Assert.Equal(80m, spec.Modifiers[0].PriceDelta);
+    }
+
+    [Fact]
+    public async Task Stage_flags_an_unreadable_modifiers_column_as_a_row_error()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var staged = await StageAsync(Service(AllowAll),
+            "name,price,modifiers\nFries,100,not-json\n");
+        Assert.True(staged.IsSuccess);
+        var row = Assert.Single(staged.Value!.Rows);
+        Assert.Equal("The modifiers column could not be read.", row.Error);
     }
 
     // ------------------------------------------------- money standard (D-100)

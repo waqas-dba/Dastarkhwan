@@ -66,7 +66,7 @@ public sealed class OrdersReportingTests : IDisposable
     // -- Daily series ----------------------------------------------------
 
     [Fact]
-    public async Task The_daily_series_groups_orders_by_utc_day()
+    public async Task The_daily_series_groups_orders_by_shop_local_day()
     {
         var s = Build();
         SetDay(6);
@@ -166,6 +166,27 @@ public sealed class OrdersReportingTests : IDisposable
         Assert.Equal(1, eastRow.CountByStatus[OrderStatus.PendingConfirmation]);
         Assert.Equal(0m, eastRow.SalesTotal);
         Assert.Equal(500m, eastRow.OutstandingAmount);
+        // D-146C: branch names ride the DTO, resolved through Store's contract.
+        Assert.Equal("Main Branch", main.BranchName);
+        Assert.Equal("East Branch", eastRow.BranchName);
+    }
+
+    [Fact]
+    public async Task The_daily_series_buckets_by_pakistan_day_not_utc_day()
+    {
+        // D-146C: 2026-12-06 20:30 UTC is 2026-12-07 01:30 in Pakistan —
+        // the order belongs to the 7th's trading day, not the 6th's.
+        var s = Build();
+        _time.Now = new DateTimeOffset(2026, 12, 6, 20, 30, 0, TimeSpan.Zero);
+        await OrdersSeed.CreatePendingAsync(s, "pkt-late");
+        _time.Now = new DateTimeOffset(2026, 12, 7, 10, 0, 0, TimeSpan.Zero);
+        await OrdersSeed.CreatePendingAsync(s, "pkt-next");
+
+        var result = await s.Service.GetDailySalesAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var row = Assert.Single(result.Value!);
+        Assert.Equal(new DateOnly(2026, 12, 7), row.Date);
+        Assert.Equal(2, row.TotalOrders);
     }
 
     // -- Payment-method totals ----------------------------------------------

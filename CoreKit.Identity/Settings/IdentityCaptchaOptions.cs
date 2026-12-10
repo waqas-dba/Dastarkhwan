@@ -21,6 +21,18 @@ public sealed class IdentityCaptchaOptions
 
     public string SecretKey { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Operator acknowledgement that the client actually renders a captcha
+    /// widget and sends CaptchaToken on login (D-146A). The shipped frontend
+    /// has NO widget yet, so enabling Mode without one would lock every
+    /// user out with auth.captcha_required and no way to answer it. Startup
+    /// validation therefore refuses Mode != Off unless this is explicitly
+    /// true alongside the secret key — flipping captcha on is a deliberate
+    /// two-sided change (widget + site key in the client, secret + this
+    /// flag on the server), never a config-only accident.
+    /// </summary>
+    public bool ClientWidgetConfigured { get; set; }
+
     /// <summary>Failed logins for one e-mail inside the window before a challenge is required.</summary>
     public int EmailFailureThreshold { get; set; } = 3;
 

@@ -63,6 +63,21 @@ public sealed partial class SubscriptionService
             .ToListAsync(ct);
     }
 
+    // D-146C: outright deletion, distinct from hiding (Active=false). Same
+    // platform guard and audit discipline as the upsert; the audit entry
+    // names the method so the trail stays readable after the row is gone.
+    public async Task<SubscriptionResult<bool>> DeletePaymentInstructionAsync(Guid id, CancellationToken ct = default)
+    {
+        if (await GuardPlatformAsync<bool>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        var row = await _db.PaymentInstructions.FirstOrDefaultAsync(x => x.Id == id, ct);
+        if (row is null)
+            return Fail<bool>("subscription.not_found", "Payment instruction was not found.", 404);
+        _db.PaymentInstructions.Remove(row);
+        await AddAuditAsync(null, "payment_instruction.deleted", "payment_instruction", row.Id, row.Method, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<bool>.Success(true);
+    }
+
     private static PaymentInstructionDto ToInstructionDto(PaymentInstruction row)
         => new(row.Id, row.Method, row.AccountTitle, row.AccountNumber, row.Instructions, row.Active, row.UpdatedAtUtc);
 }

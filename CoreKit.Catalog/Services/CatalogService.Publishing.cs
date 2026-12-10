@@ -91,7 +91,79 @@ public sealed partial class CatalogService
         if (publishWarnings.Length > 0)
             _logger?.LogWarning("Catalog menu {MenuId} published with {WarningCount} zero-price warning(s): {Warnings}",
                 menu.Id, publishWarnings.Length, string.Join("; ", publishWarnings));
-        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct), publishWarnings);
+        // D-146B: warnings ride BOTH channels — the result-level list for
+        // in-process callers and the DTO field the HTTP response serializes
+        // (ToHttp previously dropped them, so a zero-priced food went live
+        // free with no word to the operator).
+        var dto = await ToDtoAsync(menu, ct);
+        return CatalogResult<CatalogMenuDto>.Success(
+            publishWarnings.Length > 0 ? dto with { Warnings = publishWarnings } : dto,
+            publishWarnings);
+    }
+
+    /// <summary>
+    /// Unpublish (D-146B): clears the published pointer (and PublishedAtUtc)
+    /// so the resolver stops serving this menu, keeping the snapshot rows and
+    /// the monotonic PublishedVersion as history — the next publish continues
+    /// the sequence and can never collide with an old snapshot's version.
+    /// The draft (Version included) is untouched: unpublishing is not an
+    /// edit, and HasUnpublishedChanges reads false afterwards because there
+    /// is no live snapshot to differ from. Idempotent when already
+    /// unpublished; an archived menu is already offline and answers success
+    /// unchanged too (its pointer is meaningless — the resolver excludes
+    /// archived menus regardless).
+    /// </summary>
+    public async Task<CatalogResult<CatalogMenuDto>> UnpublishMenuAsync(
+        Guid menuId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var menu = await MenuRowAsync(scope!, menuId, ct);
+        if (menu is null)
+            return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
+        if (menu.PublishedSnapshotId is null)
+            return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
+
+        menu.PublishedSnapshotId = null;
+        menu.PublishedAtUtc = null;
+        menu.UpdatedAtUtc = UtcNow;
+        menu.UpdatedBy = ActorId;
+        menu.ConcurrencyStamp = Guid.NewGuid();
+        StageAudit(scope!.Store.StoreId, "catalog.menu_unpublished", "menu", menu.Id,
+            $"was published version {menu.PublishedVersion}");
+        if (await TrySaveAsync<CatalogMenuDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Catalog menu {MenuId} unpublished in store {StoreId}.",
+            menu.Id, scope.Store.StoreId);
+        return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
+    }
+
+    /// <summary>Menus containing a product (D-146B): the distinct menus with
+    /// a placement of this product, in menu-list order (default first, then
+    /// display order), projected through the same DTO path as the list.</summary>
+    public async Task<CatalogResult<IReadOnlyList<CatalogMenuDto>>> ListMenusContainingProductAsync(
+        Guid productId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<IReadOnlyList<CatalogMenuDto>>(
+            CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        if (await ProductRowAsync(scope!, productId, ct) is null)
+            return Fail<IReadOnlyList<CatalogMenuDto>>("catalog.not_found", "Product was not found.", 404);
+        var menuIds = await _db.MenuItems.AsNoTracking()
+            .Where(x => x.ProductId == productId)
+            .Select(x => x.MenuId).Distinct().ToListAsync(ct);
+        if (menuIds.Count == 0)
+            return CatalogResult<IReadOnlyList<CatalogMenuDto>>.Success(Array.Empty<CatalogMenuDto>());
+        var menus = await _db.Menus.AsNoTracking()
+            .Where(x => menuIds.Contains(x.Id) && x.StoreId == scope!.Store.StoreId)
+            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        var sourceVersions = await PublishedSourceVersionsAsync(
+            menus.Where(x => x.PublishedSnapshotId is not null)
+                .Select(x => x.PublishedSnapshotId!.Value), ct);
+        return CatalogResult<IReadOnlyList<CatalogMenuDto>>.Success(
+            menus.Select(m => ToDto(m, sourceVersions)).ToArray());
     }
 
     /// <summary>

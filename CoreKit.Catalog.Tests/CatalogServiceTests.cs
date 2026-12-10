@@ -42,7 +42,7 @@ public sealed class CatalogServiceTests : IDisposable
     private CatalogService Service(ICatalogPermissionChecker? checker, bool withActor = true)
     {
         var accessor = withActor ? new TestHttpContextAccessor(_actor) : new TestHttpContextAccessor();
-        return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus);
+        return new CatalogService(_db, _tenant, accessor, _time, _stores, checker, _tenantStatus, entitlements: new FakeEntitlementReader());
     }
 
     private static FakeCatalogPermissionChecker AllowAll => new(allowAll: true);

@@ -129,7 +129,7 @@ public sealed class StoreConcurrencyTests : IDisposable
         // The activation gate (STR-FR-001) runs before the save, so the store must
         // carry a business type for the concurrency outcome to be what is exercised.
         var profile = await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
-            "Al Noor Restaurant", null, null, null, null, null, null, "PKR", "en-PK", true, StoreBusinessType.Restaurant));
+            "Al Noor Restaurant", null, null, "+92 300 1234567", null, null, null, "PKR", "en-PK", true, StoreBusinessType.Restaurant));
         Assert.True(profile.IsSuccess);
         await SimulateConcurrentEditAsync(tenantId);
 

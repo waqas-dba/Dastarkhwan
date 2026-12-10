@@ -20,6 +20,15 @@ internal sealed class UserContactReader : IUserContactReader
             return null;
 
         var user = await _users.FindByIdAsync(userId, ct);
-        return user is null ? null : new UserContact(user.Email, user.NormalizedMobile);
+        return user is null ? null : new UserContact(user.Email, user.NormalizedMobile, user.DisplayName);
+    }
+
+    public async Task<IReadOnlyDictionary<Guid, UserContact>> GetContactsAsync(
+        IReadOnlyCollection<Guid> userIds, CancellationToken ct = default)
+    {
+        var users = await _users.FindByIdsAsync(userIds, ct);
+        return users.ToDictionary(
+            u => u.Id,
+            u => new UserContact(u.Email, u.NormalizedMobile, u.DisplayName));
     }
 }

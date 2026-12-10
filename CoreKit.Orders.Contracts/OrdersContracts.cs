@@ -347,7 +347,9 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
 // Reporting (A-04, D-130 — PRD §12)
 // ---------------------------------------------------------------------------
 
-/// <summary>One UTC day of trading. SalesTotal/CollectedAmount use the
+/// <summary>One shop-local day of trading (D-146C: bucketed in the
+/// configured reporting timezone, Asia/Karachi by default — Date is the
+/// local calendar date, not the UTC date). SalesTotal/CollectedAmount use the
 /// EXACT GetOrderSummaryAsync definitions (Completed-only sales;
 /// collected = AmountPaid − AmountRefunded over the day's live orders),
 /// so the series sums to the range summary over the same range. The
@@ -357,12 +359,15 @@ public sealed record DailySalesDto(DateOnly Date, int TotalOrders, int Completed
     decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency);
 
 /// <summary>One branch's figures over the range — the summary's measure
-/// set, grouped by branch instead of collapsed. BranchName is NOT an
-/// Orders fact (D-119 boundary): ids only; the client composes names
-/// from Store's staff branch list, which it already holds.</summary>
+/// set, grouped by branch instead of collapsed. BranchName (D-146C,
+/// additive) is resolved server-side through Store's IBranchResolver
+/// contract — the name stays Store's fact, composed here so clients no
+/// longer join it themselves; null only when the branch no longer
+/// resolves.</summary>
 public sealed record BranchSalesDto(Guid BranchId, int TotalOrders,
     IReadOnlyDictionary<OrderStatus, int> CountByStatus,
-    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency);
+    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency,
+    string? BranchName = null);
 
 /// <summary>Money actually moved, grouped by method, over PAYMENT rows
 /// whose CreatedAtUtc falls in the range (the day the money moved — the

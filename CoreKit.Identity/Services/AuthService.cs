@@ -36,6 +36,7 @@ public sealed class AuthService : IAuthService
     private readonly IValidator<LoginRequest> _loginValidator;
     private readonly IValidator<RefreshTokenRequest> _refreshTokenValidator;
     private readonly IValidator<ChangePasswordRequest> _changePasswordValidator;
+    private readonly IValidator<UpdateProfileRequest> _updateProfileValidator;
 
     public AuthService(
         IUserRepository userRepository,
@@ -53,7 +54,8 @@ public sealed class AuthService : IAuthService
         IIdentityAuditRecorder? audit = null,
         IValidator<LoginRequest>? loginValidator = null,
         IValidator<RefreshTokenRequest>? refreshTokenValidator = null,
-        IValidator<ChangePasswordRequest>? changePasswordValidator = null)
+        IValidator<ChangePasswordRequest>? changePasswordValidator = null,
+        IValidator<UpdateProfileRequest>? updateProfileValidator = null)
     {
         _userRepository = userRepository;
         _refreshTokenRepository = refreshTokenRepository;
@@ -76,6 +78,7 @@ public sealed class AuthService : IAuthService
         _loginValidator = loginValidator ?? new LoginRequestValidator();
         _refreshTokenValidator = refreshTokenValidator ?? new RefreshTokenRequestValidator();
         _changePasswordValidator = changePasswordValidator ?? new ChangePasswordRequestValidator();
+        _updateProfileValidator = updateProfileValidator ?? new UpdateProfileRequestValidator();
     }
 
     public async Task<IdentityResult<LoginResponse>> LoginAsync(LoginRequest request, CancellationToken ct = default)
@@ -378,6 +381,28 @@ public sealed class AuthService : IAuthService
 
         if (user is null || !user.IsActive)
             return IdentityErrors.NotAuthenticated;
+
+        return Common.IdentityResult.Success(IdentityMapper.ToDto(user));
+    }
+
+    public async Task<IdentityResult<UserDto>> UpdateProfileAsync(UpdateProfileRequest request, CancellationToken ct = default)
+    {
+        if (_currentUser.UserId is not { } userId)
+            return IdentityErrors.NotAuthenticated;
+
+        var validation = await _updateProfileValidator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return IdentityErrors.Validation(validation.Errors[0].ErrorMessage);
+
+        var user = await _userRepository.FindForUpdateAsync(userId, ct);
+        if (user is null || !user.IsActive)
+            return IdentityErrors.NotAuthenticated;
+
+        DisplayNameValidator.Validate(request.DisplayName, out var cleaned);
+        user.DisplayName = cleaned;
+        user.UpdatedAt = Now();
+        if (!await _userRepository.UpdateAsync(user, ct))
+            return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
 
         return Common.IdentityResult.Success(IdentityMapper.ToDto(user));
     }

@@ -43,7 +43,7 @@ public sealed class CatalogPublishingTests : IDisposable
     {
         var accessor = new TestHttpContextAccessor(_actor);
         return new CatalogService(_db, _tenant, accessor, _time, _stores,
-            new FakeCatalogPermissionChecker(allowAll: true), _tenantStatus, branches: _stores);
+            new FakeCatalogPermissionChecker(allowAll: true), _tenantStatus, branches: _stores, entitlements: new FakeEntitlementReader());
     }
 
     private CatalogResolver Resolver() => new(_db, _lookup, _entitlements, _stores);
@@ -86,6 +86,99 @@ public sealed class CatalogPublishingTests : IDisposable
         Assert.Contains("Chicken Burger", warning);
         Assert.Contains("Free Sample", warning);
         Assert.Contains("priced at 0", warning);
+    }
+
+    [Fact]
+    public async Task Publish_warnings_ride_the_dto_the_http_response_serializes()
+    {
+        // D-146B: ToHttp dropped result.Warnings, so the operator never saw
+        // the zero-price warning. The DTO field is the wire channel.
+        var (_, menu, _) = await SetupAsync(basePrice: 0m);
+        var published = await Service().PublishMenuAsync(menu.Id);
+        Assert.True(published.IsSuccess);
+        var warning = Assert.Single(published.Value!.Warnings!);
+        Assert.Contains("priced at 0", warning);
+        // Ordinary reads do not carry stale warnings.
+        var detail = await Service().GetMenuAsync(menu.Id);
+        Assert.Null(detail.Value!.Menu.Warnings);
+    }
+
+    [Fact]
+    public async Task Unpublish_takes_the_menu_offline_and_republish_continues_versions()
+    {
+        var (_, menu, _) = await SetupAsync();
+        var service = Service();
+        await service.PublishMenuAsync(menu.Id);
+        Assert.NotNull(await Resolver().GetPublicMenuAsync("al-noor"));
+
+        var unpublished = await service.UnpublishMenuAsync(menu.Id);
+        Assert.True(unpublished.IsSuccess);
+        Assert.False(unpublished.Value!.IsPublished);
+        Assert.Null(unpublished.Value.PublishedAtUtc);
+        // Version history is kept, not reset.
+        Assert.Equal(1, unpublished.Value.PublishedVersion);
+        Assert.Null(await Resolver().GetPublicMenuAsync("al-noor"));
+        // Idempotent.
+        Assert.True((await service.UnpublishMenuAsync(menu.Id)).IsSuccess);
+
+        var republished = await service.PublishMenuAsync(menu.Id);
+        Assert.True(republished.IsSuccess);
+        Assert.Equal(2, republished.Value!.PublishedVersion);
+        Assert.NotNull(await Resolver().GetPublicMenuAsync("al-noor"));
+    }
+
+    [Fact]
+    public async Task Menus_containing_a_product_lists_exactly_its_placements()
+    {
+        var (_, menu, product) = await SetupAsync();
+        var service = Service();
+        var second = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast"))).Value!;
+        await service.AddMenuItemAsync(second.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await service.CreateMenuAsync(new CreateCatalogMenuRequest("Empty"));
+
+        var containing = await service.ListMenusContainingProductAsync(product.Id);
+        Assert.True(containing.IsSuccess);
+        Assert.Equal(new[] { menu.Id, second.Id }, containing.Value!.Select(m => m.Id).ToArray());
+
+        var missing = await service.ListMenusContainingProductAsync(Guid.NewGuid());
+        Assert.False(missing.IsSuccess);
+        Assert.Equal("catalog.not_found", missing.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Stale_concurrency_stamp_refuses_a_full_replace_update()
+    {
+        var (_, menu, product) = await SetupAsync();
+        var service = Service();
+        var detail = await service.GetMenuAsync(menu.Id);
+        var item = Assert.Single(detail.Value!.Items);
+        Assert.NotNull(item.ConcurrencyStamp);
+
+        // Another editor saves first (stamp rotates)…
+        var first = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
+            "Chicken Burger", null, null, null, null, 475m, "PKR",
+            ConcurrencyStamp: product.ConcurrencyStamp));
+        Assert.True(first.IsSuccess);
+        // …the stale editor's full replace is refused, not silently applied.
+        var stale = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
+            "Stale Name", null, null, null, null, 100m, "PKR",
+            ConcurrencyStamp: product.ConcurrencyStamp));
+        Assert.False(stale.IsSuccess);
+        Assert.Equal("catalog.concurrency_conflict", stale.Failure!.Code);
+        Assert.Equal(409, stale.Failure.HttpStatus);
+        var current = await service.GetProductAsync(product.Id);
+        Assert.Equal(475m, current.Value!.BasePrice);
+
+        // Item placements carry the same guard.
+        var staleItem = await service.UpdateMenuItemAsync(menu.Id, item.Id,
+            new UpdateCatalogMenuItemRequest(null, 1m, null, null, 0, true, true, true, true, true,
+                ConcurrencyStamp: Guid.NewGuid()));
+        Assert.False(staleItem.IsSuccess);
+        Assert.Equal("catalog.concurrency_conflict", staleItem.Failure!.Code);
+        // Legacy callers (no stamp) still save.
+        var legacy = await service.UpdateMenuItemAsync(menu.Id, item.Id,
+            new UpdateCatalogMenuItemRequest(null, 460m, null, null, 0, true, true, true, true, true));
+        Assert.True(legacy.IsSuccess);
     }
 
     [Fact]

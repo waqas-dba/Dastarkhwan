@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using CoreKit.Access.Contracts;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Endpoints;
 using Dastarkhwan.Web.ErrorHandling;
@@ -31,6 +32,21 @@ namespace Dastarkhwan.Web.Media;
 /// X-Content-Type-Options: nosniff, and file names are strictly validated
 /// (GUID + known extension) before any path is built, so traversal is
 /// impossible by construction.
+///
+/// DELETE /media/files/{tenantScope}/{fileName} (D-146B) — removes an
+/// uploaded file so abandoned/replaced uploads stop orphaning forever.
+/// Tenant-scoped by construction: the scope in the path must be the
+/// caller's OWN resolved tenant (anything else is the same plain 404 as a
+/// missing file — no cross-tenant existence oracle), and permission-gated
+/// on a fresh store.manage OR catalog.manage check (the two surfaces whose
+/// writes reference uploaded images; payment proofs are deleted by the
+/// same gate — a proof is tenant data its managers own). Idempotent:
+/// deleting an already-gone file answers 204 like a successful delete.
+/// There is deliberately NO automatic cleanup of replaced branding/product
+/// images: the platform keeps no reference count, and one uploaded file
+/// may legitimately be referenced from several places (logo and cover,
+/// several products) — deleting on replace could break a live reference.
+/// Explicit delete is the safe cleanup path.
 /// </summary>
 public static class MediaEndpoints
 {
@@ -110,6 +126,21 @@ public static class MediaEndpoints
             http.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
             return Results.File(found.Value.Content, found.Value.ContentType);
         }).AllowAnonymous();
+
+        app.MapDelete("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
+            IFileStorage storage, ICurrentTenant tenant, IPermissionChecker permissions, CancellationToken ct) =>
+        {
+            // Own-tenant scope only, strict file shape — every other answer
+            // is the identical 404 (foreign scope ≡ missing file).
+            if (!IsHexScope(tenantScope) || !IsGuidFileName(fileName)
+                || !string.Equals(tenantScope, tenant.RequiredId.ToString("N"), StringComparison.Ordinal))
+                return Results.NotFound();
+            var allowed = await permissions.HasFreshPermissionAsync("store.manage", ct)
+                || await permissions.HasFreshPermissionAsync("catalog.manage", ct);
+            if (!allowed) return Results.Forbid();
+            await storage.DeleteAsync($"{tenantScope}/{fileName}", ct);
+            return Results.NoContent();
+        }).RequireAuthorization().RequireTenant();
 
         return app;
     }

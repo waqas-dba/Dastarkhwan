@@ -58,16 +58,17 @@ public sealed class WebHttpFixture : IAsyncLifetime
             PublicTenantId = doc.RootElement.GetProperty("tenantId").GetGuid();
         }
 
-        // Activation is gated on a recorded business type (STR-FR-001/028), so
-        // set the profile first (businessType 0 = Restaurant; the host carries
-        // no string-enum converter, so enums travel as numbers), keeping the
-        // store public, then activate.
+        // Activation is gated on completeness (business type STR-FR-001/028 +
+        // a public contact, owner directive 2026-12-10), so set the profile
+        // first (businessType 0 = Restaurant; the host carries no string-enum
+        // converter, so enums travel as numbers), keeping the store public,
+        // then activate.
         (status, body) = await SendAsync(HttpMethod.Put, "/store/profile", tenantToken, new
         {
             name = WebHttpSeed.TenantABusinessName,
             descriptionShort = (string?)null,
             descriptionFull = (string?)null,
-            phone = (string?)null,
+            phone = "+92 300 1234567",
             whatsAppNumber = (string?)null,
             email = (string?)null,
             websiteUrl = (string?)null,

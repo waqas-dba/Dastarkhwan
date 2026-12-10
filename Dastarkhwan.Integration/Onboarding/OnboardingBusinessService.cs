@@ -1,7 +1,5 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Identity.Interfaces;
-using CoreKit.Subscription.Contracts;
-using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Models;
@@ -20,9 +18,10 @@ public sealed class OnboardingBusinessResult
     public bool AlreadyExisted { get; init; }
     public Guid? TenantId { get; init; }
     public string? Name { get; init; }
-    /// <summary>True when a subscription (normally the free trial) is in place for the business.</summary>
+    /// <summary>Always false since D-146F: business creation starts no subscription;
+    /// the owner chooses a plan explicitly in the onboarding plan step.</summary>
     public bool SubscriptionStarted { get; init; }
-    /// <summary>Name of the plan the business was started on, when one was assigned.</summary>
+    /// <summary>Always null since D-146F (kept for contract compatibility).</summary>
     public string? PlanName { get; init; }
     /// <summary>Freshly re-issued access token carrying the newly provisioned tenant_id claim.</summary>
     public string? AccessToken { get; init; }
@@ -37,15 +36,13 @@ public sealed class OnboardingBusinessResult
 ///
 /// OWNERSHIP (D-058, ARCH-3): Integration owns the onboarding WORKFLOW — the
 /// cross-module orchestration that sequences Identity (who is calling),
-/// Tenant (create the business), Access (provision its roles) and
-/// Subscription (start its trial) for one signup. The business RULES the
+/// Tenant (create the business) and Access (provision its roles) for one
+/// signup. Subscription is deliberately not touched here since D-146F:
+/// plan selection is the owner's explicit onboarding step. The business RULES the
 /// workflow applies live in their owning modules and are consumed only
 /// through those modules' contracts: tenant creation rules in Tenant, role
-/// provisioning in Access, and the plan effective-version resolution in
-/// Subscription (<see cref="IPlatformSubscriptionService.GetCurrentPlanVersionAsync"/>).
-/// This service must not re-implement another module's rule — before D-058 it
-/// carried a hand-rolled copy of Subscription's version-resolution rule, and
-/// the two copies could have drifted apart silently.
+/// provisioning in Access. This service must not re-implement another
+/// module's rule.
 /// </summary>
 public interface IOnboardingBusinessService
 {
@@ -205,16 +202,16 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         // Tenant transaction has committed by now; idempotent ProvisionScopeAsync ensures default roles exist.
         await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenant.Id), ct);
 
-        // Simple onboarding (D-026): the owner is never asked to pick a plan while signing up.
-        // The business starts immediately on the free trial of the platform's recommended public
-        // plan; choosing or changing a plan — and paying — happens later in Billing, and a plan
-        // change only ever takes effect at renewal (D-025). Best effort by design: if no public
-        // plan exists yet, or assignment fails, the business is still created and fully usable;
-        // a subscription can be assigned afterwards.
-// Trial start is idempotent: TryStartTrialAsync treats an already-active
-        // subscription as "started", so retrying after a partial first run (tenant
-        // created but trial assignment failed) no longer skips the trial forever.
-        var trial = await TryStartTrialAsync(tenant.Id, ct);
+        // Plan selection is the owner's explicit choice during store creation
+        // (D-146F, owner directive 2026-12-10; supersedes D-026's automatic
+        // recommended-plan trial). Business creation deliberately starts NO
+        // subscription: the onboarding wizard's plan step calls
+        // POST /subscription/plans (RequestPlanAsync), which starts the chosen
+        // plan's trial when it has one, or a Pending subscription with an
+        // initial invoice when it does not. Until a plan is chosen (and, for a
+        // trial-less plan, paid and verified) the entitlement reader grants
+        // nothing, so branch creation, channel enables, menu building and
+        // ordering all refuse fail-closed — no plan, no operations.
 
         if (outcome.AlreadyExisted)
         {
@@ -240,71 +237,13 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             AlreadyExisted = outcome.AlreadyExisted,
             TenantId = tenant.Id,
             Name = tenant.Name,
-            SubscriptionStarted = trial.Started,
-            PlanName = trial.PlanName,
+            // D-146F: no subscription is started here (see above); the fields
+            // stay on the contract so existing clients keep parsing.
+            SubscriptionStarted = false,
+            PlanName = null,
             AccessToken = refreshedToken?.AccessToken,
             AccessTokenExpiresAt = refreshedToken?.AccessTokenExpiresAt
         };
-    }
-
-    private async Task<(bool Started, string? PlanName)> TryStartTrialAsync(Guid tenantId, CancellationToken ct)
-    {
-        var subscriptions = _services.GetService<ISubscriptionService>();
-        if (subscriptions is null) return (false, null);
-        // Trial auto-start is the platform's own provisioning (D-026), not a user-driven
-        // subscription operation — but it runs inside the signup request, so the new owner's
-        // actor is ambient. The system-call scope states that intent explicitly so the
-        // Subscription service-layer guard (D-030) treats these calls as a system caller
-        // instead of demanding platform.subscriptions.manage from a tenant user.
-        using var systemCall = SubscriptionSystemCall.Begin();
-        try
-        {
-            var plans = await subscriptions.ListPlansAsync(includePrivate: false, page: 1, pageSize: 100, ct);
-            foreach (var plan in plans.Items
-                         .OrderByDescending(x => x.Recommended).ThenBy(x => x.DisplayOrder))
-            {
-                // Assign from the plan's CURRENT version, resolved by Subscription
-                // behind its contract (D-058) — the newest published, already-effective
-                // version. The rule lives only there: PlanDto's PublishedVersionId is
-                // the newest published version even when it is future-dated, and
-                // assigning that version is rejected, so the trial silently never
-                // started (F-05) when onboarding picked the version itself.
-                var version = await subscriptions.GetCurrentPlanVersionAsync(plan.Id, ct);
-                if (version is null) continue;
-                var assigned = await subscriptions.AssignAsync(new AssignSubscriptionRequest(
-                    tenantId, version.Id, BillingCycle.Monthly,
-                    Reason: "Free trial started automatically at signup."), ct);
-                if (assigned.IsSuccess) return (true, plan.Name);
-                if (assigned.Failure?.Code == "subscription.exists")
-                {
-                    // The user already has an active subscription for this tenant.
-                    // Counts as "started" even though we didn't create it — the user is
-                    // already subscribed.
-                    _logger.LogInformation(
-                        "Tenant {TenantId} already has an active subscription on plan {PlanId}; trial start counts as started.",
-                        tenantId, plan.Id);
-                    return (true, null);
-                }
-                // BL-8 (D-058): a failed assignment falls through to the NEXT
-                // candidate plan instead of abandoning the trial — one
-                // misconfigured recommended plan must not silently deny the
-                // trial to every new signup. The loop only gives up when every
-                // candidate has failed (the return after the loop); business
-                // creation still succeeds either way, by the best-effort design
-                // recorded above.
-                _logger.LogWarning(
-                    "Trial auto-start failed for tenant {TenantId} on plan {PlanId}: {Code} {Message}",
-                    tenantId, plan.Id, assigned.Failure?.Code, assigned.Failure?.Message);
-                continue;
-            }
-            return (false, null);
-        }
-        catch (Exception ex)
-        {
-            // Never let billing setup break business creation.
-            _logger.LogWarning(ex, "Trial auto-start failed for tenant {TenantId}.", tenantId);
-            return (false, null);
-        }
     }
 
     private static int MapStatusCode(TenantErrorKind kind) => kind switch

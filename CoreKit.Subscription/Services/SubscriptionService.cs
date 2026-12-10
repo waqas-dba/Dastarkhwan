@@ -374,11 +374,23 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private async Task<List<EntitlementInput>> ReadEntitlementsAsync(Guid planVersionId, Guid? subscriptionId = null,
         CancellationToken ct = default)
     {
+        // D-146C: every projected value is stamped with its source so
+        // readers can tell plan values from tenant overrides.
         var plan = await _db.PlanEntitlements.AsNoTracking().Where(x => x.PlanVersionId == planVersionId)
-            .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited)).ToListAsync(ct);
+            .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan,
+                x.Feature.Name)).ToListAsync(ct);
         if (subscriptionId is null) return plan;
         var overrides = await _db.Overrides.AsNoTracking().Where(x => x.SubscriptionId == subscriptionId)
-            .ToDictionaryAsync(x => x.FeatureKey, x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited), ct);
+            .ToDictionaryAsync(x => x.FeatureKey, x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Override), ct);
+        // Lane D: stamp override feature names too (plan rows carry theirs).
+        if (overrides.Count > 0)
+        {
+            var names = await _db.Features.AsNoTracking().Where(x => overrides.Keys.Contains(x.Key))
+                .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
+            foreach (var key in overrides.Keys.ToList())
+                if (names.TryGetValue(key, out var name))
+                    overrides[key] = overrides[key] with { FeatureName = name };
+        }
         for (var i = 0; i < plan.Count; i++)
             if (overrides.TryGetValue(plan[i].FeatureKey, out var value)) plan[i] = value;
         foreach (var value in overrides.Values)
@@ -388,11 +400,27 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
 
     private async Task<SubscriptionSummaryDto> ToSummaryAsync(TenantSubscription row, CancellationToken ct)
     {
-        return new SubscriptionSummaryDto(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
+        string? pendingPlanName = null;
+        if (row.PendingPlanVersionId is { } pendingId)
+            pendingPlanName = await _db.PlanVersions.AsNoTracking().Where(x => x.Id == pendingId)
+                .Select(x => x.Name).FirstOrDefaultAsync(ct);
+        return Summary(row, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct), pendingPlanName);
+    }
+
+    // D-146C: the one summary projection — pending plan-change markers ride
+    // along so tenant and platform readers see a recorded change without a
+    // second read. TenantName stays null here: names are Tenant's fact,
+    // composed by the Integration endpoint layer.
+    private static SubscriptionSummaryDto Summary(TenantSubscription row,
+        IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName)
+        => new(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
             row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
             row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
-            row.GraceExtensionDays, row.CancelAtUtc, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct));
-    }
+            row.GraceExtensionDays, row.CancelAtUtc, entitlements,
+            PendingPlanVersionId: row.PendingPlanVersionId, PendingPlanName: pendingPlanName,
+            PendingBillingCycle: row.PendingBillingCycle, PendingChangeAtUtc: row.PendingChangeAtUtc,
+            PendingChangeRequestedAtUtc: row.PendingChangeRequestedAtUtc,
+            PendingPlanChangeStatus: row.PendingPlanVersionId is null ? null : "Pending");
 
     private async Task<IReadOnlyList<SubscriptionSummaryDto>> ToSummariesAsync(
         IReadOnlyList<TenantSubscription> rows, CancellationToken ct)
@@ -401,11 +429,25 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         var versionIds = rows.Select(x => x.PlanVersionId).Distinct().ToArray();
         var subscriptionIds = rows.Select(x => x.Id).ToArray();
         var planValues = await _db.PlanEntitlements.AsNoTracking().Where(x => versionIds.Contains(x.PlanVersionId))
-            .Select(x => new { x.PlanVersionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited) })
+            .Select(x => new { x.PlanVersionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan, x.Feature.Name) })
             .ToListAsync(ct);
         var overrides = await _db.Overrides.AsNoTracking().Where(x => subscriptionIds.Contains(x.SubscriptionId))
-            .Select(x => new { x.SubscriptionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited) })
+            .Select(x => new { x.SubscriptionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Override) })
             .ToListAsync(ct);
+        var pendingIds = rows.Where(x => x.PendingPlanVersionId is not null)
+            .Select(x => x.PendingPlanVersionId!.Value).Distinct().ToArray();
+        var pendingNames = pendingIds.Length == 0
+            ? new Dictionary<Guid, string>()
+            : await _db.PlanVersions.AsNoTracking().Where(x => pendingIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        if (overrides.Count > 0)
+        {
+            var overrideNames = await _db.Features.AsNoTracking()
+                .Where(x => overrides.Select(o => o.Value.FeatureKey).Distinct().Contains(x.Key))
+                .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
+            overrides = overrides.Select(o => overrideNames.TryGetValue(o.Value.FeatureKey, out var n)
+                ? new { o.SubscriptionId, Value = o.Value with { FeatureName = n } } : o).ToList();
+        }
         var planByVersion = planValues.GroupBy(x => x.PlanVersionId).ToDictionary(x => x.Key, x => x.Select(y => y.Value).ToList());
         var overridesBySubscription = overrides.GroupBy(x => x.SubscriptionId)
             .ToDictionary(x => x.Key, x => x.ToDictionary(y => y.Value.FeatureKey, y => y.Value, StringComparer.Ordinal));
@@ -419,10 +461,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
                 foreach (var value in tenantOverrides.Values)
                     if (values.All(x => x.FeatureKey != value.FeatureKey)) values.Add(value);
             }
-            return new SubscriptionSummaryDto(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
-                row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
-                row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
-                row.GraceExtensionDays, row.CancelAtUtc, values);
+            return Summary(row, values,
+                row.PendingPlanVersionId is { } pid && pendingNames.TryGetValue(pid, out var name) ? name : null);
         }).ToArray();
     }
 

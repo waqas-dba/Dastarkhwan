@@ -33,6 +33,19 @@ public sealed partial class StoreService
         return (tenantId, null);
     }
 
+    /// <summary>Any-of preamble (D-146A): same discipline as
+    /// <see cref="BranchPreambleAsync{T}"/>, authorized by any one of the
+    /// named permissions (the table surface: tables.* or store.*).</summary>
+    private async Task<(Guid TenantId, StoreResult<T>? Failure)> BranchPreambleAnyAsync<T>(
+        bool fresh, CancellationToken ct, params string[] permissions)
+    {
+        if (await GuardTenantAnyAsync<T>(fresh, ct, permissions) is { } denied) return (Guid.Empty, denied);
+        if (CurrentTenantId is not { } tenantId)
+            return (Guid.Empty, Fail<T>("tenant.required", "A resolved tenant is required.", 400));
+        if (await GuardTenantActiveAsync<T>(tenantId, ct) is { } suspended) return (Guid.Empty, suspended);
+        return (tenantId, null);
+    }
+
     private async Task<(Domain.Store? Row, StoreResult<T>? Failure)> BranchStoreAsync<T>(
         Guid tenantId, bool forWrite, CancellationToken ct)
     {
@@ -254,7 +267,10 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
         if (preambleFailure is not null) return preambleFailure;
-        if (request?.Address is null) return Fail<StoreBranchDto>("store.validation", "Branch address details are required.");
+        // D-146A: a null (or all-empty) address is the explicit clear —
+        // full-replace PUT semantics, back to the bare-Draft no-address
+        // state. A partially-filled address still hits the STR-FR-010
+        // required set in the validator below.
         var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
@@ -267,7 +283,7 @@ public sealed partial class StoreService
         if (await FirstValidationErrorAsync(_updateBranchAddressValidator, request, ct) is { } addressError)
             return Fail<StoreBranchDto>("store.validation", addressError);
 
-        ApplyAddress(row, request.Address);
+        ApplyAddress(row, request?.Address ?? EmptyAddress);
         Touch(row);
         StageBranchAudit(store!, row, "branch.address_updated", null);
         if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
@@ -409,6 +425,16 @@ public sealed partial class StoreService
             if (!allowedFrom.Contains(row.Status))
                 return Fail<StoreBranchDto>("store.invalid_transition",
                     $"A {row.Status} branch cannot become {target}; the transition is not part of the branch lifecycle.", 409);
+            // Completeness-before-public gate (owner directive 2026-12-10):
+            // entering Active is opening to customers, so the branch must be
+            // complete first — address, map pin, contact, hours, a way to
+            // order, a defined delivery area when delivery is on, a way to
+            // pay (StoreService.Completeness). Guards reactivation too:
+            // configuration can be cleared while Suspended.
+            if (target == StoreBranchStatus.Active
+                && await BranchMissingAsync(store!, row, ct) is { Count: > 0 } missing)
+                return Fail<StoreBranchDto>("store.incomplete",
+                    IncompleteMessage("This branch", missing), 409);
             var fromStatus = row.Status;
             row.Status = target;
             Touch(row);
@@ -522,6 +548,9 @@ public sealed partial class StoreService
     // Internal since FluentValidation Stage 4: StoreBranchAddressDtoValidator delegates to it verbatim.
     internal static string? ValidateAddress(StoreBranchAddressDto address)
     {
+        // D-146A: the all-empty shape is the clear, not an asserted address —
+        // the required set below applies only once something is asserted.
+        if (IsEmptyAddress(address)) return null;
         var country = (CleanText(address.Country) ?? "PK").ToUpperInvariant();
         if (country.Length != 2 || country.Any(c => c is < 'A' or > 'Z'))
             return "The address country must be a two-letter country code.";
@@ -539,6 +568,20 @@ public sealed partial class StoreService
         if (CleanText(address.PostalCode) is { Length: > 16 }) return "The address postal code must be at most 16 characters.";
         return null;
     }
+
+    /// <summary>The cleared address (D-146A): every field empty; ApplyAddress
+    /// nulls them all and the country falls back to the PK default, exactly
+    /// the state of a branch created without an address.</summary>
+    private static readonly StoreBranchAddressDto EmptyAddress =
+        new(null, null, null, null, null, null, null, null, null);
+
+    /// <summary>True when the address asserts nothing (D-146A clear shape):
+    /// every field empty. Country alone does not assert an address.</summary>
+    internal static bool IsEmptyAddress(StoreBranchAddressDto address)
+        => CleanText(address.Province) is null && CleanText(address.District) is null
+           && CleanText(address.City) is null && CleanText(address.Locality) is null
+           && CleanText(address.Street) is null && CleanText(address.Building) is null
+           && CleanText(address.Landmark) is null && CleanText(address.PostalCode) is null;
 
     private static void ApplyAddress(StoreBranch row, StoreBranchAddressDto address)
     {

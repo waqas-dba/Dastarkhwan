@@ -28,6 +28,23 @@ public static class AccessEndpointFilterExtensions
             return filter.InvokeAsync(context, next);
         });
 
+    /// <summary>
+    /// Any-of variant of <see cref="RequireAccess{TBuilder}"/> (D-146A): the
+    /// caller must hold at least ONE of the named permissions in the request
+    /// scope. Used where a narrow permission and its broader parent both
+    /// authorize the same surface (tables.view or store.view). Same
+    /// fail-closed order and fresh-authority discipline per permission.
+    /// </summary>
+    public static TBuilder RequireAccessAny<TBuilder>(this TBuilder builder, params string[] permissions)
+        where TBuilder : IEndpointConventionBuilder
+        => builder.AddEndpointFilterFactory((factoryContext, next) => context =>
+        {
+            var filter = ActivatorUtilities.CreateInstance<RequireAccessFilter>(
+                context.HttpContext.RequestServices, permissions);
+
+            return filter.InvokeAsync(context, next);
+        });
+
     /// <summary>Authorizes against the fixed platform scope, even when the caller owns a tenant.</summary>
     public static TBuilder RequirePlatformScopePermission<TBuilder>(this TBuilder builder, string permission)
         where TBuilder : IEndpointConventionBuilder
@@ -108,7 +125,7 @@ internal sealed class RequirePlatformScopePermissionFilter : IEndpointFilter
 /// </summary>
 public sealed class RequireAccessFilter : IEndpointFilter
 {
-    private readonly string _permission;
+    private readonly string[] _permissions;
     private readonly IAccessScopeContext _scopeContext;
     private readonly IAccessCurrentUser _currentUser;
     private readonly IAccessService _access;
@@ -120,8 +137,18 @@ public sealed class RequireAccessFilter : IEndpointFilter
         IAccessCurrentUser currentUser,
         IAccessService access,
         IAuthorityPolicy authority)
+        : this(new[] { permission }, scopeContext, currentUser, access, authority)
     {
-        _permission = permission;
+    }
+
+    public RequireAccessFilter(
+        string[] permissions,
+        IAccessScopeContext scopeContext,
+        IAccessCurrentUser currentUser,
+        IAccessService access,
+        IAuthorityPolicy authority)
+    {
+        _permissions = permissions;
         _scopeContext = scopeContext;
         _currentUser = currentUser;
         _access = access;
@@ -143,16 +170,20 @@ public sealed class RequireAccessFilter : IEndpointFilter
         // Write permissions (role/assignment/platform membership management) use fresh access
         // that bypasses the cache, so a permission just revoked is not still honored through a
         // remembered copy. Read permissions use the cached path for performance.
-        bool allowed;
-        if (_authority.RequiresFreshAuthority(_permission))
+        var allowed = false;
+        foreach (var permission in _permissions)
         {
-            var freshAccess = await _access.GetFreshAccessAsync(
-                userId, _scopeContext.Current!.Value, context.HttpContext.RequestAborted);
-            allowed = freshAccess.Has(_permission);
-        }
-        else
-        {
-            allowed = await _access.HasPermissionAsync(_permission, context.HttpContext.RequestAborted);
+            if (_authority.RequiresFreshAuthority(permission))
+            {
+                var freshAccess = await _access.GetFreshAccessAsync(
+                    userId, _scopeContext.Current!.Value, context.HttpContext.RequestAborted);
+                allowed = freshAccess.Has(permission);
+            }
+            else
+            {
+                allowed = await _access.HasPermissionAsync(permission, context.HttpContext.RequestAborted);
+            }
+            if (allowed) break;
         }
 
         if (!allowed)

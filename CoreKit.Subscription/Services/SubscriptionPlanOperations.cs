@@ -190,9 +190,23 @@ public sealed partial class SubscriptionService
         var total = await query.CountAsync(ct);
         var rows = await query.OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).Skip((page - 1) * pageSize).Take(pageSize)
             .Include(x => x.Versions).ThenInclude(x => x.Entitlements).ToListAsync(ct);
+        // D-146C: the PUBLIC projection carries only features the platform
+        // marked PubliclyDisplayed — internal feature keys must not leak
+        // onto the anonymous pricing surface. One catalogue read for the
+        // page; an entitlement whose feature row is missing is excluded
+        // (fail closed). Platform listings keep every entitlement.
+        HashSet<string>? publicKeys = null;
+        // Lane D: one catalogue read also stamps each entitlement's
+        // feature display name (FeatureName) for pricing/platform words.
+        var catalogue = await _db.Features.AsNoTracking()
+            .Select(x => new { x.Key, x.Name, x.PubliclyDisplayed }).ToListAsync(ct);
+        var featureNames = catalogue.ToDictionary(x => x.Key, x => x.Name, StringComparer.Ordinal);
+        if (!includePrivate)
+            publicKeys = catalogue.Where(x => x.PubliclyDisplayed)
+                .Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
         // Map synchronously from the included collections: firing per-plan queries via Task.WhenAll
         // on one scoped DbContext is both an N+1 and an EF Core concurrency violation (PERF-01).
-        return Page(rows.Select(x => ToPlanDto(x, includePrivate ? null : UtcNow, includePrivate)).ToList(), page, pageSize, total);
+        return Page(rows.Select(x => ToPlanDto(x, includePrivate ? null : UtcNow, includePrivate, publicKeys, featureNames)).ToList(), page, pageSize, total);
     }
 
     public async Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default)
@@ -213,8 +227,9 @@ public sealed partial class SubscriptionService
     public async Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default)
     {
         var versions = await _db.PlanVersions.AsNoTracking().Where(x => x.PlanId == planId)
-            .OrderByDescending(x => x.VersionNumber).Include(x => x.Entitlements).ToListAsync(ct);
-        return versions.Select(ToPlanVersionDto).ToArray();
+            .OrderByDescending(x => x.VersionNumber).Include(x => x.Entitlements)
+            .ThenInclude(x => x.Feature).ToListAsync(ct);
+        return versions.Select<SubscriptionPlanVersion, PlanVersionDto>(v => ToPlanVersionDto(v)).ToArray();
     }
 
     // The contract surface of the ONE effective-version resolution (D-058):
@@ -335,7 +350,8 @@ public sealed partial class SubscriptionService
     // GetCurrentPlanVersionAsync: a scheduled future version must not be advertised as current
     // with a price the buy flow would reject. Admin listings and detail/publish responses
     // (effectiveAsOf null) keep showing the newest published version, including a scheduled one.
-    private static PlanDto ToPlanDto(SubscriptionPlan plan, DateTime? effectiveAsOf, bool includeDraft = false)
+    private static PlanDto ToPlanDto(SubscriptionPlan plan, DateTime? effectiveAsOf, bool includeDraft = false,
+        HashSet<string>? publiclyDisplayedKeys = null, IReadOnlyDictionary<string, string>? featureNames = null)
     {
         var version = plan.Versions.Where(x => x.Status == PlanStatus.Published
                 && (effectiveAsOf == null || x.EffectiveAtUtc <= effectiveAsOf))
@@ -343,12 +359,16 @@ public sealed partial class SubscriptionService
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         IReadOnlyList<EntitlementInput> entitlements = version is null
             ? Array.Empty<EntitlementInput>()
-            : version.Entitlements.OrderBy(x => x.FeatureKey)
-                .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited)).ToArray();
+            : version.Entitlements
+                .Where(x => publiclyDisplayedKeys is null || publiclyDisplayedKeys.Contains(x.FeatureKey))
+                .OrderBy(x => x.FeatureKey)
+                .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan,
+                    featureNames is not null && featureNames.TryGetValue(x.FeatureKey, out var n) ? n : x.Feature?.Name)).ToArray();
         return new PlanDto(plan.Id, plan.Code, plan.Name, plan.Description, plan.Category, plan.Visibility,
             plan.Status, plan.DisplayOrder, plan.Recommended, version?.Id, version?.VersionNumber,
             version?.MonthlyPrice, version?.AnnualPrice, version?.Currency, version?.TrialDays, version?.GracePeriodDays,
-            entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft) : null);
+            entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft, featureNames) : null,
+            version?.EffectiveAtUtc);
     }
 
     private async Task<PlanDto> ToPlanDtoAsync(SubscriptionPlan plan, CancellationToken ct, bool includeDraft = false)
@@ -358,17 +378,23 @@ public sealed partial class SubscriptionService
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         IReadOnlyList<EntitlementInput> entitlements = version is null
             ? Array.Empty<EntitlementInput>() : await ReadEntitlementsAsync(version.Id, ct: ct);
+        var draftNames = draft is null ? null : await _db.Features.AsNoTracking()
+            .Where(x => draft.Entitlements.Select(e => e.FeatureKey).Contains(x.Key))
+            .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
         return new PlanDto(plan.Id, plan.Code, plan.Name, plan.Description, plan.Category, plan.Visibility,
             plan.Status, plan.DisplayOrder, plan.Recommended, version?.Id, version?.VersionNumber,
             version?.MonthlyPrice, version?.AnnualPrice, version?.Currency, version?.TrialDays, version?.GracePeriodDays,
-            entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft) : null);
+            entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft, draftNames) : null,
+            version?.EffectiveAtUtc);
     }
 
-    private static PlanVersionDto ToPlanVersionDto(SubscriptionPlanVersion version)
+    private static PlanVersionDto ToPlanVersionDto(SubscriptionPlanVersion version,
+        IReadOnlyDictionary<string, string>? featureNames = null)
         => new(version.Id, version.VersionNumber, version.Name, version.Status, version.MonthlyPrice,
             version.AnnualPrice, version.Currency, version.TrialDays, version.GracePeriodDays,
             version.EffectiveAtUtc, version.Entitlements.OrderBy(x => x.FeatureKey)
-                .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited)).ToArray());
+                .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan,
+                    featureNames is not null && featureNames.TryGetValue(x.FeatureKey, out var n) ? n : x.Feature?.Name)).ToArray());
 
     private static FeatureDto ToFeatureDto(SubscriptionFeature feature)
         => new(feature.Key, feature.Name, feature.Description, feature.Type, feature.Unit, feature.PubliclyDisplayed, feature.UnlimitedAllowed, feature.Active);

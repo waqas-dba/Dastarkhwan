@@ -35,6 +35,11 @@ public interface IFileStorage
 
     /// <summary>Opens stored content for the key, or null when it does not exist.</summary>
     Task<(byte[] Content, string ContentType)?> ReadAsync(string key, CancellationToken ct = default);
+
+    /// <summary>Deletes the stored content for the key (D-146B). Idempotent:
+    /// deleting a key that does not exist is a no-op success, so cleanup
+    /// retries never fail on an already-removed file.</summary>
+    Task DeleteAsync(string key, CancellationToken ct = default);
 }
 
 /// <summary>Local-disk <see cref="IFileStorage"/>: one directory per tenant scope under the configured root.</summary>
@@ -68,6 +73,13 @@ public sealed class LocalFileStorage : IFileStorage
         // change what it is served as.
         var kind = MediaFileValidator.Detect(content);
         return kind is { } k ? (content, MediaFileValidator.ContentTypeOf(k)) : null;
+    }
+
+    public Task DeleteAsync(string key, CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key);
+        if (File.Exists(full)) File.Delete(full);
+        return Task.CompletedTask;
     }
 
     /// <summary>

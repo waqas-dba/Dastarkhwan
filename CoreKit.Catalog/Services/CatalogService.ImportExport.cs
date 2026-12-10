@@ -661,7 +661,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     public async Task<CatalogResult<bool>> DiscardImportAsync(Guid sessionId, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<bool>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct, requireMenuEntitlement: false);
         if (failure is not null) return failure;
         var session = await SessionRowAsync(scope!, sessionId, ct);
         if (session is null)
@@ -690,7 +690,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         Guid? menuId, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogFileDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct, requireMenuEntitlement: false);
         if (failure is not null) return failure;
         var data = await BuildExportAsync(scope!, menuId, branchId: null, ct);
         if (!data.IsSuccess)
@@ -710,10 +710,14 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
     }
 
     /// <summary>The shared export projection: one row per placement (section,
-    /// product, Urdu name, description, resolved price, currency) plus one
-    /// column per distinct variant name carrying that variant's absolute price
-    /// — the shape the importer reads back (extra price columns stage as variant
-    /// candidates), so an export → import round trip preserves the catalog.</summary>
+    /// product, Urdu name, description, resolved price, currency, modifiers)
+    /// plus one column per distinct variant name carrying that variant's
+    /// absolute price — the shape the importer reads back (extra price columns
+    /// stage as variant candidates; the Modifiers column carries the active
+    /// modifier-group spec as JSON, D-146B), so an export → import round trip
+    /// preserves the catalog including extras. Older importers ignore the
+    /// Modifiers column (its JSON cell is not a price, so it never stages as
+    /// a variant candidate); older exports without it import as before.</summary>
     private async Task<CatalogResult<(string MenuName, IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<object?>> Rows)>>
         BuildExportAsync(Scope scope, Guid? menuId, Guid? branchId, CancellationToken ct)
     {
@@ -733,13 +737,32 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
             .Where(x => productIds.Contains(x.ProductId) && x.IsActive)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ToListAsync(ct);
         var variantNames = variants.Select(v => v.Name).Distinct(StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        // D-146B: active modifier groups (+ their active modifiers) per
+        // product, in the import spec's own shape — the exact DTO the
+        // staged-row JSON column already carries, so export and import can
+        // never drift on the format.
+        var modifierGroups = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => productIds.Contains(x.ProductId) && x.IsActive)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
+            .Include(x => x.Modifiers).ToListAsync(ct);
+        var modifierSpecByProduct = modifierGroups
+            .GroupBy(g => g.ProductId)
+            .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogImportModifierGroupSpecDto>)g
+                .Select(group => new CatalogImportModifierGroupSpecDto(
+                    group.Name, group.NameUrdu, group.IsRequired,
+                    group.MinSelections, group.MaxSelections, group.DisplayOrder,
+                    group.Modifiers.Where(m => m.IsActive)
+                        .OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id)
+                        .Select(m => new CatalogImportModifierSpecDto(
+                            m.Name, m.NameUrdu, m.PriceDelta, m.DisplayOrder)).ToArray()))
+                .Where(spec => spec.Modifiers.Count > 0).ToArray());
         var overrides = branchId is { } bid
             ? await _db.BranchItemOverrides.AsNoTracking()
                 .Where(x => x.BranchId == bid).ToDictionaryAsync(x => x.MenuItemId, ct)
             : new Dictionary<Guid, CatalogBranchItemOverride>();
         var sectionNames = detail.Sections.ToDictionary(s => s.Id, s => s.Name);
 
-        var columns = new List<string> { "Section", "Product", "Urdu Name", "Description", "Price", "Currency" };
+        var columns = new List<string> { "Section", "Product", "Urdu Name", "Description", "Price", "Currency", "Modifiers" };
         columns.AddRange(variantNames);
         var rows = new List<IReadOnlyList<object?>>();
         foreach (var item in detail.Items.OrderBy(i => i.DisplayOrder))
@@ -752,7 +775,9 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
             {
                 item.SectionId is { } sid ? sectionNames.GetValueOrDefault(sid) : null,
                 item.ProductName, item.ProductNameUrdu,
-                item.Description, resolved, item.Currency
+                item.Description, resolved, item.Currency,
+                modifierSpecByProduct.TryGetValue(item.ProductId, out var spec) && spec.Count > 0
+                    ? JsonSerializer.Serialize(spec) : null
             };
 var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.Key, g => g.ToList());
             foreach (var variantName in variantNames)
@@ -1033,6 +1058,9 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
         int descIdx = headers.IndexOf("description");
         int priceIdx = headers.IndexOf("price");
         int sectionIdx = headers.IndexOf("section");
+        // D-146B: the exporter's Modifiers column (JSON group spec). Absent
+        // in older/hand-made files — those import exactly as before.
+        int modifiersIdx = headers.IndexOf("modifiers");
 
         if (nameIdx < 0)
             return new ParsedWorkbook(null, "catalog.import_unreadable");
@@ -1063,7 +1091,8 @@ var variantDenyList = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 var candidates = new List<CatalogImportVariantCandidateDto>();
 for (int i = 0; i < cells.Count; i++)
 {
-    if (i == nameIdx || i == urduIdx || i == descIdx || i == priceIdx || i == sectionIdx)
+    if (i == nameIdx || i == urduIdx || i == descIdx || i == priceIdx || i == sectionIdx
+        || i == modifiersIdx)
         continue;
     var header = rawHeaders.ElementAtOrDefault(i)?.Trim() ?? string.Empty;
     if (variantDenyList.Contains(header)) continue;
@@ -1075,13 +1104,36 @@ for (int i = 0; i < cells.Count; i++)
     }
 }
 
-            var error = ValidateImportRow(sectionName, productName, nameUrdu, description, price, candidates);
+            // D-146B: read the Modifiers JSON spec back. A cell that cannot
+            // be read is a staged row ERROR the merchant sees in review —
+            // never a silent drop of the product's extras.
+            IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups = null;
+            string? modifiersError = null;
+            var modifiersCell = modifiersIdx >= 0 ? cells.ElementAtOrDefault(modifiersIdx)?.Trim() : null;
+            if (!string.IsNullOrWhiteSpace(modifiersCell))
+            {
+                try
+                {
+                    modifierGroups = JsonSerializer.Deserialize<List<CatalogImportModifierGroupSpecDto>>(
+                        DenormalizeSpreadsheetFormula(modifiersCell));
+                    if (modifierGroups is null) modifiersError = "The modifiers column could not be read.";
+                }
+                catch (JsonException)
+                {
+                    modifiersError = "The modifiers column could not be read.";
+                }
+            }
+
+            var error = ValidateImportRow(sectionName, productName, nameUrdu, description, price, candidates,
+                modifierGroups: modifierGroups);
             if (error is null && price is null && !string.IsNullOrWhiteSpace(priceCell))
                 error = "The price could not be read.";
+            error ??= modifiersError;
 
             rows.Add(new ParsedImportRow(
                 "Sheet1", r + 1, sectionName, productName,
-                nameUrdu, description, price, false, candidates, error));
+                nameUrdu, description, price, false, candidates, error,
+                ModifierGroups: modifierGroups));
             if (rows.Count > MaxStagedRows)
                 return new ParsedWorkbook(null, "catalog.import_too_large");
         }

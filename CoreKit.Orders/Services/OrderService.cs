@@ -68,6 +68,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IValidator<SaveCustomerAddressRequest> _saveAddressValidator;
     private readonly IValidator<PublicOrderCancelRequest> _publicCancelValidator;
     private readonly IValidator<EraseTenantCustomerDataRequest> _eraseDataValidator;
+    private readonly OrdersOptions _options;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -103,7 +104,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         IValidator<UpdateCustomerRequest>? updateCustomerValidator = null,
         IValidator<SaveCustomerAddressRequest>? saveAddressValidator = null,
         IValidator<PublicOrderCancelRequest>? publicCancelValidator = null,
-        IValidator<EraseTenantCustomerDataRequest>? eraseDataValidator = null)
+        IValidator<EraseTenantCustomerDataRequest>? eraseDataValidator = null,
+        OrdersOptions? options = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -135,6 +137,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _saveAddressValidator = saveAddressValidator ?? new SaveCustomerAddressRequestValidator();
         _publicCancelValidator = publicCancelValidator ?? new PublicOrderCancelRequestValidator();
         _eraseDataValidator = eraseDataValidator ?? new EraseTenantCustomerDataRequestValidator();
+        _options = options ?? new OrdersOptions();
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;

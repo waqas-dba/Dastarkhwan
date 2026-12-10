@@ -82,8 +82,15 @@ public sealed class StorePublicArchitectureTests
             "Address", "Availability", "Channels", "Code",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
             "DeliveryFeeAmount", "DeliveryRadiusKm", "IsMain",
-            "Latitude", "Longitude", "Name", "Phone", "WhatsAppNumber"
+            "Latitude", "Longitude", "Name",
+            // D-146B: accepted payment methods (booleans only) join the allow-list.
+            "PaymentMethods", "Phone", "WhatsAppNumber"
         }, PropertyNames(typeof(StorePublicBranchDto)));
+
+        Assert.Equal(new[]
+        {
+            "CashAtCounter", "CashOnDelivery", "ManualTransfer"
+        }, PropertyNames(typeof(StorePublicPaymentMethodsDto)));
 
         Assert.Equal(new[]
         {
@@ -197,7 +204,9 @@ public sealed class StorePublicArchitectureTests
             // availability + interval
             "isOpen", "todayIntervals", "nextOpeningUtc", "nextClosingUtc", "opensAt", "closesAt",
             // channels
-            "dineIn", "takeaway", "whatsAppOrdering", "delivery"
+            "dineIn", "takeaway", "whatsAppOrdering", "delivery",
+            // D-146B payment methods
+            "paymentMethods", "cashAtCounter", "cashOnDelivery", "manualTransfer"
         };
         var unexpected = keys.Where(k => !allowed.Contains(k)).ToArray();
         Assert.True(unexpected.Length == 0,

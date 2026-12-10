@@ -65,13 +65,13 @@ public sealed class StorePublicPricingTests : IDisposable
         var store = await Service().CreateStoreAsync(new CreateStoreRequest("Karachi Kitchen", slug));
         Assert.True(store.IsSuccess, store.Failure?.Message);
         var profile = await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
-            "Karachi Kitchen", null, null, null, null, null, null, "PKR", "en-PK",
+            "Karachi Kitchen", null, null, "+92 300 1234567", null, null, null, "PKR", "en-PK",
             IsPublic: true, StoreBusinessType.Restaurant));
         Assert.True(profile.IsSuccess, profile.Failure?.Message);
         Assert.True((await Service().ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
         var branch = await Service().CreateBranchAsync(new CreateBranchRequest("Main Branch"));
         Assert.True(branch.IsSuccess, branch.Failure?.Message);
-        Assert.True((await Service().ActivateBranchAsync(branch.Value!.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenBranchAsync(Service(), _entitlements, branch.Value!.Id);
         return (tenantId, slug, branch.Value!);
     }
 

@@ -222,8 +222,14 @@ public static class ServiceComposition
     {
         services.AddAccessPermissions(p =>
         {
-            p.Add("sales.create", "Ring up a sale", AccessPermissionScope.TenantOnly);
-            p.Add("sales.refund", "Refund a sale", AccessPermissionScope.TenantOnly);
+            // D-146A: sales.create/sales.refund are legacy pre-Orders names.
+            // No product endpoint enforces them (only the Development demo
+            // routes do); the enforced permissions are orders.create (ring
+            // up a sale) and payments.confirm (record payment / refund).
+            // They stay in the catalogue so existing custom roles that hold
+            // them keep resolving, but no stock template grants them.
+            p.Add("sales.create", "Ring up a sale (legacy - use orders.create)", AccessPermissionScope.TenantOnly);
+            p.Add("sales.refund", "Refund a sale (legacy - use payments.confirm)", AccessPermissionScope.TenantOnly);
             p.Add("products.view", "See products", AccessPermissionScope.Both, platformAdministratorGrant: true);
             p.Add("products.manage", "Create and edit products", AccessPermissionScope.TenantOnly);
             // Operational permissions for the future Orders/Kitchen/Billing modules. They are registered
@@ -246,7 +252,7 @@ public static class ServiceComposition
             p.Add("payments.confirm", "Confirm a payment was received", AccessPermissionScope.TenantOnly);
             p.AddRoleTemplate(
                 "Manager", "Runs the shop day to day",
-                "sales.create", "sales.refund", "products.view", "products.manage",
+                "products.view", "products.manage",
                 // D-123 (B-02): the Manager is the day-to-day operator (PRD §5) —
                 // without orders.create/orders.update/payments.confirm a
                 // Manager-only user could not create or move an order, assign
@@ -278,7 +284,15 @@ public static class ServiceComposition
             p.AddRoleTemplate("Cashier", "Rings up sales",
                 // D-123 (B-02): orders.view joins the set — a cashier must be
                 // able to open an order to take its payment.
-                "sales.create", "products.view", "billing.view", "payments.confirm", "orders.view");
+                // D-146A: the cashier job is ring up a counter sale, take
+                // payment, refund. The enforced permissions for that are
+                // orders.create (POST /orders), payments.confirm (record
+                // payment AND refund) and orders.view; the new-order page
+                // also reads branches (store.view) and the menu
+                // (catalog.view). sales.create enforced nothing, so a
+                // cashier could never save the order the UI offered.
+                "orders.create", "orders.view", "store.view", "catalog.view",
+                "products.view", "billing.view", "payments.confirm");
             p.AddRoleTemplate(
                 "Waiter", "Serves tables and takes orders",
                 // D-123 (B-02): payments.confirm joins the set — PRD §5/§8's
@@ -294,7 +308,12 @@ public static class ServiceComposition
                 "payments.confirm");
             p.AddRoleTemplate(
                 "Kitchen", "Works the kitchen queue",
-                "kitchen.view", "kitchen.update", "orders.view", "products.view");
+                // D-146A: store.view joins — the kitchen queue is per-branch
+                // and the only branch list is GET /store/branches under
+                // store.view, so a kitchen-only login got a permanently
+                // empty queue screen.
+                "kitchen.view", "kitchen.update", "orders.view", "products.view",
+                "store.view");
             // The ONE canonical "Owner" template (D-045): the full owner set — business
             // permissions, Access role/assignment management, tenant management and the
             // subscription permissions — is defined here and nowhere else. Integration
@@ -304,7 +323,7 @@ public static class ServiceComposition
             // adding permissions affects future provisionings only (D-023).
             p.AddRoleTemplate(
                 "Owner", "Tenant owner with full tenant management and business access",
-                "sales.create", "sales.refund", "products.view", "products.manage",
+                "products.view", "products.manage",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage,
                 AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage,
                 AccessPermissionNames.AuditRead,

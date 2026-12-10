@@ -92,6 +92,21 @@ public sealed class TenantMemberDto
 
     public Guid UserId { get; set; }
 
+    /// <summary>The member's display name from Identity (D-146A), enriched at
+    /// the composition layer — Tenant never reads Identity's tables. Null
+    /// when the user set no name (or on service-layer results that bypass
+    /// the HTTP composition); clients fall back to a person label.</summary>
+    public string? DisplayName { get; set; }
+
+    /// <summary>The member's account email (D-146A), same enrichment as
+    /// <see cref="DisplayName"/>. Already exposed to the member themselves
+    /// and to platform user administration; team members need it to tell
+    /// people apart.</summary>
+    public string? Email { get; set; }
+
+    /// <summary>The member's mobile in E.164 (D-146A), same enrichment.</summary>
+    public string? Mobile { get; set; }
+
     public bool IsOwner { get; set; }
 
     public bool IsDefault { get; set; }

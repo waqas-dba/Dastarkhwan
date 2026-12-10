@@ -59,6 +59,14 @@ public static class IdentityEndpointExtensions
                 (await s.GetCurrentUserAsync(ct)).ToHttpResult())
             .RequireAuthorization();
 
+        // Self-service profile edit (D-146A): display name only — email is
+        // immutable and the mobile is an unverified login identifier, so
+        // neither changes here (see UpdateProfileRequest).
+        auth.MapPut("/me/profile", async (UpdateProfileRequest r, IAuthService s, CancellationToken ct) =>
+                (await s.UpdateProfileAsync(r, ct)).ToHttpResult())
+            .RequireAuthorization()
+            .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
+
         var limited = auth.MapGroup("").RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
 
         // Login ALSO sets the dk_refresh cookie when the cookie session is

@@ -13,6 +13,7 @@ public static class IdentityMapper
         DisplayName = user.DisplayName,
         IsActive = user.IsActive,
         EmailConfirmed = user.EmailConfirmed,
+        MfaEnrolled = user.PlatformTotpEnabled,
         CreatedAt = user.CreatedAt,
         UpdatedAt = user.UpdatedAt
     };

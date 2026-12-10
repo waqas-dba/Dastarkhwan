@@ -74,6 +74,33 @@ public sealed class SharePreviewTests
     }
 
     [Fact]
+    public async Task Branch_api_path_navigation_redirects_to_the_spa_branch_route_but_api_keeps_json()
+    {
+        // D-146B: printed branch QRs (and shared links) land on
+        // /s/{slug}/branches/{code} — the JSON API path. A navigation must
+        // reach the storefront branch page; an API client keeps its JSON.
+        using var noRedirect = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            BaseAddress = _fx.Host.Client.BaseAddress
+        };
+        using var nav = new HttpRequestMessage(HttpMethod.Get,
+            $"/s/{WebHttpSeed.PublicSlug}/branches/main");
+        nav.Headers.Accept.ParseAdd("text/html,application/xhtml+xml");
+        using var navResponse = await noRedirect.SendAsync(nav);
+        Assert.Equal(HttpStatusCode.Found, navResponse.StatusCode);
+        Assert.Equal($"/s/{WebHttpSeed.PublicSlug}/b/main",
+            navResponse.Headers.Location?.OriginalString);
+
+        var (apiStatus, apiType, apiBody) = await GetAsync(
+            $"/s/{WebHttpSeed.PublicSlug}/branches/main", xhr: true);
+        Assert.Equal(HttpStatusCode.OK, apiStatus);
+        Assert.Equal("application/json", apiType);
+        // D-146B: the public branch profile projects accepted payment methods.
+        Assert.Contains("\"paymentMethods\"", apiBody);
+        Assert.Contains("\"cashAtCounter\"", apiBody);
+    }
+
+    [Fact]
     public async Task Unknown_and_draft_stores_get_indistinguishable_brand_preview()
     {
         foreach (var slug in new[] { WebHttpSeed.UnknownSlug, WebHttpSeed.DraftSlug })

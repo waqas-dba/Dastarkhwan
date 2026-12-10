@@ -104,6 +104,61 @@ public sealed class RoleTemplateCompositionTests
             ("record its payment", "payments.confirm"));
     }
 
+    // D-146A (audit B1/B2): the Kitchen queue is per-branch and branches list
+    // under store.view; the Cashier job (ring up, take payment, refund) is
+    // enforced as orders.create + payments.confirm, with store.view /
+    // catalog.view for the new-order page's branch/menu reads. The legacy
+    // sales.* names enforce no product endpoint and no stock template
+    // grants them any more.
+    [Fact]
+    public void Kitchen_can_list_branches_for_its_queue()
+    {
+        var kitchen = Template("Kitchen");
+
+        AssertCanPerform(kitchen,
+            ("see the kitchen queue", "kitchen.view"),
+            ("move kitchen items", "kitchen.update"),
+            ("list branches for the queue", "store.view"));
+    }
+
+    [Fact]
+    public void Cashier_can_ring_up_a_counter_sale_and_refund_it()
+    {
+        var cashier = Template("Cashier");
+
+        AssertCanPerform(cashier,
+            ("create the counter order", "orders.create"),
+            ("list branches on the new-order page", "store.view"),
+            ("read the menu on the new-order page", "catalog.view"),
+            ("take payment / refund", "payments.confirm"));
+    }
+
+    [Fact]
+    public void No_stock_template_grants_the_legacy_sales_permissions()
+    {
+        var catalog = _fx.Host.Services.GetRequiredService<AccessCatalog>();
+        foreach (var template in catalog.RoleTemplates)
+        {
+            Assert.False(template.Permissions.Contains("sales.create"),
+                $"{template.Name} still grants legacy sales.create.");
+            Assert.False(template.Permissions.Contains("sales.refund"),
+                $"{template.Name} still grants legacy sales.refund.");
+        }
+    }
+
+    [Fact]
+    public void Tables_permissions_cover_the_table_surface_for_stock_roles()
+    {
+        // D-146A: table reads accept tables.view|store.view, writes
+        // tables.manage|store.manage. Waiter reads, Manager sets up,
+        // Owner does both — without store.manage for the Manager.
+        AssertCanPerform(Template("Waiter"), ("see tables", "tables.view"));
+        AssertCanPerform(Template("Manager"),
+            ("see tables", "tables.view"), ("set up tables", "tables.manage"));
+        AssertCanPerform(Template("Owner"),
+            ("see tables", "tables.view"), ("set up tables", "tables.manage"));
+    }
+
     [Fact]
     public void Owner_is_a_superset_of_every_stock_template_so_the_owner_can_assign_any_job()
     {

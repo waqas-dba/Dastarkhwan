@@ -5,7 +5,7 @@ namespace CoreKit.Identity.Contracts;
 /// mobile number stored normalized to E.164 (D-044). PhoneNumber is null for
 /// legacy accounts created before a phone was collected.
 /// </summary>
-public sealed record UserContact(string? Email, string? PhoneNumber);
+public sealed record UserContact(string? Email, string? PhoneNumber, string? DisplayName = null);
 
 /// <summary>
 /// Public read-only contract for resolving a user's contact channels. Other
@@ -16,4 +16,21 @@ public sealed record UserContact(string? Email, string? PhoneNumber);
 public interface IUserContactReader
 {
     Task<UserContact?> GetContactAsync(Guid userId, CancellationToken ct = default);
+
+    /// <summary>Batch form for list surfaces (D-146A, tenant member names):
+    /// one lookup for the whole page instead of N+1. Ids with no user are
+    /// simply absent from the result. The default implementation loops the
+    /// single lookup so existing implementers keep working; the Identity
+    /// implementation overrides it with one query.</summary>
+    async Task<IReadOnlyDictionary<Guid, UserContact>> GetContactsAsync(
+        IReadOnlyCollection<Guid> userIds, CancellationToken ct = default)
+    {
+        var result = new Dictionary<Guid, UserContact>();
+        foreach (var userId in userIds.Distinct())
+        {
+            if (await GetContactAsync(userId, ct) is { } contact)
+                result[userId] = contact;
+        }
+        return result;
+    }
 }

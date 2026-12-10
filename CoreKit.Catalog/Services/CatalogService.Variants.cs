@@ -120,6 +120,8 @@ public sealed partial class CatalogService
         var row = await VariantRowAsync(productId, variantId, ct);
         if (row is null)
             return Fail<CatalogProductVariantDto>("catalog.not_found", "Variant was not found.", 404);
+        if (CheckStamp<CatalogProductVariantDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
 
         var name = CleanText(request.Name)!;
         if (!string.Equals(row.Name, name, StringComparison.Ordinal)
@@ -245,6 +247,8 @@ public sealed partial class CatalogService
         var row = await GroupRowAsync(productId, groupId, ct);
         if (row is null)
             return Fail<CatalogModifierGroupDto>("catalog.not_found", "Modifier group was not found.", 404);
+        if (CheckStamp<CatalogModifierGroupDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
 
         var name = CleanText(request.Name)!;
         if (!string.Equals(row.Name, name, StringComparison.Ordinal)
@@ -375,6 +379,8 @@ public sealed partial class CatalogService
         var row = await ModifierRowAsync(groupId, modifierId, ct);
         if (row is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Modifier was not found.", 404);
+        if (CheckStamp<CatalogModifierDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
 
         var name = CleanText(request.Name)!;
         if (!string.Equals(row.Name, name, StringComparison.Ordinal)
@@ -533,16 +539,16 @@ public sealed partial class CatalogService
 
     private static CatalogProductVariantDto ToVariantDto(CatalogProductVariant row) => new(
         row.Id, row.ProductId, row.Name, row.NameUrdu, row.Price, row.DisplayOrder,
-        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
     private static CatalogModifierDto ToModifierDto(CatalogModifier row) => new(
         row.Id, row.GroupId, row.Name, row.NameUrdu, row.PriceDelta, row.DisplayOrder,
-        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
     private static CatalogModifierGroupDto ToGroupDto(CatalogModifierGroup row) => new(
         row.Id, row.ProductId, row.Name, row.NameUrdu, row.IsRequired,
         row.MinSelections, row.MaxSelections, row.DisplayOrder, row.IsActive,
         row.Modifiers.OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id)
             .Select(ToModifierDto).ToArray(),
-        row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 }

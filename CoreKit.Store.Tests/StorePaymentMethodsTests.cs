@@ -160,7 +160,7 @@ public sealed class StorePaymentMethodsTests : IDisposable
     public async Task A_closed_branch_freezes_its_payment_methods()
     {
         var (_, branch) = await SetupAsync();
-        Assert.True((await Service().ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenBranchAsync(Service(), _entitlements, branch.Id);
         Assert.True((await Service().CloseBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
 
         var result = await Service().UpdateBranchPaymentMethodsAsync(branch.Id,

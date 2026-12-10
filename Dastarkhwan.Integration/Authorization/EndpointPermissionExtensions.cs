@@ -14,4 +14,10 @@ public static class EndpointPermissionExtensions
     public static TBuilder RequireAccessPermission<TBuilder>(this TBuilder builder, string permission)
         where TBuilder : IEndpointConventionBuilder
         => builder.RequireAccess(permission);
+
+    /// <summary>Any-of variant (D-146A): at least one of the named permissions
+    /// authorizes the endpoint — e.g. tables.view or store.view on table reads.</summary>
+    public static TBuilder RequireAccessPermissionAny<TBuilder>(this TBuilder builder, params string[] permissions)
+        where TBuilder : IEndpointConventionBuilder
+        => builder.RequireAccessAny(permissions);
 }

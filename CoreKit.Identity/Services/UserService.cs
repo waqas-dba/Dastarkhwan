@@ -29,6 +29,7 @@ public sealed class UserService : IUserService
     private readonly CoreKit.Identity.Contracts.IUserDeletionGuard _deletionGuard;
     private readonly IIdentityEventPublisher _eventPublisher;
     private readonly IMemoryCache? _cache;
+    private readonly IPlatformMemberProvider? _platformMembers;
     private readonly IValidator<CreateUserRequest> _createValidator;
     private readonly IValidator<UpdateUserRequest> _updateValidator;
 
@@ -44,7 +45,8 @@ public sealed class UserService : IUserService
         IIdentityEventPublisher eventPublisher,
         IMemoryCache? cache = null,
         IValidator<CreateUserRequest>? createValidator = null,
-        IValidator<UpdateUserRequest>? updateValidator = null)
+        IValidator<UpdateUserRequest>? updateValidator = null,
+        IPlatformMemberProvider? platformMembers = null)
     {
         _userRepository = userRepository;
         _db = db;
@@ -56,6 +58,9 @@ public sealed class UserService : IUserService
         _deletionGuard = deletionGuard;
         _eventPublisher = eventPublisher;
         _cache = cache;
+        // Optional (D-146A): platform membership lives in Access; when the
+        // host composes the provider, user DTOs carry IsPlatformMember.
+        _platformMembers = platformMembers;
         // Optional so hand-built instances (tools, tests) keep working; production
         // composition supplies the registered validators (AddIdentity).
         _createValidator = createValidator ?? new CreateUserRequestValidator();
@@ -72,9 +77,12 @@ public sealed class UserService : IUserService
 
         var (items, totalCount) = await _userRepository.ListAsync(query.Search, query.IsActive, page, pageSize, ct);
 
+        var dtos = items.Select(u => IdentityMapper.ToDto(u)).ToList();
+        await EnrichPlatformMembershipAsync(dtos, ct);
+
         return Common.IdentityResult.Success(new PagedResult<UserDto>
         {
-            Items = items.Select(u => IdentityMapper.ToDto(u)).ToList(),
+            Items = dtos,
             Page = page,
             PageSize = pageSize,
             TotalCount = totalCount
@@ -96,7 +104,22 @@ public sealed class UserService : IUserService
         if (user is null)
             return IdentityErrors.NotFound("User");
 
-        return Common.IdentityResult.Success(IdentityMapper.ToDto(user));
+        var dto = IdentityMapper.ToDto(user);
+        await EnrichPlatformMembershipAsync(new[] { dto }, ct);
+        return Common.IdentityResult.Success(dto);
+    }
+
+    /// <summary>Stamps IsPlatformMember (D-146A) from the host-composed
+    /// membership provider; a no-op when none is wired (DTOs then report
+    /// false, the pre-D-146A shape).</summary>
+    private async Task EnrichPlatformMembershipAsync(IReadOnlyList<UserDto> dtos, CancellationToken ct)
+    {
+        if (_platformMembers is null || dtos.Count == 0)
+            return;
+        var memberIds = await _platformMembers.GetPlatformMemberIdsAsync(
+            dtos.Select(d => d.Id).ToArray(), ct);
+        foreach (var dto in dtos)
+            dto.IsPlatformMember = memberIds.Contains(dto.Id);
     }
 
     public async Task<IdentityResult<UserDto>> CreateAsync(CreateUserRequest request, CancellationToken ct = default)

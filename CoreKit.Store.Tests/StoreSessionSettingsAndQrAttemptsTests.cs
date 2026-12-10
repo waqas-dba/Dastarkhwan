@@ -64,8 +64,7 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
         Assert.True((await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Karachi Kitchen", null, null, null, null, null, null, "PKR", "en-PK", true,
             StoreBusinessType.Restaurant))).IsSuccess);
-        Assert.True((await Service().ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
-        Assert.True((await Service().ActivateBranchAsync(branch.Value!.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Value!.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Value.Id,
             new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);

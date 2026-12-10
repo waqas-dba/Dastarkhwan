@@ -1,5 +1,6 @@
 using CoreKit.Access.Common;
 using CoreKit.Access.Endpoints;
+using CoreKit.Identity.Contracts;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Constants;
@@ -222,13 +223,29 @@ public static class TenantEndpointExtensions
 
     private static void MapMemberRoutes(RouteGroupBuilder members)
     {
-        members.MapGet("/", async (Guid tenantId, ITenantMembershipService s, CancellationToken ct) =>
-                (await s.ListMembersAsync(tenantId, ct)).ToHttpResult())
+        // D-146A: member DTOs carry display name/email/mobile, enriched here
+        // at the composition layer through Identity's contact contract —
+        // Tenant itself never reads Identity's tables (module boundary).
+        // Before this the team page could only label people "Person {id}".
+        members.MapGet("/", async (
+                Guid tenantId, ITenantMembershipService s, IUserContactReader contacts, CancellationToken ct) =>
+            {
+                var result = await s.ListMembersAsync(tenantId, ct);
+                if (result.IsSuccess)
+                    await EnrichMembersAsync(result.Value, contacts, ct);
+                return result.ToHttpResult();
+            })
             .RequireAccessPermission(TenantPermissionNames.MembersRead);
 
         members.MapPost("/", async (
-                Guid tenantId, AddTenantMemberRequest r, ITenantMembershipService s, CancellationToken ct) =>
-            (await s.AddMemberAsync(tenantId, r, ct)).ToHttpResult())
+                Guid tenantId, AddTenantMemberRequest r, ITenantMembershipService s,
+                IUserContactReader contacts, CancellationToken ct) =>
+            {
+                var result = await s.AddMemberAsync(tenantId, r, ct);
+                if (result.IsSuccess)
+                    await EnrichMembersAsync(new[] { result.Value }, contacts, ct);
+                return result.ToHttpResult();
+            })
             .RequireAccessPermission(TenantPermissionNames.MembersManage)
             .RequireRateLimiting(TenantWritePolicy);
 
@@ -239,9 +256,35 @@ public static class TenantEndpointExtensions
             .RequireRateLimiting(TenantWritePolicy);
 
         members.MapPut("/{userId:guid}/owner", async (
-                Guid tenantId, Guid userId, SetTenantOwnerRequest r, ITenantMembershipService s, CancellationToken ct) =>
-            (await s.SetOwnerAsync(tenantId, userId, r, ct)).ToHttpResult())
+                Guid tenantId, Guid userId, SetTenantOwnerRequest r, ITenantMembershipService s,
+                IUserContactReader contacts, CancellationToken ct) =>
+            {
+                var result = await s.SetOwnerAsync(tenantId, userId, r, ct);
+                if (result.IsSuccess)
+                    await EnrichMembersAsync(new[] { result.Value }, contacts, ct);
+                return result.ToHttpResult();
+            })
             .RequireAccessPermission(TenantPermissionNames.MembersManage)
             .RequireRateLimiting(TenantWritePolicy);
+    }
+
+    /// <summary>Stamps display name/email/mobile onto member DTOs (D-146A)
+    /// with one batch contact lookup. A member whose user row is gone keeps
+    /// nulls — the client falls back to its person label.</summary>
+    private static async Task EnrichMembersAsync(
+        IReadOnlyList<TenantMemberDto> members, IUserContactReader contacts, CancellationToken ct)
+    {
+        if (members.Count == 0)
+            return;
+        var byUserId = await contacts.GetContactsAsync(members.Select(m => m.UserId).ToArray(), ct);
+        foreach (var member in members)
+        {
+            if (byUserId.TryGetValue(member.UserId, out var contact))
+            {
+                member.DisplayName = contact.DisplayName;
+                member.Email = contact.Email;
+                member.Mobile = contact.PhoneNumber;
+            }
+        }
     }
 }

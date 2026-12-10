@@ -86,8 +86,7 @@ public sealed class StoreHoursServiceTests : IDisposable
         Assert.True((await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Karachi Kitchen", null, null, null, null, null, null, "PKR", "en-PK", true,
             StoreBusinessType.Restaurant))).IsSuccess);
-        Assert.True((await service.ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
-        Assert.True((await service.ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenShopAsync(service, _entitlements, branch.Id);
     }
 
     private static BranchHoursIntervalDto Iv(int openH, int openM, int closeH, int closeM)
@@ -475,6 +474,12 @@ public sealed class StoreHoursServiceTests : IDisposable
     {
         var (tenantId, branch) = await SetupAsync();
         await ActivateStoreAndBranchAsync(branch);
+        // An Active branch with NO hours is unreachable through the service
+        // since the completeness gate (2026-12-10); stage the legacy state
+        // directly so the evaluator's closed verdict stays pinned.
+        _db.BranchHours.RemoveRange(_db.BranchHours.Where(x => x.BranchId == branch.Id));
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
         var verdict = await Availability().GetBranchAvailabilityAsync(tenantId, branch.Id,
             new DateTime(2026, 12, 7, 5, 0, 0, DateTimeKind.Utc));
         Assert.NotNull(verdict);

@@ -57,7 +57,13 @@ public sealed record CreateCatalogProductRequest(string Name, string? NameUrdu =
 public sealed record UpdateCatalogProductRequest(string Name, string? NameUrdu, string? Description,
     string? DescriptionUrdu, string? ImageUrl, decimal? BasePrice, string? Currency,
     // B-24 (D-128): full replace carries the prep notes too, appended optional.
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // D-146B: optimistic-concurrency guard for the full replace — the stamp
+    // the editor loaded. When supplied and no longer current, the update
+    // answers catalog.concurrency_conflict (409) instead of silently
+    // reverting another editor's change. Null = legacy caller, no check
+    // (the row's EF concurrency token still arbitrates true races).
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>
 /// A menu: a collection of items offered to customers (spec §7.3). IsPublished /
@@ -71,7 +77,12 @@ public sealed record UpdateCatalogProductRequest(string Name, string? NameUrdu, 
 public sealed record CatalogMenuDto(Guid Id, Guid TenantId, Guid StoreId, string Name, string? NameUrdu,
     string? Description, int DisplayOrder, bool IsDefault, CatalogMenuStatus Status,
     bool IsPublished, int PublishedVersion, DateTime? PublishedAtUtc, bool HasUnpublishedChanges,
-    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp);
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp,
+    // D-146B: non-blocking publish warnings (zero-price legs, N-19),
+    // populated ONLY on the publish response so the operator sees them;
+    // null on every other menu read. The result-level Warnings channel
+    // existed but the HTTP mapping dropped it — the DTO now carries it.
+    IReadOnlyList<string>? Warnings = null);
 
 /// <summary>Creates an additional menu. The merchant never needs this during
 /// onboarding — the default menu already exists by the time any Catalog call
@@ -82,7 +93,9 @@ public sealed record CreateCatalogMenuRequest(string Name, string? NameUrdu = nu
 /// <summary>Full replace of a menu's editable fields. Status, the default flag and
 /// the published pointer are NOT in this record — they change only through their
 /// dedicated operations.</summary>
-public sealed record UpdateCatalogMenuRequest(string Name, string? NameUrdu, string? Description, int DisplayOrder);
+public sealed record UpdateCatalogMenuRequest(string Name, string? NameUrdu, string? Description, int DisplayOrder,
+    // D-146B: see UpdateCatalogProductRequest.ConcurrencyStamp.
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>
 /// One section of a menu (D-076 decision 1): the menu's own organization — "Burgers",
@@ -94,7 +107,9 @@ public sealed record UpdateCatalogMenuRequest(string Name, string? NameUrdu, str
 /// published snapshot; sections are never hard-deleted.
 /// </summary>
 public sealed record CatalogMenuSectionDto(Guid Id, Guid MenuId, string Name, string? NameUrdu,
-    int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    // D-146B: the row's concurrency stamp, for guarded full-replace updates.
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Creates a section on a menu. The name must be free within the menu,
 /// among all its sections, active or not.</summary>
@@ -102,7 +117,8 @@ public sealed record CreateCatalogMenuSectionRequest(string Name, string? NameUr
 
 /// <summary>Full replace of a section's editable fields; the active flag flips only
 /// through the dedicated operations.</summary>
-public sealed record UpdateCatalogMenuSectionRequest(string Name, string? NameUrdu, int DisplayOrder);
+public sealed record UpdateCatalogMenuSectionRequest(string Name, string? NameUrdu, int DisplayOrder,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>
 /// The placement of a product on a menu (spec §7.4): the product reference, the
@@ -120,7 +136,8 @@ public sealed record CatalogMenuItemDto(Guid Id, Guid MenuId, Guid? SectionId, G
     int DisplayOrder, decimal? Price, decimal? ResolvedPrice, string Currency,
     string? Description, string? DescriptionUrdu, bool IsAvailable,
     bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
-    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Places a product on a menu. The product must belong to the caller's
 /// store; the section, when supplied, must belong to the same menu — a foreign id
@@ -135,7 +152,8 @@ public sealed record CreateCatalogMenuItemRequest(Guid ProductId, Guid? SectionI
 /// placement's product identity can never be silently repointed.</summary>
 public sealed record UpdateCatalogMenuItemRequest(Guid? SectionId, decimal? Price, string? Description,
     string? DescriptionUrdu, int DisplayOrder, bool IsAvailable,
-    bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery);
+    bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>
 /// A menu with its full draft content: the sections, the items (with resolved
@@ -248,6 +266,23 @@ public interface ICatalogService
     /// published pointer. No auto-publish ever happens on edit — this explicit
     /// operation is the only way draft content reaches customers.</summary>
     Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(Guid menuId, CancellationToken ct = default);
+
+    /// <summary>Takes a published menu offline (D-146B): clears the published
+    /// pointer so customers stop seeing it, WITHOUT archiving or touching the
+    /// draft. The snapshot rows and the monotonic PublishedVersion are kept
+    /// (history; the next publish continues the version sequence), and
+    /// re-publishing is the ordinary publish operation. Idempotent: an
+    /// already-unpublished menu answers success unchanged. This is the exit
+    /// the publish gate otherwise lacks — a menu whose last sellable item is
+    /// removed cannot re-publish, so without unpublish its stale snapshot
+    /// stayed live forever.</summary>
+    Task<CatalogResult<CatalogMenuDto>> UnpublishMenuAsync(Guid menuId, CancellationToken ct = default);
+
+    /// <summary>The menus placing one product (D-146B) — the read a product
+    /// editor needs to republish exactly the live menus its edit touched,
+    /// instead of guessing from the full menu list. A foreign/missing
+    /// product answers catalog.not_found like every product read.</summary>
+    Task<CatalogResult<IReadOnlyList<CatalogMenuDto>>> ListMenusContainingProductAsync(Guid productId, CancellationToken ct = default);
 
     // Sections -------------------------------------------------------------
 
@@ -381,27 +416,31 @@ public interface ICatalogPermissionChecker
 /// price entirely. No SKU is carried or required.
 /// </summary>
 public sealed record CatalogProductVariantDto(Guid Id, Guid ProductId, string Name, string? NameUrdu,
-    decimal Price, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    decimal Price, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Creates a variant on a product. The name must be free within the product.</summary>
 public sealed record CreateCatalogVariantRequest(string Name, string? NameUrdu = null, decimal Price = 0m, int DisplayOrder = 0);
 
 /// <summary>Full replace of a variant's editable fields; the active flag flips only
 /// through the dedicated operations.</summary>
-public sealed record UpdateCatalogVariantRequest(string Name, string? NameUrdu, decimal Price, int DisplayOrder);
+public sealed record UpdateCatalogVariantRequest(string Name, string? NameUrdu, decimal Price, int DisplayOrder,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>
 /// One choice inside a modifier group (spec §7.6). PriceDelta is ADDED to the line
 /// when the modifier is selected (≥ 0) — additive, unlike variant pricing.
 /// </summary>
 public sealed record CatalogModifierDto(Guid Id, Guid GroupId, string Name, string? NameUrdu,
-    decimal PriceDelta, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    decimal PriceDelta, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Creates a modifier in a group. The name must be free within the group.</summary>
 public sealed record CreateCatalogModifierRequest(string Name, string? NameUrdu = null, decimal PriceDelta = 0m, int DisplayOrder = 0);
 
 /// <summary>Full replace of a modifier's editable fields.</summary>
-public sealed record UpdateCatalogModifierRequest(string Name, string? NameUrdu, decimal PriceDelta, int DisplayOrder);
+public sealed record UpdateCatalogModifierRequest(string Name, string? NameUrdu, decimal PriceDelta, int DisplayOrder,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>
 /// A set of related customer choices on a product (spec §7.6), with its modifiers.
@@ -411,7 +450,8 @@ public sealed record UpdateCatalogModifierRequest(string Name, string? NameUrdu,
 /// </summary>
 public sealed record CatalogModifierGroupDto(Guid Id, Guid ProductId, string Name, string? NameUrdu,
     bool IsRequired, int MinSelections, int MaxSelections, int DisplayOrder, bool IsActive,
-    IReadOnlyList<CatalogModifierDto> Modifiers, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    IReadOnlyList<CatalogModifierDto> Modifiers, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Creates a modifier group on a product. The name must be free within the product.</summary>
 public sealed record CreateCatalogModifierGroupRequest(string Name, string? NameUrdu, bool IsRequired,
@@ -420,7 +460,8 @@ public sealed record CreateCatalogModifierGroupRequest(string Name, string? Name
 /// <summary>Full replace of a modifier group's editable fields (its modifiers are
 /// managed through their own operations).</summary>
 public sealed record UpdateCatalogModifierGroupRequest(string Name, string? NameUrdu, bool IsRequired,
-    int MinSelections, int MaxSelections, int DisplayOrder);
+    int MinSelections, int MaxSelections, int DisplayOrder,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>A product with its full sellable configuration: variants and modifier
 /// groups (with their modifiers) — the Menu Builder's product editor read.</summary>

@@ -46,8 +46,13 @@ public static class PlatformSupportEndpointExtensions
                 if (!tenant.IsSuccess) return tenant.ToHttpResult();
                 var episodes = await subscriptions.ListSubscriptionsAsync(id, null, 1, 50, ct);
                 var store = await ComposeStoreAsync(id, stores, branches, ct);
+                // D-146C: the subscription leg carries the tenant's name,
+                // composed here where the tenant row is already loaded.
+                var episode = episodes.Items.FirstOrDefault();
                 return Results.Ok(new PlatformTenantDetailDto(
-                    tenant.Value!, episodes.Items.FirstOrDefault(), store));
+                    tenant.Value!,
+                    episode is null ? null : episode with { TenantName = tenant.Value!.Name },
+                    store));
             })
             .WithTags("Platform.Support")
             .RequirePlatformScopePermission(SupportReadPermission);

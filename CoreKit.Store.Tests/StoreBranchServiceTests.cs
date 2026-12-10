@@ -333,7 +333,7 @@ public sealed class StoreBranchServiceTests : IDisposable
 
         // Activate the Main first: from Draft the lifecycle graph alone would block
         // a suspend, so only an Active Main isolates the successor rule itself.
-        Assert.True((await Service().ActivateBranchAsync(main.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenBranchAsync(Service(), _entitlements, main.Id);
 
         var suspend = await Service().SuspendBranchAsync(main.Id, new ChangeBranchStatusRequest());
         Assert.False(suspend.IsSuccess);
@@ -373,6 +373,7 @@ public sealed class StoreBranchServiceTests : IDisposable
         Assert.False(invalid.IsSuccess);
         Assert.Equal("store.invalid_transition", invalid.Failure!.Code);
 
+        await CompletenessSeed.CompleteBranchAsync(service, _entitlements, branch.Id);
         Assert.Equal(StoreBranchStatus.Active, (await service.ActivateBranchAsync(branch.Id, request)).Value!.Status);
         Assert.Equal(StoreBranchStatus.Suspended, (await service.SuspendBranchAsync(branch.Id, request)).Value!.Status);
         Assert.Equal(StoreBranchStatus.Active, (await service.ReactivateBranchAsync(branch.Id, request)).Value!.Status);

@@ -411,8 +411,7 @@ public sealed class StoreChannelServiceTests : IDisposable
         Assert.True((await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Karachi Kitchen", null, null, null, null, null, null, "PKR", "en-PK", true,
             StoreBusinessType.Restaurant))).IsSuccess);
-        Assert.True((await service.ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
-        Assert.True((await service.ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenShopAsync(service, _entitlements, branch.Id);
         Assert.True((await service.SuspendBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
 
         // Only Closed freezes: a Suspended branch's configuration is harmless

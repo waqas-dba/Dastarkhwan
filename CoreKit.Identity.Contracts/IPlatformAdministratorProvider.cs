@@ -21,4 +21,20 @@ public interface IPlatformAdministratorProvider
 public interface IPlatformMemberProvider
 {
     Task<bool> IsPlatformMemberAsync(Guid userId, CancellationToken ct = default);
+
+    /// <summary>Batch form for list surfaces (D-146A platform users page):
+    /// the subset of <paramref name="userIds"/> who are active platform
+    /// members. Default loops the single check; the Access-backed
+    /// implementation may override with one query.</summary>
+    async Task<IReadOnlySet<Guid>> GetPlatformMemberIdsAsync(
+        IReadOnlyCollection<Guid> userIds, CancellationToken ct = default)
+    {
+        var members = new HashSet<Guid>();
+        foreach (var userId in userIds.Distinct())
+        {
+            if (await IsPlatformMemberAsync(userId, ct))
+                members.Add(userId);
+        }
+        return members;
+    }
 }

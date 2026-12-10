@@ -201,6 +201,14 @@ public static class ServiceCollectionExtensions
                                && Uri.TryCreate(o.VerifyUrl, UriKind.Absolute, out var verifyUri)
                                && verifyUri.Scheme == Uri.UriSchemeHttps),
                 "Identity:Captcha needs SecretKey and an https VerifyUrl when Mode is not Off.")
+            // D-146A: the client has no captcha widget yet; enabling Mode
+            // without one locks every login out (auth.captcha_required with
+            // no way to answer). Require the operator to assert the widget
+            // is deployed before startup will accept a non-Off mode.
+            .Validate(o => o.Mode == CaptchaMode.Off || o.ClientWidgetConfigured,
+                "Identity:Captcha Mode is not Off but ClientWidgetConfigured is false. "
+                + "Do not enable captcha until the client renders a captcha widget and sends captchaToken on login; "
+                + "then set Identity:Captcha:ClientWidgetConfigured=true.")
             .ValidateOnStart();
         services.AddHttpClient();
         services.TryAddSingleton<ICaptchaVerifier, HttpCaptchaVerifier>();

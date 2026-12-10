@@ -13,6 +13,12 @@ public sealed class UserRepository : IUserRepository
             .AsNoTracking()
             .FirstOrDefaultAsync(u => u.Id == id, ct);
 
+    public async Task<IReadOnlyList<User>> FindByIdsAsync(
+        IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+        => ids.Count == 0
+            ? Array.Empty<User>()
+            : await _db.Users.AsNoTracking().Where(u => ids.Contains(u.Id)).ToListAsync(ct);
+
     public Task<User?> FindByNormalizedEmailAsync(string normalizedEmail, CancellationToken ct = default)
         => _db.Users
             .AsNoTracking()

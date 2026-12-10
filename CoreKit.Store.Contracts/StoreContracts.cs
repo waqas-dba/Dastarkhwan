@@ -65,9 +65,9 @@ public sealed record UpdateStoreProfileRequest(string Name, string? DescriptionS
     string? Phone, string? WhatsAppNumber, string? Email, string? WebsiteUrl,
     string? DefaultCurrency, string? DefaultLocale, bool IsPublic, StoreBusinessType? BusinessType = null);
 
-/// <summary>Branding replace: logo/cover are URL references only — the platform has no
-/// file-storage capability (standing gap, shared with payment proofs), so uploads do
-/// not exist; URLs must be absolute http/https.</summary>
+/// <summary>Branding replace: logo/cover are URL references — either an absolute
+/// https URL or one of the platform's own uploaded media URLs
+/// ("/media/files/{scope}/{guid}.{ext}", the POST /media/upload result, D-137/D-146B).</summary>
 public sealed record UpdateStoreBrandingRequest(string? LogoUrl, string? CoverUrl);
 
 /// <summary>Changes the store's public slug. The previous slug is kept as a permanent
@@ -158,8 +158,12 @@ public sealed record CreateBranchRequest(string Name, string? Code = null, strin
 public sealed record UpdateBranchRequest(string Name, string? Phone, string? WhatsAppNumber, string? Email, string? Timezone);
 
 /// <summary>Full replace of the branch's address block; the required set of
-/// STR-FR-010 applies (country, province, district, city, street).</summary>
-public sealed record UpdateBranchAddressRequest(StoreBranchAddressDto Address);
+/// STR-FR-010 applies (country, province, district, city, street) to an
+/// asserted address. A null address — or one whose fields are all empty —
+/// CLEARS the saved address back to the bare-Draft state (D-146A): the
+/// address is optional at branch creation, so it must be removable too.
+/// A partially-filled address is still refused by the required set.</summary>
+public sealed record UpdateBranchAddressRequest(StoreBranchAddressDto? Address);
 
 /// <summary>Sets or clears the branch's location marker: both coordinates set, or
 /// both null to clear. A lone coordinate and the (0,0) placeholder are rejected
@@ -641,6 +645,17 @@ public sealed record StorePublicAvailabilityDto(bool IsOpen,
 public sealed record StorePublicChannelsDto(bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery);
 
 /// <summary>
+/// A branch's public payment-method picture (D-146B): WHICH payment methods
+/// the branch accepts — cash at the counter, cash on delivery, manual bank
+/// transfer — projected from the same toggles Orders enforces a stated
+/// payment intent against (D-125), so checkout offers only methods the
+/// branch will accept instead of sending no intent at all. Public-safe by
+/// construction: three booleans, no account details, no instructions (those
+/// stay on their authenticated surfaces).
+/// </summary>
+public sealed record StorePublicPaymentMethodsDto(bool CashAtCounter, bool CashOnDelivery, bool ManualTransfer);
+
+/// <summary>
 /// One branch on the public surface (ST-09, §D.10 allow-list): name, public
 /// code (the branch's identity under the store slug, D-049 — a code, not an
 /// id), main flag, the structured public address, the location marker, the
@@ -661,7 +676,11 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // posture), projected from the SAME columns Orders charges from, so
     // the fee shown is the fee charged. DISPLAY ONLY: placement stays
     // server-priced and never trusts a client-computed figure.
-    decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null);
+    decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null,
+    // D-146B: the branch's accepted payment methods, appended at the end
+    // (the delivery-economics precedent). Null only on constructions that
+    // predate the projection; the resolver always populates it.
+    StorePublicPaymentMethodsDto? PaymentMethods = null);
 
 /// <summary>
 /// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by
@@ -1289,6 +1308,15 @@ public static class StorePermissionNames
     public const string View = "store.view";
     /// <summary>Tenant scope: create the store and change its profile, branding, slug and lifecycle.</summary>
     public const string Manage = "store.manage";
+    /// <summary>Tenant scope: see branch sections/tables and table QR metadata (D-146A).
+    /// Table reads accept this OR <see cref="View"/>; table writes accept
+    /// <see cref="TablesManage"/> OR <see cref="Manage"/> — the broader store
+    /// permissions keep working for existing custom roles, and the narrower
+    /// tables permissions now actually authorize the table surface (a Manager
+    /// with tables.manage can set up tables without store.manage).</summary>
+    public const string TablesView = "tables.view";
+    /// <summary>Tenant scope: create/edit branch sections and tables, issue/revoke table QR codes (D-146A).</summary>
+    public const string TablesManage = "tables.manage";
 }
 
 /// <summary>

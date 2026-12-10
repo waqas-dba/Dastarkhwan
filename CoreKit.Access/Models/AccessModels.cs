@@ -42,6 +42,14 @@ public sealed class PlatformMemberDto
 {
     public Guid UserId { get; set; }
 
+    /// <summary>Display name / email / mobile from Identity (D-146A), enriched
+    /// at the composition layer; null when unenriched or unset.</summary>
+    public string? DisplayName { get; set; }
+
+    public string? Email { get; set; }
+
+    public string? Mobile { get; set; }
+
     public Guid PlatformId { get; set; }
 
     public long MembershipGeneration { get; set; }

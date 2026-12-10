@@ -29,6 +29,8 @@ public static class OrdersServiceCollectionExtensions
         services.AddDbContext<OrdersDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(OrdersDbContext.MigrationsHistoryTable, OrdersDbContext.Schema)));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        services.AddSingleton(configuration.GetSection(OrdersOptions.SectionName).Get<OrdersOptions>()
+            ?? new OrdersOptions());
         // Request-shape validators (FluentValidation Stage 4), executed at the
         // service boundary by OrderService — mirroring Identity's registration.
         services.AddValidatorsFromAssemblyContaining<CreateStaffOrderRequestValidator>();

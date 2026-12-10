@@ -85,8 +85,7 @@ public sealed class StoreQrServiceTests : IDisposable
         Assert.True((await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Karachi Kitchen", null, null, null, null, null, null, "PKR", "en-PK", true,
             StoreBusinessType.Restaurant))).IsSuccess);
-        Assert.True((await Service().ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
-        Assert.True((await Service().ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
@@ -545,8 +544,7 @@ public sealed class StoreQrServiceTests : IDisposable
         Assert.True((await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Karachi Kitchen", null, null, null, null, null, null, "PKR", "en-PK", true,
             StoreBusinessType.Restaurant))).IsSuccess);
-        Assert.True((await Service().ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
-        Assert.True((await Service().ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Id);
         var table = await CreateTableAsync(branch.Id);
         var raw = await IssueAsync(branch.Id, table.Id);
 

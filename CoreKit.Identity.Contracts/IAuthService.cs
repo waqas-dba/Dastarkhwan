@@ -14,6 +14,10 @@ public interface IAuthService
 
     Task<IdentityResult<UserDto>> GetCurrentUserAsync(CancellationToken ct = default);
 
+    /// <summary>Edits the signed-in user's own profile (display name only, D-146A)
+    /// and returns the updated user.</summary>
+    Task<IdentityResult<UserDto>> UpdateProfileAsync(UpdateProfileRequest request, CancellationToken ct = default);
+
     /// <summary>Changes the signed-in user's own password and ends all of their sessions.</summary>
     Task<Common.IdentityResult> ChangePasswordAsync(ChangePasswordRequest request, CancellationToken ct = default);
 }

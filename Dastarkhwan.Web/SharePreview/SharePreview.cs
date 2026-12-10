@@ -209,6 +209,22 @@ public sealed class SharePreviewMiddleware
             return;
         }
 
+        // D-146B: a browser/crawler NAVIGATION to the JSON branch-profile
+        // path (/s/{slug}/branches/{code} — where branch QRs printed before
+        // the fix land, and where a shared API link may point) redirects to
+        // the canonical SPA branch route /s/{slug}/b/{code}. API clients
+        // are untouched: the SPA fetch carries X-Requested-With and other
+        // clients send no HTML Accept, so both keep receiving JSON.
+        if (TryMatchBranchApiNavigation(http, out var redirectSlug, out var redirectCode))
+        {
+            http.Response.StatusCode = StatusCodes.Status302Found;
+            http.Response.Headers.Location =
+                $"/s/{Uri.EscapeDataString(redirectSlug!)}/b/{Uri.EscapeDataString(redirectCode!)}";
+            http.Response.Headers.CacheControl = "no-store";
+            http.Response.Headers.Vary = "Accept, User-Agent";
+            return;
+        }
+
         if (!TryMatchShareablePath(http, out var kind, out var slug, out var branchCode))
         {
             await _next(http);
@@ -245,6 +261,38 @@ public sealed class SharePreviewMiddleware
     }
 
     private enum ShareableKind { Store, Branch, Table }
+
+    /// <summary>True for a GET/HEAD navigation (HTML Accept or a known
+    /// link-preview crawler, never the SPA's X-Requested-With fetch) aimed
+    /// at /s/{slug}/branches/{code} — the JSON API path a human should
+    /// never land on (D-146B).</summary>
+    private static bool TryMatchBranchApiNavigation(
+        HttpContext http, out string? slug, out string? branchCode)
+    {
+        slug = null;
+        branchCode = null;
+        if (!HttpMethods.IsGet(http.Request.Method) && !HttpMethods.IsHead(http.Request.Method))
+            return false;
+        if (http.Request.Headers.ContainsKey("X-Requested-With"))
+            return false;
+        var accept = http.Request.Headers.Accept.ToString();
+        var userAgent = http.Request.Headers.UserAgent.ToString();
+        var isHtmlNavigation = accept.Contains("text/html", StringComparison.OrdinalIgnoreCase);
+        var isCrawler = CrawlerAgents.Any(a =>
+            userAgent.Contains(a, StringComparison.OrdinalIgnoreCase));
+        if (!isHtmlNavigation && !isCrawler)
+            return false;
+        var segments = (http.Request.Path.Value ?? string.Empty)
+            .Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 4 && segments[0] == "s" && segments[2] == "branches" &&
+            IsPathToken(segments[1]) && IsPathToken(segments[3]))
+        {
+            slug = Uri.UnescapeDataString(segments[1]);
+            branchCode = Uri.UnescapeDataString(segments[3]);
+            return true;
+        }
+        return false;
+    }
 
     private static bool TryMatchShareablePath(
         HttpContext http, out ShareableKind kind, out string? slug, out string? branchCode)

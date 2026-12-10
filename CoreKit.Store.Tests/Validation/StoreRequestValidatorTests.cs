@@ -118,7 +118,31 @@ public sealed class StoreRequestValidatorTests
     {
         var result = _branding.Validate(new UpdateStoreBrandingRequest("http://example.com/logo.png", null));
         Assert.False(result.IsValid);
-        Assert.Equal("Logo and cover must be absolute http or https URLs.", result.Errors[0].ErrorMessage);
+        Assert.Equal("Logo and cover must be uploaded pictures or absolute https URLs.", result.Errors[0].ErrorMessage);
+    }
+
+    [Fact]
+    public void Branding_PlatformMediaUrl_Passes_OtherRelativeAndSchemes_Fail()
+    {
+        // D-146B: the exact shape POST /media/upload returns must save on
+        // any origin (http/dev included) — it is a relative URL.
+        var scope = new string('a', 32);
+        var file = Guid.NewGuid().ToString("N");
+        Assert.True(_branding.Validate(new UpdateStoreBrandingRequest(
+            $"/media/files/{scope}/{file}.png", $"/media/files/{scope}/{file}.webp")).IsValid);
+        // Anything that is not exactly that shape stays refused.
+        foreach (var bad in new[]
+        {
+            "/media/files/logo.png",                       // no scope/guid shape
+            $"/media/files/{scope}/{file}.pdf",            // PDF is not branding
+            $"/media/files/{scope}/{file}.png?x=1",        // query smuggling
+            $"/media/files/{scope}/../{file}.png",         // traversal
+            "/other/logo.png",                             // arbitrary relative
+            "//example.com/logo.png",                      // protocol-relative
+            "data:image/png;base64,AAAA",                  // data scheme
+            "javascript:alert(1)",                         // script scheme
+        })
+            Assert.False(_branding.Validate(new UpdateStoreBrandingRequest(bad, null)).IsValid, bad);
     }
 
     // --- ChangeStoreSlug ------------------------------------------------------
@@ -223,11 +247,16 @@ public sealed class StoreRequestValidatorTests
         => Assert.True(_address.Validate(new UpdateBranchAddressRequest(ValidAddress())).IsValid);
 
     [Fact]
-    public void Address_Null_FailsWithServiceMessage()
+    public void Address_NullOrEmpty_IsTheClear_AndPasses()
     {
-        var result = _address.Validate(new UpdateBranchAddressRequest(null!));
-        Assert.False(result.IsValid);
-        Assert.Equal("Branch address details are required.", result.Errors[0].ErrorMessage);
+        // D-146A: the branch address is optional at creation, so a null or
+        // all-empty address on the full-replace PUT clears it. A partially
+        // filled address still fails the STR-FR-010 required set.
+        Assert.True(_address.Validate(new UpdateBranchAddressRequest(null)).IsValid);
+        Assert.True(_address.Validate(new UpdateBranchAddressRequest(
+            new StoreBranchAddressDto(null, null, null, null, null, null, null, null, null))).IsValid);
+        Assert.False(_address.Validate(new UpdateBranchAddressRequest(
+            new StoreBranchAddressDto(null, null, null, "Muzaffarabad", null, null, null, null, null))).IsValid);
     }
 
     [Fact]

@@ -321,7 +321,7 @@ public sealed class StoreServiceTests : IDisposable
         var request = new ChangeStoreStatusRequest("operator note");
 
         // The activation gate (STR-FR-001): the store declares its business type first.
-        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
 
         // Draft cannot be suspended — it never traded.
         var invalid = await service.SuspendAsync(request);
@@ -357,10 +357,11 @@ public sealed class StoreServiceTests : IDisposable
         // STR-FR-001: a Draft may exist without a business type; an Active store may not.
         var blocked = await service.ActivateAsync(new ChangeStoreStatusRequest("go live"));
         Assert.False(blocked.IsSuccess);
-        Assert.Equal("store.validation", blocked.Failure!.Code);
-        Assert.Equal(400, blocked.Failure.HttpStatus);
+        Assert.Equal("store.incomplete", blocked.Failure!.Code);
+        Assert.Equal(409, blocked.Failure.HttpStatus);
+        Assert.Contains("kind of business", blocked.Failure.Message);
 
-        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
         var activated = await service.ActivateAsync(new ChangeStoreStatusRequest("go live"));
         Assert.True(activated.IsSuccess);
         Assert.Equal(StoreBusinessType.Restaurant, activated.Value!.BusinessType);
@@ -378,11 +379,11 @@ public sealed class StoreServiceTests : IDisposable
         var service = Service(AllowAll);
         var request = new ChangeStoreStatusRequest("operator note");
 
-        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
         Assert.True((await service.ActivateAsync(request)).IsSuccess);
 
         // Door 1 (profile): clearing the type while Active is refused, type intact.
-        var clearWhileActive = await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: null));
+        var clearWhileActive = await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: null));
         Assert.False(clearWhileActive.IsSuccess);
         Assert.Equal("store.validation", clearWhileActive.Failure!.Code);
         Assert.Equal(StoreBusinessType.Restaurant, (await service.GetCurrentStoreAsync()).Value!.BusinessType);
@@ -390,14 +391,14 @@ public sealed class StoreServiceTests : IDisposable
         Assert.True((await service.SuspendAsync(request)).IsSuccess);
 
         // Door 1 again, now Suspended: still refused.
-        var clearWhileSuspended = await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: null));
+        var clearWhileSuspended = await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: null));
         Assert.False(clearWhileSuspended.IsSuccess);
         Assert.Equal("store.validation", clearWhileSuspended.Failure!.Code);
         Assert.Equal(StoreBusinessType.Restaurant, (await service.GetCurrentStoreAsync()).Value!.BusinessType);
 
         // Changing (not clearing) the type while Suspended is fine, and the
         // reactivation gate passes with a type present.
-        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Cafe))).IsSuccess);
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Cafe))).IsSuccess);
         var reactivated = await service.ReactivateAsync(request);
         Assert.True(reactivated.IsSuccess);
         Assert.Equal(StoreStatus.Active, reactivated.Value!.Status);
@@ -417,7 +418,7 @@ public sealed class StoreServiceTests : IDisposable
         var service = Service(AllowAll);
         var request = new ChangeStoreStatusRequest("operator note");
 
-        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
         Assert.True((await service.ActivateAsync(request)).IsSuccess);
         Assert.True((await service.SuspendAsync(request)).IsSuccess);
 
@@ -428,8 +429,8 @@ public sealed class StoreServiceTests : IDisposable
 
         var blocked = await service.ReactivateAsync(request);
         Assert.False(blocked.IsSuccess);
-        Assert.Equal("store.validation", blocked.Failure!.Code);
-        Assert.Equal(400, blocked.Failure.HttpStatus);
+        Assert.Equal("store.incomplete", blocked.Failure!.Code);
+        Assert.Equal(409, blocked.Failure.HttpStatus);
         Assert.Equal(StoreStatus.Suspended, (await service.GetCurrentStoreAsync()).Value!.Status);
     }
 
@@ -444,8 +445,8 @@ public sealed class StoreServiceTests : IDisposable
         _tenant.Id = tenantId;
         var service = Service(AllowAll);
 
-        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: StoreBusinessType.Restaurant))).IsSuccess);
-        var cleared = await service.UpdateProfileAsync(Profile("Karachi Kitchen", businessType: null));
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        var cleared = await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: null));
         Assert.True(cleared.IsSuccess);
         Assert.Null(cleared.Value!.BusinessType);
         Assert.Equal(StoreStatus.Draft, cleared.Value.Status);

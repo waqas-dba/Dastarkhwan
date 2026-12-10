@@ -79,8 +79,7 @@ public sealed class StoreStoreQrServiceTests : IDisposable
         Assert.True((await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Lahore Kitchen", null, null, null, null, null, null, "PKR", "en-PK", true,
             StoreBusinessType.Restaurant))).IsSuccess);
-        Assert.True((await Service().ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
-        Assert.True((await Service().ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Id);
         return (tenantId, store, branch);
     }
 
@@ -653,7 +652,12 @@ public sealed class StoreStoreQrServiceTests : IDisposable
     [Fact]
     public async Task A_valid_token_resolves_even_when_the_branch_is_closed_by_hours()
     {
-        var (_, _, branch) = await SetupTradingAsync(); // no hours rows: the ST-06 verdict is CLOSED
+        var (_, _, branch) = await SetupTradingAsync();
+        // Active with no hours rows is unreachable since the completeness
+        // gate; stage the legacy state so the ST-06 verdict is CLOSED.
+        _db.BranchHours.RemoveRange(_db.BranchHours.Where(x => x.BranchId == branch.Id));
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
         var raw = await IssueBranchAsync(branch.Id);
 
         Assert.NotNull(await Resolver().ResolveStoreQrAsync(raw));

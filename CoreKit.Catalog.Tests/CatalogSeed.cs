@@ -29,7 +29,7 @@ internal static class CatalogSeed
         FakeStoreGateway stores, FakeCatalogTenantStatusChecker tenantStatus)
     {
         return new CatalogService(db, tenant, new TestHttpContextAccessor(actor), time, stores,
-            new FakeCatalogPermissionChecker(allowAll: true), tenantStatus, branches: stores);
+            new FakeCatalogPermissionChecker(allowAll: true), tenantStatus, branches: stores, entitlements: new FakeEntitlementReader());
     }
 
     public static async Task<CatalogScenario> BuildAsync(

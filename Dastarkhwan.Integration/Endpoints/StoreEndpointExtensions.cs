@@ -184,51 +184,54 @@ public static class StoreEndpointExtensions
             ToHttp(await service.UpdateBranchSessionSettingsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch sections & tables (ST-08, STR-API-003): dumb-label sections and
-        // furniture tables under the branch, same discipline as every branch
-        // surface — reads store.view, writes store.manage fresh + tenant.write,
-        // and the service layer re-checks both.
+        // furniture tables under the branch. D-146A: reads accept tables.view
+        // OR store.view, writes tables.manage OR store.manage (fresh +
+        // tenant.write) — tables.* were enforced by no endpoint before, so a
+        // Manager holding tables.manage could not set up tables at all. The
+        // service layer re-checks the same any-of pair.
         group.MapGet("/branches/{branchId:guid}/sections", async (Guid branchId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ListSectionsAsync(branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.view");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.view", "store.view");
         group.MapPost("/branches/{branchId:guid}/sections", async (Guid branchId, CreateBranchSectionRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.CreateSectionAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPut("/branches/{branchId:guid}/sections/{sectionId:guid}", async (Guid branchId, Guid sectionId, UpdateBranchSectionRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateSectionAsync(branchId, sectionId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/sections/{sectionId:guid}/deactivate", async (Guid branchId, Guid sectionId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.DeactivateSectionAsync(branchId, sectionId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/sections/{sectionId:guid}/activate", async (Guid branchId, Guid sectionId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ActivateSectionAsync(branchId, sectionId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/branches/{branchId:guid}/tables", async (Guid branchId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ListTablesAsync(branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.view");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.view", "store.view");
         group.MapPost("/branches/{branchId:guid}/tables", async (Guid branchId, CreateBranchTableRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.CreateTableAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPut("/branches/{branchId:guid}/tables/{tableId:guid}", async (Guid branchId, Guid tableId, UpdateBranchTableRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateTableAsync(branchId, tableId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/deactivate", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.DeactivateTableAsync(branchId, tableId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/activate", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ActivateTableAsync(branchId, tableId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
-        // Table QR codes (ST-08, STR-API-003): the metadata read exposes no token
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
+        // Table QR codes (ST-08, STR-API-003): same tables.*/store.* any-of
+        // discipline as the table surface above. The metadata read exposes no token
         // material; the issue POST is issue-or-rotate as one operation and is the
         // ONLY response that ever carries a raw token; revoke is the kill switch.
         group.MapGet("/branches/{branchId:guid}/tables/{tableId:guid}/qr", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.GetTableQrAsync(branchId, tableId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.view");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.view", "store.view");
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.IssueTableQrAsync(branchId, tableId, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/revoke", async (Guid branchId, Guid tableId, RevokeBranchTableQrRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.RevokeTableQrAsync(branchId, tableId, request ?? new RevokeBranchTableQrRequest(), ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         // Store/branch QR codes (A-02, PRD §2.2, D-134): the store's and each
         // branch's permanent printed identity. Same discipline as table QR —
         // reads store.view, writes store.manage fresh + tenant.write — plus
@@ -554,7 +557,9 @@ public static class StoreEndpointExtensions
     /// valid."); success answers 302 Found — never 301/308, because a
     /// permanent redirect would be cached and would defeat revoke/rotate —
     /// to the RELATIVE canonical storefront path (/s/{slug} or
-    /// /s/{slug}/branches/{code}) on whatever host served the request. The
+    /// /s/{slug}/b/{code} — the SPA branch route, D-146B; the former
+    /// /branches/{code} target is the JSON branch-profile API, so a scanned
+    /// branch QR landed on raw JSON) on whatever host served the request. The
     /// storefront's own visibility gate then decides what the customer
     /// sees; the resolver deliberately does not check IsPublic (D-134).
     /// Cache-Control: no-store rides success and failure alike.
@@ -567,7 +572,7 @@ public static class StoreEndpointExtensions
             var context = await resolver.ResolveStoreQrAsync(token, ct);
             if (context is null) return StoreQrInvalid();
             var location = context.Scope == StoreQrScope.Branch
-                ? $"/s/{context.StoreSlug}/branches/{context.BranchCode}"
+                ? $"/s/{Uri.EscapeDataString(context.StoreSlug)}/b/{Uri.EscapeDataString(context.BranchCode!)}"
                 : $"/s/{context.StoreSlug}";
             return Results.Redirect(location);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);

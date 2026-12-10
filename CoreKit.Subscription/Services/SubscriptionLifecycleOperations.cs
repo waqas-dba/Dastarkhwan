@@ -188,9 +188,10 @@ public sealed partial class SubscriptionService
                         var targetCycle = row.PendingBillingCycle ?? row.BillingCycle;
                         SubscriptionPlanVersion? version = changedPlan
                             ? await _db.PlanVersions.Include(x => x.Plan).FirstOrDefaultAsync(x => x.Id == row.PendingPlanVersionId!.Value, ct)
-                            : await NewestPublishedVersionAsync(row.PlanId, ct);
+                            : await NewestPublishedVersionAsync(row.PlanId, ct, allowPausedPlan: true);
 
-                        if (version is null || version.Status != PlanStatus.Published || version.Plan.Status != PlanStatus.Published)
+                        if (version is null || version.Status != PlanStatus.Published
+                            || version.Plan.Status is not (PlanStatus.Published or PlanStatus.Inactive))
                         {
                             row.Status = SubscriptionStatus.PastDue;
                             // The accumulated platform grace extension (D-041) is part of the grace

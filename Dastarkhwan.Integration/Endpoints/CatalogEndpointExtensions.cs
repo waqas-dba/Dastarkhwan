@@ -80,6 +80,18 @@ public static class CatalogEndpointExtensions
         group.MapPost("/menus/{menuId:guid}/publish", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.PublishMenuAsync(menuId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // Unpublish (D-146B): take the menu offline without archiving it —
+        // the exit for a menu that can no longer re-publish (e.g. its last
+        // sellable item was removed) whose stale snapshot would otherwise
+        // stay live forever.
+        group.MapPost("/menus/{menuId:guid}/unpublish", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UnpublishMenuAsync(menuId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // Menus containing a product (D-146B): the product editor's
+        // republish-exactly-these read.
+        group.MapGet("/products/{productId:guid}/menus", async (Guid productId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ListMenusContainingProductAsync(productId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
 
         // Sections: dumb organization labels on the menu, same write discipline.
         group.MapPost("/menus/{menuId:guid}/sections", async (Guid menuId, CreateCatalogMenuSectionRequest request, ICatalogService service, CancellationToken ct) =>
@@ -235,6 +247,9 @@ public static class CatalogEndpointExtensions
     }
 
     private static IResult ToHttp<T>(CatalogResult<T> result)
+        // D-146B: publish warnings are carried on CatalogMenuDto.Warnings by
+        // the service, so the success body surfaces them (they were dropped
+        // here before — the result-level Warnings never reached the wire).
         => result.IsSuccess ? Results.Ok(result.Value) : result.Failure!.OffendingIds is { Count: > 0 } offending
             // A-08 (D-132): a whole-batch failure names the offending ids in
             // the problem's extension data — ids only, nothing else about

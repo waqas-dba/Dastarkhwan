@@ -1,0 +1,380 @@
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+using CoreKit.Store.Contracts;
+using Dastarkhwan.Integration.Endpoints;
+using Microsoft.Extensions.Caching.Memory;
+
+namespace Dastarkhwan.Web.SharePreview;
+
+/// <summary>
+/// Link-preview (Open Graph / Twitter card) support for shared links (D-144).
+///
+/// The storefront is an SPA: WhatsApp/Facebook/X crawlers do not run
+/// JavaScript, so a shared /s/{slug} link previewed as a bare URL. The fix
+/// follows the standard SPA prerender pattern, server-side: when a request
+/// for a shareable page path is a browser navigation (Accept: text/html) or
+/// a known link-preview crawler, the host answers with the SPA shell
+/// (wwwroot/index.html, when the frontend build is deployed beside the API)
+/// carrying per-store preview tags built from the SAME allow-listed public
+/// profile the storefront itself renders (IStorePublicProfile — no other
+/// store data is reachable from here). API calls are untouched: the SPA's
+/// fetch always sends X-Requested-With, and non-crawler clients without an
+/// HTML Accept keep receiving the JSON profile exactly as before.
+///
+/// Privacy/oracle discipline mirrors the public surface (STR-FR-027): an
+/// unknown, draft, suspended or non-public store — or an unknown branch
+/// code — receives the generic brand preview in a 200 shell, indistinguish-
+/// able from any other non-visible state; the SPA then renders its own
+/// not-found state. Table links (/t/{token}) never resolve the token: the
+/// preview is generic, so sharing one leaks nothing about the table.
+/// </summary>
+public sealed record SharePreviewTags(
+    string Title,
+    string Description,
+    string ImageUrl,
+    string PageUrl);
+
+public static class SharePreviewTagBuilder
+{
+    public const string SiteName = "Dastarkhwan";
+    public const string BrandTitle = "Dastarkhwan — online ordering for restaurants and cafés";
+    public const string BrandDescription =
+        "Simple online ordering and restaurant management for restaurants and cafés in Pakistan.";
+    public const string DefaultImagePath = "/og-default.png";
+
+    /// <summary>Generic brand preview (marketing, unknown/hidden store).</summary>
+    public static SharePreviewTags Brand(string baseUrl, string pagePath) => new(
+        BrandTitle,
+        BrandDescription,
+        Absolute(baseUrl, DefaultImagePath),
+        Absolute(baseUrl, pagePath));
+
+    /// <summary>Table-QR link preview: deliberately generic — the token is
+    /// never resolved, so the preview cannot leak store/table state.</summary>
+    public static SharePreviewTags Table(string baseUrl, string pagePath) => new(
+        "Order at your table — Dastarkhwan",
+        "Scan, see the menu and order from your table.",
+        Absolute(baseUrl, DefaultImagePath),
+        Absolute(baseUrl, pagePath));
+
+    /// <summary>Per-store (and optionally per-branch) preview from the public
+    /// profile allow-list only: name, short/full description, cover/logo.</summary>
+    public static SharePreviewTags ForStore(
+        StorePublicProfileDto profile,
+        StorePublicBranchDto? branch,
+        string baseUrl,
+        string pagePath)
+    {
+        var title = branch is null
+            ? $"{profile.Name} — order online"
+            : $"{profile.Name} ({branch.Name}) — order online";
+        var description = FirstNonBlank(
+            profile.DescriptionShort,
+            profile.DescriptionFull,
+            branch?.Address?.City is { Length: > 0 } city
+                ? $"See the menu and order from {profile.Name} in {city}."
+                : $"See the menu and order from {profile.Name}.");
+        var image = FirstNonBlank(profile.CoverUrl, profile.LogoUrl, DefaultImagePath)!;
+        return new SharePreviewTags(
+            Truncate(title, 90),
+            Truncate(description!, 200),
+            Absolute(baseUrl, image),
+            Absolute(baseUrl, pagePath));
+    }
+
+    /// <summary>Renders the meta block injected into the shell's head.</summary>
+    public static string RenderMetaBlock(SharePreviewTags tags)
+    {
+        var sb = new StringBuilder();
+        void Meta(string attr, string key, string value) =>
+            sb.Append("    <meta ").Append(attr).Append("=\"").Append(key)
+              .Append("\" content=\"").Append(WebUtility.HtmlEncode(value)).AppendLine("\" />");
+        Meta("name", "description", tags.Description);
+        Meta("property", "og:type", "website");
+        Meta("property", "og:site_name", SiteName);
+        Meta("property", "og:title", tags.Title);
+        Meta("property", "og:description", tags.Description);
+        Meta("property", "og:image", tags.ImageUrl);
+        Meta("property", "og:url", tags.PageUrl);
+        Meta("name", "twitter:card", "summary_large_image");
+        Meta("name", "twitter:title", tags.Title);
+        Meta("name", "twitter:description", tags.Description);
+        Meta("name", "twitter:image", tags.ImageUrl);
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Injects the tags into the SPA shell: replaces the document title,
+    /// strips any static description/OG/Twitter meta the shell shipped with
+    /// (so a crawler never sees two competing sets), and inserts the block
+    /// before &lt;/head&gt;.
+    /// </summary>
+    public static string InjectIntoShell(string shellHtml, SharePreviewTags tags)
+    {
+        var html = Regex.Replace(
+            shellHtml,
+            "<title>.*?</title>",
+            $"<title>{WebUtility.HtmlEncode(tags.Title)}</title>",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        html = Regex.Replace(
+            html,
+            "[ \\t]*<meta\\s+(?:name|property)=\"(?:description|og:[^\"]+|twitter:[^\"]+)\"[^>]*>\\r?\\n?",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+        var block = RenderMetaBlock(tags);
+        var headClose = html.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
+        return headClose < 0
+            ? block + html
+            : html.Insert(headClose, block);
+    }
+
+    /// <summary>Minimal document used when no SPA shell is deployed beside
+    /// the API (development, where Vite serves the SPA on its own origin):
+    /// crawlers still get the full tag set; a human landing here gets a
+    /// plain link onward instead of a blank page.</summary>
+    public static string MinimalDocument(SharePreviewTags tags) =>
+        "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n" +
+        $"    <title>{WebUtility.HtmlEncode(tags.Title)}</title>\n" +
+        RenderMetaBlock(tags) +
+        "  </head>\n  <body>\n" +
+        $"    <h1>{WebUtility.HtmlEncode(tags.Title)}</h1>\n" +
+        $"    <p>{WebUtility.HtmlEncode(tags.Description)}</p>\n" +
+        $"    <p><a href=\"{WebUtility.HtmlEncode(tags.PageUrl)}\">Open</a></p>\n" +
+        "  </body>\n</html>\n";
+
+    public static string Absolute(string baseUrl, string pathOrUrl)
+    {
+        if (Uri.TryCreate(pathOrUrl, UriKind.Absolute, out var absolute) &&
+            (absolute.Scheme == Uri.UriSchemeHttp || absolute.Scheme == Uri.UriSchemeHttps))
+            return pathOrUrl;
+        var path = pathOrUrl.StartsWith('/') ? pathOrUrl : "/" + pathOrUrl;
+        return baseUrl.TrimEnd('/') + path;
+    }
+
+    private static string? FirstNonBlank(params string?[] values) =>
+        values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
+
+    private static string Truncate(string value, int max) =>
+        value.Length <= max ? value : value[..(max - 1)].TrimEnd() + "…";
+}
+
+/// <summary>
+/// Intercepts shareable page navigations and answers with preview-tagged
+/// HTML. Everything else — every API call, every non-shareable path — flows
+/// to the next middleware untouched.
+/// </summary>
+public sealed class SharePreviewMiddleware
+{
+    // Link-preview crawlers (they fetch with Accept: */*, so the HTML Accept
+    // check alone would miss them). Matched case-insensitively as substrings.
+    private static readonly string[] CrawlerAgents =
+    [
+        "facebookexternalhit", "Facebot", "WhatsApp", "Twitterbot",
+        "LinkedInBot", "Slackbot", "Discordbot", "TelegramBot",
+        "Pinterest", "SkypeUriPreview", "Googlebot", "bingbot",
+    ];
+
+    private readonly RequestDelegate _next;
+    private readonly IWebHostEnvironment _environment;
+    private readonly ILogger<SharePreviewMiddleware> _logger;
+    private string? _shellCache;
+    private DateTime _shellCacheStampUtc;
+
+    public SharePreviewMiddleware(
+        RequestDelegate next,
+        IWebHostEnvironment environment,
+        ILogger<SharePreviewMiddleware> logger)
+    {
+        _next = next;
+        _environment = environment;
+        _logger = logger;
+    }
+
+    public async Task InvokeAsync(HttpContext http)
+    {
+        // The branded default preview image, embedded (see
+        // DefaultPreviewImage): og:image must resolve on the API origin
+        // even when no SPA build is deployed beside it.
+        if ((HttpMethods.IsGet(http.Request.Method) || HttpMethods.IsHead(http.Request.Method)) &&
+            string.Equals(http.Request.Path.Value, SharePreviewTagBuilder.DefaultImagePath,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            http.Response.StatusCode = StatusCodes.Status200OK;
+            http.Response.ContentType = "image/png";
+            http.Response.ContentLength = DefaultPreviewImage.Png.Length;
+            http.Response.Headers.CacheControl = "public, max-age=86400";
+            if (!HttpMethods.IsHead(http.Request.Method))
+                await http.Response.Body.WriteAsync(DefaultPreviewImage.Png, http.RequestAborted);
+            return;
+        }
+
+        if (!TryMatchShareablePath(http, out var kind, out var slug, out var branchCode))
+        {
+            await _next(http);
+            return;
+        }
+
+        var baseUrl = ResolveBaseUrl(http);
+        var pagePath = http.Request.Path.Value ?? "/";
+        SharePreviewTags tags;
+        if (kind == ShareableKind.Table)
+        {
+            tags = SharePreviewTagBuilder.Table(baseUrl, pagePath);
+        }
+        else
+        {
+            tags = await ResolveStoreTagsAsync(http, slug!, branchCode, baseUrl, pagePath);
+        }
+
+        var shell = ReadShell();
+        var html = shell is null
+            ? SharePreviewTagBuilder.MinimalDocument(tags)
+            : SharePreviewTagBuilder.InjectIntoShell(shell, tags);
+
+        http.Response.StatusCode = StatusCodes.Status200OK;
+        http.Response.ContentType = "text/html; charset=utf-8";
+        // Same no-store discipline as the public profile surface
+        // (STR-NFR-004): a suspended store must stop previewing at once.
+        // (WhatsApp/Facebook cache previews on their side regardless — see
+        // D-144 for the owner-facing note.)
+        http.Response.Headers.CacheControl = "no-store";
+        http.Response.Headers.Vary = "Accept, User-Agent";
+        if (!HttpMethods.IsHead(http.Request.Method))
+            await http.Response.WriteAsync(html, http.RequestAborted);
+    }
+
+    private enum ShareableKind { Store, Branch, Table }
+
+    private static bool TryMatchShareablePath(
+        HttpContext http, out ShareableKind kind, out string? slug, out string? branchCode)
+    {
+        kind = ShareableKind.Store;
+        slug = null;
+        branchCode = null;
+        if (!HttpMethods.IsGet(http.Request.Method) && !HttpMethods.IsHead(http.Request.Method))
+            return false;
+        // The SPA's own fetch always carries this header (CSRF guard); an API
+        // call must never be answered with HTML.
+        if (http.Request.Headers.ContainsKey("X-Requested-With"))
+            return false;
+        var accept = http.Request.Headers.Accept.ToString();
+        var userAgent = http.Request.Headers.UserAgent.ToString();
+        var isHtmlNavigation = accept.Contains("text/html", StringComparison.OrdinalIgnoreCase);
+        var isCrawler = CrawlerAgents.Any(a =>
+            userAgent.Contains(a, StringComparison.OrdinalIgnoreCase));
+        if (!isHtmlNavigation && !isCrawler)
+            return false;
+
+        var segments = (http.Request.Path.Value ?? string.Empty)
+            .Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 2 && segments[0] == "t" && IsPathToken(segments[1]))
+        {
+            kind = ShareableKind.Table;
+            return true;
+        }
+        if (segments.Length == 2 && segments[0] == "s" && IsPathToken(segments[1]))
+        {
+            kind = ShareableKind.Store;
+            slug = Uri.UnescapeDataString(segments[1]);
+            return true;
+        }
+        if (segments.Length == 4 && segments[0] == "s" && segments[2] == "b" &&
+            IsPathToken(segments[1]) && IsPathToken(segments[3]))
+        {
+            kind = ShareableKind.Branch;
+            slug = Uri.UnescapeDataString(segments[1]);
+            branchCode = Uri.UnescapeDataString(segments[3]);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Slugs/codes/tokens never contain a dot; a dotted segment is a
+    /// static asset request, not a shareable page.</summary>
+    private static bool IsPathToken(string segment) =>
+        segment.Length is > 0 and <= 128 && !segment.Contains('.');
+
+    private async Task<SharePreviewTags> ResolveStoreTagsAsync(
+        HttpContext http, string slug, string? branchCode, string baseUrl, string pagePath)
+    {
+        try
+        {
+            // The preview path bypasses the store.public endpoint rate limit
+            // (middleware, not an endpoint), so it carries its own coarse
+            // per-IP throttle: previews are read by crawlers, not scrapers.
+            if (!WithinThrottle(http))
+                return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+
+            var profileService = http.RequestServices.GetRequiredService<IStorePublicProfile>();
+            var profile = await profileService.GetPublicProfileAsync(
+                slug, DateTime.UtcNow, http.RequestAborted);
+            if (profile is null)
+                return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+
+            StorePublicBranchDto? branch = null;
+            if (branchCode is not null)
+            {
+                branch = profile.Branches.FirstOrDefault(b =>
+                    string.Equals(b.Code, branchCode, StringComparison.OrdinalIgnoreCase));
+                if (branch is null)
+                    return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+            }
+            return SharePreviewTagBuilder.ForStore(profile, branch, baseUrl, pagePath);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // A preview must never 500 a shared link: brand fallback, logged.
+            _logger.LogWarning(ex, "Share preview resolution failed for slug {Slug}; serving brand tags.", slug);
+            return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+        }
+    }
+
+    private static bool WithinThrottle(HttpContext http)
+    {
+        var cache = http.RequestServices.GetService<IMemoryCache>();
+        if (cache is null)
+            return true;
+        var ip = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var key = $"share-preview:{ip}";
+        var count = cache.GetOrCreate(key, entry =>
+        {
+            entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(1);
+            return 0;
+        });
+        cache.Set(key, count + 1, TimeSpan.FromMinutes(1));
+        return count < 120;
+    }
+
+    private string ResolveBaseUrl(HttpContext http)
+    {
+        var options = http.RequestServices.GetService<PublicStorefrontOptions>();
+        if (!string.IsNullOrWhiteSpace(options?.BaseUrl))
+            return options.BaseUrl.TrimEnd('/');
+        return $"{http.Request.Scheme}://{http.Request.Host.Value}";
+    }
+
+    private string? ReadShell()
+    {
+        var webRoot = _environment.WebRootPath;
+        if (string.IsNullOrEmpty(webRoot))
+            return null;
+        var shellPath = Path.Combine(webRoot, "index.html");
+        try
+        {
+            var stamp = File.GetLastWriteTimeUtc(shellPath);
+            if (_shellCache is not null && stamp == _shellCacheStampUtc)
+                return _shellCache;
+            if (!File.Exists(shellPath))
+                return null;
+            _shellCache = File.ReadAllText(shellPath);
+            _shellCacheStampUtc = stamp;
+            return _shellCache;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Share preview could not read the SPA shell at {Path}.", shellPath);
+            return null;
+        }
+    }
+}

@@ -1,0 +1,156 @@
+using System.Net;
+using CoreKit.Store.Contracts;
+using Dastarkhwan.Web.SharePreview;
+using Xunit;
+
+namespace Dastarkhwan.WebHttp.Tests;
+
+/// <summary>
+/// D-144 link previews: shared store/branch/table links carry Open Graph +
+/// Twitter tags for WhatsApp/Facebook/X crawlers (which run no JS), while
+/// API calls on the same paths keep receiving JSON untouched.
+/// </summary>
+[Collection(WebHttpCollection.Name)]
+public sealed class SharePreviewTests
+{
+    private readonly WebHttpFixture _fx;
+
+    public SharePreviewTests(WebHttpFixture fx) => _fx = fx;
+
+    private async Task<(HttpStatusCode Status, string ContentType, string Body)> GetAsync(
+        string path, string? userAgent = null, string? accept = null, bool xhr = false)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        if (userAgent is not null)
+            request.Headers.UserAgent.ParseAdd(userAgent);
+        if (accept is not null)
+            request.Headers.Accept.ParseAdd(accept);
+        if (xhr)
+            request.Headers.Add("X-Requested-With", "XMLHttpRequest");
+        using var response = await _fx.Host.Client.SendAsync(request);
+        return (response.StatusCode,
+            response.Content.Headers.ContentType?.MediaType ?? string.Empty,
+            await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task WhatsApp_crawler_gets_store_preview_tags()
+    {
+        var (status, contentType, body) = await GetAsync(
+            $"/s/{WebHttpSeed.PublicSlug}", userAgent: "WhatsApp/2.23.20.0 A");
+
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("text/html", contentType);
+        Assert.Contains($"<title>{WebHttpSeed.TenantABusinessName} — order online</title>", body);
+        Assert.Contains($"property=\"og:title\" content=\"{WebHttpSeed.TenantABusinessName} — order online\"", body);
+        Assert.Contains("property=\"og:description\"", body);
+        // No cover/logo on the seeded store: branded default, absolute URL.
+        Assert.Contains("property=\"og:image\" content=\"http://localhost:", body);
+        Assert.Contains("/og-default.png\"", body);
+        Assert.Contains($"property=\"og:url\" content=\"http://localhost:", body);
+        Assert.Contains($"/s/{WebHttpSeed.PublicSlug}\"", body);
+        Assert.Contains("property=\"og:type\" content=\"website\"", body);
+        Assert.Contains("name=\"twitter:card\" content=\"summary_large_image\"", body);
+        Assert.Contains("name=\"twitter:image\"", body);
+    }
+
+    [Fact]
+    public async Task Browser_navigation_gets_preview_html_but_api_call_gets_json()
+    {
+        var (_, browserType, _) = await GetAsync(
+            $"/s/{WebHttpSeed.PublicSlug}", accept: "text/html,application/xhtml+xml");
+        Assert.Equal("text/html", browserType);
+
+        // The SPA's fetch shape: X-Requested-With, no HTML Accept.
+        var (apiStatus, apiType, apiBody) = await GetAsync(
+            $"/s/{WebHttpSeed.PublicSlug}", xhr: true);
+        Assert.Equal(HttpStatusCode.OK, apiStatus);
+        Assert.Equal("application/json", apiType);
+        Assert.Contains(WebHttpSeed.PublicSlug, apiBody);
+
+        // A plain non-crawler client (curl default) also keeps JSON.
+        var (_, plainType, _) = await GetAsync($"/s/{WebHttpSeed.PublicSlug}");
+        Assert.Equal("application/json", plainType);
+    }
+
+    [Fact]
+    public async Task Unknown_and_draft_stores_get_indistinguishable_brand_preview()
+    {
+        foreach (var slug in new[] { WebHttpSeed.UnknownSlug, WebHttpSeed.DraftSlug })
+        {
+            var (status, contentType, body) = await GetAsync(
+                $"/s/{slug}", userAgent: "facebookexternalhit/1.1");
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Equal("text/html", contentType);
+            Assert.Contains("Dastarkhwan — online ordering for restaurants", body);
+            Assert.DoesNotContain(WebHttpSeed.TenantBBusinessName, body);
+        }
+    }
+
+    [Fact]
+    public async Task Table_link_preview_is_generic_and_never_resolves_the_token()
+    {
+        var (status, _, body) = await GetAsync(
+            "/t/some-table-token", userAgent: "Twitterbot/1.0");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Contains("Order at your table", body);
+        Assert.DoesNotContain(WebHttpSeed.TenantABusinessName, body);
+    }
+
+    [Fact]
+    public void Builder_prefers_cover_then_logo_and_absolutizes_relative_media()
+    {
+        var profile = new StorePublicProfileDto(
+            "pizza-hut", "Pizza Hut", null, "Hot and fresh.", null,
+            "/media/files/logo.png", "/media/files/cover.jpg",
+            null, null, null, true, []);
+        var tags = SharePreviewTagBuilder.ForStore(
+            profile, null, "https://dastarkhwan.example", "/s/pizza-hut");
+        Assert.Equal("Pizza Hut — order online", tags.Title);
+        Assert.Equal("Hot and fresh.", tags.Description);
+        Assert.Equal("https://dastarkhwan.example/media/files/cover.jpg", tags.ImageUrl);
+        Assert.Equal("https://dastarkhwan.example/s/pizza-hut", tags.PageUrl);
+
+        var logoOnly = profile with { CoverUrl = null };
+        Assert.Equal(
+            "https://dastarkhwan.example/media/files/logo.png",
+            SharePreviewTagBuilder.ForStore(logoOnly, null, "https://dastarkhwan.example", "/s/pizza-hut").ImageUrl);
+    }
+
+    [Fact]
+    public void Builder_names_the_branch_and_falls_back_to_a_plain_description()
+    {
+        var branch = new StorePublicBranchDto(
+            "City Branch", "city", false,
+            new StoreBranchAddressDto("PK", null, null, "Muzaffarabad", null, null, null, null, null),
+            null, null, null, null,
+            new StorePublicAvailabilityDto(true, [], null, null),
+            new StorePublicChannelsDto(false, true, false, true));
+        var profile = new StorePublicProfileDto(
+            "pizza-hut", "Pizza Hut", null, null, null, null, null,
+            null, null, null, true, [branch]);
+        var tags = SharePreviewTagBuilder.ForStore(
+            profile, branch, "https://dastarkhwan.example", "/s/pizza-hut/b/city");
+        Assert.Equal("Pizza Hut (City Branch) — order online", tags.Title);
+        Assert.Equal("See the menu and order from Pizza Hut in Muzaffarabad.", tags.Description);
+        Assert.Equal("https://dastarkhwan.example/og-default.png", tags.ImageUrl);
+    }
+
+    [Fact]
+    public void Shell_injection_replaces_title_and_static_meta_without_duplicates()
+    {
+        var shell = "<html><head><title>Dastarkhwan</title>" +
+                    "<meta name=\"description\" content=\"old\" />" +
+                    "<meta property=\"og:title\" content=\"old\" />" +
+                    "</head><body><div id=\"root\"></div></body></html>";
+        var tags = new SharePreviewTags(
+            "Pizza \"Hut\" <b>", "Desc & more", "https://x.example/i.png", "https://x.example/s/p");
+        var html = SharePreviewTagBuilder.InjectIntoShell(shell, tags);
+
+        Assert.Contains("<title>Pizza &quot;Hut&quot; &lt;b&gt;</title>", html);
+        Assert.DoesNotContain("content=\"old\"", html);
+        Assert.Equal(1, html.Split("og:title").Length - 1);
+        Assert.Contains("Desc &amp; more", html);
+        Assert.Contains("<div id=\"root\"></div>", html);
+    }
+}

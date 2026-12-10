@@ -39,7 +39,8 @@ public static class EmailSenderRegistration
                 // Development: always use Console (logs tokens for easy testing)
                 (true, _) => new ConsoleEmailSender(
                     loggerFactory.CreateLogger<ConsoleEmailSender>(),
-                    sp.GetRequiredService<DevEmailInbox>()),
+                    sp.GetRequiredService<DevEmailInbox>(),
+                    sp.GetRequiredService<IOptions<EmailOptions>>()),
 
                 // Production: require explicit provider configuration
                 (false, "smtp") => CreateSmtpSender(sp),

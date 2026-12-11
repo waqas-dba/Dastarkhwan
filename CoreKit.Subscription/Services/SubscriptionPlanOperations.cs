@@ -155,6 +155,23 @@ public sealed partial class SubscriptionService
         if (await FirstValidationErrorAsync(_createFeatureValidator, request, ct) is { } validation)
             return Fail<FeatureDto>("subscription.validation", validation);
         var key = input.Key.Trim().ToLowerInvariant();
+        // Registry truth (feature/plan gap program): a known key created
+        // with the wrong kind would never grant what its name promises —
+        // hard refuse. An unknown key is allowed only as a deliberate
+        // custom feature the operator acknowledges no module reads yet;
+        // without that, a typo of a known key would silently create a
+        // dead feature.
+        if (KnownEntitlementKeys.TryGet(key, out var known))
+        {
+            if (known.Type != input.Type)
+                return Fail<FeatureDto>("subscription.feature_kind_mismatch",
+                    $"Feature '{key}' is read by the application as a {known.Type} feature ({known.Purpose}) Create it as {known.Type}, not {input.Type}.", 409);
+        }
+        else if (!request.AcknowledgeUnknownKey)
+        {
+            return Fail<FeatureDto>("subscription.feature_key_unknown",
+                $"Feature key '{key}' is not a key the application reads, so putting it on a plan would change nothing for customers. Check the spelling against the known keys, or resend with acknowledgeUnknownKey=true to create it as a custom feature.", 400);
+        }
         if (await _db.Features.AnyAsync(x => x.Key == key, ct)) return Fail<FeatureDto>("subscription.feature_duplicate", "Feature key already exists.", 409);
         // B2: creating a feature already mandatory must not silently make
         // live plans unassignable (see PlansBlockingMandatoryAsync).
@@ -192,10 +209,13 @@ public sealed partial class SubscriptionService
         await AddAuditAsync(null, active ? "feature.activated" : "feature.deactivated", "feature", Guid.Empty, row.Key, ct);
         await _db.SaveChangesAsync(ct);
         NotifyFeatureEntitlementChanged(row.Key);
-        return SubscriptionResult<FeatureDto>.Success(ToFeatureDto(row));
+        return SubscriptionResult<FeatureDto>.Success(await ToFeatureDtoWithUsageAsync(row, ct));
     }
 
-    public async Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default)
+    public Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default)
+        => ListPlansAsync(includePrivate, page, pageSize, null, ct);
+
+    public async Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, string? search, CancellationToken ct = default)
     {
         // The public listing (includePrivate: false) is anonymous by design — the storefront
         // catalog and onboarding read it. Only the platform listing of every plan, drafts
@@ -206,6 +226,9 @@ public sealed partial class SubscriptionService
         var query = _db.Plans.AsNoTracking();
         if (!includePrivate)
             query = query.Where(x => x.Status == PlanStatus.Published && x.Visibility == PlanVisibility.Public);
+        if (NormalizeSearch(search) is { } term)
+            query = query.Where(x => x.Code.ToLower().Contains(term) || x.Name.ToLower().Contains(term)
+                || x.Category.ToLower().Contains(term));
         var total = await query.CountAsync(ct);
         var rows = await query.OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).Skip((page - 1) * pageSize).Take(pageSize)
             .Include(x => x.Versions).ThenInclude(x => x.Entitlements).ToListAsync(ct);
@@ -228,15 +251,40 @@ public sealed partial class SubscriptionService
         return Page(rows.Select(x => ToPlanDto(x, includePrivate ? null : UtcNow, includePrivate, publicKeys, featureNames)).ToList(), page, pageSize, total);
     }
 
-    public async Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default)
+    public Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default)
+        => ListFeaturesAsync(page, pageSize, null, ct);
+
+    public async Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, string? search, CancellationToken ct = default)
     {
         if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
             return Page(Array.Empty<FeatureDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
         (page, pageSize) = NormalizePage(page, pageSize);
         var query = _db.Features.AsNoTracking();
+        if (NormalizeSearch(search) is { } term)
+            query = query.Where(x => x.Key.Contains(term) || x.Name.ToLower().Contains(term)
+                || (x.Description != null && x.Description.ToLower().Contains(term)));
         var total = await query.CountAsync(ct);
         var rows = await query.OrderBy(x => x.Key).Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
-        return Page(rows.Select(ToFeatureDto).ToList(), page, pageSize, total);
+        // Usage for the whole page in two grouped queries (LoadFeatureUsageAsync).
+        var usage = await LoadFeatureUsageAsync(rows.Select(x => x.Key).ToList(), ct);
+        return Page(rows.Select(row =>
+        {
+            var (planCount, plans, overrideCount) = usage[row.Key];
+            return ToFeatureDto(row) with
+            {
+                PlanUsageCount = planCount, PlanUsage = plans, OverrideUsageCount = overrideCount
+            };
+        }).ToList(), page, pageSize, total);
+    }
+
+    // Search terms are operator/customer typing, not a query language:
+    // trimmed, lower-cased (stored keys/codes compare in lower case),
+    // length-capped, blank means unfiltered.
+    private static string? NormalizeSearch(string? search)
+    {
+        if (string.IsNullOrWhiteSpace(search)) return null;
+        var term = search.Trim().ToLowerInvariant();
+        return term.Length <= 100 ? term : term[..100];
     }
 
     // Deliberately not service-guarded (D-030): plan-version metadata is global (no tenant
@@ -416,7 +464,8 @@ public sealed partial class SubscriptionService
                     featureNames is not null && featureNames.TryGetValue(x.FeatureKey, out var n) ? n : x.Feature?.Name)).ToArray());
 
     private static FeatureDto ToFeatureDto(SubscriptionFeature feature)
-        => new(feature.Key, feature.Name, feature.Description, feature.Type, feature.Unit, feature.PubliclyDisplayed, feature.UnlimitedAllowed, feature.Active, feature.Mandatory);
+        => new(feature.Key, feature.Name, feature.Description, feature.Type, feature.Unit, feature.PubliclyDisplayed, feature.UnlimitedAllowed, feature.Active, feature.Mandatory,
+            IsKnownKey: KnownEntitlementKeys.IsKnown(feature.Key));
 
     private static string? CleanDescription(string? value)
     {

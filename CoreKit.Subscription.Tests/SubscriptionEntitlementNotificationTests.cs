@@ -277,7 +277,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         _notifier.Clear();
 
         var created = await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("online_ordering", "Online ordering", null, EntitlementType.Boolean)));
+            new FeatureInput("online_ordering", "Online ordering", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true));
 
         Assert.True(created.IsSuccess);
         Assert.Equal(new[] { "online_ordering" }, _notifier.FeatureNotifications);
@@ -314,8 +314,8 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
 
     private async Task AddFeaturesAsync()
     {
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
     }
 
     private async Task<PlanDto> CreatePublishedPlanAsync(string code, int trialDays = 0, decimal monthlyPrice = 1000m)

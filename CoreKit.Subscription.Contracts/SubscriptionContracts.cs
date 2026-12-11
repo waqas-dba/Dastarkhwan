@@ -39,7 +39,9 @@ public static class EntitlementSources
 /// <summary>One catalogue feature. Mandatory (B2, 2026-12-11) is the flag the
 /// platform plan designer already sends as <c>mandatory</c>: every plan version
 /// that is published or assigned must include an active mandatory feature —
-/// a Boolean switched on, a Numeric carrying a limit or unlimited. Drafts may
+/// a Boolean switched on, a Numeric carrying a limit ABOVE 0 or unlimited
+/// (a limit of 0 grants nothing, so it does not satisfy the mandate).
+/// Drafts may
 /// still be incomplete while they are being edited.</summary>
 public sealed record FeatureInput(string Key, string Name, string? Description, EntitlementType Type, string? Unit = null, bool PubliclyDisplayed = true, bool UnlimitedAllowed = false, bool Mandatory = false);
 public sealed record CreatePlanRequest(string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
@@ -48,12 +50,23 @@ public sealed record CreatePlanRequest(string Code, string Name, string? Descrip
 public sealed record UpdateDraftPlanRequest(string Name, string? Description, string Category, PlanVisibility Visibility,
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
     int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
-public sealed record CreateFeatureRequest(FeatureInput Feature);
+/// <summary>Create a catalogue feature. AcknowledgeUnknownKey is the
+/// operator's explicit acknowledgement that Key is NOT one of the
+/// <see cref="KnownEntitlementKeys"/> the application actually reads: a
+/// custom key is stored and can be put on plans, but no module enforces it
+/// until code is taught to read it. Without the acknowledgement an unknown
+/// key is refused (subscription.feature_key_unknown) so a typo of a known
+/// key can never silently create a dead feature. Ignored for known keys.</summary>
+public sealed record CreateFeatureRequest(FeatureInput Feature, bool AcknowledgeUnknownKey = false);
 /// <summary>Edit a feature's display facts (Lane D): name, description,
 /// unit, pricing visibility and unlimited-allowed. Key and kind are
 /// immutable and therefore absent.</summary>
 public sealed record UpdateFeatureRequest(string Name, string? Description, string? Unit = null,
-    bool PubliclyDisplayed = true, bool UnlimitedAllowed = false, bool Mandatory = false);
+    bool PubliclyDisplayed = true, bool UnlimitedAllowed = false, bool Mandatory = false,
+    // Optional kind assertion: when sent it must equal the stored kind (and,
+    // for a known key, the registry kind) or the edit is refused with
+    // subscription.feature_kind_mismatch. Kind itself never changes.
+    EntitlementType? Type = null);
 public sealed record PublishPlanRequest(DateTime EffectiveAtUtc);
 public sealed record PlanDto(Guid Id, string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
     PlanStatus Status, int DisplayOrder, bool Recommended, Guid? PublishedVersionId, int? PublishedVersionNumber,
@@ -62,8 +75,76 @@ public sealed record PlanDto(Guid Id, string Code, string Name, string? Descript
     // Lane D: when the projected published version actually goes live, so
     // platform wording can distinguish "published, starts on X" from live.
     DateTime? PublishedVersionEffectiveAtUtc = null);
+/// <summary>One plan using a feature (any version, draft included).</summary>
+public sealed record FeaturePlanUsageDto(Guid PlanId, string Code, string Name);
+/// <summary>One catalogue feature. The trailing usage fields are additive:
+/// PlanUsageCount is the number of DISTINCT plans referencing the feature
+/// in any version; PlanUsage names at most 10 of them (ordered by code);
+/// OverrideUsageCount is the number of tenant subscription overrides
+/// referencing it. A feature is deletable exactly when both counts are 0.
+/// IsKnownKey marks a key the application actually reads
+/// (<see cref="KnownEntitlementKeys"/>).</summary>
 public sealed record FeatureDto(string Key, string Name, string? Description, EntitlementType Type, string? Unit,
-    bool PubliclyDisplayed, bool UnlimitedAllowed, bool Active, bool Mandatory = false);
+    bool PubliclyDisplayed, bool UnlimitedAllowed, bool Active, bool Mandatory = false,
+    int PlanUsageCount = 0, IReadOnlyList<FeaturePlanUsageDto>? PlanUsage = null,
+    int OverrideUsageCount = 0, bool IsKnownKey = false);
+/// <summary>One entitlement key the application code actually reads, with
+/// the kind it must be created as, what it controls in plain English, and
+/// the menu/module group it belongs to.</summary>
+public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, string Purpose, string Group);
+
+/// <summary>
+/// The single backend source of truth for entitlement keys consumed by
+/// application code (audited 2026-12-11: every GetEntitlementAsync /
+/// HasFeatureAsync call site resolves to one of these seven, through
+/// Store's StoreFeatureKeys constants — that class stays a literal mirror
+/// because Store.Contracts references no other project by architecture
+/// rule; a Store.Tests pin asserts the two never drift). Feature creation
+/// validates against this registry: a known key created with the wrong
+/// kind is refused, and an unknown key needs the operator's explicit
+/// acknowledgement. Adding a key here without code that reads it, or code
+/// that reads a key absent here, breaks the contract this registry states.
+/// </summary>
+public static class KnownEntitlementKeys
+{
+    public const string StoreMaxBranches = "store.max_branches";
+    public const string OrderingDineIn = "ordering.dine_in";
+    public const string OrderingTakeaway = "ordering.takeaway";
+    public const string OrderingWhatsApp = "ordering.whatsapp";
+    public const string OrderingDelivery = "ordering.delivery";
+    public const string StoreDigitalMenu = "store.digital_menu";
+    public const string StorefrontCustomization = "storefront.customization";
+
+    public static IReadOnlyList<KnownEntitlementKeyDto> All { get; } = new[]
+    {
+        new KnownEntitlementKeyDto(StoreMaxBranches, EntitlementType.Numeric,
+            "Maximum number of branches the business may have open at once.", "Store"),
+        new KnownEntitlementKeyDto(StoreDigitalMenu, EntitlementType.Boolean,
+            "Shows the business's digital menu on its public store page.", "Store"),
+        new KnownEntitlementKeyDto(OrderingDineIn, EntitlementType.Boolean,
+            "Allows dine-in ordering at the business's tables.", "Ordering"),
+        new KnownEntitlementKeyDto(OrderingTakeaway, EntitlementType.Boolean,
+            "Allows takeaway (pickup) ordering.", "Ordering"),
+        new KnownEntitlementKeyDto(OrderingWhatsApp, EntitlementType.Boolean,
+            "Allows ordering through WhatsApp.", "Ordering"),
+        new KnownEntitlementKeyDto(OrderingDelivery, EntitlementType.Boolean,
+            "Allows delivery ordering.", "Ordering"),
+        new KnownEntitlementKeyDto(StorefrontCustomization, EntitlementType.Boolean,
+            "Allows customizing the public storefront's theme and colours.", "Storefront"),
+    };
+
+    private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =
+        All.ToDictionary(x => x.Key, StringComparer.Ordinal);
+
+    public static bool IsKnown(string? key)
+        => key is not null && ByKey.ContainsKey(key.Trim().ToLowerInvariant());
+
+    public static bool TryGet(string? key, out KnownEntitlementKeyDto known)
+    {
+        known = null!;
+        return key is not null && ByKey.TryGetValue(key.Trim().ToLowerInvariant(), out known!);
+    }
+}
 public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, PlanStatus Status,
     decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays, int GracePeriodDays,
     DateTime? EffectiveAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
@@ -223,6 +304,17 @@ public interface IPlatformSubscriptionService
         => Task.FromResult(SubscriptionResult<FeatureDto>.Fail("subscription.not_found", "Feature was not found.", 404));
     Task<SubscriptionResult<FeatureDto>> SetFeatureActiveAsync(string key, bool active, CancellationToken ct = default);
     Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default);
+    /// <summary>Searchable plan list: search matches plan code, name or
+    /// category (case-insensitive substring; null/blank = unfiltered).
+    /// Default body keeps test fakes compiling; SubscriptionService
+    /// implements the filtered query.</summary>
+    Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, string? search, CancellationToken ct = default)
+        => ListPlansAsync(includePrivate, page, pageSize, ct);
+    /// <summary>The known-entitlement-key registry
+    /// (<see cref="KnownEntitlementKeys"/>), platform-guarded in the
+    /// service like the feature list it feeds.</summary>
+    Task<SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>> ListKnownEntitlementKeysAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>.Success(KnownEntitlementKeys.All));
     Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default);
     /// <summary>
     /// The plan's CURRENT version (D-058): the newest published, already-effective
@@ -236,6 +328,23 @@ public interface IPlatformSubscriptionService
     /// </summary>
     Task<PlanVersionDto?> GetCurrentPlanVersionAsync(Guid planId, CancellationToken ct = default);
     Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default);
+    /// <summary>Searchable feature list: search matches key, name or
+    /// description (case-insensitive substring; null/blank = unfiltered).
+    /// Rows carry plan/override usage. Default body keeps test fakes
+    /// compiling; SubscriptionService implements the filtered query.</summary>
+    Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, string? search, CancellationToken ct = default)
+        => ListFeaturesAsync(page, pageSize, ct);
+    /// <summary>One feature with usage, by key. Default body keeps test
+    /// fakes compiling; SubscriptionService implements it.</summary>
+    Task<SubscriptionResult<FeatureDto>> GetFeatureAsync(string key, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<FeatureDto>.Fail("subscription.not_found", "Feature was not found.", 404));
+    /// <summary>Deletes a feature outright, only when no plan version
+    /// entitlement and no tenant override references it; otherwise
+    /// subscription.feature_in_use (409) naming the usage. Distinct from
+    /// deactivating (SetFeatureActiveAsync). Default body keeps test
+    /// fakes compiling; SubscriptionService implements it.</summary>
+    Task<SubscriptionResult<bool>> DeleteFeatureAsync(string key, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<bool>.Fail("subscription.not_found", "Feature was not found.", 404));
     Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId, IReadOnlyList<EntitlementInput> overrides,
         ChangeSubscriptionRequest request, CancellationToken ct = default);

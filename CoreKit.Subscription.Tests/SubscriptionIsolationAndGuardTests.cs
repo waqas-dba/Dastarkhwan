@@ -56,7 +56,7 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     private async Task<PlanDto> CreatePublishedPlanAsync(SubscriptionService service, string code, decimal monthlyPrice = 1000m)
     {
         Assert.True((await service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
         var created = await service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard",
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
             new[] { new EntitlementInput("digital_menu", true) }));

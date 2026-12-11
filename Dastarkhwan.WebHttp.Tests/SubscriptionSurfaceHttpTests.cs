@@ -404,6 +404,9 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         bool publiclyDisplayed = true, bool unlimitedAllowed = false, string? description = null) => new
     {
         feature = new { key, name, description, type, unit, publiclyDisplayed, unlimitedAllowed },
+        // lane.d_* are custom keys no module reads: creation requires the
+        // operator acknowledgement (feature/plan gap program).
+        acknowledgeUnknownKey = true,
     };
 
     private async Task CreateFeature(string key, string name, int type, string? unit = null,

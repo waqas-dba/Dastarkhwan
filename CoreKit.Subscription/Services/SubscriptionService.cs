@@ -372,17 +372,19 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // that enforced it inline was removed with the move.
 
     // ---------------------------------------------------------------------------
-    // Mandatory features (B2, 2026-12-11). One satisfaction rule, matching the
-    // plan designer's: a Boolean mandatory feature must be switched on; a
-    // Numeric mandatory feature must carry a limit (0 is a stated limit, as
-    // the designer treats it) or unlimited. Publish and every assignment path
+    // Mandatory features (B2, 2026-12-11; numeric-0 rule tightened in the
+    // feature/plan gap program, same day). One satisfaction rule: a Boolean
+    // mandatory feature must be switched on; a Numeric mandatory feature
+    // must carry a limit ABOVE 0 or unlimited — a limit of 0 grants
+    // nothing, so it is the feature being absent wearing a number. Publish
+    // and every assignment path
     // (platform assign, tenant plan request, scheduled plan change) refuse a
     // version missing one; drafts may be incomplete while edited, and an
     // override may never switch a mandatory feature off for one tenant.
     // ---------------------------------------------------------------------------
 
     private static bool SatisfiesMandatory(EntitlementType type, bool? booleanValue, decimal? numericValue, bool unlimited)
-        => type == EntitlementType.Boolean ? booleanValue == true : unlimited || numericValue is not null;
+        => type == EntitlementType.Boolean ? booleanValue == true : unlimited || numericValue is > 0;
 
     private async Task<List<string>> MissingMandatoryKeysAsync(
         IEnumerable<PlanEntitlement> entitlements, CancellationToken ct)
@@ -397,7 +399,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     }
 
     private static string MandatoryMissingMessage(IReadOnlyList<string> keys)
-        => $"This plan is missing mandatory feature(s): {string.Join(", ", keys)}. Add them to the plan before publishing or assigning it.";
+        => $"This plan is missing mandatory feature(s): {string.Join(", ", keys)}. Add them to the plan before publishing or assigning it (a Boolean switched on; a Numeric limit above 0 or unlimited — 0 does not count).";
 
     // Plans that would become unassignable if this feature turned mandatory
     // now: for each published plan, its newest published version and its

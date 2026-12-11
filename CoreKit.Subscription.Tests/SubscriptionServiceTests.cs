@@ -454,7 +454,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // a configured numeric entitlement fails closed.
         await AddFeaturesAsync();
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("extra_seats", "Extra seats", null, EntitlementType.Numeric, "seats")))).IsSuccess);
+            new FeatureInput("extra_seats", "Extra seats", null, EntitlementType.Numeric, "seats"), AcknowledgeUnknownKey: true))).IsSuccess);
         var plan = await CreatePublishedPlanAsync("LIMITS", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(_tenant.Id.Value, plan.Value!.PublishedVersionId!.Value, "limits");
@@ -484,7 +484,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // short-circuits to true at any usage.
         await AddFeaturesAsync();
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("branch_limit", "Branch limit", null, EntitlementType.Numeric, "branches", UnlimitedAllowed: true)))).IsSuccess);
+            new FeatureInput("branch_limit", "Branch limit", null, EntitlementType.Numeric, "branches", UnlimitedAllowed: true), AcknowledgeUnknownKey: true))).IsSuccess);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("BRANCHES", "Plan BRANCHES", null, "Standard",
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
             new[]
@@ -865,7 +865,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invalidCycle = await _service.RequestPlanAsync(new TenantPlanRequest(
             plan.Value!.PublishedVersionId!.Value, (BillingCycle)77, StartTrial: false));
         var invalidFeatureType = await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("invalid_type", "Invalid type", null, (EntitlementType)77)));
+            new FeatureInput("invalid_type", "Invalid type", null, (EntitlementType)77), AcknowledgeUnknownKey: true));
         var nullEntitlementKey = await _service.CreatePlanAsync(new CreatePlanRequest("NULLKEY", "Null key",
             null, "Standard", PlanVisibility.Public, 1, false, 1, 10, "PKR", 0, 0,
             new[] { new EntitlementInput(null!) }));
@@ -2103,8 +2103,8 @@ public sealed class SubscriptionServiceTests : IDisposable
 
     private async Task AddFeaturesAsync()
     {
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
     }
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, int trialDays, decimal monthlyPrice = 1000m)

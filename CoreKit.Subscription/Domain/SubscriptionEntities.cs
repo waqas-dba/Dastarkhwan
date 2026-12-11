@@ -50,8 +50,9 @@ public sealed class SubscriptionFeature
     public bool PubliclyDisplayed { get; set; }
     public bool UnlimitedAllowed { get; set; }
     public bool Active { get; set; }
-    // B2: a mandatory feature must be included (Boolean on; Numeric limit or
-    // unlimited) in every plan version that gets published or assigned.
+    // B2: a mandatory feature must be included (Boolean on; Numeric limit
+    // above 0 or unlimited — 0 grants nothing) in every plan version that
+    // gets published or assigned.
     public bool Mandatory { get; set; }
     public DateTime CreatedAtUtc { get; set; }
 }

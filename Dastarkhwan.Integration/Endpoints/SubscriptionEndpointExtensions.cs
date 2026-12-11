@@ -23,8 +23,8 @@ public static class SubscriptionEndpointExtensions
         // one reusable public policy, IP-partitioned fixed window; this path
         // is not /qr-scoped, so it lands in the generous 60/min/IP partition,
         // the established public posture of the /s storefront reads).
-        group.MapGet("/plans", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
-            Results.Ok(await service.ListPlansAsync(false, page ?? 1, pageSize ?? 20, ct)))
+        group.MapGet("/plans", async (int? page, int? pageSize, string? search, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListPlansAsync(false, page ?? 1, pageSize ?? 20, search, ct)))
             .AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         group.MapGet("/current", async (ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
             ToHttp(await TenantNameEnricher.EnrichCurrentAsync(await service.GetCurrentAsync(ct), tenants, ct)))
@@ -85,8 +85,8 @@ public static class SubscriptionEndpointExtensions
     public static IEndpointRouteBuilder MapPlatformSubscriptions(this IEndpointRouteBuilder app, string prefix = "/subscriptions")
     {
         var group = app.MapGroup(prefix).WithTags("Platform.Subscriptions");
-        group.MapGet("/plans", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
-            Results.Ok(await service.ListPlansAsync(true, page ?? 1, pageSize ?? 50, ct)))
+        group.MapGet("/plans", async (int? page, int? pageSize, string? search, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListPlansAsync(true, page ?? 1, pageSize ?? 50, search, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/plans/{planId:guid}/versions", async (Guid planId, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListPlanVersionsAsync(planId, ct)))
@@ -106,8 +106,17 @@ public static class SubscriptionEndpointExtensions
         group.MapPut("/plans/{planId:guid}/status/{status}", async (Guid planId, PlanStatus status, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.SetPlanStatusAsync(planId, status, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
-        group.MapGet("/features", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
-            Results.Ok(await service.ListFeaturesAsync(page ?? 1, pageSize ?? 100, ct)))
+        group.MapGet("/features", async (int? page, int? pageSize, string? search, ISubscriptionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListFeaturesAsync(page ?? 1, pageSize ?? 100, search, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // The known-entitlement-key registry: exactly the keys application
+        // code reads, with required kind + purpose + group, so the plan
+        // designer offers real keys instead of free-typed guesses.
+        group.MapGet("/known-entitlement-keys", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.ListKnownEntitlementKeysAsync(ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/features/{key}", async (string key, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetFeatureAsync(key, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/features", async (CreateFeatureRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.CreateFeatureAsync(request, ct)))
@@ -117,6 +126,12 @@ public static class SubscriptionEndpointExtensions
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPut("/features/{key}/active", async (string key, bool active, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.SetFeatureActiveAsync(key, active, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // Safe delete: only while no plan version / tenant override
+        // references the feature (409 subscription.feature_in_use naming
+        // the usage otherwise). Deactivation stays the retire path.
+        group.MapDelete("/features/{key}", async (string key, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteFeatureAsync(key, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/{tenantId:guid}/assign", async (Guid tenantId, CustomSubscriptionAgreementRequest request,
             ISubscriptionService service, CancellationToken ct) =>

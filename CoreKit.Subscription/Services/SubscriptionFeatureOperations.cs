@@ -1,4 +1,5 @@
 using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Validation;
 using Microsoft.EntityFrameworkCore;
 
@@ -26,6 +27,18 @@ public sealed partial class SubscriptionService
         if (string.IsNullOrWhiteSpace(key)) return Fail<FeatureDto>("subscription.validation", "Feature key is required.");
         var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == key.Trim().ToLowerInvariant(), ct);
         if (row is null) return Fail<FeatureDto>("subscription.not_found", "Feature was not found.", 404);
+        // Kind truth (feature/plan gap program): kind is immutable, and for
+        // a known key the registry kind is the only kind the consuming code
+        // understands. A request asserting a different kind, or a stored
+        // row whose kind already disagrees with the registry (legacy data
+        // created before the registry), is refused outright instead of
+        // letting the edit bless a feature that can never grant anything.
+        if (request.Type is { } asserted && asserted != row.Type)
+            return Fail<FeatureDto>("subscription.feature_kind_mismatch",
+                $"Feature '{row.Key}' is a {row.Type} feature and its kind cannot be changed to {asserted}. Delete it (when unused) and recreate it, or create a different key.", 409);
+        if (KnownEntitlementKeys.TryGet(row.Key, out var known) && known.Type != row.Type)
+            return Fail<FeatureDto>("subscription.feature_kind_mismatch",
+                $"Feature '{row.Key}' is stored as {row.Type} but the application reads it as {known.Type}, so it can never take effect. Remove it from every plan, delete it, and recreate it as {known.Type}.", 409);
 
         // Same shape rules as creation (name/unit/description limits),
         // validated through the one FeatureInputValidator with the stored
@@ -54,6 +67,100 @@ public sealed partial class SubscriptionService
         await AddAuditAsync(null, "feature.updated", "feature", Guid.Empty, row.Key, ct);
         await _db.SaveChangesAsync(ct);
         NotifyFeatureEntitlementChanged(row.Key);
-        return SubscriptionResult<FeatureDto>.Success(ToFeatureDto(row));
+        return SubscriptionResult<FeatureDto>.Success(await ToFeatureDtoWithUsageAsync(row, ct));
+    }
+
+    /// <summary>The known-entitlement-key registry, for the plan designer:
+    /// exactly the keys application code reads, with the kind each must be
+    /// created as. Platform-guarded like the feature list it feeds.</summary>
+    public async Task<SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>> ListKnownEntitlementKeysAsync(CancellationToken ct = default)
+    {
+        if (await GuardPlatformAsync<IReadOnlyList<KnownEntitlementKeyDto>>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        return SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>.Success(KnownEntitlementKeys.All);
+    }
+
+    public async Task<SubscriptionResult<FeatureDto>> GetFeatureAsync(string key, CancellationToken ct = default)
+    {
+        if (await GuardPlatformAsync<FeatureDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        if (string.IsNullOrWhiteSpace(key)) return Fail<FeatureDto>("subscription.validation", "Feature key is required.");
+        var row = await _db.Features.AsNoTracking().FirstOrDefaultAsync(x => x.Key == key.Trim().ToLowerInvariant(), ct);
+        if (row is null) return Fail<FeatureDto>("subscription.not_found", "Feature was not found.", 404);
+        return SubscriptionResult<FeatureDto>.Success(await ToFeatureDtoWithUsageAsync(row, ct));
+    }
+
+    /// <summary>
+    /// Safe delete: a feature may be removed outright only while nothing
+    /// references it — no plan version entitlement (drafts included: a
+    /// draft referencing it is work in progress, not garbage) and no
+    /// tenant subscription override. Subscription entitlements resolve
+    /// through plan versions, so the plan check covers them. Refusal
+    /// names the usage so the operator knows what to clear first.
+    /// Deactivation remains the way to retire a feature that history
+    /// still references.
+    /// </summary>
+    public async Task<SubscriptionResult<bool>> DeleteFeatureAsync(string key, CancellationToken ct = default)
+    {
+        if (await GuardPlatformAsync<bool>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        if (string.IsNullOrWhiteSpace(key)) return Fail<bool>("subscription.validation", "Feature key is required.");
+        var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == key.Trim().ToLowerInvariant(), ct);
+        if (row is null) return Fail<bool>("subscription.not_found", "Feature was not found.", 404);
+        var usage = await LoadFeatureUsageAsync(new[] { row.Key }, ct);
+        var (planCount, plans, overrideCount) = usage[row.Key];
+        if (planCount > 0 || overrideCount > 0)
+        {
+            var parts = new List<string>();
+            if (planCount > 0)
+                parts.Add($"{planCount} plan(s) ({string.Join(", ", plans.Select(x => x.Code))}{(planCount > plans.Count ? ", …" : "")})");
+            if (overrideCount > 0)
+                parts.Add($"{overrideCount} tenant override(s)");
+            return Fail<bool>("subscription.feature_in_use",
+                $"Feature '{row.Key}' is used by {string.Join(" and ", parts)} and cannot be deleted. Remove it from those plans/overrides first, or deactivate it instead.", 409);
+        }
+        _db.Features.Remove(row);
+        await AddAuditAsync(null, "feature.deleted", "feature", Guid.Empty, row.Key, ct);
+        await _db.SaveChangesAsync(ct);
+        NotifyFeatureEntitlementChanged(row.Key);
+        return SubscriptionResult<bool>.Success(true);
+    }
+
+    // Usage for a set of feature keys in TWO queries total (never per-row):
+    // distinct (feature, plan) pairs across every plan version, and
+    // override counts grouped by key. Plan names are bounded to the first
+    // 10 by code; the count is the true distinct-plan total.
+    private async Task<Dictionary<string, (int PlanCount, IReadOnlyList<FeaturePlanUsageDto> Plans, int OverrideCount)>>
+        LoadFeatureUsageAsync(IReadOnlyCollection<string> keys, CancellationToken ct)
+    {
+        var result = keys.ToDictionary(k => k,
+            _ => (0, (IReadOnlyList<FeaturePlanUsageDto>)Array.Empty<FeaturePlanUsageDto>(), 0),
+            StringComparer.Ordinal);
+        if (keys.Count == 0) return result;
+        var planRows = await _db.PlanEntitlements.AsNoTracking()
+            .Where(x => keys.Contains(x.FeatureKey))
+            .Select(x => new { x.FeatureKey, x.PlanVersion.PlanId, x.PlanVersion.Plan.Code, x.PlanVersion.Plan.Name })
+            .Distinct().ToListAsync(ct);
+        var overrideRows = await _db.Overrides.AsNoTracking()
+            .Where(x => keys.Contains(x.FeatureKey))
+            .GroupBy(x => x.FeatureKey)
+            .Select(g => new { Key = g.Key, Count = g.Count() }).ToListAsync(ct);
+        foreach (var group in planRows.GroupBy(x => x.FeatureKey))
+        {
+            var plans = group.OrderBy(x => x.Code, StringComparer.Ordinal)
+                .Select(x => new FeaturePlanUsageDto(x.PlanId, x.Code, x.Name)).ToList();
+            result[group.Key] = (plans.Count, plans.Take(10).ToList(), result[group.Key].Item3);
+        }
+        foreach (var row in overrideRows)
+            result[row.Key] = (result[row.Key].Item1, result[row.Key].Item2, row.Count);
+        return result;
+    }
+
+    private async Task<FeatureDto> ToFeatureDtoWithUsageAsync(SubscriptionFeature row, CancellationToken ct)
+    {
+        var usage = await LoadFeatureUsageAsync(new[] { row.Key }, ct);
+        var (planCount, plans, overrideCount) = usage[row.Key];
+        return ToFeatureDto(row) with
+        {
+            PlanUsageCount = planCount, PlanUsage = plans,
+            OverrideUsageCount = overrideCount, IsKnownKey = KnownEntitlementKeys.IsKnown(row.Key)
+        };
     }
 }

@@ -117,12 +117,12 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
     private async Task AddFeaturesAsync()
     {
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
+            new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput("internal_flag", "Internal flag", null, EntitlementType.Boolean,
-                PubliclyDisplayed: false)))).IsSuccess);
+                PubliclyDisplayed: false), AcknowledgeUnknownKey: true))).IsSuccess);
     }
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, decimal monthlyPrice = 1000m)

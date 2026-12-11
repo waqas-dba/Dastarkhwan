@@ -722,7 +722,7 @@ public sealed partial class SubscriptionService
             // B2: an override may raise a mandatory feature for one tenant,
             // never switch it off — mandatory means every agreement has it.
             if (feature.Mandatory && !SatisfiesMandatory(feature.Type, value.BooleanValue, value.NumericValue, value.Unlimited))
-                return $"Feature '{key}' is mandatory and cannot be switched off by an override.";
+                return $"Feature '{key}' is mandatory and cannot be switched off by an override (a Boolean must stay on; a Numeric limit must stay above 0 or unlimited).";
         }
         return null;
     }

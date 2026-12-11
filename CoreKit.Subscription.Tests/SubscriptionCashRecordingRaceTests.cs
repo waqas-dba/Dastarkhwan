@@ -84,9 +84,9 @@ public sealed class SubscriptionCashRecordingRaceTests : IDisposable
     private async Task<InvoiceDto> OpenInvoiceAsync()
     {
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
+            new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("RACE", "Plan RACE", null, "Standard",
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
             new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));

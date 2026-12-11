@@ -37,6 +37,10 @@ public static class StoreServiceCollectionExtensions
         services.AddScoped<StoreResolver>();
         services.AddScoped<IStoreResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IBranchResolver>(sp => sp.GetRequiredService<StoreResolver>());
+        // Public-ordering program: the branch-table name read Orders
+        // composes the dine-in WhatsApp handoff from — its own scoped
+        // interface, like the resolvers beside it.
+        services.AddScoped<IBranchTableResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IStoreAvailability>(sp => sp.GetRequiredService<StoreResolver>());
         // D-118: the ordering-settings read port Orders prices placements
         // with — its own scoped interface, like the resolvers beside it.

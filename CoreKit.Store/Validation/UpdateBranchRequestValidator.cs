@@ -7,7 +7,8 @@ namespace CoreKit.Store.Validation;
 /// <summary>
 /// Validates the shape of a branch scalar replace. Rules lifted verbatim from
 /// StoreService.UpdateBranchAsync, in the order the service checks them: the
-/// cleaned name required, at most 160; the contact copies plausible
+/// cleaned name required, at most 160; the contact phone plausible and the
+/// WhatsApp copy (when supplied) a Pakistani mobile normalizable to +92…
 /// (StoreService.ValidateBranchContacts, delegated — a null contact is valid,
 /// it clears the branch's override); the timezone a recognized IANA id
 /// (StoreService.NormalizeBranchTimezone).

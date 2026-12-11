@@ -1300,6 +1300,26 @@ public interface IBranchResolver
 }
 
 /// <summary>
+/// Server-side branch-table name resolution for other modules
+/// (public-ordering program): a dine-in order carries only the table's
+/// id (Orders' snapshot-by-value discipline), and the customer's
+/// WhatsApp handoff message names the table — resolved here from
+/// Store's own row, never from client input. Same terms as
+/// <see cref="IBranchResolver"/>: explicit tenant, trusted server
+/// callers only (the ids must come from a server-side association —
+/// the placed order — never from request data, STR-SEC-017), and a
+/// table that does not belong to the named tenant AND branch answers
+/// null, indistinguishable from a missing one. The table's active
+/// flag is deliberately NOT a leg: a historical order's table may
+/// have been deactivated since, and its name is still the truthful
+/// display fact (the branch-name-on-receipt precedent).
+/// </summary>
+public interface IBranchTableResolver
+{
+    Task<string?> GetTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default);
+}
+
+/// <summary>
 /// The ordering settings of one branch, composed for order placement
 /// (D-118, F1): the branch's flat delivery fee and service-area radius, the
 /// PARENT STORE's tax rate (resolved inside the reader, so consumers see one

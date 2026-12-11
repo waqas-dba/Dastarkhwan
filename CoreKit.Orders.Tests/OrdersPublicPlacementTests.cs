@@ -126,4 +126,25 @@ public sealed class OrdersPublicPlacementTests : IDisposable
             OrdersSeed.Slug, placed.Value.OrderNumber, "03009999999");
         Assert.False(wrongPhone.IsSuccess);
     }
+
+    [Theory]
+    [InlineData(OrderType.WalkIn)]
+    [InlineData(OrderType.DineIn)]
+    [InlineData((OrderType)99)]
+    public async Task A_non_public_order_type_is_refused_and_creates_nothing(OrderType type)
+    {
+        // Public-ordering program (audit S4): the anonymous plane mints
+        // takeaway/delivery only — WalkIn/DineIn/undefined types are a
+        // request-shape refusal (orders.validation), never a persisted
+        // order with a type the customer plane must not create.
+        var s = Build();
+        var result = await s.Service.PlacePublicOrderAsync(
+            OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, $"pub-type-{(int)type}") with { OrderType = type });
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.validation", result.Failure!.Code);
+        Assert.Equal(400, result.Failure.HttpStatus);
+        Assert.Equal(0, (await s.Service.ListOrdersAsync(new OrderListQuery())).TotalCount);
+    }
 }

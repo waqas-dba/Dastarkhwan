@@ -92,6 +92,20 @@ public sealed class CreateStaffOrderRequestValidator : AbstractValidator<CreateS
             .Must(intent => intent is null || Enum.IsDefined(intent.Value))
             .WithMessage("A payment intent must be a defined payment intent.");
 
+        // Defined-value symmetry (public-ordering program, audit S4):
+        // an undefined numeric OrderType (e.g. 99) fell through the
+        // funnel's Takeaway legs and persisted. Every DEFINED type
+        // stays shape-valid here — DineIn's refusal on this plane is
+        // the service's session-link rule, not request shape, and
+        // WalkIn is a legitimate staff counter sale. (Channel needs no
+        // rule: the service's Staff/WhatsApp channel gate runs before
+        // this validator and refuses every other value, defined or
+        // not. The session/QR requests carry no OrderType at all —
+        // the server sets DineIn — so no rule exists there.)
+        RuleFor(request => request.OrderType)
+            .Must(type => Enum.IsDefined(type))
+            .WithMessage("An order type must be a defined order type.");
+
         // Discount shape (D-118): stray discount fields on a None type are
         // rejected rather than silently ignored; a real discount needs a
         // clean positive ≤ 2dp value (percent ≤ 100) and a reason ≤ 500.

@@ -210,8 +210,10 @@ public sealed class StoreServiceTests : IDisposable
         Assert.Equal("Al Noor — Revised", updated.Value!.Name);
         Assert.Equal("+92 300 1234567", updated.Value.Phone);
         // The store's contact and WhatsApp numbers may be the same number (owner's
-        // contact-number model): no uniqueness applies to either field.
-        Assert.Equal(updated.Value.Phone, updated.Value.WhatsAppNumber);
+        // contact-number model): no uniqueness applies to either field. The
+        // WhatsApp copy is stored canonical (+92…, audit S7); the display
+        // phone keeps the owner's spelling.
+        Assert.Equal("+923001234567", updated.Value.WhatsAppNumber);
         Assert.NotNull(updated.Value.UpdatedAtUtc);
         var audit = await _db.AuditLogs.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && x.Operation == "store.profile_updated").SingleAsync();

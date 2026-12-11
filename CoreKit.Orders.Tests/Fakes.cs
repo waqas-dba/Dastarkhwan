@@ -308,6 +308,30 @@ public sealed class FakeTableContextResolver : ITableContextResolver
 }
 
 /// <summary>
+/// Test double for Store's branch-table name resolver (public-ordering
+/// program): a name answers only for the exact (tenant, branch, table)
+/// triple registered — every other triple is null, exactly like the
+/// real resolver's tenant+branch predicate. Every call is recorded so
+/// a test can prove Orders resolved under the order's own tenant and
+/// branch, never from client input.
+/// </summary>
+public sealed class FakeBranchTableResolver : IBranchTableResolver
+{
+    private readonly Dictionary<(Guid TenantId, Guid BranchId, Guid TableId), string> _names = new();
+
+    public List<(Guid TenantId, Guid BranchId, Guid TableId)> Calls { get; } = new();
+
+    public void AddTable(Guid tenantId, Guid branchId, Guid tableId, string name)
+        => _names[(tenantId, branchId, tableId)] = name;
+
+    public Task<string?> GetTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+    {
+        Calls.Add((tenantId, branchId, tableId));
+        return Task.FromResult(_names.TryGetValue((tenantId, branchId, tableId), out var name) ? name : null);
+    }
+}
+
+/// <summary>
 /// Test double for Catalog's public-order resolver (D-123, B-01): an explicit
 /// code book — a code resolves only when the test registered it, exactly like
 /// the real resolver answering from the published snapshot; an unregistered

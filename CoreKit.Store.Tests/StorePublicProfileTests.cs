@@ -180,7 +180,7 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.Equal("https://karachikitchen.example/logo.png", profile.LogoUrl);
         Assert.Equal("https://karachikitchen.example/cover.png", profile.CoverUrl);
         Assert.Equal("03001112222", profile.Phone);
-        Assert.Equal("03009998888", profile.WhatsAppNumber);
+        Assert.Equal("+923009998888", profile.WhatsAppNumber); // WhatsApp stored canonical +92… (audit S7)
         Assert.Equal("https://karachikitchen.example", profile.WebsiteUrl);
         Assert.True(profile.DigitalMenuEnabled);
         var main = Assert.Single(profile.Branches);
@@ -592,10 +592,10 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.Equal(2, profile!.Branches.Count);
         var main = profile.Branches.Single(x => x.IsMain);
         Assert.Equal("03001112222", main.Phone);
-        Assert.Equal("03009998888", main.WhatsAppNumber);
+        Assert.Equal("+923009998888", main.WhatsAppNumber);
         var over = profile.Branches.Single(x => !x.IsMain);
         Assert.Equal("03215556666", over.Phone);
-        Assert.Equal("03217778888", over.WhatsAppNumber);
+        Assert.Equal("+923217778888", over.WhatsAppNumber);
     }
 
     // ---------------------------------------------------------- digital menu

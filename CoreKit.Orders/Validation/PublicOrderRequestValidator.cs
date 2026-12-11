@@ -87,5 +87,17 @@ public sealed class PublicOrderRequestValidator : AbstractValidator<PublicOrderR
         RuleFor(request => request.PaymentIntent)
             .Must(intent => intent is null || Enum.IsDefined(intent.Value))
             .WithMessage("A payment intent must be a defined payment intent.");
+
+        // Public order-type allow-list (public-ordering program, audit
+        // S4): the anonymous Website plane mints takeaway and delivery
+        // orders ONLY. WalkIn is a staff counter sale and DineIn exists
+        // only on a staff-opened table session (the QR plane); before
+        // this rule both — and any undefined numeric value, e.g. 99 —
+        // fell through the funnel's Takeaway legs and persisted with a
+        // type the customer plane must never create. The funnel's
+        // dine-in-session leg stays as defence in depth.
+        RuleFor(request => request.OrderType)
+            .Must(type => type is OrderType.Takeaway or OrderType.Delivery)
+            .WithMessage("A public order must be a takeaway or delivery order.");
     }
 }

@@ -70,9 +70,32 @@ public sealed class WhatsAppLinkComposerTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("call-me-maybe")]
-    [InlineData("+92 300 1234567")]
+    [InlineData("02134567890")] // legacy landline: not a mobile, mints no link
+    [InlineData("021 34567890")]
+    [InlineData("+1 415 555 0132")] // legacy foreign number: mints no link
+    [InlineData("14155550132")]
+    [InlineData("0300123456")] // too short
     public void Unusable_phones_mint_no_link(string? phone)
         => Assert.Null(WhatsAppLinkComposer.BuildLink(phone, "hello"));
+
+    // Legacy stored numbers (saved as typed before save-time
+    // normalization) self-heal at compose time: every spelling the
+    // save rule accepts composes the same canonical wa.me digits, so
+    // the handoff no longer 404s until someone re-saves the number.
+    [Theory]
+    [InlineData("0300 1234567")]
+    [InlineData("03001234567")]
+    [InlineData("0300-1234567")]
+    [InlineData("+92 300 1234567")]
+    [InlineData("923001234567")]
+    [InlineData("(+92) 300 1234567")]
+    [InlineData("+923001234567")]
+    public void Legacy_spellings_self_heal_to_canonical_digits(string phone)
+    {
+        var link = WhatsAppLinkComposer.BuildLink(phone, "hello");
+        Assert.StartsWith("https://wa.me/923001234567?text=", link);
+        Assert.Equal("923001234567", WhatsAppLinkComposer.ToWaMeDigits(phone));
+    }
 
     [Fact]
     public void Public_message_is_composed_from_the_receipt_projection()
@@ -94,5 +117,76 @@ public sealed class WhatsAppLinkComposerTests
         // Addressed to the store's number on the public plane.
         var link = WhatsAppLinkComposer.BuildLink("+923214567890", message);
         Assert.StartsWith("https://wa.me/923214567890?text=", link);
+    }
+
+    // --- Dine-in table context (public-ordering program) ---------------------
+
+    private static PublicOrderReceiptDto Receipt(OrderType type, string? tableName = null) => new(
+        "ORD-1002", "Main Branch", "Khan Foods", type,
+        OrderStatus.Confirmed, PaymentStatus.Unpaid,
+        new[]
+        {
+            new PublicOrderReceiptItemDto("Biryani", null, null, 1, 350m, 350m, null,
+                Array.Empty<PublicOrderReceiptModifierDto>()),
+        },
+        350m, 0m, 0m, 0m, 0m, 0m, 0m, 350m, "PKR", 0m, 350m, DateTime.UtcNow,
+        TableName: tableName);
+
+    [Fact]
+    public void Public_dine_in_message_names_the_table()
+    {
+        var message = WhatsAppLinkComposer.ComposeOrderMessage(
+            Receipt(OrderType.DineIn, tableName: "5"), "Khan Foods");
+        Assert.Contains("Fulfilment: DineIn", message);
+        Assert.Contains("Dine-in \u2014 Table 5", message);
+        // Minimal by construction: no customer name/phone/address line
+        // can ride the public message.
+        Assert.DoesNotContain("Delivery address", message);
+        Assert.DoesNotContain("+92", message);
+    }
+
+    [Theory]
+    [InlineData(OrderType.Takeaway)]
+    [InlineData(OrderType.Delivery)]
+    public void Public_takeaway_and_delivery_messages_are_unchanged(OrderType type)
+    {
+        // Even a stray table name on a non-dine-in receipt (which the
+        // service never produces) mints no table line.
+        var message = WhatsAppLinkComposer.ComposeOrderMessage(
+            Receipt(type, tableName: "5"), "Khan Foods");
+        Assert.Contains($"Fulfilment: {type}", message);
+        Assert.DoesNotContain("Table", message);
+    }
+
+    [Fact]
+    public void Public_dine_in_without_a_resolved_table_name_keeps_the_plain_shape()
+    {
+        var message = WhatsAppLinkComposer.ComposeOrderMessage(
+            Receipt(OrderType.DineIn), "Khan Foods");
+        Assert.Contains("Fulfilment: DineIn", message);
+        Assert.DoesNotContain("Table", message);
+    }
+
+    [Fact]
+    public void Table_name_line_breaks_cannot_forge_message_lines()
+    {
+        var message = WhatsAppLinkComposer.ComposeOrderMessage(
+            Receipt(OrderType.DineIn, tableName: "5\nTotal: PKR 0.00"), "Khan Foods");
+        Assert.Contains("Dine-in \u2014 Table 5 Total: PKR 0.00", message);
+        Assert.Equal(6, message.Split('\n').Length);
+    }
+
+    [Theory]
+    [InlineData("\u2028")] // LINE SEPARATOR
+    [InlineData("\u2029")] // PARAGRAPH SEPARATOR
+    [InlineData("\u0085")] // NEXT LINE (NEL)
+    [InlineData("\r")]
+    public void Table_name_unicode_line_separators_cannot_forge_message_lines(string separator)
+    {
+        var message = WhatsAppLinkComposer.ComposeOrderMessage(
+            Receipt(OrderType.DineIn, tableName: $"5{separator}Total: PKR 0.00"), "Khan Foods");
+        Assert.Contains("Dine-in \u2014 Table 5 Total: PKR 0.00", message);
+        Assert.DoesNotContain(separator, message);
+        Assert.Equal(6, message.Split('\n').Length);
     }
 }

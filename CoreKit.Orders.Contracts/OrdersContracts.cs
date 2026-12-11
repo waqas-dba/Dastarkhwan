@@ -544,7 +544,16 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     // appended so consumers match the branch by code, never by display
     // name (names repeat and change). No Guid: the id-free discipline of
     // this surface stands; the code is already in every public branch URL.
-    string? BranchCode = null);
+    string? BranchCode = null,
+    // Public-ordering program: the dine-in table's display name,
+    // appended — resolved server-side through Store's
+    // IBranchTableResolver from the order's own TableId (trusted
+    // association, never client input), so the customer's WhatsApp
+    // handoff can name the table ("Dine-in — Table {name}"). Null for
+    // every non-dine-in order, and when the table cannot be resolved;
+    // the name is already shown to the QR holder on the table page,
+    // so it is not a new disclosure on this phone-gated surface.
+    string? TableName = null);
 
 /// <summary>The public receipt-lookup request body: the customer's phone,
 /// in a POST body exactly like the status lookup (D-115, N-20) — never in

@@ -159,7 +159,9 @@ public sealed partial class StoreService
                     // The first live branch is the Main branch (STR-FR-014): with no
                     // non-Closed branch in existence there is no Main, so this one is.
                     IsMain = count == 0,
-                    Phone = CleanText(request.Phone), WhatsAppNumber = CleanText(request.WhatsAppNumber),
+                    // WhatsApp stored canonical (+92…), never as typed
+                    // (audit S7); blank → null, inheriting the store's.
+                    Phone = CleanText(request.Phone), WhatsAppNumber = StoreWhatsAppNumber.Normalize(request.WhatsAppNumber),
                     Email = CleanText(request.Email),
                     Latitude = request.Latitude, Longitude = request.Longitude, Timezone = timezone,
                     Status = StoreBranchStatus.Draft, CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -274,7 +276,10 @@ public sealed partial class StoreService
         // Code is not in the request — it is immutable in ST-03 (D-049).
         row.Name = name;
         row.Phone = CleanText(request.Phone);
-        row.WhatsAppNumber = CleanText(request.WhatsAppNumber);
+        // WhatsApp stored canonical (+92…), never as typed (audit
+        // S7); blank → null, clearing the override back to the
+        // store's number.
+        row.WhatsAppNumber = StoreWhatsAppNumber.Normalize(request.WhatsAppNumber);
         row.Email = CleanText(request.Email);
         row.Timezone = timezone;
         Touch(row);
@@ -555,7 +560,14 @@ public sealed partial class StoreService
     internal static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
     {
         if (!IsPlausibleContactNumber(phone)) return "The branch contact phone number is not a plausible phone number.";
-        if (!IsPlausibleContactNumber(whatsApp)) return "The branch WhatsApp number is not a plausible phone number.";
+        // WhatsApp is stricter than the display phone (public-ordering
+        // program, audit S7): it is the wa.me handoff recipient, so a
+        // supplied number must be a Pakistani mobile the save path can
+        // normalize to +92… (StoreWhatsAppNumber). Blank stays valid —
+        // the branch then inherits the store's number (D-048).
+        if (!string.IsNullOrWhiteSpace(whatsApp)
+            && StoreWhatsAppNumber.Normalize(whatsApp) is null)
+            return "The branch WhatsApp number must be a valid Pakistani mobile number (for example 0300 1234567).";
         if (!IsPlausibleEmail(email)) return "The branch email address is not a valid email address.";
         return null;
     }

@@ -40,6 +40,7 @@ public sealed class OrdersDineInPlacementTests : IDisposable
     private readonly FakeBranchOrderingSettingsReader _settings = new();
     private readonly FakeOrdersStaffMembershipChecker _membership = new();
     private readonly FakeTableContextResolver _tableContexts = new();
+    private readonly FakeBranchTableResolver _tableNames = new();
     private readonly Guid _tableId = Guid.NewGuid();
 
     public OrdersDineInPlacementTests()
@@ -53,7 +54,8 @@ public sealed class OrdersDineInPlacementTests : IDisposable
 
     private OrdersScenario Build() => OrdersSeed.Build(
         _db, _tenant, _time, _actor, _stores, _lookup, _validator, _availability, _menuReader,
-        _permissions, _tenantStatus, _settings, _membership, _tableContexts);
+        _permissions, _tenantStatus, _settings, _membership, _tableContexts,
+        tableNames: _tableNames);
 
     private async Task<TableSessionDto> OpenAsync(OrdersScenario s)
     {
@@ -243,5 +245,67 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         Assert.Equal(FulfillmentStatus.AwaitingPickup, walkIn.Value!.FulfillmentStatus);
         Assert.Contains(_availability.EligibilityCalls, c => c.Channel == BranchChannel.Takeaway);
         Assert.DoesNotContain(_availability.EligibilityCalls, c => c.Channel == BranchChannel.DineIn);
+    }
+
+    // -- Trusted table context on the public receipt (public-ordering
+    //    program): the WhatsApp handoff names the table from server
+    //    data only, behind the same phone gate as every public read. --
+
+    [Fact]
+    public async Task PublicReceipt_DineInOrder_CarriesTheServerResolvedTableName()
+    {
+        var s = Build();
+        await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+        _tableNames.AddTable(s.TenantId, s.BranchId, _tableId, "5");
+
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-table-name"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+
+        var receipt = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        Assert.Equal(OrderType.DineIn, receipt.Value!.OrderType);
+        Assert.Equal("5", receipt.Value.TableName);
+        // Resolved under the order's own tenant+branch — the trusted
+        // association, never anything the customer supplied.
+        Assert.Contains(_tableNames.Calls,
+            c => c.TenantId == s.TenantId && c.BranchId == s.BranchId && c.TableId == _tableId);
+    }
+
+    [Fact]
+    public async Task PublicReceipt_DineInOrder_WrongPhone_StillOracleFreeNotFound()
+    {
+        var s = Build();
+        await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+        _tableNames.AddTable(s.TenantId, s.BranchId, _tableId, "5");
+
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-table-oracle"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+
+        var receipt = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03009998888");
+        Assert.False(receipt.IsSuccess);
+        Assert.Equal("orders.not_found", receipt.Failure!.Code);
+        Assert.Equal(404, receipt.Failure.HttpStatus);
+        // The phone gate answers before any table-name resolution: a
+        // wrong-phone probe never even reaches the Store resolver.
+        Assert.Empty(_tableNames.Calls);
+    }
+
+    [Fact]
+    public async Task PublicReceipt_TakeawayOrder_HasNoTableName()
+    {
+        var s = Build();
+        var placed = await s.Service.PlacePublicOrderAsync(
+            OrdersSeed.Slug, OrdersSeed.BranchCode, OrdersSeed.PublicRequest(s, "takeaway-no-table"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+
+        var receipt = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        Assert.Equal(OrderType.Takeaway, receipt.Value!.OrderType);
+        Assert.Null(receipt.Value.TableName);
     }
 }

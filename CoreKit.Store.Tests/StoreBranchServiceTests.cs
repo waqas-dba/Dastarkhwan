@@ -483,12 +483,12 @@ public sealed class StoreBranchServiceTests : IDisposable
         var branch = await CreateBranchAsync("Contacts");
         Assert.Null(branch.Phone);
         Assert.Equal("+92 300 1111111", branch.ResolvedPhone);
-        Assert.Equal("+92 300 2222222", branch.ResolvedWhatsAppNumber);
+        Assert.Equal("+923002222222", branch.ResolvedWhatsAppNumber); // WhatsApp stored canonical +92… (audit S7)
 
         var overridden = await service.UpdateBranchAsync(branch.Id, Update("Contacts", phone: "+92 321 9999999"));
         Assert.Equal("+92 321 9999999", overridden.Value!.Phone);
         Assert.Equal("+92 321 9999999", overridden.Value.ResolvedPhone);
-        Assert.Equal("+92 300 2222222", overridden.Value.ResolvedWhatsAppNumber); // unset channel still inherits
+        Assert.Equal("+923002222222", overridden.Value.ResolvedWhatsAppNumber); // unset channel still inherits
 
         // Clearing the override (null in the full replace) restores inheritance —
         // the store's number was never copied into the branch row.

@@ -12,7 +12,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTableResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -54,6 +54,20 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .FirstOrDefaultAsync(ct);
+
+    // Branch-table name (public-ordering program): the table row is a
+    // grandchild with no TenantId of its own (STR-SEC-004), so the
+    // tenant predicate rides the branch join — a table id from
+    // another tenant or another branch answers null exactly like a
+    // missing one. IsActive is not a leg (see IBranchTableResolver):
+    // a deactivated table's name still names a historical order's
+    // table truthfully.
+    public async Task<string?> GetTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+        => await (from table in _db.BranchTables.AsNoTracking()
+                  join branch in _db.Branches.AsPlatformAdmin().AsNoTracking() on table.BranchId equals branch.Id
+                  where table.Id == tableId && table.BranchId == branchId && branch.TenantId == tenantId
+                  select table.Name)
             .FirstOrDefaultAsync(ct);
 
     // Ordering settings (D-118, F1): the branch's delivery fee/radius and

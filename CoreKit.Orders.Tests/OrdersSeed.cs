@@ -40,7 +40,8 @@ internal static class OrdersSeed
         FakeOrdersStaffMembershipChecker? membership = null,
         FakeTableContextResolver? tableContexts = null,
         FakeCatalogPublicOrderResolver? publicResolver = null,
-        CoreKit.Identity.Contracts.IUserContactReader? contacts = null)
+        CoreKit.Identity.Contracts.IUserContactReader? contacts = null,
+        FakeBranchTableResolver? tableNames = null)
     {
         return new OrderService(db, tenant, new TestHttpContextAccessor(actor), time,
             permissions: permissions, tenantStatus: tenantStatus,
@@ -50,7 +51,8 @@ internal static class OrdersSeed
             membership: membership ?? new FakeOrdersStaffMembershipChecker(),
             tableContexts: tableContexts ?? new FakeTableContextResolver(),
             publicResolver: publicResolver ?? new FakeCatalogPublicOrderResolver(),
-            contacts: contacts);
+            contacts: contacts,
+            tableNames: tableNames ?? new FakeBranchTableResolver());
     }
 
     /// <summary>Registers a tenant, its store and its main branch in every fake,
@@ -66,7 +68,8 @@ internal static class OrdersSeed
         FakeBranchOrderingSettingsReader? orderingSettings = null,
         FakeOrdersStaffMembershipChecker? membership = null,
         FakeTableContextResolver? tableContexts = null,
-        FakeCatalogPublicOrderResolver? publicResolver = null)
+        FakeCatalogPublicOrderResolver? publicResolver = null,
+        FakeBranchTableResolver? tableNames = null)
     {
         var tenantId = Guid.NewGuid();
         tenant.Id = tenantId;
@@ -77,7 +80,7 @@ internal static class OrdersSeed
 
         var service = Service(db, tenant, time, actor, stores, lookup, validator,
             availability, menuReader, permissions, tenantStatus, orderingSettings, membership, tableContexts,
-            publicResolver);
+            publicResolver, tableNames: tableNames);
 
         var burgerItemId = Guid.NewGuid();
         var friesItemId = Guid.NewGuid();

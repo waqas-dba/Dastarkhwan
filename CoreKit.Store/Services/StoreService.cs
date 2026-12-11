@@ -433,7 +433,11 @@ public sealed partial class StoreService : IStoreService
         row.DescriptionShort = CleanText(request.DescriptionShort);
         row.DescriptionFull = CleanText(request.DescriptionFull);
         row.Phone = CleanText(request.Phone);
-        row.WhatsAppNumber = CleanText(request.WhatsAppNumber);
+        // Stored canonical (+92…), never as typed: the wa.me composer
+        // accepts only '+' + digits, so a spaced/local spelling saved
+        // verbatim silently broke the customer handoff (audit S7).
+        // Blank normalizes to null — the number is cleared.
+        row.WhatsAppNumber = StoreWhatsAppNumber.Normalize(request.WhatsAppNumber);
         row.Email = CleanText(request.Email);
         row.WebsiteUrl = CleanText(request.WebsiteUrl);
         row.DefaultCurrency = NormalizeCurrency(request.DefaultCurrency);
@@ -657,7 +661,14 @@ public sealed partial class StoreService : IStoreService
         if (CleanText(request.DescriptionShort) is { Length: > 300 }) return "The short description must be at most 300 characters.";
         if (CleanText(request.DescriptionFull) is { Length: > 2000 }) return "The full description must be at most 2000 characters.";
         if (!IsPlausibleContactNumber(request.Phone)) return "The contact phone number is not a plausible phone number.";
-        if (!IsPlausibleContactNumber(request.WhatsAppNumber)) return "The WhatsApp number is not a plausible phone number.";
+        // WhatsApp is stricter than the display phone (public-ordering
+        // program, audit S7): it is the wa.me handoff recipient, so a
+        // supplied number must be a Pakistani mobile the save path can
+        // normalize to +92… (StoreWhatsAppNumber). Blank stays valid —
+        // no WhatsApp number is a configuration choice, not an error.
+        if (!string.IsNullOrWhiteSpace(request.WhatsAppNumber)
+            && StoreWhatsAppNumber.Normalize(request.WhatsAppNumber) is null)
+            return "The WhatsApp number must be a valid Pakistani mobile number (for example 0300 1234567).";
         if (!IsPlausibleEmail(request.Email)) return "The public email address is not a valid email address.";
         if (!IsAbsoluteHttpUrl(request.WebsiteUrl)) return "The website must be an absolute https URL.";
         var currency = NormalizeCurrency(request.DefaultCurrency);

@@ -314,4 +314,53 @@ public sealed class OrdersPlacementValidatorTests
         Assert.False(qty.IsValid);
         Assert.Equal("A line quantity may not exceed 1000.", qty.Errors[0].ErrorMessage);
     }
+
+    // --- Order-type allow-list (public-ordering program, audit S4) -----------
+
+    [Theory]
+    [InlineData(OrderType.Takeaway)]
+    [InlineData(OrderType.Delivery)]
+    public void Public_TakeawayAndDelivery_Pass(OrderType type)
+        => Assert.True(_public.Validate(new PublicOrderRequest(Lines(1), "Guest Customer",
+            "03007654321", type, "key-1",
+            DeliveryAddress: type == OrderType.Delivery ? "House 1, Lahore" : null)).IsValid);
+
+    [Theory]
+    [InlineData(OrderType.WalkIn)]
+    [InlineData(OrderType.DineIn)]
+    [InlineData((OrderType)99)]
+    [InlineData((OrderType)(-1))]
+    public void Public_WalkInDineInAndUndefined_Refused(OrderType type)
+    {
+        // The anonymous plane mints takeaway/delivery only: WalkIn is a
+        // staff counter sale, DineIn lives on the QR session plane, and
+        // an undefined numeric value must never persist.
+        var result = _public.Validate(new PublicOrderRequest(Lines(1), "Guest Customer",
+            "03007654321", type, "key-1"));
+        Assert.False(result.IsValid);
+        Assert.Equal("A public order must be a takeaway or delivery order.",
+            result.Errors[0].ErrorMessage);
+    }
+
+    [Theory]
+    [InlineData(OrderType.Takeaway)]
+    [InlineData(OrderType.WalkIn)]
+    [InlineData(OrderType.Delivery)]
+    [InlineData(OrderType.DineIn)]
+    public void Staff_DefinedOrderTypes_PassShape(OrderType type)
+        // DineIn passes SHAPE here — its refusal on the staff plane is
+        // the service's session-link rule, not request validation.
+        => Assert.True(_staff.Validate(Staff(type: type,
+            deliveryAddress: type == OrderType.Delivery ? "House 1, Lahore" : null)).IsValid);
+
+    [Theory]
+    [InlineData(99)]
+    [InlineData(-1)]
+    public void Staff_UndefinedOrderType_Refused(int type)
+    {
+        var result = _staff.Validate(Staff(type: (OrderType)type));
+        Assert.False(result.IsValid);
+        Assert.Equal("An order type must be a defined order type.",
+            result.Errors[0].ErrorMessage);
+    }
 }

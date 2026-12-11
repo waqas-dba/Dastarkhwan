@@ -73,6 +73,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly OrdersOptions _options;
     private readonly IRlsSystemScope? _rls;
     private readonly IUserContactReader? _contacts;
+    private readonly IBranchTableResolver? _tableNames;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -120,7 +121,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // Optional trailing port (the validators' posture): absent, names
         // answer null and every count is unchanged — a name is enrichment,
         // never a gate on the report.
-        IUserContactReader? contacts = null)
+        IUserContactReader? contacts = null,
+        // Public-ordering program: Store's branch-table name read, for
+        // the dine-in table name on the public receipt (the WhatsApp
+        // handoff's trusted table context). Optional trailing port
+        // (the contacts posture): absent, TableName answers null and
+        // the composed message is the pre-existing fulfilment-only
+        // shape — enrichment, never a gate. Production composition
+        // registers it in AddStore.
+        IBranchTableResolver? tableNames = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -155,6 +164,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _options = options ?? new OrdersOptions();
         _rls = rls;
         _contacts = contacts;
+        _tableNames = tableNames;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -1701,6 +1711,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (order is null)
             return Fail<PublicOrderReceiptDto>(NotFoundCode, "The order was not found.", 404);
         var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
+        // Trusted table context (public-ordering program): a dine-in
+        // order's table NAME, resolved server-side from the order's
+        // own TableId through Store's resolver under the order's
+        // tenant+branch — the same phone-gated lookup above is the
+        // only door, so the oracle-free discipline is unchanged (a
+        // wrong phone never reaches this line). Non-dine-in orders
+        // and an unwired/unresolvable table answer null.
+        var tableName = order.OrderType == OrderType.DineIn && order.TableId is { } tableId
+            && _tableNames is not null
+            ? await _tableNames.GetTableNameAsync(order.TenantId, order.BranchId, tableId, ct)
+            : null;
         return OrdersResult<PublicOrderReceiptDto>.Success(new PublicOrderReceiptDto(
             order.OrderNumber, branch?.Name ?? string.Empty,
             // B9: StoreName from the receipt identity (profile collapses when unpublic).
@@ -1716,7 +1737,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // customer's own money record, as on the staff receipt).
             order.AmountRefunded,
             // B9: stable public branch identity for code matching.
-            BranchCode: branch?.Code));
+            BranchCode: branch?.Code,
+            TableName: tableName));
     }
 
     /// <summary>

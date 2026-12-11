@@ -9,7 +9,8 @@ namespace CoreKit.Store.Validation;
 /// from StoreService.CreateBranchAsync, in the order the service checks them:
 /// the cleaned name required, at most 160; the code — the supplied code, or
 /// one derived from the cleaned name — must normalize to a 3–80 character
-/// slug (StoreService.NormalizeSlug); the contact copies plausible
+/// slug (StoreService.NormalizeSlug); the contact phone plausible and the
+/// WhatsApp copy (when supplied) a Pakistani mobile normalizable to +92…
 /// (StoreService.ValidateBranchContacts, delegated); an asserted address
 /// valid (StoreBranchAddressDtoValidator); the location marker valid
 /// (StoreService.ValidateLocation, delegated — both coordinates or neither,

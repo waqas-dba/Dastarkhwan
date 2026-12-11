@@ -448,14 +448,20 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // resolves its portal alerts. Caller owns the save/transaction.
     // ---------------------------------------------------------------------------
 
-    private async Task VoidOpenInvoicesAsync(TenantSubscription row, DateTime? periodStartAtOrAfter, CancellationToken ct)
+    private async Task VoidOpenInvoicesAsync(TenantSubscription row, DateTime? periodStartAtOrAfter, CancellationToken ct,
+        string? purpose = null, string? voidReason = null)
     {
         // Platform/system operation: cross-tenant by design (the lifecycle
         // sweep and platform paths run without the owning tenant ambient).
+        // The optional purpose narrows the void to one invoice kind (Plan &
+        // Bills B1 voids only the PlanChange bill a cancelled scheduled
+        // change priced, leaving a Renewal bill for the same period due);
+        // the optional reason is what the invoice.voided audit records.
         var open = await _db.Invoices.IgnoreQueryFilters()
             .Where(x => x.SubscriptionId == row.Id
                 && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
-                && x.Paid < x.Total)
+                && x.Paid < x.Total
+                && (purpose == null || x.Purpose == purpose))
             .ToListAsync(ct);
         foreach (var invoice in open.Where(x => periodStartAtOrAfter is null
                      || x.PeriodStartUtc >= periodStartAtOrAfter.Value))
@@ -472,7 +478,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             }
             await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
             await AddAuditAsync(row.TenantId, "invoice.voided", "invoice", invoice.Id,
-                "Subscription ended before this invoice's period was consumed.", ct);
+                voidReason ?? "Subscription ended before this invoice's period was consumed.", ct);
         }
     }
 
@@ -625,12 +631,33 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         // The operation key is globally unique and embeds the owning subscription's id, so the
         // idempotency lookup must find the invoice whichever path (tenant request, platform
         // assignment, lifecycle worker) created it, independent of the ambient tenant.
-        var existing = await _db.Invoices.IgnoreQueryFilters().Include(x => x.Lines).FirstOrDefaultAsync(x => x.OperationKey == operationKey, ct);
-        if (existing is not null) return existing;
+        // Plan & Bills escapes (2026-12-11): a VOID invoice must not satisfy the
+        // lookup. Voiding is how a scheduled cancellation (and now a cancelled
+        // scheduled plan change) withdraws a pre-issued bill; returning that
+        // void row here left the tenant with no payable invoice forever once
+        // the cancellation was undone — RenewAsync and the lifecycle rollover
+        // both handed back the void bill. So the lookup covers the key and
+        // its ":reissue:" successors: any non-Void invoice is the idempotent
+        // result exactly as before, and only when every match is Void is a
+        // replacement issued under the next reissue key, at the terms the
+        // caller passes in NOW (the current plan's price after a cancelled
+        // change, not the voided bill's). Callers still gate resurrection —
+        // RenewAsync refuses a Cancelled/Suspended latest episode and any
+        // scheduled cancellation, and the lifecycle only rolls current rows —
+        // so a reissue can only land on an episode that is legitimately
+        // being billed again (including the sanctioned Expired-episode
+        // renewal, whose void invoice this likewise stops returning).
+        var reissuePrefix = operationKey + ":reissue:";
+        var existing = await _db.Invoices.IgnoreQueryFilters().Include(x => x.Lines)
+            .Where(x => x.OperationKey == operationKey || x.OperationKey.StartsWith(reissuePrefix))
+            .OrderBy(x => x.IssuedAtUtc).ToListAsync(ct);
+        var live = existing.FirstOrDefault(x => x.Status != InvoiceStatus.Void);
+        if (live is not null) return live;
         var invoice = new SubscriptionInvoice
         {
             Id = Guid.NewGuid(), TenantId = subscription.TenantId, SubscriptionId = subscription.Id,
-            Number = $"DK-{UtcNow:yyyyMMdd}-{Guid.NewGuid():N}", OperationKey = operationKey,
+            Number = $"DK-{UtcNow:yyyyMMdd}-{Guid.NewGuid():N}",
+            OperationKey = existing.Count == 0 ? operationKey : reissuePrefix + existing.Count,
             Purpose = purpose, IssuedAtUtc = UtcNow, DueAtUtc = UtcNow.AddDays(14),
             PeriodStartUtc = periodStart, PeriodEndUtc = periodEnd, Currency = subscription.Currency,
             Subtotal = amount, Total = amount, Paid = amount == 0m ? amount : 0m,
@@ -643,7 +670,9 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             Quantity = 1, UnitPrice = amount, Amount = amount
         });
         _db.Invoices.Add(invoice);
-        await Task.CompletedTask;
+        if (existing.Count > 0)
+            await AddAuditAsync(subscription.TenantId, "invoice.reissued", "invoice", invoice.Id,
+                $"Replaces voided invoice {existing[^1].Number} for the same billing period.", ct);
         return invoice;
     }
 

@@ -14,7 +14,7 @@ Subscription is a backend module in the Dastarkhwan modular monolith. It owns pl
 - Standard and private plans with immutable published versions and draft editing.
 - Fixed monthly and annual prices, one configured currency per version, trial and grace periods.
 - Boolean/numeric entitlements with explicit unlimited values and tenant overrides.
-- Tenant plan request, platform assignment, scheduled plan changes, cancellation, suspension, reactivation, and trial extension.
+- Tenant plan request, platform assignment, scheduled plan changes (cancellable before they apply), cancellation (undoable while still scheduled), suspension, reactivation, and trial extension.
 - Invoices, exact-balance manual payment submission, idempotency, platform approval/rejection, and audit history.
 - Tenant APIs under `/subscription`; platform APIs under `/platform/subscriptions`.
 - Subscription-owned PostgreSQL schema `subscription` and migration history table `subscription.__SubscriptionMigrationsHistory`.

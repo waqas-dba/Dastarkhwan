@@ -168,6 +168,63 @@ public sealed partial class SubscriptionService
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
+    // Plan & Bills B1 (owner-approved 2026-12-11): the escape hatch for a
+    // scheduled plan change — before this, a tenant who picked the wrong plan
+    // could only overwrite the pending change with another one or cancel the
+    // whole subscription. Resolution is the current subscription only (the
+    // RequestChangeAsync/GetCurrentAsync set), so a change recorded on an
+    // episode that has since ended (Cancelled/Expired) is never touched and
+    // nothing is resurrected; a change that already applied has no markers
+    // left and answers the same no-pending-change conflict as never having
+    // scheduled one. Status, period, price and entitlements are exactly as
+    // they were, so — like RequestChangeAsync — no entitlement-change signal
+    // fires. One invoice consequence (2026-12-11): RenewAsync may already
+    // have pre-issued the next period's bill priced from the pending plan
+    // (Purpose "PlanChange"); left standing it would stay payable at the
+    // wrong plan's price while settlement no longer applies the change, so
+    // cancelling the change voids that bill (the next RenewAsync/lifecycle
+    // rollover reissues at the current plan's price — see CreateInvoiceAsync)
+    // — unless a payment against it is already awaiting review, in which
+    // case the cancel refuses until that payment is decided, rather than
+    // expiring a payment the tenant may genuinely have made.
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> CancelPendingPlanChangeAsync(CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
+        if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+        // PendingPlanVersionId is the marker every reader keys on (the summary's
+        // PendingPlanChangeStatus, settlement, the lifecycle rollover); the
+        // remaining markers are cleared with it so no orphan state survives.
+        if (row.PendingPlanVersionId is null)
+            return Fail<SubscriptionSummaryDto>("subscription.no_pending_change", "There is no scheduled plan change to cancel.", 409);
+        // The open PlanChange bill(s) for the period the change was to take
+        // effect in. SubscriptionId-scoped like VoidOpenInvoicesAsync (the
+        // row is already resolved as the caller's own current subscription).
+        var pendingChangeAt = row.PendingChangeAtUtc;
+        var planChangeInvoiceIds = await _db.Invoices.IgnoreQueryFilters()
+            .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
+                && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value))
+            .Select(x => x.Id).ToListAsync(ct);
+        if (planChangeInvoiceIds.Count > 0 && await _db.Payments.IgnoreQueryFilters()
+                .AnyAsync(x => planChangeInvoiceIds.Contains(x.InvoiceId)
+                    && x.Status == ManualPaymentStatus.PendingReview, ct))
+            return Fail<SubscriptionSummaryDto>("subscription.payment_pending",
+                "A payment for the renewal bill is being checked, so the scheduled plan change cannot be cancelled until that payment is decided.", 409);
+        // Void only those PlanChange bills (alerts resolved, invoice.voided
+        // audited, by the shared B5 path); a Renewal-purpose bill for the
+        // same period is money still due at the current plan and stands.
+        await VoidOpenInvoicesAsync(row, pendingChangeAt, ct, purpose: "PlanChange",
+            voidReason: "The scheduled plan change this invoice was priced from was cancelled before its period began.");
+        row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
+        row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
+        row.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(tenantId, "subscription.plan_change_cancelled", "subscription", row.Id, null, ct);
+        await _db.SaveChangesAsync(ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default)
     {
         if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
@@ -198,6 +255,39 @@ public sealed partial class SubscriptionService
         // An unpaid invoice for a period already consumed stays due.
         await VoidOpenInvoicesAsync(row, wasPending ? null : effective, ct);
         await AddAuditAsync(tenantId, "subscription.cancellation_requested", "subscription", row.Id, request.Reason, ct);
+        await _db.SaveChangesAsync(ct);
+        NotifyEntitlementChanged(tenantId);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+    }
+
+    // Plan & Bills B2 (owner-approved 2026-12-11): the escape hatch for a
+    // scheduled cancellation — before this, an accidental cancel meant a
+    // support call while the shop ran out its period. Only a cancellation
+    // still in the future can be undone: once CancelAtUtc is reached the
+    // episode is ending (the entitlement reader already treats it as
+    // cancelled and the sweep finalises it), so a reached date answers the
+    // no-scheduled-cancellation conflict rather than reviving the episode,
+    // and a Cancelled/Expired episode sits outside the current set entirely
+    // (not_found, exactly as GetCurrentAsync answers for it). The recorded
+    // cancellation reason is cleared with the date so a later cancellation
+    // never inherits a stale one. Like RequestCancellationAsync this changes
+    // the tenant's entitlement horizon, so the D-101 signal fires after save.
+    // No invoice is restored here (2026-12-11): the cancellation voided any
+    // pre-issued renewal bill, and that void stands — payments it expired
+    // and alerts it resolved stay expired/resolved. The tenant is made whole
+    // by CreateInvoiceAsync instead: the next RenewAsync/lifecycle rollover
+    // reissues a fresh payable bill for the period rather than returning
+    // the void one.
+    public async Task<SubscriptionResult<SubscriptionSummaryDto>> UndoScheduledCancellationAsync(CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
+        if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+        if (row.CancelAtUtc is not { } cancelAt || cancelAt <= UtcNow)
+            return Fail<SubscriptionSummaryDto>("subscription.no_scheduled_cancellation", "There is no scheduled cancellation to undo.", 409);
+        row.CancelAtUtc = null; row.CancellationReason = null; row.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(tenantId, "subscription.cancellation_undone", "subscription", row.Id, null, ct);
         await _db.SaveChangesAsync(ct);
         NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
@@ -468,10 +558,17 @@ public sealed partial class SubscriptionService
             // payment-submission path already arbitrates. The winning invoice IS
             // this request's result (same operation key, same terms by
             // construction), so re-read and return it as the replay instead of
-            // surfacing the platform's generic concurrency 409.
+            // surfacing the platform's generic concurrency 409. The re-read
+            // covers the ":reissue:" successors and takes the non-Void row
+            // (2026-12-11): when the race was over reissuing a voided bill,
+            // the winner sits under a reissue key and the void original must
+            // not be handed back.
             _db.ChangeTracker.Clear();
+            var reissuePrefix = key + ":reissue:";
             var winner = await _db.Invoices.IgnoreQueryFilters().Include(x => x.Lines)
-                .FirstOrDefaultAsync(x => x.OperationKey == key, ct);
+                .Where(x => (x.OperationKey == key || x.OperationKey.StartsWith(reissuePrefix))
+                    && x.Status != InvoiceStatus.Void)
+                .OrderByDescending(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
             if (winner is null) throw;
             return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(winner));
         }

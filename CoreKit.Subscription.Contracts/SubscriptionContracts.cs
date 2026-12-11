@@ -377,7 +377,30 @@ public interface ITenantSubscriptionService
     Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default);
+    /// <summary>Cancels the caller's scheduled (pending) plan change before it
+    /// applies (Plan &amp; Bills B1, owner-approved 2026-12-11): clears every
+    /// pending-change marker on the current subscription, leaving status,
+    /// period, price and entitlements untouched. No current subscription is
+    /// subscription.not_found (404); a current subscription with no pending
+    /// change is subscription.no_pending_change (409). Audited as
+    /// subscription.plan_change_cancelled. Default body keeps test fakes
+    /// compiling; SubscriptionService implements it.</summary>
+    Task<SubscriptionResult<SubscriptionSummaryDto>> CancelPendingPlanChangeAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<SubscriptionSummaryDto>.Fail(
+            "subscription.not_found", "No current subscription was found.", 404));
     Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default);
+    /// <summary>Undoes the caller's scheduled cancellation while it is still
+    /// in the future (Plan &amp; Bills B2, owner-approved 2026-12-11): clears
+    /// CancelAtUtc (and the recorded cancellation reason) so the subscription
+    /// simply continues. No current subscription is subscription.not_found
+    /// (404); no future scheduled cancellation — none recorded, or its date
+    /// already reached — is subscription.no_scheduled_cancellation (409). A
+    /// Cancelled/Expired episode is never resurrected. Audited as
+    /// subscription.cancellation_undone. Default body keeps test fakes
+    /// compiling; SubscriptionService implements it.</summary>
+    Task<SubscriptionResult<SubscriptionSummaryDto>> UndoScheduledCancellationAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<SubscriptionSummaryDto>.Fail(
+            "subscription.not_found", "No current subscription was found.", 404));
     Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default);
     Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default);
@@ -418,7 +441,8 @@ public static class SubscriptionPermissionNames
 {
     /// <summary>Tenant scope: view the current subscription, invoices and payments.</summary>
     public const string View = "subscription.view";
-    /// <summary>Tenant scope: request a plan, a plan change, a renewal or a cancellation.</summary>
+    /// <summary>Tenant scope: request a plan, a plan change, a renewal or a cancellation,
+    /// and cancel a pending plan change or undo a scheduled cancellation.</summary>
     public const string Manage = "subscription.manage";
     /// <summary>Tenant scope: submit a manual payment for review.</summary>
     public const string SubmitPayment = "subscription.payments.submit";

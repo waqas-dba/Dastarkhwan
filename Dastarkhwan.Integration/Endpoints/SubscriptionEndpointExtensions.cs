@@ -72,8 +72,19 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/plan-change", async (ChangePlanRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RequestChangeAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+        // Plan & Bills escapes (B1/B2, owner-approved 2026-12-11): cancel a
+        // scheduled plan change before it applies, and undo a scheduled
+        // cancellation while it is still in the future. Neither takes a body
+        // or a tenant/subscription id — the resolved tenant's current
+        // subscription is the only row either can touch.
+        group.MapDelete("/plan-change", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.CancelPendingPlanChangeAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/cancellation", async (CancelSubscriptionRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RequestCancellationAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/cancellation/undo", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.UndoScheduledCancellationAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/payments", async (SubmitManualPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.SubmitPaymentAsync(request, ct)))

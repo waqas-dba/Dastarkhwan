@@ -845,7 +845,7 @@ public static class StorefrontThemeRules
         new HashSet<string>(StringComparer.Ordinal) { "classic", "modern" };
 
     public static readonly IReadOnlySet<string> Colors =
-        new HashSet<string>(StringComparer.Ordinal) { "green", "teal", "maroon", "charcoal", "saffron-dark" };
+        new HashSet<string>(StringComparer.Ordinal) { "green", "teal", "maroon", "charcoal", "saffron-dark", "saffron" };
 
     public static readonly IReadOnlySet<string> Sections =
         new HashSet<string>(StringComparer.Ordinal) { "menu", "about", "hours", "branches", "contact" };
@@ -870,9 +870,9 @@ public static class StorefrontThemeRules
         if (!Templates.Contains(normalized.Template))
             return "The theme template must be one of: classic, modern.";
         if (!Colors.Contains(normalized.PrimaryColor))
-            return "The primary colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
+            return "The primary colour must be one of: green, teal, maroon, charcoal, saffron-dark, saffron.";
         if (!Colors.Contains(normalized.AccentColor))
-            return "The accent colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
+            return "The accent colour must be one of: green, teal, maroon, charcoal, saffron-dark, saffron.";
         if (config.SectionOrder is null || config.SectionOrder.Count == 0)
             return "The section order must list at least one section.";
         if (config.SectionOrder.Count > Sections.Count)

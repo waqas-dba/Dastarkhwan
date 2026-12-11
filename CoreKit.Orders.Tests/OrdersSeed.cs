@@ -39,7 +39,8 @@ internal static class OrdersSeed
         FakeBranchOrderingSettingsReader? orderingSettings = null,
         FakeOrdersStaffMembershipChecker? membership = null,
         FakeTableContextResolver? tableContexts = null,
-        FakeCatalogPublicOrderResolver? publicResolver = null)
+        FakeCatalogPublicOrderResolver? publicResolver = null,
+        CoreKit.Identity.Contracts.IUserContactReader? contacts = null)
     {
         return new OrderService(db, tenant, new TestHttpContextAccessor(actor), time,
             permissions: permissions, tenantStatus: tenantStatus,
@@ -48,7 +49,8 @@ internal static class OrdersSeed
             orderingSettings: orderingSettings ?? new FakeBranchOrderingSettingsReader(),
             membership: membership ?? new FakeOrdersStaffMembershipChecker(),
             tableContexts: tableContexts ?? new FakeTableContextResolver(),
-            publicResolver: publicResolver ?? new FakeCatalogPublicOrderResolver());
+            publicResolver: publicResolver ?? new FakeCatalogPublicOrderResolver(),
+            contacts: contacts);
     }
 
     /// <summary>Registers a tenant, its store and its main branch in every fake,

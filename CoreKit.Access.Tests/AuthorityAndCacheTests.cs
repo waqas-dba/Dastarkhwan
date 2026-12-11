@@ -703,3 +703,34 @@ public sealed class AccessCacheConcurrencyTests
     }
 }
 
+
+/// <summary>B7 (2026-12-11): manage implies view in effective-access
+/// resolution — a manage-only custom role can read what it manages, and
+/// /access/me (GetAccessAsync) shows the implied view so permission-true
+/// UI agrees with the endpoint filters.</summary>
+public sealed class ManageImpliesViewTests : IDisposable
+{
+    private readonly TestEnv _env = new();
+    public void Dispose() => _env.Dispose();
+
+    [Fact]
+    public async Task Manage_only_role_effectively_holds_the_matching_view()
+    {
+        var user = _env.SignInAs("products.manage");
+        var access = await _env.Access.GetAccessAsync(user, _env.Scope);
+        Assert.True(access.Has("products.manage"));
+        Assert.True(access.Has("products.view"));
+        // No other permission is invented.
+        Assert.False(access.Has("sales.create"));
+        Assert.False(access.Has("sales.refund"));
+    }
+
+    [Fact]
+    public async Task View_only_role_does_not_gain_manage()
+    {
+        var user = _env.SignInAs("products.view");
+        var access = await _env.Access.GetAccessAsync(user, _env.Scope);
+        Assert.True(access.Has("products.view"));
+        Assert.False(access.Has("products.manage"));
+    }
+}

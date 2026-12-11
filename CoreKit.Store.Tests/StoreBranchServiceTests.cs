@@ -634,4 +634,30 @@ public sealed class StoreBranchServiceTests : IDisposable
         Assert.Null(await resolver.GetMainBranchAsync(stranger));
         Assert.Empty(await resolver.ListBranchesAsync(stranger));
     }
+
+    [Fact]
+    public async Task Branch_summaries_are_readable_by_catalog_view_without_store_view()
+    {
+        // B6: a catalog-only manager gets branch chips (identity only);
+        // the full branch list stays store.view.
+        await SetupAsync();
+        var main = await CreateBranchAsync("Main");
+        await CreateBranchAsync("Second");
+
+        var catalogOnly = Service(new FakeStorePermissionChecker(allowed: new[] { "catalog.view" }));
+        var summaries = await catalogOnly.ListBranchSummariesAsync();
+        Assert.True(summaries.IsSuccess, summaries.Failure?.Code);
+        Assert.Equal(2, summaries.Value!.Count);
+        Assert.Equal(main.Id, summaries.Value[0].Id);
+        Assert.Equal("Main", summaries.Value[0].Name);
+        Assert.True(summaries.Value[0].IsMain);
+
+        var full = await catalogOnly.ListBranchesAsync(1, 20);
+        Assert.False(full.IsSuccess);
+        Assert.Equal("store.forbidden", full.Failure!.Code);
+
+        var denied = await Service(new FakeStorePermissionChecker()).ListBranchSummariesAsync();
+        Assert.False(denied.IsSuccess);
+        Assert.Equal("store.forbidden", denied.Failure!.Code);
+    }
 }

@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Threading.RateLimiting;
 using CoreKit.Access.Endpoints;
 using CoreKit.Catalog.Contracts;
+using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Authorization;
 using Dastarkhwan.Integration.Validation;
@@ -115,6 +116,12 @@ public static class StoreEndpointExtensions
         group.MapGet("/branches", async (int? page, int? pageSize, string? search, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ListBranchesAsync(page ?? 1, pageSize ?? 20, search, ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
+        // Branch summaries (B6): slim branch identities for pickers/chips —
+        // any of store.view / catalog.view, so a catalog-only manager is not
+        // branch-blind; contacts/settings stay on the store.view list above.
+        group.MapGet("/branches/summary", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ListBranchSummariesAsync(ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("store.view", "catalog.view");
         group.MapGet("/branches/{branchId:guid}", async (Guid branchId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.GetBranchAsync(branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
@@ -370,7 +377,8 @@ public static class StoreEndpointExtensions
     /// </summary>
     public static IEndpointRouteBuilder MapStoreQrValidation(this IEndpointRouteBuilder app)
     {
-        app.MapPost("/qr/table/validate", async (HttpContext http, ITableContextResolver resolver, CancellationToken ct) =>
+        app.MapPost("/qr/table/validate", async (HttpContext http, ITableContextResolver resolver,
+            IOrderPublicService orders, IBranchOrderingSettingsReader settings, CancellationToken ct) =>
         {
             // SEC-7 (Deep Independent Review 2026-12-05): the same no-store
             // posture the /s routes carry (STR-NFR-004), set FIRST so it
@@ -435,11 +443,23 @@ public static class StoreEndpointExtensions
             if (!(await qrValidator.ValidateAsync(new ValidateTableQrRequest(token), ct)).IsValid)
                 return QrInvalid();
             var context = await resolver.ResolveTableContextAsync(token, ct);
-            return context is null
-                ? QrInvalid()
-                : Results.Ok(new TableQrValidationResponse(
-                    context.StoreName, context.BranchName, context.TableName, context.SectionName, context.StoreSlug,
-                    context.BranchCode));
+            if (context is null) return QrInvalid();
+            // B9: session state + applicable rates/fees ride the validate
+            // response, so the guest page need not probe the bill for state
+            // nor fetch the public profile for rates (which also fails when
+            // the store is not public). Ids used here come from the resolved
+            // token context, never from request data. Rates are the same
+            // ordering-settings values placement snapshots (display only).
+            var sessionState = await orders.GetPublicTableSessionStateAsync(token, ct);
+            var rates = await settings.GetBranchOrderingSettingsAsync(context.TenantId, context.BranchId, ct);
+            return Results.Ok(new TableQrValidationResponse(
+                context.StoreName, context.BranchName, context.TableName, context.SectionName, context.StoreSlug,
+                context.BranchCode,
+                SessionStatus: sessionState?.ToString() ?? "None",
+                HasOpenSession: sessionState == TableSessionStatus.Open,
+                TaxRatePercent: rates?.TaxRatePercent ?? 0m,
+                ServiceChargeRatePercent: rates?.ServiceChargeRatePercent ?? 0m,
+                DeliveryFeeAmount: rates?.DeliveryFeeAmount ?? 0m));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
@@ -638,10 +658,13 @@ public static class StoreEndpointExtensions
                 // token-keyed partitions are unbounded and attacker-mintable,
                 // and would write token material into limiter state.
                 var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-                // Token validation gets the stricter partition (STR-SEC-011): a
-                // real diner scans once and retries a handful of times, so
-                // 20/min is an order of magnitude above human need while making
-                // online guessing of a 256-bit space a non-event. All other
+                // Token validation gets its own partition (STR-SEC-011).
+                // B9 sizing: legitimate polling is validate + bill every
+                // ~30s per diner (2-4/min each), and a busy branch's diners
+                // share one carrier-NAT egress IP — the old 20/min 429'd
+                // ~5-10 polling tables. 120/min/IP covers ~30-60 polling
+                // diners plus orders, while online guessing of a 256-bit
+                // token space stays a non-event. All other
                 // anonymous Store routes share the generous partition (a
                 // storefront page legitimately fans out).
                 // A-02 narrowing (D-134): the strict partition covers the
@@ -649,12 +672,12 @@ public static class StoreEndpointExtensions
                 // resolve route /qr/{token} falls into the generous
                 // 60/min/IP partition with the rest of the storefront — a
                 // shop-wall QR is scanned by many customers behind one
-                // carrier-grade NAT egress IP, and 20/min would 429
+                // carrier-grade NAT egress IP, and a strict limit would 429
                 // legitimate shoppers at a busy branch.
                 return httpContext.Request.Path.StartsWithSegments("/qr/table")
                     ? RateLimitPartition.GetFixedWindowLimiter(
                         $"store-public:qr:ip:{ip}",
-                        _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 })
+                        _ => new FixedWindowRateLimiterOptions { PermitLimit = 120, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 })
                     : RateLimitPartition.GetFixedWindowLimiter(
                         $"store-public:ip:{ip}",
                         _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
@@ -684,7 +707,14 @@ public sealed record ValidateTableQrRequest(string? Token);
 /// branch URL — so this widens the §D.10 allow-list by no new information.
 /// Still no ids, no status fields, no entitlement or availability data.</summary>
 public sealed record TableQrValidationResponse(string StoreName, string BranchName, string TableName,
-    string? SectionName, string StoreSlug, string BranchCode);
+    string? SectionName, string StoreSlug, string BranchCode,
+    // B9 appended: live session state ("None" | "Open" | "BillRequested"),
+    // whether ordering can join now, and the applicable rates/fees
+    // placement will snapshot (tax + service charge for dine-in; delivery
+    // fee carried for completeness). Display only, server-priced placement.
+    string SessionStatus = "None", bool HasOpenSession = false,
+    decimal TaxRatePercent = 0m, decimal ServiceChargeRatePercent = 0m,
+    decimal DeliveryFeeAmount = 0m);
 
 /// <summary>The Web-composition canonical base for minted QR payloads
 /// (A-02, D-134): section "PublicStorefront", key "BaseUrl" — absolute, no

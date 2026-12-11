@@ -193,6 +193,8 @@ public sealed class OnboardingTrialFallThroughTests
             => throw new NotImplementedException();
         public Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default)
             => throw new NotImplementedException();
+        public Task<SubscriptionResult<bool>> DeletePaymentInstructionAsync(Guid id, CancellationToken ct = default)
+            => throw new NotImplementedException();
         public Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default)
             => throw new NotImplementedException();
         public Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default)

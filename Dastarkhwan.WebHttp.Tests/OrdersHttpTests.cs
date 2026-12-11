@@ -14,7 +14,7 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// D-115 (N-05): the FIRST executed-HTTP coverage of the Orders surface.
 /// Until this class existed, Dastarkhwan.WebHttp.Tests carried zero Orders
 /// references: routing, the orders.* permission filters, the anonymous
-/// public placement/status routes, the 16 KB public body cap and the new
+/// public placement/status routes, the 512 KB public body cap (B9) and the new
 /// refund route had never run over HTTP in any suite. The host now carries
 /// OrdersDbContext on SQLite like every other module context (WebHttpHost),
 /// so these tests exercise the real pipeline end to end.
@@ -366,10 +366,10 @@ public sealed class OrdersHttpTests
     [Fact]
     public async Task Public_placement_over_the_body_cap_is_the_generic_400()
     {
-        // The public placement route reads its body by hand under a 16 KB
-        // cap (design §12): an oversized body is the ONE generic
+        // B9: the public placement route reads its body by hand under a
+        // 512 KB cap (legitimate-maximum sizing): an oversized body is the ONE generic
         // orders.invalid_request, never a framework error shape.
-        var padded = new string('x', 20 * 1024);
+        var padded = new string('x', 600 * 1024);
         var json = $$"""{"lines":[],"customerName":"{{padded}}","customerPhone":"03001234567","orderType":0,"idempotencyKey":"http-pub-big"}""";
         using var request = new HttpRequestMessage(HttpMethod.Post,
             $"/s/{WebHttpSeed.PublicSlug}/branches/main/orders");

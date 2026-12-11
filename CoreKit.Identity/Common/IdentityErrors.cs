@@ -6,6 +6,20 @@ public static class IdentityErrors
     public static readonly IdentityError InvalidCredentials = new(
         IdentityErrorKind.Unauthorized, "auth.invalid_credentials", "The email or password is incorrect.");
 
+    /// <summary>
+    /// Platform sign-in with a CORRECT password for a platform member who
+    /// has not enrolled in MFA while Identity:PlatformTotp:RequireMfa is
+    /// on (B8). Machine-readable so the client can route straight to
+    /// authenticator setup instead of showing a generic credential
+    /// failure. Safe to distinguish: it is only reachable after password
+    /// authentication AND platform membership have both been proven, so
+    /// it reveals nothing to an unauthenticated caller (no enumeration);
+    /// every earlier failure still answers InvalidCredentials.
+    /// </summary>
+    public static readonly IdentityError MfaEnrollmentRequired = new(
+        IdentityErrorKind.Forbidden, "auth.mfa_enrollment_required",
+        "Authenticator setup is required before platform sign-in. Please set up your authenticator app first.");
+
     public static readonly IdentityError InvalidRefreshToken = new(
         IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token", "The refresh token is not valid. Please sign in again.");
 

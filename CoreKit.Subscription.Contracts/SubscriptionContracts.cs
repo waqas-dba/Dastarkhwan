@@ -36,7 +36,12 @@ public static class EntitlementSources
     public const string Plan = "Plan";
     public const string Override = "Override";
 }
-public sealed record FeatureInput(string Key, string Name, string? Description, EntitlementType Type, string? Unit = null, bool PubliclyDisplayed = true, bool UnlimitedAllowed = false);
+/// <summary>One catalogue feature. Mandatory (B2, 2026-12-11) is the flag the
+/// platform plan designer already sends as <c>mandatory</c>: every plan version
+/// that is published or assigned must include an active mandatory feature —
+/// a Boolean switched on, a Numeric carrying a limit or unlimited. Drafts may
+/// still be incomplete while they are being edited.</summary>
+public sealed record FeatureInput(string Key, string Name, string? Description, EntitlementType Type, string? Unit = null, bool PubliclyDisplayed = true, bool UnlimitedAllowed = false, bool Mandatory = false);
 public sealed record CreatePlanRequest(string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
     int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
@@ -48,7 +53,7 @@ public sealed record CreateFeatureRequest(FeatureInput Feature);
 /// unit, pricing visibility and unlimited-allowed. Key and kind are
 /// immutable and therefore absent.</summary>
 public sealed record UpdateFeatureRequest(string Name, string? Description, string? Unit = null,
-    bool PubliclyDisplayed = true, bool UnlimitedAllowed = false);
+    bool PubliclyDisplayed = true, bool UnlimitedAllowed = false, bool Mandatory = false);
 public sealed record PublishPlanRequest(DateTime EffectiveAtUtc);
 public sealed record PlanDto(Guid Id, string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
     PlanStatus Status, int DisplayOrder, bool Recommended, Guid? PublishedVersionId, int? PublishedVersionNumber,
@@ -58,7 +63,7 @@ public sealed record PlanDto(Guid Id, string Code, string Name, string? Descript
     // platform wording can distinguish "published, starts on X" from live.
     DateTime? PublishedVersionEffectiveAtUtc = null);
 public sealed record FeatureDto(string Key, string Name, string? Description, EntitlementType Type, string? Unit,
-    bool PubliclyDisplayed, bool UnlimitedAllowed, bool Active);
+    bool PubliclyDisplayed, bool UnlimitedAllowed, bool Active, bool Mandatory = false);
 public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, PlanStatus Status,
     decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays, int GracePeriodDays,
     DateTime? EffectiveAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
@@ -69,7 +74,14 @@ public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, Pla
 /// mutation responses; the Pending* fields project the model's pending
 /// plan-change markers — PendingPlanChangeStatus is "Pending" exactly when a
 /// change is recorded (the model holds no other status), else null, and
-/// PendingPlanName is the target version's name snapshot.</summary>
+/// PendingPlanName is the target version's name snapshot. TrialAlreadyUsed
+/// (B3, 2026-12-11) tells the truth the trial-once rule used to hide: this
+/// tenant had already consumed a plan-default trial in an EARLIER episode
+/// than this one, so a default trial on this episode was zeroed (an explicit
+/// platform-granted trial is the audited exception, D-027). It is false for
+/// the episode that itself first trialled, so a Pending row with
+/// TrialAlreadyUsed on a plan with trial days reads exactly as "no trial —
+/// already used".</summary>
 public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId, Guid PlanVersionId, string PlanName,
     int PlanVersion, SubscriptionStatus Status, BillingCycle BillingCycle, decimal AgreedPrice, string Currency,
     DateTime StartsAtUtc, DateTime? CurrentPeriodEndsAtUtc, DateTime? TrialEndsAtUtc, DateTime? GraceEndsAtUtc,
@@ -77,7 +89,8 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     string? TenantName = null,
     Guid? PendingPlanVersionId = null, string? PendingPlanName = null,
     BillingCycle? PendingBillingCycle = null, DateTime? PendingChangeAtUtc = null,
-    DateTime? PendingChangeRequestedAtUtc = null, string? PendingPlanChangeStatus = null);
+    DateTime? PendingChangeRequestedAtUtc = null, string? PendingPlanChangeStatus = null,
+    bool TrialAlreadyUsed = false);
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = true);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,

@@ -279,6 +279,11 @@ public static class ServiceComposition
                 // would also expose store close/slug/domains/theme to every
                 // manager. products.manage above stays as unenforced intent.
                 "catalog.manage",
+                // B7 (2026-12-11): the Manager runs the shop day to day,
+                // kitchen included — without kitchen.* a Manager-only login
+                // could not open the kitchen queue or move an order to
+                // Preparing/Ready.
+                "kitchen.view", "kitchen.update",
                 "tenants.members.read", "tenants.settings.read",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
             p.AddRoleTemplate("Cashier", "Rings up sales",
@@ -292,6 +297,10 @@ public static class ServiceComposition
                 // (catalog.view). sales.create enforced nothing, so a
                 // cashier could never save the order the UI offered.
                 "orders.create", "orders.view", "store.view", "catalog.view",
+                // B7 (2026-12-11): tables.view — a cashier takes payment
+                // for table bills, so the table floor must be visible
+                // (read only; tables.manage stays with Manager/Owner).
+                "tables.view",
                 "products.view", "billing.view", "payments.confirm");
             p.AddRoleTemplate(
                 "Waiter", "Serves tables and takes orders",

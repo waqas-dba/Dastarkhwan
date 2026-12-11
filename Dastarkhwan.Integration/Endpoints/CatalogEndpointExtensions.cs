@@ -240,6 +240,15 @@ public static class CatalogEndpointExtensions
             ToFile(await service.ExportMenuCsvAsync(menuId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage");
 
+        // Staff published menu (B7): the branch-resolved PUBLISHED menu for
+        // order-taking — any of catalog.view / orders.create / orders.update,
+        // so a cashier/waiter reads exactly what checkout charges without
+        // catalog editing rights. The service re-checks the same set.
+        group.MapGet("/published-menu", async (Guid? branchId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.GetStaffPublishedMenuAsync(branchId, ct)))
+            .RequireAuthorization()
+            .RequireAccessPermissionAny("catalog.view", "orders.create", "orders.update");
+
         group.MapGet("/audit", async (int? page, int? pageSize, ICatalogService service, CancellationToken ct) =>
             Results.Ok(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");

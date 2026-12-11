@@ -22,6 +22,27 @@ public sealed class IdentityCaptchaOptions
     public string SecretKey { get; set; } = string.Empty;
 
     /// <summary>
+    /// Which siteverify provider the client widget must render (B4):
+    /// "turnstile" (default, matching the default VerifyUrl), "hcaptcha"
+    /// or "recaptcha" — all three share the secret+response siteverify
+    /// protocol HttpCaptchaVerifier speaks, so the seam stays
+    /// provider-agnostic and no provider is baked in. The value is
+    /// public-safe and is exposed to the client via the captcha-config
+    /// endpoint; choosing/changing provider remains an operator decision.
+    /// </summary>
+    public string Provider { get; set; } = "turnstile";
+
+    /// <summary>
+    /// The provider's PUBLIC site key the client widget renders with
+    /// (B4). Public-safe by design (it ships in page markup); the
+    /// matching SecretKey never leaves the server. Required when Mode
+    /// is not Off — without it the widget cannot render and the
+    /// challenge would be unanswerable — and exposed via the
+    /// captcha-config endpoint only while captcha is enabled.
+    /// </summary>
+    public string SiteKey { get; set; } = string.Empty;
+
+    /// <summary>
     /// Operator acknowledgement that the client actually renders a captcha
     /// widget and sends CaptchaToken on login (D-146A). The shipped frontend
     /// has NO widget yet, so enabling Mode without one would lock every

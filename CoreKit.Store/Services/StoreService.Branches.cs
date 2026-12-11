@@ -220,6 +220,26 @@ public sealed partial class StoreService
             !limit.IsUnlimited && branchCount > limit.Limit));
     }
 
+    public async Task<StoreResult<IReadOnlyList<StoreBranchSummaryDto>>> ListBranchSummariesAsync(
+        CancellationToken ct = default)
+    {
+        // B6: any-of store.view / catalog.view — the catalog-only manager's
+        // branch chips, without widening store-settings access (the full
+        // list and every branch detail stay store.view).
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<IReadOnlyList<StoreBranchSummaryDto>>(
+            fresh: false, ct, StorePermissionNames.View, StorePermissionNames.CatalogView);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<IReadOnlyList<StoreBranchSummaryDto>>(
+            tenantId, forWrite: false, ct);
+        if (storeFailure is not null) return storeFailure;
+        var rows = await _db.Branches.AsNoTracking()
+            .Where(x => x.StoreId == store!.Id)
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Select(x => new StoreBranchSummaryDto(x.Id, x.Name, x.Code, x.IsMain, x.Status))
+            .ToListAsync(ct);
+        return StoreResult<IReadOnlyList<StoreBranchSummaryDto>>.Success(rows);
+    }
+
     public async Task<StoreResult<StoreBranchDto>> GetBranchAsync(Guid branchId, CancellationToken ct = default)
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.View, fresh: false, ct);

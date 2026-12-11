@@ -105,11 +105,48 @@ public sealed class ProfileAndCaptchaGuardTests
         {
             ["Identity:Captcha:Mode"] = "OnSuspicious",
             ["Identity:Captcha:SecretKey"] = "test-secret",
+            ["Identity:Captcha:SiteKey"] = "test-site-key",
+            ["Identity:Captcha:Provider"] = "hcaptcha",
             ["Identity:Captcha:ClientWidgetConfigured"] = "true",
         });
 
         var options = provider.GetRequiredService<IOptions<IdentityCaptchaOptions>>().Value;
         Assert.Equal(CaptchaMode.OnSuspicious, options.Mode);
+        Assert.Equal("test-site-key", options.SiteKey);
+        Assert.Equal("hcaptcha", options.Provider);
+    }
+
+    [Fact]
+    public void CaptchaEnabled_WithoutSiteKey_FailsStartupValidation()
+    {
+        // B4: no public site key = the widget cannot render = the
+        // challenge is unanswerable, so startup must refuse.
+        using var provider = BuildProvider(new Dictionary<string, string?>
+        {
+            ["Identity:Captcha:Mode"] = "Always",
+            ["Identity:Captcha:SecretKey"] = "test-secret",
+            ["Identity:Captcha:ClientWidgetConfigured"] = "true",
+        });
+
+        var ex = Assert.Throws<OptionsValidationException>(
+            () => provider.GetRequiredService<IOptions<IdentityCaptchaOptions>>().Value);
+        Assert.Contains("SiteKey", ex.Message);
+    }
+
+    [Fact]
+    public void CaptchaEnabled_WithUnknownProvider_FailsStartupValidation()
+    {
+        using var provider = BuildProvider(new Dictionary<string, string?>
+        {
+            ["Identity:Captcha:Mode"] = "Always",
+            ["Identity:Captcha:SecretKey"] = "test-secret",
+            ["Identity:Captcha:SiteKey"] = "test-site-key",
+            ["Identity:Captcha:Provider"] = "some-paid-provider",
+            ["Identity:Captcha:ClientWidgetConfigured"] = "true",
+        });
+
+        Assert.Throws<OptionsValidationException>(
+            () => provider.GetRequiredService<IOptions<IdentityCaptchaOptions>>().Value);
     }
 
     [Fact]

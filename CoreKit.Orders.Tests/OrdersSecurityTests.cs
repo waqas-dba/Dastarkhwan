@@ -103,12 +103,12 @@ public sealed class OrdersSecurityTests : IDisposable
         var queue = await s.Service.GetKitchenQueueAsync(s.BranchId);
 
         Assert.True(queue.IsSuccess, queue.Failure?.Code);
-        var ids = queue.Value!.Select(o => o.Id).ToHashSet();
+        var ids = queue.Value!.Orders.Select(o => o.Id).ToHashSet();
         Assert.Equal(new[] { confirmed.Id, preparing.Id }.ToHashSet(), ids);
         Assert.DoesNotContain(pending.Id, ids);
         Assert.DoesNotContain(ready.Id, ids);
         Assert.DoesNotContain(cancelled.Id, ids);
-        Assert.All(queue.Value!, o => Assert.NotEmpty(o.Items));
+        Assert.All(queue.Value!.Orders, o => Assert.NotEmpty(o.Items));
     }
 
     [Fact]

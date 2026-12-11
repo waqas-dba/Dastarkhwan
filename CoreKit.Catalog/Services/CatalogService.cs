@@ -205,6 +205,19 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
+    /// <summary>Any-of variant (B7, staff menu read; the Store D-146A
+    /// precedent): allowed when the caller holds ANY of the named
+    /// permissions, standard (non-fresh) checks — this guards reads only.</summary>
+    private async Task<CatalogResult<T>?> GuardTenantAnyAsync<T>(
+        IReadOnlyList<string> permissions, CancellationToken ct)
+    {
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        foreach (var permission in permissions)
+            if (await _permissions.HasPermissionAsync(permission, ct)) return null;
+        return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
     /// <summary>The same guard for the paged lists, whose return type has no failure
     /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
     private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
@@ -362,6 +375,23 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (requireMenuEntitlement && permission == CatalogPermissionNames.Manage
             && await EnsureEntitlementAsync<T>(StoreFeatureKeys.DigitalMenu, ct) is { } notEntitled)
             return (notEntitled, null);
+        return (null, new Scope(tenantId, store));
+    }
+
+    /// <summary>Any-of scope preamble (B7): ResolveScopeAsync's discipline
+    /// for a read authorized by any one of several permissions. No
+    /// entitlement leg — this preamble serves reads, and reads stay open
+    /// without a plan (the D-146F rule).</summary>
+    private async Task<(CatalogResult<T>? Failure, Scope? Scope)> ResolveScopeAnyAsync<T>(
+        IReadOnlyList<string> permissions, CancellationToken ct)
+    {
+        if (await GuardTenantAnyAsync<T>(permissions, ct) is { } denied) return (denied, null);
+        if (CurrentTenantId is not { } tenantId)
+            return (Fail<T>("tenant.required", "A resolved tenant is required.", 400), null);
+        if (await GuardTenantActiveAsync<T>(tenantId, ct) is { } suspended) return (suspended, null);
+        var store = _stores is null ? null : await _stores.GetStoreByTenantAsync(tenantId, ct);
+        if (store is null)
+            return (Fail<T>("catalog.store_not_found", "This tenant has no store; a catalog belongs to a store.", 404), null);
         return (null, new Scope(tenantId, store));
     }
 

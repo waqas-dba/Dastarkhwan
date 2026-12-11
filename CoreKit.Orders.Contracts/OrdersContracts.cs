@@ -317,6 +317,14 @@ public sealed record KitchenOrderDto(Guid Id, string OrderNumber, OrderType Orde
     OrderStatus Status, string CustomerName, string? Notes, DateTime CreatedAtUtc,
     IReadOnlyList<OrderItemDto> Items);
 
+/// <summary>The kitchen queue answer (B7, 2026-12-11): the bounded oldest-
+/// first page of live orders PLUS the truncation signal — TotalCount is the
+/// full live queue size and HasMore says the cap cut it, so a kitchen screen
+/// can never silently hide orders behind the cap (the paged-list convention:
+/// items + total). Cap is the bound applied.</summary>
+public sealed record KitchenQueueDto(IReadOnlyList<KitchenOrderDto> Orders,
+    int TotalCount, bool HasMore, int Cap);
+
 /// <summary>
 /// The reporting summary (design §10): counts by status/channel/type, sales
 /// totals counted from COMPLETED orders only, and collected vs outstanding kept
@@ -384,13 +392,15 @@ public sealed record TopProductDto(Guid MenuItemId, string ProductName, string? 
     int QuantitySold, decimal Revenue, int OrderCount);
 
 /// <summary>One staff member's activity over the range, from the actor
-/// facts already recorded on orders/history/payments/sessions. UserId
-/// only — Identity owns display names (module boundary).
+/// facts already recorded on orders/history/payments/sessions.
+/// DisplayName (B7) is composed server-side through Identity's
+/// IUserContactReader contract — the name stays Identity's fact; null only
+/// when the user no longer resolves or no reader is wired.
 /// DeliveriesAssigned is the CURRENT assignment snapshot (who holds
 /// deliveries placed in the range), not a historical assignment log.</summary>
 public sealed record StaffActivityDto(Guid UserId, int OrdersCreated, int OrdersCompleted,
     int PaymentsRecorded, decimal PaymentsCollectedAmount, decimal RefundsRecordedAmount,
-    int DeliveriesAssigned, int SessionsServed);
+    int DeliveriesAssigned, int SessionsServed, string? DisplayName = null);
 
 /// <summary>One row of the staff customer list (A-01, D-131 — PRD §7):
 /// the derived facts only. HasNotes flags a staff note/preference
@@ -529,7 +539,12 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     // D-119; the public projection withheld it without a need-to-know basis.
     // The D-119 withholding of the discount REASON stays: the amount off is
     // the customer's fact, why it was given is the merchant's.
-    decimal AmountRefunded = 0m);
+    decimal AmountRefunded = 0m,
+    // B9: the branch's public code — its stable public identity (D-049),
+    // appended so consumers match the branch by code, never by display
+    // name (names repeat and change). No Guid: the id-free discipline of
+    // this surface stands; the code is already in every public branch URL.
+    string? BranchCode = null);
 
 /// <summary>The public receipt-lookup request body: the customer's phone,
 /// in a POST body exactly like the status lookup (D-115, N-20) — never in
@@ -874,10 +889,12 @@ public interface IOrderService
 
     /// <summary>The kitchen queue for one branch (kitchen.view): Confirmed and
     /// Preparing orders only, item snapshots, no payment data, no phone/address.</summary>
-    Task<OrdersResult<IReadOnlyList<KitchenOrderDto>>> GetKitchenQueueAsync(Guid branchId, CancellationToken ct = default);
+    Task<OrdersResult<KitchenQueueDto>> GetKitchenQueueAsync(Guid branchId, CancellationToken ct = default);
 
     /// <summary>Counts and money summary over a date range (orders.view):
-    /// sales from Completed only; collected kept separate from totals.</summary>
+    /// sales from Completed only; collected kept separate from totals.
+    /// Same range guard as the reports (B7): inverted or over 366 days
+    /// answers orders.validation.</summary>
     Task<OrdersResult<OrderSummaryReportDto>> GetOrderSummaryAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
 
     /// <summary>Daily sales series over a range (orders.view; A-04,
@@ -906,8 +923,9 @@ public interface IOrderService
 
     /// <summary>Staff/waiter activity over a range (orders.view; A-04,
     /// D-130): counts and amounts from the actor facts already recorded
-    /// on orders, status history, payments and table sessions. User ids
-    /// only. Same range guard.</summary>
+    /// on orders, status history, payments and table sessions, with
+    /// display names composed through Identity's contact reader (B7).
+    /// Same range guard.</summary>
     Task<OrdersResult<IReadOnlyList<StaffActivityDto>>> GetStaffActivityAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
 
     /// <summary>The itemized receipt for one order (orders.view, D-119/F2):
@@ -1152,6 +1170,14 @@ public interface IOrderPublicService
     /// orders.not_found, exactly like placement on this plane.</summary>
     Task<OrdersResult<PublicTableSessionBillDto>> GetPublicTableSessionBillAsync(
         PublicTableBillRequest request, CancellationToken ct = default);
+
+    /// <summary>B9: the live table-session state for a QR token (Open /
+    /// BillRequested), or null when the token is invalid or no live session
+    /// exists — the light read behind /qr/table/validate, so the guest page
+    /// need not probe the full bill to learn whether staff opened the table.
+    /// Same oracle-free collapse as the bill read.</summary>
+    Task<TableSessionStatus?> GetPublicTableSessionStateAsync(string? token,
+        CancellationToken ct = default);
 }
 
 // ---------------------------------------------------------------------------

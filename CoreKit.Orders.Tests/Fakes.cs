@@ -370,14 +370,21 @@ public sealed class TestTime : TimeProvider
 public sealed class FakeStorePublicLookup : IStorePublicLookup
 {
     private readonly Dictionary<string, StorePublicIdentity> _stores = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, StoreReceiptIdentity> _receiptStores = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Slug, string Code), StorePublicBranchIdentity> _branches = new();
 
     public StorePublicIdentity AddStore(Guid tenantId, Guid storeId, string slug = "al-noor", string name = "Al Noor")
     {
         var identity = new StorePublicIdentity(storeId, tenantId, slug, name);
         _stores[slug] = identity;
+        _receiptStores[slug] = new StoreReceiptIdentity(storeId, tenantId, slug, name,
+            "03009998888", Array.Empty<StoreReceiptBranchIdentity>());
         return identity;
     }
+
+    /// <summary>B9: store goes unpublic — public lookup collapses, receipt
+    /// identity remains (the real resolver's split).</summary>
+    public void MakeUnpublic(string slug = "al-noor") => _stores.Remove(slug);
 
     public StorePublicBranchIdentity AddBranch(string slug, Guid branchId, string code = "main",
         string name = "Main Branch", bool isMain = true)
@@ -403,6 +410,17 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
         => Task.FromResult(slug is not null && _stores.ContainsKey(slug)
             ? _branches.Where(kv => kv.Key.Slug == slug).Select(kv => kv.Value)
                 .FirstOrDefault(b => b.IsMain)
+            : null);
+
+    public Task<StoreReceiptIdentity?> GetStoreForReceiptAsync(string? slug, CancellationToken ct = default)
+        => Task.FromResult(slug is not null && _receiptStores.TryGetValue(slug, out var s)
+            ? s with
+            {
+                Branches = _branches.Where(kv => kv.Key.Slug == slug)
+                    .Select(kv => new StoreReceiptBranchIdentity(
+                        kv.Value.BranchId, kv.Value.Code, kv.Value.Name, "03009998888"))
+                    .ToArray()
+            }
             : null);
 }
 

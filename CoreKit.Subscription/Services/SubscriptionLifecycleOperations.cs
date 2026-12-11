@@ -151,6 +151,13 @@ public sealed partial class SubscriptionService
 
                     if (row.CancelAtUtc is { } cancelAt && cancelAt <= now)
                     {
+                        // B5: the cancellation landing voids open invoices for
+                        // periods at/after the cancellation date (all of them
+                        // for a never-activated Pending episode) — legacy rows
+                        // scheduled before cancellation voided at request time
+                        // are cleaned up here instead of standing as dues.
+                        await VoidOpenInvoicesAsync(row,
+                            row.Status == SubscriptionStatus.Pending ? null : cancelAt, ct);
                         row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = now; row.ConcurrencyStamp = Guid.NewGuid();
                         var cancelledId = row.Id; var cancelledTenant = row.TenantId;
                         rowLogs.Add(() => _logger?.LogInformation(
@@ -174,6 +181,10 @@ public sealed partial class SubscriptionService
                     }
                     else if (row.Status == SubscriptionStatus.Pending)
                     {
+                        // B5: a never-activated episode expiring unpaid voids
+                        // its initial invoice — it is not money due for a
+                        // subscription that never started.
+                        await VoidOpenInvoicesAsync(row, null, ct);
                         row.Status = SubscriptionStatus.Expired; row.ConcurrencyStamp = Guid.NewGuid();
                         var pendingExpiredId = row.Id; var pendingExpiredTenant = row.TenantId;
                         rowLogs.Add(() => _logger?.LogInformation(
@@ -235,7 +246,10 @@ public sealed partial class SubscriptionService
                             var operationKey = $"cycle:{row.Id:N}:{periodStart.Ticks}";
                             var invoice = await CreateInvoiceAsync(row, changedPlan ? "PlanChange" : "Renewal", operationKey, periodStart, periodEnd, row.AgreedPrice, ct);
                             row.CurrentPeriodStartsAtUtc = periodStart; row.CurrentPeriodEndsAtUtc = periodEnd;
-                            row.TrialEndsAtUtc = null; row.CancelAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
+                            // B5: a future CancelAtUtc survives the rollover —
+                            // renewal must not silently revoke a scheduled
+                            // cancellation that falls inside the new period.
+                            row.TrialEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
                             if (row.AgreedPrice == 0m)
                             {
                                 row.Status = SubscriptionStatus.Active; row.GraceEndsAtUtc = null;

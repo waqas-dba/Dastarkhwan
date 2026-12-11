@@ -149,8 +149,17 @@ public sealed partial class SubscriptionService
         VerifyManualPaymentRequest request, CancellationToken ct = default)
     {
         if (await GuardPlatformAsync<ManualPaymentDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        // B8: a REJECTION must carry a reason. The reason is tenant-visible
+        // (D-037 RejectionReason — the tenant reads it to correct and
+        // resubmit), the shipped UI already requires it, and a reasonless
+        // rejection is unactionable for the tenant and unauditable for the
+        // platform. Approval keeps the reason optional (an internal note).
+        // Checked before any state is touched, after the permission gate.
+        if (!approve && CleanReason(request.Reason) is null)
+            return Fail<ManualPaymentDto>("subscription.validation",
+                "A reason is required when rejecting a payment. The tenant sees this reason, so tell them what to fix.");
         // Shape validation point (VerifyManualPaymentRequestValidator is rule-free by
-        // design: the optional reason is cleaned by CleanReason, never shape-rejected).
+        // design: the reason is cleaned by CleanReason, never shape-rejected).
         if (await FirstValidationErrorAsync(_verifyManualPaymentValidator, request, ct) is { } validation)
             return Fail<ManualPaymentDto>("subscription.validation", validation);
         // R-25: the transaction must run inside the execution strategy — a bare
@@ -375,6 +384,9 @@ public sealed partial class SubscriptionService
             }
         }
         subscription.ConcurrencyStamp = Guid.NewGuid();
+        // B5: paying the invoice resolves its portal alerts — the tenant no
+        // longer owes what they announced, so they stop counting as unread.
+        await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
         await AddAuditAsync(payment.TenantId, "invoice.settled", "invoice", invoice.Id, null, ct);
         await AddAuditAsync(payment.TenantId, "subscription.payment_activated", "subscription", subscription.Id, null, ct);
         // The settlement record (D-060): ids, amount and the resulting subscription

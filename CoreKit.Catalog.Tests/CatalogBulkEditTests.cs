@@ -43,7 +43,7 @@ public sealed class CatalogBulkEditTests : IDisposable
 
     private CatalogService Service(ICatalogPermissionChecker? checker = null)
         => new(_db, _tenant, new TestHttpContextAccessor(_actor), _time, _stores,
-            checker ?? AllowAll, _tenantStatus, branches: _stores);
+            checker ?? AllowAll, _tenantStatus, branches: _stores, entitlements: new FakeEntitlementReader());
 
     /// <summary>A tenant + store + main branch, ready for catalog work.</summary>
     private async Task<(Guid TenantId, StoreBranchSummary Branch, CatalogMenuDto Menu)> SetupAsync()

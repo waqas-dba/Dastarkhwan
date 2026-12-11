@@ -5,12 +5,6 @@ namespace CoreKit.Access.Services;
 
 internal sealed class AccessRoleService : IAccessRoleService
 {
-    private static readonly string ProtectedPlatformRoleNormalizedName =
-        AccessValidation.NormalizeName("Administrator");
-
-    private static readonly string ProtectedTenantRoleNormalizedName =
-        AccessValidation.NormalizeName("Owner");
-
     private readonly AccessGuard _guard;
     private readonly IAccessRoleRepository _roles;
     private readonly IAccessAssignmentRepository _assignments;
@@ -346,13 +340,12 @@ internal sealed class AccessRoleService : IAccessRoleService
         return AccessResult.Success();
     }
 
-    // System roles are protected by normalized name within their own scope type: the platform
-    // "Administrator" role in non-tenant scopes and the tenant "Owner" role in tenant scopes.
-    // A role that merely shares the name in the other scope type is an ordinary custom role.
+    // The protected-role rule lives in AccessMapper.IsProtected (B8) so the
+    // DTO flag and these guards can never disagree. The role row carries its
+    // own scope type; the caller's scope is the same scope the role was
+    // loaded from.
     private static bool IsProtectedRole(AccessScope scope, AccessRole role)
-        => scope.Type == AccessScope.TenantType
-            ? string.Equals(role.NormalizedName, ProtectedTenantRoleNormalizedName, StringComparison.Ordinal)
-            : string.Equals(role.NormalizedName, ProtectedPlatformRoleNormalizedName, StringComparison.Ordinal);
+        => AccessMapper.IsProtected(role);
 
     private DateTime Now() => _time.GetUtcNow().UtcDateTime;
 }

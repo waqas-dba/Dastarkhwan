@@ -81,7 +81,7 @@ public sealed class StorePublicArchitectureTests
         {
             "Address", "Availability", "Channels", "Code",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
-            "DeliveryFeeAmount", "DeliveryRadiusKm", "IsMain",
+            "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPolygon", "DeliveryRadiusKm", "IsMain",
             "Latitude", "Longitude", "Name",
             // D-146B: accepted payment methods (booleans only) join the allow-list.
             "PaymentMethods", "Phone", "WhatsAppNumber"
@@ -198,7 +198,7 @@ public sealed class StorePublicArchitectureTests
             // branch
             "code", "isMain", "address", "latitude", "longitude", "availability", "channels",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
-            "deliveryFeeAmount", "deliveryRadiusKm",
+            "deliveryFeeAmount", "deliveryRadiusKm", "deliveryAreaType", "deliveryPolygon",
             // address
             "country", "province", "district", "city", "locality", "street", "building", "landmark", "postalCode",
             // availability + interval
@@ -260,9 +260,11 @@ public sealed class StorePublicArchitectureTests
         // handler (D-119: the receipt's StoreName is composed from the
         // profile at the endpoint, the one place a display name may enter
         // an Orders surface). Any THIRD consumer fails this pin.
+        // B9: Orders receipt/WhatsApp handlers moved to the receipt
+        // identity (survives unpublishing); only the storefront mapping
+        // consumes the public profile now.
         Assert.Equal(new[]
         {
-            Path.Combine("Endpoints", "OrdersEndpointExtensions.cs"),
             Path.Combine("Endpoints", "StoreEndpointExtensions.cs")
         }, consumers);
     }

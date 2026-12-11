@@ -189,9 +189,10 @@ public sealed class OrdersReceiptTests : IDisposable
         var r = receipt.Value!;
         Assert.Equal(placed.Value.OrderNumber, r.OrderNumber);
         Assert.Equal("Main Branch", r.BranchName);
-        // StoreName is composed at the Integration endpoint from Store's
-        // public profile (D-119) — the module projection leaves it empty.
-        Assert.Equal(string.Empty, r.StoreName);
+        // B9: StoreName comes from the receipt identity; BranchCode is the
+        // stable public branch identity consumers match on.
+        Assert.Equal("Al Noor", r.StoreName);
+        Assert.Equal(OrdersSeed.BranchCode, r.BranchCode);
         Assert.Equal(OrderType.Takeaway, r.OrderType);
         Assert.Equal(OrderStatus.PendingConfirmation, r.Status);
         Assert.Equal(1000m, r.Subtotal);
@@ -200,6 +201,31 @@ public sealed class OrdersReceiptTests : IDisposable
         Assert.Equal(0m, r.AmountPaid);
         Assert.Equal(1000m, r.OutstandingAmount);
         Assert.Single(r.Items);
+    }
+
+    [Fact]
+    public async Task B9_receipt_survives_store_going_unpublic_but_wrong_phone_still_collapses()
+    {
+        var s = Build();
+        var placed = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "rcpt-b9-unpublic"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        _lookup.MakeUnpublic(OrdersSeed.Slug);
+
+        var receipt = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        Assert.Equal("Al Noor", receipt.Value!.StoreName);
+        Assert.Equal(OrdersSeed.BranchCode, receipt.Value.BranchCode);
+
+        var wrongPhone = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, placed.Value.OrderNumber, "03009999999");
+        Assert.False(wrongPhone.IsSuccess);
+        Assert.Equal("orders.not_found", wrongPhone.Failure!.Code);
+        // Status keeps the public-visibility gate (browsing plane).
+        var status = await s.Service.GetPublicOrderStatusAsync(
+            OrdersSeed.Slug, placed.Value.OrderNumber, "03007654321");
+        Assert.False(status.IsSuccess);
     }
 
     [Fact]

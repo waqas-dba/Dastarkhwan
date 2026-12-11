@@ -122,6 +122,21 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
             .SelectMany(r => r.Permissions.Select(p => p.Permission))
             .ToHashSet(StringComparer.Ordinal);
         permissions.RemoveWhere(permission => !_catalog.IsAllowedInScope(permission, scope));
+        // B7 (2026-12-11): manage implies view. A custom role holding only
+        // store.manage / catalog.manage could write what it could not read —
+        // every read surface (and the permission-true UI over /access/me)
+        // answered 403/hidden. The standard hierarchy: holding "<x>.manage"
+        // effectively holds "<x>.view" when that view permission exists in
+        // this scope. Expansion happens here, in effective-access
+        // resolution, so endpoint filters, service guards and /access/me
+        // all agree; it grants no write the manage leg did not already
+        // carry, and role definitions themselves are untouched.
+        foreach (var permission in permissions.ToArray())
+        {
+            if (!permission.EndsWith(".manage", StringComparison.Ordinal)) continue;
+            var view = permission[..^".manage".Length] + ".view";
+            if (_catalog.IsAllowedInScope(view, scope)) permissions.Add(view);
+        }
         return new EffectiveAccess(
             true, member.IsOwner, permissions, roles.Select(r => r.Name).Order(StringComparer.Ordinal).ToList());
     }

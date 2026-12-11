@@ -63,8 +63,10 @@ public sealed class CatalogPublicMenuTests : IDisposable
         var burgers = Assert.Single(menu.Sections, s => s.Name == "Burgers");
         var burger = Assert.Single(burgers.Items);
         Assert.Equal("Chicken Burger", burger.Name);
-        // No branch context: item price (null) falls through to the product base.
-        Assert.Equal(450m, burger.Price);
+        // B6: the burger is sized (Large 650) — a variant is required and
+        // its price replaces the base leg at checkout, so the display price
+        // is the size ("from") price, not the 450 base leg.
+        Assert.Equal(650m, burger.Price);
         Assert.Equal("PKR", burger.Currency);
         var variant = Assert.Single(burger.Variants);
         Assert.Equal(650m, variant.Price);
@@ -84,8 +86,10 @@ public sealed class CatalogPublicMenuTests : IDisposable
         Assert.NotNull(menu);
         Assert.Equal("main", menu!.BranchCode);
         var burger = Assert.Single(Assert.Single(menu.Sections, s => s.Name == "Burgers").Items);
-        // Branch B's override (500) outranks the product base (450).
-        Assert.Equal(500m, burger.Price);
+        // B6: the burger is sized, so even the branch override leg (500,
+        // frozen in this legacy snapshot) is not displayed — checkout
+        // charges the size price (650) at every branch.
+        Assert.Equal(650m, burger.Price);
         var fries = Assert.Single(Assert.Single(menu.Sections, s => s.Name is null).Items);
         Assert.Equal(500m, fries.Price);
     }
@@ -219,7 +223,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
     public async Task Draft_edits_after_the_snapshot_never_leak_into_the_public_menu()
     {
         var scenario = await BuildAsync();
-        // Reprice the product in the DRAFT after publication: the snapshot froze 450.
+        // Reprice the product in the DRAFT after publication: the snapshot froze the size price.
         var updated = await scenario.Service.UpdateProductAsync(
             await ProductIdOfBurgerAsync(scenario),
             new UpdateCatalogProductRequest("Chicken Burger", "چکن برگر", null, null, null, 999m, "PKR"));
@@ -227,7 +231,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
 
         var menu = await Resolver().GetPublicMenuAsync("al-noor");
         var burger = Assert.Single(Assert.Single(menu!.Sections, s => s.Name == "Burgers").Items);
-        Assert.Equal(450m, burger.Price);
+        Assert.Equal(650m, burger.Price);
     }
 
     private async Task<Guid> ProductIdOfBurgerAsync(CatalogScenario scenario)

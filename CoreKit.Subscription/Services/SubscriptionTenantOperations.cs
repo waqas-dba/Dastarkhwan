@@ -21,6 +21,12 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.tenant_not_found", "Tenant was not found.", 404);
         var version = await PublishedVersionAsync(request.PlanVersionId, ct);
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "Plan version is not available for assignment.", 409);
+        // B2: assignment enforces mandatory features too — a version published
+        // before a feature became mandatory cannot start a new agreement
+        // until a compliant version is published.
+        var missingMandatory = await MissingMandatoryKeysAsync(version.Entitlements, ct);
+        if (missingMandatory.Count > 0)
+            return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
         if (await HasCurrentSubscriptionAsync(request.TenantId, ct, crossTenant: true)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         var startsAt = request.StartsAtUtc?.ToUniversalTime() ?? UtcNow;
         var trialDays = request.TrialDays ?? version.TrialDays;
@@ -108,6 +114,10 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         var version = await PublishedVersionAsync(request.PlanVersionId, ct, requirePublic: true);
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
+        // B2: same mandatory enforcement as platform assignment.
+        var missingMandatory = await MissingMandatoryKeysAsync(version.Entitlements, ct);
+        if (missingMandatory.Count > 0)
+            return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
         if (await HasCurrentSubscriptionAsync(tenantId, ct)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription. Request a plan change instead.", 409);
 
         var trialDays = request.StartTrial && !await HasUsedTrialAsync(tenantId, ct) ? version.TrialDays : 0;
@@ -143,6 +153,11 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.transition", "This subscription cannot change plans in its current status.", 409);
         var version = await PublishedVersionAsync(request.PlanVersionId, ct, requirePublic: true);
         if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
+        // B2: a scheduled change is an assignment at renewal — its target
+        // version must already carry every mandatory feature.
+        var missingMandatory = await MissingMandatoryKeysAsync(version.Entitlements, ct);
+        if (missingMandatory.Count > 0)
+            return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
         var effective = row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc;
         if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no renewal date.", 409);
         row.PendingPlanVersionId = version.Id; row.PendingBillingCycle = request.BillingCycle; row.PendingChangeAtUtc = effective;
@@ -163,10 +178,25 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         var row = await CurrentSubscriptions().FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
-        var effective = request.AtPeriodEnd ? row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc : UtcNow;
+        // B5: a Pending episode was never activated — there is no paid period
+        // to run out, so cancelling it is immediate whatever AtPeriodEnd says,
+        // and its initial invoice is voided below instead of standing as
+        // money due for a subscription that never started.
+        var wasPending = row.Status == SubscriptionStatus.Pending;
+        var effective = request.AtPeriodEnd && !wasPending
+            ? row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc : UtcNow;
         if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no end date to cancel against.", 409);
         row.CancelAtUtc = effective; row.CancellationReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
+        // A cancellation supersedes any scheduled plan change.
+        row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
+        row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
         if (effective <= UtcNow) { row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = UtcNow; }
+        // B5: void the open invoices this cancellation makes unpayable —
+        // every open invoice of a never-activated Pending episode; otherwise
+        // invoices for periods starting at/after the cancellation date (a
+        // renewal invoice already issued for the post-cancellation period).
+        // An unpaid invoice for a period already consumed stays due.
+        await VoidOpenInvoicesAsync(row, wasPending ? null : effective, ct);
         await AddAuditAsync(tenantId, "subscription.cancellation_requested", "subscription", row.Id, request.Reason, ct);
         await _db.SaveChangesAsync(ct);
         NotifyEntitlementChanged(tenantId);
@@ -362,19 +392,27 @@ public sealed partial class SubscriptionService
     {
         if (await GuardTenantAsync<InvoiceDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<InvoiceDto>("tenant.required", "A resolved tenant is required.", 400);
-        // BL-3 (D-066): resolve the newest row RenewAsync can actually act on, not
-        // simply the newest row — a Suspended (or Cancelled) latest row used to
-        // mask an older renewable row and answer not_found for a tenant who did
-        // have something renewable. The accepted set is exactly the one the
-        // status check below this query used to apply to the single latest row;
-        // when NO row is in it, the answer is the same not_found as before.
-        var subscription = await _db.Subscriptions.OrderByDescending(x => x.StartsAtUtc)
-            .FirstOrDefaultAsync(x => x.TenantId == tenantId
-                && (x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Trialing
-                    || x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.PastDue
-                    || x.Status == SubscriptionStatus.Expired), ct);
-        if (subscription is null)
+        // B5 (supersedes BL-3/D-066): the LATEST episode governs renewal. The
+        // BL-3 widening — newest row in a renewable state — let an older
+        // Expired episode resurrect behind a newer Cancelled or Suspended
+        // one, bypassing the cancellation/suspension that ended the tenant's
+        // current agreement. A newer non-renewable episode therefore answers
+        // the same not_found as having no renewable row at all; the tenant
+        // starts a fresh agreement (RequestPlanAsync) or the platform lifts
+        // the suspension instead.
+        var subscription = await _db.Subscriptions
+            .OrderByDescending(x => x.StartsAtUtc).ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (subscription is null || subscription.Status is not (SubscriptionStatus.Pending
+                or SubscriptionStatus.Trialing or SubscriptionStatus.Active
+                or SubscriptionStatus.PastDue or SubscriptionStatus.Expired))
             return Fail<InvoiceDto>("subscription.not_found", "No renewable subscription was found.", 404);
+        // B5: a scheduled cancellation bars renewal — issuing (and settling) a
+        // renewal invoice must not silently revoke the tenant's cancellation.
+        // Continuing past a cancellation is a new agreement, not a renewal.
+        if (subscription.CancelAtUtc is not null)
+            return Fail<InvoiceDto>("subscription.cancellation_scheduled",
+                "This subscription is scheduled to cancel and cannot be renewed.", 409);
         var openInvoice = await _db.Invoices.Include(x => x.Lines).Where(x => x.TenantId == tenantId
                 && x.SubscriptionId == subscription.Id && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue))
             .OrderBy(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
@@ -681,6 +719,10 @@ public sealed partial class SubscriptionService
             if (feature.Type == EntitlementType.Numeric && (value.BooleanValue is not null || value.Unlimited && !feature.UnlimitedAllowed
                 || !value.Unlimited && value.NumericValue is null or < 0 || value.NumericValue > _options.MaxEntitlementValue))
                 return $"Numeric feature '{key}' requires a non-negative value or an allowed explicit unlimited value.";
+            // B2: an override may raise a mandatory feature for one tenant,
+            // never switch it off — mandatory means every agreement has it.
+            if (feature.Mandatory && !SatisfiesMandatory(feature.Type, value.BooleanValue, value.NumericValue, value.Unlimited))
+                return $"Feature '{key}' is mandatory and cannot be switched off by an override.";
         }
         return null;
     }

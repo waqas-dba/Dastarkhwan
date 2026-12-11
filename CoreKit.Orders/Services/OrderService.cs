@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using CoreKit.Access.Contracts;
 using CoreKit.Catalog.Contracts;
+using CoreKit.Identity.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
@@ -71,6 +72,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IValidator<EraseTenantCustomerDataRequest> _eraseDataValidator;
     private readonly OrdersOptions _options;
     private readonly IRlsSystemScope? _rls;
+    private readonly IUserContactReader? _contacts;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -113,7 +115,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // is registered only when Access:Rls:Enabled is true, and null makes
         // the wrap a no-op while RLS is off — the CatalogResolver /
         // StoreResolver posture, now on the Orders public entry points too.
-        IRlsSystemScope? rls = null)
+        IRlsSystemScope? rls = null,
+        // B7: Identity's contact reader, for staff-activity display names.
+        // Optional trailing port (the validators' posture): absent, names
+        // answer null and every count is unchanged — a name is enrichment,
+        // never a gate on the report.
+        IUserContactReader? contacts = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -147,6 +154,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _eraseDataValidator = eraseDataValidator ?? new EraseTenantCustomerDataRequestValidator();
         _options = options ?? new OrdersOptions();
         _rls = rls;
+        _contacts = contacts;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -1214,18 +1222,25 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.PaymentIntent));
     }
 
-    public async Task<OrdersResult<IReadOnlyList<KitchenOrderDto>>> GetKitchenQueueAsync(Guid branchId, CancellationToken ct = default)
+    /// <summary>The kitchen queue cap (ORD-17 F-8): the oldest 100 live
+    /// orders — a kitchen display never pages beyond that, and an unbounded
+    /// read must not grow with a stuck backlog.</summary>
+    internal const int KitchenQueueCap = 100;
+
+    public async Task<OrdersResult<KitchenQueueDto>> GetKitchenQueueAsync(Guid branchId, CancellationToken ct = default)
     {
-        if (await GuardAsync<IReadOnlyList<KitchenOrderDto>>(OrdersPermissionNames.KitchenView, fresh: false, ct) is { } guard)
+        if (await GuardAsync<KitchenQueueDto>(OrdersPermissionNames.KitchenView, fresh: false, ct) is { } guard)
             return guard;
-        var rows = await _db.Orders.AsNoTracking()
+        var live = _db.Orders.AsNoTracking()
             .Where(x => x.BranchId == branchId
-                && (x.OrderStatus == OrderStatus.Confirmed || x.OrderStatus == OrderStatus.Preparing))
+                && (x.OrderStatus == OrderStatus.Confirmed || x.OrderStatus == OrderStatus.Preparing));
+        // B7: the truncation signal — the full live count beside the capped
+        // page, so orders behind the cap are visible as a number, never
+        // silently hidden.
+        var total = await live.CountAsync(ct);
+        var rows = await live
             .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            // Bounded queue (ORD-17 F-8): the oldest 100 live orders — a
-            // kitchen display never pages beyond that, and an unbounded read
-            // must not grow with a stuck backlog.
-            .Take(100)
+            .Take(KitchenQueueCap)
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
             .ToListAsync(ct);
         // The kitchen projection is need-to-know: item snapshots and the
@@ -1233,7 +1248,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var queue = rows.Select(o => new KitchenOrderDto(
             o.Id, o.OrderNumber, o.OrderType, o.OrderStatus, o.CustomerName, o.Notes, o.CreatedAtUtc,
             o.Items.Select(ProjectItem).ToArray())).ToArray();
-        return OrdersResult<IReadOnlyList<KitchenOrderDto>>.Success(queue);
+        return OrdersResult<KitchenQueueDto>.Success(new KitchenQueueDto(
+            queue, total, total > queue.Length, KitchenQueueCap));
     }
 
     public async Task<OrdersResult<OrderSummaryReportDto>> GetOrderSummaryAsync(
@@ -1241,6 +1257,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     {
         if (await GuardAsync<OrderSummaryReportDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
+        // B7: the summary takes the reports' range guard — it was the one
+        // unguarded range read (inverted / unbounded spans aggregated the
+        // tenant's whole history). Same bounds, same failure.
+        if (GuardReportRange<OrderSummaryReportDto>(fromUtc, toUtc) is { } range)
+            return range;
         var q = _db.Orders.AsNoTracking()
             .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc);
         if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
@@ -1675,16 +1696,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
     {
         using var _ = EnterPublicSystemScope();
-        var order = await FindPublicOrderAsync(slug, orderNumber, phone, ct);
+        // B9: receipt access survives unpublishing (number+phone proof).
+        var (order, receiptStore) = await FindPublicOrderForReceiptAsync(slug, orderNumber, phone, ct);
         if (order is null)
             return Fail<PublicOrderReceiptDto>(NotFoundCode, "The order was not found.", 404);
         var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
         return OrdersResult<PublicOrderReceiptDto>.Success(new PublicOrderReceiptDto(
             order.OrderNumber, branch?.Name ?? string.Empty,
-            // StoreName is composed by the Integration endpoint from
-            // IStorePublicProfile (no Orders-reachable contract carries the
-            // store display name) — left empty here by design (D-119).
-            StoreName: string.Empty,
+            // B9: StoreName from the receipt identity (profile collapses when unpublic).
+            StoreName: receiptStore?.Name ?? string.Empty,
             order.OrderType, order.OrderStatus, order.PaymentStatus,
             order.Items.Select(ProjectPublicItem).ToArray(),
             order.Subtotal, order.DiscountAmount, order.TaxRatePercent, order.TaxAmount,
@@ -1694,7 +1714,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.CreatedAtUtc, order.PaymentIntent,
             // B-25(c): the refunded amount joins the public receipt (the
             // customer's own money record, as on the staff receipt).
-            order.AmountRefunded));
+            order.AmountRefunded,
+            // B9: stable public branch identity for code matching.
+            BranchCode: branch?.Code));
     }
 
     /// <summary>
@@ -1831,6 +1853,24 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return await query
             .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
                 && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
+    }
+
+    /// <summary>B9 receipt variant: store resolves through the receipt
+    /// identity (IsPublic does not gate it). Status/cancel keep the
+    /// public-visibility gate. All failures remain the one null.</summary>
+    private async Task<(Order? Order, StoreReceiptIdentity? Store)> FindPublicOrderForReceiptAsync(
+        string? slug, string? orderNumber, string? phone, CancellationToken ct)
+    {
+        var store = await _publicLookup.GetStoreForReceiptAsync(slug, ct);
+        var normalizedPhone = OrdersPhone.Normalize(phone);
+        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
+            return (null, null);
+        var number = orderNumber.Trim();
+        var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
+                && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
+        return (order, order is null ? null : store);
     }
 
     // ---------------------------------------------------------------------------

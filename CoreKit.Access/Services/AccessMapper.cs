@@ -14,6 +14,23 @@ internal static class AccessMapper
         UpdatedAt = role.UpdatedAt,
         ConcurrencyStamp = role.ConcurrencyStamp,
         ScopeType = role.ScopeType,
-        ScopeId = role.ScopeId
+        ScopeId = role.ScopeId,
+        IsProtected = IsProtected(role)
     };
+
+    /// <summary>
+    /// The one protected-role rule (B8), shared by the DTO flag and
+    /// AccessRoleService's rename/re-permission/delete guards: system
+    /// roles are protected by normalized name within their own scope
+    /// type — tenant "Owner", platform "Administrator". A role that
+    /// merely shares the name in the other scope type is ordinary.
+    /// </summary>
+    public static bool IsProtected(AccessRole role)
+        => role.ScopeType == AccessScope.TenantType
+            ? string.Equals(role.NormalizedName,
+                AccessValidation.NormalizeName(AccessPlatformInvariants.TenantOwnerRoleName),
+                StringComparison.Ordinal)
+            : string.Equals(role.NormalizedName,
+                AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName),
+                StringComparison.Ordinal);
 }

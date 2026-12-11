@@ -756,6 +756,14 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
                         .Select(m => new CatalogImportModifierSpecDto(
                             m.Name, m.NameUrdu, m.PriceDelta, m.DisplayOrder)).ToArray()))
                 .Where(spec => spec.Modifiers.Count > 0).ToArray());
+        // B6: the product rows behind the placements — export carries the
+        // EFFECTIVE description (placement override, else the product's own,
+        // the publisher's composition). Carrying only the placement leg lost
+        // the product description on every export -> import round trip,
+        // because most placements have no override of their own.
+        var products = await _db.Products.AsNoTracking()
+            .Where(x => productIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, ct);
         var overrides = branchId is { } bid
             ? await _db.BranchItemOverrides.AsNoTracking()
                 .Where(x => x.BranchId == bid).ToDictionaryAsync(x => x.MenuItemId, ct)
@@ -768,14 +776,21 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
         foreach (var item in detail.Items.OrderBy(i => i.DisplayOrder))
         {
             // The detail DTO's ResolvedPrice already composed item ?? product
-            // base; a branch override price outranks both (decision 3).
+            // base; a branch override price outranks both (decision 3). The
+            // export is a DATA file, not a display surface: the Price leg
+            // round-trips the base leg faithfully and the variant columns
+            // beside it carry each size's exact price (B6 display==charged
+            // governs the menu/resolver/checkout surfaces, not this file —
+            // rewriting Price to the from-price would corrupt the base leg
+            // on re-import).
             var resolved = overrides.TryGetValue(item.Id, out var ov) && ov.Price is not null
                 ? ov.Price : item.ResolvedPrice;
             var cells = new List<object?>
             {
                 item.SectionId is { } sid ? sectionNames.GetValueOrDefault(sid) : null,
                 item.ProductName, item.ProductNameUrdu,
-                item.Description, resolved, item.Currency,
+                item.Description ?? products.GetValueOrDefault(item.ProductId)?.Description,
+                resolved, item.Currency,
                 modifierSpecByProduct.TryGetValue(item.ProductId, out var spec) && spec.Count > 0
                     ? JsonSerializer.Serialize(spec) : null
             };

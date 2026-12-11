@@ -105,9 +105,23 @@ public sealed class PlatformTotpSecurityTests : IDisposable
     [Fact]
     public async Task PlatformLogin_NotEnrolled_MfaRequired_Refused()
     {
+        // B8: password + platform membership are proven, so the refusal is
+        // the machine-readable enrollment signal the client routes on —
+        // not the generic credential error.
         ResultAssert.Fails(
             await CreatePlatformAuthService(requireMfa: true)
                 .LoginAsync(new PlatformAuthRequest(StaffEmail, StaffPassword)),
+            IdentityErrorKind.Forbidden, "auth.mfa_enrollment_required");
+    }
+
+    [Fact]
+    public async Task PlatformLogin_MfaRequired_WrongPassword_StillGeneric()
+    {
+        // B8 no-enumeration: without the correct password the enrollment
+        // state must not leak — same generic error as any bad login.
+        ResultAssert.Fails(
+            await CreatePlatformAuthService(requireMfa: true)
+                .LoginAsync(new PlatformAuthRequest(StaffEmail, "wrong-password-123")),
             IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
     }
 

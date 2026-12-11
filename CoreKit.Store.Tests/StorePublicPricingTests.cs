@@ -127,6 +127,32 @@ public sealed class StorePublicPricingTests : IDisposable
     }
 
     [Fact]
+    public async Task B9_polygon_delivery_area_is_projected_publicly_for_validate_first()
+    {
+        var (_, slug, branch) = await SetupAsync();
+        var square = new[]
+        {
+            new GeoPointDto(31.50m, 74.34m), new GeoPointDto(31.50m, 74.38m),
+            new GeoPointDto(31.54m, 74.38m), new GeoPointDto(31.54m, 74.34m)
+        };
+        Assert.True((await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
+            new UpdateBranchDeliverySettingsRequest(150m, null, DeliveryAreaTypes.Polygon, square))).IsSuccess);
+
+        var main = Assert.Single(
+            (await ((IStorePublicProfile)Resolver()).GetPublicBranchesAsync(slug, Instant))!);
+        Assert.Equal("polygon", main.DeliveryAreaType);
+        Assert.Equal(square, main.DeliveryPolygon!);
+
+        // Back to radius: ring no longer projected (radius governs).
+        Assert.True((await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
+            new UpdateBranchDeliverySettingsRequest(150m, 5m, DeliveryAreaTypes.Radius, null))).IsSuccess);
+        var radius = Assert.Single(
+            (await ((IStorePublicProfile)Resolver()).GetPublicBranchesAsync(slug, Instant))!);
+        Assert.Equal("radius", radius.DeliveryAreaType);
+        Assert.Null(radius.DeliveryPolygon);
+    }
+
+    [Fact]
     public async Task The_single_branch_read_carries_the_same_pricing_projection()
     {
         var (_, slug, branch) = await SetupAsync();

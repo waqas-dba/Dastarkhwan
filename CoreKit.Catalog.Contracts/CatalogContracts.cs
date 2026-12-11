@@ -338,10 +338,59 @@ public interface ICatalogService
     Task<CatalogResult<CatalogBranchItemOverrideDto>> SetBranchOverrideAsync(Guid menuId, Guid itemId, Guid branchId, SetCatalogBranchOverrideRequest request, CancellationToken ct = default);
     Task<CatalogResult<bool>> ClearBranchOverrideAsync(Guid menuId, Guid itemId, Guid branchId, CancellationToken ct = default);
 
+    // Staff published menu (B7, 2026-12-11) ----------------------------------
+
+    /// <summary>The PUBLISHED menu resolved for one branch (or store-wide
+    /// when branchId is null), for staff order-taking: the same primary-menu
+    /// selection and branch assignment the order validator prices from, with
+    /// branch override price/availability already composed and Guids carried
+    /// so lines can reference items/variants/modifiers. Before this read,
+    /// staff screens could only load the DRAFT menu detail — unpublished
+    /// edits and un-resolved branch prices — so what staff saw was not what
+    /// checkout charged. Authorized by any of catalog.view / orders.create /
+    /// orders.update (the people who take orders), re-checked in-layer.
+    /// No usable published snapshot answers catalog.menu_not_published.</summary>
+    Task<CatalogResult<CatalogStaffMenuDto>> GetStaffPublishedMenuAsync(Guid? branchId = null, CancellationToken ct = default);
+
     // Audit ----------------------------------------------------------------
 
     Task<CatalogPage<CatalogAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default);
 }
+
+/// <summary>One modifier on the staff published menu (B7): Guid + delta, as frozen.</summary>
+public sealed record CatalogStaffModifierDto(Guid ModifierId, string Name, string? NameUrdu, decimal PriceDelta);
+
+/// <summary>One modifier group on the staff published menu (B7), rules as frozen.</summary>
+public sealed record CatalogStaffModifierGroupDto(Guid GroupId, string Name, string? NameUrdu,
+    bool IsRequired, int MinSelections, int MaxSelections,
+    IReadOnlyList<CatalogStaffModifierDto> Modifiers);
+
+/// <summary>One size/variant on the staff published menu (B7): absolute price as frozen.</summary>
+public sealed record CatalogStaffVariantDto(Guid VariantId, string Name, string? NameUrdu, decimal Price);
+
+/// <summary>One item on the staff published menu (B7). Price is the DISPLAY
+/// price for the requested branch context (CatalogPricing.ResolveDisplayPrice:
+/// branch override for unsized items, lowest size price for sized ones) —
+/// exactly the leg checkout composes from, so display == charged. Null Price
+/// = no price leg (not sellable). IsAvailable is the EFFECTIVE availability
+/// for the branch (item leg AND branch leg); channel flags are the item's
+/// frozen applicability.</summary>
+public sealed record CatalogStaffMenuItemDto(Guid MenuItemId, Guid ProductId, string Name, string? NameUrdu,
+    string? Description, string? DescriptionUrdu, string? ImageUrl,
+    decimal? Price, string Currency, bool IsAvailable,
+    bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
+    IReadOnlyList<CatalogStaffVariantDto> Variants,
+    IReadOnlyList<CatalogStaffModifierGroupDto> ModifierGroups);
+
+/// <summary>One section of the staff published menu (B7); the leading
+/// unsectioned group has a null name.</summary>
+public sealed record CatalogStaffMenuSectionDto(string? Name, string? NameUrdu,
+    IReadOnlyList<CatalogStaffMenuItemDto> Items);
+
+/// <summary>The staff published menu (B7): which published version staff are
+/// looking at, the branch context prices were resolved for, and the sections.</summary>
+public sealed record CatalogStaffMenuDto(Guid MenuId, int PublishedVersion, DateTime? PublishedAtUtc,
+    Guid? BranchId, IReadOnlyList<CatalogStaffMenuSectionDto> Sections);
 
 /// <summary>The permission names Catalog operations are authorized against. They are
 /// the same names the HTTP endpoints require; the service layer re-checks them (the
@@ -614,22 +663,23 @@ public static class CatalogPricing
     /// by every surface: an item is publicly visible iff it has at least one
     /// valid price leg — a resolved base price OR at least one active priced
     /// variant (the same legs publish validation accepts and the order
-    /// validator can sell). The display value is the resolved base price when
-    /// a base leg exists; for an item priced ONLY by its variants (the normal
-    /// sized-food pattern: Small/Large, no base price) it is the LOWEST
-    /// variant price — the "from" price — while the variant list itself
-    /// carries every leg's exact price. Null means no price leg at all: the
-    /// item is not publicly visible and not orderable.
+    /// validator can sell). B6 (2026-12-11): when the item HAS variants, a
+    /// variant is REQUIRED at order time and its absolute price replaces the
+    /// base leg entirely (ComposeUnitPrice) — so the base leg (branch
+    /// override included) is never what a sized item charges, and displaying
+    /// it made display price != charged price. The display value for a sized
+    /// item is therefore the LOWEST variant price — the "from" price — while
+    /// the variant list itself carries every leg's exact price. Only an
+    /// unsized item displays its resolved base price. Null means no price
+    /// leg at all: the item is not publicly visible and not orderable.
     /// </summary>
     public static decimal? ResolveDisplayPrice(decimal? branchOverridePrice, decimal? menuItemPrice,
         decimal? productBasePrice, IEnumerable<decimal> variantPrices)
     {
-        var basePrice = ResolveBasePrice(branchOverridePrice, menuItemPrice, productBasePrice);
-        if (basePrice is not null) return basePrice;
         decimal? lowest = null;
         foreach (var price in variantPrices)
             lowest = lowest is null || price < lowest.Value ? price : lowest;
-        return lowest;
+        return lowest ?? ResolveBasePrice(branchOverridePrice, menuItemPrice, productBasePrice);
     }
 }
 

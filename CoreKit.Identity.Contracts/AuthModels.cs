@@ -18,6 +18,21 @@ public sealed class LoginRequest
     public string? CaptchaToken { get; set; }
 }
 
+/// <summary>
+/// Public captcha configuration for the sign-in widget (B4), served by
+/// GET /identity/auth/captcha-config. Everything here is public-safe:
+/// the provider name and its public site key are what page markup
+/// carries anyway; the secret key is never exposed. When captcha is
+/// off, Enabled is false, Mode is "off" and Provider/SiteKey are null
+/// (an unused configured key is not advertised). Mode is "always"
+/// (render the widget up front) or "onSuspicious" (render it when a
+/// login answers auth.captcha_required). The widget's token is sent
+/// back as captchaToken on POST /identity/auth/login and
+/// POST /platform/auth/login (and the platform MFA setup/confirm
+/// calls, which authenticate the same way).
+/// </summary>
+public sealed record CaptchaConfigDto(bool Enabled, string Mode, string? Provider, string? SiteKey);
+
 public sealed class RefreshTokenRequest
 {
     public string RefreshToken { get; set; } = string.Empty;

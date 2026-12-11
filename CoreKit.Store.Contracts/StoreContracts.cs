@@ -301,6 +301,15 @@ public sealed record ChangeBranchStatusRequest(string? Reason = null);
 public sealed record StoreBranchListDto(IReadOnlyList<StoreBranchDto> Items, int Page, int PageSize, int TotalCount,
     int BranchCount, int? BranchLimit, bool IsUnlimited, bool IsOverLimit);
 
+/// <summary>One branch's identity only (B6, 2026-12-11): id, name, code,
+/// main flag, status — the branch-chip/picker read for callers who work
+/// WITH branches but hold no store-settings access (a catalog-only manager
+/// setting branch availability/prices). Deliberately carries NO contacts,
+/// address, delivery settings or channel configuration: those stay behind
+/// store.view on the full branch list.</summary>
+public sealed record StoreBranchSummaryDto(Guid Id, string Name, string Code, bool IsMain,
+    StoreBranchStatus Status);
+
 /// <summary>
 /// One open interval of a branch day, in branch-local wall time (ST-06, STR-FR-018).
 /// The interval is open-inclusive / close-exclusive: the branch is open at OpensAt
@@ -680,7 +689,13 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // D-146B: the branch's accepted payment methods, appended at the end
     // (the delivery-economics precedent). Null only on constructions that
     // predate the projection; the resolver always populates it.
-    StorePublicPaymentMethodsDto? PaymentMethods = null);
+    StorePublicPaymentMethodsDto? PaymentMethods = null,
+    // B9: delivery service-area shape, appended — same shape as the staff
+    // StoreBranchDto (DeliveryAreaTypes + [lat,lng] ring) so checkout can
+    // validate-first instead of discovering out-of-area only at placement.
+    // The ring is the branch's published delivery area (no private data);
+    // projected only in polygon mode, null in radius mode.
+    string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null);
 
 /// <summary>
 /// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by
@@ -792,6 +807,24 @@ public sealed record StorePublicBranchIdentity(Guid BranchId, string Code, strin
 /// server code (Integration endpoints, Catalog's resolver); the identities
 /// returned must never be projected into an anonymous response.
 /// </summary>
+/// <summary>One branch on the receipt identity below: internal id + public
+/// code + resolved public WhatsApp number. Trusted server code only.</summary>
+public sealed record StoreReceiptBranchIdentity(Guid BranchId, string Code, string Name,
+    string? WhatsAppNumber);
+
+/// <summary>
+/// B9: the store identity behind a slug for RECEIPT access only. Unlike the
+/// public profile/lookup, IsPublic (and store/tenant lifecycle) do NOT gate
+/// this read: a customer who already placed an order keeps their receipt
+/// (order number + matching phone is the proof, enforced by Orders) even
+/// after the store goes unpublic. Storefront browsing stays gated by
+/// IStorePublicProfile. Callers are trusted server code and must never
+/// project this identity into an anonymous response except the receipt /
+/// WhatsApp link the phone-proof holder already earned.
+/// </summary>
+public sealed record StoreReceiptIdentity(Guid StoreId, Guid TenantId, string Slug, string Name,
+    string? WhatsAppNumber, IReadOnlyList<StoreReceiptBranchIdentity> Branches);
+
 public interface IStorePublicLookup
 {
     /// <summary>The identity of the publicly visible store behind a slug
@@ -809,6 +842,12 @@ public interface IStorePublicLookup
     /// no Active main branch — the caller (Orders' default-branch route)
     /// answers its one generic refusal either way.</summary>
     Task<StorePublicBranchIdentity?> GetPublicMainBranchIdentityAsync(string? slug, CancellationToken ct = default);
+
+    /// <summary>B9 receipt-only identity (see StoreReceiptIdentity): slug or
+    /// alias resolves regardless of IsPublic; null only for an unknown or
+    /// malformed slug. Default null so existing compositions fail closed.</summary>
+    Task<StoreReceiptIdentity?> GetStoreForReceiptAsync(string? slug, CancellationToken ct = default)
+        => Task.FromResult<StoreReceiptIdentity?>(null);
 }
 
 /// <summary>
@@ -845,7 +884,7 @@ public static class StorefrontThemeRules
         new HashSet<string>(StringComparer.Ordinal) { "classic", "modern" };
 
     public static readonly IReadOnlySet<string> Colors =
-        new HashSet<string>(StringComparer.Ordinal) { "green", "teal", "maroon", "charcoal", "saffron-dark", "saffron" };
+        new HashSet<string>(StringComparer.Ordinal) { "green", "teal", "maroon", "charcoal", "saffron-dark" };
 
     public static readonly IReadOnlySet<string> Sections =
         new HashSet<string>(StringComparer.Ordinal) { "menu", "about", "hours", "branches", "contact" };
@@ -870,9 +909,9 @@ public static class StorefrontThemeRules
         if (!Templates.Contains(normalized.Template))
             return "The theme template must be one of: classic, modern.";
         if (!Colors.Contains(normalized.PrimaryColor))
-            return "The primary colour must be one of: green, teal, maroon, charcoal, saffron-dark, saffron.";
+            return "The primary colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
         if (!Colors.Contains(normalized.AccentColor))
-            return "The accent colour must be one of: green, teal, maroon, charcoal, saffron-dark, saffron.";
+            return "The accent colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
         if (config.SectionOrder is null || config.SectionOrder.Count == 0)
             return "The section order must list at least one section.";
         if (config.SectionOrder.Count > Sections.Count)
@@ -973,7 +1012,12 @@ public interface IStoreDomainResolver
 /// </summary>
 public interface IPlatformStoreDomainReader
 {
-    Task<IReadOnlyList<PlatformStoreDomainDto>> ListAllDomainsAsync(CancellationToken ct = default);
+    /// <summary>One bounded page (B8): page is clamped to &gt;= 1 and
+    /// pageSize to 1..100 (the house NormalizePage convention), newest
+    /// first, with the full TotalCount so clients can page/search
+    /// honestly instead of receiving an unbounded list.</summary>
+    Task<StorePage<PlatformStoreDomainDto>> ListAllDomainsAsync(
+        int page = 1, int pageSize = 50, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -1084,6 +1128,12 @@ public interface IStoreService
     /// D-128) matches the products/orders pattern — a contains over the
     /// branch name and code.</summary>
     Task<StoreResult<StoreBranchListDto>> ListBranchesAsync(int page, int pageSize, string? search = null, CancellationToken ct = default);
+    /// <summary>The slim branch-identity list (B6): authorized by any of
+    /// store.view / catalog.view — catalog managers get their branch chips
+    /// without store-settings access. Main first, then creation order, the
+    /// full list's ordering. Bounded by the branch entitlement's own scale;
+    /// no paging (a picker needs the whole set).</summary>
+    Task<StoreResult<IReadOnlyList<StoreBranchSummaryDto>>> ListBranchSummariesAsync(CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> GetBranchAsync(Guid branchId, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> UpdateBranchAsync(Guid branchId, UpdateBranchRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> UpdateBranchAddressAsync(Guid branchId, UpdateBranchAddressRequest request, CancellationToken ct = default);
@@ -1317,6 +1367,11 @@ public static class StorePermissionNames
     public const string TablesView = "tables.view";
     /// <summary>Tenant scope: create/edit branch sections and tables, issue/revoke table QR codes (D-146A).</summary>
     public const string TablesManage = "tables.manage";
+    /// <summary>Catalog's view permission, named here only for the B6
+    /// branch-summary read: a catalog manager may list branch identities
+    /// (chips/pickers) without store.view. The checker resolves the name;
+    /// Store takes no dependency on Catalog.</summary>
+    public const string CatalogView = "catalog.view";
 }
 
 /// <summary>

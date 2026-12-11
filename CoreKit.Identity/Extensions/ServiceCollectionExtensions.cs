@@ -198,9 +198,13 @@ public static class ServiceCollectionExtensions
                 "Identity:Captcha thresholds / window must be >= 1 and VerifyTimeoutSeconds 1 to 30.")
             .Validate(o => o.Mode == CaptchaMode.Off
                            || (!string.IsNullOrWhiteSpace(o.SecretKey)
+                               && !string.IsNullOrWhiteSpace(o.SiteKey)
+                               && o.Provider?.Trim().ToLowerInvariant() is "turnstile" or "hcaptcha" or "recaptcha"
                                && Uri.TryCreate(o.VerifyUrl, UriKind.Absolute, out var verifyUri)
                                && verifyUri.Scheme == Uri.UriSchemeHttps),
-                "Identity:Captcha needs SecretKey and an https VerifyUrl when Mode is not Off.")
+                "Identity:Captcha needs SecretKey, the public SiteKey, a Provider of turnstile/hcaptcha/recaptcha "
+                + "and an https VerifyUrl when Mode is not Off (B4: without the site key the client widget "
+                + "cannot render and the challenge is unanswerable).")
             // D-146A: the client has no captcha widget yet; enabling Mode
             // without one locks every login out (auth.captcha_required with
             // no way to answer). Require the operator to assert the widget

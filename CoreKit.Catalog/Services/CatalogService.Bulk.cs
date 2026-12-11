@@ -292,6 +292,18 @@ public sealed partial class CatalogService
                     return Fail<BulkOperationResultDto>("catalog.not_found", "Branch was not found.", 404,
                         new[] { branchId });
                 var itemIds = items!.Select(x => x.Id).ToArray();
+                // B6: the SetBranchOverrideAsync rule in bulk form — a sized
+                // item charges its variant price at every branch, so a bulk
+                // branch-price edit naming one fails the whole batch (the
+                // all-or-nothing discipline) naming the sized placements.
+                var bulkProductIds = items!.Select(x => x.ProductId).Distinct().ToArray();
+                var sizedProductIds = await _db.ProductVariants.AsNoTracking()
+                    .Where(x => bulkProductIds.Contains(x.ProductId) && x.IsActive)
+                    .Select(x => x.ProductId).Distinct().ToListAsync(ct);
+                if (sizedProductIds.Count > 0)
+                    return Fail<BulkOperationResultDto>("catalog.validation",
+                        "A branch price cannot be set for items with sizes: each size keeps its own price at every branch.",
+                        400, items!.Where(x => sizedProductIds.Contains(x.ProductId)).Select(x => x.Id).ToArray());
                 var overrides = await _db.BranchItemOverrides
                     .Where(x => itemIds.Contains(x.MenuItemId) && x.BranchId == branchId)
                     .ToDictionaryAsync(x => x.MenuItemId, ct);

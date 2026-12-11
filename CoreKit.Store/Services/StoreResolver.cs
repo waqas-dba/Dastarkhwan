@@ -501,6 +501,37 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
             .FirstOrDefaultAsync(ct);
     }
 
+    // B9: receipt-only identity — slug/alias resolution WITHOUT the
+    // STR-FR-027 visibility gate, so a placed order's receipt survives the
+    // store going unpublic. Disclosure is gated by Orders' order-number +
+    // phone proof; this identity itself never reaches an anonymous body.
+    public async Task<StoreReceiptIdentity?> GetStoreForReceiptAsync(string? slug, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var normalized = StoreService.NormalizeSlug(slug);
+        if (normalized is null) return null;
+        var store = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Slug == normalized, ct);
+        if (store is null)
+        {
+            store = await (
+                from alias in _db.SlugAliases.AsNoTracking()
+                join owner in _db.Stores.AsPlatformAdmin().AsNoTracking()
+                    on alias.StoreId equals owner.Id
+                where alias.OldSlug == normalized
+                select owner).FirstOrDefaultAsync(ct);
+            if (store is null) return null;
+        }
+        var branches = await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.StoreId == store.Id && x.TenantId == store.TenantId)
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Select(x => new StoreReceiptBranchIdentity(x.Id, x.Code, x.Name,
+                x.WhatsAppNumber ?? store.WhatsAppNumber))
+            .ToListAsync(ct);
+        return new StoreReceiptIdentity(store.Id, store.TenantId, store.Slug, store.Name,
+            store.WhatsAppNumber, branches);
+    }
+
     // Custom-domain resolution (A5b): the anonymous host → slug lookup.
     // Exact match only, after the one normalization funnel — no wildcard
     // or suffix matching, so a lookalike host can never resolve to a
@@ -529,18 +560,27 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
     // with its owning store's slug — trusted platform-plane composition
     // only (the endpoint gates on the platform permission).
 
-    public async Task<IReadOnlyList<PlatformStoreDomainDto>> ListAllDomainsAsync(CancellationToken ct = default)
+    public async Task<StorePage<PlatformStoreDomainDto>> ListAllDomainsAsync(
+        int page = 1, int pageSize = 50, CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();
-        var rows = await (
+        // Bounded page (B8), house NormalizePage clamps (page >= 1,
+        // size 1..100) — never the whole cross-tenant table in one read.
+        var normalizedPage = Math.Max(1, page);
+        var normalizedSize = Math.Clamp(pageSize, 1, 100);
+        var query =
             from domain in _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
             join store in _db.Stores.AsPlatformAdmin().AsNoTracking()
                 on domain.StoreId equals store.Id
-            orderby domain.CreatedAtUtc descending, domain.Id
-            select new PlatformStoreDomainDto(domain.Id, domain.TenantId, domain.StoreId, store.Slug,
-                domain.Host, domain.Status, domain.IsPrimary, domain.CreatedAtUtc, domain.VerifiedAtUtc))
+            select new { domain, store.Slug };
+        var total = await query.CountAsync(ct);
+        var rows = await query
+            .OrderByDescending(x => x.domain.CreatedAtUtc).ThenBy(x => x.domain.Id)
+            .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize)
+            .Select(x => new PlatformStoreDomainDto(x.domain.Id, x.domain.TenantId, x.domain.StoreId, x.Slug,
+                x.domain.Host, x.domain.Status, x.domain.IsPrimary, x.domain.CreatedAtUtc, x.domain.VerifiedAtUtc))
             .ToListAsync(ct);
-        return rows;
+        return new StorePage<PlatformStoreDomainDto>(rows, normalizedPage, normalizedSize, total);
     }
 
     /// <summary>The visibility gate shared by all three public reads: resolve
@@ -647,7 +687,14 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IStoreAvail
                 // columns Orders checks a stated intent against.
                 new StorePublicPaymentMethodsDto(
                     branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled,
-                    branch.ManualTransferEnabled)));
+                    branch.ManualTransferEnabled),
+                // B9: service-area shape for checkout validate-first; the
+                // ring only in polygon mode (a stale ring in radius mode
+                // would contradict the radius verdict placement applies).
+                branch.DeliveryAreaType,
+                branch.DeliveryAreaType == DeliveryAreaTypes.Polygon
+                    ? StoreService.ParseDeliveryPolygon(branch.DeliveryPolygonJson)
+                    : null));
         }
         return result;
     }

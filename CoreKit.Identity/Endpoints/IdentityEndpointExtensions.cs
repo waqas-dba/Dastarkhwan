@@ -69,6 +69,29 @@ public static class IdentityEndpointExtensions
 
         var limited = auth.MapGroup("").RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
 
+        // Public captcha configuration (B4): everything the sign-in widget
+        // needs to render — enabled/mode/provider/public site key — and
+        // nothing secret. Anonymous + rate-limited like the rest of the
+        // auth surface; the platform sign-in page reads the same endpoint.
+        // While captcha is off the answer advertises no provider/key, so
+        // the client renders no widget and login is unchanged.
+        limited.MapGet("/captcha-config", (IOptions<IdentityCaptchaOptions> captcha) =>
+            {
+                var o = captcha.Value;
+                var enabled = o.Mode != CaptchaMode.Off;
+                return Results.Ok(new CaptchaConfigDto(
+                    enabled,
+                    o.Mode switch
+                    {
+                        CaptchaMode.Always => "always",
+                        CaptchaMode.OnSuspicious => "onSuspicious",
+                        _ => "off"
+                    },
+                    enabled ? o.Provider.Trim().ToLowerInvariant() : null,
+                    enabled ? o.SiteKey.Trim() : null));
+            })
+            .AllowAnonymous();
+
         // Login ALSO sets the dk_refresh cookie when the cookie session is
         // enabled (Option A, D-1xx); the JSON body is unchanged, so existing
         // bearer clients are unaffected.

@@ -1,3 +1,4 @@
+using CoreKit.Identity.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
@@ -501,6 +502,8 @@ public sealed class OrdersReportingTests : IDisposable
             (await s.Service.GetPaymentMethodTotalsAsync(To, From)).Failure?.Code,
             (await s.Service.GetTopProductsAsync(To, From)).Failure?.Code,
             (await s.Service.GetStaffActivityAsync(To, From)).Failure?.Code,
+            // B7: the range summary takes the same guard (was unguarded).
+            (await s.Service.GetOrderSummaryAsync(To, From)).Failure?.Code,
         };
         Assert.All(inverted, code => Assert.Equal("orders.validation", code));
 
@@ -522,6 +525,8 @@ public sealed class OrdersReportingTests : IDisposable
             (await s.Service.GetPaymentMethodTotalsAsync(wideFrom, wideTo)).Failure?.Code);
         Assert.Equal("orders.validation",
             (await s.Service.GetStaffActivityAsync(wideFrom, wideTo)).Failure?.Code);
+        Assert.Equal("orders.validation",
+            (await s.Service.GetOrderSummaryAsync(wideFrom, wideTo)).Failure?.Code);
 
         // Exactly 366 days is allowed.
         var edge = await s.Service.GetDailySalesAsync(wideFrom, new DateTime(2027, 1, 2, 0, 0, 0, DateTimeKind.Utc));
@@ -547,5 +552,57 @@ public sealed class OrdersReportingTests : IDisposable
         var page = await denied.ListOrdersAsync(new OrderListQuery(PaymentStatus: PaymentStatus.Unpaid));
         Assert.Equal(0, page.TotalCount);
         Assert.Empty(page.Items);
+    }
+
+    [Fact]
+    public async Task Staff_activity_carries_the_display_name_from_identity()
+    {
+        // B7: the name is composed through IUserContactReader; without a
+        // reader it stays null and the counts are unchanged.
+        var s = Build();
+        SetDay(7);
+        await OrdersSeed.CreatePendingAsync(s, "name-a");
+
+        var unnamed = await s.Service.GetStaffActivityAsync(From, To);
+        Assert.True(unnamed.IsSuccess, unnamed.Failure?.Code);
+        Assert.Null(Assert.Single(unnamed.Value!).DisplayName);
+
+        var named = OrdersSeed.Service(_db, _tenant, _time, _actor, _stores, _lookup,
+            _validator, _availability, _menuReader, _permissions, _tenantStatus, _settings,
+            contacts: new FakeContactReader(_actor, "Ayesha Khan"));
+        var result = await named.GetStaffActivityAsync(From, To);
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var row = Assert.Single(result.Value!);
+        Assert.Equal(_actor, row.UserId);
+        Assert.Equal("Ayesha Khan", row.DisplayName);
+        Assert.Equal(1, row.OrdersCreated);
+    }
+
+    [Fact]
+    public async Task Kitchen_queue_signals_truncation_at_the_cap()
+    {
+        // B7: cap + total + hasMore — orders behind the cap are a visible
+        // number, never silently hidden.
+        var s = Build();
+        SetDay(7);
+        for (var i = 0; i < 101; i++)
+            await OrdersSeed.CreateConfirmedAsync(s, $"kitchen-cap-{i}");
+
+        var queue = await s.Service.GetKitchenQueueAsync(s.BranchId);
+        Assert.True(queue.IsSuccess, queue.Failure?.Code);
+        Assert.Equal(100, queue.Value!.Cap);
+        Assert.Equal(100, queue.Value.Orders.Count);
+        Assert.Equal(101, queue.Value.TotalCount);
+        Assert.True(queue.Value.HasMore);
+    }
+
+    private sealed class FakeContactReader : IUserContactReader
+    {
+        private readonly Guid _userId;
+        private readonly string _name;
+        public FakeContactReader(Guid userId, string name) { _userId = userId; _name = name; }
+        public Task<UserContact?> GetContactAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult<UserContact?>(userId == _userId
+                ? new UserContact(null, null, _name) : null);
     }
 }

@@ -275,7 +275,7 @@ public static class OrdersEndpointExtensions
             // Request-size discipline mirroring the public QR validation
             // route (design §12): the body is read BY HAND, bounded — the
             // QR route's 4 KB cap fits a ~60-byte token; an order body
-            // legitimately carries order lines, so the cap here is 16 KB,
+            // legitimately carries order lines, so the cap here is 512 KB (B9, see MaxPublicOrderRequestBytes),
             // still a few orders of magnitude below anything abusive. A body
             // that cannot be read, parsed or shaped as a PublicOrderRequest
             // is one generic orders.invalid_request failure; framework model
@@ -420,8 +420,7 @@ public static class OrdersEndpointExtensions
         // composition-above-the-module pattern; a store that no longer
         // resolves publicly collapses to the same not-found.
         app.MapPost("/s/{slug}/orders/{orderNumber}/receipt", async (string slug, string orderNumber,
-            HttpContext http, IOrderPublicService service, IStorePublicProfile profile, TimeProvider time,
-            CancellationToken ct) =>
+            HttpContext http, IOrderPublicService service, CancellationToken ct) =>
         {
             NoStore(http);
             if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
@@ -443,11 +442,10 @@ public static class OrdersEndpointExtensions
                 return NotFoundPublicOrder();
             }
             if (request is null) return NotFoundPublicOrder();
-            var receipt = await service.GetPublicReceiptAsync(slug, orderNumber, request.Phone ?? string.Empty, ct);
-            if (!receipt.IsSuccess) return ToHttp(receipt);
-            var publicProfile = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
-            if (publicProfile is null) return NotFoundPublicOrder();
-            return Results.Ok(receipt.Value! with { StoreName = publicProfile.Name });
+            // B9: no public-profile gate here — the service resolves the
+            // receipt identity so a placed order's receipt survives the
+            // store going unpublic (number+phone proof). Browsing stays gated.
+            return ToHttp(await service.GetPublicReceiptAsync(slug, orderNumber, request.Phone ?? string.Empty, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         // WhatsApp composition (D-1xx, completion A3): the customer-plane
         // wa.me link — a clone of the receipt handler above, discipline for
@@ -466,8 +464,7 @@ public static class OrdersEndpointExtensions
         // found" from "store unreachable on WhatsApp". The customer opens
         // the link and presses send themselves (D-044 manual share).
         app.MapPost("/s/{slug}/orders/{orderNumber}/whatsapp-link", async (string slug, string orderNumber,
-            HttpContext http, IOrderPublicService service, IStorePublicProfile profile, TimeProvider time,
-            CancellationToken ct) =>
+            HttpContext http, IOrderPublicService service, IStorePublicLookup lookup, CancellationToken ct) =>
         {
             NoStore(http);
             if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
@@ -491,23 +488,28 @@ public static class OrdersEndpointExtensions
             if (request is null) return NotFoundPublicOrder();
             var receipt = await service.GetPublicReceiptAsync(slug, orderNumber, request.Phone ?? string.Empty, ct);
             if (!receipt.IsSuccess) return ToHttp(receipt);
-            var publicProfile = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
-            if (publicProfile is null) return NotFoundPublicOrder();
-            var branch = publicProfile.Branches.FirstOrDefault(
-                b => string.Equals(b.Name, receipt.Value!.BranchName, StringComparison.Ordinal));
-            var storeWhatsApp = branch?.WhatsAppNumber ?? publicProfile.WhatsAppNumber;
+            // B9: branch matched by its public CODE (stable identity), never
+            // by display name; name is only a fallback for a receipt minted
+            // before BranchCode existed. Receipt identity (not the public
+            // profile) so the link also survives unpublishing, after proof.
+            var identity = await lookup.GetStoreForReceiptAsync(slug, ct);
+            if (identity is null) return NotFoundPublicOrder();
+            var branch = receipt.Value!.BranchCode is { } code
+                ? identity.Branches.FirstOrDefault(b => string.Equals(b.Code, code, StringComparison.Ordinal))
+                : identity.Branches.FirstOrDefault(b => string.Equals(b.Name, receipt.Value.BranchName, StringComparison.Ordinal));
+            var storeWhatsApp = branch?.WhatsAppNumber ?? identity.WhatsAppNumber;
             var url = WhatsAppLinkComposer.BuildLink(storeWhatsApp,
-                WhatsAppLinkComposer.ComposeOrderMessage(receipt.Value!, publicProfile.Name));
+                WhatsAppLinkComposer.ComposeOrderMessage(receipt.Value!, identity.Name));
             return url is null ? NotFoundPublicOrder() : Results.Ok(new { url });
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         // D-121 (F5): the customer dine-in add — POST /qr/table/orders. The
         // QR token travels in the BODY (like /qr/table/validate), the body
-        // is read BY HAND under the placement route's 16 KB cap (order
+        // is read BY HAND under the placement route's 512 KB cap (order
         // lines), and a malformed/oversized body IS the one identical
         // orders.not_found — on this plane a bad token, an unknown table
         // and a table with no open session are indistinguishable BY DESIGN
         // (the service collapses every failure the same way). The /qr
-        // prefix automatically lands the route in the stricter 20/min/IP
+        // prefix automatically lands the route in the /qr/table 120/min/IP
         // partition of the shared store.public policy
         // (StoreEndpointExtensions.AddStorePublicRateLimiting). Anonymous,
         // no-store, and the handler is handed only IOrderPublicService.
@@ -540,7 +542,7 @@ public static class OrdersEndpointExtensions
         // travels in the BODY, read BY HAND under the 4 KB status-lookup
         // cap (a token envelope is tens of bytes), a malformed/oversized
         // body IS the one identical orders.not_found, and the /qr prefix
-        // lands it in the stricter 20/min/IP partition. Read-only: the
+        // lands it in the /qr/table 120/min/IP partition. Read-only: the
         // service never changes session state from this plane beyond lazy
         // expiry of a dead session.
         app.MapPost("/qr/table/bill", async (HttpContext http, IOrderPublicService service, CancellationToken ct) =>
@@ -570,9 +572,17 @@ public static class OrdersEndpointExtensions
         return app;
     }
 
-    /// <summary>The bounded public-placement body cap (see MapOrdersPublic):
-    /// 16 KB — generous for a real order's lines, far below abuse.</summary>
-    private const long MaxPublicOrderRequestBytes = 16L * 1024;
+    /// <summary>The bounded public-placement body cap (B9): sized to the
+    /// legitimate maximum, not a typical order. Validators allow 100 lines
+    /// (MaxOrderLines) each with a 500-char note, plus 3x1000-char header
+    /// fields: notes alone are 50k chars (~150 KB UTF-8 Urdu, ~300 KB if
+    /// JSON-escaped), before codes/ids/modifiers per line — the old 16 KB
+    /// cap refused legitimate large orders. 512 KB covers the escaped
+    /// worst case with headroom, stays half the 1 MB global Kestrel ceiling,
+    /// and abuse remains bounded by this cap + store.public rate limiting.
+    /// Staff/catalog writes keep the global 1 MB ceiling (CSV import has
+    /// its own raised per-endpoint cap).</summary>
+    private const long MaxPublicOrderRequestBytes = 512L * 1024;
 
     private static readonly JsonSerializerOptions PublicJsonOptions = new() { PropertyNameCaseInsensitive = true };
 

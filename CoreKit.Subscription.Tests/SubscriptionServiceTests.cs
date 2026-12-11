@@ -270,6 +270,40 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Rejecting_a_payment_without_a_reason_is_refused_and_changes_nothing()
+    {
+        // B8: the rejection reason is tenant-visible (D-037) and the UI
+        // already requires it — the backend now requires it too, so a
+        // reasonless rejection can never leave the tenant guessing.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("REJECTNOREASON", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "REF-NOREASON", _time.Now.UtcDateTime, 1000m, null, "reject-noreason-key"));
+        Assert.True(submitted.IsSuccess);
+
+        foreach (var reason in new string?[] { null, "", "   " })
+        {
+            var refused = await _service.VerifyPaymentAsync(submitted.Value!.Id, approve: false,
+                new VerifyManualPaymentRequest(reason));
+            Assert.False(refused.IsSuccess);
+            Assert.Equal("subscription.validation", refused.Failure!.Code);
+        }
+
+        // Still pending and reviewable: the refusal touched nothing.
+        var pending = await _service.ListPendingPaymentsAsync(1, 10);
+        Assert.Equal(ManualPaymentStatus.PendingReview, Assert.Single(pending.Items).Status);
+
+        // With a reason the same rejection succeeds.
+        var rejected = await _service.VerifyPaymentAsync(submitted.Value.Id, approve: false,
+            new VerifyManualPaymentRequest("Proof image is unreadable."));
+        Assert.True(rejected.IsSuccess);
+        Assert.Equal("Proof image is unreadable.", rejected.Value!.RejectionReason);
+    }
+
+    [Fact]
     public async Task Pending_payment_expires_and_frees_the_invoice_and_its_reference()
     {
         // D-037: a PendingReview payment older than the review window (7 days by
@@ -581,12 +615,12 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Renew_finds_the_renewable_row_behind_a_newer_suspended_row()
+    public async Task Renew_does_not_resurrect_an_older_row_behind_a_newer_suspended_row()
     {
-        // BL-3 (D-066): RenewAsync used to resolve only the single latest row, so
-        // a Suspended latest row masked an older renewable one and the tenant got
-        // subscription.not_found. The resolution now takes the newest row in a
-        // state RenewAsync accepts.
+        // B5 (2026-12-11, supersedes BL-3/D-066): the latest episode governs
+        // renewal. BL-3 widened resolution to the newest RENEWABLE row, which
+        // let this older Expired episode resurrect behind the newer Suspended
+        // one, bypassing the platform's suspension. Renewal now refuses.
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("MASKEDRENEW", trialDays: 0);
         var tenantId = Guid.NewGuid();
@@ -612,8 +646,8 @@ public sealed class SubscriptionServiceTests : IDisposable
         _tenant.Id = tenantId;
         _time.Now = _time.Now.AddDays(31); // past the older row's period end
         var renewal = await _service.RenewAsync();
-        Assert.True(renewal.IsSuccess);
-        Assert.Equal(older.Id, renewal.Value!.SubscriptionId);
+        Assert.False(renewal.IsSuccess);
+        Assert.Equal("subscription.not_found", renewal.Failure!.Code);
     }
 
     [Fact]
@@ -1170,33 +1204,33 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Renewal_is_blocked_when_the_plan_has_no_published_effective_version()
+    public async Task Renewal_still_issues_on_a_paused_plan()
     {
-        // D-042: when the plan has no published effective version at renewal time —
-        // here the plan is deactivated, which (unlike archiving) is allowed with
-        // current subscriptions — the renewal falls into the existing renewal-blocked
-        // outcome: PastDue with grace from the row's EXISTING grace days, no invoice,
-        // no move onto a draft or deactivated version.
+        // Deliberate (Lane D recheck, allowPausedPlan): pausing a plan
+        // (PlanStatus.Inactive) stops NEW sales, not existing subscribers —
+        // renewal resolves the newest published effective version of the
+        // paused plan and issues the renewal invoice on the purchased
+        // terms instead of renewal_blocked/PastDue-with-no-invoice.
         await AddFeaturesAsync();
-        var plan = await CreatePublishedPlanAsync("BLOCKED", trialDays: 0);
+        var plan = await CreatePublishedPlanAsync("PAUSED", trialDays: 0);
         var v1 = plan.Value!.PublishedVersionId!.Value;
         var tenantId = Guid.NewGuid();
-        await ActivatePaidSubscriptionAsync(tenantId, v1, "blocked");
+        await ActivatePaidSubscriptionAsync(tenantId, v1, "paused");
 
-        var deactivated = await _service.SetPlanStatusAsync(plan.Value.Id, PlanStatus.Inactive);
-        Assert.True(deactivated.IsSuccess);
+        var paused = await _service.SetPlanStatusAsync(plan.Value.Id, PlanStatus.Inactive);
+        Assert.True(paused.IsSuccess);
 
         _time.Now = _time.Now.AddMonths(1);
         Assert.True(await _service.ProcessDueAsync(50) > 0);
 
         var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
-        Assert.Equal(SubscriptionStatus.PastDue, row.Status);
         Assert.Equal(v1, row.PlanVersionId);
         Assert.Equal(1000m, row.AgreedPrice);
-        Assert.Equal(row.CurrentPeriodEndsAtUtc!.Value.AddDays(3), row.GraceEndsAtUtc);
-        Assert.False(await _db.Invoices.IgnoreQueryFilters().AnyAsync(x => x.Purpose == "Renewal"));
-        Assert.Contains(await _db.AuditLogs.IgnoreQueryFilters().ToListAsync(),
-            x => x.TenantId == tenantId && x.Operation == "subscription.renewal_blocked");
+        var renewal = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Purpose == "Renewal");
+        Assert.Equal(1000m, renewal.Total);
+        var audits = await _db.AuditLogs.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ToListAsync();
+        Assert.Contains(audits, x => x.Operation == "subscription.renewal_invoice_issued");
+        Assert.DoesNotContain(audits, x => x.Operation == "subscription.renewal_blocked");
     }
 
     [Fact]

@@ -49,6 +49,9 @@ internal static class ModuleBoundaryMatrix
             {
                 "CoreKit.Orders.Contracts", "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts",
                 "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts",
+                // B7: Identity.Contracts for IUserContactReader only — staff
+                // activity display names, composed through the contract.
+                "CoreKit.Identity.Contracts",
             },
             ["Dastarkhwan.Integration"] = new[]
             {
@@ -124,7 +127,9 @@ internal static class ModuleBoundaryMatrix
                 // the anonymous public-order entry points enter the system
                 // scope (B1: without it FORCE RLS hides CAT_Menus and every
                 // public order refused orders.price_changed).
-                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                // B7: contracts-only, for IUserContactReader (staff names).
+                "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj"
             },
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = new[]
             {

@@ -74,6 +74,18 @@ public sealed class OrdersDineInRound4Tests : IDisposable
     // ------------------------------------------------------------------ B-12
 
     [Fact]
+    public async Task B9_session_state_is_none_then_open_and_null_for_bad_token()
+    {
+        var s = Build();
+        RegisterToken(s);
+        Assert.Null(await s.Service.GetPublicTableSessionStateAsync(Token));
+        Assert.Null(await s.Service.GetPublicTableSessionStateAsync("no-such-token"));
+        await OpenAsync(s);
+        Assert.Equal(TableSessionStatus.Open,
+            await s.Service.GetPublicTableSessionStateAsync(Token));
+    }
+
+    [Fact]
     public async Task PublicBill_MatchesStaffBillTotals_AndCarriesNoIds()
     {
         _settings.TaxRatePercent = 10m;

@@ -469,6 +469,24 @@ public sealed partial class OrderService
             bill.ServiceChargeAmount));
     }
 
+    /// <summary>B9 light session-state read for /qr/table/validate.</summary>
+    public async Task<TableSessionStatus?> GetPublicTableSessionStateAsync(
+        string? token, CancellationToken ct = default)
+    {
+        using var _ = EnterPublicSystemScope();
+        var context = await _tableContexts.ResolveTableContextAsync(token, ct);
+        if (context is null) return null;
+        var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == context.TenantId && x.TableId == context.TableId
+                && (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested))
+            .OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+        if (session is null) return null;
+        session = await ExpireSessionIfPastAsync(session, ct);
+        return session.Status is TableSessionStatus.Open or TableSessionStatus.BillRequested
+            ? session.Status : null;
+    }
+
     // -----------------------------------------------------------------------
     // Waiter reassignment (D-126, B-13)
     // -----------------------------------------------------------------------

@@ -77,6 +77,23 @@ public sealed class ProtectedTenantOwnerRoleTests : IDisposable
         Assert.Equal("Boss", dto.Name);
     }
 
+    [Fact]
+    public async Task RoleDto_FlagsProtectedRole_AndOnlyInItsOwnScopeType()
+    {
+        // B8: clients read IsProtected instead of matching on the name.
+        _env.SignInAs(AccessPermissionNames.RolesRead, AccessPermissionNames.RolesManage, "sales.create");
+        var owner = _env.AddRole("Owner", new[] { "sales.create" });
+        var cashier = _env.AddRole("Cashier", new[] { "sales.create" });
+        var administratorNamed = _env.AddRole("Administrator", new[] { "sales.create" });
+
+        var roles = ResultAssert.Ok(await Svc.ListAsync());
+        Assert.True(roles.Single(r => r.Id == owner.Id).IsProtected);
+        Assert.False(roles.Single(r => r.Id == cashier.Id).IsProtected);
+        // "Administrator" in a TENANT scope is an ordinary custom role.
+        Assert.False(roles.Single(r => r.Id == administratorNamed.Id).IsProtected);
+        Assert.True(ResultAssert.Ok(await Svc.GetAsync(owner.Id)).IsProtected);
+    }
+
     private void SignInPlatformActor(AccessScope platform, params string[] permissions)
     {
         var actorRole = _env.AddRole("Actor " + Guid.NewGuid().ToString("N")[..8], permissions, platform);

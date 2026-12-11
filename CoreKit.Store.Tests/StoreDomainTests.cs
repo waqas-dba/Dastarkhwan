@@ -297,10 +297,24 @@ public sealed class StoreDomainTests : IDisposable
         await RegisterAsync("other.example.com");
 
         var all = await Resolver().ListAllDomainsAsync();
-        Assert.Equal(2, all.Count);
-        var mine = Assert.Single(all, d => d.Host == "shop.example.com");
+        Assert.Equal(2, all.TotalCount);
+        Assert.Equal(2, all.Items.Count);
+        var mine = Assert.Single(all.Items, d => d.Host == "shop.example.com");
         Assert.Equal(slug, mine.StoreSlug);
         Assert.Equal(StoreDomainStatus.Active, mine.Status);
         Assert.True(mine.IsPrimary);
+
+        // B8: bounded pages with house clamps — pageSize 1 returns one
+        // row but the true total; out-of-range page/size are clamped.
+        var first = await Resolver().ListAllDomainsAsync(page: 1, pageSize: 1);
+        Assert.Single(first.Items);
+        Assert.Equal(2, first.TotalCount);
+        var second = await Resolver().ListAllDomainsAsync(page: 2, pageSize: 1);
+        Assert.Single(second.Items);
+        Assert.NotEqual(first.Items[0].Id, second.Items[0].Id);
+        var clamped = await Resolver().ListAllDomainsAsync(page: 0, pageSize: 5000);
+        Assert.Equal(1, clamped.Page);
+        Assert.Equal(100, clamped.PageSize);
+        Assert.Equal(2, clamped.Items.Count);
     }
 }

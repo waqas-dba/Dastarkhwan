@@ -371,25 +371,150 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // configured MaxSubscriptionPrice bound; the former ValidateMoney helper
     // that enforced it inline was removed with the move.
 
+    // ---------------------------------------------------------------------------
+    // Mandatory features (B2, 2026-12-11). One satisfaction rule, matching the
+    // plan designer's: a Boolean mandatory feature must be switched on; a
+    // Numeric mandatory feature must carry a limit (0 is a stated limit, as
+    // the designer treats it) or unlimited. Publish and every assignment path
+    // (platform assign, tenant plan request, scheduled plan change) refuse a
+    // version missing one; drafts may be incomplete while edited, and an
+    // override may never switch a mandatory feature off for one tenant.
+    // ---------------------------------------------------------------------------
+
+    private static bool SatisfiesMandatory(EntitlementType type, bool? booleanValue, decimal? numericValue, bool unlimited)
+        => type == EntitlementType.Boolean ? booleanValue == true : unlimited || numericValue is not null;
+
+    private async Task<List<string>> MissingMandatoryKeysAsync(
+        IEnumerable<PlanEntitlement> entitlements, CancellationToken ct)
+    {
+        var mandatory = await _db.Features.AsNoTracking()
+            .Where(x => x.Active && x.Mandatory).ToListAsync(ct);
+        var byKey = entitlements.ToDictionary(x => x.FeatureKey, StringComparer.Ordinal);
+        return mandatory
+            .Where(f => !byKey.TryGetValue(f.Key, out var e)
+                || !SatisfiesMandatory(f.Type, e.BooleanValue, e.NumericValue, e.Unlimited))
+            .Select(f => f.Key).OrderBy(x => x, StringComparer.Ordinal).ToList();
+    }
+
+    private static string MandatoryMissingMessage(IReadOnlyList<string> keys)
+        => $"This plan is missing mandatory feature(s): {string.Join(", ", keys)}. Add them to the plan before publishing or assigning it.";
+
+    // Plans that would become unassignable if this feature turned mandatory
+    // now: for each published plan, its newest published version and its
+    // newest already-effective version (the assignable one, IND-03) must
+    // already include the feature. Turning mandatory on must never silently
+    // brick a live plan — the owner adds the feature to those plans and
+    // publishes first, then flags it (the edit/create guard).
+    private async Task<List<string>> PlansBlockingMandatoryAsync(string featureKey, EntitlementType type, CancellationToken ct)
+    {
+        var versions = await _db.PlanVersions.AsNoTracking().Include(x => x.Plan).Include(x => x.Entitlements)
+            .Where(x => x.Status == PlanStatus.Published && x.Plan.Status == PlanStatus.Published)
+            .ToListAsync(ct);
+        var blocking = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var planVersions in versions.GroupBy(x => x.PlanId))
+        {
+            var candidates = new List<SubscriptionPlanVersion>
+            {
+                planVersions.OrderByDescending(x => x.VersionNumber).First()
+            };
+            var effective = planVersions.Where(x => x.EffectiveAtUtc <= UtcNow)
+                .OrderByDescending(x => x.VersionNumber).FirstOrDefault();
+            if (effective is not null && effective.Id != candidates[0].Id) candidates.Add(effective);
+            foreach (var candidate in candidates)
+            {
+                var entitlement = candidate.Entitlements.FirstOrDefault(x => x.FeatureKey == featureKey);
+                if (entitlement is null || !SatisfiesMandatory(type, entitlement.BooleanValue,
+                        entitlement.NumericValue, entitlement.Unlimited))
+                    blocking.Add(candidate.Plan.Code);
+            }
+        }
+        return blocking.ToList();
+    }
+
+    private static string MandatoryBlockedMessage(string featureKey, IReadOnlyList<string> planCodes)
+        => $"Feature '{featureKey}' cannot become mandatory yet: published plan(s) {string.Join(", ", planCodes)} do not include it. Add it to those plans and publish a new version first.";
+
+    // ---------------------------------------------------------------------------
+    // Invoice voiding + alert resolution (B5, 2026-12-11). A subscription that
+    // ends before a period is consumed must not leave that period's invoice
+    // standing as money due: cancelling a Pending (never-activated) episode
+    // voids its open invoices outright; a scheduled cancellation voids open
+    // invoices for periods starting at/after the cancellation date; an
+    // immediate cancellation voids future-period invoices but leaves an
+    // already-consumed period's unpaid invoice due. Voiding also expires any
+    // pending-review payment against the invoice (it can never settle) and
+    // resolves its portal alerts. Caller owns the save/transaction.
+    // ---------------------------------------------------------------------------
+
+    private async Task VoidOpenInvoicesAsync(TenantSubscription row, DateTime? periodStartAtOrAfter, CancellationToken ct)
+    {
+        // Platform/system operation: cross-tenant by design (the lifecycle
+        // sweep and platform paths run without the owning tenant ambient).
+        var open = await _db.Invoices.IgnoreQueryFilters()
+            .Where(x => x.SubscriptionId == row.Id
+                && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                && x.Paid < x.Total)
+            .ToListAsync(ct);
+        foreach (var invoice in open.Where(x => periodStartAtOrAfter is null
+                     || x.PeriodStartUtc >= periodStartAtOrAfter.Value))
+        {
+            invoice.Status = InvoiceStatus.Void; invoice.ConcurrencyStamp = Guid.NewGuid();
+            var pendingPayments = await _db.Payments.IgnoreQueryFilters()
+                .Where(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview)
+                .ToListAsync(ct);
+            foreach (var payment in pendingPayments)
+            {
+                payment.Status = ManualPaymentStatus.Expired; payment.ConcurrencyStamp = Guid.NewGuid();
+                await AddAuditAsync(row.TenantId, "payment.expired", "payment", payment.Id,
+                    "Invoice was voided; the pending payment can no longer settle.", ct);
+            }
+            await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
+            await AddAuditAsync(row.TenantId, "invoice.voided", "invoice", invoice.Id,
+                "Subscription ended before this invoice's period was consumed.", ct);
+        }
+    }
+
+    // A settled (or voided) invoice's portal alerts are resolved: the tenant
+    // no longer owes what the alert announced, so it stops counting as
+    // unread instead of nagging forever (B5). ReadAtUtc is the resolution
+    // stamp — the inbox has no separate resolved state.
+    private async Task ResolveAlertsForInvoiceAsync(Guid invoiceId, CancellationToken ct)
+    {
+        // Platform/system operation: cross-tenant by design (settlement and
+        // the lifecycle sweep act on another tenant's rows).
+        var alerts = await _db.TenantAlerts.IgnoreQueryFilters()
+            .Where(x => x.InvoiceId == invoiceId && x.ReadAtUtc == null).ToListAsync(ct);
+        foreach (var alert in alerts) alert.ReadAtUtc = UtcNow;
+    }
+
     private async Task<List<EntitlementInput>> ReadEntitlementsAsync(Guid planVersionId, Guid? subscriptionId = null,
         CancellationToken ct = default)
     {
         // D-146C: every projected value is stamped with its source so
         // readers can tell plan values from tenant overrides.
-        var plan = await _db.PlanEntitlements.AsNoTracking().Where(x => x.PlanVersionId == planVersionId)
+        // B5: only ACTIVE features project — the entitlement reader denies an
+        // inactive feature outright, so the summary must not claim it is
+        // included while the reader says the tenant does not have it.
+        var plan = await _db.PlanEntitlements.AsNoTracking()
+            .Where(x => x.PlanVersionId == planVersionId && x.Feature.Active)
             .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan,
                 x.Feature.Name)).ToListAsync(ct);
         if (subscriptionId is null) return plan;
         var overrides = await _db.Overrides.AsNoTracking().Where(x => x.SubscriptionId == subscriptionId)
             .ToDictionaryAsync(x => x.FeatureKey, x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Override), ct);
         // Lane D: stamp override feature names too (plan rows carry theirs).
+        // B5: an override on an inactive (or missing) feature is dropped, for
+        // the same reader-consistency reason as the plan leg above.
         if (overrides.Count > 0)
         {
-            var names = await _db.Features.AsNoTracking().Where(x => overrides.Keys.Contains(x.Key))
+            var names = await _db.Features.AsNoTracking()
+                .Where(x => overrides.Keys.Contains(x.Key) && x.Active)
                 .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
             foreach (var key in overrides.Keys.ToList())
                 if (names.TryGetValue(key, out var name))
                     overrides[key] = overrides[key] with { FeatureName = name };
+                else
+                    overrides.Remove(key);
         }
         for (var i = 0; i < plan.Count; i++)
             if (overrides.TryGetValue(plan[i].FeatureKey, out var value)) plan[i] = value;
@@ -404,7 +529,16 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         if (row.PendingPlanVersionId is { } pendingId)
             pendingPlanName = await _db.PlanVersions.AsNoTracking().Where(x => x.Id == pendingId)
                 .Select(x => x.Name).FirstOrDefaultAsync(ct);
-        return Summary(row, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct), pendingPlanName);
+        // B3: an earlier episode of this tenant already consumed the
+        // plan-default trial (durable TrialStartedAtUtc marker, F-01).
+        // Platform/system operation: cross-tenant by design — summaries are
+        // projected for platform listings of other tenants too, and the
+        // explicit TenantId predicate scopes the read.
+        var trialAlreadyUsed = await _db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(x => x.TenantId == row.TenantId && x.Id != row.Id
+                && x.TrialStartedAtUtc != null && x.TrialStartedAtUtc <= row.StartsAtUtc, ct);
+        return Summary(row, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct), pendingPlanName,
+            trialAlreadyUsed);
     }
 
     // D-146C: the one summary projection — pending plan-change markers ride
@@ -412,7 +546,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // second read. TenantName stays null here: names are Tenant's fact,
     // composed by the Integration endpoint layer.
     private static SubscriptionSummaryDto Summary(TenantSubscription row,
-        IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName)
+        IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName, bool trialAlreadyUsed = false)
         => new(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
             row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
             row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
@@ -420,7 +554,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             PendingPlanVersionId: row.PendingPlanVersionId, PendingPlanName: pendingPlanName,
             PendingBillingCycle: row.PendingBillingCycle, PendingChangeAtUtc: row.PendingChangeAtUtc,
             PendingChangeRequestedAtUtc: row.PendingChangeRequestedAtUtc,
-            PendingPlanChangeStatus: row.PendingPlanVersionId is null ? null : "Pending");
+            PendingPlanChangeStatus: row.PendingPlanVersionId is null ? null : "Pending",
+            TrialAlreadyUsed: trialAlreadyUsed);
 
     private async Task<IReadOnlyList<SubscriptionSummaryDto>> ToSummariesAsync(
         IReadOnlyList<TenantSubscription> rows, CancellationToken ct)
@@ -428,7 +563,9 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         if (rows.Count == 0) return Array.Empty<SubscriptionSummaryDto>();
         var versionIds = rows.Select(x => x.PlanVersionId).Distinct().ToArray();
         var subscriptionIds = rows.Select(x => x.Id).ToArray();
-        var planValues = await _db.PlanEntitlements.AsNoTracking().Where(x => versionIds.Contains(x.PlanVersionId))
+        // B5: active features only, as in ReadEntitlementsAsync.
+        var planValues = await _db.PlanEntitlements.AsNoTracking()
+            .Where(x => versionIds.Contains(x.PlanVersionId) && x.Feature.Active)
             .Select(x => new { x.PlanVersionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan, x.Feature.Name) })
             .ToListAsync(ct);
         var overrides = await _db.Overrides.AsNoTracking().Where(x => subscriptionIds.Contains(x.SubscriptionId))
@@ -442,12 +579,23 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
                 .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
         if (overrides.Count > 0)
         {
+            // B5: overrides on inactive/missing features drop out, matching
+            // the entitlement reader (see ReadEntitlementsAsync).
             var overrideNames = await _db.Features.AsNoTracking()
-                .Where(x => overrides.Select(o => o.Value.FeatureKey).Distinct().Contains(x.Key))
+                .Where(x => overrides.Select(o => o.Value.FeatureKey).Distinct().Contains(x.Key) && x.Active)
                 .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
-            overrides = overrides.Select(o => overrideNames.TryGetValue(o.Value.FeatureKey, out var n)
-                ? new { o.SubscriptionId, Value = o.Value with { FeatureName = n } } : o).ToList();
+            overrides = overrides
+                .Where(o => overrideNames.ContainsKey(o.Value.FeatureKey))
+                .Select(o => new { o.SubscriptionId, Value = o.Value with { FeatureName = overrideNames[o.Value.FeatureKey] } })
+                .ToList();
         }
+        // B3: trial markers for every tenant on the page, one query; a row's
+        // TrialAlreadyUsed is an EARLIER episode's marker (see ToSummaryAsync).
+        // Platform/system operation: cross-tenant by design (platform listing).
+        var tenantIds = rows.Select(x => x.TenantId).Distinct().ToArray();
+        var trialMarkers = await _db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => tenantIds.Contains(x.TenantId) && x.TrialStartedAtUtc != null)
+            .Select(x => new { x.TenantId, x.Id, x.TrialStartedAtUtc }).ToListAsync(ct);
         var planByVersion = planValues.GroupBy(x => x.PlanVersionId).ToDictionary(x => x.Key, x => x.Select(y => y.Value).ToList());
         var overridesBySubscription = overrides.GroupBy(x => x.SubscriptionId)
             .ToDictionary(x => x.Key, x => x.ToDictionary(y => y.Value.FeatureKey, y => y.Value, StringComparer.Ordinal));
@@ -462,7 +610,9 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
                     if (values.All(x => x.FeatureKey != value.FeatureKey)) values.Add(value);
             }
             return Summary(row, values,
-                row.PendingPlanVersionId is { } pid && pendingNames.TryGetValue(pid, out var name) ? name : null);
+                row.PendingPlanVersionId is { } pid && pendingNames.TryGetValue(pid, out var name) ? name : null,
+                trialMarkers.Any(m => m.TenantId == row.TenantId && m.Id != row.Id
+                    && m.TrialStartedAtUtc <= row.StartsAtUtc));
         }).ToArray();
     }
 

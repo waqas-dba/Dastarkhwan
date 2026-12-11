@@ -1,3 +1,4 @@
+using CoreKit.Identity.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -35,8 +36,8 @@ public sealed partial class OrderService
     /// <summary>The report range cap (D-130): grouped reports are the
     /// first unbounded-by-paging reads in the module, so the range is
     /// bounded — inverted, or spanning more than 366 days, answers
-    /// orders.validation on every report operation. The existing
-    /// summary is deliberately NOT retro-fitted (recorded asymmetry).</summary>
+    /// orders.validation on every report operation and, since B7, on the
+    /// range summary too (the recorded asymmetry is closed).</summary>
     private const int MaxReportRangeDays = 366;
 
     private OrdersResult<T>? GuardReportRange<T>(DateTime fromUtc, DateTime toUtc)
@@ -326,6 +327,17 @@ public sealed partial class OrderService
             .ToListAsync(ct);
         foreach (var row in served) For(row.UserId).SessionsServed = row.Count;
 
+        // B7: display names in ONE batch lookup through Identity's
+        // contract (never its tables). A reader failure degrades to null
+        // names — the counts are the report; the name is enrichment.
+        IReadOnlyDictionary<Guid, UserContact> contacts =
+            new Dictionary<Guid, UserContact>();
+        if (_contacts is not null && byUser.Count > 0)
+        {
+            try { contacts = await _contacts.GetContactsAsync(byUser.Keys.ToArray(), ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { /* names degrade to null */ }
+        }
+
         // The merge is over at most the tenant's staff count of rows —
         // not range aggregation (D-130).
         var rows = byUser
@@ -334,7 +346,8 @@ public sealed partial class OrderService
                 kv.Value.OrdersCreated, kv.Value.OrdersCompleted,
                 kv.Value.PaymentsRecorded, kv.Value.PaymentsCollectedAmount,
                 kv.Value.RefundsRecordedAmount, kv.Value.DeliveriesAssigned,
-                kv.Value.SessionsServed))
+                kv.Value.SessionsServed,
+                contacts.TryGetValue(kv.Key, out var contact) ? contact.DisplayName : null))
             .ToArray();
         return OrdersResult<IReadOnlyList<StaffActivityDto>>.Success(rows);
     }

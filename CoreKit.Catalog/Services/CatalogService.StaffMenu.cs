@@ -1,0 +1,103 @@
+using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Catalog.Services;
+
+/// <summary>
+/// CatalogService — the staff published-menu read (B7, 2026-12-11). Staff
+/// order-taking (new order, table add-food) previously had only the DRAFT
+/// menu detail to read: unpublished edits, no branch override composition,
+/// and prices checkout would not charge. This read serves the PUBLISHED
+/// snapshot with the validator's own primary-menu selection and branch
+/// assignment rule, branch price/availability composed, Guids carried for
+/// order lines. Permission-true for order-takers: any of catalog.view /
+/// orders.create / orders.update — a cashier/waiter who may ring up an order
+/// may read the menu they ring it from, without gaining catalog editing.
+/// </summary>
+public sealed partial class CatalogService
+{
+    /// <summary>The any-of set for the staff menu read. orders.* names are
+    /// Orders' permissions, named here as strings exactly as Store names
+    /// tables.* — the checker resolves names, modules stay decoupled.</summary>
+    internal static readonly string[] StaffMenuPermissions =
+        { CatalogPermissionNames.View, "orders.create", "orders.update" };
+
+    public async Task<CatalogResult<CatalogStaffMenuDto>> GetStaffPublishedMenuAsync(
+        Guid? branchId = null, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAnyAsync<CatalogStaffMenuDto>(
+            StaffMenuPermissions, ct);
+        if (failure is not null) return failure;
+        if (branchId is { } namedBranch
+            && await ResolveOwnBranchAsync(scope!, namedBranch, ct) is null)
+            return Fail<CatalogStaffMenuDto>("catalog.not_found", "Branch was not found.", 404);
+
+        // The validator's selection, verbatim: the store's menus with a
+        // published snapshot, default first, then display order; a branch
+        // read additionally requires assignment (empty = all branches).
+        var menus = await _db.Menus.AsNoTracking()
+            .Where(x => x.TenantId == scope!.TenantId && x.StoreId == scope.Store.StoreId
+                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        if (menus.Count > 0)
+        {
+            var snapshotIds = menus.Select(m => m.PublishedSnapshotId!.Value).Distinct().ToArray();
+            var snapshots = await _db.PublishedMenus.AsNoTracking()
+                .Where(x => snapshotIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, ct);
+            foreach (var menu in menus)
+            {
+                if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
+                var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+                if (content is null) continue;
+                if (branchId is { } bid && content.BranchIds.Count > 0
+                    && !content.BranchIds.Contains(bid))
+                    continue;
+                return CatalogResult<CatalogStaffMenuDto>.Success(
+                    ProjectStaffMenu(menu, content, branchId));
+            }
+        }
+        return Fail<CatalogStaffMenuDto>("catalog.menu_not_published",
+            "No published menu is available for this branch yet. Publish the menu first.", 404);
+    }
+
+    private static CatalogStaffMenuDto ProjectStaffMenu(
+        CatalogMenu menu, CatalogPublishedContent content, Guid? branchId)
+    {
+        CatalogStaffMenuItemDto Project(CatalogPublishedItem item)
+        {
+            var branchOverride = branchId is { } id
+                ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
+                : null;
+            return new CatalogStaffMenuItemDto(
+                item.MenuItemId, item.ProductId, item.Name, item.NameUrdu,
+                item.Description, item.DescriptionUrdu, item.ImageUrl,
+                CatalogPricing.ResolveDisplayPrice(
+                    branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
+                    item.Variants.Select(v => v.Price)),
+                item.Currency,
+                item.IsAvailable && branchOverride?.IsAvailable != false,
+                item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
+                item.Variants.Select(v => new CatalogStaffVariantDto(
+                    v.VariantId, v.Name, v.NameUrdu, v.Price)).ToArray(),
+                item.ModifierGroups.Select(g => new CatalogStaffModifierGroupDto(
+                    g.GroupId, g.Name, g.NameUrdu, g.IsRequired,
+                    g.MinSelections, g.MaxSelections,
+                    g.Modifiers.Select(m => new CatalogStaffModifierDto(
+                        m.ModifierId, m.Name, m.NameUrdu, m.PriceDelta)).ToArray())).ToArray());
+        }
+
+        var sections = new List<CatalogStaffMenuSectionDto>();
+        if (content.UnsectionedItems.Count > 0)
+            sections.Add(new CatalogStaffMenuSectionDto(null, null,
+                content.UnsectionedItems.Select(Project).ToArray()));
+        foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
+            sections.Add(new CatalogStaffMenuSectionDto(section.Name, section.NameUrdu,
+                section.Items.Select(Project).ToArray()));
+        return new CatalogStaffMenuDto(menu.Id, menu.PublishedVersion,
+            menu.PublishedAtUtc, branchId, sections);
+    }
+}

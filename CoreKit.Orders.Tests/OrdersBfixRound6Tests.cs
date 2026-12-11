@@ -117,7 +117,7 @@ public sealed class OrdersBfixRound6Tests : IDisposable
         var confirmed = await OrdersSeed.TransitionAsync(s, placed, OrderStatus.Confirmed);
         var queue = await s.Service.GetKitchenQueueAsync(s.BranchId);
         Assert.True(queue.IsSuccess, queue.Failure?.Code);
-        var kitchenLine = Assert.Single(Assert.Single(queue.Value!).Items);
+        var kitchenLine = Assert.Single(Assert.Single(queue.Value!.Orders).Items);
         Assert.Equal("Toast the bun; extra crispy", kitchenLine.PrepNotes);
 
         // The public receipt's line type has no prep-notes member at all —

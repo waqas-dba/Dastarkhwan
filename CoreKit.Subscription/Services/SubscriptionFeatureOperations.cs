@@ -31,15 +31,26 @@ public sealed partial class SubscriptionService
         // validated through the one FeatureInputValidator with the stored
         // key/kind, so create and edit can never drift apart.
         var input = new FeatureInput(row.Key, request.Name, request.Description, row.Type,
-            request.Unit, request.PubliclyDisplayed, request.UnlimitedAllowed);
+            request.Unit, request.PubliclyDisplayed, request.UnlimitedAllowed, request.Mandatory);
         if (await FirstValidationErrorAsync(new FeatureInputValidator(), input, ct) is { } validation)
             return Fail<FeatureDto>("subscription.validation", validation);
+        // B2: switching mandatory ON is guarded like creating a mandatory
+        // feature — live plans must already include it, so the flag can
+        // never silently make a published plan unassignable. Switching it
+        // off, and editing an already-mandatory feature, stay free.
+        if (request.Mandatory && !row.Mandatory)
+        {
+            var blocking = await PlansBlockingMandatoryAsync(row.Key, row.Type, ct);
+            if (blocking.Count > 0)
+                return Fail<FeatureDto>("subscription.feature_mandatory_blocked", MandatoryBlockedMessage(row.Key, blocking), 409);
+        }
 
         row.Name = request.Name.Trim();
         row.Description = CleanDescription(request.Description);
         row.Unit = string.IsNullOrWhiteSpace(request.Unit) ? null : request.Unit.Trim();
         row.PubliclyDisplayed = request.PubliclyDisplayed;
         row.UnlimitedAllowed = request.UnlimitedAllowed && row.Type == EntitlementType.Numeric;
+        row.Mandatory = request.Mandatory;
         await AddAuditAsync(null, "feature.updated", "feature", Guid.Empty, row.Key, ct);
         await _db.SaveChangesAsync(ct);
         NotifyFeatureEntitlementChanged(row.Key);

@@ -110,6 +110,11 @@ public sealed partial class SubscriptionService
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "There is no draft version to publish.", 409);
         if (draft.Entitlements.Any(x => !x.Feature.Active)) return Fail<PlanDto>("subscription.feature_inactive", "A draft references an inactive feature.", 409);
+        // B2: a version missing an active mandatory feature cannot publish —
+        // the backend enforcement behind the plan designer's mandatory rule.
+        var missingMandatory = await MissingMandatoryKeysAsync(draft.Entitlements, ct);
+        if (missingMandatory.Count > 0)
+            return Fail<PlanDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
         var effective = request.EffectiveAtUtc.Kind == DateTimeKind.Utc ? request.EffectiveAtUtc : request.EffectiveAtUtc.ToUniversalTime();
         if (effective < UtcNow.AddMinutes(-1)) return Fail<PlanDto>("subscription.validation", "Effective date cannot be in the past.");
         draft.Status = PlanStatus.Published; draft.PublishedAtUtc = UtcNow; draft.EffectiveAtUtc = effective;
@@ -151,9 +156,18 @@ public sealed partial class SubscriptionService
             return Fail<FeatureDto>("subscription.validation", validation);
         var key = input.Key.Trim().ToLowerInvariant();
         if (await _db.Features.AnyAsync(x => x.Key == key, ct)) return Fail<FeatureDto>("subscription.feature_duplicate", "Feature key already exists.", 409);
+        // B2: creating a feature already mandatory must not silently make
+        // live plans unassignable (see PlansBlockingMandatoryAsync).
+        if (input.Mandatory)
+        {
+            var blocking = await PlansBlockingMandatoryAsync(key, input.Type, ct);
+            if (blocking.Count > 0)
+                return Fail<FeatureDto>("subscription.feature_mandatory_blocked", MandatoryBlockedMessage(key, blocking), 409);
+        }
         var row = new SubscriptionFeature { Key = key, Name = input.Name.Trim(), Description = CleanDescription(input.Description),
             Type = input.Type, Unit = input.Unit?.Trim(), PubliclyDisplayed = input.PubliclyDisplayed,
-            UnlimitedAllowed = input.UnlimitedAllowed && input.Type == EntitlementType.Numeric, Active = true, CreatedAtUtc = UtcNow };
+            UnlimitedAllowed = input.UnlimitedAllowed && input.Type == EntitlementType.Numeric, Active = true,
+            Mandatory = input.Mandatory, CreatedAtUtc = UtcNow };
         _db.Features.Add(row);
         await AddAuditAsync(null, "feature.created", "feature", Guid.Empty, key, ct);
         await _db.SaveChangesAsync(ct);
@@ -167,6 +181,11 @@ public sealed partial class SubscriptionService
         if (string.IsNullOrWhiteSpace(key)) return Fail<FeatureDto>("subscription.validation", "Feature key is required.");
         var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == key.Trim().ToLowerInvariant(), ct);
         if (row is null) return Fail<FeatureDto>("subscription.not_found", "Feature was not found.", 404);
+        // B2: deactivating a mandatory feature would silently drop the
+        // mandate (mandatory enforcement reads active features only). The
+        // owner removes the mandatory flag first, as a deliberate act.
+        if (!active && row.Mandatory)
+            return Fail<FeatureDto>("subscription.feature_mandatory", "A mandatory feature cannot be deactivated. Remove its mandatory flag first.", 409);
         if (!active && await _db.PlanEntitlements.AnyAsync(x => x.FeatureKey == row.Key && x.PlanVersion.Status == PlanStatus.Published, ct))
             return Fail<FeatureDto>("subscription.feature_in_use", "Feature is used by a published plan and cannot be deactivated.", 409);
         row.Active = active;
@@ -397,7 +416,7 @@ public sealed partial class SubscriptionService
                     featureNames is not null && featureNames.TryGetValue(x.FeatureKey, out var n) ? n : x.Feature?.Name)).ToArray());
 
     private static FeatureDto ToFeatureDto(SubscriptionFeature feature)
-        => new(feature.Key, feature.Name, feature.Description, feature.Type, feature.Unit, feature.PubliclyDisplayed, feature.UnlimitedAllowed, feature.Active);
+        => new(feature.Key, feature.Name, feature.Description, feature.Type, feature.Unit, feature.PubliclyDisplayed, feature.UnlimitedAllowed, feature.Active, feature.Mandatory);
 
     private static string? CleanDescription(string? value)
     {

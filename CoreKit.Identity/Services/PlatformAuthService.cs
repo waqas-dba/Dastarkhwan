@@ -75,8 +75,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         // other failure in this service, so nothing about the account is revealed.
         if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
             return IdentityErrors.InvalidCredentials;
-        var user = await AuthenticateAndRevokeAsync(request, ct);
-        if (user is null) return IdentityErrors.InvalidCredentials;
+        var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
+        if (user is null) return authError!;
         return await BeginEnrollmentCoreAsync(user, ct);
     }
 
@@ -151,8 +151,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         // The token alone is never sufficient: the member completes the SAME
         // authentication as the password path (password + captcha + platform
         // membership + active account) before enrollment begins.
-        var user = await AuthenticateAndRevokeAsync(request, ct);
-        if (user is null) return IdentityErrors.InvalidCredentials;
+        var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
+        if (user is null) return authError!;
         return await BeginEnrollmentCoreAsync(user, ct);
     }
 
@@ -220,8 +220,9 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     {
         if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
             return IdentityErrors.InvalidCredentials;
-        var user = await AuthenticateAndRevokeAsync(request, ct);
-        if (user?.PlatformTotpSecret is null || user.PlatformTotpEnabled ||
+        var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
+        if (user is null) return authError!;
+        if (user.PlatformTotpSecret is null || user.PlatformTotpEnabled ||
             !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: true, ct))
             return IdentityErrors.InvalidCredentials;
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentConfirmed, user.Id, null, ct);
@@ -232,22 +233,26 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     {
         if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
             return IdentityErrors.InvalidCredentials;
-        var user = await AuthenticateAndRevokeAsync(request, ct);
+        var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null)
-            return IdentityErrors.InvalidCredentials;
+            return authError!;
         if (!user.PlatformTotpEnabled)
         {
             // D-145 (owner decision): MFA is optional for platform admins.
             // Not enrolled + not required = email + password sign-in succeeds.
-            // Not enrolled + required (production posture) = refuse, with the
-            // true reason in the server log; the caller still gets the
-            // generic error. An ENROLLED admin always needs the code below.
+            // Not enrolled + required (production posture) = refuse. B8:
+            // the caller has already proven password + platform membership,
+            // so the refusal carries the machine-readable
+            // auth.mfa_enrollment_required signal (client routes to
+            // authenticator setup) without revealing anything to an
+            // unauthenticated caller. An ENROLLED admin always needs the
+            // code below.
             if (_totpOptions.RequireMfa)
             {
                 _logger.LogWarning(
                     "Platform sign-in refused for user {UserId}: MFA is not enrolled yet and Identity:PlatformTotp:RequireMfa is on — the account must complete authenticator setup first.",
                     user.Id);
-                return IdentityErrors.InvalidCredentials;
+                return IdentityErrors.MfaEnrollmentRequired;
             }
             _logger.LogInformation(
                 "Platform sign-in for user {UserId}: MFA not enrolled and not required (D-145) — password-only sign-in.",
@@ -345,7 +350,16 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         return CoreKit.Identity.Common.IdentityResult.Success();
     }
 
-    private async Task<Entities.User?> AuthenticateAndRevokeAsync(PlatformAuthRequest request, CancellationToken ct)
+    /// <summary>
+    /// Password-authenticates and proves platform membership. On failure
+    /// the error is the generic InvalidCredentials EXCEPT for the captcha
+    /// gate (B4): auth.captcha_required / auth.captcha_failed are decided
+    /// before any account lookup (keyed by identifier hash), reveal
+    /// nothing about whether the account exists, and the client must see
+    /// them to render the widget and resend with captchaToken — swallowing
+    /// them into the generic error made platform captcha unanswerable.
+    /// </summary>
+    private async Task<(Entities.User? User, Common.IdentityError? Error)> AuthenticateAndRevokeAsync(PlatformAuthRequest request, CancellationToken ct)
     {
         var login = await _auth.LoginAsync(new LoginRequest
         {
@@ -355,8 +369,10 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         }, ct);
         if (login.IsFailure)
         {
+            if (login.Error!.Code is "auth.captcha_required" or "auth.captcha_failed")
+                return (null, login.Error);
             _logger.LogWarning("Platform sign-in refused: password authentication failed (wrong password, lockout, or inactive account).");
-            return null;
+            return (null, IdentityErrors.InvalidCredentials);
         }
         await _refreshTokens.RevokeByHashAsync(_tokens.HashRefreshToken(login.Value.RefreshToken), "platform_login", _time.GetUtcNow().UtcDateTime, ct);
         var user = await _users.FindForUpdateAsync(login.Value.User.Id, ct);
@@ -364,9 +380,9 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         {
             _logger.LogWarning(
                 "Platform sign-in refused for user {UserId}: not a platform member.", login.Value.User.Id);
-            return null;
+            return (null, IdentityErrors.InvalidCredentials);
         }
-        return user;
+        return (user, null);
     }
 
     private IdentityResult<PlatformAuthResponse> IssuePlatformToken(Entities.User user)

@@ -37,6 +37,16 @@ public sealed class AccessRoleDto
 
     /// <summary>The scope ID this role belongs to.</summary>
     public Guid ScopeId { get; set; }
+
+    /// <summary>
+    /// True for the built-in protected role of its scope — the tenant
+    /// "Owner" role in a tenant scope, the platform "Administrator"
+    /// role in a platform scope (B8). Protected roles cannot be
+    /// renamed, re-permissioned or deleted; clients must use this flag
+    /// instead of matching on the role name (a custom role that merely
+    /// shares the name in the other scope type is NOT protected).
+    /// </summary>
+    public bool IsProtected { get; set; }
 }
 
 /// <summary>Permission DTO.</summary>

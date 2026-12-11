@@ -72,7 +72,10 @@ public sealed class RoleTemplateCompositionTests
             ("list branches / tables on the tables page", "store.view"),
             ("read the default menu to add food", "catalog.view"),
             ("see tables (nav gate)", "tables.view"),
-            ("edit / publish / import the menu (owner directive 2026-12-10)", "catalog.manage"));
+            ("edit / publish / import the menu (owner directive 2026-12-10)", "catalog.manage"),
+            // B7: the kitchen is part of running the shop.
+            ("see the kitchen queue", "kitchen.view"),
+            ("move kitchen items", "kitchen.update"));
 
         // store.manage deliberately NOT granted (owner decision pending):
         // it carries store close/slug/domains/theme, not just settings.
@@ -101,7 +104,11 @@ public sealed class RoleTemplateCompositionTests
 
         AssertCanPerform(cashier,
             ("open an order", "orders.view"),
-            ("record its payment", "payments.confirm"));
+            ("record its payment", "payments.confirm"),
+            // B7: table bills are paid at the counter — floor read-only.
+            ("see the table floor", "tables.view"));
+        Assert.False(cashier.Permissions.Contains("tables.manage"),
+            "Cashier sees tables; setting them up stays Manager/Owner.");
     }
 
     // D-146A (audit B1/B2): the Kitchen queue is per-branch and branches list

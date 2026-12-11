@@ -62,6 +62,19 @@ public sealed partial class CatalogService
         if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
             return Fail<CatalogBranchItemOverrideDto>(
                 "catalog.not_found", "Branch was not found.", 404);
+        // B6: a branch override carries ONE price, but a sized item charges
+        // the chosen variant's absolute price at every branch — an override
+        // price leg could only display a price checkout never charges. The
+        // data model has no per-variant branch price, so the price leg is
+        // refused for sized items with the reason named; the availability
+        // leg (Price null) stays available, exactly as the menu editor
+        // already presents it.
+        if (request.Price is not null
+            && await _db.ProductVariants.AnyAsync(
+                x => x.ProductId == item.ProductId && x.IsActive, ct))
+            return Fail<CatalogBranchItemOverrideDto>(
+                "catalog.validation",
+                "A branch price cannot be set for an item with sizes: each size keeps its own price at every branch. You can still set whether this branch sells it.");
 
         var row = await _db.BranchItemOverrides.FirstOrDefaultAsync(
             x => x.MenuItemId == item.Id && x.BranchId == branchId, ct);

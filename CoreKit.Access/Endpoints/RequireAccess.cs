@@ -39,8 +39,12 @@ public static class AccessEndpointFilterExtensions
         where TBuilder : IEndpointConventionBuilder
         => builder.AddEndpointFilterFactory((factoryContext, next) => context =>
         {
+            // The cast is load-bearing: CreateInstance takes params object[], and a bare
+            // string[] converts to object[] by covariance, so each permission would arrive
+            // as a separate argument and no constructor would match (every any-of endpoint
+            // 500ed). Cast to object so the array itself is the single constructor argument.
             var filter = ActivatorUtilities.CreateInstance<RequireAccessFilter>(
-                context.HttpContext.RequestServices, permissions);
+                context.HttpContext.RequestServices, (object)permissions);
 
             return filter.InvokeAsync(context, next);
         });

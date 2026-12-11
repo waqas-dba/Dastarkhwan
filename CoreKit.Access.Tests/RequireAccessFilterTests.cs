@@ -155,6 +155,69 @@ public sealed class RequireAccessFilterTests
         Assert.Equal(StatusCodes.Status200OK, http.Response.StatusCode);
     }
 
+    [Fact]
+    public async Task TheAnyOfExtensionWiresAFilterFactory_ThatAcceptsAnyOneOfThePermissions()
+    {
+        using var env = new TestEnv();
+        // Holds only the second of the named permissions: any-of must still let the handler run.
+        env.SignInAs(Permission);
+
+        var builder = new RecordingConventionBuilder();
+        AccessEndpointFilterExtensions.RequireAccessAny(builder, "sales.refund", Permission);
+
+        var endpoint = new RouteEndpointBuilder(
+            _ => Task.CompletedTask, RoutePatternFactory.Parse("/branches/tables"), 0);
+
+        Assert.Single(builder.Conventions);
+        builder.Conventions[0](endpoint);
+
+        Assert.Single(endpoint.FilterFactories);
+
+        using var provider = BuildProvider(env);
+        using var scope = provider.CreateScope();
+
+        var http = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+
+        // Regression guard: the factory passes the permission array to
+        // ActivatorUtilities.CreateInstance(params object[]). Without a cast the string[]
+        // spreads into separate arguments, no RequireAccessFilter constructor matches, and
+        // every any-of endpoint fails with a 500 before authorization even runs.
+        var perRequest = endpoint.FilterFactories[0](null!, Next);
+        var result = (IResult)(await perRequest(new TestInvocationContext(http)))!;
+
+        http.Response.Body = new MemoryStream();
+        await result.ExecuteAsync(http);
+
+        Assert.Equal(StatusCodes.Status200OK, http.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task TheAnyOfExtension_RejectsACallerHoldingNoneOfThePermissions()
+    {
+        using var env = new TestEnv();
+        env.SignInAs("products.view");
+
+        var builder = new RecordingConventionBuilder();
+        AccessEndpointFilterExtensions.RequireAccessAny(builder, "sales.refund", Permission);
+
+        var endpoint = new RouteEndpointBuilder(
+            _ => Task.CompletedTask, RoutePatternFactory.Parse("/branches/tables"), 0);
+        builder.Conventions[0](endpoint);
+
+        using var provider = BuildProvider(env);
+        using var scope = provider.CreateScope();
+
+        var http = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+
+        var perRequest = endpoint.FilterFactories[0](null!, Next);
+        var result = (IResult)(await perRequest(new TestInvocationContext(http)))!;
+
+        http.Response.Body = new MemoryStream();
+        await result.ExecuteAsync(http);
+
+        Assert.Equal(StatusCodes.Status403Forbidden, http.Response.StatusCode);
+    }
+
     /// <summary>Captures the conventions RequireAccess registers, without building a host.</summary>
     private sealed class RecordingConventionBuilder : IEndpointConventionBuilder
     {

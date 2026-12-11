@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
+using CoreKit.Access.Contracts;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
@@ -69,6 +70,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IValidator<PublicOrderCancelRequest> _publicCancelValidator;
     private readonly IValidator<EraseTenantCustomerDataRequest> _eraseDataValidator;
     private readonly OrdersOptions _options;
+    private readonly IRlsSystemScope? _rls;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -105,7 +107,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         IValidator<SaveCustomerAddressRequest>? saveAddressValidator = null,
         IValidator<PublicOrderCancelRequest>? publicCancelValidator = null,
         IValidator<EraseTenantCustomerDataRequest>? eraseDataValidator = null,
-        OrdersOptions? options = null)
+        OrdersOptions? options = null,
+        // B1: the RLS system scope for the anonymous public plane. Optional
+        // by design (the IRlsSystemScope contract's documented pattern): it
+        // is registered only when Access:Rls:Enabled is true, and null makes
+        // the wrap a no-op while RLS is off — the CatalogResolver /
+        // StoreResolver posture, now on the Orders public entry points too.
+        IRlsSystemScope? rls = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -138,6 +146,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _publicCancelValidator = publicCancelValidator ?? new PublicOrderCancelRequestValidator();
         _eraseDataValidator = eraseDataValidator ?? new EraseTenantCustomerDataRequestValidator();
         _options = options ?? new OrdersOptions();
+        _rls = rls;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -331,10 +340,32 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
     }
 
+    /// <summary>
+    /// B1 (P0): every anonymous public-plane entry point runs inside the RLS
+    /// system scope. The public plane has no authenticated tenant, so under
+    /// FORCE RLS the ambient session carries no tenant GUC and every
+    /// policy-bound table the placement funnel touches — CAT_Menus /
+    /// CAT_PublishedMenus in Catalog's resolver/validator, the Store
+    /// eligibility/settings reads, and Orders' own ORD_* rows — fails closed
+    /// to zero rows: order-code resolution saw no published menu and EVERY
+    /// public order refused 409 orders.price_changed, and status / receipt /
+    /// cancel / table-bill could not see their own rows either. This is the
+    /// established N-11 pattern (CatalogResolver.GetPublicMenuAsync,
+    /// StoreResolver's anonymous resolvers, onboarding / tenant-resolution /
+    /// platform-login membership paths): system scope ONLY where anonymous
+    /// access is by design, with isolation still enforced by the explicit
+    /// tenant/store predicates every public query already names (slug →
+    /// store → tenant, token → table chain, order number + phone) and by
+    /// the published-snapshot-only catalog reads. The staff plane never
+    /// enters it — its tenant GUC scopes it exactly as before.
+    /// </summary>
+    private IDisposable? EnterPublicSystemScope() => _rls?.EnterSystem();
+
     public async Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAsync(
         string? slug, string? branchCode, PublicOrderRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        using var _ = EnterPublicSystemScope();
         // Identical failure for every non-servable state (ST-09 discipline): a
         // hidden/unknown store, an unknown branch and an ineligible branch are
         // indistinguishable from the outside.
@@ -392,6 +423,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         string? slug, PublicOrderRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        using var _ = EnterPublicSystemScope();
         // B-10 (D-125): resolve the store's main branch through Store's
         // public lookup (the same STR-FR-027 visibility gate as every
         // public read) and delegate to the IDENTICAL placement funnel with
@@ -1630,6 +1662,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     public async Task<OrdersResult<PublicOrderStatusDto>> GetPublicOrderStatusAsync(
         string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
     {
+        using var _ = EnterPublicSystemScope();
         var order = await FindPublicOrderAsync(slug, orderNumber, phone, ct);
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
@@ -1641,6 +1674,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     public async Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(
         string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
     {
+        using var _ = EnterPublicSystemScope();
         var order = await FindPublicOrderAsync(slug, orderNumber, phone, ct);
         if (order is null)
             return Fail<PublicOrderReceiptDto>(NotFoundCode, "The order was not found.", 404);
@@ -1690,6 +1724,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         string? slug, string? orderNumber, PublicOrderCancelRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        using var _ = EnterPublicSystemScope();
         var order = await FindPublicOrderAsync(slug, orderNumber, request.Phone, ct, tracked: true);
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);

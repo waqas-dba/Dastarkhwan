@@ -42,10 +42,13 @@ internal static class ModuleBoundaryMatrix
             // checker/tenant ports mirror). Entitlement arrives composed inside
             // Store's eligibility verdict, so no Subscription.Contracts reference
             // is needed. Never another module's implementation project or DbContext.
+            // Access.Contracts joins for IRlsSystemScope only (D-063, B1) —
+            // the anonymous public-order entry points enter the system scope,
+            // exactly as Store/Catalog's anonymous resolvers already do.
             ["CoreKit.Orders"] = new[]
             {
                 "CoreKit.Orders.Contracts", "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts",
-                "CoreKit.Tenant.Contracts",
+                "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts",
             },
             ["Dastarkhwan.Integration"] = new[]
             {
@@ -116,7 +119,12 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj",
                 "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
-                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope —
+                // the anonymous public-order entry points enter the system
+                // scope (B1: without it FORCE RLS hides CAT_Menus and every
+                // public order refused orders.price_changed).
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
             },
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = new[]
             {

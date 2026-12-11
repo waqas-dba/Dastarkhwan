@@ -358,6 +358,7 @@ public sealed partial class OrderService
         PublicDineInOrderRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        using var _ = EnterPublicSystemScope();
         // Oracle-free, exactly like every public surface in the module:
         // the resolver answers null for EVERY failure (bad token, unknown
         // table, revoked code, dine-in not configured/entitled), and a
@@ -433,6 +434,7 @@ public sealed partial class OrderService
         PublicTableBillRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        using var _ = EnterPublicSystemScope();
         // The same oracle-free discipline as placement on this plane: the
         // resolver answers null for EVERY token failure, and a table with
         // no live session — or a closed/cancelled/expired one — is

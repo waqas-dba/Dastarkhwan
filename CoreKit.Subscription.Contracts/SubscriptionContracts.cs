@@ -382,7 +382,12 @@ public interface ITenantSubscriptionService
     /// pending-change marker on the current subscription, leaving status,
     /// period, price and entitlements untouched. No current subscription is
     /// subscription.not_found (404); a current subscription with no pending
-    /// change is subscription.no_pending_change (409). Audited as
+    /// change is subscription.no_pending_change (409); a payment for the
+    /// change's pre-issued bill awaiting review is
+    /// subscription.payment_pending (409), and that bill already paid
+    /// while the change is still pending (paid-but-unapplied, including a
+    /// zero-price bill born Paid) is subscription.plan_change_paid (409)
+    /// — the markers stay for support to reconcile. Audited as
     /// subscription.plan_change_cancelled. Default body keeps test fakes
     /// compiling; SubscriptionService implements it.</summary>
     Task<SubscriptionResult<SubscriptionSummaryDto>> CancelPendingPlanChangeAsync(CancellationToken ct = default)

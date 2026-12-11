@@ -186,43 +186,75 @@ public sealed partial class SubscriptionService
     // rollover reissues at the current plan's price — see CreateInvoiceAsync)
     // — unless a payment against it is already awaiting review, in which
     // case the cancel refuses until that payment is decided, rather than
-    // expiring a payment the tenant may genuinely have made.
+    // expiring a payment the tenant may genuinely have made. Phase 6 review
+    // (2026-12-11) hardened two more edges: a PlanChange bill that is
+    // already PAID while the markers remain (paid-but-unapplied — the
+    // target version was unpublished before settlement, the F-03
+    // issued-before-request guard held the change back, the period went
+    // stale, or a zero-price change was born Paid) must not be withdrawn
+    // either, because clearing the markers would strand money the tenant
+    // paid for a change that then never applies; that refuses with
+    // subscription.plan_change_paid and leaves the markers for support to
+    // reconcile. And the whole check-then-void sequence runs under the
+    // per-tenant advisory lock SubmitPaymentAsync also takes, so a payment
+    // submitted concurrently either lands first (and this cancel sees it
+    // awaiting review and refuses) or sees the voided bill and refuses —
+    // never a PendingReview payment left standing on a Void invoice.
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> CancelPendingPlanChangeAsync(CancellationToken ct = default)
     {
         if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
-        var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
-        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
-        // PendingPlanVersionId is the marker every reader keys on (the summary's
-        // PendingPlanChangeStatus, settlement, the lifecycle rollover); the
-        // remaining markers are cleared with it so no orphan state survives.
-        if (row.PendingPlanVersionId is null)
-            return Fail<SubscriptionSummaryDto>("subscription.no_pending_change", "There is no scheduled plan change to cancel.", 409);
-        // The open PlanChange bill(s) for the period the change was to take
-        // effect in. SubscriptionId-scoped like VoidOpenInvoicesAsync (the
-        // row is already resolved as the caller's own current subscription).
-        var pendingChangeAt = row.PendingChangeAtUtc;
-        var planChangeInvoiceIds = await _db.Invoices.IgnoreQueryFilters()
-            .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
-                && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
-                && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value))
-            .Select(x => x.Id).ToListAsync(ct);
-        if (planChangeInvoiceIds.Count > 0 && await _db.Payments.IgnoreQueryFilters()
-                .AnyAsync(x => planChangeInvoiceIds.Contains(x.InvoiceId)
-                    && x.Status == ManualPaymentStatus.PendingReview, ct))
-            return Fail<SubscriptionSummaryDto>("subscription.payment_pending",
-                "A payment for the renewal bill is being checked, so the scheduled plan change cannot be cancelled until that payment is decided.", 409);
-        // Void only those PlanChange bills (alerts resolved, invoice.voided
-        // audited, by the shared B5 path); a Renewal-purpose bill for the
-        // same period is money still due at the current plan and stands.
-        await VoidOpenInvoicesAsync(row, pendingChangeAt, ct, purpose: "PlanChange",
-            voidReason: "The scheduled plan change this invoice was priced from was cancelled before its period began.");
-        row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
-        row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
-        row.ConcurrencyStamp = Guid.NewGuid();
-        await AddAuditAsync(tenantId, "subscription.plan_change_cancelled", "subscription", row.Id, null, ct);
-        await _db.SaveChangesAsync(ct);
-        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+        // The lock wrapper saves and commits after the delegate returns
+        // success (the ExtendTrialAsync pattern); a failure result rolls
+        // back, so a refused cancel writes nothing.
+        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        {
+            var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, innerCt);
+            if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+            // PendingPlanVersionId is the marker every reader keys on (the summary's
+            // PendingPlanChangeStatus, settlement, the lifecycle rollover); the
+            // remaining markers are cleared with it so no orphan state survives.
+            if (row.PendingPlanVersionId is null)
+                return Fail<SubscriptionSummaryDto>("subscription.no_pending_change", "There is no scheduled plan change to cancel.", 409);
+            var pendingChangeAt = row.PendingChangeAtUtc;
+            // Paid-but-unapplied (above): any PlanChange bill for the period
+            // the change was to take effect in that carries money — Paid
+            // status (a zero-price bill is born Paid with Paid == 0) or a
+            // positive Paid amount in any status. SubscriptionId-scoped
+            // like VoidOpenInvoicesAsync (the row is already resolved as
+            // the caller's own current subscription).
+            if (await _db.Invoices.IgnoreQueryFilters().AnyAsync(x => x.SubscriptionId == row.Id
+                    && x.Purpose == "PlanChange"
+                    && (x.Status == InvoiceStatus.Paid || x.Paid > 0m)
+                    && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value), innerCt))
+                return Fail<SubscriptionSummaryDto>("subscription.plan_change_paid",
+                    "The bill for this plan change has already been paid, so the scheduled plan change cannot be cancelled here. Please contact support so we can sort it out for you.", 409);
+            // The open PlanChange bill(s) for the same period.
+            var planChangeInvoiceIds = await _db.Invoices.IgnoreQueryFilters()
+                .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
+                    && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                    && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value))
+                .Select(x => x.Id).ToListAsync(innerCt);
+            if (planChangeInvoiceIds.Count > 0 && await _db.Payments.IgnoreQueryFilters()
+                    .AnyAsync(x => planChangeInvoiceIds.Contains(x.InvoiceId)
+                        && x.Status == ManualPaymentStatus.PendingReview, innerCt))
+                return Fail<SubscriptionSummaryDto>("subscription.payment_pending",
+                    "A payment for the renewal bill is being checked, so the scheduled plan change cannot be cancelled until that payment is decided.", 409);
+            // Void only those PlanChange bills (alerts resolved, invoice.voided
+            // audited, by the shared B5 path); a Renewal-purpose bill for the
+            // same period is money still due at the current plan and stands.
+            await VoidOpenInvoicesAsync(row, pendingChangeAt, innerCt, purpose: "PlanChange",
+                voidReason: "The scheduled plan change this invoice was priced from was cancelled before its period began.");
+            row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
+            row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
+            // RequestChangeAsync overwrote TermsReason with the change's
+            // reason, so with the change withdrawn it describes terms that
+            // never took effect — clear it with the markers.
+            row.TermsReason = null;
+            row.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(tenantId, "subscription.plan_change_cancelled", "subscription", row.Id, null, innerCt);
+            return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
+        }, ct);
     }
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default)
@@ -286,7 +318,10 @@ public sealed partial class SubscriptionService
         if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
         if (row.CancelAtUtc is not { } cancelAt || cancelAt <= UtcNow)
             return Fail<SubscriptionSummaryDto>("subscription.no_scheduled_cancellation", "There is no scheduled cancellation to undo.", 409);
-        row.CancelAtUtc = null; row.CancellationReason = null; row.ConcurrencyStamp = Guid.NewGuid();
+        // CancelledAtUtc clears too: the episode is continuing, so a stale
+        // stamp (legacy/direct data) must not claim it already ended.
+        row.CancelAtUtc = null; row.CancellationReason = null; row.CancelledAtUtc = null;
+        row.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(tenantId, "subscription.cancellation_undone", "subscription", row.Id, null, ct);
         await _db.SaveChangesAsync(ct);
         NotifyEntitlementChanged(tenantId);

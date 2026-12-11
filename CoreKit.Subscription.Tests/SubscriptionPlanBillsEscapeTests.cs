@@ -1,3 +1,4 @@
+using System.Data.Common;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Persistence;
@@ -6,6 +7,7 @@ using CoreKit.Subscription.Tests.Support;
 using CoreKit.Tenant.Abstractions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Xunit;
 
 namespace CoreKit.Subscription.Tests;
@@ -91,6 +93,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         Assert.Null(row.PendingBillingCycle);
         Assert.Null(row.PendingChangeAtUtc);
         Assert.Null(row.PendingChangeRequestedAtUtc);
+        Assert.Null(row.TermsReason); // the withdrawn change's reason goes with it
         var audit = await _db.AuditLogs.IgnoreQueryFilters()
             .Where(x => x.Operation == "subscription.plan_change_cancelled").ToListAsync();
         var entry = Assert.Single(audit);
@@ -173,6 +176,12 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         Assert.True(scheduled.IsSuccess);
         Assert.Equal(SubscriptionStatus.Active, scheduled.Value!.Status);
         Assert.NotNull(scheduled.Value.CancelAtUtc);
+        // A stale CancelledAtUtc (legacy/direct data) must not survive the
+        // undo claiming the continuing episode already ended.
+        var stale = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        stale.CancelledAtUtc = _time.Now.UtcDateTime;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
 
         var undone = await _service.UndoScheduledCancellationAsync();
 
@@ -508,6 +517,222 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
             (await _service.CancelPendingPlanChangeAsync()).Failure!.Code);
         Assert.Equal("subscription.not_found",
             (await _service.UndoScheduledCancellationAsync()).Failure!.Code);
+    }
+
+
+    // -------- Phase 6 review fixes (2026-12-11): M1/M2/H1 --------
+
+    [Fact]
+    public async Task Cancelling_a_zero_price_change_whose_bill_was_born_paid_is_refused()
+    {
+        var (basic, _) = await CreatePlansAsync();
+        var free = await CreatePublishedPlanAsync("FREE", 0m);
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, basic, "escape-zero-paid");
+        Assert.True((await _service.RequestChangeAsync(
+            new ChangePlanRequest(free, BillingCycle.Monthly))).IsSuccess);
+        // The pre-issued PlanChange bill is zero-price, so it is born Paid
+        // while the change markers remain — paid-but-unapplied.
+        var preIssued = await _service.RenewAsync();
+        Assert.True(preIssued.IsSuccess);
+        Assert.Equal(0m, preIssued.Value!.Total);
+        Assert.Equal(InvoiceStatus.Paid, preIssued.Value.Status);
+
+        var result = await _service.CancelPendingPlanChangeAsync();
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("subscription.plan_change_paid", result.Failure!.Code);
+        Assert.Equal(409, result.Failure.HttpStatus);
+        // Markers and bill untouched for support to reconcile; no audit.
+        _db.ChangeTracker.Clear();
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(free, row.PendingPlanVersionId);
+        Assert.NotNull(row.PendingChangeAtUtc);
+        Assert.Equal(InvoiceStatus.Paid,
+            (await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == preIssued.Value.Id)).Status);
+        Assert.Empty(await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.Operation == "subscription.plan_change_cancelled").ToListAsync());
+    }
+
+    [Fact]
+    public async Task Cancelling_a_change_paid_but_not_applied_is_refused()
+    {
+        var (basic, pro) = await CreatePlansAsync();
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, basic, "escape-paid-unapplied");
+        Assert.True((await _service.RequestChangeAsync(
+            new ChangePlanRequest(pro, BillingCycle.Monthly))).IsSuccess);
+        var preIssued = await _service.RenewAsync();
+        Assert.True(preIssued.IsSuccess);
+        Assert.Equal(2000m, preIssued.Value!.Total);
+        // The target plan is archived before settlement, so the paid bill
+        // settles without applying the change (markers remain) — the
+        // paid-but-unapplied state the Phase 6 review found withdrawable.
+        var proPlanId = await _db.PlanVersions.AsNoTracking()
+            .Where(x => x.Id == pro).Select(x => x.PlanId).SingleAsync();
+        Assert.True((await _service.SetPlanStatusAsync(proPlanId, PlanStatus.Archived)).IsSuccess);
+        _db.ChangeTracker.Clear();
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
+            preIssued.Value.Id, "BankTransfer", "REF-escape-paid-unapplied-2",
+            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-paid-unapplied-2"));
+        Assert.True(payment.IsSuccess);
+        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
+            new VerifyManualPaymentRequest())).IsSuccess);
+        _db.ChangeTracker.Clear();
+        var settled = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(pro, settled.PendingPlanVersionId); // paid, not applied
+        Assert.Equal(InvoiceStatus.Paid,
+            (await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == preIssued.Value.Id)).Status);
+
+        var result = await _service.CancelPendingPlanChangeAsync();
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("subscription.plan_change_paid", result.Failure!.Code);
+        Assert.Equal(409, result.Failure.HttpStatus);
+        _db.ChangeTracker.Clear();
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(pro, row.PendingPlanVersionId);
+        Assert.NotNull(row.PendingChangeAtUtc);
+        Assert.Empty(await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.Operation == "subscription.plan_change_cancelled").ToListAsync());
+    }
+
+    [Fact]
+    public async Task Submitting_payment_for_a_bill_voided_by_cancelling_the_change_is_refused()
+    {
+        // The M2 serialization's cancel-first ordering, pinned sequentially
+        // (the SQLite harness has no advisory lock to race truly in
+        // parallel; PostgreSQL serializes the two operations on the
+        // per-tenant lock both now take): withdraw wins, the bill is void,
+        // and a later submission against it refuses instead of leaving a
+        // PendingReview payment on a Void invoice. The submit-first
+        // ordering is Cancelling_a_change_is_refused_while_a_payment_for_
+        // its_bill_is_being_checked above.
+        var (basic, pro) = await CreatePlansAsync();
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, basic, "escape-void-submit");
+        Assert.True((await _service.RequestChangeAsync(
+            new ChangePlanRequest(pro, BillingCycle.Monthly))).IsSuccess);
+        var preIssued = await _service.RenewAsync();
+        Assert.True(preIssued.IsSuccess);
+        Assert.True((await _service.CancelPendingPlanChangeAsync()).IsSuccess);
+
+        var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
+            preIssued.Value!.Id, "BankTransfer", "REF-escape-void-submit-2",
+            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-void-submit-2"));
+
+        Assert.False(payment.IsSuccess);
+        Assert.Equal("subscription.invoice_settled", payment.Failure!.Code);
+        Assert.Equal(409, payment.Failure.HttpStatus);
+        _db.ChangeTracker.Clear();
+        Assert.Empty(await _db.Payments.IgnoreQueryFilters()
+            .Where(x => x.InvoiceId == preIssued.Value.Id).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Lifecycle_sweep_skips_a_row_suspended_after_candidate_selection()
+    {
+        var (basic, _) = await CreatePlansAsync();
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, basic, "escape-sweep-suspended");
+        var periodEnd = _time.Now.UtcDateTime.AddDays(-1);
+        await MutateSubscriptionAsync(tenantId, row => row.CurrentPeriodEndsAtUtc = periodEnd);
+        // The platform suspends the row after the sweep selected it as due
+        // but before the per-row transaction processes it.
+        var interceptor = new MutateAfterSelectionInterceptor
+        {
+            Mutate = () => MutateSubscriptionAsync(tenantId,
+                row => row.Status = SubscriptionStatus.Suspended)
+        };
+        interceptor.Armed = true;
+
+        var processed = await LifecycleServiceWith(interceptor).ProcessDueAsync(50);
+
+        Assert.Equal(0, processed);
+        _db.ChangeTracker.Clear();
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.Suspended, row.Status); // not resurrected
+        Assert.Equal(periodEnd, row.CurrentPeriodEndsAtUtc);
+        Assert.Empty(await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId
+                && (x.Operation == "subscription.expired"
+                    || x.Operation == "subscription.renewal_invoice_issued"
+                    || x.Operation == "subscription.renewal_blocked")).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Lifecycle_sweep_skips_a_row_whose_grace_was_extended_after_candidate_selection()
+    {
+        var (basic, _) = await CreatePlansAsync();
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, basic, "escape-sweep-grace");
+        await MutateSubscriptionAsync(tenantId, row =>
+        {
+            row.Status = SubscriptionStatus.PastDue;
+            row.CurrentPeriodEndsAtUtc = _time.Now.UtcDateTime.AddDays(-4);
+            row.GraceEndsAtUtc = _time.Now.UtcDateTime.AddHours(-1);
+        });
+        var extendedGraceEnd = _time.Now.UtcDateTime.AddDays(30);
+        var interceptor = new MutateAfterSelectionInterceptor
+        {
+            Mutate = () => MutateSubscriptionAsync(tenantId,
+                row => row.GraceEndsAtUtc = extendedGraceEnd)
+        };
+        interceptor.Armed = true;
+
+        var processed = await LifecycleServiceWith(interceptor).ProcessDueAsync(50);
+
+        Assert.Equal(0, processed);
+        _db.ChangeTracker.Clear();
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(SubscriptionStatus.PastDue, row.Status); // not expired
+        Assert.Equal(extendedGraceEnd, row.GraceEndsAtUtc);
+        Assert.Empty(await _db.AuditLogs.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.Operation == "subscription.expired").ToListAsync());
+    }
+
+    // A lifecycle service on its own context carrying the interceptor, so
+    // candidate selection and the concurrent mutation are separate
+    // trackers exactly as two real callers would be.
+    private SubscriptionService LifecycleServiceWith(MutateAfterSelectionInterceptor interceptor)
+    {
+        var db = new SubscriptionDbContext(
+            _testDb.Builder<SubscriptionDbContext>(_connection).AddInterceptors(interceptor).Options, _tenant);
+        return new SubscriptionService(db, _tenant, new TestHttpContextAccessor(_actor), _time,
+            permissions: new FakeSubscriptionPermissionChecker(allowAll: true));
+    }
+
+    private async Task MutateSubscriptionAsync(Guid tenantId, Action<TenantSubscription> mutate)
+    {
+        await using var db = new SubscriptionDbContext(
+            _testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
+        var row = await db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        mutate(row);
+        row.ConcurrencyStamp = Guid.NewGuid();
+        await db.SaveChangesAsync();
+    }
+
+    // Fires once, at the overdue-invoice selection that immediately
+    // follows the due-candidate selection in ProcessDueAsync (the first
+    // Invoices reader after arming — by then the candidate list is
+    // materialized), and commits a concurrent change through a second
+    // context before the sweep's per-row transaction re-reads the row.
+    private sealed class MutateAfterSelectionInterceptor : DbCommandInterceptor
+    {
+        public bool Armed { get; set; }
+        public Func<Task>? Mutate { get; set; }
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData,
+            DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (Armed && Mutate is not null && command.CommandText.Contains("Invoices"))
+            {
+                Armed = false;
+                await Mutate();
+            }
+            return result;
+        }
     }
 
     // ---------------- helpers ----------------

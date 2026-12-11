@@ -145,6 +145,23 @@ public sealed partial class SubscriptionService
                         await rowTx.RollbackAsync(ct);
                         return;
                     }
+                    // Phase 6 review H1 (2026-12-11): the candidate list was
+                    // selected before this row's transaction, and the query
+                    // above returns the already-tracked candidate instance
+                    // without refreshing it — so re-read the row's current
+                    // database state and re-validate the due predicate
+                    // before transitioning it. A row suspended, grace-
+                    // extended, settled or otherwise moved out of the due
+                    // set since selection is skipped untouched: the sweep
+                    // must never resurrect a Suspended row through the
+                    // renewal branch or expire a grace window that was
+                    // extended after selection.
+                    await _db.Entry(row).ReloadAsync(ct);
+                    if (_db.Entry(row).State == EntityState.Detached || !IsLifecycleDue(row, now))
+                    {
+                        await rowTx.RollbackAsync(ct);
+                        return;
+                    }
 
                     PendingAlert? rowAlert = null;
                     var rowLogs = new List<Action>();
@@ -337,6 +354,21 @@ public sealed partial class SubscriptionService
         await DispatchAlertsAsync(pendingAlerts, ct);
         return processed;
     }
+
+    // The due predicate ProcessDueAsync selects candidates by, plus the
+    // scheduled-cancellation leg its per-row branch finalises: a period
+    // that ended (Pending/Active/Trialing), a grace window that ended
+    // (PastDue), or a cancellation date that has been reached on a row
+    // that has not already ended. Re-validated on the reloaded row inside
+    // the per-row transaction (H1 above) so a concurrent change between
+    // selection and processing wins over the sweep.
+    private static bool IsLifecycleDue(TenantSubscription row, DateTime now)
+        => (row.CancelAtUtc is { } cancelAt && cancelAt <= now
+                && row.Status is not (SubscriptionStatus.Cancelled or SubscriptionStatus.Expired))
+            || (row.Status is SubscriptionStatus.Pending or SubscriptionStatus.Active or SubscriptionStatus.Trialing
+                && row.CurrentPeriodEndsAtUtc is { } periodEnd && periodEnd <= now)
+            || (row.Status == SubscriptionStatus.PastDue
+                && row.GraceEndsAtUtc is { } graceEnd && graceEnd <= now);
 
     private static int DaysRemaining(DateTime graceEndsAtUtc, DateTime now)
         => Math.Max(0, (int)Math.Ceiling((graceEndsAtUtc - now).TotalDays));

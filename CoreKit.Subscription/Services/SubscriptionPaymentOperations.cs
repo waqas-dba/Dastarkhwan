@@ -43,68 +43,98 @@ public sealed partial class SubscriptionService
         if (!TryParsePaymentMethod(method, out var paymentMethod) || paymentMethod == PaymentMethod.Cash)
             return Fail<ManualPaymentDto>("subscription.payment_method_not_allowed", "Payments can be submitted by bank transfer, JazzCash or Easypaisa; cash is recorded by the platform operator.");
         var canonicalMethod = paymentMethod.ToString();
-        var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
-        if (existing is not null)
-        {
-            // BL-5 (D-066): the replay comparison covers Method too — the same key
-            // resubmitted through a different payment method is a different
-            // payment, not a replay. Stored methods are canonical (parsed enum
-            // names), so the comparison is exact against the canonical spelling.
-            if (existing.InvoiceId != request.InvoiceId || existing.Amount != request.Amount || existing.Reference != reference
-                || existing.Method != canonicalMethod || existing.ProofUrl != proofUrl)
-                return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
-            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing));
-        }
-        var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
-        if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
-        var outstanding = invoice.Total - invoice.Paid;
-        if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
-            return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
-        if (request.Amount != outstanding)
-            return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; submit the exact outstanding amount.");
-        if (await _db.Payments.AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
-            return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review.", 409);
-        // One real-world payment (same method + reference) can pay for exactly one invoice, ever:
-        // reusing a bank/Easypaisa/JazzCash reference across invoices or tenants is rejected (SUB-04).
-        // The comparison is case-insensitive — a reference re-typed in different case is the same
-        // real-world payment (F-02); stored values keep their original casing. The check is backed
-        // by the UX_SUB_ManualPayments_Method_Reference unique index (D-031), which arbitrates
-        // truly concurrent submissions; this application-level check exists so the common case
-        // returns a clean 409 here instead of surfacing a raw constraint error at save time.
         var methodKey = canonicalMethod.ToUpperInvariant(); var referenceKey = reference!.ToUpperInvariant();
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        // The SUB-04 rule is global — one reference pays for exactly one invoice across ALL
-        // tenants (D-027(c)) — so this check must bypass the tenant query filter; filtered,
-        // it would silently degrade to a per-tenant check.
-        // Rejected and Expired payments release their reference (D-037): neither blocks a
-        // corrected resubmission. Keep this pair in step with the predicate of the
-        // UX_SUB_ManualPayments_Method_Reference index, which arbitrates the same rule.
-        if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, ct))
-            return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
-// Normalize the payment date to UTC without assuming server-local time for
-        // unspecified kinds (treat as UTC), and reject implausible dates.
-        var paidAt = request.PaidAtUtc.Kind == DateTimeKind.Utc
-            ? request.PaidAtUtc
-            : request.PaidAtUtc.Kind == DateTimeKind.Local
-                ? request.PaidAtUtc.ToUniversalTime()
-                : DateTime.SpecifyKind(request.PaidAtUtc, DateTimeKind.Utc);
-        var now = UtcNow;
-        if (paidAt > now.AddDays(1) || paidAt < now.AddYears(-1))
-            return Fail<ManualPaymentDto>("subscription.payment_date_invalid", "The payment date must be within the last year and no more than one day in the future.", 400);
-        var payment = new ManualPayment
+        // Phase 6 review (2026-12-11): the read-check-insert sequence runs
+        // under the per-tenant advisory lock CancelPendingPlanChangeAsync
+        // also takes. Without it, a submission could pass the invoice-open
+        // check while a concurrent plan-change cancel voided that bill,
+        // leaving a PendingReview payment standing on a Void invoice (or
+        // the cancel expiring a payment genuinely made). Serialized, one
+        // side wins cleanly: submit first and the cancel refuses with
+        // payment_pending; cancel first and this submission sees the void
+        // bill and refuses with invoice_settled. The unique-violation
+        // classification below stays OUTSIDE the lock transaction: in
+        // PostgreSQL a failed save aborts the transaction, so the
+        // classification re-reads could not run inside it — the wrapper
+        // rolls back as the exception unwinds, then they run clean.
+        try
         {
-            Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id, IdempotencyKey = key!,
-            Amount = request.Amount, Currency = invoice.Currency, Method = canonicalMethod, Reference = reference!,
-            PaidAtUtc = paidAt,
-            Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
-            ProofUrl = proofUrl,
-            Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
-            SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
-        };
-        _db.Payments.Add(payment);
-        await AddAuditAsync(tenantId, "payment.submitted", "payment", payment.Id, null, ct);
-        try { await _db.SaveChangesAsync(ct); }
+            return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+            {
+                var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, innerCt);
+                if (existing is not null)
+                {
+                    // BL-5 (D-066): the replay comparison covers Method too — the same key
+                    // resubmitted through a different payment method is a different
+                    // payment, not a replay. Stored methods are canonical (parsed enum
+                    // names), so the comparison is exact against the canonical spelling.
+                    if (existing.InvoiceId != request.InvoiceId || existing.Amount != request.Amount || existing.Reference != reference
+                        || existing.Method != canonicalMethod || existing.ProofUrl != proofUrl)
+                        return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
+                    return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing));
+                }
+                var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, innerCt);
+                if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
+                var outstanding = invoice.Total - invoice.Paid;
+                if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
+                    return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
+                if (request.Amount != outstanding)
+                    return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; submit the exact outstanding amount.");
+                if (await _db.Payments.AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, innerCt))
+                    return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review.", 409);
+                // One real-world payment (same method + reference) can pay for exactly one invoice, ever:
+                // reusing a bank/Easypaisa/JazzCash reference across invoices or tenants is rejected (SUB-04).
+                // The comparison is case-insensitive — a reference re-typed in different case is the same
+                // real-world payment (F-02); stored values keep their original casing. The check is backed
+                // by the UX_SUB_ManualPayments_Method_Reference unique index (D-031), which arbitrates
+                // truly concurrent submissions; this application-level check exists so the common case
+                // returns a clean 409 here instead of surfacing a raw constraint error at save time.
+                // Platform/system operation: cross-tenant by design (permission-guarded).
+                // The SUB-04 rule is global — one reference pays for exactly one invoice across ALL
+                // tenants (D-027(c)) — so this check must bypass the tenant query filter; filtered,
+                // it would silently degrade to a per-tenant check.
+                // Rejected and Expired payments release their reference (D-037): neither blocks a
+                // corrected resubmission. Keep this pair in step with the predicate of the
+                // UX_SUB_ManualPayments_Method_Reference index, which arbitrates the same rule.
+                if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
+                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, innerCt))
+                    return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
+                // Normalize the payment date to UTC without assuming server-local time for
+                // unspecified kinds (treat as UTC), and reject implausible dates.
+                var paidAt = request.PaidAtUtc.Kind == DateTimeKind.Utc
+                    ? request.PaidAtUtc
+                    : request.PaidAtUtc.Kind == DateTimeKind.Local
+                        ? request.PaidAtUtc.ToUniversalTime()
+                        : DateTime.SpecifyKind(request.PaidAtUtc, DateTimeKind.Utc);
+                var now = UtcNow;
+                if (paidAt > now.AddDays(1) || paidAt < now.AddYears(-1))
+                    return Fail<ManualPaymentDto>("subscription.payment_date_invalid", "The payment date must be within the last year and no more than one day in the future.", 400);
+                var payment = new ManualPayment
+                {
+                    Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id, IdempotencyKey = key!,
+                    Amount = request.Amount, Currency = invoice.Currency, Method = canonicalMethod, Reference = reference!,
+                    PaidAtUtc = paidAt,
+                    Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
+                    ProofUrl = proofUrl,
+                    Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
+                    SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
+                };
+                // Execution-strategy replay guard: if a transient failure replays
+                // this delegate after the payment was already staged, return the
+                // staged row instead of adding a second one under the same
+                // idempotency key (the wrapper's save then persists it once).
+                var staged = _db.ChangeTracker.Entries<ManualPayment>()
+                    .FirstOrDefault(x => x.State == EntityState.Added
+                        && x.Entity.TenantId == tenantId && x.Entity.IdempotencyKey == key);
+                if (staged is not null)
+                    return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(staged.Entity));
+                _db.Payments.Add(payment);
+                await AddAuditAsync(tenantId, "payment.submitted", "payment", payment.Id, null, innerCt);
+                // No SaveChanges here: the advisory-lock wrapper saves and commits,
+                // releasing the lock only once the payment row is durable.
+                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+            }, ct);
+        }
         catch (DbUpdateException ex)
         {
             _db.ChangeTracker.Clear();
@@ -120,7 +150,7 @@ public sealed partial class SubscriptionService
             // above had seen the winning row.
             if (await _db.Payments.IgnoreQueryFilters().AnyAsync(
                     x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, ct))
+                        && x.InvoiceId != request.InvoiceId && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, ct))
                 return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
             // (ii) The idempotency race: a truly concurrent retry of this very request won
             // the (TenantId, IdempotencyKey) index. Mirror the pre-insert idempotency
@@ -142,7 +172,6 @@ public sealed partial class SubscriptionService
             // this invoice reached PendingReview first.
             return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was submitted concurrently for this invoice.", 409);
         }
-        return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
     }
 
     public async Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve,

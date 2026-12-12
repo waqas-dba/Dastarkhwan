@@ -37,6 +37,7 @@ public sealed class TenantOutbox : ITenantOutbox
         TenantOutboxEventTypes.MemberAdded,
         TenantOutboxEventTypes.MemberReactivated,
         TenantOutboxEventTypes.MemberRemoved,
+        TenantOutboxEventTypes.MemberSuspended,
         TenantOutboxEventTypes.MemberOwnershipChanged
     };
 
@@ -78,10 +79,11 @@ public sealed class TenantOutbox : ITenantOutbox
         if (member.MembershipGeneration < 1)
             throw new InvalidOperationException("A membership generation must be at least 1.");
 
-        var isActive = member.RemovedAt is null;
-        if ((eventType == TenantOutboxEventTypes.MemberRemoved) == isActive)
+        var isActive = member.RemovedAt is null && member.SuspendedAt is null;
+        if ((eventType is TenantOutboxEventTypes.MemberRemoved
+                or TenantOutboxEventTypes.MemberSuspended) == isActive)
             throw new InvalidOperationException(
-                "Only a removed member may produce a removal event, and a removal event requires a removed member.");
+                "Only a removed/suspended member may produce a removal/suspension event, and those events require an inactive member.");
 
         var payload = new TenantMembershipEventPayload(
             trackedTenant.Id, member.UserId, member.MembershipGeneration, member.IsOwner, isActive, occurredAt);

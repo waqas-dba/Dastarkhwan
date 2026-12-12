@@ -29,7 +29,8 @@ public static class TenantMapper
         UserId = member.UserId,
         IsOwner = member.IsOwner,
         IsDefault = member.IsDefault,
-        JoinedAt = member.JoinedAt
+        JoinedAt = member.JoinedAt,
+        SuspendedAt = member.SuspendedAt
     };
 
     /// <summary>The member must be loaded with its Tenant.</summary>

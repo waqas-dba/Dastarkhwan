@@ -125,6 +125,13 @@ public static class IntegrationServiceCollectionExtensions
         // D-153 branch scope: provider + validator over Store/Tenant public readers.
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, BranchScopeMembershipProvider>());
         services.TryAddScoped<IBranchScopeValidator, BranchScopeValidator>();
+        // D-154 seat limit port for Access assignment core (narrow
+        // readers only; optional legs fail closed inside the port).
+        services.TryAddScoped<IBranchEmployeeLimitPort, BranchEmployeeLimitPort>();
+        // Review M5: activation redemption enforces tenant binding +
+        // live membership; removal on any path revokes links.
+        services.TryAddScoped<IEmployeeActivationMembershipGuard, EmployeeActivationMembershipGuard>();
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToActivationRevoke>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorityPolicyContributor, PlatformSensitiveAuthorityContributor>());
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToAccessMaintenance>());

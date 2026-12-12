@@ -71,4 +71,11 @@ public static class IdentityAuditEventTypes
     public const string AdminUserDeleted = "identity.admin_user_deleted";
     public const string AdminPasswordReset = "identity.admin_password_reset";
     public const string AccountDeletionCancelled = "identity.account_deletion_cancelled";
+
+    // D-154 employee lifecycle (actor/tenant in AttemptedIdentifier,
+    // never the activation token).
+    public const string EmployeeAccountProvisioned = "identity.employee_account_provisioned";
+    public const string EmployeeActivationReissued = "identity.employee_activation_reissued";
+    public const string EmployeeAccountActivated = "identity.employee_account_activated";
+    public const string EmployeeDetailsUpdated = "identity.employee_details_updated";
 }

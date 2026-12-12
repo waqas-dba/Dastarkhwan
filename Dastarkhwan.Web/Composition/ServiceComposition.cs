@@ -357,7 +357,17 @@ public static class ServiceComposition
                 // could not open the kitchen queue or move an order to
                 // Preparing/Ready.
                 "kitchen.view", "kitchen.update",
-                "tenants.members.read", "tenants.settings.read",
+                // D-154: the Business/Store Manager manages employees
+                // (create/update/activate/deactivate/remove branch
+                // staff) — that needs tenants.members.manage beside
+                // assignments.manage. members.manage also unlocks
+                // lookup/add-member/remove-member, but owner grant and
+                // owner removal stay owner-or-platform guarded in the
+                // Tenant service, so a Manager cannot mint/remove an
+                // owner. Existing tenants are provision-once: run
+                // docs/database/sql/role-template-refresh-d154.sql
+                // (owner-applied, idempotent) for their Manager role.
+                "tenants.members.read", "tenants.members.manage", "tenants.settings.read",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
             p.AddRoleTemplate("Cashier", "Rings up sales",
                 // D-123 (B-02): orders.view joins the set — a cashier must be

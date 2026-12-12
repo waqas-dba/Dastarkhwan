@@ -32,7 +32,19 @@ public interface ITenantMembershipReader
     Task<IReadOnlyList<(Guid UserId, bool IsOwner)>> ListMembersAsync(
         Guid tenantId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<(Guid, bool)>>(Array.Empty<(Guid, bool)>());
+
+    /// <summary>D-154 employee list source: every current member
+    /// INCLUDING suspended (deactivated), with generation + SuspendedAt.
+    /// Trusted server-side callers only; the employee endpoint
+    /// authorizes first. Default empty for fakes.</summary>
+    Task<IReadOnlyList<EmployeeMemberInfo>> ListEmployeeMembersAsync(
+        Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<EmployeeMemberInfo>>(Array.Empty<EmployeeMemberInfo>());
 }
+
+/// <summary>One member row for the D-154 employee composition.</summary>
+public sealed record EmployeeMemberInfo(
+    Guid UserId, bool IsOwner, long MembershipGeneration, DateTime? SuspendedAt);
 
 /// <summary>Membership information returned by <see cref="ITenantMembershipReader"/>.</summary>
 public sealed record TenantMemberInfo(bool IsOwner, long MembershipGeneration = 1);

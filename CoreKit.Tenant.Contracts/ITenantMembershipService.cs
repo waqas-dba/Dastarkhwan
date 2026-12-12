@@ -25,6 +25,36 @@ public interface ITenantMembershipService
 
     Task<bool> IsMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default);
 
+    /// <summary>D-154 TRUSTED internal path, Integration employee
+    /// orchestration only (it authorizes first: tenant members.manage +
+    /// assignments.manage, or branch assignments.manage in the target
+    /// branch). Adds a non-owner member WITHOUT the confirmed-email
+    /// eligibility gate, so a just-provisioned pending employee can hold
+    /// membership + branch role while login stays blocked until
+    /// activation. Idempotent for an already-active member; a suspended
+    /// member answers employee.suspended. Never expose over HTTP.</summary>
+    Task<TenantResult<TenantMemberDto>> AddEmployeeMemberTrustedAsync(
+        Guid tenantId, Guid userId, CancellationToken ct = default)
+        => Task.FromResult(TenantResult.Failure<TenantMemberDto>(
+            new TenantError(TenantErrorKind.Forbidden, "forbidden", "Not supported.")));
+
+    /// <summary>D-154 TRUSTED deactivate (orchestration authorizes):
+    /// SuspendedAt + generation bump; assignment cleanup rides the
+    /// member-removed access-revocation event. Last-owner and self
+    /// protection enforced here. Never expose over HTTP.</summary>
+    Task<TenantResult> SuspendEmployeeTrustedAsync(
+        Guid tenantId, Guid userId, Guid actorUserId, CancellationToken ct = default)
+        => Task.FromResult(TenantResult.Failure(
+            new TenantError(TenantErrorKind.Forbidden, "forbidden", "Not supported.")));
+
+    /// <summary>D-154 TRUSTED reactivate (orchestration authorizes,
+    /// tenant members.manage only): clears SuspendedAt, generation bump;
+    /// roles are not auto-restored. Never expose over HTTP.</summary>
+    Task<TenantResult> ReactivateEmployeeTrustedAsync(
+        Guid tenantId, Guid userId, CancellationToken ct = default)
+        => Task.FromResult(TenantResult.Failure(
+            new TenantError(TenantErrorKind.Forbidden, "forbidden", "Not supported.")));
+
     /// <summary>
     /// Removes all membership rows for a deleted user across all tenants.
     /// This is a system-level operation called when an Identity user is deleted.

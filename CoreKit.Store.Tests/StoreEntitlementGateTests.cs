@@ -37,6 +37,29 @@ public sealed class StoreEntitlementGateTests
     }
 
     [Fact]
+    public async Task Employee_limit_distinguishes_configured_zero_from_unconfigured()
+    {
+        // D-154: configured 0 vs absent both limit 0, but usage must
+        // tell them apart (plan prompt vs full).
+        var configuredZero = new FakeSubscriptionEntitlementReader()
+            .ScriptNumeric(StoreFeatureKeys.MaxEmployeesPerBranch, 0m);
+        var zero = await Gate(configuredZero).GetEmployeeLimitAsync(TenantId);
+        Assert.True(zero.IsConfigured);
+        Assert.Equal(0, zero.Limit);
+
+        var absent = await Gate(new FakeSubscriptionEntitlementReader())
+            .GetEmployeeLimitAsync(TenantId);
+        Assert.False(absent.IsConfigured);
+        Assert.Equal(0, absent.Limit);
+
+        var unlimited = new FakeSubscriptionEntitlementReader()
+            .ScriptNumeric(StoreFeatureKeys.MaxEmployeesPerBranch, null, unlimited: true);
+        var unlim = await Gate(unlimited).GetEmployeeLimitAsync(TenantId);
+        Assert.True(unlim.IsConfigured);
+        Assert.True(unlim.IsUnlimited);
+    }
+
+    [Fact]
     public async Task Fractional_numeric_value_is_floored()
     {
         var reader = new FakeSubscriptionEntitlementReader()

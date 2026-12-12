@@ -25,5 +25,12 @@ public sealed class TenantMember
     /// generation durable across remove/rejoin so Access can enforce it.</summary>
     public DateTime? RemovedAt { get; set; }
 
+    /// <summary>D-154 employee deactivation: set while suspended in this
+    /// tenant. Suspended members are denied tenant resolution and Access
+    /// membership (assignments removed + generation bumped on suspend);
+    /// the row remains so reactivate restores membership (roles are NOT
+    /// auto-restored — a manager reassigns). Identity IsActive untouched.</summary>
+    public DateTime? SuspendedAt { get; set; }
+
     public TenantEntity Tenant { get; set; } = null!;
 }

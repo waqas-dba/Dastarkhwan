@@ -16,6 +16,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
     private readonly AccessOptions _options;
     private readonly TimeProvider _time;
     private readonly IValidator<SetAccessUserRolesRequest> _setRolesValidator;
+    private readonly IBranchEmployeeLimitPort? _employeeLimits;
 
     public AccessAssignmentService(
         AccessGuard guard,
@@ -28,7 +29,8 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         IAccessCache cache,
         IOptions<AccessOptions> options,
         TimeProvider time,
-        IValidator<SetAccessUserRolesRequest>? setRolesValidator = null)
+        IValidator<SetAccessUserRolesRequest>? setRolesValidator = null,
+        IBranchEmployeeLimitPort? employeeLimits = null)
     {
         _guard = guard;
         _access = access;
@@ -43,6 +45,10 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         // Optional so hand-built instances (tools, tests) keep working; production
         // composition supplies the registered validator (AddAccess).
         _setRolesValidator = setRolesValidator ?? new SetAccessUserRolesRequestValidator();
+        // D-154 optional port, fail-closed when unwired: a composition
+        // without the limit port grants no NEW branch seats (existing
+        // holders' role changes/removals are never blocked).
+        _employeeLimits = employeeLimits;
     }
 
     public async Task<AccessResult<IReadOnlyList<AccessRoleDto>>> GetRolesAsync(Guid userId, CancellationToken ct = default)
@@ -104,6 +110,20 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         if (wanted.Count > _options.MaxRolesPerUser)
             return AccessErrors.Conflict($"A person can hold at most {_options.MaxRolesPerUser} roles.");
 
+        // D-154: resolve the seat limit BEFORE the lock (entitlement
+        // lives on another module's context; store.max_branches
+        // precedent). Count + insert stay atomic inside the per-branch
+        // advisory lock below. Unwired/throwing port fails closed.
+        BranchEmployeeLimit? employeeLimit = null;
+        if (scope.Type == AccessScope.BranchType && wanted.Count > 0)
+        {
+            employeeLimit = BranchEmployeeLimit.None;
+            if (_employeeLimits is not null)
+            {
+                try { employeeLimit = await _employeeLimits.ResolveAsync(scope.Id, ct); }
+                catch (Exception) when (!ct.IsCancellationRequested) { employeeLimit = BranchEmployeeLimit.None; }
+            }
+        }
         var adminName = AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName);
         var ownerName = AccessValidation.NormalizeName(AccessPlatformInvariants.TenantOwnerRoleName);
         AccessError? earlyError = null;
@@ -160,6 +180,34 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
             {
                 earlyResult = await LoadRolesAsync(scope, userId, generation, innerCt);
                 return;
+            }
+            // D-154 seat check: only a NET-NEW seat in this branch can be
+            // blocked. Existing effective holders changing roles and any
+            // removal pass even when over limit. Seat = distinct user
+            // with an effective (current-generation, still-member)
+            // assignment in this branch; pending members count (their
+            // membership is current), suspended/removed do not (their
+            // membership lookup denies / generation moved).
+            if (employeeLimit is not null && wanted.Count > 0
+                && !current.Any(a => a.MembershipGeneration == generation))
+            {
+                var rows = await _assignments.ListAssignmentsInScopeAsync(scope, innerCt);
+                var holders = new HashSet<Guid>();
+                foreach (var holderRows in rows.GroupBy(r => r.UserId))
+                {
+                    if (holderRows.Key == userId) continue;
+                    var holder = await _membership.FindAsync(scope, holderRows.Key, innerCt);
+                    if (holder is not null
+                        && holderRows.Any(r => r.MembershipGeneration == holder.MembershipGeneration))
+                        holders.Add(holderRows.Key);
+                }
+                if (!employeeLimit.IsUnlimited && holders.Count >= employeeLimit.Limit)
+                {
+                    earlyError = employeeLimit.Limit <= 0
+                        ? AccessErrors.EmployeesNotEntitled(holders.Count)
+                        : AccessErrors.EmployeeLimitReached(holders.Count, employeeLimit.Limit);
+                    return;
+                }
             }
             var changedRoleIds = addedIds
                 .Concat(removedIds)

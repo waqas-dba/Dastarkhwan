@@ -1,3 +1,4 @@
+using CoreKit.Access.Abstractions;
 using CoreKit.Access.Common;
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Endpoints;
@@ -285,8 +286,46 @@ public static class TenantEndpointExtensions
             .RequireRateLimiting(TenantWritePolicy);
 
         members.MapDelete("/{userId:guid}", async (
-                Guid tenantId, Guid userId, ITenantMembershipService s, CancellationToken ct) =>
-            (await s.RemoveMemberAsync(tenantId, userId, ct)).ToHttpResult())
+                Guid tenantId, Guid userId, ITenantMembershipService s,
+                IAccessCurrentUser actor, IAccessService access,
+                ITenantMembershipReader memberships, CancellationToken ct) =>
+            {
+                // Review M3: members.manage (Business Manager) must
+                // not remove a peer Business Manager or the owner
+                // through this pre-existing endpoint either — same
+                // guard as the employee remove endpoint. Owner
+                // removal is also guarded inside the Tenant service;
+                // peer is judged by permission content.
+                if (actor.UserId is { } actorId && actorId != userId
+                    && (await memberships.FindFreshAsync(tenantId, actorId, ct))
+                        ?.IsOwner != true)
+                {
+                    var target = (await memberships.ListEmployeeMembersAsync(tenantId, ct))
+                        .FirstOrDefault(m => m.UserId == userId);
+                    if (target is { IsOwner: true })
+                        return CanonicalProblem.Create("access", "access.denied",
+                            "You do not have permission to do this.",
+                            StatusCodes.Status403Forbidden);
+                    var heldIds = (await access.ListScopeAssignmentsAsync(
+                            AccessScope.ForTenant(tenantId), ct))
+                        .Where(r => r.UserId == userId)
+                        .Select(r => r.RoleId).ToHashSet();
+                    if (heldIds.Count > 0)
+                    {
+                        var permissions = (await access.ListRolesAsync(
+                                AccessScope.ForTenant(tenantId), ct))
+                            .Where(r => heldIds.Contains(r.Id))
+                            .SelectMany(r => r.Permissions)
+                            .ToHashSet(StringComparer.Ordinal);
+                        if (permissions.Contains(TenantPermissionNames.MembersManage)
+                            && permissions.Contains("access.assignments.manage"))
+                            return CanonicalProblem.Create("access", "access.denied",
+                                "You do not have permission to do this.",
+                                StatusCodes.Status403Forbidden);
+                    }
+                }
+                return (await s.RemoveMemberAsync(tenantId, userId, ct)).ToHttpResult();
+            })
             .RequireAccessPermission(TenantPermissionNames.MembersManage)
             .RequireRateLimiting(TenantWritePolicy);
 

@@ -133,6 +133,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
                     if (existing.RemovedAt is null)
                         return (TenantResult.Failure<TenantMemberDto>(TenantErrors.Conflict("The user is already a member of this tenant.")), false);
                     existing.RemovedAt = null;
+                    existing.SuspendedAt = null;
                     existing.MembershipGeneration++;
                     existing.JoinedAt = now;
                     existing.IsOwner = request.IsOwner;
@@ -169,6 +170,164 @@ public sealed class TenantMembershipService : ITenantMembershipService
         _membershipCache.Invalidate(tenantId, member!.UserId);
         await _events.PublishAsync(new TenantMemberAddedEvent(tenantId, member.UserId, member.IsOwner, member.JoinedAt), ct);
         return result;
+    }
+
+
+    // D-154 trusted employee paths. The Integration orchestration
+    // authorizes the actor (tenant or branch level) before calling;
+    // these methods enforce only state invariants (archived tenant,
+    // last owner, self, suspended state) and keep audit/outbox/cache/
+    // event discipline identical to the guarded paths.
+    public async Task<TenantResult<TenantMemberDto>> AddEmployeeMemberTrustedAsync(
+        Guid tenantId, Guid userId, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty)
+            return TenantErrors.Validation("A user id is required.");
+        TenantMember? member = null;
+        var added = false;
+        var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
+            TenantOwnershipLockKey(tenantId),
+            async innerCt =>
+            {
+                var tenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
+                if (tenant is null)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.NotFound("Tenant")), false);
+                if (tenant.Status == TenantStatus.Archived)
+                    return (TenantResult.Failure<TenantMemberDto>(TenantErrors.ArchivedReadOnly), false);
+                var now = Now();
+                string eventType;
+                if (await _members.FindIncludingRemovedAsync(tenantId, userId, innerCt) is { } existing)
+                {
+                    if (existing.RemovedAt is null)
+                    {
+                        if (existing.SuspendedAt is not null)
+                            return (TenantResult.Failure<TenantMemberDto>(TenantErrors.EmployeeSuspended), false);
+                        member = existing;
+                        // Idempotent retry of a resumable create: already a
+                        // member, nothing to write or publish.
+                        return (TenantResult.Success(TenantMapper.ToDto(existing)), false);
+                    }
+                    existing.RemovedAt = null;
+                    existing.SuspendedAt = null;
+                    existing.MembershipGeneration++;
+                    existing.JoinedAt = now;
+                    existing.IsOwner = false;
+                    existing.IsDefault = !await _members.HasDefaultAsync(userId, innerCt);
+                    member = existing;
+                    eventType = TenantOutboxEventTypes.MemberReactivated;
+                }
+                else
+                {
+                    var entity = new TenantMember
+                    {
+                        TenantId = tenantId, UserId = userId, IsOwner = false,
+                        IsDefault = !await _members.HasDefaultAsync(userId, innerCt),
+                        JoinedAt = now, MembershipGeneration = 1
+                    };
+                    _members.Add(entity);
+                    member = entity;
+                    eventType = TenantOutboxEventTypes.MemberAdded;
+                }
+                _audit.Record(tenantId, TenantAuditActions.MemberAdded, $"user: {userId}; employee");
+                _outbox.StageMembershipEvent(tenant, eventType, member, now);
+                if ((await _unitOfWork.SaveAsync(innerCt)).ToError() is { } saveError)
+                    return (TenantResult.Failure<TenantMemberDto>(saveError), false);
+                added = true;
+                return (TenantResult.Success(TenantMapper.ToDto(member)), true);
+            }, ct);
+        if (result.IsFailure || !added)
+            return result;
+        _membershipCache.Invalidate(tenantId, userId);
+        await _events.PublishAsync(
+            new TenantMemberAddedEvent(tenantId, userId, false, member!.JoinedAt), ct);
+        return result;
+    }
+
+    public async Task<TenantResult> SuspendEmployeeTrustedAsync(
+        Guid tenantId, Guid userId, Guid actorUserId, CancellationToken ct = default)
+    {
+        if (actorUserId == userId)
+            return new TenantError(TenantErrorKind.Forbidden, "employee.self_deactivate",
+                "You cannot deactivate yourself.");
+        DateTime suspendedAt = default;
+        var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
+            TenantOwnershipLockKey(tenantId),
+            async innerCt =>
+            {
+                var tenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
+                if (tenant is null)
+                    return (TenantResult.Failure(TenantErrors.NotFound("Tenant")), false);
+                if (tenant.Status == TenantStatus.Archived)
+                    return (TenantResult.Failure(TenantErrors.ArchivedReadOnly), false);
+                var member = await _members.FindForUpdateAsync(tenantId, userId, innerCt);
+                if (member is null)
+                    return (TenantResult.Failure(TenantErrors.NotFound("Member")), false);
+                if (member.SuspendedAt is not null)
+                    return (TenantResult.Success(), false);
+                if (member.IsOwner && await _members.CountOwnersAsync(tenantId, innerCt) <= 1)
+                    return (TenantResult.Failure(new TenantError(TenantErrorKind.Conflict,
+                        "employee.last_owner", "The last owner cannot be deactivated.")), false);
+                suspendedAt = Now();
+                member.SuspendedAt = suspendedAt;
+                member.IsDefault = false;
+                // Generation bump makes every existing assignment inert
+                // even if the cleanup handler below fails; the handler
+                // then deletes tenant+branch assignments (seat released).
+                member.MembershipGeneration++;
+                _audit.Record(tenantId, TenantAuditActions.MemberSuspended, $"user: {userId}");
+                _outbox.StageMembershipEvent(tenant, TenantOutboxEventTypes.MemberSuspended, member, suspendedAt);
+                if ((await _unitOfWork.SaveAsync(innerCt)).ToError() is { } saveError)
+                    return (TenantResult.Failure(saveError), false);
+                return (TenantResult.Success(), true);
+            }, ct);
+        if (result.IsFailure || suspendedAt == default)
+            return result;
+        _membershipCache.Invalidate(tenantId, userId);
+        // Access-revocation signal: the existing handler deletes tenant
+        // and branch assignments and invalidates Access caches. The
+        // membership row itself stays (suspended, not removed).
+        await _events.PublishAsync(new TenantMemberRemovedEvent(tenantId, userId, suspendedAt), ct);
+        return TenantResult.Success();
+    }
+
+    public async Task<TenantResult> ReactivateEmployeeTrustedAsync(
+        Guid tenantId, Guid userId, CancellationToken ct = default)
+    {
+        DateTime now = default;
+        var wasOwner = false;
+        var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
+            TenantOwnershipLockKey(tenantId),
+            async innerCt =>
+            {
+                var tenant = await _tenants.FindForUpdateAsync(tenantId, innerCt);
+                if (tenant is null)
+                    return (TenantResult.Failure(TenantErrors.NotFound("Tenant")), false);
+                if (tenant.Status == TenantStatus.Archived)
+                    return (TenantResult.Failure(TenantErrors.ArchivedReadOnly), false);
+                var member = await _members.FindForUpdateAsync(tenantId, userId, innerCt);
+                if (member is null)
+                    return (TenantResult.Failure(TenantErrors.NotFound("Member")), false);
+                if (member.SuspendedAt is null)
+                    return (TenantResult.Success(), false);
+                now = Now();
+                wasOwner = member.IsOwner;
+                member.SuspendedAt = null;
+                // Bump again so no pre-suspend assignment can revive;
+                // a manager reassigns branch roles (seat re-checked then).
+                member.MembershipGeneration++;
+                _audit.Record(tenantId, TenantAuditActions.MemberReactivated, $"user: {userId}");
+                _outbox.StageMembershipEvent(tenant, TenantOutboxEventTypes.MemberReactivated, member, now);
+                if ((await _unitOfWork.SaveAsync(innerCt)).ToError() is { } saveError)
+                    return (TenantResult.Failure(saveError), false);
+                return (TenantResult.Success(), true);
+            }, ct);
+        if (result.IsFailure || now == default)
+            return result;
+        _membershipCache.Invalidate(tenantId, userId);
+        // Owner-role sync only (handler reads fresh IsOwner); branch
+        // roles are deliberately not restored.
+        await _events.PublishAsync(new TenantMemberAddedEvent(tenantId, userId, wasOwner, now), ct);
+        return TenantResult.Success();
     }
 
     public async Task<TenantResult> RemoveMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
@@ -348,7 +507,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
     }
 
     public async Task<bool> IsMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
-        => await _members.FindAsync(tenantId, userId, ct) is not null;
+        => await _members.FindAsync(tenantId, userId, ct) is { SuspendedAt: null };
 
     public async Task<int> RemoveAllMembershipsForDeletedUserAsync(Guid userId, CancellationToken ct = default)
     {

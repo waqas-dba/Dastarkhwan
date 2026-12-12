@@ -28,7 +28,8 @@ public sealed class TenantMembershipQuery : ITenantMembershipQuery
         using var _ = _rls?.EnterSystem();
         var rows = await _members.ListForUserIncludingRemovedAsync(userId, ct);
         return rows.Select(m => new TenantMemberSummary(
-            m.TenantId, m.UserId, m.IsOwner, m.RemovedAt == null, m.MembershipGeneration)).ToList();
+            m.TenantId, m.UserId, m.IsOwner,
+            m.RemovedAt == null && m.SuspendedAt == null, m.MembershipGeneration)).ToList();
     }
 
     public async Task<IReadOnlyList<TenantMemberSummary>> ListForTenantAsync(
@@ -39,7 +40,8 @@ public sealed class TenantMembershipQuery : ITenantMembershipQuery
 
         var rows = await _members.ListAsync(tenantId, ct);
         return rows.Select(m => new TenantMemberSummary(
-            m.TenantId, m.UserId, m.IsOwner, m.RemovedAt == null, m.MembershipGeneration)).ToList();
+            m.TenantId, m.UserId, m.IsOwner,
+            m.RemovedAt == null && m.SuspendedAt == null, m.MembershipGeneration)).ToList();
     }
 
     public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)

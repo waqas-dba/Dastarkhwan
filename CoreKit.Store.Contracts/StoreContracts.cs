@@ -1344,6 +1344,20 @@ public interface IStoreBranchScopeReader
     Task<IReadOnlyList<Guid>> ListBranchIdsAsync(Guid tenantId, CancellationToken ct = default);
 }
 
+/// <summary>D-154 resolved per-branch employee limit for a tenant.
+/// IsConfigured=false (absent/mis-typed/reader down) always carries
+/// Limit=0 fail-closed; a configured zero is IsConfigured=true, Limit=0.
+/// Unlimited is explicit, never a sentinel.</summary>
+public sealed record StoreEmployeeLimitDto(bool IsConfigured, bool IsUnlimited, int Limit);
+
+/// <summary>D-154 narrow reader over StoreEntitlementGate so Integration
+/// (contracts-only to Store) can resolve the employee limit with the
+/// gate's cache/generation freshness. Trusted server callers only.</summary>
+public interface IStoreEmployeeLimitReader
+{
+    Task<StoreEmployeeLimitDto> GetEmployeeLimitAsync(Guid tenantId, CancellationToken ct = default);
+}
+
 /// <summary>Current usage for safer plan downgrades (B-10), trusted server
 /// callers with explicit tenant. ActiveBranches counts Active branches;
 /// channel flags mean at least one non-Closed branch has it configured;
@@ -1453,6 +1467,13 @@ public static class StoreFeatureKeys
     /// Fail closed like every key; existing plans need this feature added
     /// before domains can be created/verified/promoted or resolve.</summary>
     public const string CustomDomain = "store.custom_domain";
+
+    /// <summary>Numeric limit (D-154): maximum distinct employees assigned
+    /// to each branch. Consumed by branch assignment (Access core via the
+    /// Integration limit port, resolved through StoreEntitlementGate) —
+    /// same consumption rule as <see cref="MaxBranches"/>: absent/
+    /// unconfigured ⇒ limit 0, fail closed; unlimited is explicit.</summary>
+    public const string MaxEmployeesPerBranch = "store.max_employees_per_branch";
 }
 
 /// <summary>

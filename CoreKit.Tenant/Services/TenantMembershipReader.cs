@@ -55,7 +55,9 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
         // Authorization must be based on current membership and an active tenant. Platform
         // administrators are never implicit tenant members.
         var member = await _members.FindAsync(tenantId, userId, ct);
-        if (member is null)
+        // D-154: suspended (deactivated) members are non-members for
+        // authorization and tenant resolution.
+        if (member is null || member.SuspendedAt is not null)
             return null;
 
         var tenant = await _tenants.FindByIdAsync(tenantId, ct);
@@ -100,7 +102,21 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
         if (tenant is not { Status: TenantStatus.Active })
             return Array.Empty<(Guid, bool)>();
         var members = await _members.ListAsync(tenantId, ct);
-        return members.Select(m => (m.UserId, m.IsOwner)).ToList();
+        return members.Where(m => m.SuspendedAt is null)
+            .Select(m => (m.UserId, m.IsOwner)).ToList();
+    }
+
+    public async Task<IReadOnlyList<EmployeeMemberInfo>> ListEmployeeMembersAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        if (tenantId == Guid.Empty)
+            return Array.Empty<EmployeeMemberInfo>();
+        var tenant = await _tenants.FindByIdAsync(tenantId, ct);
+        if (tenant is not { Status: TenantStatus.Active })
+            return Array.Empty<EmployeeMemberInfo>();
+        var members = await _members.ListAsync(tenantId, ct);
+        return members.Select(m => new EmployeeMemberInfo(
+            m.UserId, m.IsOwner, m.MembershipGeneration, m.SuspendedAt)).ToList();
     }
 
     private static string MakeKey(Guid tenantId, Guid userId)

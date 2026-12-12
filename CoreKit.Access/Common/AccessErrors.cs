@@ -34,4 +34,18 @@ public static class AccessErrors
 
     public static AccessError Conflict(string message)
         => new(AccessErrorKind.Conflict, "conflict", message);
+
+    /// <summary>D-154: plan grants no branch employees (limit 0 or
+    /// unconfigured) — distinct from a configured limit that is full,
+    /// mirroring store.branches_not_entitled.</summary>
+    public static AccessError EmployeesNotEntitled(int used = 0)
+        => new(AccessErrorKind.Forbidden, "access.employees_not_entitled",
+            "Your plan does not include branch employees. Choose a plan under Plan & bills.",
+            new Dictionary<string, object?> { ["used"] = used, ["limit"] = 0 });
+
+    /// <summary>D-154: configured per-branch seat limit reached.</summary>
+    public static AccessError EmployeeLimitReached(int used, int limit)
+        => new(AccessErrorKind.Conflict, "access.employee_limit_reached",
+            "Your employee limit for this branch has been reached.",
+            new Dictionary<string, object?> { ["used"] = used, ["limit"] = limit });
 }

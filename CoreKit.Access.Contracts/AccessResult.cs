@@ -9,7 +9,8 @@ public enum AccessErrorKind
     Forbidden
 }
 
-public sealed record AccessError(AccessErrorKind Kind, string Code, string Message);
+public sealed record AccessError(AccessErrorKind Kind, string Code, string Message,
+    IReadOnlyDictionary<string, object?>? Extensions = null);
 
 /// <summary>The outcome of an Access call. Expected problems come back as a value, not as an exception.</summary>
 public class AccessResult

@@ -87,7 +87,7 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
 /// entitlement values beyond the resolved limit shape, and nothing sensitive,
 /// is ever logged.
 /// </summary>
-public sealed class StoreEntitlementGate
+public sealed class StoreEntitlementGate : IStoreEmployeeLimitReader
 {
     private readonly ISubscriptionEntitlementReader? _reader;
     private readonly IMemoryCache? _cache;
@@ -132,6 +132,20 @@ public sealed class StoreEntitlementGate
         if (fresh && !limit.IsUnlimited && limit.Limit == 0)
             LogFailClosedDenial(tenantId, StoreFeatureKeys.MaxBranches, NumericDenialReason(dto));
         return limit;
+    }
+
+    /// <summary>D-154: resolves store.max_employees_per_branch with the
+    /// same fail-closed mapping as the branch limit, keeping configured
+    /// distinct from unconfigured for the usage projection.</summary>
+    public async Task<StoreEmployeeLimitDto> GetEmployeeLimitAsync(Guid tenantId, CancellationToken ct = default)
+    {
+        var (dto, fresh) = await GetEntitlementAsync(tenantId, StoreFeatureKeys.MaxEmployeesPerBranch, ct);
+        var limit = MapNumericLimit(dto);
+        if (fresh && !limit.IsUnlimited && limit.Limit == 0)
+            LogFailClosedDenial(tenantId, StoreFeatureKeys.MaxEmployeesPerBranch, NumericDenialReason(dto));
+        var configured = dto is { Configured: true, Type: EntitlementType.Numeric }
+            && (dto.Unlimited || dto.NumericValue is not null);
+        return new StoreEmployeeLimitDto(configured, limit.IsUnlimited, limit.Limit);
     }
 
     /// <summary>

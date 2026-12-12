@@ -99,7 +99,7 @@ public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, st
 /// <summary>
 /// The single backend source of truth for entitlement keys consumed by
 /// application code (audited 2026-12-11: every GetEntitlementAsync /
-/// HasFeatureAsync call site resolves to one of these eight, through
+/// HasFeatureAsync call site resolves to one of these nine, through
 /// Store's StoreFeatureKeys constants — that class stays a literal mirror
 /// because Store.Contracts references no other project by architecture
 /// rule; a Store.Tests pin asserts the two never drift). Feature creation
@@ -118,6 +118,7 @@ public static class KnownEntitlementKeys
     public const string StoreDigitalMenu = "store.digital_menu";
     public const string StorefrontCustomization = "storefront.customization";
     public const string StoreCustomDomain = "store.custom_domain";
+    public const string StoreMaxEmployeesPerBranch = "store.max_employees_per_branch";
 
     public static IReadOnlyList<KnownEntitlementKeyDto> All { get; } = new[]
     {
@@ -137,6 +138,8 @@ public static class KnownEntitlementKeys
             "Allows customizing the public storefront's theme and colours.", "Storefront"),
         new KnownEntitlementKeyDto(StoreCustomDomain, EntitlementType.Boolean,
             "Allows serving the public storefront on the business's own verified domain.", "Store"),
+        new KnownEntitlementKeyDto(StoreMaxEmployeesPerBranch, EntitlementType.Numeric,
+            "Maximum number of employees who may be assigned to each branch.", "Store"),
     };
 
     private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =

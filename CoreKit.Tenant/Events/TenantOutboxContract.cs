@@ -12,6 +12,7 @@ public static class TenantOutboxEventTypes
     public const string MemberAdded = "tenant.member.added";
     public const string MemberReactivated = "tenant.member.reactivated";
     public const string MemberRemoved = "tenant.member.removed";
+    public const string MemberSuspended = "tenant.member.suspended";
     public const string MemberOwnershipChanged = "tenant.member.ownership_changed";
 
     // Lifecycle events.
@@ -35,7 +36,7 @@ public static class TenantLifecycleStatuses
 
 /// <summary>
 /// Schema version 1 payload of every membership event. <c>MembershipGeneration</c> is the generation
-/// AFTER the change. <c>IsActive</c> is false only for <c>tenant.member.removed</c>.
+/// AFTER the change. <c>IsActive</c> is false for removed and suspended (D-154) members.
 /// </summary>
 public sealed record TenantMembershipEventPayload(
     Guid TenantId,

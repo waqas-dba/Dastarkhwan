@@ -16,6 +16,7 @@ public sealed class IdentityDbContext : DbContext
     public DbSet<IdentityAuditLog> IdentityAuditLogs => Set<IdentityAuditLog>();
     public DbSet<AccountDeletionRequest> AccountDeletionRequests => Set<AccountDeletionRequest>();
     public DbSet<PlatformRevokedToken> PlatformRevokedTokens => Set<PlatformRevokedToken>();
+    public DbSet<AccountActivationToken> AccountActivationTokens => Set<AccountActivationToken>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

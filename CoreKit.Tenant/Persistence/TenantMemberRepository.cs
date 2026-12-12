@@ -70,13 +70,13 @@ public sealed class TenantMemberRepository : ITenantMemberRepository
     public async Task<IReadOnlyList<TenantMember>> ListForUserAsync(Guid userId, CancellationToken ct = default)
         => await _db.Members.IgnoreQueryFilters().AsNoTracking()
             .Include(m => m.Tenant)
-            .Where(m => m.UserId == userId && m.RemovedAt == null)
+            .Where(m => m.UserId == userId && m.RemovedAt == null && m.SuspendedAt == null)
             .OrderBy(m => m.JoinedAt).ThenBy(m => m.TenantId)
             .ToListAsync(ct);
 
     public async Task<IReadOnlyList<TenantMember>> ListForUserForUpdateAsync(Guid userId, CancellationToken ct = default)
         => await _db.Members.IgnoreQueryFilters()
-            .Where(m => m.UserId == userId && m.RemovedAt == null)
+            .Where(m => m.UserId == userId && m.RemovedAt == null && m.SuspendedAt == null)
             .OrderBy(m => m.JoinedAt).ThenBy(m => m.TenantId)
             .ToListAsync(ct);
 
@@ -89,20 +89,20 @@ public sealed class TenantMemberRepository : ITenantMemberRepository
 
     public Task<int> CountOwnersAsync(Guid tenantId, CancellationToken ct = default)
         => _db.Members.IgnoreQueryFilters()
-            .CountAsync(m => m.TenantId == tenantId && m.IsOwner && m.RemovedAt == null, ct);
+            .CountAsync(m => m.TenantId == tenantId && m.IsOwner && m.RemovedAt == null && m.SuspendedAt == null, ct);
 
     public Task<bool> IsSoleOwnerOfAnyActiveTenantAsync(Guid userId, CancellationToken ct = default)
         => _db.Members.IgnoreQueryFilters().AsNoTracking()
-            .Where(m => m.UserId == userId && m.IsOwner && m.RemovedAt == null && m.Tenant.Status != TenantStatus.Archived)
-            .AnyAsync(m => _db.Members.IgnoreQueryFilters().Count(o => o.TenantId == m.TenantId && o.IsOwner && o.RemovedAt == null) <= 1, ct);
+            .Where(m => m.UserId == userId && m.IsOwner && m.RemovedAt == null && m.SuspendedAt == null && m.Tenant.Status != TenantStatus.Archived)
+            .AnyAsync(m => _db.Members.IgnoreQueryFilters().Count(o => o.TenantId == m.TenantId && o.IsOwner && o.RemovedAt == null && o.SuspendedAt == null) <= 1, ct);
 
     public Task<bool> HasDefaultAsync(Guid userId, CancellationToken ct = default)
         => _db.Members.IgnoreQueryFilters()
-            .AnyAsync(m => m.UserId == userId && m.IsDefault && m.RemovedAt == null, ct);
+            .AnyAsync(m => m.UserId == userId && m.IsDefault && m.RemovedAt == null && m.SuspendedAt == null, ct);
 
     public Task<Guid?> FindPreferredTenantIdAsync(Guid userId, CancellationToken ct = default)
         => _db.Members.IgnoreQueryFilters().AsNoTracking()
-            .Where(m => m.UserId == userId && m.RemovedAt == null && m.Tenant.Status == TenantStatus.Active)
+            .Where(m => m.UserId == userId && m.RemovedAt == null && m.SuspendedAt == null && m.Tenant.Status == TenantStatus.Active)
             .OrderByDescending(m => m.IsDefault).ThenBy(m => m.JoinedAt).ThenBy(m => m.TenantId)
             .Select(m => (Guid?)m.TenantId)
             .FirstOrDefaultAsync(ct);

@@ -115,8 +115,19 @@ internal sealed class TestEnv : IDisposable
     public AccessRoleService CreateRoleService() => new(
         Guard, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Options.Create(Config), Time);
 
+    /// <summary>D-154 seat limit the assignment service resolves;
+    /// unlimited by default so pre-D-154 branch tests keep staffing.</summary>
+    public BranchEmployeeLimit EmployeeLimit { get; set; } = BranchEmployeeLimit.Unlimited;
+
+    private sealed class FakeEmployeeLimitPort(TestEnv env) : IBranchEmployeeLimitPort
+    {
+        public Task<BranchEmployeeLimit> ResolveAsync(Guid branchId, CancellationToken ct = default)
+            => Task.FromResult(env.EmployeeLimit);
+    }
+
     public AccessAssignmentService CreateAssignmentService() => new(
-        Guard, Access, Membership, Roles, Assignments, Audit, UnitOfWork, Cache, Options.Create(Config), Time);
+        Guard, Access, Membership, Roles, Assignments, Audit, UnitOfWork, Cache, Options.Create(Config), Time,
+        employeeLimits: new FakeEmployeeLimitPort(this));
 
     public AccessMaintenance CreateMaintenance() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time, ScopeProviders, Options.Create(Config));
 

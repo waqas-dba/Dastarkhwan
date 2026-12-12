@@ -55,7 +55,11 @@ public static class BranchAccessEndpointExtensions
             AccessErrorKind.Unauthorized => StatusCodes.Status401Unauthorized,
             AccessErrorKind.Forbidden => StatusCodes.Status403Forbidden,
             _ => StatusCodes.Status400BadRequest
-        });
+        }, error.Extensions);
+
+    public sealed record EmployeeUsageDto(
+        Guid BranchId, int Used, int? Limit, bool IsUnlimited,
+        bool IsConfigured, int? Remaining, bool IsOverLimit);
 
     public static IEndpointRouteBuilder MapBranchAccess(this IEndpointRouteBuilder app)
     {
@@ -120,6 +124,7 @@ public static class BranchAccessEndpointExtensions
             ICurrentTenant tenant, IAccessCurrentUser actor, IBranchAccessGuard guard,
             IAccessService access, IAccessAssignmentService assignments,
             IAccessMaintenance maintenance, IBranchScopeValidator validator,
+            ITenantMembershipReader members,
             CancellationToken ct) =>
         {
             if (!tenant.IsResolved || tenant.Id is not { } tenantId || actor.UserId is not { } actorId)
@@ -131,13 +136,73 @@ public static class BranchAccessEndpointExtensions
                     branchId, "access.assignments.manage", fresh: true, ct))
                 return Denied();
             await maintenance.ProvisionScopeAsync(AccessScope.ForBranch(branchId), ct);
+            // Review M2 peer/level guards (the create-endpoint rules
+            // must not be bypassable here): judged by permission
+            // content, not role name.
+            var actorIsOwner = (await members.FindFreshAsync(tenantId, actorId, ct))
+                ?.IsOwner == true;
+            var target = (await members.ListEmployeeMembersAsync(tenantId, ct))
+                .FirstOrDefault(m => m.UserId == userId);
+            if (target is { IsOwner: true } && !actorIsOwner && actorId != userId)
+                return Denied();
+            var tenantActor = await guard.HasTenantPermissionAsync(
+                "access.assignments.manage", fresh: true, ct);
+            if (!tenantActor)
+            {
+                // Branch-level actor: the grant must be held in this
+                // branch's own scope, and they may neither grant nor
+                // strip an assignment-managing role (Branch Manager
+                // or any clone) — net change only, so keeping an
+                // existing role in the set is not a grant.
+                var ownBranch = await access.GetFreshAccessAsync(
+                    actorId, AccessScope.ForBranch(branchId), ct);
+                if (!ownBranch.Has("access.assignments.manage"))
+                    return Denied();
+                var branchRoles = await access.ListRolesAsync(
+                    AccessScope.ForBranch(branchId), ct);
+                var managingIds = branchRoles
+                    .Where(r => r.Permissions.Contains("access.assignments.manage")
+                        || string.Equals(r.Name, "Branch Manager",
+                            StringComparison.OrdinalIgnoreCase))
+                    .Select(r => r.Id).ToHashSet();
+                var current = await assignments.GetRolesInScopeAsync(
+                    AccessScope.ForBranch(branchId), userId, ct);
+                var currentIds = current.IsSuccess
+                    ? current.Value.Select(r => r.Id).ToHashSet()
+                    : new HashSet<Guid>();
+                var wantedIds = (request?.RoleIds ?? new List<Guid>()).ToHashSet();
+                if (wantedIds.Except(currentIds).Any(managingIds.Contains)
+                    || currentIds.Except(wantedIds).Any(managingIds.Contains))
+                    return Denied();
+            }
+            // A non-owner never touches a tenant-level peer's branch
+            // roles (Business Manager peer rule, review M3).
+            if (!actorIsOwner && actorId != userId)
+            {
+                var tenantRows = await access.ListScopeAssignmentsAsync(
+                    AccessScope.ForTenant(tenantId), ct);
+                var heldTenantIds = tenantRows.Where(r => r.UserId == userId)
+                    .Select(r => r.RoleId).ToHashSet();
+                if (heldTenantIds.Count > 0)
+                {
+                    var tenantRoles = await access.ListRolesAsync(
+                        AccessScope.ForTenant(tenantId), ct);
+                    var tenantPerms = tenantRoles
+                        .Where(r => heldTenantIds.Contains(r.Id))
+                        .SelectMany(r => r.Permissions).ToHashSet(StringComparer.Ordinal);
+                    if (tenantPerms.Contains("tenants.members.manage")
+                        && tenantPerms.Contains("access.assignments.manage"))
+                        return Denied();
+                }
+            }
             // Subset rule against the actor's fresh tenant ∪ branch set.
             var tenantAccess = await access.GetFreshAccessAsync(actorId, AccessScope.ForTenant(tenantId), ct);
             var branchAccess = await access.GetFreshAccessAsync(actorId, AccessScope.ForBranch(branchId), ct);
             var effective = tenantAccess.Permissions
                 .Concat(branchAccess.Permissions).ToHashSet(StringComparer.Ordinal);
             var result = await assignments.SetRolesInScopeAsync(
-                AccessScope.ForBranch(branchId), actorId, effective, userId, request, ct);
+                AccessScope.ForBranch(branchId), actorId, effective, userId,
+                request ?? new SetAccessUserRolesRequest(), ct);
             return result.IsSuccess ? Results.Ok(result.Value) : FromAccessError(result.Error!);
         }).RequireRateLimiting(AccessEndpointExtensions.AccessWritePolicy);
 
@@ -175,6 +240,40 @@ public static class BranchAccessEndpointExtensions
                     showContacts ? contact?.PhoneNumber : null));
             }
             return Results.Ok(staff);
+        });
+
+        // D-154 per-branch employee seat usage, gated like the staff
+        // list (assignments.read tenant-or-that-branch). Used = distinct
+        // effective holders (current member, current generation);
+        // pending employees count, suspended/removed do not.
+        group.MapGet("/branches/{branchId:guid}/employee-usage", async (
+            Guid branchId, ICurrentTenant tenant, IBranchAccessGuard guard,
+            IAccessService access, ITenantMembershipReader members,
+            IBranchScopeValidator validator, IBranchEmployeeLimitPort limits,
+            CancellationToken ct) =>
+        {
+            if (!tenant.IsResolved || tenant.Id is not { } tenantId)
+                return ScopeRequired();
+            if (await validator.ValidateAsync(tenantId, branchId, ct) is null)
+                return BranchNotFound();
+            if (!await guard.HasPermissionForBranchAsync(branchId, "access.assignments.read", fresh: false, ct))
+                return Denied();
+            var rows = await access.ListScopeAssignmentsAsync(AccessScope.ForBranch(branchId), ct);
+            var used = 0;
+            foreach (var userRows in rows.GroupBy(r => r.UserId))
+            {
+                var member = await members.FindFreshAsync(tenantId, userRows.Key, ct);
+                if (member is not null
+                    && userRows.Any(r => r.MembershipGeneration == member.MembershipGeneration))
+                    used++;
+            }
+            var limit = await limits.ResolveAsync(branchId, ct);
+            return Results.Ok(new EmployeeUsageDto(
+                branchId, used,
+                limit.IsUnlimited ? null : limit.Limit,
+                limit.IsUnlimited, limit.IsConfigured,
+                limit.IsUnlimited ? null : Math.Max(0, limit.Limit - used),
+                !limit.IsUnlimited && used > limit.Limit));
         });
 
         // D-153 R-02: Branch Manager staffing of EXISTING tenant members.

@@ -186,6 +186,13 @@ public static class IdentityEndpointExtensions
                 (await s.ResetAsync(r, ct)).ToHttpResult())
             .AllowAnonymous();
 
+        // D-154 employee activation: anonymous + auth rate limit, sets
+        // the password and confirms the email; no session is issued —
+        // the employee then signs in normally.
+        limited.MapPost("/activate-employee", async (ActivateEmployeeRequest r, IEmployeeAccountProvisioner s, CancellationToken ct) =>
+                (await s.ActivateAsync(r?.Token ?? string.Empty, r?.NewPassword ?? string.Empty, ct)).ToHttpResult())
+            .AllowAnonymous();
+
         // Self-service account deletion (B-21(b), D-128): filing the request
         // deactivates the account immediately (the deactivation leg); the
         // deletion itself is executed later from the platform surface.

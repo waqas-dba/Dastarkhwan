@@ -124,6 +124,9 @@ namespace CoreKit.Tenant.Migrations
                     b.Property<DateTime?>("RemovedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("SuspendedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.HasKey("TenantId", "UserId");
 
                     b.HasIndex("UserId");

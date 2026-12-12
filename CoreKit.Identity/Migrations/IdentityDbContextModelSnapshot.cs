@@ -23,6 +23,50 @@ namespace CoreKit.Identity.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("CoreKit.Identity.Entities.AccountActivationToken", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTime?>("UsedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_AccountActivationTokens_TokenHash");
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("Identity_AccountActivationTokens", "identity");
+                });
+
             modelBuilder.Entity("CoreKit.Identity.Entities.AccountDeletionRequest", b =>
                 {
                     b.Property<Guid>("Id")
@@ -372,6 +416,17 @@ namespace CoreKit.Identity.Migrations
                         .HasFilter("\"NormalizedMobile\" IS NOT NULL");
 
                     b.ToTable("Identity_Users", "identity");
+                });
+
+            modelBuilder.Entity("CoreKit.Identity.Entities.AccountActivationToken", b =>
+                {
+                    b.HasOne("CoreKit.Identity.Entities.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
                 });
 
             modelBuilder.Entity("CoreKit.Identity.Entities.EmailVerificationToken", b =>

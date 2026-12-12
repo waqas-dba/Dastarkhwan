@@ -13,6 +13,8 @@ public static class TenantAuditActions
     public const string SettingRemoved = "tenant.setting_removed";
     public const string MemberAdded = "tenant.member_added";
     public const string MemberRemoved = "tenant.member_removed";
+    public const string MemberSuspended = "tenant.member_suspended";
+    public const string MemberReactivated = "tenant.member_reactivated";
     public const string OwnerChanged = "tenant.owner_changed";
     public const string DefaultChanged = "tenant.default_changed";
 }

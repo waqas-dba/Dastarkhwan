@@ -112,6 +112,10 @@ public sealed class TenantMemberDto
     public bool IsDefault { get; set; }
 
     public DateTime JoinedAt { get; set; }
+
+    /// <summary>D-154: non-null while the employee is deactivated in
+    /// this tenant.</summary>
+    public DateTime? SuspendedAt { get; set; }
 }
 
 public sealed class TenantMembershipDto

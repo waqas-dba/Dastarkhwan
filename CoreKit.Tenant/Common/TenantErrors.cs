@@ -45,6 +45,12 @@ public static class TenantErrors
         TenantErrorKind.Validation, "tenant.user_not_eligible",
         "The user does not exist, is not active, or has not confirmed their email.");
 
+    /// <summary>D-154: employee is deactivated in this tenant; reactivate
+    /// instead of re-creating.</summary>
+    public static readonly TenantError EmployeeSuspended = new(
+        TenantErrorKind.Conflict, "employee.suspended",
+        "This employee is deactivated. Reactivate them instead of adding them again.");
+
     public static TenantError Validation(string message)
         => new(TenantErrorKind.Validation, "validation.failed", message);
 

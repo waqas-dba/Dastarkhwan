@@ -80,7 +80,10 @@ public sealed class RoleTemplateCompositionTests
             ("edit / publish / import the menu (owner directive 2026-12-10)", "catalog.manage"),
             // B7: the kitchen is part of running the shop.
             ("see the kitchen queue", "kitchen.view"),
-            ("move kitchen items", "kitchen.update"));
+            ("move kitchen items", "kitchen.update"),
+            // D-154: Business/Store Manager manages employees.
+            ("manage employees", "tenants.members.manage"),
+            ("assign employee roles", "access.assignments.manage"));
 
         // store.manage deliberately NOT granted (owner decision pending):
         // it carries store close/slug/domains/theme, not just settings.

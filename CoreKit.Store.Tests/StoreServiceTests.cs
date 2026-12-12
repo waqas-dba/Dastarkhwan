@@ -473,12 +473,17 @@ public sealed class StoreServiceTests : IDisposable
         Assert.False(french.IsSuccess);
         Assert.Equal("store.validation", french.Failure!.Code);
 
-        // Case-insensitive input is stored in its canonical supported form.
+        // D-151: Urdu locale removed entirely — ur-PK is refused.
         var urdu = await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Karachi Kitchen", null, null, null, null, null, null, "pkr", "UR-pk", true));
-        Assert.True(urdu.IsSuccess);
-        Assert.Equal("PKR", urdu.Value!.DefaultCurrency);
-        Assert.Equal("ur-PK", urdu.Value!.DefaultLocale);
+        Assert.False(urdu.IsSuccess);
+        Assert.Equal("store.validation", urdu.Failure!.Code);
+        // Case-insensitive input is stored in its canonical supported form.
+        var english = await service.UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Karachi Kitchen", null, null, null, null, null, null, "pkr", "EN-pk", true));
+        Assert.True(english.IsSuccess);
+        Assert.Equal("PKR", english.Value!.DefaultCurrency);
+        Assert.Equal("en-PK", english.Value!.DefaultLocale);
     }
 
     [Fact]
@@ -494,7 +499,7 @@ public sealed class StoreServiceTests : IDisposable
         _time.Now = _time.Now.AddHours(2); // later than both creations, so ordering is deterministic
         Assert.True((await service.UpdateProfileAsync(Profile("Store A"))).IsSuccess);
 
-        var page = await service.ListAuditAsync(1, 10);
+        var page = (await service.ListAuditAsync(1, 10)).Value!;
 
         Assert.Equal(2, page.TotalCount);
         Assert.Equal("store.profile_updated", page.Items[0].Operation);

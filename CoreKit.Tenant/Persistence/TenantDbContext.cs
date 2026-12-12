@@ -1,4 +1,4 @@
-﻿using System.Reflection.Emit;
+using System.Reflection.Emit;
 using CoreKit.Tenant.Entities;
 
 namespace CoreKit.Tenant.Persistence;
@@ -47,7 +47,9 @@ public sealed class TenantDbContext : DbContext
             b.Property(x => x.Id).ValueGeneratedNever();
             b.Property(x => x.Name).IsRequired().HasMaxLength(200);
             b.Property(x => x.NormalizedName).HasMaxLength(200);
-            b.HasIndex(x => x.NormalizedName).IsUnique();
+            // Audit B-01: business name is a display name, not an identifier
+            // (the store slug is). Non-unique index for search only.
+            b.HasIndex(x => x.NormalizedName);
             b.Property(x => x.Status).HasConversion<string>().HasMaxLength(20).IsRequired();
             b.Property(x => x.StatusReason).HasMaxLength(500);
             b.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();

@@ -17,7 +17,8 @@ namespace CoreKit.Orders.Tests;
 internal sealed record OrdersScenario(
     Guid TenantId, Guid StoreId, Guid BranchId, string BranchCode,
     Guid BurgerItemId, Guid FriesItemId, Guid LargeVariantId, Guid CheeseId, Guid ColaId,
-    OrderService Service, FakeDeliveryService Delivery);
+    OrderService Service, FakeDeliveryService Delivery,
+    OrdersDbContext Db = null!, Guid Actor = default);
 
 internal static class OrdersSeed
 {
@@ -95,16 +96,16 @@ internal static class OrdersSeed
         var cheeseId = Guid.NewGuid();
         var colaId = Guid.NewGuid();
         menuReader.AddItem(burgerItemId, "Chicken Burger",
-            variants: new[] { new CatalogPublishedVariantReadDto(largeVariantId, "Large", null) },
+            variants: new[] { new CatalogPublishedVariantReadDto(largeVariantId, "Large") },
             modifiers: new[]
             {
-                new CatalogPublishedModifierReadDto(cheeseId, "Extra Cheese", null, 80m),
-                new CatalogPublishedModifierReadDto(colaId, "Cola", null, 60m)
+                new CatalogPublishedModifierReadDto(cheeseId, "Extra Cheese", 80m),
+                new CatalogPublishedModifierReadDto(colaId, "Cola", 60m)
             });
         menuReader.AddItem(friesItemId, "Fries");
 
         return new OrdersScenario(tenantId, store.StoreId, branch.BranchId, BranchCode,
-            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery);
+            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery, db, actor);
     }
 
     /// <summary>A valid staff-plane order: two burgers on the Takeaway type
@@ -126,6 +127,8 @@ internal static class OrdersSeed
     /// <summary>A valid public-plane order against the scenario's slug/branch.</summary>
     public static PublicOrderRequest PublicRequest(OrdersScenario s, string idempotencyKey,
         decimal? expectedTotal = null, int quantity = 2)
+        // D-09: ExpectedTotal is required on public placement; default to
+        // the fake validator total (500/unit) unless a test states its own.
         => new(
             Lines: new[]
             {
@@ -135,7 +138,7 @@ internal static class OrdersSeed
             CustomerPhone: "03007654321",
             OrderType: OrderType.Takeaway,
             IdempotencyKey: idempotencyKey,
-            ExpectedTotal: expectedTotal);
+            ExpectedTotal: expectedTotal ?? 500m * quantity);
 
     // -- Lifecycle drivers: each drives the real transition surface so the
     // state a test starts from was reached through the rules it tests. -------
@@ -145,6 +148,18 @@ internal static class OrdersSeed
         var result = await s.Service.CreateStaffOrderAsync(StaffRequest(s, key));
         Assert.True(result.IsSuccess, result.Failure?.Code);
         return result.Value!;
+    }
+
+    /// <summary>D-149: collect COD for a delivery order through the trusted
+    /// facts reader (the Payments collect path's ledger leg), then re-read.</summary>
+    public static async Task<OrderDetailDto> CollectCodAsync(OrdersScenario s, OrderDetailDto order)
+    {
+        var reader = new OrderPaymentFactsReader(s.Db);
+        var outstanding = order.Total - (order.AmountPaid - order.AmountRefunded);
+        var result = await reader.RecordCodCollectionAsync(
+            s.TenantId, order.Id, s.Actor, outstanding, $"cod:{order.Id:N}", null);
+        Assert.True(result.IsSuccess, result.Code);
+        return (await s.Service.GetOrderAsync(order.Id)).Value!;
     }
 
     public static async Task<OrderDetailDto> TransitionAsync(OrdersScenario s, OrderDetailDto order,

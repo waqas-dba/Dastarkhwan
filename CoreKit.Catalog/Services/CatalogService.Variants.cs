@@ -82,8 +82,7 @@ public sealed partial class CatalogService
 
         var row = new CatalogProductVariant
         {
-            Id = Guid.NewGuid(), ProductId = productId, Name = name,
-            NameUrdu = CleanText(request.NameUrdu), Price = request.Price,
+            Id = Guid.NewGuid(), ProductId = productId, Name = name, Price = request.Price,
             DisplayOrder = request.DisplayOrder, IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
@@ -129,14 +128,13 @@ public sealed partial class CatalogService
                 .Where(x => x.ProductId == productId && x.Id != row.Id).Select(x => x.Name), name, ct))
             return DuplicateVariantName();
         // BE-15: identical replace — no menu bump, no audit.
-        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+        if (row.Name == name
             && row.Price == request.Price && row.DisplayOrder == request.DisplayOrder)
             return CatalogResult<CatalogProductVariantDto>.Success(ToVariantDto(row));
 
         var priceChanged = row.Price != request.Price;
         var oldVariantPrice = row.Price;
         row.Name = name;
-        row.NameUrdu = CleanText(request.NameUrdu);
         row.Price = request.Price;
         row.DisplayOrder = request.DisplayOrder;
         Touch(row);
@@ -214,8 +212,7 @@ public sealed partial class CatalogService
 
         var row = new CatalogModifierGroup
         {
-            Id = Guid.NewGuid(), ProductId = productId, Name = name,
-            NameUrdu = CleanText(request.NameUrdu), IsRequired = request.IsRequired,
+            Id = Guid.NewGuid(), ProductId = productId, Name = name, IsRequired = request.IsRequired,
             MinSelections = request.MinSelections, MaxSelections = request.MaxSelections,
             DisplayOrder = request.DisplayOrder, IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -261,7 +258,7 @@ public sealed partial class CatalogService
         if (await NameTakenAsync(_db.ModifierGroups
                 .Where(x => x.ProductId == productId && x.Id != row.Id).Select(x => x.Name), name, ct))
             return DuplicateGroupName();
-        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+        if (row.Name == name
             && row.IsRequired == request.IsRequired
             && row.MinSelections == request.MinSelections
             && row.MaxSelections == request.MaxSelections
@@ -269,7 +266,6 @@ public sealed partial class CatalogService
             return CatalogResult<CatalogModifierGroupDto>.Success(await ReloadGroupDtoAsync(row.Id, ct));
 
         row.Name = name;
-        row.NameUrdu = CleanText(request.NameUrdu);
         row.IsRequired = request.IsRequired;
         row.MinSelections = request.MinSelections;
         row.MaxSelections = request.MaxSelections;
@@ -350,8 +346,7 @@ public sealed partial class CatalogService
 
         var row = new CatalogModifier
         {
-            Id = Guid.NewGuid(), GroupId = groupId, Name = name,
-            NameUrdu = CleanText(request.NameUrdu), PriceDelta = request.PriceDelta,
+            Id = Guid.NewGuid(), GroupId = groupId, Name = name, PriceDelta = request.PriceDelta,
             DisplayOrder = request.DisplayOrder, IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
@@ -399,14 +394,13 @@ public sealed partial class CatalogService
         if (await NameTakenAsync(_db.Modifiers
                 .Where(x => x.GroupId == groupId && x.Id != row.Id).Select(x => x.Name), name, ct))
             return DuplicateModifierName();
-        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+        if (row.Name == name
             && row.PriceDelta == request.PriceDelta && row.DisplayOrder == request.DisplayOrder)
             return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
 
         var priceChanged = row.PriceDelta != request.PriceDelta;
         var oldDelta = row.PriceDelta;
         row.Name = name;
-        row.NameUrdu = CleanText(request.NameUrdu);
         row.PriceDelta = request.PriceDelta;
         row.DisplayOrder = request.DisplayOrder;
         Touch(row);
@@ -482,13 +476,11 @@ public sealed partial class CatalogService
 
     // Internal since FluentValidation Stage 4: the variant/modifier request
     // validators delegate to this lifted helper verbatim.
-    internal static string? ValidateNamedPrice(string? name, string? nameUrdu, decimal price)
+    internal static string? ValidateNamedPrice(string? name, decimal price)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 120)
             return "A name of at most 120 characters is required.";
-        if (CleanText(nameUrdu) is { Length: > 160 })
-            return "The Urdu name must be at most 160 characters.";
         if (ValidateMoney(price, "price") is { } moneyError) return moneyError;
         return null;
     }
@@ -496,13 +488,11 @@ public sealed partial class CatalogService
     // Internal since FluentValidation Stage 4: the modifier-group request
     // validators delegate to this lifted helper verbatim.
     internal static string? ValidateGroup(
-        string? name, string? nameUrdu, bool isRequired, int min, int max)
+        string? name, bool isRequired, int min, int max)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 120)
             return "A group name of at most 120 characters is required.";
-        if (CleanText(nameUrdu) is { Length: > 160 })
-            return "The Urdu name must be at most 160 characters.";
         // The modifier selection rules (spec §7.6): bounds must be sane, and a
         // required group must force at least one selection. The database check
         // constraint CK_CAT_ModifierGroups_SelectionRules backstops this.
@@ -568,15 +558,15 @@ public sealed partial class CatalogService
     }
 
     private static CatalogProductVariantDto ToVariantDto(CatalogProductVariant row) => new(
-        row.Id, row.ProductId, row.Name, row.NameUrdu, row.Price, row.DisplayOrder,
+        row.Id, row.ProductId, row.Name, row.Price, row.DisplayOrder,
         row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
     private static CatalogModifierDto ToModifierDto(CatalogModifier row) => new(
-        row.Id, row.GroupId, row.Name, row.NameUrdu, row.PriceDelta, row.DisplayOrder,
+        row.Id, row.GroupId, row.Name, row.PriceDelta, row.DisplayOrder,
         row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
     private static CatalogModifierGroupDto ToGroupDto(CatalogModifierGroup row) => new(
-        row.Id, row.ProductId, row.Name, row.NameUrdu, row.IsRequired,
+        row.Id, row.ProductId, row.Name, row.IsRequired,
         row.MinSelections, row.MaxSelections, row.DisplayOrder, row.IsActive,
         row.Modifiers.OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id)
             .Select(ToModifierDto).ToArray(),

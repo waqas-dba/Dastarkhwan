@@ -52,9 +52,15 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // D-131 (A-01): ORD_Customers (tenant-direct) + ORD_CustomerAddresses
             // (child-via-parent) take orders 10 → 12.
             Assert.Equal(12, bySchema["orders"]);
-            // D-148: the Delivery module's four tenant-direct tables
-            // (settings, jobs, history, audit).
-            Assert.Equal(4, bySchema["delivery"]);
+            // D-148: Delivery tables; R2 added assignment history and R3
+            // (M-5) split both history tables into SELECT/INSERT/UPDATE/
+            // DELETE policies: settings 1 + jobs 1 + history 4 +
+            // assignment history 4 + audit 1 = 11.
+            Assert.Equal(11, bySchema["delivery"]);
+            // R2 Payments: COD 1 + history split 4 + audit split 3 = 8.
+            // Identity: revoked-token system-only policy (R2/R3 H-2).
+            Assert.Equal(8, bySchema["payments"]);
+            Assert.Equal(1, bySchema["identity"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -62,12 +68,11 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             SELECT count(*) FROM pg_class cl
             JOIN pg_namespace n ON n.oid = cl.relnamespace
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
-              AND n.nspname IN ('tenant','access','subscription','delivery','store','catalog','orders')
+              AND n.nspname IN ('identity','tenant','access','subscription','delivery','store','catalog','orders','payments')
             """, owner);
-        // 52 + the completion program's two tenant-direct Store tables
-        // (STO_StorefrontConfigs, STO_StoreDomains) = 54; + D-148's four
-        // Delivery tables = 58.
-        Assert.Equal(58L, (long)(await forced.ExecuteScalarAsync())!);
+        // 58 + R2 assignment history + R2 Payments three tables +
+        // identity revoked tokens = 63 (all nine schemas).
+        Assert.Equal(63L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]
@@ -128,9 +133,14 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         Assert.True(await Has("orders.\"__OrdersMigrationsHistory\"", "SELECT"));
         Assert.False(await Has("orders.\"__OrdersMigrationsHistory\"", "UPDATE"));
 
-        // Reference data with no hard-delete workflow lost DELETE.
+        // Reference data with no hard-delete workflow lost DELETE (F-05);
+        // features/instructions keep it for the platform safe-delete paths.
         Assert.False(await Has("subscription.\"SUB_Plans\"", "DELETE"));
-        Assert.False(await Has("subscription.\"SUB_Features\"", "DELETE"));
+        Assert.False(await Has("subscription.\"SUB_PlanVersions\"", "DELETE"));
+        Assert.True(await Has("subscription.\"SUB_Features\"", "DELETE"));
+        Assert.True(await Has("subscription.\"SUB_PaymentInstructions\"", "DELETE"));
+        Assert.False(await Has("orders.\"ORD_DataErasureLogs\"", "UPDATE"));
+        Assert.False(await Has("orders.\"ORD_DataErasureLogs\"", "DELETE"));
     }
 
     [Fact]

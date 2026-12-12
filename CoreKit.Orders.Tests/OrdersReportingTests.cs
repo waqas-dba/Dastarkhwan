@@ -202,7 +202,21 @@ public sealed class OrdersReportingTests : IDisposable
         await PayAsync(s, cash, OrderPaymentMethod.Cash, "pm-cash-pay");
         var bank = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "pm-bank", quantity: 1));
         Assert.True(bank.IsSuccess, bank.Failure?.Code);
-        await PayAsync(s, bank.Value!, OrderPaymentMethod.BankTransferManual, "pm-bank-pay");
+        // D-149: bank-transfer recording is refused for new payments; a
+        // historical row (seeded directly, as pre-D-149 data would exist)
+        // must still group in reporting.
+        var refused = await s.Service.RecordPaymentAsync(bank.Value!.Id,
+            new RecordOrderPaymentRequest(bank.Value.Total, OrderPaymentMethod.BankTransferManual, "pm-bank-pay"));
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("orders.payment_method_not_eligible", refused.Failure!.Code);
+        _db.OrderPayments.Add(new OrderPayment
+        {
+            Id = Guid.NewGuid(), OrderId = bank.Value.Id,
+            Method = OrderPaymentMethod.BankTransferManual, Amount = bank.Value.Total,
+            Status = PaymentStatus.Paid, RecordedByUserId = _actor,
+            IdempotencyKey = "pm-bank-historical", CreatedAtUtc = _time.Now.UtcDateTime
+        });
+        await _db.SaveChangesAsync();
         var refunded = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "pm-ref", quantity: 1));
         Assert.True(refunded.IsSuccess, refunded.Failure?.Code);
         await PayAsync(s, refunded.Value!, OrderPaymentMethod.Cash, "pm-ref-pay");

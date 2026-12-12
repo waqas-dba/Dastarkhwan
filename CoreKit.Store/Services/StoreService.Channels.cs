@@ -97,6 +97,14 @@ public sealed partial class StoreService
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<StoreBranchDto>("store.invalid_transition",
                 "A Closed branch's channels can no longer be changed.", 409);
+        if (row.Status == StoreBranchStatus.Active
+            && !request.DineInEnabled && !request.TakeawayEnabled && !request.WhatsAppOrderingEnabled)
+        {
+            var deliveryEnabled = _delivery is not null
+                && (await _delivery.GetSettingsForBranchSystemAsync(tenantId, branchId, ct))?.Enabled == true;
+            if (!deliveryEnabled)
+                return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep at least one way for customers to order. Suspend the branch first if you need to turn every channel off.", 409);
+        }
 
         // No transitions: a pure re-statement of the current configuration —
         // success with no save and no audit row (the SetMain/hours precedent).

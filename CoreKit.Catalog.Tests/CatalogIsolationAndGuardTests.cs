@@ -168,14 +168,14 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         Assert.False(menuRead.IsSuccess);
         Assert.Equal("catalog.not_found", menuRead.Failure!.Code);
         var write = await intruder.UpdateProductAsync(product.Id,
-            new UpdateCatalogProductRequest("Hijacked", null, null, null, null, 1m, "PKR"));
+            new UpdateCatalogProductRequest("Hijacked", null, null, 1m, "PKR"));
         Assert.False(write.IsSuccess);
         Assert.Equal("catalog.not_found", write.Failure!.Code);
 
         // The intruder's own lists stay empty of the owner's data.
-        var list = await intruder.ListProductsAsync(1, 20, null);
+        var list = (await intruder.ListProductsAsync(1, 20, null)).Value!;
         Assert.Equal(0, list.TotalCount);
-        var audit = await intruder.ListAuditAsync(1, 20);
+        var audit = (await intruder.ListAuditAsync(1, 20)).Value!;
         Assert.Equal(0, audit.TotalCount);
     }
 

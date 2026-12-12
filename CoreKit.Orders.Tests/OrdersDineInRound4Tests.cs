@@ -255,7 +255,7 @@ public sealed class OrdersDineInRound4Tests : IDisposable
         var placed = await s.Service.PlacePublicDineInOrderAsync(new PublicDineInOrderRequest(
             Token,
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
-            CustomerName: "Guest", CustomerPhone: "03007654321", IdempotencyKey: "exp-qr-1"));
+            CustomerName: "Guest", CustomerPhone: "03007654321", IdempotencyKey: "exp-qr-1", ExpectedTotal: 500m));
         Assert.False(placed.IsSuccess);
         Assert.Equal("orders.not_found", placed.Failure!.Code);
         Assert.Empty(await _db.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync());

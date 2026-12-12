@@ -77,6 +77,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IUserContactReader? _contacts;
     private readonly IBranchTableResolver? _tableNames;
     private readonly IDeliveryService? _delivery;
+    private readonly IOrderCodLifecyclePort? _cod;
     private readonly ILogger<OrderService>? _logger;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
@@ -138,6 +139,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // creation, fulfilment composition). Optional trailing port;
         // absent, delivery placement/completion fail closed.
         IDeliveryService? delivery = null,
+        // D-149: Payments COD lifecycle (ensure/cancel/collected fact).
+        // Optional trailing port; absent, COD ensure is skipped and the
+        // completion guard falls back to the order's own payment state.
+        IOrderCodLifecyclePort? cod = null,
         ILogger<OrderService>? logger = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
@@ -175,6 +180,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _contacts = contacts;
         _tableNames = tableNames;
         _delivery = delivery;
+        _cod = cod;
         _logger = logger;
     }
 
@@ -193,6 +199,38 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             _logger?.LogWarning(ex,
                 "Delivery job creation failed for order {OrderId} of tenant {TenantId}; " +
                 "placement stands, the job heals on replay/assign/transition.",
+                orderId, tenantId);
+        }
+    }
+
+    /// <summary>D-149: COD-row creation is post-commit enrichment of a
+    /// delivery placement that has already succeeded — its failure must
+    /// never fail the placement. The row heals on the idempotent replay
+    /// and on Payments ensure/collect (synthetic Pending meanwhile).</summary>
+    private async Task EnsureCodNonFatalAsync(
+        Guid tenantId, Guid orderId, Guid branchId, decimal total, string currency, CancellationToken ct)
+    {
+        if (_cod is null) return;
+        try { await _cod.EnsureCodAsync(tenantId, orderId, branchId, total, currency, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex,
+                "COD record creation failed for order {OrderId} of tenant {TenantId}; " +
+                "placement stands, the record heals on replay/ensure/collect.",
+                orderId, tenantId);
+        }
+    }
+
+    private async Task OnOrderCancelledNonFatalAsync(Guid tenantId, Guid orderId, CancellationToken ct)
+    {
+        if (_delivery is not null)
+            await _delivery.OnOrderCancelledAsync(tenantId, orderId, ct);
+        if (_cod is null) return;
+        try { await _cod.OnOrderCancelledAsync(tenantId, orderId, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex,
+                "COD cancellation failed for order {OrderId} of tenant {TenantId}.",
                 orderId, tenantId);
         }
     }
@@ -589,7 +627,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         {
             if (existing.IdempotencyFingerprint == fingerprint
                 && existing.OrderType == OrderType.Delivery)
+            {
                 await EnsureDeliveryJobNonFatalAsync(input.TenantId, existing.Id, existing.BranchId, ct);
+                await EnsureCodNonFatalAsync(input.TenantId, existing.Id, existing.BranchId,
+                    existing.Total, existing.Currency, ct);
+            }
             return existing.IdempotencyFingerprint == fingerprint
                 ? OrdersResult<Guid?>.Success(existing.Id)
                 : Fail<Guid?>("orders.idempotency_conflict",
@@ -645,16 +687,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // intent is never refused — it is the pre-B-07 behaviour.
         if (input.PaymentIntent is { } intent)
         {
+            // D-149: COD only on delivery orders, counter cash only
+            // otherwise, manual transfer never for a new placement. The
+            // branch toggles still apply on top of the type rule.
             var accepted = intent switch
             {
-                OrderPaymentIntent.CashAtCounter => settings.CashAtCounterEnabled,
-                OrderPaymentIntent.CashOnDelivery => settings.CashOnDeliveryEnabled,
-                OrderPaymentIntent.ManualTransfer => settings.ManualTransferEnabled,
+                OrderPaymentIntent.CashAtCounter => input.OrderType != OrderType.Delivery
+                    && settings.CashAtCounterEnabled,
+                OrderPaymentIntent.CashOnDelivery => input.OrderType == OrderType.Delivery
+                    && settings.CashOnDeliveryEnabled,
                 _ => false
             };
             if (!accepted)
                 return Fail<Guid?>("orders.payment_method_not_eligible",
-                    "This branch does not accept the stated payment method.", 409);
+                    intent == OrderPaymentIntent.ManualTransfer
+                        ? "Manual bank transfer is not accepted; delivery orders are cash on delivery and other orders settle in cash at the counter."
+                        : "This branch does not accept the stated payment method for this order type.", 409);
         }
 
         // -- Service-area validation + fee quote (Delivery module): the
@@ -885,7 +933,6 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 MenuItemId = line.MenuItemId,
                 VariantId = line.VariantId,
                 ProductName = menuItem.Name,
-                ProductNameUrdu = menuItem.NameUrdu,
                 VariantName = line.VariantId is { } vid
                     ? menuItem.Variants.FirstOrDefault(v => v.VariantId == vid)?.Name
                     : null,
@@ -994,7 +1041,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // the idempotent replay below (and assign/transition
             // load-or-create in Delivery).
             if (input.OrderType == OrderType.Delivery)
+            {
                 await EnsureDeliveryJobNonFatalAsync(input.TenantId, order.Id, input.BranchId, ct);
+                await EnsureCodNonFatalAsync(input.TenantId, order.Id, input.BranchId,
+                    order.Total, order.Currency, ct);
+            }
             return OrdersResult<Guid?>.Success(order.Id);
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
@@ -1008,7 +1059,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             {
                 if (winner.IdempotencyFingerprint == fingerprint
                     && winner.OrderType == OrderType.Delivery)
+                {
                     await EnsureDeliveryJobNonFatalAsync(input.TenantId, winner.Id, winner.BranchId, ct);
+                    await EnsureCodNonFatalAsync(input.TenantId, winner.Id, winner.BranchId,
+                        winner.Total, winner.Currency, ct);
+                }
                 return winner.IdempotencyFingerprint == fingerprint
                     ? OrdersResult<Guid?>.Success(winner.Id)
                     : Fail<Guid?>("orders.idempotency_conflict",
@@ -1402,6 +1457,19 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             if (!fulfillmentDone)
                 return Fail<OrderDetailDto>("orders.invalid_transition",
                     "The order cannot complete before its fulfillment is finished.", 409);
+            // D-149: a delivery order completes only once its COD cash is
+            // collected (Payments lifecycle when wired; the order's own
+            // net-paid state otherwise). Counter orders keep the existing
+            // settle-at-counter behaviour.
+            if (order.OrderType == OrderType.Delivery)
+            {
+                var collected = _cod is not null
+                    ? await _cod.IsCollectedAsync(order.TenantId, order.Id, ct)
+                    : order.AmountPaid - order.AmountRefunded >= order.Total;
+                if (!collected)
+                    return Fail<OrderDetailDto>("orders.cod_not_collected",
+                        "Collect the cash on delivery before completing this order.", 409);
+            }
         }
 
         order.OrderStatus = to;
@@ -1437,8 +1505,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<OrderDetailDto>("orders.concurrency_conflict",
                 "The order was changed by someone else; reload and retry.", 409);
         }
-        if (to is OrderStatus.Cancelled or OrderStatus.Rejected && _delivery is not null)
-            await _delivery.OnOrderCancelledAsync(order.TenantId, order.Id, ct);
+        if (to is OrderStatus.Cancelled or OrderStatus.Rejected)
+            await OnOrderCancelledNonFatalAsync(order.TenantId, order.Id, ct);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
 
@@ -1531,6 +1599,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 ? Fail<OrderDetailDto>("orders.invalid_amount", first.ErrorMessage, 400)
                 : Fail<OrderDetailDto>("orders.validation", first.ErrorMessage, 400);
         }
+
+        // D-149: cash only for new recordings, and a delivery order's
+        // cash is collected through the Payments COD lifecycle
+        // (POST /payments/cod/orders/{id}/collect), never this generic
+        // counter path — one lifecycle, one ledger.
+        if (request.Method != OrderPaymentMethod.Cash)
+            return Fail<OrderDetailDto>("orders.payment_method_not_eligible",
+                "Only cash payment can be recorded; there is no online or manual-transfer payment.", 409);
+        if (order.OrderType == OrderType.Delivery)
+            return Fail<OrderDetailDto>("orders.cod_collection_required",
+                "Collect this delivery order's cash through the cash-on-delivery collection.", 409);
 
         // Idempotent replay (§14, payments): same key + same details returns
         // the existing recording; same key + different details conflicts.
@@ -1881,8 +1960,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<PublicOrderStatusDto>("orders.concurrency_conflict",
                 "The order was changed by someone else; reload and retry.", 409);
         }
-        if (_delivery is not null)
-            await _delivery.OnOrderCancelledAsync(order.TenantId, order.Id, ct);
+        await OnOrderCancelledNonFatalAsync(order.TenantId, order.Id, ct);
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
             order.OrderNumber, order.OrderStatus, order.PaymentStatus,
             await ComposedFulfillmentAsync(order, ct),
@@ -1967,12 +2045,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     /// the same snapshot names/prices as <see cref="ProjectItem"/>, minus
     /// every internal id — the anonymous surface must never carry a Guid.</summary>
     private static PublicOrderReceiptItemDto ProjectPublicItem(OrderItem i) => new(
-        i.ProductName, i.ProductNameUrdu, i.VariantName,
+        i.ProductName, i.VariantName,
         i.Quantity, i.UnitPrice, i.LineTotal, i.Notes,
         i.Modifiers.Select(m => new PublicOrderReceiptModifierDto(m.ModifierName, m.PriceDelta)).ToArray());
 
     private static OrderItemDto ProjectItem(OrderItem i) => new(
-        i.Id, i.MenuItemId, i.VariantId, i.ProductName, i.ProductNameUrdu, i.VariantName,
+        i.Id, i.MenuItemId, i.VariantId, i.ProductName, i.VariantName,
         i.Quantity, i.UnitPrice, i.LineTotal, i.Notes,
         i.Modifiers.Select(m => new OrderItemModifierDto(m.ModifierId, m.ModifierName, m.PriceDelta)).ToArray(),
         // B-24: the kitchen queue, staff detail and staff receipt all project

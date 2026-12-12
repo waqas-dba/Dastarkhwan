@@ -63,4 +63,12 @@ public static class IdentityAuditEventTypes
     /// <summary>A platform administrator executed a pending account deletion
     /// request and the user was deleted (B-21(b), D-128).</summary>
     public const string AccountDeletionExecuted = "identity.account_deletion_executed";
+
+    // Audit A-12: platform user administration (actor in AttemptedIdentifier
+    // as "actor:{id}", target as UserId).
+    public const string AdminUserCreated = "identity.admin_user_created";
+    public const string AdminUserUpdated = "identity.admin_user_updated";
+    public const string AdminUserDeleted = "identity.admin_user_deleted";
+    public const string AdminPasswordReset = "identity.admin_password_reset";
+    public const string AccountDeletionCancelled = "identity.account_deletion_cancelled";
 }

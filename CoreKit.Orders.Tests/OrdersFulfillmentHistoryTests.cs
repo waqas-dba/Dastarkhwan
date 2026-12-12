@@ -121,6 +121,7 @@ public sealed class OrdersFulfillmentHistoryTests : IDisposable
 
         // M5: after completion the merged delivery entries still carry
         // the recorded Ready/Ready order status, not Completed.
+        delivered = await OrdersSeed.CollectCodAsync(s, delivered); // D-149 COD before completion
         var completed = await OrdersSeed.TransitionAsync(s, delivered, OrderStatus.Completed);
         Assert.All(completed.History.Where(h => h.Kind == OrderHistoryKind.Fulfillment),
             h => Assert.Equal((OrderStatus.Ready, OrderStatus.Ready), (h.FromStatus, h.ToStatus)));

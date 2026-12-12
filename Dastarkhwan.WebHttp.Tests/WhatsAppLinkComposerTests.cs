@@ -29,9 +29,9 @@ public sealed class WhatsAppLinkComposerTests
         1600m, "PKR", 0m, 0m, null, DateTime.UtcNow, null, Guid.NewGuid(),
         new[]
         {
-            new OrderItemDto(Guid.NewGuid(), Guid.NewGuid(), null, "Chicken Karahi", null, null,
+            new OrderItemDto(Guid.NewGuid(), Guid.NewGuid(), null, "Chicken Karahi", null,
                 2, 600m, 1200m, null, Array.Empty<OrderItemModifierDto>()),
-            new OrderItemDto(Guid.NewGuid(), Guid.NewGuid(), null, "Naan", null, null,
+            new OrderItemDto(Guid.NewGuid(), Guid.NewGuid(), null, "Naan", null,
                 5, 50m, 250m, null, Array.Empty<OrderItemModifierDto>()),
         },
         Array.Empty<OrderStatusHistoryDto>(), Array.Empty<OrderPaymentDto>());
@@ -106,8 +106,7 @@ public sealed class WhatsAppLinkComposerTests
             OrderStatus.Ready, PaymentStatus.Paid,
             new[]
             {
-                new PublicOrderReceiptItemDto("Biryani", null, null, 3, 350m, 1050m, null,
-                    Array.Empty<PublicOrderReceiptModifierDto>()),
+                new PublicOrderReceiptItemDto("Biryani", null, 3, 350m, 1050m, null, Array.Empty<PublicOrderReceiptModifierDto>()),
             },
             1050m, 0m, 0m, 0m, 0m, 0m, 0m, 1050m, "PKR", 1050m, 0m, DateTime.UtcNow);
         var message = WhatsAppLinkComposer.ComposeOrderMessage(receipt, "Khan Foods");
@@ -127,8 +126,7 @@ public sealed class WhatsAppLinkComposerTests
         OrderStatus.Confirmed, PaymentStatus.Unpaid,
         new[]
         {
-            new PublicOrderReceiptItemDto("Biryani", null, null, 1, 350m, 350m, null,
-                Array.Empty<PublicOrderReceiptModifierDto>()),
+            new PublicOrderReceiptItemDto("Biryani", null, 1, 350m, 350m, null, Array.Empty<PublicOrderReceiptModifierDto>()),
         },
         350m, 0m, 0m, 0m, 0m, 0m, 0m, 350m, "PKR", 0m, 350m, DateTime.UtcNow,
         TableName: tableName);

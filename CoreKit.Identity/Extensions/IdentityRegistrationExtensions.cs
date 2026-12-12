@@ -1,8 +1,6 @@
-using CoreKit.Identity.Interfaces;
+﻿using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Services;
 using CoreKit.Identity.Settings;
-using CoreKit.Identity.Validation;
-using FluentValidation;
 
 namespace CoreKit.Identity.Extensions;
 
@@ -12,7 +10,9 @@ public static class IdentityRegistrationExtensions
     public static IServiceCollection AddIdentityRegistration(
         this IServiceCollection services, IConfiguration configuration)
     {
-        services.AddValidatorsFromAssemblyContaining<RegisterRequestValidator>();
+        // Audit E-10: validators are registered once by AddIdentity
+        // (D-135 one registration line per module); registering again here
+        // duplicated every Identity IValidator<T>.
         services.AddOptions<IdentityRegistrationOptions>()
             .Bind(configuration.GetSection(IdentityRegistrationOptions.SectionName));
 

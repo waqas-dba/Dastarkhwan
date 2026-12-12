@@ -92,7 +92,7 @@ public sealed class CatalogBranchResolutionTests : IDisposable
             CatalogPublishedVariant[]? variants = null,
             CatalogPublishedModifierGroup[]? groups = null,
             CatalogPublishedBranchOverride[]? overrides = null)
-            => new(itemId, Guid.NewGuid(), name, null, null, null, null,
+            => new(itemId, Guid.NewGuid(), name, null, null,
                 itemPrice, basePrice, "PKR",
                 IsAvailable: true, DineIn: true, Takeaway: true,
                 WhatsAppOrdering: true, Delivery: delivery,
@@ -101,8 +101,8 @@ public sealed class CatalogBranchResolutionTests : IDisposable
                 overrides ?? Array.Empty<CatalogPublishedBranchOverride>());
 
         CatalogPublishedModifierGroup Extras(decimal delta) => new(
-            Guid.NewGuid(), "Extras", null, false, 0, 1,
-            new[] { new CatalogPublishedModifier(s.Seed.CheeseId, "Extra", null, delta) });
+            Guid.NewGuid(), "Extras", false, 0, 1,
+            new[] { new CatalogPublishedModifier(s.Seed.CheeseId, "Extra", delta) });
 
         var content = new CatalogPublishedContent(
             SourceDraftVersion: version,
@@ -118,7 +118,7 @@ public sealed class CatalogBranchResolutionTests : IDisposable
                 Item(s.PizzaItemId, "Sized Pizza", null, 700m,
                     variants: new[]
                     {
-                        new CatalogPublishedVariant(s.Seed.LargeVariantId, "Large", null, 900m)
+                        new CatalogPublishedVariant(s.Seed.LargeVariantId, "Large", 900m)
                     },
                     groups: new[] { Extras(80m) },
                     overrides: new[] { new CatalogPublishedBranchOverride(s.BranchB, 800m, true) })

@@ -22,7 +22,8 @@ public sealed class KnownEntitlementKeyRegistryPinTests
         {
             StoreFeatureKeys.MaxBranches, StoreFeatureKeys.DineIn, StoreFeatureKeys.Takeaway,
             StoreFeatureKeys.WhatsAppOrdering, StoreFeatureKeys.Delivery,
-            StoreFeatureKeys.DigitalMenu, StoreFeatureKeys.StorefrontCustomization
+            StoreFeatureKeys.DigitalMenu, StoreFeatureKeys.StorefrontCustomization,
+            StoreFeatureKeys.CustomDomain
         };
         Assert.Equal(
             storeKeys.OrderBy(x => x, StringComparer.Ordinal).ToArray(),

@@ -21,6 +21,8 @@ public sealed partial class SubscriptionService
         // Payment proof (D-1xx): normalized once — blank is no proof; the
         // stored value is the trimmed URL the validator already accepted.
         var proofUrl = string.IsNullOrWhiteSpace(request.ProofUrl) ? null : request.ProofUrl.Trim();
+        if (!CoreKit.Subscription.Validation.SubmitManualPaymentRequestValidator.IsAcceptableProofUrl(proofUrl, tenantId))
+            return Fail<ManualPaymentDto>("subscription.validation", "Payment proof must be this tenant's uploaded media URL.");
         // The CASH- prefix is reserved for operator-recorded cash payments (D-029/D-035):
         // SubscriptionPaymentRecorder mints its references as CASH-<invoice number>, and the
         // global (method, reference) unique index (D-031) would let a tenant who learned
@@ -76,7 +78,8 @@ public sealed partial class SubscriptionService
                 var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, innerCt);
                 if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
                 var outstanding = invoice.Total - invoice.Paid;
-                if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
+                // Audit B-12: allow-list — only Issued/Overdue bills are payable (Draft is not).
+                if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
                     return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
                 if (request.Amount != outstanding)
                     return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; submit the exact outstanding amount.");
@@ -93,11 +96,11 @@ public sealed partial class SubscriptionService
                 // The SUB-04 rule is global — one reference pays for exactly one invoice across ALL
                 // tenants (D-027(c)) — so this check must bypass the tenant query filter; filtered,
                 // it would silently degrade to a per-tenant check.
-                // Rejected and Expired payments release their reference (D-037): neither blocks a
+                // Rejected, Expired and Withdrawn payments release their reference: none blocks a
                 // corrected resubmission. Keep this pair in step with the predicate of the
                 // UX_SUB_ManualPayments_Method_Reference index, which arbitrates the same rule.
                 if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, innerCt))
+                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn, innerCt))
                     return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
                 // Normalize the payment date to UTC without assuming server-local time for
                 // unspecified kinds (treat as UTC), and reject implausible dates.
@@ -150,7 +153,7 @@ public sealed partial class SubscriptionService
             // above had seen the winning row.
             if (await _db.Payments.IgnoreQueryFilters().AnyAsync(
                     x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != request.InvoiceId && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired, ct))
+                        && x.InvoiceId != request.InvoiceId && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn, ct))
                 return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
             // (ii) The idempotency race: a truly concurrent retry of this very request won
             // the (TenantId, IdempotencyKey) index. Mirror the pre-insert idempotency
@@ -164,7 +167,7 @@ public sealed partial class SubscriptionService
                 // BL-5 (D-066): the race replay mirrors the pre-insert branch
                 // exactly, Method included.
                 if (raced.InvoiceId != request.InvoiceId || raced.Amount != request.Amount || raced.Reference != reference
-                    || raced.Method != canonicalMethod)
+                    || raced.Method != canonicalMethod || raced.ProofUrl != proofUrl)
                     return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
                 return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(raced));
             }
@@ -172,6 +175,47 @@ public sealed partial class SubscriptionService
             // this invoice reached PendingReview first.
             return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was submitted concurrently for this invoice.", 409);
         }
+    }
+
+    public async Task<SubscriptionResult<ManualPaymentDto>> WithdrawPaymentAsync(Guid paymentId, CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<ManualPaymentDto>(SubscriptionPermissionNames.SubmitPayment, fresh: true, ct) is { } denied) return denied;
+        if (CurrentTenantId is not { } tenantId) return Fail<ManualPaymentDto>("tenant.required", "A resolved tenant is required.", 400);
+        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        {
+            var payment = await _db.Payments.FirstOrDefaultAsync(x => x.Id == paymentId && x.TenantId == tenantId, innerCt);
+            if (payment is null) return Fail<ManualPaymentDto>("subscription.payment_not_found", "Payment was not found.", 404);
+            if (payment.Status == ManualPaymentStatus.Withdrawn)
+                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+            if (payment.Status != ManualPaymentStatus.PendingReview)
+                return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Only a payment awaiting review can be withdrawn.", 409);
+            payment.Status = ManualPaymentStatus.Withdrawn;
+            payment.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(tenantId, "payment.withdrawn", "payment", payment.Id, null, innerCt);
+            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+        }, ct);
+    }
+
+    public async Task<SubscriptionResult<OperationsEntitledDto>> GetOperationsEntitledAsync(CancellationToken ct = default)
+    {
+        // G-08: any authenticated tenant member; endpoint requires tenant
+        // membership, service requires actor + resolved tenant. No billing facts.
+        if (!IsSystemCall && ActorId is null)
+            return Fail<OperationsEntitledDto>(ForbiddenCode, ForbiddenMessage, 403);
+        if (CurrentTenantId is not { } tenantId) return Fail<OperationsEntitledDto>("tenant.required", "A resolved tenant is required.", 400);
+        var row = await CurrentSubscriptions().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null)
+            return SubscriptionResult<OperationsEntitledDto>.Success(new OperationsEntitledDto(false, null,
+                "no_subscription", "Choose a plan under Plan & bills to use plan features."));
+        var effective = EffectiveStatusOf(row, UtcNow);
+        var entitled = effective is SubscriptionStatus.Active or SubscriptionStatus.Trialing or SubscriptionStatus.PastDue
+            && row.StartsAtUtc <= UtcNow && (row.CancelAtUtc is null || row.CancelAtUtc > UtcNow);
+        // PastDue entitled only inside grace: EffectiveStatusOf already maps
+        // past-grace Active/Trialing/PastDue to Expired.
+        return SubscriptionResult<OperationsEntitledDto>.Success(new OperationsEntitledDto(entitled, effective,
+            entitled ? "entitled" : "not_entitled",
+            entitled ? "Plan features are available." : "Plan features are unavailable. Ask the owner to check Plan & bills."));
     }
 
     public async Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve,
@@ -254,8 +298,9 @@ public sealed partial class SubscriptionService
     }
 
     // Cash received in person is recorded by the platform operator (D-029). The recording
-    // logic lives in SubscriptionPaymentRecorder — the payment-recording surface a future
-    // CoreKit.Payments module would own; this delegation only injects the shared
+    // logic lives in SubscriptionPaymentRecorder. Subscription billing stays
+    // in Subscription (D-149); CoreKit.Payments owns customer COD only. This
+    // delegation only injects the shared
     // settlement operation so recorded cash settles exactly like an approved submission.
     public async Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId,
         RecordCashPaymentRequest request, CancellationToken ct = default)
@@ -283,19 +328,19 @@ public sealed partial class SubscriptionService
 
     // The one settlement path for an approved payment, shared by operator verification of a
     // tenant-submitted payment and by an operator recording cash received in person (D-029);
-    // a future gateway confirmation must settle through here too, so the balance re-check,
+    // any future entry path must settle through here too, so the balance re-check,
     // the IND-05 stale-period guard, the D-025/F-03 plan-change timing and the cancellation
     // rules can never diverge between entry paths. Assumes the caller owns the transaction
     // and persists; returns a failure result, or null when the payment settled. The D-101
     // entitlement-change signal is likewise the caller's to raise, at its own commit point
     // after this returns null (VerifyPaymentAsync and RecordCashPaymentAsync today; a
-    // future gateway path must do the same) — settlement itself never signals, because
+    // future entry path must do the same) — settlement itself never signals, because
     // inside the caller's transaction the change has not committed yet.
     private async Task<SubscriptionResult<ManualPaymentDto>?> SettleApprovedPaymentAsync(
         ManualPayment payment, SubscriptionInvoice invoice, CancellationToken ct)
     {
         var outstanding = invoice.Total - invoice.Paid;
-        if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding != payment.Amount)
+        if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding != payment.Amount)
         {
             _logger?.LogWarning(
                 "Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: invoice balance changed (status {InvoiceStatus}, outstanding {Outstanding}, payment amount {Amount}).",
@@ -344,7 +389,21 @@ public sealed partial class SubscriptionService
             {
                 var pending = await _db.PlanVersions.Include(x => x.Plan)
                     .FirstOrDefaultAsync(x => x.Id == pendingId, ct);
-                if (pending is not null && pending.Status == PlanStatus.Published
+                // M-4: usage may have grown since the change was scheduled.
+                // If it now exceeds the pending plan, the payment still
+                // settles (money verified) but the change stays pending
+                // until usage is reduced — never strand the tenant.
+                var downgradeBlock = pending is null ? null
+                    : await PendingDowngradeBlockAsync(subscription, pendingId, ct);
+                if (downgradeBlock is not null)
+                {
+                    _logger?.LogWarning(
+                        "Scheduled plan change for tenant {TenantId} held at settlement: {Block}",
+                        payment.TenantId, downgradeBlock);
+                    await AddAuditAsync(payment.TenantId, "subscription.plan_change_blocked",
+                        "subscription", subscription.Id, downgradeBlock, ct);
+                }
+                else if (pending is not null && pending.Status == PlanStatus.Published
                     && pending.Plan.Status is PlanStatus.Published or PlanStatus.Inactive)
                 {
                     subscription.PlanVersionId = pending.Id; subscription.PlanId = pending.PlanId;

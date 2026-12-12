@@ -45,10 +45,23 @@ public sealed class SecurityHeadersMiddleware
         context.Response.Headers["Cross-Origin-Opener-Policy"] = "same-origin";
         context.Response.Headers["Cross-Origin-Resource-Policy"] = "same-origin";
 
-        // This host serves a JSON API only (no HTML), so a deny-all policy is correct:
-        // nothing may load or embed resources, and pages cannot be framed.
-        context.Response.Headers["Content-Security-Policy"] =
-            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+        // E-03/A-18: the JSON API keeps the deny-all policy; an HTML
+        // navigation (the same-origin SPA shell / share-preview document)
+        // gets a shell policy that lets the SPA actually run — self
+        // scripts/styles/images/fonts, data: images (QR/branding previews),
+        // blob: workers if the bundler emits them, and connect-src self
+        // plus https/wss for the API origin the SPA is configured with.
+        // Framing stays denied everywhere.
+        var accept = context.Request.Headers.Accept.ToString();
+        var isHtmlNavigation = HttpMethods.IsGet(context.Request.Method)
+            && accept.Contains("text/html", StringComparison.OrdinalIgnoreCase)
+            && !context.Request.Headers.ContainsKey("X-Requested-With");
+        context.Response.Headers["Content-Security-Policy"] = isHtmlNavigation
+            ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+              + "img-src 'self' data: blob: https:; font-src 'self' data:; "
+              + "connect-src 'self' https: wss:; worker-src 'self' blob:; "
+              + "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            : "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
         // Token- and credential-bearing responses must never be stored by a browser or an
         // intermediary. Set via OnStarting so error responses carry the headers too.

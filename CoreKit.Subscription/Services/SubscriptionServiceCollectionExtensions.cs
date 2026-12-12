@@ -29,6 +29,7 @@ public static class SubscriptionServiceCollectionExtensions
         services.AddValidatorsFromAssemblyContaining<CreatePlanRequestValidator>();
         services.AddScoped<SubscriptionService>();
         services.AddScoped<ISubscriptionService>(sp => sp.GetRequiredService<SubscriptionService>());
+        services.AddScoped<CoreKit.Subscription.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<SubscriptionService>());
         // The segregated audience contracts (D-032) forward to the same scoped instance:
         // one SubscriptionService per scope, whichever interface the caller asked for.
         services.AddScoped<IPlatformSubscriptionService>(sp => sp.GetRequiredService<SubscriptionService>());

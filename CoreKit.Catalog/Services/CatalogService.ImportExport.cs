@@ -126,7 +126,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             var row = input[i];
             // BE-11: a client that parsed our own export carries the
             // formula-neutralization prefix on EVERY text cell (section,
-            // product, Urdu, description, variant-column headers) — reverse
+            // product, description, variant-column headers) — reverse
             // it on all of them, not just the product name.
             var candidates = (row.VariantCandidates ?? Array.Empty<CatalogImportVariantCandidateDto>())
                 .Select(c => c is null
@@ -140,8 +140,6 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             var sheetName = CleanText(row.SheetName) ?? "Sheet1";
             var sectionName = CleanText(row.SectionName) is { } rawSection
                 ? DenormalizeSpreadsheetFormula(rawSection) : null;
-            var nameUrdu = CleanText(row.NameUrdu) is { } rawUrdu
-                ? DenormalizeSpreadsheetFormula(rawUrdu) : null;
             var description = CleanText(row.Description) is { } rawDescription
                 ? DenormalizeSpreadsheetFormula(rawDescription) : null;
             // B-22: the richer fields stage through the same row validation —
@@ -149,11 +147,11 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             // spec become the row's review error, never a confirm-time loss.
             var imageUrl = CleanText(row.ImageUrl);
             var prepNotes = CleanText(row.PrepNotes);
-            var error = ValidateImportRow(sectionName, productName, nameUrdu, description,
+            var error = ValidateImportRow(sectionName, productName, description,
                     row.Price, candidates, imageUrl, prepNotes, row.ModifierGroups)
                 ?? ValidateSheetName(sheetName);
             rows.Add(new ParsedImportRow(
-                sheetName, i + 1, sectionName, productName, nameUrdu, description,
+                sheetName, i + 1, sectionName, productName, description,
                 row.Price, row.PriceIsFormula, candidates, error,
                 imageUrl, row.ModifierGroups, prepNotes));
         }
@@ -208,13 +206,13 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             // never carry a value its column cannot hold, or the session
             // save itself fails on PostgreSQL (22003 / 22001, CI #225).
             var storable = ToStorableRowValues(row.SectionName, row.ProductName,
-                row.NameUrdu, row.Description, row.Price);
+                row.Description, row.Price);
             session.Rows.Add(new CatalogImportRow
             {
                 Id = Guid.NewGuid(), SessionId = session.Id,
                 SheetName = sheetName, RowNumber = row.RowNumber,
                 SectionName = storable.SectionName, ProductName = storable.ProductName,
-                NameUrdu = storable.NameUrdu, Description = storable.Description,
+                Description = storable.Description,
                 Price = storable.Price, PriceIsFormula = row.PriceIsFormula,
                 VariantCandidatesJson = row.VariantCandidates.Count == 0 ? null
                     : JsonSerializer.Serialize(row.VariantCandidates),
@@ -283,7 +281,6 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         var oldResolution = row.Resolution;
         var sectionName = CleanText(request.SectionName);
         var productName = CleanText(request.ProductName) ?? string.Empty;
-        var nameUrdu = CleanText(request.NameUrdu);
         var description = CleanText(request.Description);
         if (request.Price != row.Price)
             // A merchant-entered price replaces the staged one: it is no longer
@@ -303,19 +300,16 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // from the edited values, so fixing the row clears it.
         var imageUrl = CleanText(request.ImageUrl);
         var prepNotes = CleanText(request.PrepNotes);
-        row.Error = ValidateImportRow(sectionName, productName, nameUrdu,
-            description, request.Price, ReadCandidates(row),
+        row.Error = ValidateImportRow(sectionName, productName, description, request.Price, ReadCandidates(row),
             imageUrl, prepNotes, request.ModifierGroups);
         // What is WRITTEN is the storable shape of the edited values — the
         // same storage-faithfulness rule the staging tail applies
         // (ToStorableRowValues): an unfaithful price persists as null under
         // its error and over-length strings persist clamped, so this save
         // can never fail on a value the columns cannot hold (CI #225).
-        var storable = ToStorableRowValues(sectionName, productName, nameUrdu,
-            description, request.Price);
+        var storable = ToStorableRowValues(sectionName, productName, description, request.Price);
         row.SectionName = storable.SectionName;
         row.ProductName = storable.ProductName;
-        row.NameUrdu = storable.NameUrdu;
         row.Description = storable.Description;
         row.Price = storable.Price;
         // B-22: the richer fields follow the same full-replace + clamp rule.
@@ -568,7 +562,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // B-22: the row's image URL and prep notes land on the new product
         // through the same create path every product takes.
         var created = await CreateProductCoreAsync(scope, new CreateCatalogProductRequest(
-            row.ProductName, row.NameUrdu, row.Description, null, row.ImageUrl, row.Price,
+            row.ProductName, row.Description, row.ImageUrl, row.Price,
             PrepNotes: row.PrepNotes), ct);
         if (!created.IsSuccess) return false;
         var product = created.Value!;
@@ -591,9 +585,8 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // (the same ?? discipline as the name/description/price legs above).
         var updated = await UpdateProductCoreAsync(scope, productId, new UpdateCatalogProductRequest(
             row.ProductName,
-            row.NameUrdu ?? current.NameUrdu,
             row.Description ?? current.Description,
-            current.DescriptionUrdu, row.ImageUrl ?? current.ImageUrl,
+            row.ImageUrl ?? current.ImageUrl,
             row.Price ?? current.BasePrice, current.Currency,
             row.PrepNotes ?? current.PrepNotes), ct);
         if (!updated.IsSuccess) return false;
@@ -656,7 +649,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                     }
                 continue;
             }
-            if (ValidateGroup(group.Name, group.NameUrdu, group.IsRequired,
+            if (ValidateGroup(group.Name, group.IsRequired,
                     group.MinSelections, group.MaxSelections) is { } groupError)
             {
                 details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier group '{name}' was skipped — {groupError}");
@@ -664,8 +657,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             }
             var groupRow = new CatalogModifierGroup
             {
-                Id = Guid.NewGuid(), ProductId = productId, Name = name,
-                NameUrdu = CleanText(group.NameUrdu), IsRequired = group.IsRequired,
+                Id = Guid.NewGuid(), ProductId = productId, Name = name, IsRequired = group.IsRequired,
                 MinSelections = group.MinSelections, MaxSelections = group.MaxSelections,
                 DisplayOrder = group.DisplayOrder, IsActive = true,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -688,15 +680,14 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                     details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier '{modifierName ?? "(no name)"}' in group '{name}' was a duplicate and was skipped.");
                     continue;
                 }
-                if (ValidateNamedPrice(modifier.Name, modifier.NameUrdu, modifier.PriceDelta) is { } modifierError)
+                if (ValidateNamedPrice(modifier.Name, modifier.PriceDelta) is { } modifierError)
                 {
                     details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier '{modifierName}' in group '{name}' was skipped — {modifierError}");
                     continue;
                 }
                 _db.Modifiers.Add(new CatalogModifier
                 {
-                    Id = Guid.NewGuid(), GroupId = groupRow.Id, Name = modifierName,
-                    NameUrdu = CleanText(modifier.NameUrdu), PriceDelta = modifier.PriceDelta,
+                    Id = Guid.NewGuid(), GroupId = groupRow.Id, Name = modifierName, PriceDelta = modifier.PriceDelta,
                     DisplayOrder = modifier.DisplayOrder, IsActive = true,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
@@ -806,8 +797,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             {
                 var item = await _db.MenuItems.FirstAsync(x => x.Id == existingItem.Id, ct);
                 var updated = await UpdateMenuItemCoreAsync(scope, target.Id, item.Id, new UpdateCatalogMenuItemRequest(
-                    item.SectionId, row.Price, item.Description, item.DescriptionUrdu,
-                    item.DisplayOrder, item.IsAvailable, item.DineIn, item.Takeaway,
+                    item.SectionId, row.Price, item.Description, item.DisplayOrder, item.IsAvailable, item.DineIn, item.Takeaway,
                     item.WhatsAppOrdering, item.Delivery), ct);
                 return updated.IsSuccess;
             }
@@ -894,23 +884,26 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         csv.AppendLine(string.Join(",", columns.Select(EscapeCsv)));
         foreach (var row in rows)
             csv.AppendLine(string.Join(",", row.Select(v => EscapeCsv(FormatCsvValue(v)))));
-var csvBytes = new byte[3 + Encoding.UTF8.GetByteCount(csv.ToString())];
-// UTF-8 BOM so Excel renders Urdu content correctly.
-csvBytes[0] = 0xEF; csvBytes[1] = 0xBB; csvBytes[2] = 0xBF;
-Encoding.UTF8.GetBytes(csv.ToString(), 0, csv.Length, csvBytes, 3);
-return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
+        var csvBytes = new byte[3 + Encoding.UTF8.GetByteCount(csv.ToString())];
+        // UTF-8 BOM so Excel renders non-ASCII content correctly.
+        csvBytes[0] = 0xEF; csvBytes[1] = 0xBB; csvBytes[2] = 0xBF;
+        Encoding.UTF8.GetBytes(csv.ToString(), 0, csv.Length, csvBytes, 3);
+        return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
     csvBytes, $"{menuName}-menu.csv", CsvContentType));
     }
 
     /// <summary>The shared export projection: one row per placement (section,
-    /// product, Urdu name, description, resolved price, currency, modifiers)
-    /// plus one column per distinct variant name carrying that variant's
-    /// absolute price — the shape the importer reads back (extra price columns
-    /// stage as variant candidates; the Modifiers column carries the active
-    /// modifier-group spec as JSON, D-146B), so an export → import round trip
-    /// preserves the catalog including extras. Older importers ignore the
-    /// Modifiers column (its JSON cell is not a price, so it never stages as
-    /// a variant candidate); older exports without it import as before.</summary>
+    /// product, description, base-leg price, currency, modifiers) plus one
+    /// column per distinct active variant name. This is a partial round trip,
+    /// not a full catalog backup. Exact loss register (C-A15): product image
+    /// URL and prep notes; inactive variants/modifier groups/modifiers;
+    /// variant/modifier display order beyond column/spec order; placement
+    /// display order, channel flags, availability and placement description
+    /// distinct from the effective description; section display order/active
+    /// state; menu branch assignment; branch sold-here/price overrides (except
+    /// a branch-scoped export folds that branch price into Price); product
+    /// active state. Import therefore recreates active products/placements
+    /// with active variants and modifier specs only.</summary>
     private async Task<CatalogResult<(string MenuName, IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<object?>> Rows, Guid MenuId)>>
         BuildExportAsync(Scope scope, Guid? menuId, Guid? branchId, CancellationToken ct)
     {
@@ -942,12 +935,12 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
             .GroupBy(g => g.ProductId)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogImportModifierGroupSpecDto>)g
                 .Select(group => new CatalogImportModifierGroupSpecDto(
-                    group.Name, group.NameUrdu, group.IsRequired,
+                    group.Name, group.IsRequired,
                     group.MinSelections, group.MaxSelections, group.DisplayOrder,
                     group.Modifiers.Where(m => m.IsActive)
                         .OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id)
                         .Select(m => new CatalogImportModifierSpecDto(
-                            m.Name, m.NameUrdu, m.PriceDelta, m.DisplayOrder)).ToArray()))
+                            m.Name, m.PriceDelta, m.DisplayOrder)).ToArray()))
                 .Where(spec => spec.Modifiers.Count > 0).ToArray());
         // B6: the product rows behind the placements — export carries the
         // EFFECTIVE description (placement override, else the product's own,
@@ -963,7 +956,7 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
             : new Dictionary<Guid, CatalogBranchItemOverride>();
         var sectionNames = detail.Sections.ToDictionary(s => s.Id, s => s.Name);
 
-        var columns = new List<string> { "Section", "Product", "Urdu Name", "Description", "Price", "Currency", "Modifiers" };
+        var columns = new List<string> { "Section", "Product", "Description", "Price", "Currency", "Modifiers" };
         columns.AddRange(variantNames);
         var rows = new List<IReadOnlyList<object?>>();
         foreach (var item in detail.Items.OrderBy(i => i.DisplayOrder))
@@ -983,13 +976,12 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
             var cells = new List<object?>
             {
                 item.SectionId is { } sid ? sectionNames.GetValueOrDefault(sid) : null,
-                item.ProductName, item.ProductNameUrdu,
-                item.Description ?? products.GetValueOrDefault(item.ProductId)?.Description,
+                item.ProductName, item.Description ?? products.GetValueOrDefault(item.ProductId)?.Description,
                 resolved, item.Currency,
                 modifierSpecByProduct.TryGetValue(item.ProductId, out var spec) && spec.Count > 0
                     ? JsonSerializer.Serialize(spec) : null
             };
-var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.Key, g => g.ToList());
+            var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.Key, g => g.ToList());
             foreach (var variantName in variantNames)
                 cells.Add(variantsByProduct.TryGetValue(item.ProductId, out var pv)
                     ? pv.FirstOrDefault(v => v.Name == variantName)?.Price : null);
@@ -1080,22 +1072,19 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
     /// stored as NULL under its error and the merchant corrects it through
     /// row edit. A negative-but-storable price keeps its value (it stages
     /// with its "negative" error, as before). Strings clamp to their column
-    /// caps (SectionName 120, ProductName 160, NameUrdu 160, Description
+    /// caps (SectionName 120, ProductName 160, Description
     /// 2000) — the same treatment the staging tail gives SheetName; the
     /// length error is already staged, so clamping never hides it. Variant
     /// candidates need no such treatment: they persist as JSON (no numeric
     /// column) and are validated by the variant core at confirm.</summary>
     private sealed record StorableRowValues(
-        string? SectionName, string ProductName, string? NameUrdu,
-        string? Description, decimal? Price);
+        string? SectionName, string ProductName, string? Description, decimal? Price);
 
     private static StorableRowValues ToStorableRowValues(
-        string? sectionName, string productName, string? nameUrdu,
-        string? description, decimal? price)
+        string? sectionName, string productName, string? description, decimal? price)
         => new(
             ClampToColumn(sectionName, 120),
             ClampToColumn(productName, 160)!,
-            ClampToColumn(nameUrdu, 160),
             ClampToColumn(description, 2000),
             price is { } value && (value > MaxMoney || value < -MaxMoney
                     || decimal.Round(value, 2) != value)
@@ -1105,8 +1094,7 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
     private static string? ClampToColumn(string? value, int maxLength)
         => value is null || value.Length <= maxLength ? value : value[..maxLength];
 
-    private static string? ValidateImportRow(string? sectionName, string productName, string? nameUrdu,
-        string? description, decimal? price,
+    private static string? ValidateImportRow(string? sectionName, string productName, string? description, decimal? price,
         IReadOnlyList<CatalogImportVariantCandidateDto>? candidates = null,
         string? imageUrl = null, string? prepNotes = null,
         IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups = null)
@@ -1116,7 +1104,7 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
         // product cap, and every modifier-group spec under the product CRUD
         // selection rules, so review shows the problem instead of confirm
         // silently dropping the spec.
-        if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be an uploaded media URL or an absolute http or https URL.";
+        if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
         if (prepNotes is not null && prepNotes.Trim().Length > 1000)
             return "The prep notes are longer than 1000 characters.";
         if (modifierGroups is not null)
@@ -1124,14 +1112,14 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
             foreach (var group in modifierGroups)
             {
                 if (group is null) return "A modifier group in the row is missing.";
-                if (ValidateGroup(group.Name, group.NameUrdu, group.IsRequired,
+                if (ValidateGroup(group.Name, group.IsRequired,
                         group.MinSelections, group.MaxSelections) is { } groupError)
                     return groupError;
                 if (group.Modifiers is null) continue;
                 foreach (var modifier in group.Modifiers)
                 {
                     if (modifier is null) return "A modifier in the row is missing.";
-                    if (ValidateNamedPrice(modifier.Name, modifier.NameUrdu, modifier.PriceDelta) is { } modifierError)
+                    if (ValidateNamedPrice(modifier.Name, modifier.PriceDelta) is { } modifierError)
                         return modifierError;
                 }
             }
@@ -1139,13 +1127,11 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
         if (string.IsNullOrWhiteSpace(productName)) return "The product name is missing.";
         if (productName.Trim().Length > 160) return "The product name is longer than 160 characters.";
         // The staged-row column caps (CatalogDbContext: SectionName 120,
-        // NameUrdu 160, Description 2000): an over-length value stages as a
+        // Description 2000): an over-length value stages as a
         // row error the merchant fixes or skips in review — it must never
         // reach the session save as an uncaught database failure.
         if (sectionName is not null && sectionName.Trim().Length > 120)
             return "The section name is longer than 120 characters.";
-        if (nameUrdu is not null && nameUrdu.Trim().Length > 160)
-            return "The Urdu name is longer than 160 characters.";
         if (description is not null && description.Trim().Length > 2000)
             return "The description is longer than 2000 characters.";
         if (price is < 0) return "The price is negative.";
@@ -1236,8 +1222,7 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
                          .Where(g => g.Key.Length > 0 && g.Count() > 1))
                 warnings.Add($"Modifier '{duplicate.Key}' appears {duplicate.Count()} times in group '{group.Name}'; only the first will be used.");
         return new CatalogImportRowDto(
-            row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.NameUrdu,
-            row.Description, row.Price, row.PriceIsFormula, candidates, row.Resolution,
+            row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.Description, row.Price, row.PriceIsFormula, candidates, row.Resolution,
             row.MatchedProductId, row.AcceptVariants, row.Error,
             row.ImageUrl, groups, row.PrepNotes,
             warnings.Count > 0 ? warnings.ToArray() : null);
@@ -1250,7 +1235,7 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
     /// <summary>One parsed row before staging: the parser's output shape.</summary>
     internal sealed record ParsedImportRow(
         string SheetName, int RowNumber, string? SectionName, string ProductName,
-        string? NameUrdu, string? Description, decimal? Price, bool PriceIsFormula,
+        string? Description, decimal? Price, bool PriceIsFormula,
         IReadOnlyList<CatalogImportVariantCandidateDto> VariantCandidates, string? Error,
         // B-22: the richer fields only the structured-rows entry can carry;
         // the CSV parser leaves them null (it has no source columns for them).
@@ -1314,15 +1299,11 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
             var price = ParsePrice(priceCell);
             // BE-11: every exported text cell carries the neutralization
             // prefix when it starts with = + - @ — reverse it on section,
-            // Urdu and description too, not only the product name.
+            // Description too, not only the product name.
             var sectionName = sectionIdx >= 0
                 ? DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(sectionIdx)?.Trim() ?? string.Empty)
                 : null;
             if (string.IsNullOrWhiteSpace(sectionName)) sectionName = null;
-            var nameUrdu = urduIdx >= 0
-                ? DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(urduIdx)?.Trim() ?? string.Empty)
-                : null;
-            if (string.IsNullOrWhiteSpace(nameUrdu)) nameUrdu = null;
             var description = descIdx >= 0
                 ? DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(descIdx)?.Trim() ?? string.Empty)
                 : null;
@@ -1371,7 +1352,7 @@ for (int i = 0; i < cells.Count; i++)
                 }
             }
 
-            var error = ValidateImportRow(sectionName, productName, nameUrdu, description, price, candidates,
+            var error = ValidateImportRow(sectionName, productName, description, price, candidates,
                 modifierGroups: modifierGroups);
             if (error is null && price is null && !string.IsNullOrWhiteSpace(priceCell))
                 error = "The price could not be read.";
@@ -1379,7 +1360,7 @@ for (int i = 0; i < cells.Count; i++)
 
             rows.Add(new ParsedImportRow(
                 "Sheet1", r + 1, sectionName, productName,
-                nameUrdu, description, price, false, candidates, error,
+                description, price, false, candidates, error,
                 ModifierGroups: modifierGroups));
             if (rows.Count > MaxStagedRows)
                 return new ParsedWorkbook(null, "catalog.import_too_large");

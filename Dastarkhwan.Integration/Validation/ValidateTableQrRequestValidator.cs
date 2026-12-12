@@ -7,9 +7,9 @@ namespace Dastarkhwan.Integration.Validation;
 /// The table-QR validation request — deliberately RULE-FREE (ST-08,
 /// OD-10 ruling (a)). The route is oracle-free by design: every rejection
 /// reason (malformed, unknown, revoked, rotated, inactive, suspended,
-/// unentitled) answers ONE identical 404 Problem (store.qr_invalid, "The
-/// table QR code is not valid."), and the token's shape is already gated
-/// syntactically inside Store's ITableContextResolver at zero query cost.
+/// unentitled) answers ONE identical 404 Problem (the endpoint's singular generic
+/// failure), and the token's shape is already gated syntactically inside
+/// Store's table-context resolver at zero query cost.
 /// Any FluentValidation rule here could only manufacture a second,
 /// distinguishable failure for some inputs — an existence/format oracle —
 /// so this validator intentionally accepts every token value, including

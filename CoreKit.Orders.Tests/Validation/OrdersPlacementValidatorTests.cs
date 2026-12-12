@@ -230,7 +230,7 @@ public sealed class OrdersPlacementValidatorTests
     // --- Public plane --------------------------------------------------------
 
     private static PublicOrderRequest Public(
-        IReadOnlyList<OrderLineRequest>? lines = null, decimal? expectedTotal = null)
+        IReadOnlyList<OrderLineRequest>? lines = null, decimal? expectedTotal = 500m)
         => new(lines ?? Lines(1), "Guest Customer", "03007654321", OrderType.Takeaway,
             "key-1", expectedTotal);
 
@@ -239,10 +239,14 @@ public sealed class OrdersPlacementValidatorTests
         => Assert.True(_public.Validate(Public()).IsValid);
 
     [Fact]
-    public void Public_ExpectedTotal_IsNeverValidated()
-        // S-1: the client total is not an input — even an absurd one passes
-        // shape validation; the funnel's price_changed cross-check judges it.
-        => Assert.True(_public.Validate(Public(expectedTotal: -5m)).IsValid);
+    public void Public_ExpectedTotal_IsRequired_D09()
+    {
+        // D-09: the total the customer saw is required shape; the funnel's
+        // price_changed cross-check then judges it against current prices.
+        Assert.False(_public.Validate(Public(expectedTotal: null)).IsValid);
+        Assert.False(_public.Validate(Public(expectedTotal: -5m)).IsValid);
+        Assert.True(_public.Validate(Public(expectedTotal: 0m)).IsValid);
+    }
 
     [Fact]
     public void Public_LinesAndPhone_StillApply()
@@ -293,12 +297,12 @@ public sealed class OrdersPlacementValidatorTests
     public void DineIn_Valid_Passes_AndTokenHasNoShapeRule()
     {
         Assert.True(_dineIn.Validate(new PublicDineInOrderRequest(
-            "token", Lines(1), "Guest", "03001234567", "key-1")).IsValid);
+            "token", Lines(1), "Guest", "03001234567", "key-1", ExpectedTotal: 500m)).IsValid);
         // The token is the plane's credential, resolved oracle-free — even
         // a blank one is not a validator failure (it collapses to
         // orders.not_found in the service, never a per-field message).
         Assert.True(_dineIn.Validate(new PublicDineInOrderRequest(
-            "", Lines(1), "Guest", "03001234567", "key-1")).IsValid);
+            "", Lines(1), "Guest", "03001234567", "key-1", ExpectedTotal: 500m)).IsValid);
     }
 
     [Fact]
@@ -323,7 +327,8 @@ public sealed class OrdersPlacementValidatorTests
     public void Public_TakeawayAndDelivery_Pass(OrderType type)
         => Assert.True(_public.Validate(new PublicOrderRequest(Lines(1), "Guest Customer",
             "03007654321", type, "key-1",
-            DeliveryAddress: type == OrderType.Delivery ? "House 1, Lahore" : null)).IsValid);
+            DeliveryAddress: type == OrderType.Delivery ? "House 1, Lahore" : null,
+            ExpectedTotal: 500m)).IsValid);
 
     [Theory]
     [InlineData(OrderType.WalkIn)]
@@ -336,7 +341,7 @@ public sealed class OrdersPlacementValidatorTests
         // staff counter sale, DineIn lives on the QR session plane, and
         // an undefined numeric value must never persist.
         var result = _public.Validate(new PublicOrderRequest(Lines(1), "Guest Customer",
-            "03007654321", type, "key-1"));
+            "03007654321", type, "key-1", ExpectedTotal: 500m));
         Assert.False(result.IsValid);
         Assert.Equal("A public order must be a takeaway or delivery order.",
             result.Errors[0].ErrorMessage);

@@ -96,10 +96,10 @@ public sealed record StoreBranchAddressDto(string? Country, string? Province, st
 
 /// <summary>
 /// One branch of the tenant's store (ST-03). Phone/WhatsAppNumber/Email are the
-/// branch's OWN public contact copies (the override values, null when unset);
-/// ResolvedPhone/ResolvedWhatsAppNumber are the effective public numbers after the
-/// store-level fallback is applied at read time — the branch row itself never
-/// duplicates the store's values. The capability flags are configuration state
+/// branch's OWN public contact copies (null when unset). Contact numbers are
+/// per-level copies, never linked (C-A07): ResolvedPhone/ResolvedWhatsAppNumber
+/// are retained for wire compatibility and now simply echo the branch's own
+/// values — there is no store fallback. The capability flags are configuration state
 /// (STR-DB-007): reported here as configured; they change only through the
 /// dedicated entitlement-checked channel operation (ST-07, STR-FR-017), and
 /// whether a configured channel can actually trade is the separate eligibility
@@ -114,13 +114,10 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     StoreBranchStatus Status, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     // Delivery configuration (enabled/fee/area) lives in CoreKit.Delivery
     // (GET/PUT /delivery/branches/{id}/settings), not on this DTO.
-    // D-125 (B-07): the branch's accepted payment methods, appended at the
-    // end. All three default ON (the pre-B-07 behaviour: every method was
-    // implicitly accepted); they change only through the dedicated
-    // payment-methods operation, and Orders validates a placement's stated
-    // payment intent against them at placement time.
+    // Accepted payment methods (D-149): cash at counter for takeaway/dine-in
+    // and cash on delivery for delivery orders only. No manual-transfer or
+    // online payment method exists for orders.
     bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
-    bool ManualTransferEnabled = true,
     // D-126 (B-14): the branch's dine-in table-session lifetime in hours,
     // appended — written by the dedicated session-settings operation.
     int TableSessionLifetimeHours = 12);
@@ -131,7 +128,7 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
 /// the same way and must be free within the store. Address, marker and timezone are
 /// all optional at creation — a branch can be created as a bare Draft and located
 /// later; the timezone defaults to Asia/Karachi. Contact numbers are the branch's
-/// own copies; omitting them leaves the branch inheriting the store's numbers.
+/// own copies; omitting them leaves them unset (no store inheritance).
 /// </summary>
 public sealed record CreateBranchRequest(string Name, string? Code = null, string? Phone = null,
     string? WhatsAppNumber = null, string? Email = null, StoreBranchAddressDto? Address = null,
@@ -139,9 +136,8 @@ public sealed record CreateBranchRequest(string Name, string? Code = null, strin
 
 /// <summary>
 /// Full replace (PUT semantics) of a branch's editable scalar fields: name, its own
-/// contact copies and its timezone. A null contact CLEARS the branch's override —
-/// the branch then inherits the store's number again (the values are copies, never
-/// links, so clearing is the only way back to inheritance). Code, address, marker,
+/// contact copies and its timezone. A null contact CLEARS the branch's own
+/// copy; it never inherits the store's number. Code, address, marker,
 /// status and capability flags are NOT in this record: they change only through
 /// their dedicated operations (STR-SEC-008).
 /// </summary>
@@ -211,18 +207,12 @@ public sealed record UpdateStoreServiceChargeRequest(decimal ServiceChargeRatePe
 public sealed record UpdateStoreDiscountThresholdRequest(decimal? DiscountApprovalThresholdPercent);
 
 /// <summary>
-/// One branch's accepted payment methods (D-125, B-07): three booleans —
-/// cash at the counter, cash on delivery, and manual bank transfer —
-/// carried by their OWN dedicated operation (STR-SEC-008), like the
-/// branch's channels and delivery settings. All three default ON at branch
-/// creation, preserving the pre-B-07 behaviour in which every method was
-/// implicitly accepted; turning one off refuses NEW placements that state
-/// that payment intent (orders.payment_method_not_eligible) — it never
-/// touches placed orders, and it never blocks recording a payment on an
-/// existing order (the intent is informational, not a payment gate).
+/// One branch's accepted payment methods (D-149): cash at the counter
+/// (takeaway/dine-in) and cash on delivery (delivery orders only). No
+/// manual-transfer/online order payment exists.
 /// </summary>
 public sealed record UpdateBranchPaymentMethodsRequest(bool CashAtCounterEnabled,
-    bool CashOnDeliveryEnabled, bool ManualTransferEnabled);
+    bool CashOnDeliveryEnabled);
 /// One branch's dine-in table-session settings (D-126, B-14): the session
 /// lifetime in hours, carried by its OWN dedicated operation (STR-SEC-008)
 /// like the delivery settings. Orders read the value through
@@ -618,15 +608,10 @@ public sealed record StorePublicAvailabilityDto(bool IsOpen,
 public sealed record StorePublicChannelsDto(bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery);
 
 /// <summary>
-/// A branch's public payment-method picture (D-146B): WHICH payment methods
-/// the branch accepts — cash at the counter, cash on delivery, manual bank
-/// transfer — projected from the same toggles Orders enforces a stated
-/// payment intent against (D-125), so checkout offers only methods the
-/// branch will accept instead of sending no intent at all. Public-safe by
-/// construction: three booleans, no account details, no instructions (those
-/// stay on their authenticated surfaces).
+/// A branch's public payment-method picture (D-149): cash at counter and
+/// cash on delivery only; no manual-transfer/online payment.
 /// </summary>
-public sealed record StorePublicPaymentMethodsDto(bool CashAtCounter, bool CashOnDelivery, bool ManualTransfer);
+public sealed record StorePublicPaymentMethodsDto(bool CashAtCounter, bool CashOnDelivery);
 
 /// <summary>
 /// One branch on the public surface (ST-09, §D.10 allow-list): name, public
@@ -927,7 +912,16 @@ public enum StoreDomainStatus { Pending, Verified, Active }
 /// deleting and re-registering the domain, never by re-reading.
 /// </summary>
 public sealed record StoreDomainDto(Guid Id, string Host, StoreDomainStatus Status, bool IsPrimary,
-    DateTime CreatedAtUtc, DateTime? VerifiedAtUtc);
+    DateTime CreatedAtUtc, DateTime? VerifiedAtUtc,
+    // Pending registrations expire (C-A03); null once verified/active.
+    DateTime? PendingExpiresAtUtc = null,
+    // Review R3 (C-2/H-4): serving truth from the resolver's own legs —
+    // Active + primary + store Active/public + tenant Active +
+    // store.custom_domain entitlement. IsServing is the ONLY "Live"
+    // signal; NotServingReason is a stable code when it is false:
+    // pending_verification | not_primary | store_not_active |
+    // store_not_public | tenant_not_active | not_entitled.
+    bool IsServing = false, string? NotServingReason = null);
 
 /// <summary>Registers a custom domain for the tenant's store. The host is
 /// normalized server-side (lowercase, no scheme/port/path, no trailing
@@ -1083,7 +1077,7 @@ public interface IStoreService
     Task<StoreResult<StoreDto>> SuspendAsync(ChangeStoreStatusRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreDto>> ReactivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreDto>> CloseAsync(ChangeStoreStatusRequest request, CancellationToken ct = default);
-    Task<StorePage<StoreAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default);
+    Task<StoreResult<StorePage<StoreAuditDto>>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default);
 
     // Branch operations (ST-03). Every branch is resolved strictly inside the
     // caller's own store: a branch id from another store — or another tenant — is
@@ -1141,7 +1135,7 @@ public interface IStoreService
 
     // Branch payment methods (D-125, B-07): the dedicated operation for the
     // branch's accepted payment methods (cash at counter / cash on delivery
-    // / manual transfer). Fresh store.manage guard; a Closed branch is
+    //  ). Fresh store.manage guard; a Closed branch is
     // frozen; a no-change request succeeds without a save or an audit row.
 
     Task<StoreResult<StoreBranchDto>> UpdateBranchPaymentMethodsAsync(Guid branchId, UpdateBranchPaymentMethodsRequest request, CancellationToken ct = default);
@@ -1291,7 +1285,6 @@ public interface IBranchTableResolver
 public sealed record BranchOrderingSettingsDto(Guid BranchId,
     decimal TaxRatePercent, decimal? Latitude, decimal? Longitude,
     bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
-    bool ManualTransferEnabled = true,
     int TableSessionLifetimeHours = 12,
     decimal? DiscountApprovalThresholdPercent = null,
     decimal ServiceChargeRatePercent = 0m);
@@ -1320,6 +1313,17 @@ public interface IStoreBranchFactsReader
     /// <summary>Batch twin: facts for the branches that exist in the
     /// tenant (missing/foreign absent), one query for the set.</summary>
     Task<IReadOnlyList<StoreBranchFactsDto>> GetBranchFactsAsync(Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default);
+}
+
+/// <summary>Current usage for safer plan downgrades (B-10), trusted server
+/// callers with explicit tenant. ActiveBranches counts Active branches;
+/// channel flags mean at least one non-Closed branch has it configured;
+/// UsesCustomDomain means an Active primary domain exists.</summary>
+public sealed record StoreUsageDto(int ActiveBranches, bool UsesDineIn, bool UsesTakeaway,
+    bool UsesWhatsApp, bool UsesDelivery, bool UsesCustomDomain);
+public interface IStoreUsageReader
+{
+    Task<StoreUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default);
 }
 
 /// <summary>The permission names Store operations are authorized against. They are the
@@ -1415,6 +1419,11 @@ public static class StoreFeatureKeys
     /// tenant can customize; until then the feature reads false by design.
     /// </summary>
     public const string StorefrontCustomization = "storefront.customization";
+
+    /// <summary>Boolean feature (D-150): plan grants custom-domain serving.
+    /// Fail closed like every key; existing plans need this feature added
+    /// before domains can be created/verified/promoted or resolve.</summary>
+    public const string CustomDomain = "store.custom_domain";
 }
 
 /// <summary>
@@ -1455,4 +1464,13 @@ public interface IStorePermissionChecker
     /// Fail closed: no user, or no permission, means false.
     /// </summary>
     Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default);
+}
+
+/// <summary>Audit F-04: permanent tenant deletion purge. Trusted system
+/// callers only (Integration TenantDeleted handler); idempotent. Audit
+/// logs are retained (forensic basis, no customer PII); everything else
+/// tenant-owned in this module is deleted, releasing slug/host names.</summary>
+public interface ITenantDataPurge
+{
+    Task PurgeTenantDataAsync(Guid tenantId, CancellationToken ct = default);
 }

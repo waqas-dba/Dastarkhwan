@@ -135,7 +135,7 @@ public sealed class SubscriptionDbContext : DbContext
             // MIGRATION-ONLY INDEX — deliberately absent from this model (DBA-5, D-055):
             // migration 20261204120000_AddPaymentReferenceUniqueIndex creates the
             // PostgreSQL partial unique index UX_SUB_ManualPayments_Method_Reference on
-            // (upper("Method"), upper("Reference")) WHERE "Status" <> 'Rejected' — the
+            // (upper("Method"), upper("Reference")) WHERE "Status" NOT IN ('Rejected','Expired','Withdrawn') — the
             // database arbiter that one real-world payment reference pays for exactly
             // one invoice (D-031). It is an expression index with a predicate, which
             // EF Core cannot model: a plain HasIndex here would make the snapshot claim

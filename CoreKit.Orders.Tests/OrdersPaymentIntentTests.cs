@@ -59,10 +59,10 @@ public sealed class OrdersPaymentIntentTests : IDisposable
         var s = Build();
 
         var result = await s.Service.CreateStaffOrderAsync(
-            OrdersSeed.StaffRequest(s, "intent-1") with { PaymentIntent = OrderPaymentIntent.CashOnDelivery });
+            OrdersSeed.StaffRequest(s, "intent-1") with { PaymentIntent = OrderPaymentIntent.CashAtCounter });
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
-        Assert.Equal(OrderPaymentIntent.CashOnDelivery, result.Value!.PaymentIntent);
+        Assert.Equal(OrderPaymentIntent.CashAtCounter, result.Value!.PaymentIntent);
         // Intent is not payment: confirmation still happens staff-side.
         Assert.Equal(PaymentStatus.Unpaid, result.Value.PaymentStatus);
     }
@@ -71,10 +71,10 @@ public sealed class OrdersPaymentIntentTests : IDisposable
     public async Task A_staff_order_with_a_disabled_intent_is_refused_and_creates_nothing()
     {
         var s = Build();
-        _settings.CashOnDeliveryEnabled = false;
+        _settings.CashAtCounterEnabled = false;
 
         var result = await s.Service.CreateStaffOrderAsync(
-            OrdersSeed.StaffRequest(s, "intent-2") with { PaymentIntent = OrderPaymentIntent.CashOnDelivery });
+            OrdersSeed.StaffRequest(s, "intent-2") with { PaymentIntent = OrderPaymentIntent.CashAtCounter });
 
         Assert.False(result.IsSuccess);
         Assert.Equal("orders.payment_method_not_eligible", result.Failure!.Code);
@@ -86,8 +86,7 @@ public sealed class OrdersPaymentIntentTests : IDisposable
     public async Task Each_disabled_method_refuses_only_its_own_intent()
     {
         var s = Build();
-        _settings.ManualTransferEnabled = false;
-
+        // D-149: manual transfer is always refused for new placement.
         var refused = await s.Service.CreateStaffOrderAsync(
             OrdersSeed.StaffRequest(s, "intent-3a") with { PaymentIntent = OrderPaymentIntent.ManualTransfer });
         Assert.False(refused.IsSuccess);
@@ -105,7 +104,6 @@ public sealed class OrdersPaymentIntentTests : IDisposable
         var s = Build();
         _settings.CashAtCounterEnabled = false;
         _settings.CashOnDeliveryEnabled = false;
-        _settings.ManualTransferEnabled = false;
 
         var result = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "intent-4"));
 
@@ -117,11 +115,11 @@ public sealed class OrdersPaymentIntentTests : IDisposable
     public async Task A_public_order_with_a_disabled_intent_is_refused_with_the_specific_code()
     {
         var s = Build();
-        _settings.CashOnDeliveryEnabled = false;
+        _settings.CashAtCounterEnabled = false;
 
         var result = await s.Service.PlacePublicOrderAsync(
             OrdersSeed.Slug, OrdersSeed.BranchCode,
-            OrdersSeed.PublicRequest(s, "intent-5") with { PaymentIntent = OrderPaymentIntent.CashOnDelivery });
+            OrdersSeed.PublicRequest(s, "intent-5") with { PaymentIntent = OrderPaymentIntent.CashAtCounter });
 
         Assert.False(result.IsSuccess);
         // NOT collapsed to orders.not_found: the branch's accepted methods
@@ -137,23 +135,23 @@ public sealed class OrdersPaymentIntentTests : IDisposable
 
         var placed = await s.Service.PlacePublicOrderAsync(
             OrdersSeed.Slug, OrdersSeed.BranchCode,
-            OrdersSeed.PublicRequest(s, "intent-6") with { PaymentIntent = OrderPaymentIntent.ManualTransfer });
+            OrdersSeed.PublicRequest(s, "intent-6") with { PaymentIntent = OrderPaymentIntent.CashAtCounter });
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var page = await s.Service.ListOrdersAsync(new OrderListQuery());
         var summary = Assert.Single(page.Items);
         var detail = await s.Service.GetOrderAsync(summary.Id);
         Assert.True(detail.IsSuccess, detail.Failure?.Code);
-        Assert.Equal(OrderPaymentIntent.ManualTransfer, detail.Value!.PaymentIntent);
+        Assert.Equal(OrderPaymentIntent.CashAtCounter, detail.Value!.PaymentIntent);
 
         var staffReceipt = await s.Service.GetReceiptAsync(summary.Id);
         Assert.True(staffReceipt.IsSuccess, staffReceipt.Failure?.Code);
-        Assert.Equal(OrderPaymentIntent.ManualTransfer, staffReceipt.Value!.PaymentIntent);
+        Assert.Equal(OrderPaymentIntent.CashAtCounter, staffReceipt.Value!.PaymentIntent);
 
         var publicReceipt = await s.Service.GetPublicReceiptAsync(
             OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
         Assert.True(publicReceipt.IsSuccess, publicReceipt.Failure?.Code);
-        Assert.Equal(OrderPaymentIntent.ManualTransfer, publicReceipt.Value!.PaymentIntent);
+        Assert.Equal(OrderPaymentIntent.CashAtCounter, publicReceipt.Value!.PaymentIntent);
     }
 
     [Fact]
@@ -196,7 +194,7 @@ public sealed class OrdersPaymentIntentTests : IDisposable
         _validator.UnitPrices[s.BurgerItemId] = 790m;
 
         var result = await s.Service.PlacePublicOrderAtMainBranchAsync(
-            OrdersSeed.Slug, OrdersSeed.PublicRequest(s, "main-1"));
+            OrdersSeed.Slug, OrdersSeed.PublicRequest(s, "main-1", expectedTotal: 1580m));
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
         var page = await s.Service.ListOrdersAsync(new OrderListQuery());

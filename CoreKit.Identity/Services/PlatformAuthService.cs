@@ -15,6 +15,7 @@ using Microsoft.IdentityModel.JsonWebTokens;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using FluentValidation;
+using CoreKit.Identity.Validation;
 
 namespace CoreKit.Identity.Services;
 
@@ -71,12 +72,19 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default)
     {
-        // Shape validation: failures answer with the same generic error as every
-        // other failure in this service, so nothing about the account is revealed.
+        // Audit A-04: password alone must not enroll an attacker-controlled
+        // authenticator. Beginning enrollment requires EITHER an existing
+        // authenticated platform session for the same user (this endpoint)
+        // OR an admin-issued enrollment token (setup-with-token). A sole
+        // administrator enrolls while MFA is still optional (session path)
+        // before RequireMfa is switched on — see D-149/deployment notes.
         if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
             return IdentityErrors.InvalidCredentials;
         var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null) return authError!;
+        if (!_currentUser.IsAuthenticated || _currentUser.UserId != user.Id
+            || !await _members.IsPlatformMemberAsync(user.Id, ct))
+            return IdentityErrors.InvalidCredentials;
         return await BeginEnrollmentCoreAsync(user, ct);
     }
 
@@ -110,6 +118,10 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     public async Task<IdentityResult<PlatformAuthResponse>> BeginMfaEnrollmentWithTokenAsync(PlatformAuthRequest request, string enrollmentToken, CancellationToken ct = default)
     {
+        // E-09: whole-request shape (credentials + bounded token).
+        if (!(await new PlatformMfaSetupWithTokenRequestValidator()
+                .ValidateAsync(new PlatformMfaSetupWithTokenRequest(request, enrollmentToken), ct)).IsValid)
+            return IdentityErrors.InvalidCredentials;
         if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
             return IdentityErrors.InvalidCredentials;
         // The lookup is normalized (mixed-case addresses must work) and EVERY failure
@@ -168,8 +180,8 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         user.PlatformTotpSecret = _totp.ProtectSecret(secret);
         user.PlatformTotpEnabled = false;
         user.PlatformTotpLastUsedStep = null;
-        user.PlatformTotpFailedCount = 0;
-        user.PlatformTotpLockoutEnd = null;
+        // Audit A-04: beginning enrollment must NOT reset TOTP failure /
+        // lockout state (that laundered guessing budgets).
         user.EnrollmentToken = null; // consume any existing token
         user.EnrollmentTokenExpiresAt = null;
         await _db.SaveChangesAsync(ct);
@@ -344,7 +356,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         else
             expiresAt = _time.GetUtcNow().UtcDateTime.AddMinutes(_jwt.PlatformAccessTokenMinutes);
 
-        _tokenRevocation.Revoke(jti, expiresAt);
+        await _tokenRevocation.RevokeAsync(_db, jti, expiresAt, _time.GetUtcNow().UtcDateTime, ct);
         _logger.LogInformation("Platform token revoked: user={UserId} jti={Jti}", userId, jti);
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformTokenRevoked, userId, null, ct);
         return CoreKit.Identity.Common.IdentityResult.Success();

@@ -13,10 +13,16 @@ public sealed partial class SubscriptionService
         var now = UtcNow;
         // Platform/system operation: cross-tenant by design (permission-guarded).
         // The lifecycle worker runs with no tenant context and processes every tenant's due rows.
+        // Audit B-03: the selection must cover every row IsLifecycleDue
+        // accepts — in particular a reached CancelAtUtc on a Suspended (or
+        // pre-grace-end PastDue) row, which previously was never selected
+        // and sat in limbo forever.
         var due = await _db.Subscriptions.IgnoreQueryFilters().Where(x =>
                 ((x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.Trialing)
                     && x.CurrentPeriodEndsAtUtc != null && x.CurrentPeriodEndsAtUtc <= now)
-                || (x.Status == SubscriptionStatus.PastDue && x.GraceEndsAtUtc != null && x.GraceEndsAtUtc <= now))
+                || (x.Status == SubscriptionStatus.PastDue && x.GraceEndsAtUtc != null && x.GraceEndsAtUtc <= now)
+                || (x.CancelAtUtc != null && x.CancelAtUtc <= now
+                    && x.Status != SubscriptionStatus.Cancelled && x.Status != SubscriptionStatus.Expired))
             .OrderBy(x => x.CurrentPeriodEndsAtUtc).Take(limit).ToListAsync(ct);
         // Platform/system operation: cross-tenant by design (permission-guarded).
         var overdueInvoices = await _db.Invoices.IgnoreQueryFilters().Where(x => x.Status == InvoiceStatus.Issued && x.DueAtUtc <= now)
@@ -242,6 +248,25 @@ public sealed partial class SubscriptionService
                         else
                         {
                             string? versionMoveNote = null;
+                            // M-4: re-check the scheduled change against
+                            // current usage at renewal. If usage grew past
+                            // the pending plan, renew on the CURRENT plan
+                            // terms and keep the change pending (audited)
+                            // instead of stranding the tenant.
+                            if (changedPlan
+                                && await PendingDowngradeBlockAsync(row, version.Id, ct) is { } block)
+                            {
+                                _logger?.LogWarning(
+                                    "Scheduled plan change for tenant {TenantId} held at renewal: {Block}",
+                                    row.TenantId, block);
+                                await AddAuditAsync(row.TenantId, "subscription.plan_change_blocked",
+                                    "subscription", row.Id, block, ct);
+                                versionMoveNote = "Scheduled plan change held: current usage exceeds the pending plan.";
+                                changedPlan = false;
+                                targetCycle = row.BillingCycle;
+                                version = await _db.PlanVersions.Include(x => x.Plan)
+                                    .FirstOrDefaultAsync(x => x.Id == row.PlanVersionId, ct) ?? version;
+                            }
                             if (changedPlan)
                             {
                                 row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;

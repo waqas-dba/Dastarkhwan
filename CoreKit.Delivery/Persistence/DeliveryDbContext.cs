@@ -27,6 +27,7 @@ public sealed class DeliveryDbContext : DbContext
     public DbSet<DeliveryJob> Jobs => Set<DeliveryJob>();
     public DbSet<DeliveryHistory> History => Set<DeliveryHistory>();
     public DbSet<DeliveryAuditLog> AuditLogs => Set<DeliveryAuditLog>();
+    public DbSet<DeliveryAssignmentHistory> AssignmentHistory => Set<DeliveryAssignmentHistory>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -35,8 +36,12 @@ public sealed class DeliveryDbContext : DbContext
         {
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("DEL_BranchDeliverySettings", t =>
+            {
                 t.HasCheckConstraint("CK_DEL_BranchDeliverySettings_AreaType",
-                    "\"AreaType\" IN ('radius','polygon')"));
+                    "\"AreaType\" IN ('radius','polygon')");
+                t.HasCheckConstraint("CK_DEL_BranchDeliverySettings_Money",
+                    "\"FeeAmount\" >= 0 AND (\"RadiusKm\" IS NULL OR \"RadiusKm\" > 0)");
+            });
             e.HasKey(x => x.Id);
             e.Property(x => x.FeeAmount).HasPrecision(18, 2);
             e.Property(x => x.RadiusKm).HasPrecision(8, 2);
@@ -47,13 +52,17 @@ public sealed class DeliveryDbContext : DbContext
         b.Entity<DeliveryJob>(e =>
         {
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("DEL_DeliveryJobs");
+            e.ToTable("DEL_DeliveryJobs", t =>
+                t.HasCheckConstraint("CK_DEL_DeliveryJobs_Status",
+                    "\"Status\" IN ('AwaitingDispatch','Dispatched','Delivered','DeliveryFailed')"));
             e.HasKey(x => x.Id);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => x.OrderId).IsUnique();
             e.HasIndex(x => new { x.TenantId, x.BranchId, x.Status });
             e.HasMany(x => x.History).WithOne(x => x.Job)
+                .HasForeignKey(x => x.JobId).OnDelete(DeleteBehavior.Cascade);
+            e.HasMany(x => x.AssignmentHistory).WithOne(x => x.Job)
                 .HasForeignKey(x => x.JobId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<DeliveryHistory>(e =>
@@ -64,6 +73,14 @@ public sealed class DeliveryDbContext : DbContext
             e.Property(x => x.FromStatus).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ToStatus).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Reason).HasMaxLength(500);
+            e.HasIndex(x => x.OrderId);
+            e.HasIndex(x => x.JobId);
+        });
+        b.Entity<DeliveryAssignmentHistory>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("DEL_DeliveryAssignmentHistory");
+            e.HasKey(x => x.Id);
             e.HasIndex(x => x.OrderId);
             e.HasIndex(x => x.JobId);
         });

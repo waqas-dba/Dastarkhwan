@@ -109,7 +109,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.HasIndex("MenuItemId", "BranchId")
                         .IsUnique();
 
-                    b.ToTable("CAT_BranchItemOverrides", "catalog");
+                    b.ToTable("CAT_BranchItemOverrides", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_BranchItemOverrides_Price", "\"Price\" IS NULL OR CAST(\"Price\" AS NUMERIC) >= 0");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogImportRow", b =>
@@ -138,10 +141,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<string>("ModifierGroupsJson")
                         .HasColumnType("text");
-
-                    b.Property<string>("NameUrdu")
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
 
                     b.Property<string>("PrepNotes")
                         .HasMaxLength(1000)
@@ -270,10 +269,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
 
-                    b.Property<string>("NameUrdu")
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
-
                     b.Property<DateTime?>("PublishedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -305,6 +300,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasAlternateKey("TenantId", "Id");
+
                     b.HasIndex("StoreId")
                         .IsUnique()
                         .HasFilter("\"IsDefault\"");
@@ -313,7 +310,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasIndex("TenantId", "StoreId");
 
-                    b.ToTable("CAT_Menus", "catalog");
+                    b.ToTable("CAT_Menus", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_Menus_Status", "\"Status\" IN ('Draft','Archived')");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogMenuBranch", b =>
@@ -367,10 +367,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
 
-                    b.Property<string>("DescriptionUrdu")
-                        .HasMaxLength(1000)
-                        .HasColumnType("character varying(1000)");
-
                     b.Property<bool>("DineIn")
                         .HasColumnType("boolean");
 
@@ -409,8 +405,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasIndex("ProductId");
 
-                    b.HasIndex("SectionId");
-
                     b.HasIndex("MenuId", "ProductId")
                         .IsUnique()
                         .HasDatabaseName("IX_CAT_MenuItems_MenuId_ProductId_Unsectioned_Unique")
@@ -423,7 +417,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasIndex("MenuId", "SectionId", "DisplayOrder");
 
-                    b.ToTable("CAT_MenuItems", "catalog");
+                    b.ToTable("CAT_MenuItems", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_MenuItems_Price", "\"Price\" IS NULL OR CAST(\"Price\" AS NUMERIC) >= 0");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogMenuSection", b =>
@@ -455,10 +452,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .IsRequired()
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
-
-                    b.Property<string>("NameUrdu")
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
 
                     b.Property<DateTime?>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -505,10 +498,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .IsRequired()
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
-
-                    b.Property<string>("NameUrdu")
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
 
                     b.Property<decimal>("PriceDelta")
                         .HasPrecision(18, 2)
@@ -566,10 +555,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
 
-                    b.Property<string>("NameUrdu")
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
-
                     b.Property<Guid>("ProductId")
                         .HasColumnType("uuid");
 
@@ -621,10 +606,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(2000)
                         .HasColumnType("character varying(2000)");
 
-                    b.Property<string>("DescriptionUrdu")
-                        .HasMaxLength(2000)
-                        .HasColumnType("character varying(2000)");
-
                     b.Property<string>("ImageUrl")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
@@ -634,10 +615,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<string>("Name")
                         .IsRequired()
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
-
-                    b.Property<string>("NameUrdu")
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
 
@@ -659,11 +636,16 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasAlternateKey("TenantId", "Id");
+
                     b.HasIndex("StoreId", "IsActive");
 
                     b.HasIndex("TenantId", "StoreId");
 
-                    b.ToTable("CAT_Products", "catalog");
+                    b.ToTable("CAT_Products", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_Products_BasePrice", "\"BasePrice\" IS NULL OR CAST(\"BasePrice\" AS NUMERIC) >= 0");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogProductVariant", b =>
@@ -693,10 +675,6 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
 
-                    b.Property<string>("NameUrdu")
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
-
                     b.Property<decimal>("Price")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
@@ -717,7 +695,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.HasIndex("ProductId", "Name")
                         .IsUnique();
 
-                    b.ToTable("CAT_ProductVariants", "catalog");
+                    b.ToTable("CAT_ProductVariants", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_ProductVariants_Price", "CAST(\"Price\" AS NUMERIC) >= 0");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogPublishedMenu", b =>
@@ -810,7 +791,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasOne("CoreKit.Catalog.Domain.CatalogMenuSection", "Section")
                         .WithMany("Items")
-                        .HasForeignKey("SectionId")
+                        .HasForeignKey("MenuId", "SectionId")
+                        .HasPrincipalKey("MenuId", "Id")
                         .OnDelete(DeleteBehavior.Restrict);
 
                     b.Navigation("Menu");

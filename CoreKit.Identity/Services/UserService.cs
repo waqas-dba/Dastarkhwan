@@ -1,4 +1,5 @@
 using CoreKit.Identity.Common;
+using CoreKit.Identity.Constants;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Models;
 using CoreKit.Identity.Normalization;
@@ -32,6 +33,7 @@ public sealed class UserService : IUserService
     private readonly IPlatformMemberProvider? _platformMembers;
     private readonly IValidator<CreateUserRequest> _createValidator;
     private readonly IValidator<UpdateUserRequest> _updateValidator;
+    private readonly IIdentityAuditRecorder _audit;
 
     public UserService(
         IUserRepository userRepository,
@@ -46,7 +48,8 @@ public sealed class UserService : IUserService
         IMemoryCache? cache = null,
         IValidator<CreateUserRequest>? createValidator = null,
         IValidator<UpdateUserRequest>? updateValidator = null,
-        IPlatformMemberProvider? platformMembers = null)
+        IPlatformMemberProvider? platformMembers = null,
+        IIdentityAuditRecorder? audit = null)
     {
         _userRepository = userRepository;
         _db = db;
@@ -61,6 +64,7 @@ public sealed class UserService : IUserService
         // Optional (D-146A): platform membership lives in Access; when the
         // host composes the provider, user DTOs carry IsPlatformMember.
         _platformMembers = platformMembers;
+        _audit = audit ?? NoOpIdentityAuditRecorder.Instance;
         // Optional so hand-built instances (tools, tests) keep working; production
         // composition supplies the registered validators (AddIdentity).
         _createValidator = createValidator ?? new CreateUserRequestValidator();
@@ -158,12 +162,16 @@ public sealed class UserService : IUserService
             DisplayName = displayName,
             IsActive = request.IsActive,
             EmailConfirmed = false,
+            // Audit A-12: admin-known credential is one-time.
+            MustChangePassword = true,
             CreatedAt = Now()
         };
 
         if (!await _userRepository.CreateAsync(user, ct))
             return IdentityErrors.Conflict("A user with this email or mobile number already exists.");
 
+        await _audit.RecordAsync(IdentityAuditEventTypes.AdminUserCreated, user.Id,
+            $"actor:{_currentUser.UserId}", ct);
         return await LoadDtoAsync(user.Id, ct);
     }
 
@@ -242,7 +250,8 @@ public sealed class UserService : IUserService
                     now,
                     bumpSecurityVersion: true,
                     revokeSessions: true,
-                    ct);
+                    ct,
+                    mustChangePassword: true);
 
                 if (reset != CredentialUpdateResult.Updated)
                     return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
@@ -272,7 +281,18 @@ public sealed class UserService : IUserService
                         user.DisplayName = cleanedDisplayName;
 
                     if (reactivating)
+                    {
                         user.IsActive = true;
+                        // Audit A-05: reactivation voids a pending deletion
+                        // request — it must never execute against a live
+                        // account later.
+                        var pending = await _db.AccountDeletionRequests
+                            .Where(x => x.UserId == id
+                                && x.Status == AccountDeletionRequestStatus.Pending)
+                            .ToListAsync(innerCt);
+                        foreach (var p in pending)
+                            p.Status = AccountDeletionRequestStatus.Cancelled;
+                    }
 
                     user.UpdatedAt = now;
 
@@ -319,7 +339,8 @@ public sealed class UserService : IUserService
                         now,
                         bumpSecurityVersion: true,
                         revokeSessions: true,
-                        innerCt);
+                        innerCt,
+                        mustChangePassword: true);
 
                     if (reset != CredentialUpdateResult.Updated)
                     {
@@ -338,6 +359,11 @@ public sealed class UserService : IUserService
         if (deactivating || newPasswordHash is not null)
             _cache?.Remove(SecurityVersionCacheKeys.For(id));
 
+        await _audit.RecordAsync(
+            newPasswordHash is not null
+                ? IdentityAuditEventTypes.AdminPasswordReset
+                : IdentityAuditEventTypes.AdminUserUpdated,
+            id, $"actor:{actorId}", ct);
         return await LoadDtoAsync(id, ct);
     }
 
@@ -384,6 +410,8 @@ public sealed class UserService : IUserService
             return txError;
 
         _cache?.Remove(SecurityVersionCacheKeys.For(id));
+        await _audit.RecordAsync(IdentityAuditEventTypes.AdminUserDeleted, id,
+            $"actor:{_currentUser.UserId}", ct);
         return Common.IdentityResult.Success();
     }
 

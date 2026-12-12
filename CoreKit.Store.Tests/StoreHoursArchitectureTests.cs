@@ -38,7 +38,11 @@ public sealed class StoreHoursArchitectureTests
         {
             Path.Combine("Persistence", "StoreDbContext.cs"),
             Path.Combine("Services", "StoreService.Hours.cs"),
-            Path.Combine("Services", "StoreResolver.cs")
+            Path.Combine("Services", "StoreResolver.cs"),
+            // F-04 purge + C-A05 completeness: service partials anchored on
+            // tenant-scoped branch/store rows like the hours partial.
+            Path.Combine("Services", "StoreService.Purge.cs"),
+            Path.Combine("Services", "StoreService.Completeness.cs")
         };
         var offenders = Directory
             .EnumerateFiles(storeDir, "*.cs", SearchOption.AllDirectories)

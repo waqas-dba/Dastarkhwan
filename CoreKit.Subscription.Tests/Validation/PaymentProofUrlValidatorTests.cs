@@ -26,8 +26,10 @@ public sealed class PaymentProofUrlValidatorTests
             "/media/files/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef.jpg")).IsValid);
 
     [Fact]
-    public void Absolute_https_url_is_valid()
-        => Assert.True(_validator.Validate(WithProof("https://example.com/receipts/abc123.png")).IsValid);
+    public void Absolute_https_url_is_rejected_B09()
+        // B-09: proof must be this tenant's uploaded media, never an
+        // external URL the tenant controls.
+        => Assert.False(_validator.Validate(WithProof("https://example.com/receipts/abc123.png")).IsValid);
 
     [Theory]
     [InlineData("javascript:alert(1)")]

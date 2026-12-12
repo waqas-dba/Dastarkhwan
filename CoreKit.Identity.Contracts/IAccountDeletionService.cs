@@ -21,7 +21,11 @@ public interface IAccountDeletionService
     /// their account. Idempotent: a user with a Pending request gets that
     /// request back, never a second one. The last active administrator is
     /// refused (the platform must never lock itself out).</summary>
-    Task<IdentityResult<AccountDeletionRequestDto>> RequestAsync(CancellationToken ct = default);
+    Task<IdentityResult<AccountDeletionRequestDto>> RequestAsync(AccountDeletionRequestInput input, CancellationToken ct = default);
+
+    /// <summary>Audit A-05: the current user cancels their own Pending
+    /// request (reachable after reactivation).</summary>
+    Task<IdentityResult<AccountDeletionRequestDto>> CancelOwnAsync(CancellationToken ct = default);
 
     /// <summary>The CURRENT user's latest deletion request, or not-found.</summary>
     Task<IdentityResult<AccountDeletionRequestDto>> GetOwnAsync(CancellationToken ct = default);

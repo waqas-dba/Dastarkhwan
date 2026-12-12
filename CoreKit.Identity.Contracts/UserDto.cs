@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace CoreKit.Identity.Models;
 
@@ -22,6 +22,10 @@ public sealed class UserDto
     /// platform sign-in (D-146A). The platform Users page previously read a
     /// field the backend never sent and showed every user as MFA "Off".</summary>
     public bool MfaEnrolled { get; set; }
+
+    /// <summary>Audit A-12: administrator-set password must be changed at
+    /// next sign-in; the client routes to change-password.</summary>
+    public bool MustChangePassword { get; set; }
 
     /// <summary>True when the user is an active platform member (D-146A).
     /// Populated on platform user administration reads; false elsewhere

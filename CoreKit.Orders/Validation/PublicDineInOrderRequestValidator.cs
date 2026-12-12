@@ -21,8 +21,8 @@ namespace CoreKit.Orders.Validation;
 /// per-field message ever reaches the anonymous caller, exactly as when
 /// the funnel produced the failure. The Token carries NO rule: it is the
 /// plane's credential, resolved (never shape-validated) through Store's
-/// ITableContextResolver. ExpectedTotal carries NO rule (audit S-1): the
-/// funnel's price_changed cross-check stays untouched.
+/// ITableContextResolver. ExpectedTotal is REQUIRED (audit D-09) so the funnel's
+/// price_changed cross-check always runs.
 /// </summary>
 public sealed class PublicDineInOrderRequestValidator : AbstractValidator<PublicDineInOrderRequest>
 {
@@ -46,6 +46,14 @@ public sealed class PublicDineInOrderRequestValidator : AbstractValidator<Public
         RuleFor(request => request.CustomerPhone)
             .Must(phone => OrdersPhone.Normalize(phone) is not null)
             .WithMessage("A valid Pakistani mobile number is required.");
+
+        // D-09: the customer-stated total is mandatory on the public
+        // planes — without it a price change between menu view and
+        // placement would silently charge the new total.
+        RuleFor(request => request.ExpectedTotal)
+            .Must(total => total is not null && total.Value >= 0
+                && decimal.Round(total.Value, 2) == total.Value)
+            .WithMessage("The expected total the customer saw is required.");
 
         RuleFor(request => request.IdempotencyKey)
             .Must(key => !string.IsNullOrWhiteSpace(key) && key.Length <= 120)

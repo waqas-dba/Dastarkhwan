@@ -155,14 +155,10 @@ public sealed class CatalogPublishingTests : IDisposable
         Assert.NotNull(item.ConcurrencyStamp);
 
         // Another editor saves first (stamp rotates)…
-        var first = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
-            "Chicken Burger", null, null, null, null, 475m, "PKR",
-            ConcurrencyStamp: product.ConcurrencyStamp));
+        var first = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Chicken Burger", null, null, 475m, "PKR", ConcurrencyStamp: product.ConcurrencyStamp));
         Assert.True(first.IsSuccess);
         // …the stale editor's full replace is refused, not silently applied.
-        var stale = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
-            "Stale Name", null, null, null, null, 100m, "PKR",
-            ConcurrencyStamp: product.ConcurrencyStamp));
+        var stale = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Stale Name", null, null, 100m, "PKR", ConcurrencyStamp: product.ConcurrencyStamp));
         Assert.False(stale.IsSuccess);
         Assert.Equal("catalog.concurrency_conflict", stale.Failure!.Code);
         Assert.Equal(409, stale.Failure.HttpStatus);
@@ -171,13 +167,12 @@ public sealed class CatalogPublishingTests : IDisposable
 
         // Item placements carry the same guard.
         var staleItem = await service.UpdateMenuItemAsync(menu.Id, item.Id,
-            new UpdateCatalogMenuItemRequest(null, 1m, null, null, 0, true, true, true, true, true,
-                ConcurrencyStamp: Guid.NewGuid()));
+            new UpdateCatalogMenuItemRequest(null, 1m, null, 0, true, true, true, true, true, ConcurrencyStamp: Guid.NewGuid()));
         Assert.False(staleItem.IsSuccess);
         Assert.Equal("catalog.concurrency_conflict", staleItem.Failure!.Code);
         // Legacy callers (no stamp) still save.
         var legacy = await service.UpdateMenuItemAsync(menu.Id, item.Id,
-            new UpdateCatalogMenuItemRequest(null, 460m, null, null, 0, true, true, true, true, true));
+            new UpdateCatalogMenuItemRequest(null, 460m, null, 0, true, true, true, true, true));
         Assert.True(legacy.IsSuccess);
     }
 
@@ -280,10 +275,9 @@ public sealed class CatalogPublishingTests : IDisposable
         await service.PublishMenuAsync(second.Id);
         // Edit the first menu's product AFTER publishing: unpublished changes
         // on that menu only.
-        await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
-            "Chicken Burger", null, null, null, null, 475m, "PKR"));
+        await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Chicken Burger", null, null, 475m, "PKR"));
 
-        var page = await service.ListMenusAsync(1, 20);
+        var page = (await service.ListMenusAsync(1, 20)).Value!;
         Assert.Equal(2, page.TotalCount);
         var first = page.Items.Single(m => m.Id == menu.Id);
         Assert.True(first.IsPublished);
@@ -304,8 +298,7 @@ public sealed class CatalogPublishingTests : IDisposable
         await service.PublishMenuAsync(menu.Id);
 
         // Edit the draft: the menu now differs from its snapshot…
-        await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
-            "Chicken Burger", null, null, null, null, 475m, "PKR"));
+        await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Chicken Burger", null, null, 475m, "PKR"));
         var detail = await service.GetMenuAsync(menu.Id);
         Assert.True(detail.Value!.Menu.HasUnpublishedChanges);
         // …while customers still see the frozen 450.
@@ -358,7 +351,7 @@ public sealed class CatalogPublishingTests : IDisposable
         // A group demanding 2 selections that offers only 1 active choice can
         // never be satisfied by a customer — publishing it would break ordering.
         var group = (await service.CreateModifierGroupAsync(product.Id,
-            new CreateCatalogModifierGroupRequest("Pick two sauces", null, true, 2, 2))).Value!;
+            new CreateCatalogModifierGroupRequest("Pick two sauces", true, 2, 2))).Value!;
         await service.CreateModifierAsync(product.Id, group.Id,
             new CreateCatalogModifierRequest("Garlic", PriceDelta: 0m));
 
@@ -394,7 +387,7 @@ public sealed class CatalogPublishingTests : IDisposable
         var service = Service();
         // The default menu cannot be archived — publish a second menu instead.
         var seasonal = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Seasonal"))).Value!;
-        var product = (await service.ListProductsAsync(1, 20, null)).Items[0];
+        var product = (await service.ListProductsAsync(1, 20, null)).Value!.Items[0];
         await service.AddMenuItemAsync(seasonal.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.PublishMenuAsync(seasonal.Id);
         // While published and Draft, the seasonal menu IS the public menu

@@ -509,20 +509,18 @@ public sealed partial class CatalogService
                     continue;
                 }
                 frozenGroups.Add(new CatalogPublishedModifierGroup(
-                    group.Id, group.Name, group.NameUrdu, group.IsRequired,
+                    group.Id, group.Name, group.IsRequired,
                     group.MinSelections, group.MaxSelections,
                     activeModifiers.Select(m => new CatalogPublishedModifier(
-                        m.Id, m.Name, m.NameUrdu, m.PriceDelta)).ToArray()));
+                        m.Id, m.Name, m.PriceDelta)).ToArray()));
             }
 
             return new CatalogPublishedItem(
-                item.Id, product.Id, product.Name, product.NameUrdu,
-                item.Description ?? product.Description, item.DescriptionUrdu ?? product.DescriptionUrdu,
-                product.ImageUrl,
+                item.Id, product.Id, product.Name, item.Description ?? product.Description, product.ImageUrl,
                 item.Price, product.BasePrice, product.Currency,
                 item.IsAvailable, item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
                 productVariants.Select(v => new CatalogPublishedVariant(
-                    v.Id, v.Name, v.NameUrdu, v.Price)).ToArray(),
+                    v.Id, v.Name, v.Price)).ToArray(),
                 frozenGroups,
                 (overridesByItem.GetValueOrDefault(item.Id) ?? Array.Empty<CatalogBranchItemOverride>())
                     .Select(o => new CatalogPublishedBranchOverride(o.BranchId, o.Price, o.IsAvailable)).ToArray(),
@@ -540,7 +538,7 @@ public sealed partial class CatalogService
                 .Select(ComposeItem).OfType<CatalogPublishedItem>().ToArray();
             if (frozenItems.Length > 0)
                 frozenSections.Add(new CatalogPublishedSection(
-                    section.Id, section.Name, section.NameUrdu, section.DisplayOrder, frozenItems));
+                    section.Id, section.Name, section.DisplayOrder, frozenItems));
         }
         var unsectioned = items.Where(i => i.SectionId is null || !sectionIds.Contains(i.SectionId.Value))
             .Select(ComposeItem).OfType<CatalogPublishedItem>().ToArray();

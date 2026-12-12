@@ -1,6 +1,7 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace CoreKit.Identity.Models;
 
@@ -44,8 +45,14 @@ public sealed class LoginResponse
 
     public DateTime AccessTokenExpiresAt { get; set; }
 
+    /// <summary>Audit A-01: the refresh token travels ONLY in the HttpOnly
+    /// dk_refresh cookie, never in a JSON body any script can read. The
+    /// property stays for server-internal issuance (cookie append, platform
+    /// login revocation) and is excluded from serialization.</summary>
+    [JsonIgnore]
     public string RefreshToken { get; set; } = null!;
 
+    [JsonIgnore]
     public DateTime RefreshTokenExpiresAt { get; set; }
 
     public UserDto User { get; set; } = null!;

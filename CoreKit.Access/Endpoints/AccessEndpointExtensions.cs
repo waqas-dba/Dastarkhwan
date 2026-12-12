@@ -1,4 +1,5 @@
-﻿using CoreKit.Access.Abstractions;
+using CoreKit.Access.Abstractions;
+using CoreKit.Access.Constants;
 using CoreKit.Access.Models;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
@@ -31,14 +32,20 @@ public static class AccessEndpointExtensions
             (await s.GetMyAccessAsync(ct)).ToHttpResult());
 
         // The permissions the application declared, to build a role from.
+        // E-08: endpoint filters mirror the service checks (the platform
+        // surface already had them; the tenant surface relied on the
+        // service alone).
         access.MapGet("/permissions", async (IAccessRoleService s, CancellationToken ct) =>
-            (await s.ListPermissionsAsync(ct)).ToHttpResult());
+            (await s.ListPermissionsAsync(ct)).ToHttpResult())
+            .RequireAccess(AccessPermissionNames.RolesRead);
 
         access.MapGet("/roles", async (IAccessRoleService s, CancellationToken ct) =>
-            (await s.ListAsync(ct)).ToHttpResult());
+            (await s.ListAsync(ct)).ToHttpResult())
+            .RequireAccess(AccessPermissionNames.RolesRead);
 
         access.MapGet("/roles/{id:guid}", async (Guid id, IAccessRoleService s, CancellationToken ct) =>
-            (await s.GetAsync(id, ct)).ToHttpResult());
+            (await s.GetAsync(id, ct)).ToHttpResult())
+            .RequireAccess(AccessPermissionNames.RolesRead);
 
         access.MapPost("/roles", async (CreateAccessRoleRequest r, IAccessRoleService s, CancellationToken ct) =>
         {
@@ -47,31 +54,33 @@ public static class AccessEndpointExtensions
             return result.IsSuccess
                 ? Results.Created($"{basePath}/roles/{result.Value.Id}", result.Value)
                 : result.ToHttpResult();
-        }).RequireRateLimiting(AccessWritePolicy);
+        }).RequireAccess(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
 
         access.MapPut("/roles/{id:guid}", async (Guid id, UpdateAccessRoleRequest r, IAccessRoleService s, CancellationToken ct) =>
             (await s.UpdateAsync(id, r, ct)).ToHttpResult())
-            .RequireRateLimiting(AccessWritePolicy);
+            .RequireAccess(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
 
         access.MapPut("/roles/{id:guid}/permissions", async (
                 Guid id, SetAccessRolePermissionsRequest r, IAccessRoleService s, CancellationToken ct) =>
             (await s.SetPermissionsAsync(id, r, ct)).ToHttpResult())
-            .RequireRateLimiting(AccessWritePolicy);
+            .RequireAccess(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
 
         access.MapDelete("/roles/{id:guid}", async (Guid id, IAccessRoleService s, CancellationToken ct) =>
             (await s.DeleteAsync(id, ct)).ToHttpResult())
-            .RequireRateLimiting(AccessWritePolicy);
+            .RequireAccess(AccessPermissionNames.RolesManage).RequireRateLimiting(AccessWritePolicy);
 
         access.MapGet("/users/{userId:guid}/roles", async (Guid userId, IAccessAssignmentService s, CancellationToken ct) =>
-            (await s.GetRolesAsync(userId, ct)).ToHttpResult());
+            (await s.GetRolesAsync(userId, ct)).ToHttpResult())
+            .RequireAccess(AccessPermissionNames.AssignmentsRead);
 
         access.MapPut("/users/{userId:guid}/roles", async (
                 Guid userId, SetAccessUserRolesRequest r, IAccessAssignmentService s, CancellationToken ct) =>
             (await s.SetRolesAsync(userId, r, ct)).ToHttpResult())
-            .RequireRateLimiting(AccessWritePolicy);
+            .RequireAccess(AccessPermissionNames.AssignmentsManage).RequireRateLimiting(AccessWritePolicy);
 
         access.MapGet("/audit", async (int? page, int? pageSize, IAccessAuditLog s, CancellationToken ct) =>
-            (await s.ListAsync(page ?? 1, pageSize ?? 50, ct)).ToHttpResult());
+            (await s.ListAsync(page ?? 1, pageSize ?? 50, ct)).ToHttpResult())
+            .RequireAccess(AccessPermissionNames.AuditRead);
 
         return app;
     }

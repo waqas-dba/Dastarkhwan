@@ -37,6 +37,7 @@ public sealed class AccountDeletionService : IAccountDeletionService
     private readonly IIdentityAuditRecorder _audit;
     private readonly TimeProvider _time;
     private readonly IMemoryCache? _cache;
+    private readonly IPasswordHasher _hasher;
 
     public AccountDeletionService(
         IdentityDbContext db,
@@ -48,7 +49,8 @@ public sealed class AccountDeletionService : IAccountDeletionService
         IIdentityEventPublisher eventPublisher,
         IIdentityAuditRecorder audit,
         TimeProvider time,
-        IMemoryCache? cache = null)
+        IMemoryCache? cache = null,
+        IPasswordHasher? hasher = null)
     {
         _db = db;
         _userRepository = userRepository;
@@ -60,11 +62,13 @@ public sealed class AccountDeletionService : IAccountDeletionService
         _audit = audit;
         _time = time;
         _cache = cache;
+        _hasher = hasher ?? new CoreKit.Identity.Security.PasswordHasher();
     }
 
     private DateTime Now() => _time.GetUtcNow().UtcDateTime;
 
-    public async Task<IdentityResult<AccountDeletionRequestDto>> RequestAsync(CancellationToken ct = default)
+    public async Task<IdentityResult<AccountDeletionRequestDto>> RequestAsync(
+        AccountDeletionRequestInput input, CancellationToken ct = default)
     {
         if (_currentUser.UserId is not { } userId)
             return IdentityErrors.AccessDenied("You must be signed in to request account deletion.");
@@ -73,39 +77,73 @@ public sealed class AccountDeletionService : IAccountDeletionService
         if (user is null)
             return IdentityErrors.NotFound("User");
 
-        // Idempotent: an existing Pending request is the answer — filing
-        // twice never creates a second request or re-runs the deactivation.
+        // Audit A-08: password step-up — a stolen access token alone must
+        // not deactivate/file deletion for the account.
+        if (input is null || string.IsNullOrEmpty(input.Password)
+            || _hasher.Verify(user.PasswordHash, input.Password) == PasswordCheckResult.Failed)
+            return IdentityErrors.WrongCurrentPassword;
+
         var pending = await PendingForAsync(userId, ct);
-        if (pending is not null)
+        if (pending is not null && !user.IsActive)
             return Common.IdentityResult.Success(ToDto(pending));
 
-        // The platform must never lock itself out: the last ACTIVE
-        // administrator cannot deactivate their own account away.
         if (user.IsActive && await _administratorGuard.IsLastActiveAdministratorAsync(userId, ct))
             return IdentityErrors.Conflict("The last active administrator cannot request account deletion.");
 
+        // Audit A-05: request row + deactivation commit in ONE transaction;
+        // a conflict leaves neither behind (no stuck Pending on a live
+        // account). A pre-existing Pending on a reactivated account is
+        // reconciled by deactivating again under the same request.
         var now = Now();
-        var request = new AccountDeletionRequest
+        var request = pending ?? new AccountDeletionRequest
         {
             Id = Guid.NewGuid(), UserId = userId,
             Status = AccountDeletionRequestStatus.Pending, RequestedAt = now
         };
-        _db.AccountDeletionRequests.Add(request);
-        await _db.SaveChangesAsync(ct);
-
-        // The deactivation leg: guarded, version-bumping, session-revoking —
-        // the same repository transition the administrative deactivation uses.
-        if (user.IsActive)
+        CoreKit.Identity.Common.IdentityError? txError = null;
+        var strategy = _db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
         {
-            var deactivated = await _userRepository.TryDeactivateAsync(
-                userId, user.SecurityVersion, now, ct);
-            if (deactivated != CredentialUpdateResult.Updated)
-                return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
-            _cache?.Remove(SecurityVersionCacheKeys.For(userId));
-        }
-
+            await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+            txError = null;
+            if (pending is null)
+            {
+                _db.AccountDeletionRequests.Add(request);
+                await _db.SaveChangesAsync(ct);
+            }
+            if (user.IsActive)
+            {
+                var deactivated = await _userRepository.TryDeactivateAsync(
+                    userId, user.SecurityVersion, now, ct);
+                if (deactivated != CredentialUpdateResult.Updated)
+                {
+                    txError = IdentityErrors.Conflict(
+                        "The account was changed by another request. Please try again.");
+                    await transaction.RollbackAsync(ct);
+                    _db.ChangeTracker.Clear();
+                    return;
+                }
+            }
+            await transaction.CommitAsync(ct);
+        });
+        if (txError is not null)
+            return txError;
+        _cache?.Remove(SecurityVersionCacheKeys.For(userId));
         await _audit.RecordAsync(IdentityAuditEventTypes.AccountDeletionRequested, userId, null, ct);
         return Common.IdentityResult.Success(ToDto(request));
+    }
+
+    public async Task<IdentityResult<AccountDeletionRequestDto>> CancelOwnAsync(CancellationToken ct = default)
+    {
+        if (_currentUser.UserId is not { } userId)
+            return IdentityErrors.AccessDenied("You must be signed in to cancel account deletion.");
+        var pending = await PendingForAsync(userId, ct);
+        if (pending is null)
+            return IdentityErrors.NotFound("Pending account deletion request");
+        pending.Status = AccountDeletionRequestStatus.Cancelled;
+        await _db.SaveChangesAsync(ct);
+        await _audit.RecordAsync(IdentityAuditEventTypes.AccountDeletionCancelled, userId, null, ct);
+        return Common.IdentityResult.Success(ToDto(pending));
     }
 
     public async Task<IdentityResult<AccountDeletionRequestDto>> GetOwnAsync(CancellationToken ct = default)
@@ -151,6 +189,15 @@ public sealed class AccountDeletionService : IAccountDeletionService
         var user = await _userRepository.FindForUpdateAsync(userId, ct);
         if (user is null)
             return IdentityErrors.NotFound("User");
+        // The filing leg deactivated via ExecuteUpdate, which bypasses the
+        // change tracker: a tracked snapshot can still read IsActive=true.
+        // Reload so the A-05 stale-request guard sees database truth.
+        if (_db.Entry(user).State != EntityState.Detached)
+            await _db.Entry(user).ReloadAsync(ct);
+        // Audit A-05: never execute against a reactivated (live) account.
+        if (user.IsActive)
+            return IdentityErrors.Conflict(
+                "The account is active again; the deletion request is stale and must be cancelled or re-filed.");
 
         CoreKit.Identity.Common.IdentityError? txError = null;
         AccountDeletionRequestDto? executed = null;

@@ -99,15 +99,11 @@ public sealed class OrdersBfixRound6Tests : IDisposable
     {
         var s = Build();
         // The burger's product-level prep notes, frozen on the published read.
-        _menuReader.Items[s.BurgerItemId] = new CatalogPublishedMenuItemReadDto(
-            s.BurgerItemId, "Chicken Burger", null,
-            new[] { new CatalogPublishedVariantReadDto(s.LargeVariantId, "Large", null) },
-            new[]
+        _menuReader.Items[s.BurgerItemId] = new CatalogPublishedMenuItemReadDto(s.BurgerItemId, "Chicken Burger", new[] { new CatalogPublishedVariantReadDto(s.LargeVariantId, "Large") }, new[]
             {
-                new CatalogPublishedModifierReadDto(s.CheeseId, "Extra Cheese", null, 80m),
-                new CatalogPublishedModifierReadDto(s.ColaId, "Cola", null, 60m)
-            },
-            "Toast the bun; extra crispy");
+                new CatalogPublishedModifierReadDto(s.CheeseId, "Extra Cheese", 80m),
+                new CatalogPublishedModifierReadDto(s.ColaId, "Cola", 60m)
+            }, "Toast the bun; extra crispy");
 
         var placed = await OrdersSeed.CreatePendingAsync(s, "b24-prep");
         var line = Assert.Single(placed.Items);
@@ -163,9 +159,8 @@ public sealed class OrdersBfixRound6Tests : IDisposable
                 Notes = "Call on arrival"
             });
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
-        var paid = await s.Service.RecordPaymentAsync(placed.Value!.Id,
-            new RecordOrderPaymentRequest(placed.Value.Total, OrderPaymentMethod.Cash, "b21-pay"));
-        Assert.True(paid.IsSuccess, paid.Failure?.Code);
+        // D-149: delivery cash is collected through the COD path.
+        await OrdersSeed.CollectCodAsync(s, placed.Value!);
 
         // Without the explicit irreversible confirmation, nothing happens.
         var unconfirmed = await s.Service.EraseTenantCustomerDataAsync(

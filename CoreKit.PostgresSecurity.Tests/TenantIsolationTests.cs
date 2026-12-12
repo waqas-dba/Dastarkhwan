@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 52 — not a curated subset.
+        // fact covers every policy the migrations created — all 63 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -86,7 +86,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             return list;
         });
 
-        Assert.Equal(52, tables.Count);
+        Assert.Equal(63, tables.Count); // R3: nine schemas
 
         foreach (var (schema, table) in tables)
         {

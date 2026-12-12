@@ -48,7 +48,7 @@ public sealed class CatalogEntitlementGateTests : IDisposable
         _entitlements.Granted = false;
 
         var create = await Service().CreateProductAsync(
-            new CreateCatalogProductRequest("Chicken Burger", null, null, null, null, 450m));
+            new CreateCatalogProductRequest("Chicken Burger", null, null, 450m));
         Assert.False(create.IsSuccess);
         Assert.Equal("catalog.entitlement_not_configured", create.Failure!.Code);
         Assert.Equal(403, create.Failure.HttpStatus);
@@ -70,7 +70,7 @@ public sealed class CatalogEntitlementGateTests : IDisposable
         _entitlements.Granted = true;
 
         var create = await Service().CreateProductAsync(
-            new CreateCatalogProductRequest("Chicken Burger", null, null, null, null, 450m));
+            new CreateCatalogProductRequest("Chicken Burger", null, null, 450m));
         Assert.True(create.IsSuccess);
     }
 }

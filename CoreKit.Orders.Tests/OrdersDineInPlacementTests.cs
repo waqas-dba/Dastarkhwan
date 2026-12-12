@@ -75,7 +75,7 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         => new(token,
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: key, ExpectedTotal: expectedTotal);
+            IdempotencyKey: key, ExpectedTotal: expectedTotal ?? 500m);
 
     // -- Eligibility legs (staff session-add path surfaces the house code) --
 
@@ -283,6 +283,9 @@ public sealed class OrdersDineInPlacementTests : IDisposable
 
         var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-table-oracle"));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        // Audit D-01: opening the session legitimately resolved the table;
+        // clear the log so the assertion below pins the receipt path only.
+        _tableNames.Calls.Clear();
 
         var receipt = await s.Service.GetPublicReceiptAsync(
             OrdersSeed.Slug, placed.Value!.OrderNumber, "03009998888");

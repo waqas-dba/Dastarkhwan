@@ -1,4 +1,4 @@
-﻿using CoreKit.Identity.Entities;
+using CoreKit.Identity.Entities;
 
 namespace CoreKit.Identity.Interfaces;
 
@@ -89,7 +89,15 @@ public interface IUserRepository
         DateTime now,
         bool bumpSecurityVersion,
         bool revokeSessions,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        bool mustChangePassword = false);
+
+    /// <summary>Audit A-15: atomically begins a password-reset request:
+    /// refuses (null) inside the cooldown window, else stamps the request
+    /// time and bumps <see cref="User.PasswordResetGeneration"/> so every
+    /// earlier reset link dies. Returns the new generation.</summary>
+    Task<int?> TryBeginPasswordResetAsync(
+        Guid userId, DateTime now, int cooldownSeconds, CancellationToken ct = default);
 
     /// <summary>
     /// Atomically deactivates an account under an expected-version guard, increments

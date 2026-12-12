@@ -199,7 +199,7 @@ public sealed class PlatformEnrollmentTokenTests : IDisposable
     {
         await IssueForStaffAsync();
 
-        var response = ResultAssert.Ok(await CreateService().BeginMfaEnrollmentAsync(StaffRequest()));
+        var response = ResultAssert.Ok(await CreateService(actorId: _env.StaffUserId).BeginMfaEnrollmentAsync(StaffRequest()));
 
         Assert.False(string.IsNullOrWhiteSpace(response.EnrollmentUri));
         var staff = await ReadUserAsync(_env.StaffUserId);

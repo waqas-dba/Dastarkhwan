@@ -76,7 +76,7 @@ public sealed partial class StoreService
         var name = CleanText(request.Name)!;
         // The sections unique is NOT active-only (STR-DB-004): a deactivated
         // section's name stays taken until the section is renamed.
-        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name == name, ct))
+        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower(), ct))
             return SectionNameTaken<BranchSectionDto>(name);
 
         var row = new BranchSection
@@ -88,7 +88,7 @@ public sealed partial class StoreService
         _db.BranchSections.Add(row);
         StageBranchChildAudit(store!, branch, "section.created", "section", row.Id, null);
         if (await TrySaveTablesAsync<BranchSectionDto>(ct, async () =>
-                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name == name, ct)
+                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower(), ct)
                     ? SectionNameTaken<BranchSectionDto>(name) : null) is { } saveFailure)
             return saveFailure;
         return StoreResult<BranchSectionDto>.Success(ToSectionDto(row));
@@ -115,7 +115,7 @@ public sealed partial class StoreService
         var name = CleanText(request.Name)!;
         if (name == row.Name && request.DisplayOrder == row.DisplayOrder)
             return StoreResult<BranchSectionDto>.Success(ToSectionDto(row)); // no change: no save, no audit
-        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name == name && x.Id != row.Id, ct))
+        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower() && x.Id != row.Id, ct))
             return SectionNameTaken<BranchSectionDto>(name);
 
         row.Name = name;
@@ -123,7 +123,7 @@ public sealed partial class StoreService
         Touch(row);
         StageBranchChildAudit(store!, branch, "section.updated", "section", row.Id, null);
         if (await TrySaveTablesAsync<BranchSectionDto>(ct, async () =>
-                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name == name && x.Id != row.Id, ct)
+                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower() && x.Id != row.Id, ct)
                     ? SectionNameTaken<BranchSectionDto>(name) : null) is { } saveFailure)
             return saveFailure;
         return StoreResult<BranchSectionDto>.Success(ToSectionDto(row));
@@ -622,7 +622,7 @@ public sealed partial class StoreService
     /// <summary>The active-name rule (STR-FR-021): a name is taken when another
     /// ACTIVE table in the branch already carries it.</summary>
     private Task<bool> ActiveTableNameTakenAsync(Guid branchId, string name, Guid? excludingTableId, CancellationToken ct)
-        => _db.BranchTables.AnyAsync(x => x.BranchId == branchId && x.IsActive && x.Name == name
+        => _db.BranchTables.AnyAsync(x => x.BranchId == branchId && x.IsActive && x.Name.ToLower() == name.ToLower()
             && x.Id != (excludingTableId ?? Guid.Empty), ct);
 
     /// <summary>The per-table advisory lock serializing the table's whole QR

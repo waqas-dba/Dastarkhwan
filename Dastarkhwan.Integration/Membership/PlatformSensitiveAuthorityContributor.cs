@@ -1,4 +1,4 @@
-using CoreKit.Access.Contracts;
+﻿using CoreKit.Access.Contracts;
 using CoreKit.Identity.Constants;
 using CoreKit.Tenant.Constants;
 
@@ -25,5 +25,8 @@ public sealed class PlatformSensitiveAuthorityContributor : IAuthorityPolicyCont
         yield return "platform.subscriptions.audit";
         yield return "subscription.manage";
         yield return "subscription.payments.submit";
+        // Audit A-11: irreversible customer-data erasure must re-check
+        // authority fresh, never from the access cache.
+        yield return "platform.orders.data_erasure";
     }
 }

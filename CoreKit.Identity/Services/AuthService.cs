@@ -1,4 +1,4 @@
-﻿using CoreKit.Identity.Common;
+using CoreKit.Identity.Common;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
 using CoreKit.Identity.Normalization;
@@ -312,7 +312,12 @@ public sealed class AuthService : IAuthService
         // benign concurrent rotation (family stays alive); anything else is replay and revokes
         // the family there. A blanket check here would make that grace unreachable.
 
-        if (token.ExpiresAt <= now)
+        // Audit A-06: an expired REVOKED token still goes through rotation
+        // adjudication — replaying a rotated token after its own expiry is
+        // exactly the theft signal family revocation exists for. Only an
+        // expired never-revoked token short-circuits here. Rotation never
+        // issues on this path (replay/concurrent-rotation both refuse).
+        if (token.ExpiresAt <= now && token.RevokedAt is null)
             return IdentityErrors.InvalidRefreshToken;
 
         if (!token.User.IsActive)
@@ -432,6 +437,13 @@ public sealed class AuthService : IAuthService
 
         if (_hasher.Verify(user.PasswordHash, currentPassword) == PasswordCheckResult.Failed)
         {
+            // Audit A-08: wrong current-password guesses count toward the
+            // same account lockout as failed logins — a stolen access token
+            // must not get unlimited distributed guesses at the password.
+            var failNow = Now();
+            await _userRepository.RegisterFailedLoginAttemptAsync(
+                userId, failNow, failNow.AddMinutes(_lockoutOptions.DurationMinutes),
+                _lockoutOptions.Threshold, ct);
             await _audit.RecordAsync(IdentityAuditEventTypes.CredentialChangeRejected, userId, null, ct);
             return IdentityErrors.WrongCurrentPassword;
         }

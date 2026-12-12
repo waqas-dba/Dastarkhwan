@@ -1,4 +1,4 @@
-﻿using CoreKit.Identity.Entities;
+using CoreKit.Identity.Entities;
 using CoreKit.Identity.Models;
 
 namespace CoreKit.Identity.Services;
@@ -14,6 +14,7 @@ public static class IdentityMapper
         IsActive = user.IsActive,
         EmailConfirmed = user.EmailConfirmed,
         MfaEnrolled = user.PlatformTotpEnabled,
+        MustChangePassword = user.MustChangePassword,
         CreatedAt = user.CreatedAt,
         UpdatedAt = user.UpdatedAt
     };

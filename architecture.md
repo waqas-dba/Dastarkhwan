@@ -18,7 +18,7 @@ These are responsibilities, not a requirement to create every project immediatel
 | Catalog | Products, categories, attributes, availability | Checkout totals/payment state |
 | Cart & Checkout | Cart, checkout validation and calculation | Payment settlement |
 | Orders | Order lifecycle, order lines, immutable price/currency snapshots | Provider internals or fulfillment execution |
-| Payments | Payment attempts/state, provider adapters, callback validation | Catalog management |
+| Payments | Customer COD lifecycle for delivery orders only (D-149); NO online payment/provider adapters | Catalog management, subscription billing |
 | Delivery | Branch delivery settings, serviceability/fee quotes, rider assignment, delivery fulfilment lifecycle + history, delivery board (D-148) | Order placement/money snapshots (Orders), store/branch identity (Store), payment settlement/pricing |
 | Fulfillment | Pickup handover stays in Orders; delivery fulfilment is the Delivery module (D-148) | Payment settlement/pricing |
 | Gateway API | HTTP composition, request validation, response mapping | Duplicated business rules/private persistence |
@@ -106,7 +106,7 @@ D-019's Option B outbox/projection runtime machinery (event consumer, snapshot i
 
 ## 7.1 Subscription module (M6)
 
-`CoreKit.Subscription` owns plan versions, feature catalogue, tenant subscriptions, overrides, invoices, manual payments, audit rows, and lifecycle processing. Its public contracts expose subscription operations and server-side entitlement checks to other modules. Tenant-facing operations derive tenant identity from `ICurrentTenant`; platform operations accept tenant IDs only through platform-authorized routes. Subscription billing remains separate from customer order payments. The current MVP uses fixed monthly/annual prices and manually reviewed payments; gateways, usage billing, tax, credits/proration, and secure payment-proof storage are future scope.
+`CoreKit.Subscription` owns plan versions, feature catalogue, tenant subscriptions, overrides, invoices, manual payments, audit rows, and lifecycle processing. Its public contracts expose subscription operations and server-side entitlement checks to other modules. Tenant-facing operations derive tenant identity from `ICurrentTenant`; platform operations accept tenant IDs only through platform-authorized routes. Subscription billing remains separate from customer order payments. The current MVP uses fixed monthly/annual prices and manually reviewed payments; usage billing, tax, credits/proration are future scope; NO online payment/gateway anywhere (D-149).
 
 ## 8. SaaS and standalone composition
 - **SaaS:** compose Tenant, Identity, and Access, plus the application modules required by the product. All applicable operations enforce tenant/store scope.

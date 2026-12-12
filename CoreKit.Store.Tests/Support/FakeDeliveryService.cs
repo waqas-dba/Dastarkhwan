@@ -1,4 +1,4 @@
-using CoreKit.Delivery.Contracts;
+﻿using CoreKit.Delivery.Contracts;
 
 namespace CoreKit.Store.Tests.Support;
 
@@ -61,7 +61,7 @@ internal sealed class FakeDeliveryService : IDeliveryService
         => Task.FromResult<IReadOnlyDictionary<Guid, DeliveryJobDto>>(new Dictionary<Guid, DeliveryJobDto>());
     public Task<IReadOnlyList<DeliveryHistoryDto>> GetHistoryAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<DeliveryHistoryDto>>(Array.Empty<DeliveryHistoryDto>());
-    public Task<DeliveryResult<IReadOnlyList<DeliveryBoardItemDto>>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default)
+    public Task<DeliveryResult<DeliveryBoardDto>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default)
         => throw new NotImplementedException();
     public Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
         => Task.CompletedTask;

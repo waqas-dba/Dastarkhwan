@@ -156,7 +156,7 @@ public sealed class StoreWhatsAppNumberTests : IDisposable
     }
 
     [Fact]
-    public async Task Branch_WhatsApp_Empty_InheritsTheStoreNumber()
+    public async Task Branch_WhatsApp_Empty_StaysUnset_NoStoreFallback_C_A07()
     {
         await SetupAsync();
         Assert.True((await Service().UpdateProfileAsync(Profile("0300 1234567"))).IsSuccess);
@@ -164,6 +164,6 @@ public sealed class StoreWhatsAppNumberTests : IDisposable
         var created = await Service().CreateBranchAsync(new CreateBranchRequest("Main Branch"));
         Assert.True(created.IsSuccess, created.Failure?.Message);
         Assert.Null(created.Value!.WhatsAppNumber);
-        Assert.Equal("+923001234567", created.Value.ResolvedWhatsAppNumber);
+        Assert.Null(created.Value.ResolvedWhatsAppNumber); // C-A07
     }
 }

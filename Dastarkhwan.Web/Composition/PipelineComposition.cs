@@ -5,6 +5,7 @@ using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Orders.Persistence;
+using CoreKit.Payments.Persistence;
 using CoreKit.Identity.Constants;
 using CoreKit.Identity.Endpoints;
 using CoreKit.Identity.Persistence;
@@ -67,6 +68,8 @@ public static class PipelineComposition
             // D-148: startup migrates eight contexts; readiness probes
             // all eight — a dead Delivery database must not report "ready".
             DeliveryDbContext delivery,
+            // D-149: nine contexts; readiness probes all nine.
+            PaymentsDbContext payments,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -83,7 +86,8 @@ public static class PipelineComposition
                         store.Database.CanConnectAsync(timeout.Token),
                         catalog.Database.CanConnectAsync(timeout.Token),
                         orders.Database.CanConnectAsync(timeout.Token),
-                        delivery.Database.CanConnectAsync(timeout.Token));
+                        delivery.Database.CanConnectAsync(timeout.Token),
+                        payments.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;
@@ -111,6 +115,9 @@ public static class PipelineComposition
         // from authentication, rate limiting, tenant resolution or the RLS interceptors escape
         // the canonical Problem Details envelope (verified defect: it sat after HttpsRedirection).
         app.UsePlatformExceptionHandler();
+        // Audit E-05: bare framework errors (401/403/404/405/429 with no
+        // body) get the canonical envelope; bodied responses pass through.
+        app.UseFrameworkErrorEnvelope();
         // Preserve the network peer before trusted forwarded headers replace it with the client address.
         app.UseMiddleware<PlatformIngressCaptureMiddleware>();
         app.UseForwardedHeaders();
@@ -248,6 +255,7 @@ public static class PipelineComposition
         app.MapStorefront();
         app.MapCatalog();
         app.MapDelivery();
+        app.MapPayments();
         app.MapOrders();
         app.MapOrdersPublic();
         app.MapOnboarding();

@@ -14,7 +14,7 @@ public sealed class UpdateCatalogVariantRequestValidator : AbstractValidator<Upd
     public UpdateCatalogVariantRequestValidator()
     {
         RuleFor(request => request)
-            .Must(request => CatalogService.ValidateNamedPrice(request.Name, request.NameUrdu, request.Price) is null)
-            .WithMessage((request, _) => CatalogService.ValidateNamedPrice(request.Name, request.NameUrdu, request.Price) ?? string.Empty);
+            .Must(request => CatalogService.ValidateNamedPrice(request.Name, request.Price) is null)
+            .WithMessage((request, _) => CatalogService.ValidateNamedPrice(request.Name, request.Price) ?? string.Empty);
     }
 }

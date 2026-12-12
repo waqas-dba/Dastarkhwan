@@ -78,7 +78,45 @@ namespace CoreKit.Delivery.Persistence.Migrations
                     b.ToTable("DEL_BranchDeliverySettings", "delivery", t =>
                         {
                             t.HasCheckConstraint("CK_DEL_BranchDeliverySettings_AreaType", "\"AreaType\" IN ('radius','polygon')");
+
+                            t.HasCheckConstraint("CK_DEL_BranchDeliverySettings_Money", "\"FeeAmount\" >= 0 AND (\"RadiusKm\" IS NULL OR \"RadiusKm\" > 0)");
                         });
+                });
+
+            modelBuilder.Entity("CoreKit.Delivery.Domain.DeliveryAssignmentHistory", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AssignedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("JobId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("OrderId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("PreviousRiderUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("RiderUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("JobId");
+
+                    b.HasIndex("OrderId");
+
+                    b.ToTable("DEL_DeliveryAssignmentHistory", "delivery");
                 });
 
             modelBuilder.Entity("CoreKit.Delivery.Domain.DeliveryAuditLog", b =>
@@ -199,6 +237,9 @@ namespace CoreKit.Delivery.Persistence.Migrations
                     b.Property<DateTime?>("DispatchedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<bool>("IsVoid")
+                        .HasColumnType("boolean");
+
                     b.Property<Guid>("OrderId")
                         .HasColumnType("uuid");
 
@@ -213,6 +254,9 @@ namespace CoreKit.Delivery.Persistence.Migrations
                     b.Property<DateTime?>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("VoidedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.HasKey("Id");
 
                     b.HasIndex("OrderId")
@@ -220,7 +264,21 @@ namespace CoreKit.Delivery.Persistence.Migrations
 
                     b.HasIndex("TenantId", "BranchId", "Status");
 
-                    b.ToTable("DEL_DeliveryJobs", "delivery");
+                    b.ToTable("DEL_DeliveryJobs", "delivery", t =>
+                        {
+                            t.HasCheckConstraint("CK_DEL_DeliveryJobs_Status", "\"Status\" IN ('AwaitingDispatch','Dispatched','Delivered','DeliveryFailed')");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Delivery.Domain.DeliveryAssignmentHistory", b =>
+                {
+                    b.HasOne("CoreKit.Delivery.Domain.DeliveryJob", "Job")
+                        .WithMany("AssignmentHistory")
+                        .HasForeignKey("JobId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Job");
                 });
 
             modelBuilder.Entity("CoreKit.Delivery.Domain.DeliveryHistory", b =>
@@ -236,6 +294,8 @@ namespace CoreKit.Delivery.Persistence.Migrations
 
             modelBuilder.Entity("CoreKit.Delivery.Domain.DeliveryJob", b =>
                 {
+                    b.Navigation("AssignmentHistory");
+
                     b.Navigation("History");
                 });
 #pragma warning restore 612, 618

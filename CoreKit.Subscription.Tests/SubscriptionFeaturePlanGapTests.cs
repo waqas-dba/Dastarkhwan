@@ -45,12 +45,13 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         var result = await _service.ListKnownEntitlementKeysAsync();
         Assert.True(result.IsSuccess);
         var byKey = result.Value!.ToDictionary(x => x.Key);
-        Assert.Equal(7, byKey.Count);
+        Assert.Equal(8, byKey.Count); // + store.custom_domain (D-150)
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_branches"].Type);
         foreach (var key in new[]
                  {
                      "ordering.dine_in", "ordering.takeaway", "ordering.whatsapp",
-                     "ordering.delivery", "store.digital_menu", "storefront.customization"
+                     "ordering.delivery", "store.digital_menu", "storefront.customization",
+                     "store.custom_domain"
                  })
             Assert.Equal(EntitlementType.Boolean, byKey[key].Type);
         Assert.All(result.Value!, x =>
@@ -147,11 +148,12 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
             AcknowledgeUnknownKey: true))).IsSuccess);
         var plan = await _service.CreatePlanAsync(PlanRequest("BASE", Array.Empty<EntitlementInput>()));
         Assert.True(plan.IsSuccess);
-        Assert.True((await _service.PublishAsync(plan.Value!.Id,
-            new PublishPlanRequest(_time.Now.UtcDateTime))).IsSuccess);
+        var published = await _service.PublishAsync(plan.Value!.Id,
+            new PublishPlanRequest(_time.Now.UtcDateTime));
+        Assert.True(published.IsSuccess);
         var tenantId = Guid.NewGuid();
         var assigned = await _service.AssignAsync(new AssignSubscriptionRequest(
-            tenantId, plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly,
+            tenantId, published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly,
             Overrides: new[] { new EntitlementInput("custom.flag", true) }));
         Assert.True(assigned.IsSuccess);
 

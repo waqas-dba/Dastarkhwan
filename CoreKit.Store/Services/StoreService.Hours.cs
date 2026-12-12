@@ -65,6 +65,9 @@ public sealed partial class StoreService
         if (ValidateWeeklyAgainstSpecials(row, request.Days, storedSpecials) is { } spillError)
             return Fail<BranchHoursDto>("store.validation", spillError);
 
+        if (row.Status == StoreBranchStatus.Active
+            && !request.Days.Any(d => (d.Intervals?.Count ?? 0) > 0))
+            return Fail<BranchHoursDto>("store.incomplete", "An open branch must keep opening hours. Suspend the branch first if you need to remove them.", 409);
         var existing = await _db.BranchHours.Where(x => x.BranchId == row.Id).ToListAsync(ct);
         var desired = request.Days
             .SelectMany(d => (d.Intervals ?? Array.Empty<BranchHoursIntervalDto>())

@@ -14,7 +14,7 @@ public sealed class UpdateCatalogModifierRequestValidator : AbstractValidator<Up
     public UpdateCatalogModifierRequestValidator()
     {
         RuleFor(request => request)
-            .Must(request => CatalogService.ValidateNamedPrice(request.Name, request.NameUrdu, request.PriceDelta) is null)
-            .WithMessage((request, _) => CatalogService.ValidateNamedPrice(request.Name, request.NameUrdu, request.PriceDelta) ?? string.Empty);
+            .Must(request => CatalogService.ValidateNamedPrice(request.Name, request.PriceDelta) is null)
+            .WithMessage((request, _) => CatalogService.ValidateNamedPrice(request.Name, request.PriceDelta) ?? string.Empty);
     }
 }

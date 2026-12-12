@@ -26,6 +26,7 @@ public static class DeliveryServiceCollectionExtensions
         services.AddValidatorsFromAssemblyContaining<UpdateDeliverySettingsRequestValidator>();
         services.AddScoped<DeliveryService>();
         services.AddScoped<IDeliveryService>(sp => sp.GetRequiredService<DeliveryService>());
+        services.AddScoped<CoreKit.Delivery.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<DeliveryService>());
         return services;
     }
 }

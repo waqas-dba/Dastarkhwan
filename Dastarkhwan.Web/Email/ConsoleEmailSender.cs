@@ -45,4 +45,11 @@ public sealed class ConsoleEmailSender : IIdentityEmailSender
 
         return Task.CompletedTask;
     }
+
+    public Task SendRegistrationAttemptNoticeAsync(Guid userId, string email, string? displayName,
+        CancellationToken ct = default)
+    {
+        _logger.LogWarning("DEV ONLY: registration attempt notice for {Email}", email);
+        return Task.CompletedTask;
+    }
 }

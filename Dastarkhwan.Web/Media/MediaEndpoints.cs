@@ -13,21 +13,23 @@ namespace Dastarkhwan.Web.Media;
 /// layer — file storage is host infrastructure, not a module concern, so no
 /// module gains a dependency and no database table exists for it.
 ///
-/// POST /media/upload — authenticated tenant user (any tenant permission is
-/// deliberately NOT required: uploading a logo, a menu photo or a payment
-/// proof is a precursor to the permission-gated writes that will reference
-/// the URL, and those writes re-validate the URL's place; the upload itself
-/// only ever writes into the caller's OWN tenant scope). Multipart form:
+/// POST /media/upload — authenticated tenant user holding the fresh
+/// permission for the upload's purpose (audit C-A01/E-01: store.manage for
+/// logo/cover, catalog.manage for menu-item, subscription.payments.submit
+/// for payment-proof — the same permissions as the writes that reference
+/// the URL), rate-limited by tenant.write, writing only into the caller's
+/// OWN tenant scope. Multipart form:
 /// field "file", field "purpose" ∈ {store-logo, store-cover, menu-item,
 /// payment-proof}. Answers 200 { url, fileName, contentType, sizeBytes }.
 ///
-/// GET /media/files/{tenantScope}/{fileName} — serves a stored file. It is
-/// anonymous BY DESIGN like every other public asset URL (store logos and
-/// menu photos are public storefront content, and a payment-proof URL is
-/// only ever disclosed to the tenant who uploaded it and the platform
-/// reviewers of that tenant's payment): the anti-enumeration mechanism is
-/// the unguessable 256-bit GUID file name — there is no listing, no
-/// sequential name and no directory browsing, so a URL is a capability.
+/// GET /media/files/{tenantScope}/{fileName} — serves a stored file.
+/// PRIVATE BY DEFAULT (review R3 H-1): only files whose purpose sidecar
+/// says store-logo/store-cover/menu-item are anonymous public assets.
+/// Payment proofs and legacy files with no/unknown sidecar serve only
+/// to the owning tenant or a platform reviewer (private, no-store;
+/// proofs as attachment); everyone else gets the identical 404. The
+/// anti-enumeration mechanism remains the unguessable 256-bit GUID file
+/// name — no listing, no sequential name, no directory browsing.
 /// Responses carry the magic-byte-derived Content-Type and
 /// X-Content-Type-Options: nosniff, and file names are strictly validated
 /// (GUID + known extension) before any path is built, so traversal is
@@ -61,7 +63,8 @@ public static class MediaEndpoints
     public static WebApplication MapMedia(this WebApplication app)
     {
         app.MapPost("/media/upload", async (HttpContext http, IFileStorage storage,
-            ICurrentTenant tenant, IOptions<MediaOptions> options, CancellationToken ct) =>
+            ICurrentTenant tenant, IPermissionChecker permissions,
+            IOptions<MediaOptions> options, CancellationToken ct) =>
         {
             var maxBytes = options.Value.MaxBytes;
             // Raise the host's global 1 MB JSON ceiling for this route only
@@ -77,6 +80,18 @@ public static class MediaEndpoints
             if (file is null)
                 return Problem("media.file_required", "A file must be provided in the 'file' form field.", StatusCodes.Status400BadRequest);
             var purpose = form["purpose"].ToString();
+
+            // Purpose permission gate (C-A01/E-01), checked fresh before
+            // anything is stored. Note the multipart body has already been
+            // parsed by ReadFormAsync above (bounded by the form/body size
+            // limits) — the gate prevents storage, not buffering. An
+            // unknown purpose falls through to the validator's
+            // media.invalid_purpose refusal below.
+            if (MediaFileValidator.RequiredPermissionForPurpose(purpose) is { } required
+                && !await permissions.HasFreshPermissionAsync(required, ct))
+                return Problem("media.forbidden",
+                    "You do not have permission to upload this kind of file.",
+                    StatusCodes.Status403Forbidden);
 
             // Bounded read: never buffer more than the cap + 1 byte, so an
             // oversize body is refused without being held in memory whole.
@@ -102,7 +117,7 @@ public static class MediaEndpoints
             // name, never user input, so uploads cannot cross tenants.
             var tenantScope = tenant.RequiredId.ToString("N");
             var key = $"{tenantScope}/{fileName}";
-            await storage.SaveAsync(key, content, ct);
+            await storage.SaveAsync(key, content, purpose, ct);
             return Results.Ok(new
             {
                 url = $"/media/files/{key}",
@@ -110,17 +125,48 @@ public static class MediaEndpoints
                 contentType = MediaFileValidator.ContentTypeOf(kind),
                 sizeBytes = (long)content.Length,
             });
-        }).RequireAuthorization().RequireTenant().DisableAntiforgery();
+        }).RequireAuthorization().RequireTenant().RequireRateLimiting("tenant.write").DisableAntiforgery();
 
         app.MapGet("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
-            HttpContext http, IFileStorage storage, CancellationToken ct) =>
+            HttpContext http, IFileStorage storage, ICurrentTenant tenant,
+            IPermissionChecker permissions, CancellationToken ct) =>
         {
             // Strict shape: a 32-hex tenant scope and a GUID file name with a
             // known raster/PDF extension. Anything else is a plain 404 — the
             // route never confirms what exists.
             if (!IsHexScope(tenantScope) || !IsGuidFileName(fileName))
                 return Results.NotFound();
-            var found = await storage.ReadAsync($"{tenantScope}/{fileName}", ct);
+            var key = $"{tenantScope}/{fileName}";
+            var purpose = await storage.ReadPurposeAsync(key, ct);
+            // C-A02/E-02 + review R3 (H-1): PRIVATE BY DEFAULT. Only a
+            // file whose sidecar purpose is store-logo/store-cover/
+            // menu-item is public. A payment proof — and any legacy file
+            // with no/unknown sidecar (legacy image proofs are exactly
+            // the sensitive case) — serves only to the owning tenant or a
+            // platform reviewer, private + no-store; proofs also as
+            // attachment. Everyone else gets the identical 404.
+            if (!MediaFileValidator.IsPublicPurpose(purpose))
+            {
+                var isProof = purpose == MediaFileValidator.PurposePaymentProof
+                    || fileName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
+                var ownTenant = tenant.IsResolved
+                    && string.Equals(tenantScope, tenant.Id?.ToString("N"), StringComparison.Ordinal);
+                var allowed = ownTenant
+                    ? await permissions.HasPermissionAsync("subscription.view", ct)
+                        || await permissions.HasPermissionAsync("subscription.payments.submit", ct)
+                        || await permissions.HasPermissionAsync("store.manage", ct)
+                        || await permissions.HasPermissionAsync("catalog.manage", ct)
+                    : await permissions.HasPlatformPermissionAsync("platform.subscriptions.manage", ct);
+                if (!allowed) return Results.NotFound();
+                var proof = await storage.ReadAsync(key, ct);
+                if (proof is null) return Results.NotFound();
+                http.Response.Headers["X-Content-Type-Options"] = "nosniff";
+                http.Response.Headers.CacheControl = "private, no-store";
+                if (isProof)
+                    http.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+                return Results.File(proof.Value.Content, proof.Value.ContentType);
+            }
+            var found = await storage.ReadAsync(key, ct);
             if (found is null) return Results.NotFound();
             http.Response.Headers["X-Content-Type-Options"] = "nosniff";
             http.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
@@ -136,7 +182,8 @@ public static class MediaEndpoints
                 || !string.Equals(tenantScope, tenant.RequiredId.ToString("N"), StringComparison.Ordinal))
                 return Results.NotFound();
             var allowed = await permissions.HasFreshPermissionAsync("store.manage", ct)
-                || await permissions.HasFreshPermissionAsync("catalog.manage", ct);
+                || await permissions.HasFreshPermissionAsync("catalog.manage", ct)
+                || await permissions.HasFreshPermissionAsync("subscription.payments.submit", ct);
             if (!allowed) return Results.Forbid();
             await storage.DeleteAsync($"{tenantScope}/{fileName}", ct);
             return Results.NoContent();

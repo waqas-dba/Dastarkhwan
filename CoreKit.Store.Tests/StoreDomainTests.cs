@@ -83,9 +83,15 @@ public sealed class StoreDomainTests : IDisposable
         _knownTenants.Add(tenantId);
         _tenant.Id = tenantId;
         _entitlements.ScriptNumeric(StoreFeatureKeys.MaxBranches, 5);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.CustomDomain, true); // D-150 entitlement gate
         var slug = $"domain-store-{++_setupCount}";
         var store = await Service().CreateStoreAsync(new CreateStoreRequest("Karachi Kitchen", slug));
         Assert.True(store.IsSuccess, store.Failure?.Message);
+        // C-A11: host resolution requires an Active+public store; flip the row
+        // directly (activation completeness is covered by its own suite).
+        var row = await _db.Stores.FirstAsync(x => x.Slug == slug);
+        row.Status = StoreStatus.Active; row.IsPublic = true;
+        await _db.SaveChangesAsync(); _db.ChangeTracker.Clear();
         return slug;
     }
 
@@ -316,5 +322,59 @@ public sealed class StoreDomainTests : IDisposable
         Assert.Equal(1, clamped.Page);
         Assert.Equal(100, clamped.PageSize);
         Assert.Equal(2, clamped.Items.Count);
+    }
+
+    // ---- Review R3 C-2/H-4/M-3 ----
+    [Fact]
+    public async Task Serving_truth_follows_the_resolver_legs()
+    {
+        await SetupAsync();
+        var created = await RegisterAsync("shop.example.com");
+        Assert.False(created.Domain.IsServing);
+        Assert.Equal("pending_verification", created.Domain.NotServingReason);
+
+        _dns.Records[created.Verification.RecordName] = new[] { created.Verification.RecordValue };
+        var verified = await Service().VerifyDomainAsync(created.Domain.Id);
+        Assert.True(verified.IsSuccess, verified.Failure?.Message);
+        Assert.False(verified.Value!.IsServing);
+        Assert.Equal("not_primary", verified.Value.NotServingReason);
+
+        var primary = await Service().SetPrimaryDomainAsync(created.Domain.Id);
+        Assert.True(primary.IsSuccess, primary.Failure?.Message);
+        Assert.True(primary.Value!.IsServing);
+        Assert.Null(primary.Value.NotServingReason);
+
+        // Losing the entitlement flips serving truth (and resolution).
+        _entitlements.ScriptBoolean(StoreFeatureKeys.CustomDomain, false);
+        var list = await Service().ListDomainsAsync();
+        var dto = Assert.Single(list.Value!);
+        Assert.False(dto.IsServing);
+        Assert.Equal("not_entitled", dto.NotServingReason);
+        Assert.Null(await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+    }
+
+    [Fact]
+    public async Task Create_prunes_only_own_expired_pending_domains()
+    {
+        await SetupAsync();
+        var mine = await RegisterAsync("mine.example.com");
+        var myTenant = _tenant.Id!.Value;
+        await SetupAsync(); // second tenant/store, ambient switches
+        var theirs = await RegisterAsync("theirs.example.com");
+        // Age both pending rows past the 7-day TTL.
+        foreach (var row in await _db.StoreDomains.IgnoreQueryFilters().ToListAsync())
+            row.CreatedAtUtc = _time.Now.UtcDateTime.AddDays(-8);
+        await _db.SaveChangesAsync(); _db.ChangeTracker.Clear();
+
+        // Creating in tenant 2 prunes tenant 2's expired row only (M-3):
+        // tenant 1's expired pending domain must survive untouched.
+        var created = await Service().CreateDomainAsync(new CreateStoreDomainRequest("fresh.example.com"));
+        Assert.True(created.IsSuccess, created.Failure?.Message);
+        var remaining = await _db.StoreDomains.IgnoreQueryFilters()
+            .Select(x => x.Host).ToListAsync();
+        Assert.Contains("mine.example.com", remaining);
+        Assert.DoesNotContain("theirs.example.com", remaining);
+        Assert.Contains("fresh.example.com", remaining);
+        _ = mine; _ = theirs; _ = myTenant;
     }
 }

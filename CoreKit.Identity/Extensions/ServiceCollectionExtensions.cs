@@ -392,7 +392,7 @@ public static class ServiceCollectionExtensions
                 // Cache the (SecurityVersion, IsActive) pair and check BOTH on every validation:
                 // caching the version alone let a deactivated user whose version had not changed
                 // keep authenticating until the cache entry expired.
-                if (cacheSeconds <= 0 || !cache.TryGetValue<(int SecurityVersion, bool IsActive)>(cacheKey, out var cached))
+                if (cacheSeconds <= 0 || !cache.TryGetValue<(int SecurityVersion, bool IsActive, bool MustChangePassword)>(cacheKey, out var cached))
                 {
                     var userRepository = context.HttpContext.RequestServices.GetRequiredService<IUserRepository>();
                     var user = await userRepository.FindByIdAsync(userId, context.HttpContext.RequestAborted);
@@ -401,7 +401,7 @@ public static class ServiceCollectionExtensions
                         context.Fail("User not found or inactive.");
                         return;
                     }
-                    cached = (user.SecurityVersion, user.IsActive);
+                    cached = (user.SecurityVersion, user.IsActive, user.MustChangePassword);
                     if (cacheSeconds > 0)
                         cache.Set(cacheKey, cached, TimeSpan.FromSeconds(cacheSeconds));
                 }
@@ -413,6 +413,21 @@ public static class ServiceCollectionExtensions
                 if (cached.SecurityVersion != tokenSecVer)
                     context.Fail("Token SecurityVersion does not match current user SecurityVersion.");
 
+                // Audit A-12: an administrator-set password is one-time.
+                // Until it is changed, the token admits only the
+                // change-password and me paths.
+                if (cached.MustChangePassword)
+                {
+                    var path = context.HttpContext.Request.Path.Value ?? string.Empty;
+                    if (!path.EndsWith("/identity/auth/change-password", StringComparison.OrdinalIgnoreCase)
+                        && !path.EndsWith("/identity/auth/me", StringComparison.OrdinalIgnoreCase)
+                        && !path.EndsWith("/platform/auth/logout", StringComparison.OrdinalIgnoreCase))
+                    {
+                        context.Fail("Password change required.");
+                        return;
+                    }
+                }
+
                 // Platform token revocation (A-3): a logged-out platform token's JTI is
                 // blocklisted for the remainder of its lifetime. Regular access tokens
                 // rely on refresh-token rotation + secver instead.
@@ -422,7 +437,10 @@ public static class ServiceCollectionExtensions
                     if (jtiClaim is not null)
                     {
                         var revocation = context.HttpContext.RequestServices.GetRequiredService<PlatformTokenRevocation>();
-                        if (revocation.IsRevoked(jtiClaim.Value))
+                        var identityDb = context.HttpContext.RequestServices
+                            .GetRequiredService<IdentityDbContext>();
+                        if (await revocation.IsRevokedAsync(identityDb, jtiClaim.Value,
+                                DateTime.UtcNow, context.HttpContext.RequestAborted))
                         {
                             context.Fail("Platform token has been revoked.");
                             return;

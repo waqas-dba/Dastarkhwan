@@ -70,6 +70,40 @@ public sealed class IdentityTokenRetentionService : BackgroundService
             totalVerify += deleted;
         } while (deleted == batchSize);
 
+        // Audit A-07: expired platform revocations. H-2: system scope —
+        // the table's FORCE RLS hides rows from a context-less worker.
+        using (scope.ServiceProvider
+                   .GetService<CoreKit.Identity.Contracts.IIdentitySystemScope>()?.EnterSystem())
+        {
+            await db.PlatformRevokedTokens
+                .Where(t => t.ExpiresAtUtc < cutoff).ExecuteDeleteAsync(ct);
+        }
+
+        // Audit A-13: unconfirmed registrations expire after 30 days,
+        // freeing the squatted email/mobile. The deletion event runs so
+        // Tenant/Access clean up anything attached (normally nothing:
+        // onboarding requires a verified email).
+        var staleCutoff = _time.GetUtcNow().UtcDateTime.AddDays(-30);
+        var stale = await db.Users
+            .Where(u => !u.EmailConfirmed && u.CreatedAt < staleCutoff)
+            .OrderBy(u => u.CreatedAt).Take(batchSize).ToListAsync(ct);
+        if (stale.Count > 0)
+        {
+            var publisher = scope.ServiceProvider
+                .GetService<CoreKit.Identity.Contracts.IIdentityEventPublisher>();
+            foreach (var user in stale)
+            {
+                if (publisher is not null)
+                    await publisher.PublishAsync(
+                        new CoreKit.Identity.Contracts.IdentityUserDeleted(
+                            user.Id, _time.GetUtcNow().UtcDateTime), ct);
+                db.Users.Remove(user);
+            }
+            await db.SaveChangesAsync(ct);
+            _logger.LogInformation(
+                "Identity retention removed {Count} stale unconfirmed registration(s).", stale.Count);
+        }
+
         if (totalRefresh > 0 || totalVerify > 0)
             _logger.LogInformation(
                 "Identity token retention removed {Refresh} refresh and {Verify} verification token(s).", totalRefresh, totalVerify);

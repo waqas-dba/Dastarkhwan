@@ -146,7 +146,7 @@ public sealed class OrdersCustomerTests : IDisposable
         var placed = await s.Service.PlacePublicDineInOrderAsync(new PublicDineInOrderRequest(Token,
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: "cust-4"));
+            IdempotencyKey: "cust-4", ExpectedTotal: 500m));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var customer = await OnlyCustomerAsync(s);

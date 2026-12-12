@@ -1,4 +1,4 @@
-using System.Reflection;
+﻿using System.Reflection;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
@@ -90,10 +90,13 @@ public sealed class OrdersDeliveryExtractionFixTests : IDisposable
         await _db.SaveChangesAsync();
         _db.ChangeTracker.Clear();
 
-        var facts = await new OrderDeliveryFactsReader(_db)
+        var board = await new OrderDeliveryFactsReader(_db)
             .ListDeliveryOrderFactsAsync(tenantId, branchId);
+        var facts = board.Items;
 
         Assert.Equal(203, facts.Count);
+        Assert.Equal(3, board.TotalActive);
+        Assert.False(board.Truncated);
         Assert.All(active, a => Assert.Contains(facts, f => f.OrderId == a.Id));
         Assert.Equal(200, facts.Count(f => f.OrderStatus == OrderStatus.Completed));
         Assert.DoesNotContain(facts, f => f.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected);

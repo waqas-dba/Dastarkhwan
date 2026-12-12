@@ -59,7 +59,9 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
         var result = await service.PlacePublicOrderAsync("store-a", "main", TakeawayRequest("b1-noscope"));
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("orders.price_changed", result.Failure!.Code);
+        // Oracle-free resolver: without scope the store itself is invisible,
+        // so the refusal surfaces as not_found (R3 scratch-PG finding).
+        Assert.Equal("orders.not_found", result.Failure!.Code);
     }
 
     [Fact]
@@ -211,14 +213,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
             Sections: Array.Empty<CatalogPublishedSection>(),
             UnsectionedItems: new[]
             {
-                new CatalogPublishedItem(
-                    SeedData.MenuItemA, SeedData.ProductA, "Burger A", null, null, null, null,
-                    ItemPrice: 500m, ProductBasePrice: 500m, Currency: "PKR",
-                    IsAvailable: true, DineIn: true, Takeaway: true,
-                    WhatsAppOrdering: false, Delivery: false,
-                    Variants: Array.Empty<CatalogPublishedVariant>(),
-                    ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
-                    BranchOverrides: new[]
+                new CatalogPublishedItem(SeedData.MenuItemA, SeedData.ProductA, "Burger A", null, null, ItemPrice: 500m, ProductBasePrice: 500m, Currency: "PKR", IsAvailable: true, DineIn: true, Takeaway: true, WhatsAppOrdering: false, Delivery: false, Variants: Array.Empty<CatalogPublishedVariant>(), ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(), BranchOverrides: new[]
                     {
                         new CatalogPublishedBranchOverride(SeedData.BranchA, 450m, true)
                     })

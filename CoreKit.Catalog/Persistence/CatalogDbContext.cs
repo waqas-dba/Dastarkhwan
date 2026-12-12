@@ -51,11 +51,13 @@ public sealed class CatalogDbContext : DbContext
         b.Entity<CatalogProduct>(e =>
         {
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("CAT_Products"); e.HasKey(x => x.Id);
+            e.ToTable("CAT_Products", t =>
+                t.HasCheckConstraint("CK_CAT_Products_BasePrice",
+                    "\"BasePrice\" IS NULL OR CAST(\"BasePrice\" AS NUMERIC) >= 0"));
+            e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
-            e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.Description).HasMaxLength(2000);
-            e.Property(x => x.DescriptionUrdu).HasMaxLength(2000);
             e.Property(x => x.ImageUrl).HasMaxLength(500);
             e.Property(x => x.PrepNotes).HasMaxLength(1000);
             // Money (D-076): decimal(18,2). NO range check constraint on a decimal
@@ -71,9 +73,12 @@ public sealed class CatalogDbContext : DbContext
         b.Entity<CatalogMenu>(e =>
         {
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("CAT_Menus"); e.HasKey(x => x.Id);
+            e.ToTable("CAT_Menus", t =>
+                t.HasCheckConstraint("CK_CAT_Menus_Status",
+                    "\"Status\" IN ('Draft','Archived')"));
+            e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
-            e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.Description).HasMaxLength(1000);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
@@ -93,8 +98,8 @@ public sealed class CatalogDbContext : DbContext
             // tenant-filtered menu (the Store grandchild discipline, STR-SEC-004).
             // Every read loads them by a MenuId resolved inside the caller's scope.
             e.ToTable("CAT_MenuSections"); e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.MenuId, x.Id });
             e.Property(x => x.Name).HasMaxLength(120).IsRequired();
-            e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // A section's name is taken within its menu for as long as the section
             // exists — active or not (the Store branch-section rule).
@@ -104,10 +109,12 @@ public sealed class CatalogDbContext : DbContext
         b.Entity<CatalogMenuItem>(e =>
         {
             // No tenant filter — same grandchild discipline as sections.
-            e.ToTable("CAT_MenuItems"); e.HasKey(x => x.Id);
+            e.ToTable("CAT_MenuItems", t =>
+                t.HasCheckConstraint("CK_CAT_MenuItems_Price",
+                    "\"Price\" IS NULL OR CAST(\"Price\" AS NUMERIC) >= 0"));
+            e.HasKey(x => x.Id);
             e.Property(x => x.Price).HasPrecision(18, 2);
             e.Property(x => x.Description).HasMaxLength(1000);
-            e.Property(x => x.DescriptionUrdu).HasMaxLength(1000);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.MenuId, x.SectionId, x.DisplayOrder });
             // The duplicate-placement rule's database backstop (the service's
@@ -129,15 +136,21 @@ public sealed class CatalogDbContext : DbContext
             // backstop), and a section cannot be deleted under its items
             // (sections are never hard-deleted either — deactivation only).
             e.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
-            e.HasOne(x => x.Section).WithMany(x => x.Items).HasForeignKey(x => x.SectionId).OnDelete(DeleteBehavior.Restrict);
+            // F-06: an item's section must belong to the SAME menu.
+            e.HasOne(x => x.Section).WithMany(x => x.Items)
+                .HasForeignKey(x => new { x.MenuId, x.SectionId })
+                .HasPrincipalKey(x => new { x.MenuId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<CatalogProductVariant>(e =>
         {
             // No tenant filter — grandchild discipline: variants are reached
             // through the tenant-filtered product.
-            e.ToTable("CAT_ProductVariants"); e.HasKey(x => x.Id);
+            e.ToTable("CAT_ProductVariants", t =>
+                t.HasCheckConstraint("CK_CAT_ProductVariants_Price",
+                    "CAST(\"Price\" AS NUMERIC) >= 0"));
+            e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(120).IsRequired();
-            e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.Price).HasPrecision(18, 2);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.ProductId, x.Name }).IsUnique();
@@ -157,7 +170,6 @@ public sealed class CatalogDbContext : DbContext
             });
             e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(120).IsRequired();
-            e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.ProductId, x.Name }).IsUnique();
             e.HasIndex(x => new { x.ProductId, x.DisplayOrder });
@@ -168,7 +180,6 @@ public sealed class CatalogDbContext : DbContext
             // No tenant filter — grandchild discipline, reached through its group.
             e.ToTable("CAT_Modifiers"); e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(120).IsRequired();
-            e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.PriceDelta).HasPrecision(18, 2);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.GroupId, x.Name }).IsUnique();
@@ -180,7 +191,10 @@ public sealed class CatalogDbContext : DbContext
             // No tenant filter — grandchild discipline, reached through the
             // filtered menu's item. BranchId is a plain value (Store-owned; no
             // cross-schema FK), validated through IBranchResolver at write time.
-            e.ToTable("CAT_BranchItemOverrides"); e.HasKey(x => x.Id);
+            e.ToTable("CAT_BranchItemOverrides", t =>
+                t.HasCheckConstraint("CK_CAT_BranchItemOverrides_Price",
+                    "\"Price\" IS NULL OR CAST(\"Price\" AS NUMERIC) >= 0"));
+            e.HasKey(x => x.Id);
             e.Property(x => x.Price).HasPrecision(18, 2);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.MenuItemId, x.BranchId }).IsUnique();
@@ -204,6 +218,8 @@ public sealed class CatalogDbContext : DbContext
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("CAT_PublishedMenus"); e.HasKey(x => x.Id);
             e.Property(x => x.Content).HasColumnType("jsonb").IsRequired();
+            // F-20 bounded snapshot (generous: a large menu snapshot).
+            // Applied via migration SQL check on octet_length(Content::text).
             e.HasIndex(x => new { x.TenantId, x.StoreId });
             e.HasIndex(x => new { x.MenuId, x.PublishedVersion }).IsUnique();
         });
@@ -224,7 +240,6 @@ public sealed class CatalogDbContext : DbContext
             e.Property(x => x.SheetName).HasMaxLength(120).IsRequired();
             e.Property(x => x.SectionName).HasMaxLength(120);
             e.Property(x => x.ProductName).HasMaxLength(160).IsRequired();
-            e.Property(x => x.NameUrdu).HasMaxLength(160);
             e.Property(x => x.Description).HasMaxLength(2000);
             e.Property(x => x.Price).HasPrecision(18, 2);
             e.Property(x => x.ImageUrl).HasMaxLength(500);

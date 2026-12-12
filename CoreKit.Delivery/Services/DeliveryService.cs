@@ -22,7 +22,7 @@ namespace CoreKit.Delivery.Services;
 /// ports (implemented in Integration); this module references no Store/
 /// Orders/Subscription contracts.
 /// </summary>
-public sealed class DeliveryService : IDeliveryService
+public sealed partial class DeliveryService : IDeliveryService
 {
     private readonly DeliveryDbContext _db;
     private readonly ICurrentTenant _tenant;
@@ -34,6 +34,7 @@ public sealed class DeliveryService : IDeliveryService
     private readonly IDeliveryMembershipPort? _membership;
     private readonly IDeliveryEntitlementPort? _entitlements;
     private readonly IDeliveryOrderPort? _orders;
+    private readonly IDeliveryCodPort? _cod;
     private readonly IRlsSystemScope? _rls;
     private readonly ILogger<DeliveryService>? _logger;
     private readonly IValidator<UpdateDeliverySettingsRequest> _settingsValidator;
@@ -54,12 +55,13 @@ public sealed class DeliveryService : IDeliveryService
         IValidator<UpdateDeliverySettingsRequest>? settingsValidator = null,
         IValidator<DeliveryCheckRequest>? checkValidator = null,
         IValidator<DeliveryTransitionRequest>? transitionValidator = null,
-        IValidator<AssignDeliveryRiderRequest>? assignValidator = null)
+        IValidator<AssignDeliveryRiderRequest>? assignValidator = null,
+        IDeliveryCodPort? cod = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _permissions = permissions; _tenantStatus = tenantStatus;
         _branches = branches; _membership = membership;
-        _entitlements = entitlements; _orders = orders;
+        _entitlements = entitlements; _orders = orders; _cod = cod;
         _rls = rls; _logger = logger;
         _settingsValidator = settingsValidator ?? new UpdateDeliverySettingsRequestValidator();
         _checkValidator = checkValidator ?? new DeliveryCheckRequestValidator();
@@ -193,10 +195,18 @@ public sealed class DeliveryService : IDeliveryService
         return clean is DeliveryAreaTypes.Radius or DeliveryAreaTypes.Polygon ? clean : null;
     }
 
+    /// <summary>Point cap for a delivery polygon (audit D-05): the ring is
+    /// republished on the public profile and Contains is O(n) per quote, so
+    /// an unbounded ring is a payload/perf liability. 200 points is far
+    /// beyond any hand-drawn service area.</summary>
+    internal const int MaxPolygonPoints = 200;
+
     internal static string? ValidatePolygon(IReadOnlyList<GeoPointDto>? polygon)
     {
         if (polygon is null) return "A delivery polygon is required.";
         if (polygon.Count < 3) return "A delivery polygon must have at least three points.";
+        if (polygon.Count > MaxPolygonPoints)
+            return $"A delivery polygon must have at most {MaxPolygonPoints} points.";
         foreach (var point in polygon)
         {
             if (point.Latitude is < -90m or > 90m)
@@ -204,7 +214,67 @@ public sealed class DeliveryService : IDeliveryService
             if (point.Longitude is < -180m or > 180m)
                 return "Every delivery polygon longitude must be between -180 and 180.";
         }
+
+        // Normalize a closed ring (first == last) for the shape checks;
+        // the stored ring is unchanged.
+        var ring = polygon.Count > 3 && polygon[0] == polygon[^1]
+            ? polygon.Take(polygon.Count - 1).ToArray()
+            : polygon.ToArray();
+        if (ring.Distinct().Count() < 3)
+            return "A delivery polygon must have at least three different points.";
+        for (var i = 0; i < ring.Length; i++)
+            if (ring[i] == ring[(i + 1) % ring.Length])
+                return "A delivery polygon must not repeat the same point twice in a row.";
+
+        // Degenerate (zero-area / collinear) rings enclose nothing.
+        decimal twiceArea = 0;
+        for (var i = 0; i < ring.Length; i++)
+        {
+            var a = ring[i];
+            var b = ring[(i + 1) % ring.Length];
+            twiceArea += a.Longitude * b.Latitude - b.Longitude * a.Latitude;
+        }
+        if (twiceArea == 0m)
+            return "A delivery polygon must enclose an area; its points must not lie in a straight line.";
+
+        // Self-intersecting (bowtie) rings have ambiguous inside/outside.
+        for (var i = 0; i < ring.Length; i++)
+        {
+            var a1 = ring[i];
+            var a2 = ring[(i + 1) % ring.Length];
+            for (var j = i + 1; j < ring.Length; j++)
+            {
+                if (j == i + 1 || (i == 0 && j == ring.Length - 1)) continue; // adjacent edges share a vertex
+                var b1 = ring[j];
+                var b2 = ring[(j + 1) % ring.Length];
+                if (SegmentsIntersect(a1, a2, b1, b2))
+                    return "A delivery polygon must not cross over itself.";
+            }
+        }
         return null;
+    }
+
+    private static decimal Cross(GeoPointDto o, GeoPointDto a, GeoPointDto b)
+        => (a.Longitude - o.Longitude) * (b.Latitude - o.Latitude)
+           - (a.Latitude - o.Latitude) * (b.Longitude - o.Longitude);
+
+    private static bool OnSegment(GeoPointDto p, GeoPointDto a, GeoPointDto b)
+        => Math.Min(a.Longitude, b.Longitude) <= p.Longitude && p.Longitude <= Math.Max(a.Longitude, b.Longitude)
+           && Math.Min(a.Latitude, b.Latitude) <= p.Latitude && p.Latitude <= Math.Max(a.Latitude, b.Latitude);
+
+    private static bool SegmentsIntersect(GeoPointDto p1, GeoPointDto p2, GeoPointDto p3, GeoPointDto p4)
+    {
+        var d1 = Cross(p3, p4, p1);
+        var d2 = Cross(p3, p4, p2);
+        var d3 = Cross(p1, p2, p3);
+        var d4 = Cross(p1, p2, p4);
+        if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+            && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)))
+            return true;
+        return d1 == 0 && OnSegment(p1, p3, p4)
+            || d2 == 0 && OnSegment(p2, p3, p4)
+            || d3 == 0 && OnSegment(p3, p1, p2)
+            || d4 == 0 && OnSegment(p4, p1, p2);
     }
 
     internal static string SerializePolygon(IReadOnlyList<GeoPointDto> polygon)
@@ -223,7 +293,7 @@ public sealed class DeliveryService : IDeliveryService
         Guid branchId, BranchDeliverySettings? row, DeliveryBranchFactsDto? branch)
         => new(branchId, row?.Enabled ?? false, row?.FeeAmount ?? 0m, row?.RadiusKm,
             row?.AreaType ?? DeliveryAreaTypes.Radius, ParsePolygon(row?.PolygonJson),
-            branch?.Latitude, branch?.Longitude);
+            branch?.Latitude, branch?.Longitude, row?.ConcurrencyStamp ?? Guid.Empty);
 
     private Task<BranchDeliverySettings?> SettingsRowAsync(Guid tenantId, Guid branchId, bool tracking, CancellationToken ct)
     {
@@ -261,6 +331,11 @@ public sealed class DeliveryService : IDeliveryService
             return Fail<BranchDeliverySettingsDto>("delivery.validation", validation);
 
         var row = await SettingsRowAsync(tenantId, branchId, tracking: true, ct);
+        // D-03: a stale settings editor must not silently overwrite.
+        if (request.ExpectedConcurrencyStamp is { } expectedSettings
+            && expectedSettings != (row?.ConcurrencyStamp ?? Guid.Empty))
+            return Fail<BranchDeliverySettingsDto>("delivery.concurrency_conflict",
+                "The delivery settings were changed by someone else; reload and retry.", 409);
         var areaType = NormalizeAreaType(request.DeliveryAreaType)!;
         var effectivePolygon = request.DeliveryPolygon ?? ParsePolygon(row?.PolygonJson);
         if (areaType == DeliveryAreaTypes.Polygon && effectivePolygon is null)
@@ -441,11 +516,14 @@ public sealed class DeliveryService : IDeliveryService
         job.OrderId, job.BranchId, job.Status,
         job.AssignedRiderUserId, job.AssignedRiderAtUtc, job.AssignedRiderByUserId,
         job.DispatchedAtUtc, job.DeliveredAtUtc,
-        job.CreatedAtUtc, job.UpdatedAtUtc, job.ConcurrencyStamp);
+        job.CreatedAtUtc, job.UpdatedAtUtc, job.ConcurrencyStamp,
+        IsVoid: job.IsVoid);
 
     private static DeliveryJobDto SyntheticJobDto(DeliveryOrderFactsDto order) => new(
         order.OrderId, order.BranchId, DeliveryStatus.AwaitingDispatch,
-        null, null, null, null, null, order.CreatedAtUtc, null, Guid.Empty);
+        null, null, null, null, null, order.CreatedAtUtc, null, Guid.Empty,
+        IsVoid: order.OrderStatus is "Cancelled" or "Rejected",
+        IsSynthetic: true);
 
     private Task<DeliveryJob?> JobRowAsync(Guid tenantId, Guid orderId, bool tracking, CancellationToken ct)
     {
@@ -501,7 +579,14 @@ public sealed class DeliveryService : IDeliveryService
             return Fail<DeliveryJobDto>("delivery.validation",
                 "Only a delivery order can be assigned a rider.", 400);
         var job = await LoadOrCreateJobAsync(order, ct);
-        if (order.IsTerminal || job.Status == DeliveryStatus.Delivered)
+        if (request.ExpectedConcurrencyStamp is { } expectedAssign
+            && job.ConcurrencyStamp != Guid.Empty && expectedAssign != job.ConcurrencyStamp)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<DeliveryJobDto>("delivery.concurrency_conflict",
+                "The delivery record was changed by someone else; reload and retry.", 409);
+        }
+        if (order.IsTerminal || job.IsVoid || job.Status == DeliveryStatus.Delivered)
         {
             _db.ChangeTracker.Clear();
             return Fail<DeliveryJobDto>("delivery.invalid_transition",
@@ -522,6 +607,14 @@ public sealed class DeliveryService : IDeliveryService
                     "The assigned rider is not a member of this tenant's staff.", 400);
             }
         }
+        // D-02: every assignment change is append-only history.
+        _db.AssignmentHistory.Add(new DeliveryAssignmentHistory
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, JobId = job.Id, OrderId = orderId,
+            RiderUserId = request.RiderUserId,
+            PreviousRiderUserId = job.AssignedRiderUserId,
+            AssignedByUserId = ActorId, CreatedAtUtc = UtcNow
+        });
         job.AssignedRiderUserId = request.RiderUserId;
         job.AssignedRiderAtUtc = request.RiderUserId is null ? null : UtcNow;
         job.AssignedRiderByUserId = request.RiderUserId is null ? null : ActorId;
@@ -569,12 +662,27 @@ public sealed class DeliveryService : IDeliveryService
             _db.ChangeTracker.Clear();
             return Fail<DeliveryJobDto>("delivery.validation", validation, 400);
         }
-        // Delivery advances ONLY from Ready (former Orders rule).
-        if (order.OrderStatus != "Ready" || !IsTransitionAllowed(job.Status, request.TargetStatus))
+        // Delivery advances ONLY from Ready (former Orders rule); a void
+        // (cancelled/rejected) job never advances (D-08).
+        if (job.IsVoid || order.OrderStatus != "Ready" || !IsTransitionAllowed(job.Status, request.TargetStatus))
         {
             _db.ChangeTracker.Clear();
             return Fail<DeliveryJobDto>("delivery.invalid_transition",
                 "Fulfillment cannot advance from its current state.", 409);
+        }
+        // Review R3 (M-1): Delivered requires the COD cash collected
+        // (zero-total/already-paid counts as collected via the port).
+        // Collect first, then mark delivered — the rider flow's combined
+        // button already does this; the API now enforces it too. The gate
+        // applies when Payments is wired (full composition); a
+        // Delivery-only composition has no COD lifecycle to gate on,
+        // mirroring the Orders completion gate.
+        if (request.TargetStatus == DeliveryStatus.Delivered && _cod is not null
+            && !await _cod.IsCodCollectedAsync(tenantId, orderId, ct))
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<DeliveryJobDto>("delivery.cod_not_collected",
+                "Collect the cash on delivery before marking this order delivered.", 409);
         }
         var from = job.Status;
         job.Status = request.TargetStatus;
@@ -604,8 +712,14 @@ public sealed class DeliveryService : IDeliveryService
             return Fail<DeliveryOrderDetailDto>("delivery.not_found", "The order was not found.", 404);
         var job = await JobRowAsync(tenantId, orderId, tracking: false, ct);
         var history = await GetHistoryAsync(tenantId, orderId, ct);
+        var assignments = await _db.AssignmentHistory.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.OrderId == orderId)
+            .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Select(x => new DeliveryAssignmentHistoryDto(x.Id, x.OrderId,
+                x.RiderUserId, x.PreviousRiderUserId, x.AssignedByUserId, x.CreatedAtUtc))
+            .ToListAsync(ct);
         return DeliveryResult<DeliveryOrderDetailDto>.Success(new DeliveryOrderDetailDto(
-            job is null ? SyntheticJobDto(order) : ToJobDto(job), history, order));
+            job is null ? SyntheticJobDto(order) : ToJobDto(job), history, order, assignments));
     }
 
     public async Task<IReadOnlyDictionary<Guid, DeliveryJobDto>> GetJobsAsync(
@@ -631,16 +745,39 @@ public sealed class DeliveryService : IDeliveryService
             h.Id, h.OrderId, h.FromStatus, h.ToStatus, h.Reason, h.ActorUserId, h.CreatedAtUtc)).ToArray();
     }
 
-    public async Task<DeliveryResult<IReadOnlyList<DeliveryBoardItemDto>>> GetBoardAsync(
+    public async Task<DeliveryResult<DeliveryBoardDto>> GetBoardAsync(
         Guid? branchId, DeliveryStatus? status, CancellationToken ct = default)
     {
-        var (tenantId, failure) = await PreambleAsync<IReadOnlyList<DeliveryBoardItemDto>>(
+        var (tenantId, failure) = await PreambleAsync<DeliveryBoardDto>(
             DeliveryPermissionNames.BoardView, fresh: false, ct);
         if (failure is not null) return failure;
-        var orders = _orders is null
-            ? Array.Empty<DeliveryOrderFactsDto>()
+        var boardFacts = _orders is null
+            ? new DeliveryBoardFactsDto(Array.Empty<DeliveryOrderFactsDto>(), 0, false)
             : await _orders.ListDeliveryOrdersAsync(tenantId, branchId, ct);
+        var orders = boardFacts.Items;
         var jobs = await GetJobsAsync(tenantId, orders.Select(o => o.OrderId).ToArray(), ct);
+        // D-07 heal-on-read: placement-time job creation is post-commit and
+        // can fail; the board is where a missing job would strand dispatch,
+        // so materialize missing jobs for boarded (non-cancelled) orders
+        // here, bounded by the board facts cap. Heal failure never breaks
+        // the board — the synthetic presentation remains the fallback.
+        var missing = orders
+            .Where(o => o.OrderStatus is not ("Cancelled" or "Rejected")
+                        && !jobs.ContainsKey(o.OrderId))
+            .Select(o => (o.OrderId, o.BranchId)).ToArray();
+        if (missing.Length > 0)
+        {
+            try
+            {
+                await HealMissingJobsAsync(tenantId, missing, ct);
+                jobs = await GetJobsAsync(tenantId, orders.Select(o => o.OrderId).ToArray(), ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(ex,
+                    "Delivery board heal failed for tenant {TenantId}; synthetic jobs presented.", tenantId);
+            }
+        }
         var items = new List<DeliveryBoardItemDto>();
         foreach (var order in orders)
         {
@@ -656,17 +793,75 @@ public sealed class DeliveryService : IDeliveryService
                 order.DeliveryLatitude, order.DeliveryLongitude,
                 order.Total, order.Currency, order.DeliveryCharge,
                 job.AssignedRiderUserId, job.AssignedRiderAtUtc,
-                job.DispatchedAtUtc, job.DeliveredAtUtc, order.CreatedAtUtc));
+                job.DispatchedAtUtc, job.DeliveredAtUtc, order.CreatedAtUtc,
+                job.ConcurrencyStamp, job.IsSynthetic));
         }
-        return DeliveryResult<IReadOnlyList<DeliveryBoardItemDto>>.Success(items);
+        return DeliveryResult<DeliveryBoardDto>.Success(
+            new DeliveryBoardDto(items, boardFacts.TotalActive, boardFacts.Truncated));
     }
 
-    public Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+    public async Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
     {
-        // Parity: cancellation never rewrote fulfilment state; the job
-        // remains as history and assign/transition guards refuse terminal
-        // orders. Explicit no-op seam.
-        return Task.CompletedTask;
+        // D-08: void the job so a cancelled/rejected order never presents
+        // as live dispatch work. Rider cleared (history keeps who it was);
+        // a Delivered job is a completed fact and stays untouched.
+        using var _ = _rls?.EnterSystem();
+        var job = await JobRowAsync(tenantId, orderId, tracking: true, ct);
+        if (job is null || job.IsVoid || job.Status == DeliveryStatus.Delivered) return;
+        if (job.AssignedRiderUserId is not null)
+            _db.AssignmentHistory.Add(new DeliveryAssignmentHistory
+            {
+                Id = Guid.NewGuid(), TenantId = tenantId, JobId = job.Id, OrderId = orderId,
+                RiderUserId = null, PreviousRiderUserId = job.AssignedRiderUserId,
+                AssignedByUserId = ActorId, CreatedAtUtc = UtcNow
+            });
+        job.IsVoid = true;
+        job.VoidedAtUtc = UtcNow;
+        job.AssignedRiderUserId = null;
+        job.AssignedRiderAtUtc = null;
+        job.AssignedRiderByUserId = null;
+        job.UpdatedAtUtc = UtcNow;
+        job.ConcurrencyStamp = Guid.NewGuid();
+        _db.History.Add(new DeliveryHistory
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, JobId = job.Id, OrderId = orderId,
+            FromStatus = job.Status, ToStatus = job.Status,
+            Reason = "Order cancelled or rejected; delivery job voided.",
+            ActorUserId = ActorId, CreatedAtUtc = UtcNow
+        });
+        StageAudit(tenantId, job.BranchId, "delivery.job_voided", "order", orderId, null);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<int> HealMissingJobsAsync(Guid tenantId,
+        IReadOnlyList<(Guid OrderId, Guid BranchId)> orders, CancellationToken ct = default)
+    {
+        // D-07: placement-time job creation is post-commit; this sweep is
+        // the reliable heal, invoked from the board read path (GetBoardAsync
+        // heal-on-read) for every boarded order missing its job.
+        using var _ = _rls?.EnterSystem();
+        var created = 0;
+        foreach (var (orderId, branchId) in orders)
+        {
+            if (await JobRowAsync(tenantId, orderId, tracking: false, ct) is not null) continue;
+            _db.Jobs.Add(new DeliveryJob
+            {
+                Id = Guid.NewGuid(), TenantId = tenantId, OrderId = orderId,
+                BranchId = branchId, Status = DeliveryStatus.AwaitingDispatch,
+                CreatedAtUtc = UtcNow
+            });
+            try { await _db.SaveChangesAsync(ct); created++; }
+            catch (DbUpdateException)
+            {
+                _db.ChangeTracker.Clear();
+                if (await JobRowAsync(tenantId, orderId, tracking: false, ct) is null) throw;
+            }
+        }
+        if (created > 0)
+            _logger?.LogWarning(
+                "Delivery heal sweep created {Count} missing job(s) for tenant {TenantId}.",
+                created, tenantId);
+        return created;
     }
 
     public async Task<bool> IsDeliveredAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)

@@ -1,6 +1,7 @@
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Subscription.Services;
 
@@ -29,6 +30,14 @@ public sealed partial class SubscriptionService
             return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
         if (await HasCurrentSubscriptionAsync(request.TenantId, ct, crossTenant: true)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
         var startsAt = request.StartsAtUtc?.ToUniversalTime() ?? UtcNow;
+        // Audit B-13: an unbounded start date is an operator-typo footgun
+        // (far-past expires before payment; far-future blocks plan choice
+        // while granting nothing). Bound it to a year either way — wide
+        // enough for deliberate backdating/migration, narrow enough to
+        // catch a wrong year.
+        if (startsAt < UtcNow.AddDays(-366) || startsAt > UtcNow.AddDays(366))
+            return Fail<SubscriptionSummaryDto>("subscription.validation",
+                "The subscription start date must be within one year of today.");
         var trialDays = request.TrialDays ?? version.TrialDays;
         // The plan's default trial is granted once per tenant (SUB-02). An explicit TrialDays from
         // a platform operator is a deliberate, audited exception and is honoured as given (D-027).
@@ -70,6 +79,24 @@ public sealed partial class SubscriptionService
         var desired = overrides ?? Array.Empty<EntitlementInput>();
         var error = await ValidateOverridesAsync(desired, ct);
         if (error is not null) return Fail<SubscriptionSummaryDto>("subscription.invalid_override", error);
+        var currentMap = await EffectiveEntitlementMapAsync(row, ct);
+        var targetMap = (await ReadEntitlementsAsync(row.PlanVersionId, null, ct))
+            .ToDictionary(x => x.FeatureKey, StringComparer.Ordinal);
+        foreach (var o in desired) targetMap[o.FeatureKey.Trim().ToLowerInvariant()] = o;
+        // M-4: platform force path — recorded, reason-required, audited.
+        var forcedDowngrade = false;
+        if (await DowngradeBlockAsync(tenantId, currentMap, targetMap, ct) is { } downgrade)
+        {
+            if (!request.ForceDowngrade)
+                return Fail<SubscriptionSummaryDto>("subscription.downgrade_blocked", downgrade, 409);
+            if (string.IsNullOrWhiteSpace(request.Reason))
+                return Fail<SubscriptionSummaryDto>("subscription.validation",
+                    "Forcing a downgrade below current usage requires a reason for the audit record.");
+            forcedDowngrade = true;
+            _logger?.LogWarning(
+                "Platform operator forced an override downgrade below current usage for tenant {TenantId}: {Block}",
+                tenantId, downgrade);
+        }
         var byKey = desired.ToDictionary(x => x.FeatureKey.Trim().ToLowerInvariant(), StringComparer.Ordinal);
         foreach (var current in row.Overrides.ToList())
         {
@@ -87,7 +114,8 @@ public sealed partial class SubscriptionService
                 BooleanValue = pair.Value.BooleanValue, NumericValue = pair.Value.NumericValue, Unlimited = pair.Value.Unlimited,
                 UpdatedBy = ActorId ?? Guid.Empty, UpdatedAtUtc = UtcNow });
         row.ConcurrencyStamp = Guid.NewGuid();
-        await AddAuditAsync(tenantId, "subscription.overrides_updated", "subscription", row.Id, request.Reason, ct);
+        await AddAuditAsync(tenantId, "subscription.overrides_updated", "subscription", row.Id,
+            forcedDowngrade ? $"FORCED downgrade override: {request.Reason}" : request.Reason, ct);
         await _db.SaveChangesAsync(ct);
         NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
@@ -147,25 +175,67 @@ public sealed partial class SubscriptionService
         if (await FirstValidationErrorAsync(_changePlanValidator, request, ct) is { } validation)
             return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
         if (!request.AtNextRenewal) return Fail<SubscriptionSummaryDto>("subscription.policy", "Immediate plan changes are not enabled; changes are scheduled for renewal.", 409);
-        var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
-        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
-        if (row.Status is not (SubscriptionStatus.Active or SubscriptionStatus.Trialing or SubscriptionStatus.PastDue))
-            return Fail<SubscriptionSummaryDto>("subscription.transition", "This subscription cannot change plans in its current status.", 409);
-        var version = await PublishedVersionAsync(request.PlanVersionId, ct, requirePublic: true);
-        if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
-        // B2: a scheduled change is an assignment at renewal — its target
-        // version must already carry every mandatory feature.
-        var missingMandatory = await MissingMandatoryKeysAsync(version.Entitlements, ct);
-        if (missingMandatory.Count > 0)
-            return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
-        var effective = row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc;
-        if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no renewal date.", 409);
-        row.PendingPlanVersionId = version.Id; row.PendingBillingCycle = request.BillingCycle; row.PendingChangeAtUtc = effective;
-        row.PendingChangeRequestedAtUtc = UtcNow;
-        row.TermsReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
-        await AddAuditAsync(tenantId, "subscription.plan_change_requested", "subscription", row.Id, request.Reason, ct);
-        await _db.SaveChangesAsync(ct);
-        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+        // Audit B-02: overwriting a scheduled change is the same money
+        // surface as cancelling one, so it runs under the same per-tenant
+        // advisory lock SubmitPaymentAsync/CancelPendingPlanChangeAsync
+        // take, with the same paid/pending refusals. An open PlanChange
+        // bill priced from the superseded plan is voided before the new
+        // change is recorded, so the next renewal reissues at the new
+        // plan's price instead of settling the old price for a period on
+        // the old plan. The lock wrapper saves/commits on success.
+        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        {
+            var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, innerCt);
+            if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+            if (row.Status is not (SubscriptionStatus.Active or SubscriptionStatus.Trialing or SubscriptionStatus.PastDue))
+                return Fail<SubscriptionSummaryDto>("subscription.transition", "This subscription cannot change plans in its current status.", 409);
+            var version = await PublishedVersionAsync(request.PlanVersionId, innerCt, requirePublic: true);
+            if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
+            // B2: a scheduled change is an assignment at renewal — its target
+            // version must already carry every mandatory feature.
+            var missingMandatory = await MissingMandatoryKeysAsync(version.Entitlements, innerCt);
+            if (missingMandatory.Count > 0)
+                return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
+            var currentMap = await EffectiveEntitlementMapAsync(row, innerCt);
+            var targetMap = version.Entitlements.Where(x => x.Feature.Active)
+                .ToDictionary(x => x.FeatureKey,
+                    x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited),
+                    StringComparer.Ordinal);
+            // Overrides survive a plan change in this model, so they remain
+            // part of target effective entitlements.
+            foreach (var o in row.Overrides)
+                targetMap[o.FeatureKey] = new EntitlementInput(o.FeatureKey, o.BooleanValue, o.NumericValue, o.Unlimited);
+            if (await DowngradeBlockAsync(tenantId, currentMap, targetMap, innerCt) is { } downgrade)
+                return Fail<SubscriptionSummaryDto>("subscription.downgrade_blocked", downgrade, 409);
+            var effective = row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc;
+            if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no renewal date.", 409);
+            // Paid-but-unapplied PlanChange bill for the pending period:
+            // overwriting would strand money paid for the superseded plan
+            // (mirror CancelPendingPlanChangeAsync's refusal).
+            if (await _db.Invoices.IgnoreQueryFilters().AnyAsync(x => x.SubscriptionId == row.Id
+                    && x.Purpose == "PlanChange"
+                    && (x.Status == InvoiceStatus.Paid || x.Paid > 0m)
+                    && x.PeriodStartUtc >= effective.Value, innerCt))
+                return Fail<SubscriptionSummaryDto>("subscription.plan_change_paid",
+                    "The bill for the scheduled plan change has already been paid, so the plan change cannot be changed here. Please contact support so we can sort it out for you.", 409);
+            var planChangeInvoiceIds = await _db.Invoices.IgnoreQueryFilters()
+                .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
+                    && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                    && x.PeriodStartUtc >= effective.Value)
+                .Select(x => x.Id).ToListAsync(innerCt);
+            if (planChangeInvoiceIds.Count > 0 && await _db.Payments.IgnoreQueryFilters()
+                    .AnyAsync(x => planChangeInvoiceIds.Contains(x.InvoiceId)
+                        && x.Status == ManualPaymentStatus.PendingReview, innerCt))
+                return Fail<SubscriptionSummaryDto>("subscription.payment_pending",
+                    "A payment for the renewal bill is being checked, so the scheduled plan change cannot be changed until that payment is decided.", 409);
+            await VoidOpenInvoicesAsync(row, effective, innerCt, purpose: "PlanChange",
+                voidReason: "The scheduled plan change this invoice was priced from was replaced before its period began.");
+            row.PendingPlanVersionId = version.Id; row.PendingBillingCycle = request.BillingCycle; row.PendingChangeAtUtc = effective;
+            row.PendingChangeRequestedAtUtc = UtcNow;
+            row.TermsReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(tenantId, "subscription.plan_change_requested", "subscription", row.Id, request.Reason, innerCt);
+            return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
+        }, ct);
     }
 
     // Plan & Bills B1 (owner-approved 2026-12-11): the escape hatch for a
@@ -550,6 +620,7 @@ public sealed partial class SubscriptionService
         // apply the pending change at the period boundary (SUB-06).
         var renewalPrice = subscription.AgreedPrice;
         var renewalCycle = subscription.BillingCycle;
+        var renewalPlanName = subscription.PlanNameSnapshot;
         var changedPlan = false;
         if (subscription.PendingPlanVersionId is { } pendingVersionId)
         {
@@ -560,6 +631,7 @@ public sealed partial class SubscriptionService
                 return Fail<InvoiceDto>("subscription.plan_unavailable", "The scheduled plan change targets a plan version that is no longer available.", 409);
             renewalCycle = subscription.PendingBillingCycle ?? subscription.BillingCycle;
             renewalPrice = PriceFor(pending, renewalCycle);
+            renewalPlanName = pending.Name;
             changedPlan = true;
         }
         else
@@ -577,12 +649,14 @@ public sealed partial class SubscriptionService
             var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct, allowPausedPlan: true);
             if (newest is null)
                 return Fail<InvoiceDto>("subscription.plan_unavailable", "The current plan is no longer available for renewal.", 409);
+            renewalPlanName = newest.Name;
             if (!await IsCustomAgreementAsync(subscription, ct))
                 renewalPrice = PriceFor(newest, renewalCycle);
         }
         var periodEnd = AddCycle(periodStart, renewalCycle);
         var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
-        var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct);
+        var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct,
+            billedPlanName: renewalPlanName, billedCycle: renewalCycle);
         await AddAuditAsync(tenantId, "subscription.renewal_requested", "invoice", invoice.Id, null, ct);
         try { await _db.SaveChangesAsync(ct); }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
@@ -851,6 +925,8 @@ public sealed partial class SubscriptionService
             if (feature.Type == EntitlementType.Numeric && (value.BooleanValue is not null || value.Unlimited && !feature.UnlimitedAllowed
                 || !value.Unlimited && value.NumericValue is null or < 0 || value.NumericValue > _options.MaxEntitlementValue))
                 return $"Numeric feature '{key}' requires a non-negative value or an allowed explicit unlimited value.";
+            if (value.NumericValue is { } numeric && decimal.Round(numeric, 4) != numeric)
+                return $"Numeric feature '{key}' must have at most four decimal places.";
             // B2: an override may raise a mandatory feature for one tenant,
             // never switch it off — mandatory means every agreement has it.
             if (feature.Mandatory && !SatisfiesMandatory(feature.Type, value.BooleanValue, value.NumericValue, value.Unlimited))

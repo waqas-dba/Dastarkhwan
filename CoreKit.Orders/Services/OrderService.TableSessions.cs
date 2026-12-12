@@ -1,4 +1,4 @@
-using CoreKit.Orders.Contracts;
+﻿using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Store.Contracts;
 using Microsoft.EntityFrameworkCore;
@@ -156,13 +156,17 @@ public sealed partial class OrderService
                 return Fail<TableSessionDto>("orders.waiter_not_member",
                     "The assigned waiter is not a member of this tenant's staff.", 400);
         }
+        // Audit D-01: the table must exist in THIS branch of THIS tenant.
+        // Store's branch-table resolver answers null for a bogus id and for
+        // another branch's table alike; an unwired resolver fails closed.
+        // (The D-121 MVP seam accepted any Guid, which let staff block
+        // another branch's table and surface its session on the QR bill.)
+        if (_tableNames is null
+            || await _tableNames.GetTableNameAsync(tenantId, branch.BranchId, request.TableId, ct) is null)
+            return Fail<TableSessionDto>(NotFoundCode, "The table was not found.", 404);
         // The branch must be able to serve dine-in right now (entitled ∧
         // configured ∧ open — the same composed Store verdict placement
-        // uses). Table validity itself is the accepted MVP seam recorded in
-        // D-121: Orders has no by-id table read, so the table id is accepted
-        // as a plain value staff read from Store's own table list — a bogus
-        // id creates a session only this tenant's staff can see, for a table
-        // id only they supplied. No cross-tenant leak (the tenant filter).
+        // uses).
         var eligibility = await _availability.GetBranchChannelEligibilityAsync(
             tenantId, branch.BranchId, BranchChannel.DineIn, UtcNow, ct);
         if (eligibility is null || !eligibility.IsEligible)
@@ -445,7 +449,7 @@ public sealed partial class OrderService
         if (context is null)
             return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
         var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == context.TenantId && x.TableId == context.TableId
+            .Where(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId && x.TableId == context.TableId
                 && (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested))
             .OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
             .FirstOrDefaultAsync(ct);
@@ -479,7 +483,7 @@ public sealed partial class OrderService
         var context = await _tableContexts.ResolveTableContextAsync(token, ct);
         if (context is null) return null;
         var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == context.TenantId && x.TableId == context.TableId
+            .Where(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId && x.TableId == context.TableId
                 && (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested))
             .OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
             .FirstOrDefaultAsync(ct);

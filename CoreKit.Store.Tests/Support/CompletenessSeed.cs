@@ -17,7 +17,8 @@ internal static class CompletenessSeed
 {
     /// <summary>Scripts the takeaway entitlement and completes the branch via
     /// the public service operations (takeaway only, so no delivery area is
-    /// needed). Store contact must already exist, or pass a branch phone.</summary>
+    /// needed). C-A07: branch contact is its own copy — no store fallback —
+    /// so the seed always gives the branch its own phone when missing.</summary>
     public static async Task CompleteBranchAsync(
         StoreService service, FakeSubscriptionEntitlementReader entitlements, Guid branchId)
     {
@@ -25,13 +26,8 @@ internal static class CompletenessSeed
         var branch = await service.GetBranchAsync(branchId);
         Assert.True(branch.IsSuccess, branch.Failure?.Message);
         // Contact: only fill what is missing — never overwrite a branch's own
-        // override, and leave inheritance alone when the store has a number.
-        var store = await service.GetCurrentStoreAsync();
-        var storeHasContact = store.IsSuccess
-            && (!string.IsNullOrWhiteSpace(store.Value!.Phone)
-                || !string.IsNullOrWhiteSpace(store.Value.WhatsAppNumber));
-        if (!storeHasContact
-            && string.IsNullOrWhiteSpace(branch.Value!.Phone)
+        // number (C-A07: no store fallback to inherit from).
+        if (string.IsNullOrWhiteSpace(branch.Value!.Phone)
             && string.IsNullOrWhiteSpace(branch.Value.WhatsAppNumber))
         {
             var contact = await service.UpdateBranchAsync(branchId, new UpdateBranchRequest(

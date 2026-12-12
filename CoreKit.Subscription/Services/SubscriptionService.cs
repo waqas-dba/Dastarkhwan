@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using CoreKit.Access.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Persistence;
@@ -29,6 +30,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly ISubscriptionAlertSender? _alerts;
     private readonly ILogger<SubscriptionService>? _logger;
     private readonly IEntitlementChangeNotifier? _entitlementChanges;
+    private readonly ISubscriptionUsagePort? _usage;
+    private readonly IRlsSystemScope? _rls;
     private readonly IValidator<CreatePlanRequest> _createPlanValidator;
     private readonly IValidator<UpdateDraftPlanRequest> _updateDraftPlanValidator;
     private readonly IValidator<CreateFeatureRequest> _createFeatureValidator;
@@ -61,11 +64,12 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         IValidator<VerifyManualPaymentRequest>? verifyManualPaymentValidator = null,
         IValidator<RecordCashPaymentRequest>? recordCashPaymentValidator = null,
         IValidator<ExtendGracePeriodRequest>? extendGracePeriodValidator = null,
-        IValidator<UpsertPaymentInstructionRequest>? upsertPaymentInstructionValidator = null)
+        IValidator<UpsertPaymentInstructionRequest>? upsertPaymentInstructionValidator = null,
+        ISubscriptionUsagePort? usage = null, IRlsSystemScope? rls = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         _options = options ?? new SubscriptionOptions();
-        _alerts = alerts; _logger = logger; _entitlementChanges = entitlementChanges;
+        _alerts = alerts; _logger = logger; _entitlementChanges = entitlementChanges; _usage = usage; _rls = rls;
         // Request-shape validators (FluentValidation Stage 4): optional so hand-built
         // instances (tools, tests) keep working with the module's own validators;
         // production composition supplies the registered instances (AddSubscription).
@@ -553,7 +557,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // along so tenant and platform readers see a recorded change without a
     // second read. TenantName stays null here: names are Tenant's fact,
     // composed by the Integration endpoint layer.
-    private static SubscriptionSummaryDto Summary(TenantSubscription row,
+    private SubscriptionSummaryDto Summary(TenantSubscription row,
         IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName, bool trialAlreadyUsed = false)
         => new(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
             row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
@@ -563,7 +567,26 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             PendingBillingCycle: row.PendingBillingCycle, PendingChangeAtUtc: row.PendingChangeAtUtc,
             PendingChangeRequestedAtUtc: row.PendingChangeRequestedAtUtc,
             PendingPlanChangeStatus: row.PendingPlanVersionId is null ? null : "Pending",
-            TrialAlreadyUsed: trialAlreadyUsed);
+            TrialAlreadyUsed: trialAlreadyUsed,
+            EffectiveStatus: EffectiveStatusOf(row, UtcNow));
+
+    // Audit B-07: the entitlement reader's effective-status computation
+    // (SubscriptionEntitlementReader.GetStatusAsync), shared so the summary
+    // never labels a tenant Active while entitlement operations refuse.
+    internal static SubscriptionStatus EffectiveStatusOf(TenantSubscription row, DateTime now)
+    {
+        if (row.StartsAtUtc > now) return SubscriptionStatus.Pending;
+        if (row.CancelAtUtc is { } cancelAt && cancelAt <= now) return SubscriptionStatus.Cancelled;
+        if (row.Status == SubscriptionStatus.PastDue)
+            return row.GraceEndsAtUtc > now ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
+        if (row.Status == SubscriptionStatus.Trialing && row.TrialEndsAtUtc is { } trialEnd && trialEnd <= now)
+            return trialEnd.AddDays(row.GracePeriodDays + row.GraceExtensionDays) > now
+                ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
+        if (row.Status == SubscriptionStatus.Active && row.CurrentPeriodEndsAtUtc is { } periodEnd && periodEnd <= now)
+            return periodEnd.AddDays(row.GracePeriodDays + row.GraceExtensionDays) > now
+                ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
+        return row.Status;
+    }
 
     private async Task<IReadOnlyList<SubscriptionSummaryDto>> ToSummariesAsync(
         IReadOnlyList<TenantSubscription> rows, CancellationToken ct)
@@ -624,8 +647,80 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         }).ToArray();
     }
 
+    // B-10 safer downgrade: BLOCK scheduling/applying entitlements below
+    // current usage, with a clear message. Existing branches/channels are
+    // never silently stranded; owner must reduce usage first. Usage port
+    // absent/unanswerable fails closed only when target actually reduces a
+    // usage-bearing key relative to current effective values.
+    private async Task<string?> DowngradeBlockAsync(Guid tenantId,
+        IReadOnlyDictionary<string, EntitlementInput> current,
+        IReadOnlyDictionary<string, EntitlementInput> target, CancellationToken ct)
+    {
+        bool Reduced(string key)
+        {
+            if (!current.TryGetValue(key, out var cur)) return false;
+            if (!target.TryGetValue(key, out var next)) return true;
+            if (cur.BooleanValue == true && next.BooleanValue != true) return true;
+            if (cur.Unlimited && !next.Unlimited) return true;
+            return cur.NumericValue is { } c && (next.NumericValue is null || next.NumericValue < c);
+        }
+        var keys = new[] { KnownEntitlementKeys.StoreMaxBranches, KnownEntitlementKeys.OrderingDineIn,
+            KnownEntitlementKeys.OrderingTakeaway, KnownEntitlementKeys.OrderingWhatsApp,
+            KnownEntitlementKeys.OrderingDelivery, KnownEntitlementKeys.StoreCustomDomain };
+        if (!keys.Any(Reduced)) return null;
+        SubscriptionUsageDto? usage = null;
+        if (_usage is not null)
+        {
+            try { usage = await _usage.GetUsageAsync(tenantId, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { usage = null; }
+        }
+        if (usage is null)
+            return "This change reduces plan features, but current usage could not be checked. Please try again or contact support.";
+        var problems = new List<string>();
+        if (target.TryGetValue(KnownEntitlementKeys.StoreMaxBranches, out var branches)
+            && !branches.Unlimited && branches.NumericValue is { } limit && usage.ActiveBranches > limit)
+            problems.Add($"you have {usage.ActiveBranches} active branch(es) but the new limit is {limit:0}");
+        if (!target.TryGetValue(KnownEntitlementKeys.StoreMaxBranches, out _) && usage.ActiveBranches > 0)
+            problems.Add("the new plan has no branch allowance");
+        void Channel(string key, bool uses, string label)
+        {
+            if (uses && (!target.TryGetValue(key, out var v) || v.BooleanValue != true))
+                problems.Add($"{label} is in use but is not included");
+        }
+        Channel(KnownEntitlementKeys.OrderingDineIn, usage.UsesDineIn, "dine-in ordering");
+        Channel(KnownEntitlementKeys.OrderingTakeaway, usage.UsesTakeaway, "takeaway ordering");
+        Channel(KnownEntitlementKeys.OrderingWhatsApp, usage.UsesWhatsApp, "WhatsApp ordering");
+        Channel(KnownEntitlementKeys.OrderingDelivery, usage.UsesDelivery, "delivery ordering");
+        Channel(KnownEntitlementKeys.StoreCustomDomain, usage.UsesCustomDomain, "your custom domain");
+        return problems.Count == 0 ? null
+            : "This downgrade cannot be scheduled yet: " + string.Join("; ", problems)
+              + ". Reduce usage first, then try again. Nothing was changed.";
+    }
+
+    /// <summary>Review R3 (M-4): re-check a scheduled plan change against
+    /// CURRENT usage at the moment it would take effect (settlement /
+    /// lifecycle renewal). Usage can grow between scheduling and renewal;
+    /// without this the tenant is stranded at renewal anyway. Returns the
+    /// block message, or null when the change may apply.</summary>
+    private async Task<string?> PendingDowngradeBlockAsync(
+        TenantSubscription row, Guid pendingVersionId, CancellationToken ct)
+    {
+        var current = await EffectiveEntitlementMapAsync(row, ct);
+        var target = (await ReadEntitlementsAsync(pendingVersionId, row.Id, ct))
+            .ToDictionary(x => x.FeatureKey, StringComparer.Ordinal);
+        return await DowngradeBlockAsync(row.TenantId, current, target, ct);
+    }
+
+    private async Task<Dictionary<string, EntitlementInput>> EffectiveEntitlementMapAsync(
+        TenantSubscription row, CancellationToken ct)
+    {
+        var values = await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct);
+        return values.ToDictionary(x => x.FeatureKey, StringComparer.Ordinal);
+    }
+
     private async Task<SubscriptionInvoice> CreateInvoiceAsync(TenantSubscription subscription, string purpose,
-        string operationKey, DateTime periodStart, DateTime periodEnd, decimal amount, CancellationToken ct)
+        string operationKey, DateTime periodStart, DateTime periodEnd, decimal amount, CancellationToken ct,
+        string? billedPlanName = null, BillingCycle? billedCycle = null)
     {
         // Platform/system operation: cross-tenant by design (permission-guarded).
         // The operation key is globally unique and embeds the owning subscription's id, so the
@@ -658,7 +753,10 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             Id = Guid.NewGuid(), TenantId = subscription.TenantId, SubscriptionId = subscription.Id,
             Number = $"DK-{UtcNow:yyyyMMdd}-{Guid.NewGuid():N}",
             OperationKey = existing.Count == 0 ? operationKey : reissuePrefix + existing.Count,
-            Purpose = purpose, IssuedAtUtc = UtcNow, DueAtUtc = UtcNow.AddDays(14),
+            Purpose = purpose, IssuedAtUtc = UtcNow,
+            // B-06: due at period start + grace (incl. banked extension), the
+            // same instant entitlement grace ends; never an arbitrary +14d.
+            DueAtUtc = periodStart.AddDays(subscription.GracePeriodDays + subscription.GraceExtensionDays),
             PeriodStartUtc = periodStart, PeriodEndUtc = periodEnd, Currency = subscription.Currency,
             Subtotal = amount, Total = amount, Paid = amount == 0m ? amount : 0m,
             Status = amount == 0m ? InvoiceStatus.Paid : InvoiceStatus.Issued
@@ -666,7 +764,10 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         invoice.Lines.Add(new SubscriptionInvoiceLine
         {
             Id = Guid.NewGuid(), InvoiceId = invoice.Id,
-            Description = $"{subscription.PlanNameSnapshot} subscription ({subscription.BillingCycle})",
+            // Audit B-14: the line describes what was billed — callers
+            // pricing from a pending/newest version pass its name/cycle;
+            // the subscription snapshot still names the outgoing plan.
+            Description = $"{billedPlanName ?? subscription.PlanNameSnapshot} subscription ({billedCycle ?? subscription.BillingCycle})",
             Quantity = 1, UnitPrice = amount, Amount = amount
         });
         _db.Invoices.Add(invoice);

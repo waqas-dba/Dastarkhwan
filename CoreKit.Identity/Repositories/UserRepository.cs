@@ -1,4 +1,4 @@
-﻿
+
 
 namespace CoreKit.Identity.Repositories;
 
@@ -177,7 +177,8 @@ public sealed class UserRepository : IUserRepository
         DateTime now,
         bool bumpSecurityVersion,
         bool revokeSessions,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool mustChangePassword = false)
         => IdentityDbExecution.RunInTransactionAsync(_db, async (transaction, innerCt) =>
         {
             var affected = await _db.Users
@@ -187,6 +188,7 @@ public sealed class UserRepository : IUserRepository
                 .ExecuteUpdateAsync(s =>
                 {
                     s.SetProperty(u => u.PasswordHash, newHash)
+                     .SetProperty(u => u.MustChangePassword, mustChangePassword)
                      .SetProperty(u => u.UpdatedAt, (DateTime?)now);
 
                     if (bumpSecurityVersion)
@@ -273,6 +275,7 @@ public sealed class UserRepository : IUserRepository
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(u => u.IsActive, false)
                     .SetProperty(u => u.PasswordHash, newHash)
+                    .SetProperty(u => u.MustChangePassword, true)
                     .SetProperty(u => u.SecurityVersion, u => u.SecurityVersion + 1)
                     .SetProperty(u => u.UpdatedAt, (DateTime?)now),
                     innerCt);
@@ -323,6 +326,22 @@ public sealed class UserRepository : IUserRepository
                 ct);
 
         return affected > 0;
+    }
+
+    public async Task<int?> TryBeginPasswordResetAsync(
+        Guid userId, DateTime now, int cooldownSeconds, CancellationToken ct = default)
+    {
+        var cutoff = now.AddSeconds(-Math.Max(cooldownSeconds, 0));
+        var affected = await _db.Users
+            .Where(u => u.Id == userId && u.IsActive
+                && (u.LastPasswordResetRequestedAtUtc == null
+                    || u.LastPasswordResetRequestedAtUtc <= cutoff))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(u => u.LastPasswordResetRequestedAtUtc, (DateTime?)now)
+                .SetProperty(u => u.PasswordResetGeneration, u => u.PasswordResetGeneration + 1), ct);
+        if (affected == 0) return null;
+        return await _db.Users.AsNoTracking().Where(u => u.Id == userId)
+            .Select(u => (int?)u.PasswordResetGeneration).FirstOrDefaultAsync(ct);
     }
 
     public async Task DeleteAsync(User user, CancellationToken ct = default)

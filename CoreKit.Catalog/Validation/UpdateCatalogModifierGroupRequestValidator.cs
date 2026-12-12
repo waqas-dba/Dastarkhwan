@@ -14,9 +14,7 @@ public sealed class UpdateCatalogModifierGroupRequestValidator : AbstractValidat
     public UpdateCatalogModifierGroupRequestValidator()
     {
         RuleFor(request => request)
-            .Must(request => CatalogService.ValidateGroup(request.Name, request.NameUrdu,
-                request.IsRequired, request.MinSelections, request.MaxSelections) is null)
-            .WithMessage((request, _) => CatalogService.ValidateGroup(request.Name, request.NameUrdu,
-                request.IsRequired, request.MinSelections, request.MaxSelections) ?? string.Empty);
+            .Must(request => CatalogService.ValidateGroup(request.Name, request.IsRequired, request.MinSelections, request.MaxSelections) is null)
+            .WithMessage((request, _) => CatalogService.ValidateGroup(request.Name, request.IsRequired, request.MinSelections, request.MaxSelections) ?? string.Empty);
     }
 }

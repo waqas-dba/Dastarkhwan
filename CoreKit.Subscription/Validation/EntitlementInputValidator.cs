@@ -20,5 +20,8 @@ public sealed class EntitlementInputValidator : AbstractValidator<EntitlementInp
         RuleFor(input => input.FeatureKey)
             .Must(key => !string.IsNullOrWhiteSpace(key))
             .WithMessage("Entitlement feature key is required.");
+        RuleFor(input => input.NumericValue)
+            .Must(v => v is null || decimal.Round(v.Value, 4) == v.Value)
+            .WithMessage("Entitlement numeric values must have at most four decimal places.");
     }
 }

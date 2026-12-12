@@ -3,6 +3,7 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Identity.Persistence;
 using CoreKit.Orders.Persistence;
+using CoreKit.Payments.Persistence;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Persistence;
@@ -12,7 +13,7 @@ namespace CoreKit.PostgresSecurity.Tests.Support;
 /// <summary>
 /// An isolated PostgreSQL scratch database for the RLS verification suite (RLS plan §7,
 /// D-082): created on the server named by <c>ConnectionStrings__Default</c>, migrated with
-/// the REAL EF migrations of all eight modules (never EnsureCreated — that was the audit's
+/// the REAL EF migrations of all nine modules (never EnsureCreated — that was the audit's
 /// §K complaint about the existing PG suites), then given the runtime role by applying the
 /// repository's own <c>docs/database/sql/create-app-role.sql</c>. Dropped on disposal.
 ///
@@ -142,6 +143,11 @@ public sealed class ScratchDatabase : IAsyncDisposable
         await MigrateAsync<OrdersDbContext>(
             OrdersDbContext.MigrationsHistoryTable, OrdersDbContext.Schema,
             o => new OrdersDbContext(o));
+        // Payments last (its Initial backfill reads orders); the role script
+        // grants/revokes on the payments schema, so it must exist (R3).
+        await MigrateAsync<PaymentsDbContext>(
+            PaymentsDbContext.MigrationsHistoryTable, PaymentsDbContext.Schema,
+            o => new PaymentsDbContext(o));
     }
 
     private async Task MigrateAsync<TContext>(

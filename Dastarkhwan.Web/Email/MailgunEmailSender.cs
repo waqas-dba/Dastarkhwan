@@ -36,6 +36,12 @@ public sealed class MailgunEmailSender : IIdentityEmailSender
         => await SendAsync(message.UserId, message.Email, "Reset your password",
             await _templates.RenderPasswordResetAsync(EmailTemplateModelFactory.ForPasswordReset(_baseUrl, message), ct), ct);
 
+    public Task SendRegistrationAttemptNoticeAsync(Guid userId, string email, string? displayName,
+        CancellationToken ct = default)
+        => SendAsync(userId, email, "Registration attempt with your details", "<p>Someone tried to register a Dastarkhwan account with your email or mobile number. " +
+            "If this was you, sign in with your existing account instead. If it was not you, " +
+            "no new account was created and no action is needed.</p>", ct);
+
     private async Task SendAsync(Guid userId, string toEmail, string subject, string body, CancellationToken ct)
     {
         var formData = new Dictionary<string, string>

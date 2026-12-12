@@ -185,8 +185,6 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("SectionId");
-
                     b.HasIndex("BranchId", "IsActive");
 
                     b.HasIndex("BranchId", "Name")
@@ -492,9 +490,6 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasPrecision(9, 6)
                         .HasColumnType("numeric(9,6)");
 
-                    b.Property<bool>("ManualTransferEnabled")
-                        .HasColumnType("boolean");
-
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(160)
@@ -553,6 +548,8 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasAlternateKey("TenantId", "Id");
+
                     b.HasIndex("StoreId")
                         .IsUnique()
                         .HasFilter("\"IsMain\" AND \"Status\" <> 'Closed'");
@@ -563,6 +560,8 @@ namespace CoreKit.Store.Persistence.Migrations
                         .IsUnique();
 
                     b.HasIndex("StoreId", "Status");
+
+                    b.HasIndex("TenantId", "StoreId");
 
                     b.ToTable("STO_Branches", "store", t =>
                         {
@@ -634,6 +633,8 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasIndex("TenantId");
 
+                    b.HasIndex("TenantId", "StoreId");
+
                     b.ToTable("STO_StoreDomains", "store", t =>
                         {
                             t.HasCheckConstraint("CK_STO_StoreDomains_Status", "\"Status\" IN ('Pending','Verified','Active')");
@@ -694,6 +695,8 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasIndex("TokenHash")
                         .IsUnique();
+
+                    b.HasIndex("StoreId", "BranchId");
 
                     b.ToTable("STO_StoreQrs", "store", t =>
                         {
@@ -775,7 +778,12 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasIndex("TenantId");
 
-                    b.ToTable("STO_StorefrontConfigs", "store");
+                    b.HasIndex("TenantId", "StoreId");
+
+                    b.ToTable("STO_StorefrontConfigs", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_StorefrontConfigs_JsonLength", "(\"DraftJson\" IS NULL OR length(\"DraftJson\") <= 65536) AND (\"PublishedJson\" IS NULL OR length(\"PublishedJson\") <= 65536)");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Store.Domain.BranchHours", b =>
@@ -821,7 +829,8 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasOne("CoreKit.Store.Domain.BranchSection", "Section")
                         .WithMany("Tables")
-                        .HasForeignKey("SectionId")
+                        .HasForeignKey("BranchId", "SectionId")
+                        .HasPrincipalKey("BranchId", "Id")
                         .OnDelete(DeleteBehavior.Restrict);
 
                     b.Navigation("Branch");
@@ -844,7 +853,8 @@ namespace CoreKit.Store.Persistence.Migrations
                 {
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
                         .WithMany("Branches")
-                        .HasForeignKey("StoreId")
+                        .HasForeignKey("TenantId", "StoreId")
+                        .HasPrincipalKey("TenantId", "Id")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
@@ -855,7 +865,8 @@ namespace CoreKit.Store.Persistence.Migrations
                 {
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
                         .WithMany()
-                        .HasForeignKey("StoreId")
+                        .HasForeignKey("TenantId", "StoreId")
+                        .HasPrincipalKey("TenantId", "Id")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 
@@ -864,16 +875,17 @@ namespace CoreKit.Store.Persistence.Migrations
 
             modelBuilder.Entity("CoreKit.Store.Domain.StoreQr", b =>
                 {
-                    b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
-                        .WithMany()
-                        .HasForeignKey("BranchId")
-                        .OnDelete(DeleteBehavior.Restrict);
-
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
                         .WithMany()
                         .HasForeignKey("StoreId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+
+                    b.HasOne("CoreKit.Store.Domain.StoreBranch", "Branch")
+                        .WithMany()
+                        .HasForeignKey("StoreId", "BranchId")
+                        .HasPrincipalKey("StoreId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.Navigation("Branch");
 
@@ -895,7 +907,8 @@ namespace CoreKit.Store.Persistence.Migrations
                 {
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
                         .WithMany()
-                        .HasForeignKey("StoreId")
+                        .HasForeignKey("TenantId", "StoreId")
+                        .HasPrincipalKey("TenantId", "Id")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 

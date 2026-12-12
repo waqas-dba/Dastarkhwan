@@ -75,7 +75,7 @@ public sealed class OrdersPublicOrderCodeTests : IDisposable
             CustomerPhone: "03007654321",
             OrderType: OrderType.Takeaway,
             IdempotencyKey: key,
-            ExpectedTotal: expectedTotal);
+            ExpectedTotal: expectedTotal ?? 1000m);
 
     [Fact]
     public async Task Website_order_placed_entirely_by_order_codes()
@@ -130,7 +130,7 @@ public sealed class OrdersPublicOrderCodeTests : IDisposable
             Token,
             Lines: new[] { CodedLine() },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: "codes-qr-1"));
+            IdempotencyKey: "codes-qr-1", ExpectedTotal: 500m));
 
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
         var detail = await s.Service.GetTableSessionAsync(session.Value!.Id);
@@ -170,7 +170,7 @@ public sealed class OrdersPublicOrderCodeTests : IDisposable
             Token,
             Lines: new[] { CodedLine() },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: "codes-qr-stale"));
+            IdempotencyKey: "codes-qr-stale", ExpectedTotal: 500m));
 
         // price_changed is not an existence signal, so the QR plane passes it
         // through instead of collapsing it to orders.not_found.
@@ -187,7 +187,7 @@ public sealed class OrdersPublicOrderCodeTests : IDisposable
         _validator.UnitPrices[s.BurgerItemId] = 790m;
 
         var placed = await s.Service.PlacePublicOrderAsync(
-            OrdersSeed.Slug, OrdersSeed.BranchCode, OrdersSeed.PublicRequest(s, "codes-guid-1"));
+            OrdersSeed.Slug, OrdersSeed.BranchCode, OrdersSeed.PublicRequest(s, "codes-guid-1", expectedTotal: 1580m));
 
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
         Assert.Empty(_publicResolver.Requests);
@@ -210,7 +210,7 @@ public sealed class OrdersPublicOrderCodeTests : IDisposable
             CustomerName: "Guest Customer",
             CustomerPhone: "03007654321",
             OrderType: OrderType.Takeaway,
-            IdempotencyKey: "codes-mixed-1");
+            IdempotencyKey: "codes-mixed-1", ExpectedTotal: 930m);
 
         var placed = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode, request);
 

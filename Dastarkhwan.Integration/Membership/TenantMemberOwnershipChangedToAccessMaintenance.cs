@@ -1,4 +1,4 @@
-using CoreKit.Access.Contracts;
+﻿using CoreKit.Access.Contracts;
 using CoreKit.Tenant.Abstractions;
 
 namespace Dastarkhwan.Integration.Membership;
@@ -16,9 +16,12 @@ public sealed class TenantMemberOwnershipChangedToAccessMaintenance : ITenantInt
 
     public async Task HandleAsync(TenantMemberOwnershipChanged integrationEvent, CancellationToken ct = default)
     {
+        // Audit A-09: decide from FRESH membership only. Outbox delivery
+        // is at-least-once, so a replayed/out-of-order event carrying a
+        // stale IsOwner=false must not veto the current owner state.
         var current = await _members.FindFreshAsync(integrationEvent.TenantId, integrationEvent.UserId, ct);
         await _maintenance.SetSystemRoleAsync(
             AccessScope.ForTenant(integrationEvent.TenantId), integrationEvent.UserId,
-            "Owner", integrationEvent.IsOwner && current?.IsOwner == true, ct);
+            "Owner", current?.IsOwner == true, ct);
     }
 }

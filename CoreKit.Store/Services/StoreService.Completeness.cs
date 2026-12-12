@@ -21,8 +21,8 @@ namespace CoreKit.Store.Services;
 ///    city, street);
 ///  - the location marker (point) set — STR-FR-011 shape, required here
 ///    because delivery distance and customer directions measure from it;
-///  - a reachable contact: the branch's own phone/WhatsApp override or the
-///    store's (OD-5 read-time fallback);
+///  - a reachable contact: the branch's OWN phone/WhatsApp (per-level
+///    copies, never store fallback, C-A07);
 ///  - opening hours: at least one weekly interval (availability is computed
 ///    from hours; no hours = never open = every order refused);
 ///  - at least one ordering channel enabled (enabling already proved the
@@ -59,8 +59,7 @@ public sealed partial class StoreService
             missing.Add("the branch address (province, district, city and street)");
         if (branch.Latitude is null || branch.Longitude is null)
             missing.Add("the branch place on the map (the pin)");
-        if (CleanText(branch.Phone) is null && CleanText(branch.WhatsAppNumber) is null
-            && CleanText(store.Phone) is null && CleanText(store.WhatsAppNumber) is null)
+        if (CleanText(branch.Phone) is null && CleanText(branch.WhatsAppNumber) is null)
             missing.Add("a phone or WhatsApp number customers can reach");
         if (!await _db.BranchHours.AnyAsync(x => x.BranchId == branch.Id, ct))
             missing.Add("opening hours (at least one day with open times)");
@@ -87,7 +86,7 @@ public sealed partial class StoreService
                 missing.Add("how far you deliver (a distance around the branch, or draw your delivery area)");
             }
         }
-        if (!branch.CashAtCounterEnabled && !branch.CashOnDeliveryEnabled && !branch.ManualTransferEnabled)
+        if (!branch.CashAtCounterEnabled && !branch.CashOnDeliveryEnabled)
             missing.Add("at least one way for customers to pay");
         return missing;
     }

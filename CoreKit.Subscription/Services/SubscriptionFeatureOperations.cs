@@ -24,6 +24,8 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<FeatureDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<FeatureDto>("subscription.validation", "Feature details are required.");
+        if (await FirstValidationErrorAsync(new UpdateFeatureRequestValidator(), request, ct) is { } shapeError)
+            return Fail<FeatureDto>("subscription.validation", shapeError);
         if (string.IsNullOrWhiteSpace(key)) return Fail<FeatureDto>("subscription.validation", "Feature key is required.");
         var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == key.Trim().ToLowerInvariant(), ct);
         if (row is null) return Fail<FeatureDto>("subscription.not_found", "Feature was not found.", 404);

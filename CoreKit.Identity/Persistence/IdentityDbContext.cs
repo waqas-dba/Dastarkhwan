@@ -1,4 +1,4 @@
-﻿using CoreKit.Identity.Entities;
+using CoreKit.Identity.Entities;
 using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Identity.Persistence;
@@ -15,6 +15,7 @@ public sealed class IdentityDbContext : DbContext
     public DbSet<IdentityOutboxMessage> OutboxMessages => Set<IdentityOutboxMessage>();
     public DbSet<IdentityAuditLog> IdentityAuditLogs => Set<IdentityAuditLog>();
     public DbSet<AccountDeletionRequest> AccountDeletionRequests => Set<AccountDeletionRequest>();
+    public DbSet<PlatformRevokedToken> PlatformRevokedTokens => Set<PlatformRevokedToken>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

@@ -1,4 +1,4 @@
-﻿namespace CoreKit.Tenant.Tests;
+namespace CoreKit.Tenant.Tests;
 
 public sealed class TenantServiceCreateTests : IDisposable
 {
@@ -43,17 +43,15 @@ public sealed class TenantServiceCreateTests : IDisposable
             await Svc.CreateAsync(new CreateTenantRequest { Name = new string('a', 201) }), TenantErrorKind.Validation);
 
     [Fact]
-    public async Task Create_RejectsADuplicateName_CaseInsensitiveAndTrimmed()
+    public async Task Create_AllowsADuplicateName_B01()
     {
-        ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme Foods" }));
-
-        ResultAssert.Fails(
-            await Svc.CreateAsync(new CreateTenantRequest { Name = "acme foods" }),
-            TenantErrorKind.Conflict, "conflict");
-
-        ResultAssert.Fails(
-            await Svc.CreateAsync(new CreateTenantRequest { Name = "  Acme Foods  " }),
-            TenantErrorKind.Conflict, "conflict");
+        // B-01: business names are not globally unique — two different
+        // businesses may share a name; identity is the tenant id / store slug.
+        var first = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "Acme Foods" }));
+        var second = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "acme foods" }));
+        var third = ResultAssert.Ok(await Svc.CreateAsync(new CreateTenantRequest { Name = "  Acme Foods  " }));
+        Assert.NotEqual(first.Id, second.Id);
+        Assert.NotEqual(first.Id, third.Id);
     }
 
     [Fact]
@@ -201,16 +199,14 @@ public sealed class TenantServiceUpdateTests : IDisposable
     }
 
     [Fact]
-    public async Task Update_RenameToAnExistingName_IsRejected_CaseInsensitive()
+    public async Task Update_RenameToAnExistingName_IsAllowed_B01()
     {
         var first = _env.AddTenant("Acme", "acme");
         _env.AddTenant("Beta", "beta");
 
-        ResultAssert.Fails(
-            await Svc.UpdateAsync(first.Id, new UpdateTenantRequest { Name = "beta" }),
-            TenantErrorKind.Conflict, "conflict");
-
-        Assert.Equal("Acme", _env.Read(db => db.Tenants.Single(t => t.Id == first.Id)).Name);
+        var dto = ResultAssert.Ok(
+            await Svc.UpdateAsync(first.Id, new UpdateTenantRequest { Name = "beta" }));
+        Assert.Equal("beta", dto.Name);
     }
 
     [Fact]

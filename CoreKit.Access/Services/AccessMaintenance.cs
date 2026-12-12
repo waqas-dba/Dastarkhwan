@@ -195,70 +195,100 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         if (!scope.IsValid || userId == Guid.Empty || string.IsNullOrWhiteSpace(roleName))
             return;
 
-        var normalizedName = AccessValidation.NormalizeName(roleName);
-        var role = (await _roles.ListAsync(scope, ct))
-            .FirstOrDefault(candidate => candidate.NormalizedName == normalizedName);
-        if (role is null)
-        {
-            if (shouldHaveRole)
-                throw new InvalidOperationException($"System role '{roleName}' is not provisioned in scope '{scope}'.");
-            return;
-        }
-
-        AccessMember? member = null;
-        if (shouldHaveRole)
-        {
-            var provider = _scopeProviders.FirstOrDefault(candidate =>
-                string.Equals(candidate.ScopeType, scope.Type, StringComparison.Ordinal));
-            if (provider is null)
-                throw new InvalidOperationException($"No membership provider is registered for scope '{scope.Type}'.");
-
-            member = await provider.FindAsync(scope.Id, userId, ct);
-            if (member is null)
-                return;
-        }
-
-        var grant = shouldHaveRole;
-        var current = await _assignments.ListForUserForUpdateAsync(scope, userId, ct);
-        var assignment = current.FirstOrDefault(candidate => candidate.RoleId == role.Id);
-
-        if (grant && assignment is not null && assignment.MembershipGeneration == member!.MembershipGeneration)
-            return;
-        if (!grant && assignment is null)
-            return;
-
-        if (grant)
-        {
-            if (assignment is not null)
+        // Audit A-09: system-role sync serializes with assignment changes
+        // on the same per-scope advisory lock AccessAssignmentService
+        // takes, and a revoke never strips the scope's sole Owner (or the
+        // platform's sole Administrator) — a stale/replayed sync event
+        // must not leave a scope ownerless. The wrapper saves on success.
+        var changed = false;
+        var outcome = await _unitOfWork.SaveWithAdvisoryLockAsync(
+            AccessPlatformInvariants.AssignmentLockKey(scope, userId),
+            async innerCt =>
             {
-                assignment.MembershipGeneration = member!.MembershipGeneration;
-                assignment.AssignedAt = _time.GetUtcNow().UtcDateTime;
-                assignment.AssignedBy = null;
-            }
-            else
-            {
-                _assignments.Add(new AccessAssignment
+                changed = false;
+                var normalizedName = AccessValidation.NormalizeName(roleName);
+                var role = (await _roles.ListAsync(scope, innerCt))
+                    .FirstOrDefault(candidate => candidate.NormalizedName == normalizedName);
+                if (role is null)
                 {
-                    RoleId = role.Id,
-                    UserId = userId,
-                    ScopeType = scope.Type,
-                    ScopeId = scope.Id,
-                    MembershipGeneration = member!.MembershipGeneration,
-                    AssignedAt = _time.GetUtcNow().UtcDateTime
-                });
-            }
-        }
-        else if (assignment is not null)
-            _assignments.Remove(assignment);
+                    if (shouldHaveRole)
+                        throw new InvalidOperationException($"System role '{roleName}' is not provisioned in scope '{scope}'.");
+                    return;
+                }
 
-        _audit.RecordSystem(
-            scope,
-            grant ? AccessAuditActions.RolesAssigned : AccessAuditActions.RolesRevoked,
-            "tenant-membership-sync",
-            $"user: {userId}; role: {role.Name}; assigned: {grant}");
-        _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
-        EnsureSaved(await _unitOfWork.SaveAsync(ct), "system role assignment");
-        _cache.InvalidateUser(scope, userId);
+                AccessMember? member = null;
+                if (shouldHaveRole)
+                {
+                    var provider = _scopeProviders.FirstOrDefault(candidate =>
+                        string.Equals(candidate.ScopeType, scope.Type, StringComparison.Ordinal));
+                    if (provider is null)
+                        throw new InvalidOperationException($"No membership provider is registered for scope '{scope.Type}'.");
+
+                    member = await provider.FindAsync(scope.Id, userId, innerCt);
+                    if (member is null)
+                        return;
+                }
+
+                var grant = shouldHaveRole;
+                var current = await _assignments.ListForUserForUpdateAsync(scope, userId, innerCt);
+                var assignment = current.FirstOrDefault(candidate => candidate.RoleId == role.Id);
+
+                if (grant && assignment is not null && assignment.MembershipGeneration == member!.MembershipGeneration)
+                    return;
+                if (!grant && assignment is null)
+                    return;
+
+                if (!grant && scope.Type == AccessScope.TenantType
+                    && normalizedName == AccessValidation.NormalizeName(AccessPlatformInvariants.TenantOwnerRoleName)
+                    && await AccessPlatformInvariants.IsSoleTenantOwnerAsync(_assignments, scope, userId,
+                        async (holderId, holderCt) =>
+                        {
+                            var provider = _scopeProviders.FirstOrDefault(candidate =>
+                                string.Equals(candidate.ScopeType, scope.Type, StringComparison.Ordinal));
+                            return provider is null ? null : await provider.FindAsync(scope.Id, holderId, holderCt);
+                        }, innerCt))
+                    return;
+                if (!grant && scope.Type == AccessScope.PlatformType
+                    && normalizedName == AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName)
+                    && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                    return;
+
+                if (grant)
+                {
+                    if (assignment is not null)
+                    {
+                        assignment.MembershipGeneration = member!.MembershipGeneration;
+                        assignment.AssignedAt = _time.GetUtcNow().UtcDateTime;
+                        assignment.AssignedBy = null;
+                    }
+                    else
+                    {
+                        _assignments.Add(new AccessAssignment
+                        {
+                            RoleId = role.Id,
+                            UserId = userId,
+                            ScopeType = scope.Type,
+                            ScopeId = scope.Id,
+                            MembershipGeneration = member!.MembershipGeneration,
+                            AssignedAt = _time.GetUtcNow().UtcDateTime
+                        });
+                    }
+                }
+                else if (assignment is not null)
+                    _assignments.Remove(assignment);
+
+                _audit.RecordSystem(
+                    scope,
+                    grant ? AccessAuditActions.RolesAssigned : AccessAuditActions.RolesRevoked,
+                    "tenant-membership-sync",
+                    $"user: {userId}; role: {role.Name}; assigned: {grant}");
+                _unitOfWork.StageCacheInvalidation(scope.Type, scope.Id, userId);
+                changed = true;
+            },
+            ct);
+        EnsureSaved(outcome, "system role assignment");
+        if (changed)
+            _cache.InvalidateUser(scope, userId);
     }
 
     public async Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(

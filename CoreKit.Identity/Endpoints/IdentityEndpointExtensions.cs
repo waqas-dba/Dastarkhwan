@@ -1,4 +1,4 @@
-﻿using CoreKit.Identity.Contracts;
+using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Settings;
 using Microsoft.AspNetCore.Http;
@@ -49,7 +49,10 @@ public static class IdentityEndpointExtensions
             (await service.LoginAsync(request, ct)).ToHttpResult());
         limited.MapPost("/logout", async (IPlatformAuthService service, CancellationToken ct) =>
             (await service.RevokePlatformTokenAsync(ct)).ToHttpResult())
-            .RequireAuthorization();
+            .RequireAuthorization(new Microsoft.AspNetCore.Authorization.AuthorizeAttribute
+            {
+                AuthenticationSchemes = "PlatformBearer"
+            });
         return app;
     }
 
@@ -187,9 +190,14 @@ public static class IdentityEndpointExtensions
         // deactivates the account immediately (the deactivation leg); the
         // deletion itself is executed later from the platform surface.
         // Authenticated only — an anonymous caller has no account to delete.
-        auth.MapPost("/account-deletion-request", async (IAccountDeletionService s, CancellationToken ct) =>
-                (await s.RequestAsync(ct)).ToHttpResult())
-            .RequireAuthorization();
+        auth.MapPost("/account-deletion-request", async (AccountDeletionRequestInput input, IAccountDeletionService s, CancellationToken ct) =>
+                (await s.RequestAsync(input, ct)).ToHttpResult())
+            .RequireAuthorization()
+            .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
+        auth.MapDelete("/account-deletion-request", async (IAccountDeletionService s, CancellationToken ct) =>
+                (await s.CancelOwnAsync(ct)).ToHttpResult())
+            .RequireAuthorization()
+            .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
         auth.MapGet("/account-deletion-request", async (IAccountDeletionService s, CancellationToken ct) =>
                 (await s.GetOwnAsync(ct)).ToHttpResult())
             .RequireAuthorization();

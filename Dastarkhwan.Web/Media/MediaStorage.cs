@@ -33,6 +33,17 @@ public interface IFileStorage
     /// <summary>Persists content under the given storage key, creating directories as needed.</summary>
     Task SaveAsync(string key, byte[] content, CancellationToken ct = default);
 
+    /// <summary>C-A02/E-02: persists content plus its upload purpose as a
+    /// sidecar, so serving can distinguish a private payment proof from a
+    /// public logo/menu photo. Default: purpose ignored (test doubles).</summary>
+    Task SaveAsync(string key, byte[] content, string purpose, CancellationToken ct = default)
+        => SaveAsync(key, content, ct);
+
+    /// <summary>The stored purpose for a key, or null when unknown
+    /// (legacy files uploaded before purpose metadata existed).</summary>
+    Task<string?> ReadPurposeAsync(string key, CancellationToken ct = default)
+        => Task.FromResult<string?>(null);
+
     /// <summary>Opens stored content for the key, or null when it does not exist.</summary>
     Task<(byte[] Content, string ContentType)?> ReadAsync(string key, CancellationToken ct = default);
 
@@ -63,6 +74,21 @@ public sealed class LocalFileStorage : IFileStorage
         await File.WriteAllBytesAsync(full, content, ct);
     }
 
+    public async Task SaveAsync(string key, byte[] content, string purpose, CancellationToken ct = default)
+    {
+        await SaveAsync(key, content, ct);
+        var full = ResolveFullPath(key);
+        await File.WriteAllTextAsync(full + ".purpose", purpose, ct);
+    }
+
+    public async Task<string?> ReadPurposeAsync(string key, CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key) + ".purpose";
+        if (!File.Exists(full)) return null;
+        var purpose = (await File.ReadAllTextAsync(full, ct)).Trim();
+        return purpose.Length == 0 ? null : purpose;
+    }
+
     public async Task<(byte[] Content, string ContentType)?> ReadAsync(string key, CancellationToken ct = default)
     {
         var full = ResolveFullPath(key);
@@ -79,6 +105,7 @@ public sealed class LocalFileStorage : IFileStorage
     {
         var full = ResolveFullPath(key);
         if (File.Exists(full)) File.Delete(full);
+        if (File.Exists(full + ".purpose")) File.Delete(full + ".purpose");
         return Task.CompletedTask;
     }
 
@@ -132,6 +159,28 @@ public static class MediaFileValidator
 
     public static bool IsKnownPurpose(string? purpose)
         => purpose is not null && Purposes.Contains(purpose, StringComparer.Ordinal);
+
+    /// <summary>Review R3 (H-1): only these purposes are public storefront
+    /// content. Everything else — payment-proof, unknown, or a legacy file
+    /// with no purpose sidecar — is PRIVATE by default: legacy image
+    /// payment proofs (bank-transfer screenshots uploaded before sidecars
+    /// existed) must not remain anonymous capability URLs. Legacy public
+    /// images regain public serving when their sidecar is backfilled
+    /// (scripts/backfill-media-purpose-sidecars.sh) or re-uploaded.</summary>
+    public static bool IsPublicPurpose(string? purpose)
+        => purpose is PurposeStoreLogo or PurposeStoreCover or PurposeMenuItem;
+
+    /// <summary>The fresh permission an upload for this purpose requires
+    /// (audit C-A01/E-01): the same permission as the write that will
+    /// reference the uploaded URL. Null for an unknown purpose, which the
+    /// validator refuses before anything is stored.</summary>
+    public static string? RequiredPermissionForPurpose(string? purpose) => purpose switch
+    {
+        PurposeStoreLogo or PurposeStoreCover => "store.manage",
+        PurposeMenuItem => "catalog.manage",
+        PurposePaymentProof => "subscription.payments.submit",
+        _ => null,
+    };
 
     /// <summary>Identifies the real type from the leading bytes, or null when they match nothing servable.</summary>
     public static MediaKind? Detect(ReadOnlySpan<byte> content)

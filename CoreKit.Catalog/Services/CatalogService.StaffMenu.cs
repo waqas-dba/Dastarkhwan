@@ -75,8 +75,7 @@ public sealed partial class CatalogService
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                 : null;
             return new CatalogStaffMenuItemDto(
-                item.MenuItemId, item.ProductId, item.Name, item.NameUrdu,
-                item.Description, item.DescriptionUrdu, item.ImageUrl,
+                item.MenuItemId, item.ProductId, item.Name, item.Description, item.ImageUrl,
                 // PRICE-LEG SEPARATION: base leg, then composed display.
                 CatalogPricing.ResolveBasePrice(
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice),
@@ -89,21 +88,20 @@ public sealed partial class CatalogService
                 item.IsAvailable && branchOverride?.IsAvailable != false,
                 item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
                 item.Variants.Select(v => new CatalogStaffVariantDto(
-                    v.VariantId, v.Name, v.NameUrdu, v.Price)).ToArray(),
+                    v.VariantId, v.Name, v.Price)).ToArray(),
                 item.ModifierGroups.Select(g => new CatalogStaffModifierGroupDto(
-                    g.GroupId, g.Name, g.NameUrdu, g.IsRequired,
+                    g.GroupId, g.Name, g.IsRequired,
                     g.MinSelections, g.MaxSelections,
                     g.Modifiers.Select(m => new CatalogStaffModifierDto(
-                        m.ModifierId, m.Name, m.NameUrdu, m.PriceDelta)).ToArray())).ToArray());
+                        m.ModifierId, m.Name, m.PriceDelta)).ToArray())).ToArray());
         }
 
         var sections = new List<CatalogStaffMenuSectionDto>();
         if (content.UnsectionedItems.Count > 0)
-            sections.Add(new CatalogStaffMenuSectionDto(null, null,
+            sections.Add(new CatalogStaffMenuSectionDto(null,
                 content.UnsectionedItems.Select(Project).ToArray()));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
-            sections.Add(new CatalogStaffMenuSectionDto(section.Name, section.NameUrdu,
-                section.Items.Select(Project).ToArray()));
+            sections.Add(new CatalogStaffMenuSectionDto(section.Name, section.Items.Select(Project).ToArray()));
         return new CatalogStaffMenuDto(menu.Id, menu.PublishedVersion,
             menu.PublishedAtUtc, branchId, sections);
     }

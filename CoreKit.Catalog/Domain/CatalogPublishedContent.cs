@@ -20,7 +20,7 @@ public sealed record CatalogPublishedContent(
 
 /// <summary>One frozen section. Inactive sections never reach the snapshot.</summary>
 public sealed record CatalogPublishedSection(
-    Guid SectionId, string Name, string? NameUrdu, int DisplayOrder,
+    Guid SectionId, string Name, int DisplayOrder,
     IReadOnlyList<CatalogPublishedItem> Items);
 
 /// <summary>
@@ -32,8 +32,7 @@ public sealed record CatalogPublishedSection(
 /// not carried dead.
 /// </summary>
 public sealed record CatalogPublishedItem(
-    Guid MenuItemId, Guid ProductId, string Name, string? NameUrdu,
-    string? Description, string? DescriptionUrdu, string? ImageUrl,
+    Guid MenuItemId, Guid ProductId, string Name, string? Description, string? ImageUrl,
     decimal? ItemPrice, decimal? ProductBasePrice, string Currency,
     bool IsAvailable, bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
     IReadOnlyList<CatalogPublishedVariant> Variants,
@@ -45,15 +44,15 @@ public sealed record CatalogPublishedItem(
     string? PrepNotes = null);
 
 /// <summary>One frozen variant: id (order lines reference it), display identity, absolute price.</summary>
-public sealed record CatalogPublishedVariant(Guid VariantId, string Name, string? NameUrdu, decimal Price);
+public sealed record CatalogPublishedVariant(Guid VariantId, string Name, decimal Price);
 
 /// <summary>One frozen modifier group with its selection rules and active modifiers.</summary>
 public sealed record CatalogPublishedModifierGroup(
-    Guid GroupId, string Name, string? NameUrdu, bool IsRequired, int MinSelections, int MaxSelections,
+    Guid GroupId, string Name, bool IsRequired, int MinSelections, int MaxSelections,
     IReadOnlyList<CatalogPublishedModifier> Modifiers);
 
 /// <summary>One frozen modifier: id, display identity, additive delta.</summary>
-public sealed record CatalogPublishedModifier(Guid ModifierId, string Name, string? NameUrdu, decimal PriceDelta);
+public sealed record CatalogPublishedModifier(Guid ModifierId, string Name, decimal PriceDelta);
 
 /// <summary>One frozen branch override: the branch's price leg (null = fall
 /// through) and its availability leg, kept separate (decisions 3 and 4).</summary>

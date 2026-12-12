@@ -135,14 +135,7 @@ public sealed class CatalogPublicOrderCodeTests : IDisposable
             Sections: Array.Empty<CatalogPublishedSection>(),
             UnsectionedItems: new[]
             {
-                new CatalogPublishedItem(
-                    s.FriesItemId, Guid.NewGuid(), "Fries", null, null, null, null,
-                    ItemPrice: 200m, ProductBasePrice: null, Currency: "PKR",
-                    IsAvailable: true, DineIn: true, Takeaway: true,
-                    WhatsAppOrdering: true, Delivery: false,
-                    Variants: Array.Empty<CatalogPublishedVariant>(),
-                    ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
-                    BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
+                new CatalogPublishedItem(s.FriesItemId, Guid.NewGuid(), "Fries", null, null, ItemPrice: 200m, ProductBasePrice: null, Currency: "PKR", IsAvailable: true, DineIn: true, Takeaway: true, WhatsAppOrdering: true, Delivery: false, Variants: Array.Empty<CatalogPublishedVariant>(), ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(), BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
             },
             BranchIds: Array.Empty<Guid>());
         await CatalogSeed.SeedSnapshotAsync(_db, s.TenantId, s.StoreId, s.MenuId, republished, _time, _actor, version: 2);

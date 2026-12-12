@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using CoreKit.Access.Contracts;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
 using CoreKit.Catalog.Persistence;
@@ -28,6 +29,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly IBranchResolver? _branches;
     private readonly ISubscriptionEntitlementReader? _entitlements;
     private readonly ICatalogOrderedProductChecker? _orderedProducts;
+    private readonly IRlsSystemScope? _rls;
     private readonly IValidator<CreateCatalogProductRequest> _createProductValidator;
     private readonly IValidator<UpdateCatalogProductRequest> _updateProductValidator;
     private readonly IValidator<CreateCatalogMenuRequest> _createMenuValidator;
@@ -73,11 +75,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         IValidator<BulkAvailabilityRequest>? bulkAvailabilityValidator = null,
         IValidator<BulkPriceRequest>? bulkPriceValidator = null,
         IValidator<StageCatalogImportRowsRequest>? stageImportRowsValidator = null,
-        IValidator<ReorderCatalogMenuRequest>? reorderMenuValidator = null)
+        IValidator<ReorderCatalogMenuRequest>? reorderMenuValidator = null,
+        IRlsSystemScope? rls = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
-        _entitlements = entitlements;
+        _entitlements = entitlements; _rls = rls;
         // Request-shape validators (FluentValidation Stage 4): optional so
         // hand-built instances (tools, tests) keep working with the module's
         // own validators; production composition supplies the registered
@@ -221,15 +224,6 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
-    /// <summary>The same guard for the paged lists, whose return type has no failure
-    /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
-    private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
-    {
-        if (IsSystemCall) return true;
-        if (ActorId is null || _permissions is null) return false;
-        return await _permissions.HasPermissionAsync(permission, ct);
-    }
-
     // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
     // race against one of the module's unique indexes; any other database failure must
     // surface instead of being misreported as a conflict (the D-036 discipline). The whole
@@ -331,13 +325,17 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private async Task<CatalogResult<T>?> EnsureEntitlementAsync<T>(string featureKey, CancellationToken ct)
     {
         if (IsSystemCall) return null;
-        if (_entitlements is null)
-            return Fail<T>("catalog.entitlement_unavailable",
-                "Entitlement reader is not configured.", 500);
-        var entitlement = await _entitlements.GetEntitlementAsync(CurrentTenantId ?? Guid.Empty, featureKey, ct);
-        var granted = entitlement.Configured && (entitlement.Type == EntitlementType.Boolean
-            ? entitlement.BooleanValue == true
-            : entitlement.Unlimited || entitlement.NumericValue > 0m);
+        var granted = false;
+        if (_entitlements is not null)
+        {
+            try
+            {
+                var entitlement = await _entitlements.GetEntitlementAsync(CurrentTenantId ?? Guid.Empty, featureKey, ct);
+                granted = entitlement.Configured && entitlement.Type == EntitlementType.Boolean
+                    && entitlement.BooleanValue == true;
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { granted = false; }
+        }
         if (!granted)
             return Fail<T>("catalog.entitlement_not_configured",
                 "Your plan does not include the online menu. Choose a plan under Plan & bills to build and publish your menu.", 403);
@@ -396,17 +394,6 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (store is null)
             return (Fail<T>("catalog.store_not_found", "This tenant has no store; a catalog belongs to a store.", 404), null);
         return (null, new Scope(tenantId, store));
-    }
-
-    /// <summary>The preamble for the paged lists (no failure channel): null when the
-    /// call may not proceed — the caller answers an empty page.</summary>
-    private async Task<Scope?> ResolveListScopeAsync(string permission, CancellationToken ct)
-    {
-        if (!await GuardTenantListAsync(permission, ct)) return null;
-        if (CurrentTenantId is not { } tenantId) return null;
-        if (!await IsTenantActiveAsync(tenantId, ct)) return null;
-        var store = _stores is null ? null : await _stores.GetStoreByTenantAsync(tenantId, ct);
-        return store is null ? null : new Scope(tenantId, store);
     }
 
     // ---------------------------------------------------------------------------
@@ -494,13 +481,13 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // delegates to that same lifted helper, so checks and messages are unchanged.
         if (await FirstValidationErrorAsync(_createProductValidator, request, ct) is { } error)
             return Fail<CatalogProductDto>("catalog.validation", error);
+        if (!IsAcceptableImageUrl(request.ImageUrl, scope.TenantId))
+            return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
 
         var row = new CatalogProduct
         {
             Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
-            Name = CleanText(request.Name)!, NameUrdu = CleanText(request.NameUrdu),
-            Description = CleanText(request.Description), DescriptionUrdu = CleanText(request.DescriptionUrdu),
-            ImageUrl = CleanText(request.ImageUrl), PrepNotes = CleanText(request.PrepNotes),
+            Name = CleanText(request.Name)!, Description = CleanText(request.Description), ImageUrl = CleanText(request.ImageUrl), PrepNotes = CleanText(request.PrepNotes),
             BasePrice = request.BasePrice,
             Currency = NormalizeCurrency(request.Currency), IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -512,13 +499,15 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return CatalogResult<CatalogProductDto>.Success(ToDto(row));
     }
 
-    public async Task<CatalogPage<CatalogProductDto>> ListProductsAsync(int page, int pageSize, string? search, CancellationToken ct = default)
+    // Audit C-A04: paged lists carry a failure channel — denied/suspended/
+    // no-store answers the same honest 403/404 as single reads, never an
+    // empty 200 indistinguishable from "no data".
+    public async Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
-        var scope = await ResolveListScopeAsync(CatalogPermissionNames.View, ct);
-        if (scope is null)
-            return new CatalogPage<CatalogProductDto>(Array.Empty<CatalogProductDto>(), normalizedPage, normalizedSize, 0);
-        var query = _db.Products.AsNoTracking().Where(x => x.StoreId == scope.Store.StoreId);
+        var (failure, scope) = await ResolveScopeAsync<CatalogPage<CatalogProductDto>>(CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var query = _db.Products.AsNoTracking().Where(x => x.StoreId == scope!.Store.StoreId);
         var term = CleanText(search);
         if (term is not null)
         {
@@ -526,13 +515,13 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             // is case-sensitive (unlike the contract's claim); lower() both
             // sides translates on PostgreSQL and SQLite alike.
             var lowered = term.ToLowerInvariant();
-            query = query.Where(x => x.Name.ToLower().Contains(lowered)
-                || (x.NameUrdu != null && x.NameUrdu.ToLower().Contains(lowered)));
+            query = query.Where(x => x.Name.ToLower().Contains(lowered));
         }
         var total = await query.CountAsync(ct);
         var rows = await query.OrderBy(x => x.Name).ThenBy(x => x.Id)
             .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
-        return new CatalogPage<CatalogProductDto>(rows.Select(ToDto).ToArray(), normalizedPage, normalizedSize, total);
+        return CatalogResult<CatalogPage<CatalogProductDto>>.Success(
+            new CatalogPage<CatalogProductDto>(rows.Select(ToDto).ToArray(), normalizedPage, normalizedSize, total));
     }
 
     public async Task<CatalogResult<CatalogProductDto>> GetProductAsync(Guid productId, CancellationToken ct = default)
@@ -563,15 +552,16 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // delegates to that same lifted helper.
         if (await FirstValidationErrorAsync(_updateProductValidator, request, ct) is { } error)
             return Fail<CatalogProductDto>("catalog.validation", error);
+        if (!IsAcceptableImageUrl(request.ImageUrl, scope.TenantId))
+            return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
         if (CheckStamp<CatalogProductDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
             return stale;
 
         // BE-15: an identical full replace is a no-op — no touch, no menu
         // revision bump, no audit row (a false HasUnpublishedChanges is a lie
         // the merchant then chases). Compared in cleaned/normalized shape.
-        if (row.Name == CleanText(request.Name) && row.NameUrdu == CleanText(request.NameUrdu)
+        if (row.Name == CleanText(request.Name)
             && row.Description == CleanText(request.Description)
-            && row.DescriptionUrdu == CleanText(request.DescriptionUrdu)
             && row.ImageUrl == CleanText(request.ImageUrl)
             && row.PrepNotes == CleanText(request.PrepNotes)
             && row.BasePrice == request.BasePrice
@@ -583,9 +573,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var priceChanged = row.BasePrice != request.BasePrice || row.Currency != NormalizeCurrency(request.Currency);
         var oldBasePrice = row.BasePrice;
         row.Name = CleanText(request.Name)!;
-        row.NameUrdu = CleanText(request.NameUrdu);
         row.Description = CleanText(request.Description);
-        row.DescriptionUrdu = CleanText(request.DescriptionUrdu);
         row.ImageUrl = CleanText(request.ImageUrl);
         row.PrepNotes = CleanText(request.PrepNotes);
         row.BasePrice = request.BasePrice;
@@ -635,24 +623,22 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
     }
 
-    public async Task<CatalogPage<CatalogMenuDto>> ListMenusAsync(int page, int pageSize, string? search = null, CancellationToken ct = default)
+    public async Task<CatalogResult<CatalogPage<CatalogMenuDto>>> ListMenusAsync(int page, int pageSize, string? search = null, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
-        var scope = await ResolveListScopeAsync(CatalogPermissionNames.View, ct);
-        if (scope is null)
-            return new CatalogPage<CatalogMenuDto>(Array.Empty<CatalogMenuDto>(), normalizedPage, normalizedSize, 0);
+        var (failure, scope) = await ResolveScopeAsync<CatalogPage<CatalogMenuDto>>(CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
         // Listing menus is a first-call surface: the default draft menu exists by
         // the time the list answers (D-076 decision 6).
-        await EnsureDefaultMenuAsync(scope, ct);
-        var query = _db.Menus.AsNoTracking().Where(x => x.StoreId == scope.Store.StoreId);
+        await EnsureDefaultMenuAsync(scope!, ct);
+        var query = _db.Menus.AsNoTracking().Where(x => x.StoreId == scope!.Store.StoreId);
         // B-25(b): the search leg, the products-list pattern verbatim — a
-        // contains over the name and the Urdu name.
+        // contains over the name.
         var term = CleanText(search);
         if (term is not null)
         {
             var lowered = term.ToLowerInvariant();
-            query = query.Where(x => x.Name.ToLower().Contains(lowered)
-                || (x.NameUrdu != null && x.NameUrdu.ToLower().Contains(lowered)));
+            query = query.Where(x => x.Name.ToLower().Contains(lowered));
         }
         var total = await query.CountAsync(ct);
         var rows = await query.OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
@@ -670,7 +656,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // attached only to menus that actually read as published.
         var servingWarnings = rows.Any(x => x.PublishedSnapshotId is not null
                 && x.Status == CatalogMenuStatus.Draft)
-            ? await ServingWarningsAsync(scope, ct)
+            ? await ServingWarningsAsync(scope!, ct)
             : EmptyServingWarnings;
         var result = rows.Select(row =>
         {
@@ -680,7 +666,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
                 ? dto with { ServingWarning = warning }
                 : dto;
         }).ToArray();
-        return new CatalogPage<CatalogMenuDto>(result, normalizedPage, normalizedSize, total);
+        return CatalogResult<CatalogPage<CatalogMenuDto>>.Success(
+            new CatalogPage<CatalogMenuDto>(result, normalizedPage, normalizedSize, total));
     }
 
     public async Task<CatalogResult<CatalogMenuDto>> CreateMenuAsync(CreateCatalogMenuRequest request, CancellationToken ct = default)
@@ -697,8 +684,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var row = new CatalogMenu
         {
             Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
-            Name = CleanText(request.Name)!, NameUrdu = CleanText(request.NameUrdu),
-            Description = CleanText(request.Description), DisplayOrder = request.DisplayOrder,
+            Name = CleanText(request.Name)!, Description = CleanText(request.Description), DisplayOrder = request.DisplayOrder,
             IsDefault = false, Status = CatalogMenuStatus.Draft,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
@@ -734,13 +720,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (CheckStamp<CatalogMenuDto>(request.ConcurrencyStamp, menu.ConcurrencyStamp) is { } stale)
             return stale;
         // BE-15: identical replace — no revision bump, no audit.
-        if (menu.Name == CleanText(request.Name) && menu.NameUrdu == CleanText(request.NameUrdu)
+        if (menu.Name == CleanText(request.Name)
             && menu.Description == CleanText(request.Description)
             && menu.DisplayOrder == request.DisplayOrder)
             return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
 
         menu.Name = CleanText(request.Name)!;
-        menu.NameUrdu = CleanText(request.NameUrdu);
         menu.Description = CleanText(request.Description);
         menu.DisplayOrder = request.DisplayOrder;
         TouchMenu(menu);
@@ -779,18 +764,21 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     // Audit
     // ---------------------------------------------------------------------------
 
-    public async Task<CatalogPage<CatalogAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default)
+    public async Task<CatalogResult<CatalogPage<CatalogAuditDto>>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
-        if (!await GuardTenantListAsync(CatalogPermissionNames.View, ct) || CurrentTenantId is not { } tenantId
-            || !await IsTenantActiveAsync(tenantId, ct))
-            return new CatalogPage<CatalogAuditDto>(Array.Empty<CatalogAuditDto>(), normalizedPage, normalizedSize, 0);
+        if (await GuardTenantAsync<CatalogPage<CatalogAuditDto>>(CatalogPermissionNames.View, fresh: false, ct) is { } denied)
+            return denied;
+        if (CurrentTenantId is not { } tenantId)
+            return Fail<CatalogPage<CatalogAuditDto>>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<CatalogPage<CatalogAuditDto>>(tenantId, ct) is { } suspended)
+            return suspended;
         var query = _db.AuditLogs.AsNoTracking().OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
         var total = await query.CountAsync(ct);
         var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
-        return new CatalogPage<CatalogAuditDto>(
+        return CatalogResult<CatalogPage<CatalogAuditDto>>.Success(new CatalogPage<CatalogAuditDto>(
             rows.Select(x => new CatalogAuditDto(x.Id, x.TenantId, x.Operation, x.EntityType, x.EntityId, x.ActorId, x.Reason, x.OccurredAtUtc)).ToArray(),
-            normalizedPage, normalizedSize, total);
+            normalizedPage, normalizedSize, total));
     }
 
     // ---------------------------------------------------------------------------
@@ -909,15 +897,15 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
                 && health.MenuId == row.Id && health.StoreId == row.StoreId
                 && health.TenantId == row.TenantId)
             {
-                isPublished = true;
-                hasUnpublished = health.SourceDraftVersion != row.Version;
+                isPublished = row.Status != CatalogMenuStatus.Archived;
+                hasUnpublished = isPublished && health.SourceDraftVersion != row.Version;
             }
             else
             {
                 hasUnpublished = true;
             }
         }
-        return new CatalogMenuDto(row.Id, row.TenantId, row.StoreId, row.Name, row.NameUrdu, row.Description,
+        return new CatalogMenuDto(row.Id, row.TenantId, row.StoreId, row.Name, row.Description,
             row.DisplayOrder, row.IsDefault, row.Status,
             isPublished, row.PublishedVersion, row.PublishedAtUtc, hasUnpublished,
             row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
@@ -976,11 +964,11 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         => value is { } amount ? FormatMoney(amount) : "none";
 
     private static CatalogProductDto ToDto(CatalogProduct row) => new(row.Id, row.TenantId, row.StoreId,
-        row.Name, row.NameUrdu, row.Description, row.DescriptionUrdu, row.ImageUrl, row.BasePrice, row.Currency,
+        row.Name, row.Description, row.ImageUrl, row.BasePrice, row.Currency,
         row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.PrepNotes);
 
     private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
-        row.NameUrdu, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc,
+        row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc,
         row.ConcurrencyStamp);
 
     private static CatalogMenuItemDto ToDto(CatalogMenuItem row, CatalogProduct? product,
@@ -989,7 +977,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var variants = variantPrices ?? Array.Empty<decimal>();
         return new(row.Id, row.MenuId,
         row.SectionId, row.ProductId,
-        product?.Name ?? string.Empty, product?.NameUrdu, product?.IsActive ?? false,
+        product?.Name ?? string.Empty, product?.IsActive ?? false,
         row.DisplayOrder, row.Price,
         // PRICE-LEG SEPARATION (C-2/H-1/H-2): ResolvedPrice = base leg
         // (item ?? product base, nullable, nothing folded in);
@@ -1001,24 +989,22 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         variants.Count > 0,
         variants.Count > 0 ? variants.Min() : null,
         product?.Currency ?? "PKR",
-        row.Description, row.DescriptionUrdu, row.IsAvailable,
+        row.Description, row.IsAvailable,
         row.DineIn, row.Takeaway, row.WhatsAppOrdering, row.Delivery,
         row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
     }
 
     // Internal since FluentValidation Stage 4: the product request validators
     // delegate to this lifted helper verbatim.
-    internal static string? ValidateProduct(string? name, string? nameUrdu, string? description,
-        string? descriptionUrdu, string? imageUrl, decimal? basePrice, string? currency,
+    internal static string? ValidateProduct(string? name, string? description,
+        string? imageUrl, decimal? basePrice, string? currency,
         string? prepNotes = null)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A product name of at most 160 characters is required.";
-        if (CleanText(nameUrdu) is { Length: > 160 }) return "The Urdu name must be at most 160 characters.";
         if (CleanText(description) is { Length: > 2000 }) return "The description must be at most 2000 characters.";
-        if (CleanText(descriptionUrdu) is { Length: > 2000 }) return "The Urdu description must be at most 2000 characters.";
         if (CleanText(prepNotes) is { Length: > 1000 }) return "The prep notes must be at most 1000 characters.";
-        if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be an uploaded media URL or an absolute http or https URL.";
+        if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
         if (ValidateMoney(basePrice, "base price") is { } moneyError) return moneyError;
         var normalized = NormalizeCurrency(currency);
         if (normalized.Length != 3 || normalized.Any(c => c is < 'A' or > 'Z'))
@@ -1031,11 +1017,10 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
     // Internal since FluentValidation Stage 4: the menu request validators
     // delegate to this lifted helper verbatim.
-    internal static string? ValidateMenu(string? name, string? nameUrdu, string? description)
+    internal static string? ValidateMenu(string? name, string? description)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A menu name of at most 160 characters is required.";
-        if (CleanText(nameUrdu) is { Length: > 160 }) return "The Urdu name must be at most 160 characters.";
         if (CleanText(description) is { Length: > 1000 }) return "The description must be at most 1000 characters.";
         return null;
     }
@@ -1050,15 +1035,24 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     // under /media/files/ (the SubmitManualPaymentRequestValidator precedent
     // for payment proof). Before this widening, an image uploaded through
     // POST /media/upload could never be attached to a product at all.
-    private static bool IsAcceptableImageUrl(string? value)
+    internal static bool IsAcceptableImageUrl(string? value, Guid? tenantId = null)
     {
         var clean = CleanText(value);
         if (clean is null) return true;
         if (clean.Length > 500) return false;
-        if (clean.Contains("..", StringComparison.Ordinal)) return false;
-        if (clean.StartsWith("/media/files/", StringComparison.Ordinal)) return true;
+        if (clean.StartsWith("/media/files/", StringComparison.Ordinal))
+        {
+            var parts = clean.Split('/');
+            if (parts.Length != 5 || parts[0].Length != 0 || parts[1] != "media" || parts[2] != "files") return false;
+            if (!Guid.TryParseExact(parts[3], "N", out var scope) || scope == Guid.Empty) return false;
+            if (tenantId is { } own && scope != own) return false;
+            var dot = parts[4].LastIndexOf('.');
+            if (dot <= 0) return false;
+            if (!Guid.TryParseExact(parts[4][..dot], "N", out var fileId) || fileId == Guid.Empty) return false;
+            return parts[4][(dot + 1)..].ToLowerInvariant() is "jpg" or "png" or "webp";
+        }
         return Uri.TryCreate(clean, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+            && uri.Scheme == Uri.UriSchemeHttps && string.IsNullOrEmpty(uri.UserInfo);
     }
 
     private void Touch(CatalogProduct row)

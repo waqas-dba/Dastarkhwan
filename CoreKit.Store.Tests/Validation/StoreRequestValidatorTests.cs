@@ -411,7 +411,7 @@ public sealed class StoreRequestValidatorTests
         Assert.True(channels.Validate(new UpdateBranchChannelsRequest(false, false, false)).IsValid);
         Assert.True(channels.Validate(new UpdateBranchChannelsRequest(true, true, true)).IsValid);
         var payments = new UpdateBranchPaymentMethodsRequestValidator();
-        Assert.True(payments.Validate(new UpdateBranchPaymentMethodsRequest(false, false, false)).IsValid);
+        Assert.True(payments.Validate(new UpdateBranchPaymentMethodsRequest(false, false)).IsValid);
 
         // Status requests: the reason is truncated by CleanReason, never rejected.
         Assert.True(new ChangeStoreStatusRequestValidator().Validate(

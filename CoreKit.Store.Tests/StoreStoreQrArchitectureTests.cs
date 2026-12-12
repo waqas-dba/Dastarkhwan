@@ -69,7 +69,8 @@ public sealed class StoreStoreQrArchitectureTests
         {
             Path.Combine("Persistence", "StoreDbContext.cs"),
             Path.Combine("Services", "StoreService.StoreQrs.cs"),
-            Path.Combine("Services", "StoreResolver.cs")
+            Path.Combine("Services", "StoreResolver.cs"),
+            Path.Combine("Services", "StoreService.Purge.cs") // F-04 tenant purge
         };
         var offenders = ProductionFiles(storeDir)
             .Where(path => patterns.Any(p => File.ReadAllText(path).Contains(p, StringComparison.Ordinal)))
@@ -167,7 +168,9 @@ public sealed class StoreStoreQrArchitectureTests
         var fks = entity.GetForeignKeys().ToArray();
         Assert.Contains(fks, f => f.Properties.Select(p => p.Name).SequenceEqual(new[] { "StoreId" })
             && f.DeleteBehavior == DeleteBehavior.Cascade);
-        Assert.Contains(fks, f => f.Properties.Select(p => p.Name).SequenceEqual(new[] { "BranchId" })
+        // F-06: branch FK is composite (StoreId, BranchId) so a branch-scope
+        // QR can never name another store's branch.
+        Assert.Contains(fks, f => f.Properties.Select(p => p.Name).SequenceEqual(new[] { "StoreId", "BranchId" })
             && f.DeleteBehavior == DeleteBehavior.Restrict);
     }
 }

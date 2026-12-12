@@ -111,7 +111,7 @@ public sealed class TenantSettingsService : ITenantSettingsService
         if (await _guard.EnsureCanAccessAsync(tenantId, ct) is { } denied)
             return denied;
 
-        if (!await _permissions.HasPermissionAsync(TenantPermissionNames.SettingsUpdate, ct))
+        if (!await _permissions.HasFreshPermissionAsync(TenantPermissionNames.SettingsUpdate, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.SettingsUpdate);
 
         // Shape validation (FluentValidation Stage 4) after the tenant-access guard
@@ -185,7 +185,7 @@ public sealed class TenantSettingsService : ITenantSettingsService
         if (await _guard.EnsureCanAccessAsync(tenantId, ct) is { } denied)
             return denied;
 
-        if (!await _permissions.HasPermissionAsync(TenantPermissionNames.SettingsUpdate, ct))
+        if (!await _permissions.HasFreshPermissionAsync(TenantPermissionNames.SettingsUpdate, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.SettingsUpdate);
 
         var keyError = ValidateKey(key, out var normalizedKey);

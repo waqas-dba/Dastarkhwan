@@ -253,6 +253,7 @@ public sealed class OrdersLifecycleTests : IDisposable
         // is the retry, and only Delivered opens Completed.
         order = await Advance(order, (FulfillmentStatus)(int)DeliveryStatus.Dispatched);
         order = await Advance(order, (FulfillmentStatus)(int)DeliveryStatus.Delivered);
+        order = await OrdersSeed.CollectCodAsync(s, order); // D-149
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Completed);
 
         Assert.Equal(OrderStatus.Completed, order.Status);

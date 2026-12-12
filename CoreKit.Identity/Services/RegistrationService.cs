@@ -4,6 +4,7 @@ using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
 using CoreKit.Identity.Normalization;
 using CoreKit.Identity.Settings;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using FluentValidation;
@@ -20,6 +21,14 @@ public sealed class RegistrationService : IRegistrationService
     private readonly TimeProvider _time;
     private readonly ILogger<RegistrationService> _logger;
     private readonly IValidator<RegisterRequest> _validator;
+    private readonly IMemoryCache? _cache;
+
+    /// <summary>Review R3 (M-6): at most one holder-notification per
+    /// account per cooldown window, so distributed duplicate-registration
+    /// attempts cannot mail-bomb the holder. In-memory like the captcha
+    /// counters (multi-instance accuracy is bounded by the per-IP auth
+    /// rate limit on each instance).</summary>
+    internal static readonly TimeSpan HolderNoticeCooldown = TimeSpan.FromHours(24);
 
     public RegistrationService(
         IUserRepository users,
@@ -28,7 +37,8 @@ public sealed class RegistrationService : IRegistrationService
         IOptions<IdentityRegistrationOptions> options,
         TimeProvider time,
         ILogger<RegistrationService> logger,
-        IValidator<RegisterRequest> validator)
+        IValidator<RegisterRequest> validator,
+        IMemoryCache? cache = null)
     {
         _users = users;
         _hasher = hasher;
@@ -37,6 +47,7 @@ public sealed class RegistrationService : IRegistrationService
         _time = time;
         _logger = logger;
         _validator = validator;
+        _cache = cache;
     }
 
     public async Task<Common.IdentityResult> RegisterAsync(RegisterRequest request, CancellationToken ct = default)
@@ -64,25 +75,26 @@ public sealed class RegistrationService : IRegistrationService
         var normalizedEmail = IdentityNormalizer.NormalizeEmail(email);
         if (await _users.EmailExistsAsync(normalizedEmail, ct: ct))
         {
-            // Never reveal that an e-mail address is registered.
+            // Never reveal that an e-mail address is registered (A-03/A-13:
+            // silent success + holder notified out of band).
             _logger.LogInformation("Registration ignored: email already in use.");
+            NotifyHolder(await _users.FindByNormalizedEmailAsync(normalizedEmail, ct));
             return Common.IdentityResult.Success();
         }
 
         if (await _users.MobileExistsAsync(normalizedMobile, ct: ct))
         {
-            // A different account already holds this mobile (a login identifier). Never
-            // silently succeed: the caller would think they registered while no account
-            // and no verification email were created, letting an attacker squat a
-            // victim's mobile. Return a generic failure by default that does not reveal
-            // whether the mobile is registered (no enumeration oracle); only the explicit
-            // RevealMobileConflict opt-in returns a distinct Conflict answer.
-            _logger.LogInformation("Registration refused: mobile already in use by a different account.");
+            // Audit A-03: a different account holds this mobile. The default
+            // answer is the SAME silent success as a duplicate email — any
+            // distinct status/body is itself the enumeration oracle for
+            // registered mobiles (login identifiers). Only the explicit
+            // RevealMobileConflict opt-in answers a distinct 409.
+            _logger.LogInformation("Registration ignored: mobile already in use by a different account.");
+            NotifyHolder(await _users.FindByNormalizedMobileAsync(normalizedMobile, ct));
             return _options.RevealMobileConflict
                 ? IdentityErrors.Conflict(
                     "This mobile number is already registered. Sign in, or reset your password if you have forgotten it.")
-                : IdentityErrors.Validation(
-                    "Registration could not be completed at this time. Please try again later or contact support.");
+                : Common.IdentityResult.Success();
         }
 
         var user = new User
@@ -122,5 +134,23 @@ public sealed class RegistrationService : IRegistrationService
 
         _logger.LogInformation("User {UserId} registered; waiting for email verification.", userId);
         return Common.IdentityResult.Success();
+    }
+
+    /// <summary>Audit A-13: holder notification, off the request path so
+    /// timing cannot distinguish duplicate from fresh registration.</summary>
+    private void NotifyHolder(User? holder)
+    {
+        if (holder is null) return;
+        // M-6 per-holder cooldown: first notice in the window sends,
+        // repeats are silently dropped (response shape unchanged).
+        if (_cache is not null)
+        {
+            var key = $"registration_holder_notice:{holder.Id:N}";
+            if (_cache.TryGetValue(key, out _)) return;
+            _cache.Set(key, true, HolderNoticeCooldown);
+        }
+        _work.TryEnqueue(async (sp, token) =>
+            await sp.GetRequiredService<IIdentityEmailSender>()
+                .SendRegistrationAttemptNoticeAsync(holder.Id, holder.Email, holder.DisplayName, token));
     }
 }

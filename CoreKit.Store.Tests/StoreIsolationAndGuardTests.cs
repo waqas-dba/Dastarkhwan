@@ -1,4 +1,4 @@
-using CoreKit.Store.Contracts;
+﻿using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
 using Microsoft.Data.Sqlite;
@@ -138,7 +138,7 @@ public sealed class StoreIsolationAndGuardTests : IDisposable
     }
 
     [Fact]
-    public async Task Guard_denies_reads_without_the_view_permission_and_empties_the_audit_list()
+    public async Task Guard_denies_reads_without_the_view_permission_and_forbids_the_audit_list()
     {
         var tenantId = Guid.NewGuid();
         await CreateStoreAsync(tenantId, "store-a");
@@ -149,9 +149,11 @@ public sealed class StoreIsolationAndGuardTests : IDisposable
         Assert.False(read.IsSuccess);
         Assert.Equal("store.forbidden", read.Failure!.Code);
 
+        // Audit C-A04: the audit list answers an honest 403, not empty-200.
         var page = await denied.ListAuditAsync(1, 10);
-        Assert.Equal(0, page.TotalCount);
-        Assert.Empty(page.Items);
+        Assert.False(page.IsSuccess);
+        Assert.Equal("store.forbidden", page.Failure!.Code);
+        Assert.Equal(403, page.Failure.HttpStatus);
     }
 
     [Fact]

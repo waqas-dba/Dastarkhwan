@@ -32,6 +32,11 @@ public sealed class AccountDeletionServiceTests : IDisposable
             deletionGuard ?? _env.UserDeletionGuard,
             _env.Authorizer, _env.EventPublisher, _env.AuditRecorder, _env.Time);
 
+    // A-08: filing requires the filer's current password (step-up).
+    private static AccountDeletionRequestInput Input(string password) => new(password);
+    private const string StaffPassword = "StaffPass123!";
+    private const string OwnerPassword = "OwnerPass123!";
+
     private sealed class RefusingDeletionGuard : IUserDeletionGuard
     {
         public Task<bool> CanDeleteUserAsync(Guid userId, CancellationToken ct = default)
@@ -44,7 +49,7 @@ public sealed class AccountDeletionServiceTests : IDisposable
         _env.SignInStaff();
         var service = Service();
 
-        var result = await service.RequestAsync();
+        var result = await service.RequestAsync(Input(StaffPassword));
 
         var dto = ResultAssert.Ok(result);
         Assert.Equal(_env.StaffUserId, dto.UserId);
@@ -58,7 +63,7 @@ public sealed class AccountDeletionServiceTests : IDisposable
         Assert.False(user.IsActive);
 
         // Idempotent: filing again returns the same pending request.
-        var again = await service.RequestAsync();
+        var again = await service.RequestAsync(Input(StaffPassword));
         var againDto = ResultAssert.Ok(again);
         Assert.Equal(dto.Id, againDto.Id);
         Assert.Equal(1, await _env.Db.AccountDeletionRequests.CountAsync());
@@ -68,7 +73,7 @@ public sealed class AccountDeletionServiceTests : IDisposable
     public async Task Request_without_a_signed_in_user_is_refused()
     {
         _env.SignOut();
-        var result = await Service().RequestAsync();
+        var result = await Service().RequestAsync(Input(StaffPassword));
         ResultAssert.Fails(result, IdentityErrorKind.Forbidden, "access.denied");
     }
 
@@ -76,7 +81,7 @@ public sealed class AccountDeletionServiceTests : IDisposable
     public async Task Execute_deletes_the_user_and_marks_the_request_executed()
     {
         _env.SignInStaff();
-        var requested = await Service().RequestAsync();
+        var requested = await Service().RequestAsync(Input(StaffPassword));
         ResultAssert.Ok(requested);
 
         _env.SignInOwner();
@@ -110,7 +115,7 @@ public sealed class AccountDeletionServiceTests : IDisposable
     public async Task Execute_is_refused_for_the_last_tenant_owner_and_the_request_stays_pending()
     {
         _env.SignInStaff();
-        ResultAssert.Ok(await Service().RequestAsync());
+        ResultAssert.Ok(await Service().RequestAsync(Input(StaffPassword)));
 
         _env.SignInOwner();
         var service = Service(deletionGuard: new RefusingDeletionGuard());
@@ -129,7 +134,7 @@ public sealed class AccountDeletionServiceTests : IDisposable
     public async Task Execute_of_ones_own_deletion_is_forbidden()
     {
         _env.SignInStaff();
-        ResultAssert.Ok(await Service().RequestAsync());
+        ResultAssert.Ok(await Service().RequestAsync(Input(StaffPassword)));
 
         // Still signed in as the staff user: nobody executes their own deletion.
         var result = await Service().ExecuteAsync(_env.StaffUserId);
@@ -150,7 +155,7 @@ public sealed class AccountDeletionServiceTests : IDisposable
         var guard = new AdministratorGuard(provider, _env.UserRepository, _env.Db);
         _env.SignInOwner();
 
-        var result = await Service(administratorGuard: guard).RequestAsync();
+        var result = await Service(administratorGuard: guard).RequestAsync(Input(OwnerPassword));
 
         ResultAssert.Fails(result, IdentityErrorKind.Conflict, "conflict");
         await using var read = _env.NewContext();

@@ -41,7 +41,12 @@ public sealed class DeliveryJob
     public DateTime CreatedAtUtc { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    /// <summary>D-08: voided by order cancellation/rejection. Terminal
+    /// presentation; rider cleared at void time.</summary>
+    public bool IsVoid { get; set; }
+    public DateTime? VoidedAtUtc { get; set; }
     public ICollection<DeliveryHistory> History { get; set; } = new List<DeliveryHistory>();
+    public ICollection<DeliveryAssignmentHistory> AssignmentHistory { get; set; } = new List<DeliveryAssignmentHistory>();
 }
 
 /// <summary>Append-only delivery transition history (actor/time/reason).</summary>
@@ -71,4 +76,18 @@ public sealed class DeliveryAuditLog
     public Guid? ActorId { get; set; }
     public string? Reason { get; set; }
     public DateTime OccurredAtUtc { get; set; }
+}
+
+/// <summary>Append-only rider-assignment history (D-02).</summary>
+public sealed class DeliveryAssignmentHistory
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid JobId { get; set; }
+    public Guid OrderId { get; set; }
+    public Guid? RiderUserId { get; set; }
+    public Guid? PreviousRiderUserId { get; set; }
+    public Guid? AssignedByUserId { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DeliveryJob Job { get; set; } = null!;
 }

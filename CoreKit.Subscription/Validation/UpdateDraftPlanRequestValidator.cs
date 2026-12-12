@@ -35,6 +35,14 @@ public sealed class UpdateDraftPlanRequestValidator : AbstractValidator<UpdateDr
             .Must(category => !string.IsNullOrWhiteSpace(category) && category.Trim().Length <= 40)
             .WithMessage("Plan category is required and limited to 40 characters.");
 
+        RuleFor(request => request.Description)
+            .Must(d => d is null || d.Trim().Length <= 2000)
+            .WithMessage("Plan description is limited to 2000 characters.");
+
+        RuleFor(request => request.DisplayOrder)
+            .Must(order => order >= 0)
+            .WithMessage("Display order cannot be negative.");
+
         RuleFor(request => request.MonthlyPrice)
             .Must(price => price >= 0m && price <= _maxPrice)
             .WithMessage("Prices must fit the supported non-negative currency range.")

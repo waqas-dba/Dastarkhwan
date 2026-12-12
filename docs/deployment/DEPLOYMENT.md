@@ -6,10 +6,10 @@ audit items OPS-04 (no deployment assets) and OPS-06 (no backup/restore procedur
 It assumes the operator works from a clean checkout of this repository.
 
 **Architecture in one paragraph:** one container runs the web host; one container runs
-PostgreSQL 18. All six modules (Identity, Access, Tenant, Subscription, Store,
-Catalog) share that
-single database (`dastarkhwan_db`), each in its own schema (`identity`, `access`,
-`tenant`, `subscription`, `store`, `catalog`) with its own EF Core migrations history table. There is no
+PostgreSQL 18. All nine modules (Identity, Tenant, Access, Subscription,
+Delivery, Store, Catalog, Orders, Payments) share that
+single database (`dastarkhwan_db`), each in its own schema (`identity`, `tenant`,
+`access`, `subscription`, `delivery`, `store`, `catalog`, `orders`, `payments`) with its own EF Core migrations history table. There is no
 separate database per module and nothing else to deploy.
 
 ---
@@ -67,7 +67,7 @@ Then apply migrations (§3) — **the web app will not start until this is done*
 ```bash
 docker compose up -d
 curl -f http://localhost:8080/health/live    # {"status":"live"}
-curl -f http://localhost:8080/health/ready   # {"status":"ready"} = all six schemas reachable
+curl -f http://localhost:8080/health/ready   # {"status":"ready"} = all nine schemas reachable
 ```
 
 `/health/ready` returning 503 means at least one module database is unreachable; check
@@ -106,7 +106,7 @@ module database and refuses to start when:
 - any module has pending migrations ("Apply migrations as a deployment step before
   starting the application").
 
-(In Development only, the host auto-migrates all six contexts on startup — never rely
+(In Development only, the host auto-migrates all nine contexts on startup — never rely
 on that in a deployed environment.)
 
 **Run migrations as the owner role `dastarkhwan`** (as the commands below do).
@@ -117,8 +117,18 @@ After creating the app role at activation, verify the grants with the query in
 the plan's Activation Checklist §9 step 2.
 
 Apply migrations as an explicit deployment step, before `docker compose up -d web`,
-using a one-off SDK container joined to the stack's network (the database is not
-published on a host port, by design). Run from the repository root:
+using the shipped script — **the context order is load-bearing** (audit F-03):
+Delivery's Initial migration backfills delivery settings/jobs/history from the
+legacy Store/Orders columns, and the later Store/Orders migrations drop those
+columns. Running Store/Orders before Delivery succeeds silently and **loses
+that data**. The enforced order, matching
+`StartupComposition.ValidateDatabaseAsync`, is:
+
+**Identity → Tenant → Access → Subscription → Delivery → Store → Catalog → Orders → Payments**
+(Payments last: its initial migration backfills COD rows from delivery orders, D-149)
+
+Run it in a one-off SDK container joined to the stack's network (the database
+is not published on a host port, by design), from the repository root:
 
 ```bash
 export ConnectionStrings__Default="Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=${POSTGRES_PASSWORD}"
@@ -129,19 +139,24 @@ docker run --rm --network dastarkhwan-net -v "$PWD":/src -w /src \
   bash -c '
     export PATH="$PATH:/root/.dotnet/tools"
     dotnet tool install --global dotnet-ef --version "10.*" &&
-    dotnet ef database update --project CoreKit.Identity/CoreKit.Identity.csproj         --startup-project CoreKit.Identity/CoreKit.Identity.csproj         --context IdentityDbContext &&
-    dotnet ef database update --project CoreKit.Access/CoreKit.Access.csproj             --startup-project CoreKit.Access/CoreKit.Access.csproj             --context AccessDbContext &&
-    dotnet ef database update --project CoreKit.Tenant/CoreKit.Tenant.csproj             --startup-project CoreKit.Tenant/CoreKit.Tenant.csproj             --context TenantDbContext &&
-    dotnet ef database update --project CoreKit.Subscription/CoreKit.Subscription.csproj --startup-project CoreKit.Subscription/CoreKit.Subscription.csproj --context SubscriptionDbContext &&
-    dotnet ef database update --project CoreKit.Store/CoreKit.Store.csproj               --startup-project CoreKit.Store/CoreKit.Store.csproj               --context StoreDbContext &&
-    dotnet ef database update --project CoreKit.Catalog/CoreKit.Catalog.csproj           --startup-project CoreKit.Catalog/CoreKit.Catalog.csproj           --context CatalogDbContext'
+    bash scripts/migrate.sh'
 ```
 
-Each module project is its own startup project because each ships an
-`IDesignTimeDbContextFactory` (see `commands.txt` §1). All six commands must succeed
-before the web container will pass its gate.
+`scripts/migrate.sh` runs the nine `dotnet ef database update` commands in
+the enforced order and stops at the first failure. Each module project is its
+own startup project because each ships an `IDesignTimeDbContextFactory` (see
+`commands.txt` §1). All nine must succeed before the web container will pass
+its gate. On a legacy database (pre-Delivery-extraction data present), take a
+backup first (§5) and rehearse this exact script against a restored copy
+before running it on production.
 
----
+**Irreversible migrations (F-12):** several migrations drop columns
+(Urdu values — D-151, the only data loss of that decision — manual-transfer
+toggle, legacy delivery columns). Down migrations are **not** a production
+restore path. Before migrating any database that matters: take a backup,
+verify it restores (§5 drill), then migrate. Case-insensitive unique
+indexes (C-A14) fail loudly if legacy case-variant duplicates exist —
+resolve the duplicates and re-run; nothing is silently merged.
 
 ## 4. Production checklist (OPS-07 / WEB-03 / SEC-07)
 

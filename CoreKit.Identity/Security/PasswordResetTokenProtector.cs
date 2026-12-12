@@ -85,7 +85,7 @@ public sealed class PasswordResetTokenProtector
     private byte[] ComputeMac(string payload, User user)
     {
         var passwordFingerprint = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(user.PasswordHash)));
-        var data = Encoding.UTF8.GetBytes($"{payload}|{user.SecurityVersion}|{passwordFingerprint}");
+        var data = Encoding.UTF8.GetBytes($"{payload}|{user.SecurityVersion}|{user.PasswordResetGeneration}|{passwordFingerprint}");
 
         return HMACSHA256.HashData(_key, data);
     }

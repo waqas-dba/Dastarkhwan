@@ -97,7 +97,7 @@ public sealed class CatalogMoneyStandardTests : IDisposable
         var service = Service(AllowAll);
 
         var scaled = await service.UpdateProductAsync(product.Id,
-            new UpdateCatalogProductRequest("Chicken Burger", null, null, null, null, 10.999m, null));
+            new UpdateCatalogProductRequest("Chicken Burger", null, null, 10.999m, null));
 
         Assert.False(scaled.IsSuccess);
         Assert.Equal("catalog.validation", scaled.Failure!.Code);

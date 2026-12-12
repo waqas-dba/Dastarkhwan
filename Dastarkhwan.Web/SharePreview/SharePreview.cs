@@ -131,10 +131,13 @@ public static class SharePreviewTagBuilder
     /// </summary>
     public static string InjectIntoShell(string shellHtml, SharePreviewTags tags)
     {
+        // E-04: literal replacement via MatchEvaluator — a store name
+        // containing $& / $1 must never act as a regex substitution.
+        var title = $"<title>{WebUtility.HtmlEncode(tags.Title)}</title>";
         var html = Regex.Replace(
             shellHtml,
             "<title>.*?</title>",
-            $"<title>{WebUtility.HtmlEncode(tags.Title)}</title>",
+            _ => title,
             RegexOptions.IgnoreCase | RegexOptions.Singleline);
         html = Regex.Replace(
             html,
@@ -470,6 +473,18 @@ public sealed class SharePreviewMiddleware
         var options = http.RequestServices.GetService<PublicStorefrontOptions>();
         if (!string.IsNullOrWhiteSpace(options?.BaseUrl))
             return options.BaseUrl.TrimEnd('/');
+        // E-04: without a configured PublicStorefront:BaseUrl the
+        // presented host is only trustworthy in Development; in
+        // production an unconfigured base must not let a spoofed Host
+        // mint canonical/OG URLs for an attacker domain. Fall back to a
+        // relative base (tags stay path-only) and log once per request
+        // shape via the warning below.
+        if (!_environment.IsDevelopment())
+        {
+            _logger.LogWarning(
+                "PublicStorefront:BaseUrl is not configured; share-preview URLs are relative. Configure it for production.");
+            return string.Empty;
+        }
         return $"{http.Request.Scheme}://{http.Request.Host.Value}";
     }
 

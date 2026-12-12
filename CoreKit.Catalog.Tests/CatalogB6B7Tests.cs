@@ -143,8 +143,7 @@ public sealed class CatalogB6B7Tests : IDisposable
         Assert.True(published.IsSuccess, published.Failure?.Code);
 
         // A draft edit after publish must not leak into the staff read.
-        await service.UpdateProductAsync(plainItem.ProductId, new UpdateCatalogProductRequest(
-            "Fries", null, "Crispy potato fries", null, null, 999m, "PKR"));
+        await service.UpdateProductAsync(plainItem.ProductId, new UpdateCatalogProductRequest("Fries", "Crispy potato fries", null, 999m, "PKR"));
 
         // orders.create alone (cashier/waiter) may read it.
         var cashier = Service(new FakeCatalogPermissionChecker(allowed: new[] { "orders.create" }));

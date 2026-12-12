@@ -602,9 +602,10 @@ public sealed class StoreStoreQrServiceTests : IDisposable
             Id = Guid.NewGuid(), StoreId = store.Id, BranchId = other.Branch.Id, Scope = StoreQrScope.Branch,
             TokenHash = ExpectedHash(raw), Status = StoreQrStatus.Active, CreatedAtUtc = _time.Now.UtcDateTime
         });
-        await _db.SaveChangesAsync();
+        // F-06: the composite (StoreId, BranchId) FK makes the corrupted
+        // pairing unrepresentable — the insert itself is refused.
+        await Assert.ThrowsAsync<DbUpdateException>(() => _db.SaveChangesAsync());
         _db.ChangeTracker.Clear();
-
         Assert.Null(await Resolver().ResolveStoreQrAsync(raw));
     }
 
@@ -630,8 +631,10 @@ public sealed class StoreStoreQrServiceTests : IDisposable
         // Take the store off the public listing AFTER activation: resolution
         // is NOT the visibility gate (D-134) — the redirect still answers,
         // and the storefront 404s afterwards if it chooses.
+        // C-A05: an Active store must keep a contact, so the profile keeps
+        // its phone while IsPublic flips off.
         Assert.True((await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
-            "Lahore Kitchen", null, null, null, null, null, null, "PKR", "en-PK", false,
+            "Lahore Kitchen", null, null, "+92 300 1234567", null, null, null, "PKR", "en-PK", false,
             StoreBusinessType.Restaurant))).IsSuccess);
 
         Assert.NotNull(await Resolver().ResolveStoreQrAsync(raw));

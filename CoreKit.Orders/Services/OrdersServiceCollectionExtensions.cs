@@ -36,7 +36,9 @@ public static class OrdersServiceCollectionExtensions
         services.AddValidatorsFromAssemblyContaining<CreateStaffOrderRequestValidator>();
         services.AddScoped<OrderService>();
         services.AddScoped<IOrderDeliveryFactsReader, OrderDeliveryFactsReader>();
+        services.AddScoped<IOrderPaymentFactsReader, OrderPaymentFactsReader>();
         services.AddScoped<IOrderService>(sp => sp.GetRequiredService<OrderService>());
+        services.AddScoped<CoreKit.Orders.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<IOrderPublicService>(sp => sp.GetRequiredService<OrderService>());
         // D-121 (F5): the dine-in table-session surface sits on the same
         // scoped OrderService (its session operations share the creation

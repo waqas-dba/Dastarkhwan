@@ -124,18 +124,11 @@ public sealed class CatalogPublicMenuTests : IDisposable
             Array.Empty<CatalogPublishedSection>(),
             new[]
             {
-                new CatalogPublishedItem(
-                    item.Id, drink.Id, "Mint Margarita", null, null, null, null,
-                    ItemPrice: null, ProductBasePrice: null, Currency: "PKR",
-                    IsAvailable: true, DineIn: true, Takeaway: true,
-                    WhatsAppOrdering: true, Delivery: true,
-                    Variants: new[]
+                new CatalogPublishedItem(item.Id, drink.Id, "Mint Margarita", null, null, ItemPrice: null, ProductBasePrice: null, Currency: "PKR", IsAvailable: true, DineIn: true, Takeaway: true, WhatsAppOrdering: true, Delivery: true, Variants: new[]
                     {
-                        new CatalogPublishedVariant(small.Id, "Small", null, 250m),
-                        new CatalogPublishedVariant(large.Id, "Large", null, 400m)
-                    },
-                    ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
-                    BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
+                        new CatalogPublishedVariant(small.Id, "Small", 250m),
+                        new CatalogPublishedVariant(large.Id, "Large", 400m)
+                    }, ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(), BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
             },
             Array.Empty<Guid>());
         await CatalogSeed.SeedSnapshotAsync(_db, scenario.TenantId, scenario.StoreId,
@@ -173,7 +166,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
             new CreateCatalogMenuItemRequest(unpriced.Id))).Value!;
 
         static CatalogPublishedItem Frozen(Guid itemId, Guid productId, string name, decimal? basePrice)
-            => new(itemId, productId, name, null, null, null, null,
+            => new(itemId, productId, name, null, null,
                 ItemPrice: null, ProductBasePrice: basePrice, Currency: "PKR",
                 IsAvailable: true, DineIn: true, Takeaway: true,
                 WhatsAppOrdering: true, Delivery: true,
@@ -235,7 +228,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
         // Reprice the product in the DRAFT after publication: the snapshot froze the size price.
         var updated = await scenario.Service.UpdateProductAsync(
             await ProductIdOfBurgerAsync(scenario),
-            new UpdateCatalogProductRequest("Chicken Burger", "چکن برگر", null, null, null, 999m, "PKR"));
+            new UpdateCatalogProductRequest("Chicken Burger", null, null, 999m, "PKR"));
         Assert.True(updated.IsSuccess);
 
         var menu = await Resolver().GetPublicMenuAsync("al-noor");
@@ -247,7 +240,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
 
     private async Task<Guid> ProductIdOfBurgerAsync(CatalogScenario scenario)
     {
-        var page = await scenario.Service.ListProductsAsync(1, 20, "Chicken Burger");
+        var page = (await scenario.Service.ListProductsAsync(1, 20, "Chicken Burger")).Value!;
         return page.Items.Single().Id;
     }
 }

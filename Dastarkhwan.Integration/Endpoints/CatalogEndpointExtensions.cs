@@ -23,7 +23,7 @@ public static class CatalogEndpointExtensions
             ToHttp(await service.CreateProductAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/products", async (int? page, int? pageSize, string? search, ICatalogService service, CancellationToken ct) =>
-            Results.Ok(await service.ListProductsAsync(page ?? 1, pageSize ?? 20, search, ct)))
+            ToHttp(await service.ListProductsAsync(page ?? 1, pageSize ?? 20, search, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
         group.MapGet("/products/{productId:guid}", async (Guid productId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.GetProductAsync(productId, ct)))
@@ -56,7 +56,7 @@ public static class CatalogEndpointExtensions
             ToHttp(await service.GetDefaultMenuAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
         group.MapGet("/menus", async (int? page, int? pageSize, string? search, ICatalogService service, CancellationToken ct) =>
-            Results.Ok(await service.ListMenusAsync(page ?? 1, pageSize ?? 20, search, ct)))
+            ToHttp(await service.ListMenusAsync(page ?? 1, pageSize ?? 20, search, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
         // Copy (B-23, D-128): the copy is an unpublished DRAFT with the
         // source's sections, items and branch assignment.
@@ -73,20 +73,26 @@ public static class CatalogEndpointExtensions
             ToHttp(await service.UpdateMenuAsync(menuId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/menus/{menuId:guid}/archive", async (Guid menuId, HttpContext http, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.ArchiveMenuAsync(menuId, await ReadActionStampAsync(http, ct), ct)))
+            await ReadActionStampAsync(http, ct) is var (stamp, malformed) && malformed
+                ? StampMalformed()
+                : ToHttp(await service.ArchiveMenuAsync(menuId, stamp, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         // Publish (Phase 5): the explicit, atomic snapshot flip — the only way
         // draft content reaches the public menu. Folds under catalog.manage
         // (D-076 decision 9).
         group.MapPost("/menus/{menuId:guid}/publish", async (Guid menuId, HttpContext http, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.PublishMenuAsync(menuId, await ReadActionStampAsync(http, ct), ct)))
+            await ReadActionStampAsync(http, ct) is var (stamp, malformed) && malformed
+                ? StampMalformed()
+                : ToHttp(await service.PublishMenuAsync(menuId, stamp, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         // Unpublish (D-146B): take the menu offline without archiving it —
         // the exit for a menu that can no longer re-publish (e.g. its last
         // sellable item was removed) whose stale snapshot would otherwise
         // stay live forever.
         group.MapPost("/menus/{menuId:guid}/unpublish", async (Guid menuId, HttpContext http, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.UnpublishMenuAsync(menuId, await ReadActionStampAsync(http, ct), ct)))
+            await ReadActionStampAsync(http, ct) is var (stamp, malformed) && malformed
+                ? StampMalformed()
+                : ToHttp(await service.UnpublishMenuAsync(menuId, stamp, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         // Atomic reorder (P4/QA-04): full ordered section/item ids, one
         // transaction — replaces the builder's N sequential reorder PUTs.
@@ -256,7 +262,7 @@ public static class CatalogEndpointExtensions
             .RequireAccessPermissionAny("catalog.view", "orders.create", "orders.update");
 
         group.MapGet("/audit", async (int? page, int? pageSize, ICatalogService service, CancellationToken ct) =>
-            Results.Ok(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
+            ToHttp(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
         return app;
     }
@@ -265,23 +271,31 @@ public static class CatalogEndpointExtensions
     /// (publish/unpublish/archive, SEC-05): ?concurrencyStamp= wins, else a
     /// JSON body { "concurrencyStamp": "..." } when one was sent. An absent
     /// or empty body (every existing caller) reads as no stamp — the action
-    /// stays backward-compatible. A malformed body also reads as no stamp
-    /// rather than failing an action that never required one.</summary>
-    private static async Task<Guid?> ReadActionStampAsync(HttpContext http, CancellationToken ct)
+    /// stays backward-compatible. A present-but-malformed stamp is a
+    /// validation refusal (E-09).</summary>
+    private static IResult StampMalformed() => CanonicalProblem.Create(
+        "catalog", "catalog.validation",
+        "The concurrency stamp is not a valid identifier.", StatusCodes.Status400BadRequest);
+
+    private static async Task<(Guid? Stamp, bool Malformed)> ReadActionStampAsync(HttpContext http, CancellationToken ct)
     {
-        if (Guid.TryParse(http.Request.Query["concurrencyStamp"], out var fromQuery))
-            return fromQuery;
-        if (http.Request.ContentLength is not > 0) return null;
+        // E-09: a PRESENT but malformed stamp is a validation refusal —
+        // silently treating it as "no stamp" would drop the caller's
+        // optimistic-concurrency protection without telling them.
+        var query = http.Request.Query["concurrencyStamp"].ToString();
+        if (!string.IsNullOrWhiteSpace(query))
+            return Guid.TryParse(query, out var fromQuery) ? (fromQuery, false) : (null, true);
+        if (http.Request.ContentLength is not > 0) return (null, false);
         try
         {
             var body = await JsonSerializer.DeserializeAsync<CatalogMenuActionRequest>(
                 http.Request.Body,
                 new JsonSerializerOptions(JsonSerializerDefaults.Web), ct);
-            return body?.ConcurrencyStamp;
+            return (body?.ConcurrencyStamp, false);
         }
         catch (JsonException)
         {
-            return null;
+            return (null, true);
         }
     }
 
@@ -300,12 +314,9 @@ public static class CatalogEndpointExtensions
         // P5/BE-05: structured publish problems ride the "problems"
         // extension; the detail message shape is unchanged.
         if (result.Failure.Problems is { Count: > 0 } problems)
-            extensions["problems"] = problems.Select(problem => new Dictionary<string, object?>
-            {
-                ["code"] = problem.Code,
-                ["message"] = problem.Message,
-                ["productName"] = problem.ProductName
-            }).ToArray();
+            // DTO serializes to the same {code,message,productName} wire
+            // shape; the dictionary form tripped the D-059 extension-key scan.
+            extensions["problems"] = problems;
         return CanonicalProblem.Create(
             "catalog", result.Failure.Code, result.Failure.Message, result.Failure.HttpStatus,
             extensions.Count > 0 ? extensions : null);

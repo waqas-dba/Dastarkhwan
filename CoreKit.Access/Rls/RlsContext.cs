@@ -25,7 +25,13 @@ public sealed class RlsContext : IRlsSystemScope
         {
             var state = _state.Value;
             var request = _request.Value;
-            if (state.IsSystem || request is null)
+            // F-10: an explicit nested Enter(user, tenant, ...) scope is
+            // authoritative — request items must not silently override a
+            // tenant the caller deliberately entered (the old trap: nested
+            // Enter inside a request was ignored). Request-item live
+            // resolution applies only to the EnterRequest scope itself,
+            // which is marked by a null tenant + non-system state.
+            if (state.IsSystem || request is null || state.TenantId is not null)
                 return state;
 
             var tenantId = request.Items.TryGetValue(AccessScopeContextItemKeys.TenantId, out var value)
@@ -55,6 +61,12 @@ public sealed class RlsContext : IRlsSystemScope
         });
     }
 
+    /// <summary>Explicit scope. Inside a request, a non-null tenantId
+    /// here WINS over the request-item tenant (F-10); EnterSystem wins
+    /// over everything. app.current_user_id is set for audit/policy
+    /// completeness; policies key on tenant/platform/system legs, and the
+    /// platform leg (is_platform_admin) is confirmed against the database
+    /// by RlsMiddleware, never trusted from the token claim alone.</summary>
     public IDisposable Enter(
         Guid? userId, Guid? tenantId, bool isPlatformAdmin, bool isSystem = false)
     {

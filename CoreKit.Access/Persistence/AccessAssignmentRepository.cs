@@ -19,6 +19,12 @@ public interface IAccessAssignmentRepository
     /// <summary>Read-only. Whether one user holds a role by normalized name in a scope. Same
     /// membership-generation rules as <see cref="ListUserIdsWithRoleAsync"/>, as an existence
     /// query for callers that need a boolean for a single user (D-031).</summary>
+    /// <summary>Read-only. Every holder of a role by normalized name with the
+    /// generation their assignment was stamped at (audit A-10: the sole-owner
+    /// guard matches each holder against their OWN current generation).</summary>
+    Task<IReadOnlyList<(Guid UserId, long MembershipGeneration)>> ListHoldersWithRoleAsync(
+        AccessScope scope, string normalizedRoleName, CancellationToken ct = default);
+
     Task<bool> UserHasRoleAsync(
         AccessScope scope, Guid userId, string normalizedRoleName, long? membershipGeneration, CancellationToken ct = default);
 
@@ -98,6 +104,17 @@ internal sealed class AccessAssignmentRepository : IAccessAssignmentRepository
         }
 
         return await query.Select(a => a.UserId).Distinct().ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<(Guid UserId, long MembershipGeneration)>> ListHoldersWithRoleAsync(
+        AccessScope scope, string normalizedRoleName, CancellationToken ct = default)
+    {
+        var rows = await _db.Assignments.AsNoTracking()
+            .Where(a => a.ScopeType == scope.Type && a.ScopeId == scope.Id)
+            .Where(a => _db.Roles.Any(r => r.Id == a.RoleId && r.NormalizedName == normalizedRoleName))
+            .Select(a => new { a.UserId, a.MembershipGeneration })
+            .ToListAsync(ct);
+        return rows.Select(r => (r.UserId, r.MembershipGeneration)).Distinct().ToList();
     }
 
     public async Task<bool> UserHasRoleAsync(

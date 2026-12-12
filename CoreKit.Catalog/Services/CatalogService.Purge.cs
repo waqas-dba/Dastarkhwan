@@ -1,0 +1,23 @@
+using CoreKit.Catalog.Contracts;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Catalog.Services;
+
+public sealed partial class CatalogService : ITenantDataPurge
+{
+    public async Task PurgeTenantDataAsync(Guid tenantId, CancellationToken ct = default)
+    {
+        // M-5: system scope so purge works post-RLS; idempotent.
+        using var _ = _rls?.EnterSystem();
+        var menuIds = _db.Menus.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).Select(x => x.Id);
+        await _db.BranchItemOverrides.IgnoreQueryFilters()
+            .Where(x => _db.MenuItems.Any(i => i.Id == x.MenuItemId && menuIds.Contains(i.MenuId)))
+            .ExecuteDeleteAsync(ct);
+        await _db.MenuItems.IgnoreQueryFilters().Where(x => menuIds.Contains(x.MenuId)).ExecuteDeleteAsync(ct);
+        await _db.MenuBranches.IgnoreQueryFilters().Where(x => menuIds.Contains(x.MenuId)).ExecuteDeleteAsync(ct);
+        await _db.PublishedMenus.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await _db.Menus.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await _db.Products.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await _db.ImportSessions.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+    }
+}

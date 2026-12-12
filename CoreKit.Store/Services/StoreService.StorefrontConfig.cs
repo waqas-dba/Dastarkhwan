@@ -58,6 +58,7 @@ public sealed partial class StoreService
         if (await GuardTenantActiveAsync<StorefrontConfigDto>(tenantId, ct) is { } suspended) return suspended;
         var store = await CurrentStoreRowAsync(tenantId, ct);
         if (store is null) return Fail<StorefrontConfigDto>("store.not_found", "This tenant has no store yet.", 404);
+        if (ClosedStoreFreeze<StorefrontConfigDto>(store) is { } closed) return closed;
 
         // Entitlement BEFORE shape validation (the channel-enable order):
         // an unentitled tenant learns nothing about the allow-list from
@@ -100,6 +101,7 @@ public sealed partial class StoreService
         if (await GuardTenantActiveAsync<StorefrontConfigDto>(tenantId, ct) is { } suspended) return suspended;
         var store = await CurrentStoreRowAsync(tenantId, ct);
         if (store is null) return Fail<StorefrontConfigDto>("store.not_found", "This tenant has no store yet.", 404);
+        if (ClosedStoreFreeze<StorefrontConfigDto>(store) is { } closed) return closed;
 
         if (!await _entitlements.HasFeatureAsync(tenantId, StoreFeatureKeys.StorefrontCustomization, ct))
             return Fail<StorefrontConfigDto>(StorefrontNotEntitledCode, StorefrontNotEntitledMessage, 403);

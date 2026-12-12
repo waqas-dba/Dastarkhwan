@@ -29,6 +29,7 @@ public sealed partial class StoreService
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
+        if (ClosedStoreFreeze<StoreDto>(row) is { } closed) return closed;
 
         // Shape validation (FluentValidation Stage 4) at the position the former
         // inline range/scale check ran: UpdateStoreTaxRequestValidator lifts it verbatim.

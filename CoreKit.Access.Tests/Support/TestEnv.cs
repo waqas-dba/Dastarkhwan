@@ -55,7 +55,7 @@ internal sealed class TestEnv : IDisposable
         var authPolicy = authorityPolicy ?? new TestAuthorityPolicy();
         Access = new AccessService(Membership, Assignments, Roles, Cache, Catalog, ScopeContext, User, authPolicy, UnitOfWork, Options.Create(Config));
         Guard = new AccessGuard(ScopeContext, User, Access, authPolicy);
-        ScopeProviders = new IScopeMembershipProvider[] { new FakeTenantScopeMembershipProvider() };
+        ScopeProviders = new IScopeMembershipProvider[] { new FakeTenantScopeMembershipProvider(Membership) };
     }
 
     public static void DefaultCatalog(AccessCatalogBuilder b)
@@ -245,12 +245,15 @@ internal sealed class TestEnv : IDisposable
     }
 }
 
-internal sealed class FakeTenantScopeMembershipProvider : IScopeMembershipProvider
+internal sealed class FakeTenantScopeMembershipProvider(FakeMembership membership) : IScopeMembershipProvider
 {
     public string ScopeType => AccessScope.TenantType;
 
+    // Audit A-10: the provider answers from the same membership registry
+    // the rest of the harness uses, so sole-owner checks see real
+    // per-member generations instead of a blanket null.
     public Task<AccessMember?> FindAsync(Guid scopeId, Guid userId, CancellationToken ct = default)
-        => Task.FromResult<AccessMember?>(null);
+        => membership.FindAsync(AccessScope.ForTenant(scopeId), userId, ct);
 
     public Task<IReadOnlyList<AccessScope>> ListScopesForUserAsync(Guid userId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<AccessScope>>(Array.Empty<AccessScope>());

@@ -34,6 +34,7 @@ public static class StoreServiceCollectionExtensions
         services.AddValidatorsFromAssemblyContaining<CreateStoreRequestValidator>();
         services.AddScoped<StoreService>();
         services.AddScoped<IStoreService>(sp => sp.GetRequiredService<StoreService>());
+        services.AddScoped<CoreKit.Store.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<StoreService>());
         services.AddScoped<StoreResolver>();
         services.AddScoped<IStoreBranchFactsReader, StoreBranchFactsReader>();
         services.AddScoped<IStoreResolver>(sp => sp.GetRequiredService<StoreResolver>());
@@ -69,6 +70,7 @@ public static class StoreServiceCollectionExtensions
         // support surface.
         services.AddScoped<IStoreDomainResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IPlatformStoreDomainReader>(sp => sp.GetRequiredService<StoreResolver>());
+        services.AddScoped<IStoreUsageReader>(sp => sp.GetRequiredService<StoreResolver>());
         // A5b: the DNS TXT port for domain verification — a singleton
         // (the DnsClient LookupClient is thread-safe and stateless);
         // tests and alternate hosts may replace it with a scripted

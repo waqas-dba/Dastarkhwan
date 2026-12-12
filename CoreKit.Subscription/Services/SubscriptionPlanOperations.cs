@@ -23,7 +23,7 @@ public sealed partial class SubscriptionService
         {
             Id = Guid.NewGuid(), Code = code, Name = request.Name.Trim(), Description = CleanDescription(request.Description),
             Category = request.Category.Trim(), Visibility = request.Visibility, Status = PlanStatus.Draft,
-            DisplayOrder = Math.Max(0, request.DisplayOrder), Recommended = request.Recommended,
+            DisplayOrder = request.DisplayOrder, Recommended = request.Recommended,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         var version = CreateVersion(plan.Id, 1, request.Name, request.Description, request.MonthlyPrice,
@@ -55,12 +55,16 @@ public sealed partial class SubscriptionService
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
+        // Audit B-08: an archived plan is retired; its leftover draft must
+        // not be edited (or published below) back into the catalogue.
+        if (plan.Status == PlanStatus.Archived)
+            return Fail<PlanDto>("subscription.plan_archived", "This plan is archived and its draft can no longer be edited.", 409);
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "Create a draft version before editing this plan.", 409);
 
         plan.Name = request.Name.Trim(); plan.Description = CleanDescription(request.Description);
         plan.Category = request.Category.Trim(); plan.Visibility = request.Visibility;
-        plan.DisplayOrder = Math.Max(0, request.DisplayOrder); plan.Recommended = request.Recommended;
+        plan.DisplayOrder = request.DisplayOrder; plan.Recommended = request.Recommended;
         draft.Name = plan.Name; draft.Description = plan.Description; draft.MonthlyPrice = request.MonthlyPrice;
         draft.AnnualPrice = request.AnnualPrice; draft.Currency = NormalizeCurrency(request.Currency);
         draft.TrialDays = request.TrialDays; draft.GracePeriodDays = request.GracePeriodDays;
@@ -78,6 +82,8 @@ public sealed partial class SubscriptionService
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
+        if (plan.Status == PlanStatus.Archived)
+            return Fail<PlanDto>("subscription.plan_archived", "This plan is archived and a new draft version cannot be created for it.", 409);
         if (plan.Versions.Any(x => x.Status == PlanStatus.Draft)) return Fail<PlanDto>("subscription.draft_exists", "This plan already has a draft version.", 409);
         var source = plan.Versions.OrderByDescending(x => x.VersionNumber).FirstOrDefault();
         if (source is null) return Fail<PlanDto>("subscription.version_missing", "Plan has no version to copy.", 409);
@@ -107,6 +113,11 @@ public sealed partial class SubscriptionService
             .ThenInclude(x => x.Feature)
             .FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
+        // Audit B-08: publishing must never silently reactivate a retired
+        // or paused plan. Archived refuses outright; Inactive publishes
+        // the version but stays paused until deliberately resumed.
+        if (plan.Status == PlanStatus.Archived)
+            return Fail<PlanDto>("subscription.plan_archived", "This plan is archived and cannot be published again.", 409);
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "There is no draft version to publish.", 409);
         if (draft.Entitlements.Any(x => !x.Feature.Active)) return Fail<PlanDto>("subscription.feature_inactive", "A draft references an inactive feature.", 409);
@@ -119,7 +130,7 @@ public sealed partial class SubscriptionService
         if (effective < UtcNow.AddMinutes(-1)) return Fail<PlanDto>("subscription.validation", "Effective date cannot be in the past.");
         draft.Status = PlanStatus.Published; draft.PublishedAtUtc = UtcNow; draft.EffectiveAtUtc = effective;
         draft.PublishedBy = ActorId; draft.ConcurrencyStamp = Guid.NewGuid();
-        plan.Status = PlanStatus.Published;
+        if (plan.Status != PlanStatus.Inactive) plan.Status = PlanStatus.Published;
         await AddAuditAsync(null, "plan.version_published", "plan-version", draft.Id, null, ct);
         await _db.SaveChangesAsync(ct);
         return SubscriptionResult<PlanDto>.Success(await ToPlanDtoAsync(plan, ct));
@@ -203,8 +214,16 @@ public sealed partial class SubscriptionService
         // owner removes the mandatory flag first, as a deliberate act.
         if (!active && row.Mandatory)
             return Fail<FeatureDto>("subscription.feature_mandatory", "A mandatory feature cannot be deactivated. Remove its mandatory flag first.", 409);
+        if (active && row.Mandatory && !row.Active)
+        {
+            var blocking = await PlansBlockingMandatoryAsync(row.Key, row.Type, ct);
+            if (blocking.Count > 0)
+                return Fail<FeatureDto>("subscription.feature_mandatory_blocked", MandatoryBlockedMessage(row.Key, blocking), 409);
+        }
         if (!active && await _db.PlanEntitlements.AnyAsync(x => x.FeatureKey == row.Key && x.PlanVersion.Status == PlanStatus.Published, ct))
             return Fail<FeatureDto>("subscription.feature_in_use", "Feature is used by a published plan and cannot be deactivated.", 409);
+        if (!active && await _db.Overrides.IgnoreQueryFilters().AnyAsync(x => x.FeatureKey == row.Key, ct))
+            return Fail<FeatureDto>("subscription.feature_in_use", "Feature is used by a tenant override and cannot be deactivated.", 409);
         row.Active = active;
         await AddAuditAsync(null, active ? "feature.activated" : "feature.deactivated", "feature", Guid.Empty, row.Key, ct);
         await _db.SaveChangesAsync(ct);
@@ -403,6 +422,8 @@ public sealed partial class SubscriptionService
         if (feature.Type == EntitlementType.Numeric && (input.BooleanValue is not null || input.Unlimited && !feature.UnlimitedAllowed
             || !input.Unlimited && input.NumericValue is null or < 0 || input.NumericValue > _options.MaxEntitlementValue))
             return $"Numeric feature '{feature.Key}' requires a non-negative value or an allowed explicit unlimited value.";
+        if (input.NumericValue is { } numeric && decimal.Round(numeric, 4) != numeric)
+            return $"Numeric feature '{feature.Key}' must have at most four decimal places.";
         return null;
     }
 
@@ -471,6 +492,6 @@ public sealed partial class SubscriptionService
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
         var clean = value.Trim();
-        return clean.Length <= 2000 ? clean : clean[..2000];
+        return clean;
     }
 }

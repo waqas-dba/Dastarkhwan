@@ -1,4 +1,4 @@
-using CoreKit.Delivery.Contracts;
+﻿using CoreKit.Delivery.Contracts;
 using CoreKit.Delivery.Services;
 using FluentValidation;
 
@@ -52,12 +52,16 @@ public sealed class AssignDeliveryRiderRequestValidator : AbstractValidator<Assi
 {
 }
 
-/// <summary>Reason length (500-char history column), former Orders rule.</summary>
+/// <summary>Reason length (500-char history column), former Orders rule.
+/// Audit D-10: a DeliveryFailed transition must record why.</summary>
 public sealed class DeliveryTransitionRequestValidator : AbstractValidator<DeliveryTransitionRequest>
 {
     public DeliveryTransitionRequestValidator()
     {
         RuleFor(request => request.Reason)
+            .Must((request, reason) => request.TargetStatus != DeliveryStatus.DeliveryFailed
+                || !string.IsNullOrWhiteSpace(reason))
+            .WithMessage("A reason is required when a delivery is marked as failed.")
             .Must(reason => (reason?.Trim().Length ?? 0) <= 500)
             .WithMessage("The reason exceeds its maximum length of 500 characters.");
         RuleFor(request => request.TargetStatus)

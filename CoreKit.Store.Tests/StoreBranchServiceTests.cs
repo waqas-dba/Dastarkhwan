@@ -470,7 +470,7 @@ public sealed class StoreBranchServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Contact_overrides_are_own_copies_and_resolve_with_store_fallback()
+    public async Task Contact_overrides_are_own_copies_with_no_store_fallback_C_A07()
     {
         await SetupAsync();
         var service = Service();
@@ -478,22 +478,22 @@ public sealed class StoreBranchServiceTests : IDisposable
             "Karachi Kitchen", null, null, "+92 300 1111111", "+92 300 2222222", null, null,
             "PKR", "en-PK", true))).IsSuccess);
 
-        // No override stored on the branch row; resolution falls back to the store's.
+        // C-A07: no override stored, and NO store fallback — resolved echoes
+        // the branch's own (empty) copies.
         var branch = await CreateBranchAsync("Contacts");
         Assert.Null(branch.Phone);
-        Assert.Equal("+92 300 1111111", branch.ResolvedPhone);
-        Assert.Equal("+923002222222", branch.ResolvedWhatsAppNumber); // WhatsApp stored canonical +92… (audit S7)
+        Assert.Null(branch.ResolvedPhone);
+        Assert.Null(branch.ResolvedWhatsAppNumber);
 
         var overridden = await service.UpdateBranchAsync(branch.Id, Update("Contacts", phone: "+92 321 9999999"));
         Assert.Equal("+92 321 9999999", overridden.Value!.Phone);
         Assert.Equal("+92 321 9999999", overridden.Value.ResolvedPhone);
-        Assert.Equal("+923002222222", overridden.Value.ResolvedWhatsAppNumber); // unset channel still inherits
+        Assert.Null(overridden.Value.ResolvedWhatsAppNumber); // unset channel stays unset (C-A07)
 
-        // Clearing the override (null in the full replace) restores inheritance —
-        // the store's number was never copied into the branch row.
+        // Clearing the override leaves it unset — never inherited (C-A07).
         var cleared = await service.UpdateBranchAsync(branch.Id, Update("Contacts"));
         Assert.Null(cleared.Value!.Phone);
-        Assert.Equal("+92 300 1111111", cleared.Value.ResolvedPhone);
+        Assert.Null(cleared.Value.ResolvedPhone);
     }
 
     [Fact]

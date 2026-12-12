@@ -61,7 +61,7 @@ public sealed class CatalogVariantModifierTests : IDisposable
         var service = Service(AllowAll);
 
         var small = await service.CreateVariantAsync(product.Id,
-            new CreateCatalogVariantRequest("Small", "چھوٹا", 350m));
+            new CreateCatalogVariantRequest("Small", 350m));
         Assert.True(small.IsSuccess);
         Assert.Equal(350m, small.Value!.Price);
         Assert.True(small.Value.IsActive);
@@ -93,7 +93,7 @@ public sealed class CatalogVariantModifierTests : IDisposable
             new CreateCatalogVariantRequest("Large", Price: 650m))).Value!;
 
         var repriced = await service.UpdateVariantAsync(product.Id, variant.Id,
-            new UpdateCatalogVariantRequest("Large", null, 675m, 0));
+            new UpdateCatalogVariantRequest("Large", 675m, 0));
         Assert.True(repriced.IsSuccess);
         Assert.Equal(675m, repriced.Value!.Price);
 
@@ -118,22 +118,22 @@ public sealed class CatalogVariantModifierTests : IDisposable
 
         // Required with a zero minimum: the customer could skip a required choice.
         var requiredNoMin = await service.CreateModifierGroupAsync(product.Id,
-            new CreateCatalogModifierGroupRequest("Choose a drink", null, true, 0, 1));
+            new CreateCatalogModifierGroupRequest("Choose a drink", true, 0, 1));
         Assert.False(requiredNoMin.IsSuccess);
         Assert.Equal("catalog.validation", requiredNoMin.Failure!.Code);
 
         // Minimum above maximum.
         var inverted = await service.CreateModifierGroupAsync(product.Id,
-            new CreateCatalogModifierGroupRequest("Toppings", null, false, 3, 2));
+            new CreateCatalogModifierGroupRequest("Toppings", false, 3, 2));
         Assert.False(inverted.IsSuccess);
 
         // Zero maximum: nothing could ever be selected.
         var zeroMax = await service.CreateModifierGroupAsync(product.Id,
-            new CreateCatalogModifierGroupRequest("Toppings", null, false, 0, 0));
+            new CreateCatalogModifierGroupRequest("Toppings", false, 0, 0));
         Assert.False(zeroMax.IsSuccess);
 
         var valid = await service.CreateModifierGroupAsync(product.Id,
-            new CreateCatalogModifierGroupRequest("Choose a drink", "مشروب منتخب کریں", true, 1, 1));
+            new CreateCatalogModifierGroupRequest("Choose a drink", true, 1, 1));
         Assert.True(valid.IsSuccess);
         Assert.True(valid.Value!.IsRequired);
         Assert.Equal(1, valid.Value.MinSelections);
@@ -146,10 +146,10 @@ public sealed class CatalogVariantModifierTests : IDisposable
         var product = await CreateProductAsync(tenantId);
         var service = Service(AllowAll);
         var group = (await service.CreateModifierGroupAsync(product.Id,
-            new CreateCatalogModifierGroupRequest("Extras", null, false, 0, 3))).Value!;
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 3))).Value!;
 
         var cheese = await service.CreateModifierAsync(product.Id, group.Id,
-            new CreateCatalogModifierRequest("Extra Cheese", "اضافی پنیر", 80m));
+            new CreateCatalogModifierRequest("Extra Cheese", 80m));
         Assert.True(cheese.IsSuccess);
         Assert.Equal(80m, cheese.Value!.PriceDelta);
 
@@ -184,7 +184,7 @@ public sealed class CatalogVariantModifierTests : IDisposable
         _tenant.Id = tenantId;
         var service = Service(AllowAll);
         var group = (await service.CreateModifierGroupAsync(product.Id,
-            new CreateCatalogModifierGroupRequest("Extras", null, false, 0, 2))).Value!;
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 2))).Value!;
 
         // A group of product A addressed under product B OF THE SAME TENANT does
         // not resolve: children are scoped strictly through their own parent.

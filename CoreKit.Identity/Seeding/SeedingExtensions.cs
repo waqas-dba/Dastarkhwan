@@ -10,10 +10,12 @@ public static class SeedingExtensions
         return services;
     }
 
-    /// <summary>Runs the seeder once. Call after migrations, before the app starts serving.</summary>
-    public static async Task SeedIdentityAsync(this IServiceProvider provider, CancellationToken ct = default)
+    /// <summary>Runs the seeder once and returns the id of the identity it
+    /// created, or null when it created none (audit A-02). Call after
+    /// migrations, before the app starts serving.</summary>
+    public static async Task<Guid?> SeedIdentityAsync(this IServiceProvider provider, CancellationToken ct = default)
     {
         using var scope = provider.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<IdentitySeeder>().SeedAsync(ct);
+        return await scope.ServiceProvider.GetRequiredService<IdentitySeeder>().SeedAsync(ct);
     }
 }

@@ -1,4 +1,4 @@
-using CoreKit.Delivery.Contracts;
+﻿using CoreKit.Delivery.Contracts;
 using Xunit;
 
 namespace CoreKit.Delivery.Tests;
@@ -152,17 +152,17 @@ public sealed class DeliveryJobTests
 
         var board = await h.Service.GetBoardAsync(null, null);
         Assert.True(board.IsSuccess, board.Failure?.Code);
-        Assert.Equal(2, board.Value!.Count);
-        var dispatched = Assert.Single(board.Value, i => i.OrderId == first.OrderId);
+        Assert.Equal(2, board.Value!.Items.Count);
+        var dispatched = Assert.Single(board.Value!.Items, i => i.OrderId == first.OrderId);
         Assert.Equal(DeliveryStatus.Dispatched, dispatched.DeliveryStatus);
         Assert.Equal("DK-MAIN-20261212-0001", dispatched.OrderNumber);
         Assert.Equal(150m, dispatched.DeliveryCharge);
         // Missing job synthesizes AwaitingDispatch on reads.
-        var awaiting = Assert.Single(board.Value, i => i.OrderId == second.OrderId);
+        var awaiting = Assert.Single(board.Value!.Items, i => i.OrderId == second.OrderId);
         Assert.Equal(DeliveryStatus.AwaitingDispatch, awaiting.DeliveryStatus);
 
         var filtered = await h.Service.GetBoardAsync(h.BranchId, DeliveryStatus.Dispatched);
-        Assert.Single(filtered.Value!);
+        Assert.Single(filtered.Value!.Items);
 
         var detail = await h.Service.GetJobAsync(first.OrderId);
         Assert.True(detail.IsSuccess, detail.Failure?.Code);
@@ -189,15 +189,15 @@ public sealed class DeliveryJobTests
 
         var board = await h.Service.GetBoardAsync(null, null);
         Assert.True(board.IsSuccess, board.Failure?.Code);
-        Assert.Equal(2, board.Value!.Count);
-        Assert.Contains(board.Value, i => i.OrderId == active.OrderId);
-        var delivered = Assert.Single(board.Value, i => i.OrderId == completed.OrderId);
+        Assert.Equal(2, board.Value!.Items.Count);
+        Assert.Contains(board.Value!.Items, i => i.OrderId == active.OrderId);
+        var delivered = Assert.Single(board.Value!.Items, i => i.OrderId == completed.OrderId);
         Assert.Equal(DeliveryStatus.Delivered, delivered.DeliveryStatus);
-        Assert.DoesNotContain(board.Value, i => i.OrderId == cancelled.OrderId);
-        Assert.DoesNotContain(board.Value, i => i.OrderId == rejected.OrderId);
+        Assert.DoesNotContain(board.Value!.Items, i => i.OrderId == cancelled.OrderId);
+        Assert.DoesNotContain(board.Value!.Items, i => i.OrderId == rejected.OrderId);
 
         var deliveredTab = await h.Service.GetBoardAsync(null, DeliveryStatus.Delivered);
-        Assert.Single(deliveredTab.Value!);
+        Assert.Single(deliveredTab.Value!.Items);
     }
 
     [Fact]

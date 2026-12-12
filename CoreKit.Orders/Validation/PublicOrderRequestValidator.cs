@@ -18,9 +18,9 @@ namespace CoreKit.Orders.Validation;
 /// orders.validation exactly as the funnel's did — they are request-shape
 /// facts the customer supplied, not existence signals.
 ///
-/// ExpectedTotal carries NO rule (audit S-1): it is never trusted as an
-/// input — the service's price_changed cross-check against the
-/// server-composed total stays in the funnel, untouched. The public request
+/// ExpectedTotal is REQUIRED (audit D-09): the total the customer saw
+/// must be stated so the funnel's price_changed cross-check always runs;
+/// it is still never trusted as a price input. The public request
 /// has no discount fields by design (a customer can never self-discount),
 /// so no discount rules exist here.
 /// </summary>
@@ -46,6 +46,14 @@ public sealed class PublicOrderRequestValidator : AbstractValidator<PublicOrderR
         RuleFor(request => request.CustomerPhone)
             .Must(phone => OrdersPhone.Normalize(phone) is not null)
             .WithMessage("A valid Pakistani mobile number is required.");
+
+        // D-09: the customer-stated total is mandatory on the public
+        // planes — without it a price change between menu view and
+        // placement would silently charge the new total.
+        RuleFor(request => request.ExpectedTotal)
+            .Must(total => total is not null && total.Value >= 0
+                && decimal.Round(total.Value, 2) == total.Value)
+            .WithMessage("The expected total the customer saw is required.");
 
         RuleFor(request => request.IdempotencyKey)
             .Must(key => !string.IsNullOrWhiteSpace(key) && key.Length <= 120)

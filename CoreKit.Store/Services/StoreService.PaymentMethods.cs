@@ -5,12 +5,11 @@ namespace CoreKit.Store.Services;
 
 /// <summary>
 /// Branch payment methods (D-125, B-07): the dedicated operation that sets
-/// which payment methods a branch accepts — cash at the counter, cash on
-/// delivery, manual bank transfer. The toggles are per-branch operational
+/// which payment methods a branch accepts — cash at the counter and cash
+/// on delivery only (D-149; no manual-transfer/online order payment).
 /// configuration (payment is collected per branch) and change only through
 /// here (STR-SEC-008) — never through the full-replace branch operation.
-/// All three default ON at branch creation, preserving the pre-B-07
-/// behaviour in which every method was implicitly accepted. Orders read
+/// Both default ON at branch creation. Orders read
 /// them through IBranchOrderingSettingsReader and validate a placement's
 /// stated payment intent against them; the toggles never gate recording a
 /// payment on an already-placed order.
@@ -48,15 +47,16 @@ public sealed partial class StoreService
             return Fail<StoreBranchDto>("store.invalid_transition",
                 "A Closed branch's payment methods can no longer be changed.", 409);
 
+        if (row.Status == StoreBranchStatus.Active
+            && !request.CashAtCounterEnabled && !request.CashOnDeliveryEnabled)
+            return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep at least one way for customers to pay. Suspend the branch first if you need to turn both off.", 409);
         // No change requested: success with no save and no audit row.
         if (request.CashAtCounterEnabled == row.CashAtCounterEnabled
-            && request.CashOnDeliveryEnabled == row.CashOnDeliveryEnabled
-            && request.ManualTransferEnabled == row.ManualTransferEnabled)
+            && request.CashOnDeliveryEnabled == row.CashOnDeliveryEnabled)
             return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
 
         row.CashAtCounterEnabled = request.CashAtCounterEnabled;
         row.CashOnDeliveryEnabled = request.CashOnDeliveryEnabled;
-        row.ManualTransferEnabled = request.ManualTransferEnabled;
         Touch(row);
         StageBranchAudit(store!, row, "branch.payment_methods_updated", null);
         if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;

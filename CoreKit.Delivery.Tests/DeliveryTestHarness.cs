@@ -121,11 +121,22 @@ internal sealed class FakeOrders : IDeliveryOrderPort
         => _orders[orderId] = _orders[orderId] with { OrderStatus = status, IsTerminal = terminal };
     public Task<DeliveryOrderFactsDto?> GetOrderAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
         => Task.FromResult(_orders.TryGetValue(orderId, out var facts) && facts.TenantId == tenantId ? facts : null);
-    public Task<IReadOnlyList<DeliveryOrderFactsDto>> ListDeliveryOrdersAsync(Guid tenantId, Guid? branchId, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<DeliveryOrderFactsDto>>(_orders.Values
+    public Task<DeliveryBoardFactsDto> ListDeliveryOrdersAsync(Guid tenantId, Guid? branchId, CancellationToken ct = default)
+    {
+        var items = _orders.Values
             .Where(o => o.TenantId == tenantId && o.OrderType == "Delivery"
                         && (branchId is null || o.BranchId == branchId))
-            .OrderByDescending(o => o.CreatedAtUtc).ToArray());
+            .OrderByDescending(o => o.CreatedAtUtc).ToArray();
+        var totalActive = items.Count(o => o.OrderStatus != "Completed");
+        return Task.FromResult(new DeliveryBoardFactsDto(items, totalActive, false));
+    }
+}
+
+internal sealed class FakeCod : IDeliveryCodPort
+{
+    public bool Collected { get; set; } = true;
+    public Task<bool> IsCodCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        => Task.FromResult(Collected);
 }
 
 /// <summary>One tenant + branch + real DeliveryService over SQLite.</summary>
@@ -144,6 +155,7 @@ internal sealed class DeliveryHarness : IDisposable
     public FakeMembership Membership { get; } = new();
     public FakeEntitlement Entitlement { get; } = new();
     public FakeOrders Orders { get; } = new();
+    public FakeCod Cod { get; } = new();
     public DeliveryService Service { get; }
 
     public DeliveryHarness()
@@ -157,7 +169,7 @@ internal sealed class DeliveryHarness : IDisposable
         Branches.Add(TenantId, BranchId);
         Service = new DeliveryService(Db, Tenant, new TestHttpContextAccessor(Actor), Time,
             permissions: Permissions, tenantStatus: TenantStatus, branches: Branches,
-            membership: Membership, entitlements: Entitlement, orders: Orders);
+            membership: Membership, entitlements: Entitlement, orders: Orders, cod: Cod);
     }
 
     public async Task<BranchDeliverySettingsDto> EnableAsync(

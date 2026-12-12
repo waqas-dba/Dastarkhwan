@@ -48,7 +48,7 @@ public sealed class OrdersPublicPlacementTests : IDisposable
         _validator.UnitPrices[s.BurgerItemId] = 790m;
 
         var result = await s.Service.PlacePublicOrderAsync(
-            OrdersSeed.Slug, OrdersSeed.BranchCode, OrdersSeed.PublicRequest(s, "pub-1"));
+            OrdersSeed.Slug, OrdersSeed.BranchCode, OrdersSeed.PublicRequest(s, "pub-1", expectedTotal: 1580m));
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
         Assert.False(string.IsNullOrWhiteSpace(result.Value!.OrderNumber));

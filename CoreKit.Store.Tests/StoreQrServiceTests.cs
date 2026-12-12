@@ -592,7 +592,7 @@ public sealed class StoreQrServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Validation_consults_only_the_dine_in_entitlement_key()
+    public async Task Validation_consults_dine_in_gate_and_digital_menu_flag()
     {
         var (_, branch) = await SetupTradingAsync();
         var table = await CreateTableAsync(branch.Id);
@@ -602,7 +602,9 @@ public sealed class StoreQrServiceTests : IDisposable
         Assert.NotNull(await Resolver().ResolveTableContextAsync(raw));
 
         var validationCalls = _entitlements.Calls.Skip(callsBefore).ToList();
-        Assert.All(validationCalls, call => Assert.Equal(StoreFeatureKeys.DineIn, call.FeatureKey));
+        Assert.Equal(
+            new[] { StoreFeatureKeys.DineIn, StoreFeatureKeys.DigitalMenu },
+            validationCalls.Select(c => c.FeatureKey).ToArray());
     }
 
     [Fact]
@@ -645,8 +647,11 @@ public sealed class StoreQrServiceTests : IDisposable
         outcomes.Add(await Resolver().ResolveTableContextAsync(liveRaw));             // branch suspended
 
         Assert.True((await Service().ReactivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
+        // C-A05: an Active branch keeps >=1 channel; takeaway stays on while
+        // dine-in is unconfigured, isolating the dine-in leg.
+        _entitlements.ScriptBoolean(StoreFeatureKeys.Takeaway, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(false, true, false))).IsSuccess);
         outcomes.Add(await Resolver().ResolveTableContextAsync(liveRaw));             // dine-in not configured
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);

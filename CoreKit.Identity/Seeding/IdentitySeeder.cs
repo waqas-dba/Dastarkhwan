@@ -34,8 +34,12 @@ public sealed class IdentitySeeder
         _logger = logger;
     }
 
-    /// <summary>Creates the first administrator if none exists yet. Idempotent.</summary>
-    public async Task SeedAsync(CancellationToken ct = default)
+    /// <summary>Creates the first administrator identity from the seed
+    /// configuration and returns its id, or null when no identity was
+    /// created by THIS call — including when a user with the seed email
+    /// already exists (audit A-02: a pre-existing account is never proof
+    /// of operator ownership, so the caller must not bootstrap it).</summary>
+    public async Task<Guid?> SeedAsync(CancellationToken ct = default)
     {
         var email = _options.AdminEmail?.Trim();
         var mobile = _options.AdminMobile?.Trim();
@@ -45,7 +49,7 @@ public sealed class IdentitySeeder
         {
             _logger.LogWarning(
                 "Identity has no administrator yet. Set Identity:Seed:AdminEmail and Identity:Seed:AdminPassword to create one.");
-            return;
+            return null;
         }
 
         if (!EmailValidator.IsValid(email))
@@ -68,8 +72,9 @@ public sealed class IdentitySeeder
 
         if (await _db.Users.AnyAsync(u => u.NormalizedEmail == normalizedEmail, ct))
         {
-            _logger.LogInformation("The first Identity administrator already exists.");
-            return;
+            _logger.LogWarning(
+                "A user with the seed administrator email already exists; it was NOT created by the seeder and will not be bootstrapped.");
+            return null;
         }
 
         var user = new User
@@ -90,5 +95,6 @@ public sealed class IdentitySeeder
         await _db.SaveChangesAsync(ct);
 
         _logger.LogInformation("The first Identity administrator {UserId} was created.", user.Id);
+        return user.Id;
     }
 }

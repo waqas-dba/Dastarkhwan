@@ -234,7 +234,6 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
     /// the matching intent is refused.</summary>
     public bool CashAtCounterEnabled { get; set; } = true;
     public bool CashOnDeliveryEnabled { get; set; } = true;
-    public bool ManualTransferEnabled { get; set; } = true;
 
     /// <summary>Every (tenant, branch) the reader was asked for, in call order.</summary>
     public List<(Guid TenantId, Guid BranchId)> Calls { get; } = new();
@@ -245,7 +244,7 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
         return Task.FromResult(ReturnNull
             ? null
             : new BranchOrderingSettingsDto(branchId, TaxRatePercent, Latitude, Longitude,
-                CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled, TableSessionLifetimeHours,
+                CashAtCounterEnabled, CashOnDeliveryEnabled, TableSessionLifetimeHours,
                 DiscountApprovalThresholdPercent, ServiceChargeRatePercent));
     }
 }
@@ -318,6 +317,12 @@ public sealed class FakeBranchTableResolver : IBranchTableResolver
 {
     private readonly Dictionary<(Guid TenantId, Guid BranchId, Guid TableId), string> _names = new();
 
+    /// <summary>Audit D-01: when strict, only registered tables resolve
+    /// (the real resolver's behaviour). Default permissive so the many
+    /// session tests that never register a table keep opening sessions;
+    /// the D-01 regression test opts into strict.</summary>
+    public bool Strict { get; set; }
+
     public List<(Guid TenantId, Guid BranchId, Guid TableId)> Calls { get; } = new();
 
     public void AddTable(Guid tenantId, Guid branchId, Guid tableId, string name)
@@ -326,7 +331,9 @@ public sealed class FakeBranchTableResolver : IBranchTableResolver
     public Task<string?> GetTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
     {
         Calls.Add((tenantId, branchId, tableId));
-        return Task.FromResult(_names.TryGetValue((tenantId, branchId, tableId), out var name) ? name : null);
+        if (_names.TryGetValue((tenantId, branchId, tableId), out var name))
+            return Task.FromResult<string?>(name);
+        return Task.FromResult<string?>(Strict ? null : "Table");
     }
 }
 
@@ -518,9 +525,7 @@ public sealed class FakeCatalogPublishedMenuReader : ICatalogPublishedMenuReader
         IReadOnlyList<CatalogPublishedVariantReadDto>? variants = null,
         IReadOnlyList<CatalogPublishedModifierReadDto>? modifiers = null)
     {
-        var item = new CatalogPublishedMenuItemReadDto(menuItemId, name, null,
-            variants ?? Array.Empty<CatalogPublishedVariantReadDto>(),
-            modifiers ?? Array.Empty<CatalogPublishedModifierReadDto>());
+        var item = new CatalogPublishedMenuItemReadDto(menuItemId, name, variants ?? Array.Empty<CatalogPublishedVariantReadDto>(), modifiers ?? Array.Empty<CatalogPublishedModifierReadDto>());
         Items[menuItemId] = item;
         return item;
     }
@@ -731,6 +736,6 @@ public sealed class FakeDeliveryService : IDeliveryService
         => throw new NotImplementedException();
     public Task<DeliveryResult<DeliveryOrderDetailDto>> GetJobAsync(Guid orderId, CancellationToken ct = default)
         => throw new NotImplementedException();
-    public Task<DeliveryResult<IReadOnlyList<DeliveryBoardItemDto>>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default)
+    public Task<DeliveryResult<DeliveryBoardDto>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default)
         => throw new NotImplementedException();
 }

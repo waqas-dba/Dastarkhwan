@@ -296,9 +296,10 @@ public sealed class IntegrationRegistrationTests
         public Task<LoginCompletion> TryCompleteSuccessfulLoginAsync(Guid userId, int expectedSecurityVersion, DateTime now, CancellationToken ct = default)
             => Task.FromResult(LoginCompletion.Completed);
 
-        public Task<CredentialUpdateResult> TryChangePasswordAsync(Guid userId, string expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now, bool bumpSecurityVersion, bool revokeSessions, CancellationToken ct = default)
+        public Task<CredentialUpdateResult> TryChangePasswordAsync(Guid userId, string expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now, bool bumpSecurityVersion, bool revokeSessions, CancellationToken ct = default, bool mustChangePassword = false)
             => Task.FromResult(CredentialUpdateResult.Updated);
 
+        public Task<int?> TryBeginPasswordResetAsync(Guid userId, DateTime now, int cooldownSeconds, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<CredentialUpdateResult> TryDeactivateAsync(Guid userId, int expectedSecurityVersion, DateTime now, CancellationToken ct = default)
             => Task.FromResult(CredentialUpdateResult.Updated);
 

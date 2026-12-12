@@ -14,6 +14,8 @@ using CoreKit.Delivery.Services;
 using CoreKit.Catalog.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Orders.Services;
+using CoreKit.Payments.Persistence;
+using CoreKit.Payments.Services;
 using CoreKit.Identity.Seeding;
 using CoreKit.Identity.Services;
 using CoreKit.Store.Persistence;
@@ -48,6 +50,18 @@ public static class ServiceComposition
     public static string[] AddWebPlatformServices(this WebApplicationBuilder builder)
     {
         var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
+        // E-12: fail startup on a malformed/wildcard origin instead of
+        // silently composing a credentialed CORS policy that never matches
+        // (or, worse, a wildcard the browser rejects with credentials).
+        foreach (var origin in allowedOrigins)
+        {
+            if (origin == "*" || !Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+                || uri.Scheme is not ("http" or "https")
+                || !string.IsNullOrEmpty(uri.UserInfo)
+                || uri.AbsolutePath != "/")
+                throw new InvalidOperationException(
+                    $"Cors:AllowedOrigins entry '{origin}' is not a valid origin (scheme://host[:port], no wildcard, no path).");
+        }
         builder.Services.AddCors(options =>
         {
             options.AddPolicy("Default", policy =>
@@ -59,13 +73,17 @@ public static class ServiceComposition
                     // wildcard — so dev defaults to the Vite origins by name,
                     // never AllowAnyOrigin.
                     policy.WithOrigins("http://localhost:5173", "http://127.0.0.1:5173")
-                        .AllowAnyMethod().AllowAnyHeader().AllowCredentials();
+                        .AllowAnyMethod().AllowAnyHeader().AllowCredentials()
+                        .WithExposedHeaders("X-Delivery-Board-Total-Active", "X-Delivery-Board-Truncated", "X-Cod-List-Total", "X-Cod-List-Truncated", "Retry-After")
+                        .SetPreflightMaxAge(TimeSpan.FromMinutes(10));
                 }
                 else
                 {
                     foreach (var origin in allowedOrigins)
                         policy.WithOrigins(origin);
-                    policy.AllowAnyMethod().AllowAnyHeader().AllowCredentials();
+                    policy.AllowAnyMethod().AllowAnyHeader().AllowCredentials()
+                        .WithExposedHeaders("X-Delivery-Board-Total-Active", "X-Delivery-Board-Truncated", "X-Cod-List-Total", "X-Cod-List-Truncated", "Retry-After")
+                        .SetPreflightMaxAge(TimeSpan.FromMinutes(10));
                 }
             });
         });
@@ -82,19 +100,34 @@ public static class ServiceComposition
         });
 
         var knownProxies = builder.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? Array.Empty<string>();
+        // A-16/E-11: a garbage proxy entry must fail startup, never be
+        // silently ignored (the operator believes a proxy is trusted when
+        // it is not, or vice versa). When proxies ARE configured, the
+        // ASP.NET loopback defaults are cleared so only the configured
+        // proxies can supply X-Forwarded-* (custom-domain host spoofing
+        // depends on this). With none configured, defaults stay and
+        // forwarded headers from non-loopback peers are ignored.
+        var parsedProxies = new List<System.Net.IPAddress>();
+        var parsedNetworks = new List<System.Net.IPNetwork>();
+        foreach (var proxy in knownProxies)
+        {
+            if (System.Net.IPAddress.TryParse(proxy, out var address))
+                parsedProxies.Add(address);
+            else if (System.Net.IPNetwork.TryParse(proxy, out var network))
+                parsedNetworks.Add(network);
+            else
+                throw new InvalidOperationException(
+                    $"ForwardedHeaders:KnownProxies entry '{proxy}' is neither an IP address nor a CIDR network.");
+        }
         builder.Services.Configure<ForwardedHeadersOptions>(options =>
         {
             options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedHost;
-            foreach (var proxy in knownProxies)
+            if (parsedProxies.Count > 0 || parsedNetworks.Count > 0)
             {
-                if (System.Net.IPAddress.TryParse(proxy, out var address))
-                {
-                    options.KnownProxies.Add(address);
-                }
-                else if (System.Net.IPNetwork.TryParse(proxy, out var network))
-                {
-                    options.KnownIPNetworks.Add(network);
-                }
+                options.KnownProxies.Clear();
+                options.KnownIPNetworks.Clear();
+                foreach (var address in parsedProxies) options.KnownProxies.Add(address);
+                foreach (var network in parsedNetworks) options.KnownIPNetworks.Add(network);
             }
         });
 
@@ -126,7 +159,8 @@ public static class ServiceComposition
             .On<DeliveryDbContext>()
             .On<StoreDbContext>()
             .On<CatalogDbContext>()
-            .On<OrdersDbContext>());
+            .On<OrdersDbContext>()
+            .On<PaymentsDbContext>());
 
         // Subscription registers FIRST-CLASS from the composition root (D-058,
         // ARCH-1) — it previously arrived only as a side effect of
@@ -163,6 +197,10 @@ public static class ServiceComposition
         // Catalog's ICatalogOrderValidator and Store's availability contracts
         // at runtime.
         builder.Services.AddOrders(builder.Configuration);
+        // D-149: Payments (COD lifecycle) registers first-class like
+        // Delivery; its order port is the Integration adapter over Orders'
+        // payment-facts reader (no DI cycle).
+        builder.Services.AddPayments(builder.Configuration);
         return builder;
     }
 
@@ -178,6 +216,29 @@ public static class ServiceComposition
         builder.Services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            // Audit E-05: 429s carry Retry-After from the lease metadata so
+            // clients can back off correctly. The canonical envelope body
+            // is filled by FrameworkErrorEnvelopeMiddleware.
+            options.OnRejected = (context, _) =>
+            {
+                if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+                    context.HttpContext.Response.Headers.RetryAfter =
+                        ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(
+                            System.Globalization.CultureInfo.InvariantCulture);
+                return ValueTask.CompletedTask;
+            };
+            // E-07: a generous global ceiling so no authenticated read
+            // surface is literally unlimited; normal FE polling (board,
+            // inbox, operations-entitled) sits far below it. Per-actor
+            // when authenticated, per-IP otherwise.
+            options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+            {
+                var actor = context.User.FindFirst("sub")?.Value
+                    ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                return RateLimitPartition.GetFixedWindowLimiter(
+                    $"global:{actor}", _ => new FixedWindowRateLimiterOptions
+                    { PermitLimit = 600, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+            });
             options.AddPolicy("platform.auth", context => RateLimitPartition.GetFixedWindowLimiter(
                 $"platform-auth:{context.Connection.RemoteIpAddress?.ToString() ?? "unknown"}", _ => new FixedWindowRateLimiterOptions
                 { PermitLimit = 8, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
@@ -239,16 +300,21 @@ public static class ServiceComposition
             p.Add("sales.refund", "Refund a sale (legacy - use payments.confirm)", AccessPermissionScope.TenantOnly);
             p.Add("products.view", "See products", AccessPermissionScope.Both, platformAdministratorGrant: true);
             p.Add("products.manage", "Create and edit products", AccessPermissionScope.TenantOnly);
-            // Operational permissions for the future Orders/Kitchen/Billing modules. They are registered
-            // now (TenantOnly) so tenant owners can tailor roles ahead of those modules; no endpoint
-            // enforces them yet.
+            // E-16 disposition (2026-12-12): orders.*/kitchen.*/tables.*/
+            // discounts.approve/payments.confirm ARE enforced (Orders,
+            // Store tables, discount threshold). products.view/manage and
+            // billing.view remain declared-but-unenforced intent (catalog.*
+            // and subscription.view are the enforced equivalents); they stay
+            // in the catalogue so existing custom roles keep resolving and
+            // stock templates keep granting them, but FE must not gate on
+            // them — gate on catalog.*/subscription.view. Retiring them is
+            // an owner-visible migration, not a silent removal.
             p.Add("orders.view", "See orders", AccessPermissionScope.TenantOnly);
             p.Add("orders.create", "Create orders", AccessPermissionScope.TenantOnly);
             p.Add("orders.update", "Change orders", AccessPermissionScope.TenantOnly);
             // D-118 (F1): the APPLYING permission for order-level discounts.
-            // Deliberately separate from discounts.approve below, which names
-            // an approval-above-a-limit workflow that does not exist and is
-            // enforced nowhere; it stays untouched for a future owner ruling.
+            // discounts.approve below IS enforced in Orders when a discount
+            // exceeds the store approval threshold.
             p.Add("orders.discount", "Apply an order discount", AccessPermissionScope.TenantOnly);
             p.Add("kitchen.view", "See the kitchen queue", AccessPermissionScope.TenantOnly);
             p.Add("kitchen.update", "Update kitchen item status", AccessPermissionScope.TenantOnly);
@@ -270,10 +336,10 @@ public static class ServiceComposition
                 // Overhaul 2026-12-10: the tables page reads branches/tables
                 // under store.view and the default menu under catalog.view —
                 // without both, a Manager-only login got an empty branch
-                // picker and no add-food menu (tables.view/manage are
-                // enforced by no endpoint; table CRUD stays store.manage,
-                // deliberately NOT granted here — it also carries slug,
-                // lifecycle and domains).
+                // picker and no add-food menu (table writes enforce
+                // tables.manage OR store.manage; store.manage deliberately
+                // NOT granted here — it also carries slug, lifecycle and
+                // domains).
                 "store.view", "catalog.view",
                 // Owner directive 2026-12-10 (lane D2): each branch manager
                 // handles the menu and other settings — the owner hires

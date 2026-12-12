@@ -43,7 +43,9 @@ public static class DeliveryFeatureKeys
 public sealed record BranchDeliverySettingsDto(Guid BranchId, bool Enabled,
     decimal DeliveryFeeAmount, decimal? DeliveryRadiusKm,
     string DeliveryAreaType, IReadOnlyList<GeoPointDto>? DeliveryPolygon,
-    decimal? BranchLatitude, decimal? BranchLongitude);
+    decimal? BranchLatitude, decimal? BranchLongitude,
+    // D-03: optimistic-concurrency stamp (empty when no settings row yet).
+    Guid ConcurrencyStamp = default);
 
 /// <summary>Full replace of a branch's delivery settings, including the
 /// enabled toggle (formerly the Store channels operation's delivery leg).
@@ -52,7 +54,10 @@ public sealed record BranchDeliverySettingsDto(Guid BranchId, bool Enabled,
 /// ordering.delivery entitlement; disabling is always allowed.</summary>
 public sealed record UpdateDeliverySettingsRequest(bool Enabled,
     decimal DeliveryFeeAmount, decimal? DeliveryRadiusKm,
-    string? DeliveryAreaType = null, IReadOnlyList<GeoPointDto>? DeliveryPolygon = null);
+    string? DeliveryAreaType = null, IReadOnlyList<GeoPointDto>? DeliveryPolygon = null,
+    // D-03: stamp the caller read; mismatch answers
+    // delivery.concurrency_conflict instead of silently overwriting.
+    Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>Staff serviceability check input: the customer's pin, when known.</summary>
 public sealed record DeliveryCheckRequest(decimal? Latitude, decimal? Longitude);
@@ -73,16 +78,33 @@ public sealed record DeliveryQuoteDto(bool IsAvailable, string ReasonCode, strin
 public sealed record DeliveryJobDto(Guid OrderId, Guid BranchId, DeliveryStatus Status,
     Guid? AssignedRiderUserId, DateTime? AssignedRiderAtUtc, Guid? AssignedRiderByUserId,
     DateTime? DispatchedAtUtc, DateTime? DeliveredAtUtc,
-    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp);
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, Guid ConcurrencyStamp,
+    // D-08: true when the order was cancelled/rejected — the job is void
+    // (terminal presentation), rider assignment is cleared, and no
+    // transition can advance it. Status keeps the last fulfilment value
+    // for history; IsVoid is the terminal signal FE must render.
+    bool IsVoid = false,
+    // D-07: true when no job row exists yet (placement-time creation
+    // failed and the heal sweep has not run) — countable/observable
+    // instead of indistinguishable from a real AwaitingDispatch job.
+    bool IsSynthetic = false);
 
 /// <summary>One append-only delivery history entry (actor/time/reason).</summary>
 public sealed record DeliveryHistoryDto(Guid Id, Guid OrderId,
     DeliveryStatus? FromStatus, DeliveryStatus ToStatus,
     string? Reason, Guid? ActorUserId, DateTime CreatedAtUtc);
 
+/// <summary>One rider-assignment history entry (D-02): who was assigned
+/// or unassigned, by whom, when. PreviousRiderUserId is the rider being
+/// replaced (null on first assignment / after unassign).</summary>
+public sealed record DeliveryAssignmentHistoryDto(Guid Id, Guid OrderId,
+    Guid? RiderUserId, Guid? PreviousRiderUserId, Guid? AssignedByUserId,
+    DateTime CreatedAtUtc);
+
 /// <summary>Job + history + the order facts the detail surface composes.</summary>
 public sealed record DeliveryOrderDetailDto(DeliveryJobDto Job,
-    IReadOnlyList<DeliveryHistoryDto> History, DeliveryOrderFactsDto Order);
+    IReadOnlyList<DeliveryHistoryDto> History, DeliveryOrderFactsDto Order,
+    IReadOnlyList<DeliveryAssignmentHistoryDto>? AssignmentHistory = null);
 
 /// <summary>One board row: job state composed with order facts.</summary>
 public sealed record DeliveryBoardItemDto(Guid OrderId, string OrderNumber, Guid BranchId,
@@ -92,10 +114,16 @@ public sealed record DeliveryBoardItemDto(Guid OrderId, string OrderNumber, Guid
     decimal? DeliveryLatitude, decimal? DeliveryLongitude,
     decimal Total, string Currency, decimal DeliveryCharge,
     Guid? AssignedRiderUserId, DateTime? AssignedRiderAtUtc,
-    DateTime? DispatchedAtUtc, DateTime? DeliveredAtUtc, DateTime CreatedAtUtc);
+    DateTime? DispatchedAtUtc, DateTime? DeliveredAtUtc, DateTime CreatedAtUtc,
+    // D-03: the job stamp the board read — assign/transition send it back
+    // as ExpectedConcurrencyStamp. Empty for a synthetic (missing) job.
+    Guid ConcurrencyStamp = default,
+    bool IsSynthetic = false);
 
-/// <summary>Assigns (or, with null, unassigns) the rider. Membership only.</summary>
-public sealed record AssignDeliveryRiderRequest(Guid? RiderUserId);
+/// <summary>Assigns (or, with null, unassigns) the rider. Membership only.
+/// ExpectedConcurrencyStamp (D-03) is the job stamp the caller read.</summary>
+public sealed record AssignDeliveryRiderRequest(Guid? RiderUserId,
+    Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>Advances the delivery lifecycle; reason recorded on history.</summary>
 public sealed record DeliveryTransitionRequest(DeliveryStatus TargetStatus,
@@ -158,15 +186,24 @@ public sealed record DeliveryOrderFactsDto(Guid OrderId, Guid TenantId, Guid Bra
     decimal? DeliveryLatitude, decimal? DeliveryLongitude,
     decimal Total, string Currency, decimal DeliveryCharge, DateTime CreatedAtUtc);
 
+/// <summary>Board order facts with truncation signal (audit D-04).</summary>
+public sealed record DeliveryBoardFactsDto(IReadOnlyList<DeliveryOrderFactsDto> Items,
+    int TotalActive, bool Truncated);
+
+/// <summary>The staff board: rows plus the active total/truncation
+/// signal. The HTTP body stays the bare row array (FE contract); the
+/// signal rides response headers.</summary>
+public sealed record DeliveryBoardDto(IReadOnlyList<DeliveryBoardItemDto> Items,
+    int TotalActive, bool Truncated);
+
 public interface IDeliveryOrderPort
 {
     Task<DeliveryOrderFactsDto?> GetOrderAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
     /// <summary>Delivery-type orders of the tenant for the board, newest
     /// first, optionally one branch. Cancelled/Rejected never appear;
-    /// the active set (non-terminal orders) is unbounded so delivered
-    /// volume can never push live work off the board, while Completed
-    /// (the Delivered tab) is bounded to the newest 200.</summary>
-    Task<IReadOnlyList<DeliveryOrderFactsDto>> ListDeliveryOrdersAsync(Guid tenantId, Guid? branchId, CancellationToken ct = default);
+    /// active capped oldest-first with truncation signal, Completed
+    /// bounded to the newest 200.</summary>
+    Task<DeliveryBoardFactsDto> ListDeliveryOrdersAsync(Guid tenantId, Guid? branchId, CancellationToken ct = default);
 }
 
 /// <summary>Permission re-check port (Access authority via Integration).</summary>
@@ -174,6 +211,14 @@ public interface IDeliveryPermissionChecker
 {
     Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default);
     Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default);
+}
+
+/// <summary>Review R3 (M-1): COD-collected fact for the Delivered gate,
+/// implemented in Integration over Payments. True includes zero-total /
+/// already-paid orders (outstanding &lt;= 0).</summary>
+public interface IDeliveryCodPort
+{
+    Task<bool> IsCodCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
 }
 
 /// <summary>Tenant-active (T-3) port, fail-closed.</summary>
@@ -230,15 +275,31 @@ public interface IDeliveryService
     Task<IReadOnlyList<DeliveryHistoryDto>> GetHistoryAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
 
     /// <summary>Staff board read (orders.view).</summary>
-    Task<DeliveryResult<IReadOnlyList<DeliveryBoardItemDto>>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default);
+    Task<DeliveryResult<DeliveryBoardDto>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default);
 
-    /// <summary>Sync hook when an order is cancelled/rejected: parity is
-    /// that fulfilment state is left untouched (a cancelled order's job
-    /// simply stops advancing because guards refuse terminal orders);
-    /// this hook exists so the seam is explicit and future-proof.</summary>
+    /// <summary>Sync hook when an order is cancelled/rejected (D-08):
+    /// voids the job — clears the rider, stamps IsVoid, writes history —
+    /// so a cancelled order never presents as live dispatch work.
+    /// Idempotent; a Delivered job is left untouched.</summary>
     Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+
+    /// <summary>D-07 heal sweep: create missing jobs for the given active
+    /// delivery orders (placement-time creation is post-commit and can
+    /// fail). Returns how many jobs were created. Trusted system callers.</summary>
+    Task<int> HealMissingJobsAsync(Guid tenantId,
+        IReadOnlyList<(Guid OrderId, Guid BranchId)> orders, CancellationToken ct = default)
+        => Task.FromResult(0);
 
     /// <summary>Orders completion guard: true when the job is Delivered.
     /// A missing job answers false (fail closed).</summary>
     Task<bool> IsDeliveredAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+}
+
+/// <summary>Audit F-04: permanent tenant deletion purge. Trusted system
+/// callers only (Integration TenantDeleted handler); idempotent. Audit
+/// logs are retained (forensic basis, no customer PII); everything else
+/// tenant-owned in this module is deleted, releasing slug/host names.</summary>
+public interface ITenantDataPurge
+{
+    Task PurgeTenantDataAsync(Guid tenantId, CancellationToken ct = default);
 }

@@ -1,4 +1,4 @@
-﻿using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Events;
@@ -224,9 +224,6 @@ public sealed class TenantService : ITenantService
         if (nameError is not null)
             return (nameError, null, null);
 
-        if (await _tenants.ExistsByNameAsync(name!, ct: ct))
-            return (TenantErrors.Conflict("A tenant with this name already exists."), null, null);
-
         if (ownerUserId == Guid.Empty)
             return (TenantErrors.Validation("The owner user id is not valid."), null, null);
 
@@ -280,7 +277,7 @@ public sealed class TenantService : ITenantService
         if (await _guard.EnsureCanAccessAsync(id, ct) is { } denied)
             return denied;
 
-        if (!await _permissions.HasPermissionAsync(TenantPermissionNames.Update, ct))
+        if (!await _permissions.HasFreshPermissionAsync(TenantPermissionNames.Update, ct)) // audit B-16: writes check fresh
             return TenantErrors.Forbidden(TenantPermissionNames.Update);
 
         // Validate everything first, then change anything, so a refused request leaves nothing half-done.
@@ -307,12 +304,6 @@ public sealed class TenantService : ITenantService
 
         if (tenant.Status == TenantStatus.Archived)
             return TenantErrors.ArchivedReadOnly;
-
-        if (newName is not null && !string.Equals(newName, tenant.Name, StringComparison.Ordinal))
-        {
-            if (await _tenants.ExistsByNameAsync(newName, excludeId: id, ct: ct))
-                return TenantErrors.Conflict("A tenant with this name already exists.");
-        }
 
         var changes = new List<string>();
 

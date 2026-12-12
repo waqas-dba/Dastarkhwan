@@ -312,6 +312,8 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasAlternateKey("TenantId", "Id");
+
                     b.HasIndex("TenantId", "CustomerId");
 
                     b.HasIndex("TenantId", "IdempotencyKey")
@@ -328,7 +330,18 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.HasIndex("TenantId", "BranchId", "DuplicateLineHash", "CreatedAtUtc");
 
-                    b.ToTable("ORD_Orders", "orders");
+                    b.ToTable("ORD_Orders", "orders", t =>
+                        {
+                            t.HasCheckConstraint("CK_ORD_Orders_Geo", "(\"DeliveryLatitude\" IS NULL OR (CAST(\"DeliveryLatitude\" AS NUMERIC) >= -90 AND CAST(\"DeliveryLatitude\" AS NUMERIC) <= 90)) AND (\"DeliveryLongitude\" IS NULL OR (CAST(\"DeliveryLongitude\" AS NUMERIC) >= -180 AND CAST(\"DeliveryLongitude\" AS NUMERIC) <= 180))");
+
+                            t.HasCheckConstraint("CK_ORD_Orders_Money", "CAST(\"Subtotal\" AS NUMERIC) >= 0 AND CAST(\"Total\" AS NUMERIC) >= 0 AND CAST(\"AmountPaid\" AS NUMERIC) >= 0 AND CAST(\"AmountRefunded\" AS NUMERIC) >= 0 AND CAST(\"AmountRefunded\" AS NUMERIC) <= CAST(\"AmountPaid\" AS NUMERIC) AND CAST(\"DeliveryCharge\" AS NUMERIC) >= 0 AND CAST(\"DiscountAmount\" AS NUMERIC) >= 0 AND CAST(\"TaxAmount\" AS NUMERIC) >= 0 AND CAST(\"ServiceChargeAmount\" AS NUMERIC) >= 0");
+
+                            t.HasCheckConstraint("CK_ORD_Orders_OrderStatus", "\"OrderStatus\" IN ('PendingConfirmation','Confirmed','Preparing','Ready','Completed','Rejected','Cancelled')");
+
+                            t.HasCheckConstraint("CK_ORD_Orders_OrderType", "\"OrderType\" IN ('Takeaway','WalkIn','Delivery','DineIn')");
+
+                            t.HasCheckConstraint("CK_ORD_Orders_PaymentStatus", "\"PaymentStatus\" IN ('Unpaid','Pending','Paid','Failed','Refunded')");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderCounter", b =>
@@ -411,10 +424,6 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
 
-                    b.Property<string>("ProductNameUrdu")
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
-
                     b.Property<int>("Quantity")
                         .HasColumnType("integer");
 
@@ -433,7 +442,10 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.HasIndex("OrderId");
 
-                    b.ToTable("ORD_OrderItems", "orders");
+                    b.ToTable("ORD_OrderItems", "orders", t =>
+                        {
+                            t.HasCheckConstraint("CK_ORD_OrderItems_QuantityPrice", "\"Quantity\" > 0 AND CAST(\"UnitPrice\" AS NUMERIC) >= 0 AND CAST(\"LineTotal\" AS NUMERIC) >= 0");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderItemModifier", b =>
@@ -587,7 +599,10 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.HasIndex("OrderId", "IdempotencyKey")
                         .IsUnique();
 
-                    b.ToTable("ORD_OrderPayments", "orders");
+                    b.ToTable("ORD_OrderPayments", "orders", t =>
+                        {
+                            t.HasCheckConstraint("CK_ORD_OrderPayments_Amount", "CAST(\"Amount\" AS NUMERIC) > 0");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderStatusHistory", b =>

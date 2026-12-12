@@ -567,7 +567,7 @@ public static class OrdersEndpointExtensions
     /// <summary>The bounded public-placement body cap (B9): sized to the
     /// legitimate maximum, not a typical order. Validators allow 100 lines
     /// (MaxOrderLines) each with a 500-char note, plus 3x1000-char header
-    /// fields: notes alone are 50k chars (~150 KB UTF-8 Urdu, ~300 KB if
+    /// fields: notes alone are 50k chars (~150 KB UTF-8, ~300 KB if
     /// JSON-escaped), before codes/ids/modifiers per line — the old 16 KB
     /// cap refused legitimate large orders. 512 KB covers the escaped
     /// worst case with headroom, stays half the 1 MB global Kestrel ceiling,

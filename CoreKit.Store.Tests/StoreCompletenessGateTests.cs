@@ -69,8 +69,16 @@ public sealed class StoreCompletenessGateTests : IDisposable
         Assert.True(profile.IsSuccess, profile.Failure?.Message);
     }
 
-    private async Task CompleteBranchAsync(Guid branchId, bool polygon)
+    private async Task CompleteBranchAsync(Guid branchId, bool polygon, bool withContact = true)
     {
+        if (withContact)
+        {
+            // C-A07: branch contact is its own copy; store number never inherits.
+            var branch = await Service().GetBranchAsync(branchId);
+            var contact = await Service().UpdateBranchAsync(branchId, new UpdateBranchRequest(
+                branch.Value!.Name, "+92 300 1234567", null, branch.Value.Email, branch.Value.Timezone));
+            Assert.True(contact.IsSuccess, contact.Failure?.Message);
+        }
         var address = await Service().UpdateBranchAddressAsync(branchId, new UpdateBranchAddressRequest(
             new StoreBranchAddressDto("PK", "Punjab", "Lahore", "Lahore", null, "Main Street", null, null, null)));
         Assert.True(address.IsSuccess, address.Failure?.Message);
@@ -153,9 +161,9 @@ public sealed class StoreCompletenessGateTests : IDisposable
     public async Task Store_without_business_type_or_contact_cannot_open()
     {
         var branch = await SetupDraftBranchAsync();
-        await CompleteBranchAsync(branch.Id, polygon: false);
-        // Branch contact comes from the store, which has none yet: the branch
-        // itself is incomplete until a reachable number exists somewhere.
+        await CompleteBranchAsync(branch.Id, polygon: false, withContact: false);
+        // C-A07: branch has no own contact (store fallback does not exist):
+        // the branch itself is incomplete until its own number exists.
         var branchOpen = await Service().ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest());
         Assert.False(branchOpen.IsSuccess);
         Assert.Contains("phone or WhatsApp", branchOpen.Failure!.Message);

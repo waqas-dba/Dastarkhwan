@@ -94,8 +94,7 @@ namespace CoreKit.Tenant.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("NormalizedName")
-                        .IsUnique();
+                    b.HasIndex("NormalizedName");
 
                     b.HasIndex("Status");
 

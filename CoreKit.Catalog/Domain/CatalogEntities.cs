@@ -16,11 +16,7 @@ public sealed class CatalogProduct
     public Guid TenantId { get; set; }
     public Guid StoreId { get; set; }
     public string Name { get; set; } = null!;
-    /// <summary>Optional Urdu name (Unicode). English is the required name; Urdu is
-    /// display enrichment for the storefront, never an identifier.</summary>
-    public string? NameUrdu { get; set; }
     public string? Description { get; set; }
-    public string? DescriptionUrdu { get; set; }
     /// <summary>URL reference only — the platform has no file storage (D-076
     /// decision 8, the Store logo/cover precedent).</summary>
     public string? ImageUrl { get; set; }
@@ -63,7 +59,6 @@ public sealed class CatalogMenu
     public Guid TenantId { get; set; }
     public Guid StoreId { get; set; }
     public string Name { get; set; } = null!;
-    public string? NameUrdu { get; set; }
     public string? Description { get; set; }
     public int DisplayOrder { get; set; }
     /// <summary>The store's lazily-initialized default menu (D-076 decision 6):
@@ -92,7 +87,7 @@ public sealed class CatalogMenu
 }
 
 /// <summary>
-/// One section of a menu (D-076 decision 1): a name, an optional Urdu name, a
+/// One section of a menu (D-076 decision 1): a name, a
 /// display order and an active flag — the menu's own organization, nothing more.
 /// NOT Store's BranchSection (physical seating labels share no data with menu
 /// organization). Grandchild row: no TenantId and no tenant filter of its own —
@@ -106,7 +101,6 @@ public sealed class CatalogMenuSection
     public Guid MenuId { get; set; }
     public CatalogMenu Menu { get; set; } = null!;
     public string Name { get; set; } = null!;
-    public string? NameUrdu { get; set; }
     public int DisplayOrder { get; set; }
     public bool IsActive { get; set; } = true;
     public DateTime CreatedAtUtc { get; set; }
@@ -145,7 +139,6 @@ public sealed class CatalogMenuItem
     /// <summary>Optional menu-specific description override; null renders the
     /// product's own description.</summary>
     public string? Description { get; set; }
-    public string? DescriptionUrdu { get; set; }
     /// <summary>The item-level availability leg: false = temporarily unavailable
     /// (sold out today) — distinct from the product's active state, the section's
     /// active state and any branch override (D-076 decision 4).</summary>
@@ -174,7 +167,6 @@ public sealed class CatalogProductVariant
     public Guid ProductId { get; set; }
     public CatalogProduct Product { get; set; } = null!;
     public string Name { get; set; } = null!;
-    public string? NameUrdu { get; set; }
     public decimal Price { get; set; }
     public int DisplayOrder { get; set; }
     public bool IsActive { get; set; } = true;
@@ -199,7 +191,6 @@ public sealed class CatalogModifierGroup
     public Guid ProductId { get; set; }
     public CatalogProduct Product { get; set; } = null!;
     public string Name { get; set; } = null!;
-    public string? NameUrdu { get; set; }
     /// <summary>Whether the customer must make a selection from this group.
     /// Required implies MinSelections ≥ 1 — enforced by the service and
     /// backstopped by a check constraint.</summary>
@@ -229,7 +220,6 @@ public sealed class CatalogModifier
     public Guid GroupId { get; set; }
     public CatalogModifierGroup Group { get; set; } = null!;
     public string Name { get; set; } = null!;
-    public string? NameUrdu { get; set; }
     public decimal PriceDelta { get; set; }
     public int DisplayOrder { get; set; }
     public bool IsActive { get; set; } = true;
@@ -360,7 +350,6 @@ public sealed class CatalogImportRow
     public int RowNumber { get; set; }
     public string? SectionName { get; set; }
     public string ProductName { get; set; } = null!;
-    public string? NameUrdu { get; set; }
     public string? Description { get; set; }
     public decimal? Price { get; set; }
     /// <summary>The price cell held a formula: the staged value is the cell's

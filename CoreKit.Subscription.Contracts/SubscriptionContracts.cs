@@ -6,15 +6,18 @@ public enum PlanStatus { Draft, Published, Inactive, Archived }
 public enum PlanVisibility { Public, Private }
 public enum EntitlementType { Boolean, Numeric }
 public enum InvoiceStatus { Draft, Issued, Paid, Overdue, Void }
-public enum ManualPaymentStatus { PendingReview, Approved, Rejected, Expired }
+public enum ManualPaymentStatus { PendingReview, Approved, Rejected, Expired, Withdrawn }
 /// <summary>The controlled vocabulary of payment methods (D-037). Tenants may submit
 /// BankTransfer, JazzCash and Easypaisa; Cash is operator-only — it is recorded by the
 /// platform admin through RecordCashPaymentAsync and can never be tenant-submitted.
 /// The canonical enum name is what gets stored on the payment row, so the (method,
 /// reference) uniqueness rule (D-031) always compares one spelling per method.</summary>
 public enum PaymentMethod { BankTransfer, JazzCash, Easypaisa, Cash }
-/// <summary>How a payment entered the system. Gateway is reserved for future automated
-/// provider confirmations; no gateway path exists yet (D-029).</summary>
+/// <summary>How a subscription-billing payment entered the system. There is
+/// no online payment or gateway path (D-149): tenants submit evidence of a
+/// manual transfer/wallet payment for operator verification, or an operator
+/// records cash. Gateway is retained only so any historical stored value
+/// remains readable; no code path creates it.</summary>
 public enum PaymentSource { TenantSubmitted, PlatformRecorded, Gateway }
 
 /// <summary>One entitlement value. Source is an OUTPUT-only marker (D-146C):
@@ -96,7 +99,7 @@ public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, st
 /// <summary>
 /// The single backend source of truth for entitlement keys consumed by
 /// application code (audited 2026-12-11: every GetEntitlementAsync /
-/// HasFeatureAsync call site resolves to one of these seven, through
+/// HasFeatureAsync call site resolves to one of these eight, through
 /// Store's StoreFeatureKeys constants — that class stays a literal mirror
 /// because Store.Contracts references no other project by architecture
 /// rule; a Store.Tests pin asserts the two never drift). Feature creation
@@ -114,6 +117,7 @@ public static class KnownEntitlementKeys
     public const string OrderingDelivery = "ordering.delivery";
     public const string StoreDigitalMenu = "store.digital_menu";
     public const string StorefrontCustomization = "storefront.customization";
+    public const string StoreCustomDomain = "store.custom_domain";
 
     public static IReadOnlyList<KnownEntitlementKeyDto> All { get; } = new[]
     {
@@ -131,6 +135,8 @@ public static class KnownEntitlementKeys
             "Allows delivery ordering.", "Ordering"),
         new KnownEntitlementKeyDto(StorefrontCustomization, EntitlementType.Boolean,
             "Allows customizing the public storefront's theme and colours.", "Storefront"),
+        new KnownEntitlementKeyDto(StoreCustomDomain, EntitlementType.Boolean,
+            "Allows serving the public storefront on the business's own verified domain.", "Store"),
     };
 
     private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =
@@ -171,7 +177,11 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     Guid? PendingPlanVersionId = null, string? PendingPlanName = null,
     BillingCycle? PendingBillingCycle = null, DateTime? PendingChangeAtUtc = null,
     DateTime? PendingChangeRequestedAtUtc = null, string? PendingPlanChangeStatus = null,
-    bool TrialAlreadyUsed = false);
+    bool TrialAlreadyUsed = false,
+    // Audit B-07 (additive): the entitlement reader's effective status at
+    // read time, which can differ from the stored Status between period/
+    // grace end and the next lifecycle sweep.
+    SubscriptionStatus? EffectiveStatus = null);
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = true);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
@@ -181,8 +191,13 @@ public sealed record CustomSubscriptionAgreementRequest(Guid PlanVersionId, Bill
     IReadOnlyList<EntitlementInput>? Overrides = null);
 public sealed record ChangePlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool AtNextRenewal = true, string? Reason = null);
 public sealed record CancelSubscriptionRequest(bool AtPeriodEnd = true, string? Reason = null);
-public sealed record ChangeSubscriptionRequest(string? Reason = null);
-public sealed record SetSubscriptionOverridesRequest(IReadOnlyList<EntitlementInput> Overrides, string? Reason = null);
+/// <summary>Review R3 (M-4): ForceDowngrade is the platform operator's
+/// recorded escape hatch for SetOverrides reductions below current usage
+/// (e.g. a tenant who must be cut off now). It requires a Reason and is
+/// audited as a forced downgrade; tenant plan changes can never force.</summary>
+public sealed record ChangeSubscriptionRequest(string? Reason = null, bool ForceDowngrade = false);
+public sealed record SetSubscriptionOverridesRequest(IReadOnlyList<EntitlementInput> Overrides, string? Reason = null,
+    bool ForceDowngrade = false);
 public sealed record SubmitManualPaymentRequest(Guid InvoiceId, string Method, string Reference, DateTime PaidAtUtc,
     decimal Amount, string? Remarks, string IdempotencyKey,
     // D-1xx (completion program): the optional payment-proof URL — the tenant
@@ -257,6 +272,22 @@ public sealed record UpsertPaymentInstructionRequest(string Method, string Accou
 /// the plan version did, null when nothing is configured.</summary>
 public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType Type, bool Configured,
     bool Unlimited, bool? BooleanValue, decimal? NumericValue, string? Source = null);
+/// <summary>Non-billing operations gate (G-08): enough for staff/manager
+/// surfaces to pre-gate plan-dependent work without subscription.view and
+/// without exposing price, invoice or payment facts.</summary>
+public sealed record OperationsEntitledDto(bool IsEntitled, SubscriptionStatus? EffectiveStatus,
+    string ReasonCode, string Message);
+
+/// <summary>Usage facts Subscription needs for safer downgrades (B-10).
+/// Implemented in Integration over Store contracts; Subscription itself
+/// never references Store. Null/unavailable fails closed for a reduction.</summary>
+public sealed record SubscriptionUsageDto(int ActiveBranches, bool UsesDineIn, bool UsesTakeaway,
+    bool UsesWhatsApp, bool UsesDelivery, bool UsesCustomDomain);
+public interface ISubscriptionUsagePort
+{
+    Task<SubscriptionUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default);
+}
+
 public sealed record SubscriptionPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 public sealed record SubscriptionAuditDto(Guid Id, Guid? TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
@@ -410,6 +441,16 @@ public interface ITenantSubscriptionService
     Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default);
+    /// <summary>Withdraws the caller's own PendingReview manual payment (B-05),
+    /// releasing its reference for a corrected resubmission. Default body keeps
+    /// test fakes compiling; SubscriptionService implements it.</summary>
+    Task<SubscriptionResult<ManualPaymentDto>> WithdrawPaymentAsync(Guid paymentId, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<ManualPaymentDto>.Fail("subscription.payment_not_found", "Payment was not found.", 404));
+    /// <summary>Non-billing operations gate for any authenticated tenant
+    /// member (G-08). Default body keeps test fakes compiling.</summary>
+    Task<SubscriptionResult<OperationsEntitledDto>> GetOperationsEntitledAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<OperationsEntitledDto>.Success(
+            new OperationsEntitledDto(false, null, "no_subscription", "No active plan was found.")));
     Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<IReadOnlyList<PaymentInstructionDto>> ListTenantPaymentInstructionsAsync(CancellationToken ct = default);
     Task<SubscriptionPage<TenantAlertDto>> ListTenantAlertsAsync(int page, int pageSize, CancellationToken ct = default);
@@ -569,4 +610,13 @@ public interface IEntitlementChangeNotifier
     /// active flag flipped): the feature's scope is platform-wide, so every
     /// tenant's answer for that key may have changed.</summary>
     void NotifyFeatureEntitlementChanged(string featureKey);
+}
+
+/// <summary>Audit F-04: permanent tenant deletion purge. Trusted system
+/// callers only (Integration TenantDeleted handler); idempotent. Audit
+/// logs are retained (forensic basis, no customer PII); everything else
+/// tenant-owned in this module is deleted, releasing slug/host names.</summary>
+public interface ITenantDataPurge
+{
+    Task PurgeTenantDataAsync(Guid tenantId, CancellationToken ct = default);
 }

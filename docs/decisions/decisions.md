@@ -1,3 +1,5 @@
+> **DUPLICATE HISTORICAL COPY (audit H-12):** do not add decisions here. Root `decisions.md` (D-001…~D-114) and `docs/decisions/D-115…` control; see `docs/decisions/README.md`.
+
 # Architecture and Product Decisions
 
 > Historical snapshot retained for its decision context. The authoritative decision log is the repository-root [decisions.md](../../decisions.md), which includes later decisions and supersessions. Do not use this snapshot as the current decision state.
@@ -22,8 +24,9 @@ Use this log for decisions affecting product behavior, security, data, compatibi
 **Consequences:** Keep host-specific composition at clear boundaries. Use a separate `StandaloneStore` only when lifecycle/business rules materially differ; configuration-only differences should reuse Store.
 
 ## D-004 — Initial product scope
-**Status:** Accepted  
+**Status:** Accepted, amended by D-121 (dine-in) — see `docs/decisions/D-121-dine-in-ordering.md`  
 **Decision:** Food-item delivery and parcel pickup/delivery. Do not add hotels, dine-in, or unrelated verticals without an explicit decision.  
+**Amendment (D-121, 2026-12-09):** the dine-in exclusion above is lifted — dine-in ordering (table sessions, QR ordering, running bill) is in scope and built. Parcel pickup/delivery remains deferred. The original text is retained for history; D-121 governs where they differ.  
 **Consequences:** Keep MVP focused; introduce future verticals only when requested.
 
 ## D-005 — Country/market extensibility

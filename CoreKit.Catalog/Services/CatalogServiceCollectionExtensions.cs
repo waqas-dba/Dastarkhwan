@@ -33,6 +33,7 @@ public static class CatalogServiceCollectionExtensions
         services.AddValidatorsFromAssemblyContaining<CreateCatalogProductRequestValidator>();
         services.AddScoped<CatalogService>();
         services.AddScoped<ICatalogService>(sp => sp.GetRequiredService<CatalogService>());
+        services.AddScoped<CoreKit.Catalog.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<CatalogService>());
         services.AddScoped<ICatalogExcelService>(sp => sp.GetRequiredService<CatalogService>());
         // Phase 4 resolver surface: the anonymous published menu and the Order
         // module's validation contract — one scoped resolver behind both

@@ -111,7 +111,7 @@ public sealed class OrdersDeliveryChannelTests : IDisposable
             CustomerPhone: "03007654321",
             OrderType: OrderType.Delivery,
             IdempotencyKey: "web-del-1",
-            DeliveryAddress: "House 9, Street 4, Rawalpindi");
+            DeliveryAddress: "House 9, Street 4, Rawalpindi", ExpectedTotal: 500m);
         var result = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode, request);
 
         Assert.False(result.IsSuccess);

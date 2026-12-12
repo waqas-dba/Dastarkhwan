@@ -58,9 +58,6 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void CreateProduct_OptionalFieldLengths_Enforced()
     {
-        Assert.Equal("The Urdu name must be at most 160 characters.",
-            _createProduct.Validate(new CreateCatalogProductRequest("Burger",
-                NameUrdu: new string('U', 161))).Errors[0].ErrorMessage);
         Assert.Equal("The description must be at most 2000 characters.",
             _createProduct.Validate(new CreateCatalogProductRequest("Burger",
                 Description: new string('D', 2001))).Errors[0].ErrorMessage);
@@ -77,7 +74,7 @@ public sealed class CatalogRequestValidatorTests
             ImageUrl: "https://example.com/burger.png")).IsValid);
         var result = _createProduct.Validate(new CreateCatalogProductRequest("Burger", ImageUrl: "burger.png"));
         Assert.False(result.IsValid);
-        Assert.Equal("The product image must be an uploaded media URL or an absolute http or https URL.", result.Errors[0].ErrorMessage);
+        Assert.Equal("The product image must be this tenant's uploaded media URL or an absolute https URL.", result.Errors[0].ErrorMessage);
     }
 
     [Fact]
@@ -105,10 +102,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void UpdateProduct_SameRulesAsCreate()
     {
-        Assert.True(_updateProduct.Validate(new UpdateCatalogProductRequest(
-            "Burger", null, null, null, null, 100m, null)).IsValid);
-        var result = _updateProduct.Validate(new UpdateCatalogProductRequest(
-            "", null, null, null, null, null, null));
+        Assert.True(_updateProduct.Validate(new UpdateCatalogProductRequest("Burger", null, null, 100m, null)).IsValid);
+        var result = _updateProduct.Validate(new UpdateCatalogProductRequest("", null, null, null, null));
         Assert.False(result.IsValid);
         Assert.Equal("A product name of at most 160 characters is required.", result.Errors[0].ErrorMessage);
     }
@@ -131,8 +126,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void UpdateMenu_SameRulesAsCreate()
     {
-        Assert.True(_updateMenu.Validate(new UpdateCatalogMenuRequest("Main", null, null, 0)).IsValid);
-        Assert.False(_updateMenu.Validate(new UpdateCatalogMenuRequest(" ", null, null, 0)).IsValid);
+        Assert.True(_updateMenu.Validate(new UpdateCatalogMenuRequest("Main", null, 0)).IsValid);
+        Assert.False(_updateMenu.Validate(new UpdateCatalogMenuRequest(" ", null, 0)).IsValid);
     }
 
     // --- Sections -------------------------------------------------------------
@@ -149,8 +144,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void UpdateSection_SameRulesAsCreate()
     {
-        Assert.True(_updateSection.Validate(new UpdateCatalogMenuSectionRequest("Burgers", null, 1)).IsValid);
-        Assert.False(_updateSection.Validate(new UpdateCatalogMenuSectionRequest("", null, 1)).IsValid);
+        Assert.True(_updateSection.Validate(new UpdateCatalogMenuSectionRequest("Burgers", 1)).IsValid);
+        Assert.False(_updateSection.Validate(new UpdateCatalogMenuSectionRequest("", 1)).IsValid);
     }
 
     // --- Menu items -----------------------------------------------------------
@@ -174,10 +169,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void UpdateItem_SameRulesAsCreate()
     {
-        Assert.True(_updateItem.Validate(new UpdateCatalogMenuItemRequest(
-            null, 100m, null, null, 0, true, true, true, true, true)).IsValid);
-        Assert.False(_updateItem.Validate(new UpdateCatalogMenuItemRequest(
-            null, 1.005m, null, null, 0, true, true, true, true, true)).IsValid);
+        Assert.True(_updateItem.Validate(new UpdateCatalogMenuItemRequest(null, 100m, null, 0, true, true, true, true, true)).IsValid);
+        Assert.False(_updateItem.Validate(new UpdateCatalogMenuItemRequest(null, 1.005m, null, 0, true, true, true, true, true)).IsValid);
     }
 
     // --- Variants ---------------------------------------------------------------
@@ -199,8 +192,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void UpdateVariant_SameRulesAsCreate()
     {
-        Assert.True(_updateVariant.Validate(new UpdateCatalogVariantRequest("Large", null, 400m, 0)).IsValid);
-        Assert.False(_updateVariant.Validate(new UpdateCatalogVariantRequest("", null, 400m, 0)).IsValid);
+        Assert.True(_updateVariant.Validate(new UpdateCatalogVariantRequest("Large", 400m, 0)).IsValid);
+        Assert.False(_updateVariant.Validate(new UpdateCatalogVariantRequest("", 400m, 0)).IsValid);
     }
 
     // --- Modifier groups ----------------------------------------------------------
@@ -211,10 +204,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void CreateGroup_ValidCombinations_Pass()
     {
-        Assert.True(_createGroup.Validate(new CreateCatalogModifierGroupRequest(
-            "Extras", null, false, 0, 3)).IsValid);
-        Assert.True(_createGroup.Validate(new CreateCatalogModifierGroupRequest(
-            "Size", null, true, 1, 1)).IsValid);
+        Assert.True(_createGroup.Validate(new CreateCatalogModifierGroupRequest("Extras", false, 0, 3)).IsValid);
+        Assert.True(_createGroup.Validate(new CreateCatalogModifierGroupRequest("Size", true, 1, 1)).IsValid);
     }
 
     [Theory]
@@ -224,7 +215,7 @@ public sealed class CatalogRequestValidatorTests
     [InlineData(true, 0, 2)]    // required but minimum zero
     public void CreateGroup_InvalidSelectionRules_Fail(bool required, int min, int max)
     {
-        var result = _createGroup.Validate(new CreateCatalogModifierGroupRequest("G", null, required, min, max));
+        var result = _createGroup.Validate(new CreateCatalogModifierGroupRequest("G", required, min, max));
         Assert.False(result.IsValid);
         Assert.Equal(SelectionMessage, result.Errors[0].ErrorMessage);
     }
@@ -232,7 +223,7 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void CreateGroup_NameRules()
     {
-        var result = _createGroup.Validate(new CreateCatalogModifierGroupRequest("", null, false, 0, 1));
+        var result = _createGroup.Validate(new CreateCatalogModifierGroupRequest("", false, 0, 1));
         Assert.False(result.IsValid);
         Assert.Equal("A group name of at most 120 characters is required.", result.Errors[0].ErrorMessage);
     }
@@ -240,8 +231,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void UpdateGroup_SameRulesAsCreate()
     {
-        Assert.True(_updateGroup.Validate(new UpdateCatalogModifierGroupRequest("G", null, true, 1, 2, 0)).IsValid);
-        Assert.False(_updateGroup.Validate(new UpdateCatalogModifierGroupRequest("G", null, true, 0, 2, 0)).IsValid);
+        Assert.True(_updateGroup.Validate(new UpdateCatalogModifierGroupRequest("G", true, 1, 2, 0)).IsValid);
+        Assert.False(_updateGroup.Validate(new UpdateCatalogModifierGroupRequest("G", true, 0, 2, 0)).IsValid);
     }
 
     // --- Modifiers ------------------------------------------------------------------
@@ -258,8 +249,8 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void UpdateModifier_SameRulesAsCreate()
     {
-        Assert.True(_updateModifier.Validate(new UpdateCatalogModifierRequest("Extra Cheese", null, 50m, 0)).IsValid);
-        Assert.False(_updateModifier.Validate(new UpdateCatalogModifierRequest("Extra Cheese", null, 1.001m, 0)).IsValid);
+        Assert.True(_updateModifier.Validate(new UpdateCatalogModifierRequest("Extra Cheese", 50m, 0)).IsValid);
+        Assert.False(_updateModifier.Validate(new UpdateCatalogModifierRequest("Extra Cheese", 1.001m, 0)).IsValid);
     }
 
     // --- Branch override --------------------------------------------------------------

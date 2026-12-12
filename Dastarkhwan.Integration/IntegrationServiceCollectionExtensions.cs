@@ -11,6 +11,7 @@ using CoreKit.Tenant.Outbox;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
+using CoreKit.Payments.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using Microsoft.Extensions.Configuration;
@@ -129,6 +130,7 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantCreated>, TenantCreatedToAccessProvision>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantStatusChanged>, TenantActivatedToAccessMaintenance>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantDeleted>, TenantDeletedToAccessCleanup>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantDeleted>, TenantDeletedToModulePurge>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToTenantCleanup>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserDeletedToAccessCleanup>());
         // Single token-claims contract (D-032): contributors implement Identity's
@@ -181,6 +183,24 @@ public static class IntegrationServiceCollectionExtensions
             new DeliveryEntitlementBridge(sp.GetService<ISubscriptionEntitlementReader>()));
         services.TryAddScoped<ICatalogOrderedProductChecker>(sp =>
             new CatalogOrderedProductCheckerBridge(sp.GetRequiredService<IOrderPlacementReferenceChecker>()));
+        // D-149 Payments ports + Orders' COD lifecycle view + B-10 usage.
+        services.TryAddScoped<IPaymentsPermissionChecker>(sp =>
+            new PaymentsPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        services.TryAddScoped<IPaymentsTenantStatusChecker>(sp =>
+            new PaymentsTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
+        services.TryAddScoped<IPaymentsOrderPort>(sp =>
+            new PaymentsOrderBridge(sp.GetRequiredService<IOrderPaymentFactsReader>()));
+        services.TryAddScoped<IOrderCodLifecyclePort>(sp =>
+            new OrderCodLifecycleBridge(sp.GetService<IPaymentsService>()));
+        // M-1: Delivery's Delivered gate reads COD state from Payments.
+        services.TryAddScoped<IDeliveryCodPort>(sp =>
+            new DeliveryCodBridge(sp.GetService<IPaymentsService>()));
+        services.TryAddScoped<ISubscriptionUsagePort>(sp =>
+            new SubscriptionUsageBridge(sp.GetService<IStoreUsageReader>()));
+        // H-2: Identity's revocation read/write enters RLS system scope
+        // through this adapter (Identity cannot reference Access.Contracts).
+        services.TryAddSingleton<IIdentitySystemScope>(sp =>
+            new IdentitySystemScopeBridge(sp.GetService<IRlsSystemScope>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
         services.TryAddScoped<IAccessUserDirectory, IdentityAccessUserDirectory>();
         services.TryAddScoped<IUserDeletionGuard, UserDeletionGuard>();
@@ -432,9 +452,13 @@ public static class IntegrationServiceCollectionExtensions
             return facts is null ? null : Map(facts);
         }
 
-        public async Task<IReadOnlyList<DeliveryOrderFactsDto>> ListDeliveryOrdersAsync(
+        public async Task<DeliveryBoardFactsDto> ListDeliveryOrdersAsync(
             Guid tenantId, Guid? branchId, CancellationToken ct = default)
-            => (await _reader.ListDeliveryOrderFactsAsync(tenantId, branchId, ct)).Select(Map).ToArray();
+        {
+            var facts = await _reader.ListDeliveryOrderFactsAsync(tenantId, branchId, ct);
+            return new DeliveryBoardFactsDto(
+                facts.Items.Select(Map).ToArray(), facts.TotalActive, facts.Truncated);
+        }
     }
 
     // Fail-closed boolean entitlement: only a configured Boolean true
@@ -452,6 +476,113 @@ public static class IntegrationServiceCollectionExtensions
                 return dto is { Configured: true, Type: EntitlementType.Boolean, BooleanValue: true };
             }
             catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        }
+    }
+
+    private sealed class PaymentsPermissionCheckerBridge : IPaymentsPermissionChecker
+    {
+        private readonly IPermissionChecker _inner;
+        public PaymentsPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPermissionAsync(permission, ct);
+        public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasFreshPermissionAsync(permission, ct);
+    }
+
+    private sealed class PaymentsTenantStatusCheckerBridge : IPaymentsTenantStatusChecker
+    {
+        private readonly ITenantInfoProvider? _tenants;
+        public PaymentsTenantStatusCheckerBridge(ITenantInfoProvider? tenants) => _tenants = tenants;
+        public async Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default)
+            => _tenants is not null
+               && (await _tenants.GetByIdAsync(tenantId, ct))?.Status == TenantStatus.Active;
+    }
+
+    private sealed class PaymentsOrderBridge : IPaymentsOrderPort
+    {
+        private readonly IOrderPaymentFactsReader _reader;
+        public PaymentsOrderBridge(IOrderPaymentFactsReader reader) => _reader = reader;
+
+        public async Task<PaymentsOrderFactsDto?> GetOrderAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        {
+            var o = await _reader.GetPaymentFactsAsync(tenantId, orderId, ct);
+            return o is null ? null : new PaymentsOrderFactsDto(
+                o.OrderId, o.TenantId, o.BranchId, o.OrderNumber,
+                o.OrderType.ToString(), o.OrderStatus.ToString(), o.PaymentStatus.ToString(),
+                o.Total, o.AmountPaid, o.AmountRefunded, o.Currency,
+                o.PaymentIntent?.ToString());
+        }
+
+        public async Task<PaymentsOrderCollectionResult> RecordCollectionAsync(
+            Guid tenantId, Guid orderId, Guid actorUserId, decimal amount,
+            string idempotencyKey, string? reference, CancellationToken ct = default)
+        {
+            var r = await _reader.RecordCodCollectionAsync(
+                tenantId, orderId, actorUserId, amount, idempotencyKey, reference, ct);
+            return new PaymentsOrderCollectionResult(
+                r.IsSuccess, r.Code, r.Message, r.HttpStatus, r.OutstandingAfter);
+        }
+    }
+
+    private sealed class OrderCodLifecycleBridge : IOrderCodLifecyclePort
+    {
+        private readonly IPaymentsService? _payments;
+        public OrderCodLifecycleBridge(IPaymentsService? payments) => _payments = payments;
+
+        public Task EnsureCodAsync(Guid tenantId, Guid orderId, Guid branchId,
+            decimal expectedAmount, string currency, CancellationToken ct = default)
+            => _payments is null
+                ? Task.CompletedTask
+                : _payments.EnsureCodForOrderAsync(tenantId, orderId, branchId, expectedAmount, currency, ct);
+
+        public Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+            => _payments is null
+                ? Task.CompletedTask
+                : _payments.OnOrderCancelledAsync(tenantId, orderId, ct);
+
+        public Task<bool> IsCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+            => _payments is null
+                ? Task.FromResult(false)
+                : _payments.IsCollectedAsync(tenantId, orderId, ct);
+    }
+
+    private sealed class IdentitySystemScopeBridge : IIdentitySystemScope
+    {
+        private readonly IRlsSystemScope? _rls;
+        public IdentitySystemScopeBridge(IRlsSystemScope? rls) => _rls = rls;
+
+        private sealed class Noop : IDisposable { public void Dispose() { } }
+
+        public IDisposable EnterSystem() => _rls?.EnterSystem() ?? new Noop();
+    }
+
+    private sealed class DeliveryCodBridge : IDeliveryCodPort
+    {
+        private readonly IPaymentsService? _payments;
+        public DeliveryCodBridge(IPaymentsService? payments) => _payments = payments;
+
+        // Payments unwired = no COD lifecycle; answer collected so a
+        // partial composition is not bricked (the Orders gate precedent).
+        public Task<bool> IsCodCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+            => _payments is null
+                ? Task.FromResult(true)
+                : _payments.IsCollectedAsync(tenantId, orderId, ct);
+    }
+
+    // B-10: Subscription's downgrade guard reads Store usage through this
+    // bridge; Subscription never references Store contracts.
+    private sealed class SubscriptionUsageBridge : ISubscriptionUsagePort
+    {
+        private readonly IStoreUsageReader? _reader;
+        public SubscriptionUsageBridge(IStoreUsageReader? reader) => _reader = reader;
+
+        public async Task<SubscriptionUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default)
+        {
+            if (_reader is null) return null;
+            var u = await _reader.GetUsageAsync(tenantId, ct);
+            return u is null ? null : new SubscriptionUsageDto(
+                u.ActiveBranches, u.UsesDineIn, u.UsesTakeaway,
+                u.UsesWhatsApp, u.UsesDelivery, u.UsesCustomDomain);
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿using System.Text.RegularExpressions;
+using System.Text.RegularExpressions;
 
 namespace CoreKit.Access.Catalog;
 
@@ -30,8 +30,22 @@ public sealed class AccessCatalogBuilder
                 nameof(name));
         if (!Enum.IsDefined(scope))
             throw new ArgumentOutOfRangeException(nameof(scope));
-        _permissions.TryAdd(normalized, new AccessPermissionDefinition(
-            normalized, description ?? string.Empty, scope, platformAdministratorGrant));
+        // Audit A-17: an identical re-declaration is harmless, but a
+        // CONFLICTING one (different scope or platform-admin grant) must
+        // fail composition loudly instead of first-wins silently.
+        var definition = new AccessPermissionDefinition(
+            normalized, description ?? string.Empty, scope, platformAdministratorGrant);
+        if (_permissions.TryGetValue(normalized, out var existing))
+        {
+            if (existing.Scope != definition.Scope
+                || existing.PlatformAdministratorGrant != definition.PlatformAdministratorGrant)
+                throw new InvalidOperationException(
+                    $"Permission '{normalized}' is declared twice with conflicting scope/grant " +
+                    $"({existing.Scope}/{existing.PlatformAdministratorGrant} vs " +
+                    $"{definition.Scope}/{definition.PlatformAdministratorGrant}).");
+            return this;
+        }
+        _permissions.Add(normalized, definition);
         return this;
     }
 

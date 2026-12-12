@@ -10,9 +10,10 @@ using Microsoft.EntityFrameworkCore;
 namespace CoreKit.Subscription.Services;
 
 /// <summary>
-/// Payment recording: how confirmed money enters the subscription ledger. Today this is
-/// only the platform operator recording cash received in person (D-029); a future
-/// CoreKit.Payments module would own this surface. Settlement itself is NOT here — the
+/// Payment recording: how confirmed money enters the subscription-billing
+/// ledger. This stays in Subscription (D-149): platform-to-tenant manual
+/// billing is cleanly separable from tenant-to-customer COD, which
+/// CoreKit.Payments owns. No online payment exists. Settlement is NOT here — the
 /// caller injects the one shared settlement operation, so every recording path settles
 /// under identical revenue rules.
 /// </summary>
@@ -97,7 +98,7 @@ internal sealed class SubscriptionPaymentRecorder
             var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
             if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
             var outstanding = invoice.Total - invoice.Paid;
-            if (invoice.Status is InvoiceStatus.Paid or InvoiceStatus.Void || outstanding <= 0m)
+            if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
                 return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
             if (request.Amount != outstanding)
                 return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; record the exact outstanding amount.");

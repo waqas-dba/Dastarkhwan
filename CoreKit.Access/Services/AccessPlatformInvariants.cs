@@ -1,4 +1,4 @@
-namespace CoreKit.Access.Services;
+﻿namespace CoreKit.Access.Services;
 
 using CoreKit.Access.Contracts;
 
@@ -31,20 +31,32 @@ internal static class AccessPlatformInvariants
         return admins.Count == 1 && admins[0] == userId;
     }
 
-    // Approximation, by design: Access cannot see Tenant's TenantMember.IsOwner flag, so
-    // "last owner" here means the last user holding the tenant scope's Owner ROLE. Tenant-side
-    // ownership and the Access Owner role are kept in sync by the membership-sync handlers and
-    // reconciliation, so the two agree in practice; where they might drift, this guard is the
-    // conservative direction (it can only refuse a removal, never allow an extra one).
+    // "Last owner" means the last EFFECTIVE holder of the tenant scope's
+    // Owner role: a holder counts only while they are still a member and
+    // their assignment generation matches their own current membership
+    // generation (the same rule effective-access resolution applies).
+    // Audit A-10: the previous check filtered holders by the TARGET's
+    // generation, so a legitimate second owner at a different generation
+    // was invisible and removal was falsely refused. Counting every
+    // assignment row instead would swing too far: a stale assignment left
+    // by a removed owner would let the last active owner be stripped.
+    // Matching each holder against their own generation is the exact rule.
     public static async Task<bool> IsSoleTenantOwnerAsync(
         IAccessAssignmentRepository assignments, AccessScope scope, Guid userId,
-        long membershipGeneration, CancellationToken ct)
+        Func<Guid, CancellationToken, Task<AccessMember?>> findMember,
+        CancellationToken ct)
     {
-        var owners = await assignments.ListUserIdsWithRoleAsync(
+        var holders = await assignments.ListHoldersWithRoleAsync(
             scope,
             AccessValidation.NormalizeName(TenantOwnerRoleName),
-            membershipGeneration,
             ct);
-        return owners.Count == 1 && owners[0] == userId;
+        var effective = new List<Guid>();
+        foreach (var holder in holders)
+        {
+            var member = await findMember(holder.UserId, ct);
+            if (member is not null && member.MembershipGeneration == holder.MembershipGeneration)
+                effective.Add(holder.UserId);
+        }
+        return effective.Count == 1 && effective[0] == userId;
     }
 }

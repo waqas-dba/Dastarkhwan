@@ -15,14 +15,19 @@
 
 services:
   db:
-    image: postgres:18
+    # Pinned minor (audit F-01): PG18's image expects the volume at
+    # /var/lib/postgresql (PGDATA=/var/lib/postgresql/18/docker); the
+    # pre-PG18 /var/lib/postgresql/data mount makes current images exit
+    # at startup. OWNER TIMING: if an existing db-data volume holds data
+    # under the old layout, migrate it deliberately before recreating.
+    image: postgres:18.1
     restart: unless-stopped
     environment:
       POSTGRES_DB: dastarkhwan_db
       POSTGRES_USER: dastarkhwan
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/deployment/DEPLOYMENT.md}
     volumes:
-      - db-data:/var/lib/postgresql/data
+      - db-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U dastarkhwan -d dastarkhwan_db"]
       interval: 10s
@@ -43,7 +48,8 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_HTTP_PORTS: "8080"
-      # One database, six module schemas (identity, access, tenant, subscription, store, catalog).
+      # One database, nine module schemas (identity, tenant, access, subscription,
+      # delivery, store, catalog, orders, payments).
       # Pre-activation: connects as owner role 'dastarkhwan' (migrations).
       # Post-activation (RLS gate D-033): connects as runtime role 'dastarkhwan_app'.
       # The compose file uses POSTGRES_PASSWORD (owner) by default; at activation,

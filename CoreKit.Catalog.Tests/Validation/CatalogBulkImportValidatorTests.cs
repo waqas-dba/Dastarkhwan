@@ -152,7 +152,7 @@ public sealed class CatalogBulkImportValidatorTests
     // --- Stage import rows: the ENVELOPE only -----------------------------------------
 
     private static StageCatalogImportRowDto Row(string? name = "Burger", decimal? price = 100m)
-        => new(null, null, name, null, null, price, false, null);
+        => new(null, null, name, null, price, false, null);
 
     [Fact]
     public void StageRows_Valid_Passes()
@@ -201,13 +201,9 @@ public sealed class CatalogBulkImportValidatorTests
         // Row content (missing name, negative price, an invalid modifier
         // spec) is staged per-row with a visible error by ValidateImportRow
         // — the envelope validator must NOT reject the request for it.
-        var badContent = new StageCatalogImportRowDto(
-            null, null, null, null, null, -50m, false, null,
-            ImageUrl: "not-a-url",
-            ModifierGroups: new[]
+        var badContent = new StageCatalogImportRowDto(null, null, null, null, -50m, false, null, ImageUrl: "not-a-url", ModifierGroups: new[]
             {
-                new CatalogImportModifierGroupSpecDto("G", null, true, 0, 0, 0,
-                    Array.Empty<CatalogImportModifierSpecDto>())
+                new CatalogImportModifierGroupSpecDto("G", true, 0, 0, 0, Array.Empty<CatalogImportModifierSpecDto>())
             });
         Assert.True(_stageRows.Validate(new StageCatalogImportRowsRequest(null, new[] { badContent })).IsValid);
     }
@@ -220,8 +216,7 @@ public sealed class CatalogBulkImportValidatorTests
         // Even a row edit whose content ValidateImportRow would flag passes
         // this validator: the service stores the recomputed error ON the row
         // instead of rejecting the edit.
-        var request = new UpdateCatalogImportRowRequest(
-            null, "", null, null, -1m, CatalogImportRowResolution.Undecided, false);
+        var request = new UpdateCatalogImportRowRequest(null, "", null, -1m, CatalogImportRowResolution.Undecided, false);
         Assert.True(_updateRow.Validate(request).IsValid);
     }
 

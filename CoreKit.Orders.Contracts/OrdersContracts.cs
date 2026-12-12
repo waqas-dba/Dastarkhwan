@@ -63,10 +63,12 @@ public enum FulfillmentStatus
 }
 
 /// <summary>
-/// How a customer payment was collected (design §11/§22: D-013's selection is
-/// formally unconfirmed; the MVP records Cash and manual bank transfer only —
-/// no online gateway). This vocabulary is Orders' own: Subscription's payment
-/// methods are subscription-billing only (D-037(e)) and are never reused here.
+/// How a customer payment was collected. D-149: cash only — COD on
+/// delivery orders (CoreKit.Payments lifecycle), cash at the counter
+/// otherwise; NO online payment and no manual bank transfer for new
+/// recordings. BankTransferManual is retained ONLY so historical rows
+/// remain readable; new recordings with it are refused. Subscription's
+/// payment methods are subscription-billing only and never reused here.
 /// </summary>
 public enum OrderPaymentMethod { Cash = 0, BankTransferManual = 1 }
 
@@ -83,6 +85,8 @@ public enum OrderPaymentMethod { Cash = 0, BankTransferManual = 1 }
 /// <see cref="OrderPaymentMethod"/>, which records how money was actually
 /// collected.
 /// </summary>
+/// ManualTransfer is retained only so historical snapshots remain
+/// readable; D-149 refuses it at placement.
 public enum OrderPaymentIntent { CashAtCounter = 0, CashOnDelivery = 1, ManualTransfer = 2 }
 
 /// <summary>Who performed a status transition, recorded on every history row.</summary>
@@ -195,7 +199,7 @@ public sealed record OrderItemModifierDto(Guid ModifierId, string ModifierName, 
 /// <summary>One order line with its full snapshot: product/variant/modifier names
 /// and prices as returned by the Catalog validator at placement time.</summary>
 public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
-    string ProductName, string? ProductNameUrdu, string? VariantName,
+    string ProductName, string? VariantName,
     int Quantity, decimal UnitPrice, decimal LineTotal, string? Notes,
     IReadOnlyList<OrderItemModifierDto> Modifiers,
     // B-24 (D-128): the product's prep notes snapshotted at placement —
@@ -504,8 +508,7 @@ public sealed record PublicOrderReceiptModifierDto(string ModifierName, decimal 
 /// no MenuItemId, no VariantId. The staff receipt keeps using
 /// <see cref="OrderItemDto"/> unchanged; this projection exists so the
 /// anonymous endpoint can never serialize an internal Guid by accident.</summary>
-public sealed record PublicOrderReceiptItemDto(string ProductName, string? ProductNameUrdu,
-    string? VariantName, int Quantity, decimal UnitPrice, decimal LineTotal, string? Notes,
+public sealed record PublicOrderReceiptItemDto(string ProductName, string? VariantName, int Quantity, decimal UnitPrice, decimal LineTotal, string? Notes,
     IReadOnlyList<PublicOrderReceiptModifierDto> Modifiers);
 
 /// <summary>
@@ -577,7 +580,7 @@ public enum OrderNotificationKind { NewOrder = 0, OrderCancelled = 1 }
 /// Orders mirror of Subscription's TenantAlertDto (D-044). The facts are
 /// snapshots frozen at creation — a later order edit never rewrites the
 /// notification — and there is deliberately no message text: the client
-/// renders from Kind + facts, keeping Urdu/English rendering client-side
+/// renders from Kind + facts, keeping rendering client-side (English only, D-151)
 /// (PRD §17). IsRead / ReadAtUtc are CALLER-relative since D-124 (B-06):
 /// read state is per user (ORD_OrderNotificationReads), so two staff
 /// members see independent badges for the same notification.</summary>
@@ -1180,13 +1183,59 @@ public sealed record OrderDeliveryFactsDto(Guid OrderId, Guid TenantId, Guid Bra
     decimal? DeliveryLatitude, decimal? DeliveryLongitude,
     decimal Total, string Currency, decimal DeliveryCharge, DateTime CreatedAtUtc);
 
+/// <summary>Board facts with the truncation signal (audit D-04): the
+/// active set is capped oldest-first, TotalActive is the true active
+/// count, Truncated says live work exists beyond the cap.</summary>
+public sealed record OrderDeliveryBoardFactsDto(IReadOnlyList<OrderDeliveryFactsDto> Items,
+    int TotalActive, bool Truncated);
+
 public interface IOrderDeliveryFactsReader
 {
     Task<OrderDeliveryFactsDto?> GetOrderFactsAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
     /// <summary>Delivery-type orders for the board, newest first:
-    /// Cancelled/Rejected excluded; active (non-terminal) unbounded;
-    /// Completed bounded to the newest 200 (the Delivered tab).</summary>
-    Task<IReadOnlyList<OrderDeliveryFactsDto>> ListDeliveryOrderFactsAsync(Guid tenantId, Guid? branchId, CancellationToken ct = default);
+    /// Cancelled/Rejected excluded; active capped at the oldest 200 with
+    /// a truncation signal; Completed bounded to the newest 200.</summary>
+    Task<OrderDeliveryBoardFactsDto> ListDeliveryOrderFactsAsync(Guid tenantId, Guid? branchId, CancellationToken ct = default);
+}
+
+
+// ---------------------------------------------------------------------------
+// Trusted payment facts for the Payments module (Integration adapter, D-149)
+// ---------------------------------------------------------------------------
+
+/// <summary>Payment facts CoreKit.Payments composes its COD lifecycle
+/// from. Trusted server code only; explicit tenant; missing = null.</summary>
+public sealed record OrderPaymentFactsDto(Guid OrderId, Guid TenantId, Guid BranchId,
+    string OrderNumber, OrderType OrderType, OrderStatus OrderStatus,
+    PaymentStatus PaymentStatus, decimal Total, decimal AmountPaid,
+    decimal AmountRefunded, string Currency, OrderPaymentIntent? PaymentIntent);
+
+public sealed record OrderCodCollectionResult(bool IsSuccess, string? Code,
+    string? Message, int HttpStatus, decimal OutstandingAfter);
+
+/// <summary>Implemented by a reader separate from OrderService (the
+/// OrderDeliveryFactsReader DI-cycle discipline): OrderService composes
+/// COD state through IOrderCodLifecyclePort, whose adapter reads these
+/// facts. RecordCodCollectionAsync is the trusted system recording path
+/// Payments calls AFTER its own fresh payments.confirm guard: it appends
+/// the one ORD_OrderPayments cash row (idempotency-keyed) and moves
+/// PaymentStatus, exactly like RecordPaymentAsync's core.</summary>
+public interface IOrderPaymentFactsReader
+{
+    Task<OrderPaymentFactsDto?> GetPaymentFactsAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+    Task<OrderCodCollectionResult> RecordCodCollectionAsync(Guid tenantId, Guid orderId,
+        Guid actorUserId, decimal amount, string idempotencyKey, string? reference,
+        CancellationToken ct = default);
+}
+
+/// <summary>Orders' view of the Payments COD lifecycle (implemented in
+/// Integration over CoreKit.Payments.Contracts; Orders never references
+/// Payments contracts directly).</summary>
+public interface IOrderCodLifecyclePort
+{
+    Task EnsureCodAsync(Guid tenantId, Guid orderId, Guid branchId, decimal expectedAmount, string currency, CancellationToken ct = default);
+    Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+    Task<bool> IsCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,4 +1382,13 @@ public interface IOrderDataErasureService
 public interface IOrdersStaffMembershipChecker
 {
     Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default);
+}
+
+/// <summary>Audit F-04: permanent tenant deletion purge. Trusted system
+/// callers only (Integration TenantDeleted handler); idempotent. Audit
+/// logs are retained (forensic basis, no customer PII); everything else
+/// tenant-owned in this module is deleted, releasing slug/host names.</summary>
+public interface ITenantDataPurge
+{
+    Task PurgeTenantDataAsync(Guid tenantId, CancellationToken ct = default);
 }

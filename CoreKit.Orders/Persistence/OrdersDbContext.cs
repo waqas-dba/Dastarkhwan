@@ -52,7 +52,27 @@ public sealed class OrdersDbContext : DbContext
         {
             // Classification (a) tenant-direct (design §9): the fail-closed filter.
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("ORD_Orders"); e.HasKey(x => x.Id);
+            e.ToTable("ORD_Orders", t =>
+            {
+                // F-07 money/geo/enum backstops (CAST numeric: provider-safe).
+                t.HasCheckConstraint("CK_ORD_Orders_Money",
+                    "CAST(\"Subtotal\" AS NUMERIC) >= 0 AND CAST(\"Total\" AS NUMERIC) >= 0 "
+                    + "AND CAST(\"AmountPaid\" AS NUMERIC) >= 0 AND CAST(\"AmountRefunded\" AS NUMERIC) >= 0 "
+                    + "AND CAST(\"AmountRefunded\" AS NUMERIC) <= CAST(\"AmountPaid\" AS NUMERIC) "
+                    + "AND CAST(\"DeliveryCharge\" AS NUMERIC) >= 0 AND CAST(\"DiscountAmount\" AS NUMERIC) >= 0 "
+                    + "AND CAST(\"TaxAmount\" AS NUMERIC) >= 0 AND CAST(\"ServiceChargeAmount\" AS NUMERIC) >= 0");
+                t.HasCheckConstraint("CK_ORD_Orders_Geo",
+                    "(\"DeliveryLatitude\" IS NULL OR (CAST(\"DeliveryLatitude\" AS NUMERIC) >= -90 AND CAST(\"DeliveryLatitude\" AS NUMERIC) <= 90)) "
+                    + "AND (\"DeliveryLongitude\" IS NULL OR (CAST(\"DeliveryLongitude\" AS NUMERIC) >= -180 AND CAST(\"DeliveryLongitude\" AS NUMERIC) <= 180))");
+                t.HasCheckConstraint("CK_ORD_Orders_OrderType",
+                    "\"OrderType\" IN ('Takeaway','WalkIn','Delivery','DineIn')");
+                t.HasCheckConstraint("CK_ORD_Orders_OrderStatus",
+                    "\"OrderStatus\" IN ('PendingConfirmation','Confirmed','Preparing','Ready','Completed','Rejected','Cancelled')");
+                t.HasCheckConstraint("CK_ORD_Orders_PaymentStatus",
+                    "\"PaymentStatus\" IN ('Unpaid','Pending','Paid','Failed','Refunded')");
+            });
+            e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
             // D-115 (N-10): 128, not 40 — the number format is
             // DK-{branchCode}-{yyyyMMdd}-{seq:D4} and branch codes run to
             // 80 chars, so a legal number needs code + 17 = 97 characters;
@@ -138,9 +158,11 @@ public sealed class OrdersDbContext : DbContext
         {
             // No tenant filter: children are reached through the tenant-filtered
             // parent (the grandchild discipline; RLS template (c), design §9).
-            e.ToTable("ORD_OrderItems"); e.HasKey(x => x.Id);
+            e.ToTable("ORD_OrderItems", t =>
+                t.HasCheckConstraint("CK_ORD_OrderItems_QuantityPrice",
+                    "\"Quantity\" > 0 AND CAST(\"UnitPrice\" AS NUMERIC) >= 0 AND CAST(\"LineTotal\" AS NUMERIC) >= 0"));
+            e.HasKey(x => x.Id);
             e.Property(x => x.ProductName).HasMaxLength(160).IsRequired();
-            e.Property(x => x.ProductNameUrdu).HasMaxLength(160);
             e.Property(x => x.VariantName).HasMaxLength(120);
             e.Property(x => x.UnitPrice).HasPrecision(18, 2);
             e.Property(x => x.LineTotal).HasPrecision(18, 2);
@@ -176,7 +198,10 @@ public sealed class OrdersDbContext : DbContext
         b.Entity<OrderPayment>(e =>
         {
             // No tenant filter — child via parent (template (c)).
-            e.ToTable("ORD_OrderPayments"); e.HasKey(x => x.Id);
+            e.ToTable("ORD_OrderPayments", t =>
+                t.HasCheckConstraint("CK_ORD_OrderPayments_Amount",
+                    "CAST(\"Amount\" AS NUMERIC) > 0"));
+            e.HasKey(x => x.Id);
             e.Property(x => x.Method).HasConversion<string>().HasMaxLength(24);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Amount).HasPrecision(18, 2);

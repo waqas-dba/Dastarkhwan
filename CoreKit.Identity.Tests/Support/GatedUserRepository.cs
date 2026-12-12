@@ -63,14 +63,19 @@ internal sealed class GatedUserRepository : IUserRepository
         DateTime now,
         bool bumpSecurityVersion,
         bool revokeSessions,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool mustChangePassword = false)
     {
         if (_beforeCredentialUpdate is not null)
             await _beforeCredentialUpdate();
         return await _inner.TryChangePasswordAsync(
             userId, expectedCurrentHash, expectedSecurityVersion, newHash, now,
-            bumpSecurityVersion, revokeSessions, ct);
+            bumpSecurityVersion, revokeSessions, ct, mustChangePassword);
     }
+
+    public Task<int?> TryBeginPasswordResetAsync(
+        Guid userId, DateTime now, int cooldownSeconds, CancellationToken ct = default)
+        => _inner.TryBeginPasswordResetAsync(userId, now, cooldownSeconds, ct);
 
     public async Task<CredentialUpdateResult> TryDeactivateAsync(
         Guid userId, int expectedSecurityVersion, DateTime now, CancellationToken ct = default)

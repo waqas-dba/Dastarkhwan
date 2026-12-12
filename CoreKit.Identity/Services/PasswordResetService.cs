@@ -76,12 +76,17 @@ public sealed class PasswordResetService : IPasswordResetService
             return Common.IdentityResult.Success();
         }
 
-        var cooldownKey = $"identity:pwreset:cooldown:{user.Id:N}";
-        if (_options.RequestCooldownSeconds > 0 && _cache.TryGetValue(cooldownKey, out _))
+        // Audit A-15: DB-backed cooldown + generation bump in one atomic
+        // update — survives restart/scale-out, and every earlier reset
+        // link stops working the moment a newer one is requested.
+        var generation = await _users.TryBeginPasswordResetAsync(
+            user.Id, Now(), _options.RequestCooldownSeconds, ct);
+        if (generation is null)
         {
             _logger.LogInformation("Password reset for user {UserId} suppressed by cooldown.", user.Id);
             return Common.IdentityResult.Success();
         }
+        user.PasswordResetGeneration = generation.Value;
 
         var expiresAt = Now().AddMinutes(_options.TokenMinutes);
         // Allow-list: only the staff surface may be carried into the emailed
@@ -101,9 +106,6 @@ public sealed class PasswordResetService : IPasswordResetService
             _logger.LogWarning("Password reset email for user {UserId} could not be queued (queue full).", user.Id);
             return Common.IdentityResult.Success();
         }
-
-        if (_options.RequestCooldownSeconds > 0)
-            _cache.Set(cooldownKey, true, TimeSpan.FromSeconds(_options.RequestCooldownSeconds));
 
         return Common.IdentityResult.Success();
     }

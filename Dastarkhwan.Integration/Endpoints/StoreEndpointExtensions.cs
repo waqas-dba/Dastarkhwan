@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using QRCoder;
 
 namespace Dastarkhwan.Integration.Endpoints;
@@ -71,7 +72,7 @@ public static class StoreEndpointExtensions
             ToHttp(await service.CloseAsync(request ?? new ChangeStoreStatusRequest(), ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/audit", async (int? page, int? pageSize, IStoreService service, CancellationToken ct) =>
-            Results.Ok(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
+            ToHttp(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
         // Storefront theme config (completion program, A5a): draft/publish
         // over the store's one config row. The read is store.view; both
@@ -95,8 +96,15 @@ public static class StoreEndpointExtensions
         group.MapGet("/domains", async (IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ListDomainsAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
-        group.MapPost("/domains", async (CreateStoreDomainRequest request, IStoreService service, CancellationToken ct) =>
-            ToHttp(await service.CreateDomainAsync(request, ct)))
+        group.MapPost("/domains", async (CreateStoreDomainRequest request, IStoreService service,
+            IConfiguration configuration, CancellationToken ct) =>
+            // C-A03/D-150: deployment platform hosts (Platform:Hosts/Host)
+            // can never be claimed as a tenant custom domain; the service
+            // additionally refuses the static platform denylist.
+            IsConfiguredPlatformHost(configuration, request?.Host)
+                ? CanonicalProblem.Create("store", "store.domain_reserved",
+                    "That domain is reserved for the platform.", StatusCodes.Status409Conflict)
+                : ToHttp(await service.CreateDomainAsync(request!, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/domains/{domainId:guid}/verify", async (Guid domainId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.VerifyDomainAsync(domainId, ct)))
@@ -175,8 +183,7 @@ public static class StoreEndpointExtensions
             ToHttp(await service.UpdateBranchChannelsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch payment methods (D-125, B-07): the dedicated operation for
-        // the branch's accepted payment methods (cash at counter / COD /
-        // manual transfer), same write discipline as every branch write.
+        // the branch's accepted payment methods (cash at counter / COD only, D-149), same write discipline as every branch write.
         group.MapPut("/branches/{branchId:guid}/payment-methods", async (Guid branchId, UpdateBranchPaymentMethodsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchPaymentMethodsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
@@ -313,10 +320,17 @@ public static class StoreEndpointExtensions
     /// (development only; production launch data sets it explicitly).</summary>
     private static string ComposePayloadUrl(HttpContext http, PublicStorefrontOptions options, string rawToken)
     {
-        var baseUrl = string.IsNullOrWhiteSpace(options.BaseUrl)
-            ? $"{http.Request.Scheme}://{http.Request.Host.Value}"
-            : options.BaseUrl.TrimEnd('/');
-        return $"{baseUrl}/qr/{rawToken}";
+        // E-04: a printed QR payload must never mint on a spoofed Host.
+        // Configured base wins; the request-host fallback is Development
+        // only — production without PublicStorefront:BaseUrl fails loudly
+        // at issue time instead of printing attacker-host codes.
+        if (!string.IsNullOrWhiteSpace(options.BaseUrl))
+            return $"{options.BaseUrl.TrimEnd('/')}/qr/{rawToken}";
+        var env = http.RequestServices.GetService<Microsoft.Extensions.Hosting.IHostEnvironment>();
+        if (env is not null && !env.IsDevelopment())
+            throw new InvalidOperationException(
+                "PublicStorefront:BaseUrl must be configured in production before issuing QR codes.");
+        return $"{http.Request.Scheme}://{http.Request.Host.Value}/qr/{rawToken}";
     }
 
     /// <summary>Renders a payload to PNG bytes with QRCoder's
@@ -560,6 +574,27 @@ public static class StoreEndpointExtensions
 
     /// <summary>The one generic storefront failure: identical status, code,
     /// message and body shape for every non-visible state (STR-FR-027).</summary>
+    private static bool IsConfiguredPlatformHost(IConfiguration configuration, string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        var candidate = host.Trim().TrimEnd('.').ToLowerInvariant();
+        var colon = candidate.LastIndexOf(':');
+        if (colon > 0 && int.TryParse(candidate[(colon + 1)..], out _))
+            candidate = candidate[..colon];
+        var configured = new List<string>();
+        configured.AddRange(configuration.GetSection("Platform:Hosts").Get<string[]>() ?? Array.Empty<string>());
+        var single = configuration["Platform:Host"];
+        if (!string.IsNullOrWhiteSpace(single))
+            configured.AddRange(single.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries));
+        return configured.Any(h =>
+        {
+            var value = h.Trim().TrimEnd('.').ToLowerInvariant();
+            var c = value.LastIndexOf(':');
+            if (c > 0 && int.TryParse(value[(c + 1)..], out _)) value = value[..c];
+            return value == candidate;
+        });
+    }
+
     private static IResult StorefrontNotFound() => CanonicalProblem.Create(
         "store", "store.not_found", "The store was not found.", StatusCodes.Status404NotFound);
 
@@ -639,6 +674,32 @@ public static class StoreEndpointExtensions
             return slug is null
                 ? StorefrontNotFound()
                 : Results.Ok(new DomainResolveResponse(slug));
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        // D-150 custom-domain SERVING: the SPA on a tenant's own domain
+        // asks who it is serving without naming a host — the presented
+        // host is Request.Host AFTER forwarded-headers processing, which
+        // only honours X-Forwarded-Host from configured trusted proxies
+        // (A-16), so a client cannot spoof another tenant's domain.
+        // Unknown/unverified/unentitled/hidden all answer the one 404;
+        // platform hosts resolve to nothing here and /platform stays
+        // host-gated separately, untouched.
+        app.MapGet("/domains/current", async (HttpContext http, IStoreDomainResolver resolver, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var slug = await resolver.ResolveSlugByHostAsync(http.Request.Host.Host, ct);
+            return slug is null
+                ? StorefrontNotFound()
+                : Results.Ok(new DomainResolveResponse(slug));
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        // Storefront profile served by custom-domain host directly.
+        app.MapGet("/domains/current/storefront", async (HttpContext http,
+            IStoreDomainResolver resolver, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var slug = await resolver.ResolveSlugByHostAsync(http.Request.Host.Host, ct);
+            if (slug is null) return StorefrontNotFound();
+            var result = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
+            return result is null ? StorefrontNotFound() : Results.Ok(result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }

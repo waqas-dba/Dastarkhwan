@@ -100,13 +100,13 @@ public sealed class StoreBranch
     /// default (storefront landing, fallback selection), NOT operational
     /// availability: the main branch can be closed right now while another is open.</summary>
     public bool IsMain { get; set; }
-    /// <summary>Branch's own public contact phone — an OVERRIDE stored as its own
-    /// copy (owner's contact-number model, D-048): null means "no override", and
-    /// reads resolve to the store's number. Never unique; may repeat the store's
-    /// number and other branches' numbers verbatim.</summary>
+    /// <summary>Branch's own public contact phone — its own copy (owner's
+    /// contact-number model): null means the branch has none; reads NEVER
+    /// fall back to the store's number (C-A07). Never unique; may repeat the
+    /// store's number and other branches' numbers verbatim.</summary>
     public string? Phone { get; set; }
-    /// <summary>Branch's own public WhatsApp number; same override/copy rule as
-    /// <see cref="Phone"/>.</summary>
+    /// <summary>Branch's own public WhatsApp number; same own-copy rule as
+    /// <see cref="Phone"/> (no store fallback, C-A07).</summary>
     public string? WhatsAppNumber { get; set; }
     public string? Email { get; set; }
     /// <summary>ISO 3166 alpha-2 country of the branch address; 'PK' is the platform
@@ -160,7 +160,6 @@ public sealed class StoreBranch
     public bool CashOnDeliveryEnabled { get; set; } = true;
     /// <summary>Whether the branch accepts manual bank transfer (D-125,
     /// B-07). See <see cref="CashAtCounterEnabled"/>.</summary>
-    public bool ManualTransferEnabled { get; set; } = true;
     /// <summary>The branch's dine-in table-session lifetime in hours (D-126,
     /// B-14): how long an Open/BillRequested table session may live before
     /// Orders treats it as expired on next touch. Written only through the

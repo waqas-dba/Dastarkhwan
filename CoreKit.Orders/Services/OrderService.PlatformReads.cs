@@ -138,7 +138,7 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
             };
             csv.AppendLine(string.Join(",", cells.Select(EscapeCsvCell)));
         }
-        // UTF-8 BOM so Excel renders Urdu content correctly (the Catalog
+        // UTF-8 BOM so Excel renders non-ASCII content correctly (the Catalog
         // export's exact construction).
         var text = csv.ToString();
         var bytes = new byte[3 + Encoding.UTF8.GetByteCount(text)];

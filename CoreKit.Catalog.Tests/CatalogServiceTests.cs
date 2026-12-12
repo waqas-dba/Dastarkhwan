@@ -55,11 +55,11 @@ public sealed class CatalogServiceTests : IDisposable
     }
 
     private async Task<CatalogProductDto> CreateProductAsync(Guid tenantId, string name = "Chicken Burger",
-        decimal? basePrice = 450m, string? nameUrdu = null)
+        decimal? basePrice = 450m)
     {
         SetupTenant(tenantId);
         var result = await Service(AllowAll).CreateProductAsync(
-            new CreateCatalogProductRequest(name, nameUrdu, "A grilled chicken burger", null, null, basePrice));
+            new CreateCatalogProductRequest(name, "A grilled chicken burger", null, basePrice));
         Assert.True(result.IsSuccess);
         return result.Value!;
     }
@@ -67,15 +67,14 @@ public sealed class CatalogServiceTests : IDisposable
     // ------------------------------------------------------------------ products
 
     [Fact]
-    public async Task Create_product_stores_bilingual_fields_and_defaults()
+    public async Task Create_product_stores_fields_and_defaults()
     {
         var tenantId = Guid.NewGuid();
 
-        var product = await CreateProductAsync(tenantId, "Chicken Burger", 450m, "چکن برگر");
+        var product = await CreateProductAsync(tenantId, "Chicken Burger", 450m);
 
         Assert.Equal(tenantId, product.TenantId);
         Assert.Equal("Chicken Burger", product.Name);
-        Assert.Equal("چکن برگر", product.NameUrdu);
         Assert.Equal(450m, product.BasePrice);
         Assert.Equal("PKR", product.Currency);
         Assert.True(product.IsActive);
@@ -131,13 +130,11 @@ public sealed class CatalogServiceTests : IDisposable
         _tenant.Id = tenantId;
         var service = Service(AllowAll);
 
-        var updated = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
-            "Chicken Burger", null, "A grilled chicken burger", null, null, 475m, "PKR"));
+        var updated = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Chicken Burger", "A grilled chicken burger", null, 475m, "PKR"));
         Assert.True(updated.IsSuccess);
         Assert.Equal(475m, updated.Value!.BasePrice);
 
-        var renamed = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
-            "Chicken Burger Deluxe", null, "A grilled chicken burger", null, null, 475m, "PKR"));
+        var renamed = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Chicken Burger Deluxe", "A grilled chicken burger", null, 475m, "PKR"));
         Assert.True(renamed.IsSuccess);
 
         var operations = await _db.AuditLogs.IgnoreQueryFilters()
@@ -166,20 +163,20 @@ public sealed class CatalogServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task List_products_pages_and_searches_both_languages()
+    public async Task List_products_pages_and_searches_by_name()
     {
         var tenantId = Guid.NewGuid();
-        await CreateProductAsync(tenantId, "Chicken Burger", 450m, "چکن برگر");
+        await CreateProductAsync(tenantId, "Chicken Burger", 450m);
         await CreateProductAsync(tenantId, "Beef Burger", 550m);
         await CreateProductAsync(tenantId, "Mint Margarita", 250m);
         _tenant.Id = tenantId;
         var service = Service(AllowAll);
 
-        var page = await service.ListProductsAsync(1, 2, null);
+        var page = (await service.ListProductsAsync(1, 2, null)).Value!;
         Assert.Equal(3, page.TotalCount);
         Assert.Equal(2, page.Items.Count);
 
-        var search = await service.ListProductsAsync(1, 20, "برگر");
+        var search = (await service.ListProductsAsync(1, 20, "chicken")).Value!;
         Assert.Equal(1, search.TotalCount);
         Assert.Equal("Chicken Burger", search.Items[0].Name);
     }
@@ -213,7 +210,7 @@ public sealed class CatalogServiceTests : IDisposable
         var tenantId = Guid.NewGuid();
         SetupTenant(tenantId);
 
-        var page = await Service(AllowAll).ListMenusAsync(1, 20);
+        var page = (await Service(AllowAll).ListMenusAsync(1, 20)).Value!;
 
         Assert.Equal(1, page.TotalCount);
         Assert.True(page.Items[0].IsDefault);
@@ -228,7 +225,7 @@ public sealed class CatalogServiceTests : IDisposable
         SetupTenant(tenantId);
         var service = Service(AllowAll);
 
-        var created = await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast", "ناشتہ"));
+        var created = await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast"));
         Assert.True(created.IsSuccess);
         Assert.False(created.Value!.IsDefault);
 
@@ -242,7 +239,7 @@ public sealed class CatalogServiceTests : IDisposable
         Assert.Equal(409, again.Failure.HttpStatus);
 
         var edit = await service.UpdateMenuAsync(created.Value.Id,
-            new UpdateCatalogMenuRequest("Breakfast", null, null, 0));
+            new UpdateCatalogMenuRequest("Breakfast", null, 0));
         Assert.False(edit.IsSuccess);
         Assert.Equal("catalog.menu_archived", edit.Failure!.Code);
     }
@@ -276,7 +273,7 @@ public sealed class CatalogServiceTests : IDisposable
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
 
-        var section = await service.CreateSectionAsync(menu.Id, new CreateCatalogMenuSectionRequest("Burgers", "برگر"));
+        var section = await service.CreateSectionAsync(menu.Id, new CreateCatalogMenuSectionRequest("Burgers"));
         Assert.True(section.IsSuccess);
 
         var duplicate = await service.CreateSectionAsync(menu.Id, new CreateCatalogMenuSectionRequest("Burgers"));
@@ -391,8 +388,7 @@ public sealed class CatalogServiceTests : IDisposable
         var item = (await service.AddMenuItemAsync(menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, Price: 400m))).Value!;
 
-        var updated = await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(
-            null, 425m, null, null, 0, true, true, true, true, true));
+        var updated = await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(null, 425m, null, 0, true, true, true, true, true));
         Assert.True(updated.IsSuccess);
         Assert.Equal(425m, updated.Value!.Price);
 

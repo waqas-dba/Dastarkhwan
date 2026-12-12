@@ -128,8 +128,9 @@ public sealed class OrdersSummaryTests : IDisposable
         var delivered = await s.Delivery.TransitionAsync(ready.Id,
             new DeliveryTransitionRequest(DeliveryStatus.Delivered));
         Assert.True(delivered.IsSuccess, delivered.Failure?.Code);
-        await OrdersSeed.TransitionAsync(s,
-            (await s.Service.GetOrderAsync(ready.Id)).Value!, OrderStatus.Completed);
+        var deliveredOrder = (await s.Service.GetOrderAsync(ready.Id)).Value!;
+        deliveredOrder = await OrdersSeed.CollectCodAsync(s, deliveredOrder); // D-149
+        await OrdersSeed.TransitionAsync(s, deliveredOrder, OrderStatus.Completed);
 
         // C: a discounted order left Pending — its money must NOT enter
         // any breakout (it is not a sale).

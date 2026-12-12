@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using CoreKit.Access.Contracts;
 using System.Text;
 using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
@@ -54,6 +55,7 @@ public sealed partial class StoreService : IStoreService
     private readonly IValidator<SaveStorefrontConfigDraftRequest> _saveStorefrontDraftValidator;
     private readonly IValidator<CreateStoreDomainRequest> _createDomainValidator;
     private readonly IDomainTxtResolver? _txtResolver;
+    private readonly IRlsSystemScope? _rls;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
@@ -86,7 +88,7 @@ public sealed partial class StoreService : IStoreService
         IValidator<SaveStorefrontConfigDraftRequest>? saveStorefrontDraftValidator = null,
         IValidator<CreateStoreDomainRequest>? createDomainValidator = null,
         IDomainTxtResolver? txtResolver = null,
-        IDeliveryService? delivery = null)
+        IDeliveryService? delivery = null, IRlsSystemScope? rls = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
@@ -126,7 +128,7 @@ public sealed partial class StoreService : IStoreService
         // A5b: the DNS TXT port — optional so hand-built instances keep
         // working; an unwired resolver makes Verify answer the retryable
         // dns_unreachable failure, never a false "not verified".
-        _txtResolver = txtResolver;
+        _txtResolver = txtResolver; _rls = rls;
         // Optional logger (D-060, Theme G / QA-8): the SubscriptionService precedent —
         // null in direct test construction, supplied by DI in the host. Logging sits at
         // lifecycle/mutation decision points only and complements the audit rows; it
@@ -211,15 +213,6 @@ public sealed partial class StoreService : IStoreService
             if (allowed) return null;
         }
         return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
-    }
-
-    /// <summary>The same guard for the paged audit list, whose return type has no failure
-    /// channel: a denied caller sees an empty result — fail closed, nothing leaks.</summary>
-    private async Task<bool> GuardTenantListAsync(string permission, CancellationToken ct)
-    {
-        if (IsSystemCall) return true;
-        if (ActorId is null || _permissions is null) return false;
-        return await _permissions.HasPermissionAsync(permission, ct);
     }
 
     // Only a PostgreSQL unique violation (SQLSTATE 23505) proves the caller lost an insert
@@ -419,8 +412,13 @@ public sealed partial class StoreService : IStoreService
         // Shape validation (FluentValidation Stage 4) at the position the former
         // ValidateProfile call ran: UpdateStoreProfileRequestValidator delegates
         // to that same lifted helper, so the checks and messages are unchanged.
+        if (ClosedStoreFreeze<StoreDto>(row) is { } closed) return closed;
         if (await FirstValidationErrorAsync(_updateProfileValidator, request, ct) is { } error)
             return Fail<StoreDto>("store.validation", error);
+        if (row.Status == StoreStatus.Active
+            && CleanText(request.Phone) is null
+            && StoreWhatsAppNumber.Normalize(request.WhatsAppNumber) is null)
+            return Fail<StoreDto>("store.incomplete", "An open shop must keep a phone or WhatsApp number customers can reach. Suspend the shop first if you need to remove it.", 409);
         // Invariant (BL-2, D-066): Active ⇒ BusinessType set, at EVERY door. The
         // activation gate alone was not enough — clearing the type here while the
         // store was Suspended and then reactivating produced an Active store with
@@ -461,6 +459,7 @@ public sealed partial class StoreService : IStoreService
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
         // Shape validation (FluentValidation Stage 4): UpdateStoreBrandingRequestValidator
         // lifts the former inline IsAbsoluteHttpUrl checks verbatim.
+        if (ClosedStoreFreeze<StoreDto>(row) is { } closed) return closed;
         if (await FirstValidationErrorAsync(_updateBrandingValidator, request, ct) is { } brandingError)
             return Fail<StoreDto>("store.validation", brandingError);
 
@@ -480,6 +479,7 @@ public sealed partial class StoreService : IStoreService
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
         if (row is null) return Fail<StoreDto>("store.not_found", "This tenant has no store yet.", 404);
+        if (ClosedStoreFreeze<StoreDto>(row) is { } closed) return closed;
 
         // Shape validation (FluentValidation Stage 4): ChangeStoreSlugRequestValidator
         // lifts the former NormalizeSlug shape check; its failure keeps this
@@ -578,18 +578,22 @@ public sealed partial class StoreService : IStoreService
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
 
-    public async Task<StorePage<StoreAuditDto>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default)
+    // Audit C-A04: denied/suspended answers an honest 403, never empty-200.
+    public async Task<StoreResult<StorePage<StoreAuditDto>>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
-        if (!await GuardTenantListAsync(StorePermissionNames.View, ct) || CurrentTenantId is not { } tenantId
-            || !await IsTenantActiveAsync(tenantId, ct))
-            return new StorePage<StoreAuditDto>(Array.Empty<StoreAuditDto>(), normalizedPage, normalizedSize, 0);
+        if (await GuardTenantAsync<StorePage<StoreAuditDto>>(StorePermissionNames.View, fresh: false, ct) is { } denied)
+            return denied;
+        if (CurrentTenantId is not { } tenantId)
+            return Fail<StorePage<StoreAuditDto>>("tenant.required", "A resolved tenant is required.", 400);
+        if (await GuardTenantActiveAsync<StorePage<StoreAuditDto>>(tenantId, ct) is { } suspended)
+            return suspended;
         var query = _db.AuditLogs.AsNoTracking().OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id);
         var total = await query.CountAsync(ct);
         var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
-        return new StorePage<StoreAuditDto>(
+        return StoreResult<StorePage<StoreAuditDto>>.Success(new StorePage<StoreAuditDto>(
             rows.Select(x => new StoreAuditDto(x.Id, x.TenantId, x.Operation, x.EntityType, x.EntityId, x.ActorId, x.Reason, x.OccurredAtUtc)).ToArray(),
-            normalizedPage, normalizedSize, total);
+            normalizedPage, normalizedSize, total));
     }
 
     // ---------------------------------------------------------------------------
@@ -598,6 +602,11 @@ public sealed partial class StoreService : IStoreService
 
     private Task<Domain.Store?> CurrentStoreRowAsync(Guid tenantId, CancellationToken ct)
         => _db.Stores.FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+
+    private static StoreResult<T>? ClosedStoreFreeze<T>(Domain.Store row)
+        => row.Status == StoreStatus.Closed
+            ? Fail<T>("store.invalid_transition", "The store is Closed; it can no longer be changed.", 409)
+            : null;
 
     /// <summary>
     /// Slug availability in the GLOBAL public namespace: another tenant's live slug and
@@ -688,7 +697,7 @@ public sealed partial class StoreService : IStoreService
 
     private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal) { "PKR" };
 
-    private static readonly HashSet<string> SupportedLocales = new(StringComparer.OrdinalIgnoreCase) { "en-PK", "ur-PK" };
+    private static readonly HashSet<string> SupportedLocales = new(StringComparer.OrdinalIgnoreCase) { "en-PK" };
 
     /// <summary>Canonicalizes a requested locale to the supported set's casing;
     /// blank means the platform default. Callers validate first (ValidateProfile),

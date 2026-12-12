@@ -1,4 +1,4 @@
-﻿using CoreKit.Access.Validation;
+using CoreKit.Access.Validation;
 using FluentValidation;
 
 namespace CoreKit.Access.Services;
@@ -119,6 +119,10 @@ internal sealed class AccessRoleService : IAccessRoleService
             return AccessErrors.Escalation;
 
         var normalizedName = AccessValidation.NormalizeName(name!);
+        // Audit A-17: protected system role names are reserved even when
+        // provisioning has not created the system role yet.
+        if (IsReservedRoleName(scope, normalizedName))
+            return AccessErrors.Conflict("That role name is reserved for the system role.");
         AccessError? preCheckError = null;
         AccessRole? role = null;
         var outcome = await _unitOfWork.SaveWithAdvisoryLockAsync(
@@ -202,6 +206,11 @@ internal sealed class AccessRoleService : IAccessRoleService
 
         if (!AccessGuard.Holds(access, role.Permissions.Select(p => p.Permission)))
             return AccessErrors.Escalation;
+
+        if (newName is not null
+            && !IsProtectedRole(scope, role)
+            && IsReservedRoleName(scope, AccessValidation.NormalizeName(newName)))
+            return AccessErrors.Conflict("That role name is reserved for the system role.");
 
         if (newName is not null
             && IsProtectedRole(scope, role)
@@ -344,6 +353,12 @@ internal sealed class AccessRoleService : IAccessRoleService
     // DTO flag and these guards can never disagree. The role row carries its
     // own scope type; the caller's scope is the same scope the role was
     // loaded from.
+    private static bool IsReservedRoleName(AccessScope scope, string normalizedName)
+        => (scope.Type == AccessScope.TenantType
+                && normalizedName == AccessValidation.NormalizeName(AccessPlatformInvariants.TenantOwnerRoleName))
+            || (scope.Type == AccessScope.PlatformType
+                && normalizedName == AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName));
+
     private static bool IsProtectedRole(AccessScope scope, AccessRole role)
         => AccessMapper.IsProtected(role);
 

@@ -83,9 +83,24 @@ public sealed class PlatformExceptionMiddleware
     {
         return exception switch
         {
-            BadHttpRequestException =>
-                (StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed,
-                    "The request body is malformed or invalid.", LogLevel.Warning),
+            // E-06: preserve the framework status (413 payload too large,
+            // 414 URI too long, 431 headers too large, 400 malformed)
+            // instead of flattening everything to 400.
+            BadHttpRequestException bad =>
+                (bad.StatusCode, bad.StatusCode switch
+                    {
+                        StatusCodes.Status413PayloadTooLarge => "payload_too_large",
+                        StatusCodes.Status414UriTooLong => "uri_too_long",
+                        StatusCodes.Status431RequestHeaderFieldsTooLarge => "headers_too_large",
+                        _ => ErrorCodes.ValidationFailed
+                    },
+                    bad.StatusCode switch
+                    {
+                        StatusCodes.Status413PayloadTooLarge => "The request payload is too large.",
+                        StatusCodes.Status414UriTooLong => "The request URI is too long.",
+                        StatusCodes.Status431RequestHeaderFieldsTooLarge => "The request headers are too large.",
+                        _ => "The request body is malformed or invalid."
+                    }, LogLevel.Warning),
             JsonException =>
                 (StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed,
                     "The request body is malformed or invalid.", LogLevel.Warning),

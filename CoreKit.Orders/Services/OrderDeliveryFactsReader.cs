@@ -1,4 +1,4 @@
-using CoreKit.Orders.Contracts;
+﻿using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -28,13 +28,18 @@ public sealed class OrderDeliveryFactsReader : IOrderDeliveryFactsReader
         return order is null ? null : ToDto(order);
     }
 
-    /// <summary>Board facts (H2): two separately-bounded sets merged
-    /// newest-first. ACTIVE (non-terminal) delivery orders are unbounded
-    /// — live work must never fall off the board because delivered
-    /// volume filled a shared cap. COMPLETED orders (the Delivered tab;
-    /// completion requires a Delivered job) are bounded to the newest
-    /// 200. Cancelled/Rejected never board.</summary>
-    public async Task<IReadOnlyList<OrderDeliveryFactsDto>> ListDeliveryOrderFactsAsync(
+    /// <summary>Active-board cap (audit D-04).</summary>
+    public const int MaxActiveBoardOrders = 200;
+
+    /// <summary>Board facts: two separately-bounded sets merged
+    /// newest-first. ACTIVE (non-terminal) delivery orders are capped at
+    /// the OLDEST 200 — the longest-waiting live work boards first, so a
+    /// stuck backlog cannot grow the payload without limit — with the
+    /// true active total and a truncation flag so the board can say
+    /// "showing X of Y" instead of silently hiding live work. COMPLETED
+    /// orders (the Delivered tab) are bounded to the newest 200.
+    /// Cancelled/Rejected never board.</summary>
+    public async Task<OrderDeliveryBoardFactsDto> ListDeliveryOrderFactsAsync(
         Guid tenantId, Guid? branchId, CancellationToken ct = default)
     {
         var q = _db.Orders.IgnoreQueryFilters().AsNoTracking()
@@ -42,16 +47,18 @@ public sealed class OrderDeliveryFactsReader : IOrderDeliveryFactsReader
                         && x.OrderStatus != OrderStatus.Cancelled
                         && x.OrderStatus != OrderStatus.Rejected);
         if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
-        var active = await q
-            .Where(x => x.OrderStatus != OrderStatus.Completed)
-            .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
-            .ToListAsync(ct);
+        var activeQuery = q.Where(x => x.OrderStatus != OrderStatus.Completed);
+        var totalActive = await activeQuery.CountAsync(ct);
+        var active = await activeQuery
+            .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Take(MaxActiveBoardOrders).ToListAsync(ct);
         var completed = await q
             .Where(x => x.OrderStatus == OrderStatus.Completed)
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Take(200).ToListAsync(ct);
-        return active.Concat(completed)
+        var items = active.Concat(completed)
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Select(ToDto).ToArray();
+        return new OrderDeliveryBoardFactsDto(items, totalActive, totalActive > active.Count);
     }
 }

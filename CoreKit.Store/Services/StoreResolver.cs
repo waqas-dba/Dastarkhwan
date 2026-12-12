@@ -13,7 +13,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTableResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTableResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader, IStoreUsageReader
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -88,7 +88,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
             .Select(x => new { x.StoreId, x.Latitude, x.Longitude,
-                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled, x.TableSessionLifetimeHours })
+                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.TableSessionLifetimeHours })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
         var storeLeg = await _db.Stores.AsPlatformAdmin().AsNoTracking()
@@ -98,9 +98,29 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         if (storeLeg is null) return null;
         return new BranchOrderingSettingsDto(branchId,
             storeLeg.TaxRatePercent, branch.Latitude, branch.Longitude,
-            branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled, branch.ManualTransferEnabled,
+            branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled,
             branch.TableSessionLifetimeHours, storeLeg.DiscountApprovalThresholdPercent,
             storeLeg.ServiceChargeRatePercent);
+    }
+
+    public async Task<StoreUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default)
+    {
+        var branches = await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Status != StoreBranchStatus.Closed)
+            .Select(x => new { x.Id, x.Status, x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled })
+            .ToListAsync(ct);
+        var usesDelivery = false;
+        if (_delivery is not null && branches.Count > 0)
+        {
+            var settings = await _delivery.GetSettingsForBranchesSystemAsync(tenantId, branches.Select(x => x.Id).ToArray(), ct);
+            usesDelivery = settings.Values.Any(x => x.Enabled);
+        }
+        var usesDomain = await _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
+            .AnyAsync(x => x.TenantId == tenantId && x.Status == StoreDomainStatus.Active && x.IsPrimary, ct);
+        return new StoreUsageDto(
+            branches.Count(x => x.Status == StoreBranchStatus.Active),
+            branches.Any(x => x.DineInEnabled), branches.Any(x => x.TakeawayEnabled),
+            branches.Any(x => x.WhatsAppOrderingEnabled), usesDelivery, usesDomain);
     }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
@@ -550,7 +570,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Where(x => x.StoreId == store.Id && x.TenantId == store.TenantId)
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Select(x => new StoreReceiptBranchIdentity(x.Id, x.Code, x.Name,
-                x.WhatsAppNumber ?? store.WhatsAppNumber))
+                x.WhatsAppNumber))
             .ToListAsync(ct);
         return new StoreReceiptIdentity(store.Id, store.TenantId, store.Slug, store.Name,
             store.WhatsAppNumber, branches);
@@ -561,10 +581,10 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     // or suffix matching, so a lookalike host can never resolve to a
     // store it merely resembles. Only an ACTIVE domain resolves (a
     // Verified-but-not-primary domain is proven but not canonical, and
-    // answers the same null as an unknown host). The storefront's own
-    // visibility gate (STR-FR-027) still decides what a customer sees
-    // at the slug — resolution only names the store, exactly like the
-    // store/branch QR resolver. Nothing is cached (STR-NFR-004): a
+    // answers the same null as an unknown host). C-A11: store Active +
+    // IsPublic + tenant Active + store.custom_domain entitlement are all
+    // legs here, so a hidden/unentitled store's slug is never confirmed.
+    // Nothing is cached (STR-NFR-004): a
     // demoted or deleted domain must stop resolving immediately.
 
     public async Task<string?> ResolveSlugByHostAsync(string? host, CancellationToken ct = default)
@@ -572,12 +592,24 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         // Anonymous path: explicit RLS system scope, as ResolveTableContextAsync.
         using var _ = _rls?.EnterSystem();
         if (!StoreDomainHostRules.TryNormalize(host, out var normalized)) return null;
-        return await (
+        var row = await (
             from domain in _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
             join store in _db.Stores.AsPlatformAdmin().AsNoTracking()
-                on domain.StoreId equals store.Id
+                on new { domain.StoreId, domain.TenantId } equals new { StoreId = store.Id, store.TenantId }
             where domain.Host == normalized && domain.Status == StoreDomainStatus.Active
-            select store.Slug).FirstOrDefaultAsync(ct);
+                && domain.IsPrimary && store.Status == StoreStatus.Active && store.IsPublic
+            select new { store.Slug, store.TenantId }).FirstOrDefaultAsync(ct);
+        if (row is null) return null;
+        // C-A11/D-150: tenant-active + custom-domain entitlement legs; every
+        // failure answers the same null as unknown/unverified.
+        if (_tenantStatus is null || _entitlements is null) return null;
+        try
+        {
+            if (!await _tenantStatus.IsActiveAsync(row.TenantId, ct)) return null;
+            if (!await _entitlements.HasFeatureAsync(row.TenantId, StoreFeatureKeys.CustomDomain, ct)) return null;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        return row.Slug;
     }
 
     // Platform oversight (A5b): every registered domain, newest first,
@@ -701,9 +733,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 new StoreBranchAddressDto(branch.Country, branch.Province, branch.District, branch.City,
                     branch.Locality, branch.Street, branch.Building, branch.Landmark, branch.PostalCode),
                 branch.Latitude, branch.Longitude,
-                // Resolved public contacts (D-048): the branch's own copy wins,
-                // an unset override resolves to the store's published number.
-                branch.Phone ?? store.Phone, branch.WhatsAppNumber ?? store.WhatsAppNumber,
+                // Branch's OWN contacts only (C-A07): per-level copies, no fallback.
+                branch.Phone, branch.WhatsAppNumber,
                 new StorePublicAvailabilityDto(verdict.IsOpen, verdict.TodayIntervals,
                     verdict.NextOpeningUtc, verdict.NextClosingUtc),
                 channels,
@@ -714,8 +745,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 // D-146B: accepted payment methods from the SAME toggle
                 // columns Orders checks a stated intent against.
                 new StorePublicPaymentMethodsDto(
-                    branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled,
-                    branch.ManualTransferEnabled),
+                    branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled),
                 // B9: service-area shape for checkout validate-first; the
                 // ring only in polygon mode (a stale ring in radius mode
                 // would contradict the radius verdict placement applies).

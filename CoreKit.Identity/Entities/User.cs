@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
 
@@ -92,6 +92,19 @@ public sealed class User
 
     /// <summary>Platform TOTP lockout end time. When set and in the future, platform MFA verification is refused.</summary>
     public DateTime? PlatformTotpLockoutEnd { get; set; }
+
+    /// <summary>Audit A-12: true when an administrator set/reset this
+    /// password; the holder must change it at next sign-in (token
+    /// validation admits only the change-password/me paths until then).</summary>
+    public bool MustChangePassword { get; set; }
+
+    /// <summary>Audit A-15: bumped on every password-reset request; the
+    /// reset token MAC covers it, so only the newest link works.</summary>
+    public int PasswordResetGeneration { get; set; }
+
+    /// <summary>Audit A-15: last reset request time, for the DB-backed
+    /// (restart/multi-instance safe) resend cooldown.</summary>
+    public DateTime? LastPasswordResetRequestedAtUtc { get; set; }
 
     public ICollection<RefreshToken> RefreshTokens { get; set; } = new List<RefreshToken>();
 }

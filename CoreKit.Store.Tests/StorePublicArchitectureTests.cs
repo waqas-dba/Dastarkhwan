@@ -89,7 +89,7 @@ public sealed class StorePublicArchitectureTests
 
         Assert.Equal(new[]
         {
-            "CashAtCounter", "CashOnDelivery", "ManualTransfer"
+            "CashAtCounter", "CashOnDelivery" // D-149: no manual transfer
         }, PropertyNames(typeof(StorePublicPaymentMethodsDto)));
 
         Assert.Equal(new[]

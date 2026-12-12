@@ -87,8 +87,10 @@ public sealed class StoreDbContext : DbContext
             // The public slug namespace is global, not per-tenant.
             e.HasIndex(x => x.Slug).IsUnique();
             e.HasIndex(x => x.Status);
+            // F-06: alternate key so children can FK on (TenantId, StoreId)
+            // and a branch can never point at another tenant's store.
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.HasMany(x => x.SlugAliases).WithOne(x => x.Store).HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
-            e.HasMany(x => x.Branches).WithOne(x => x.Store).HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<StoreBranch>(e =>
         {
@@ -133,6 +135,13 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.Timezone).HasMaxLength(64).IsRequired();
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // F-06 composite FK: (TenantId, StoreId) -> store (TenantId, Id).
+            e.HasOne(x => x.Store).WithMany(x => x.Branches)
+                .HasForeignKey(x => new { x.TenantId, x.StoreId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
+            e.HasAlternateKey(x => new { x.StoreId, x.Id });
             // Branch public identity is unique per store, never global (D-049).
             e.HasIndex(x => new { x.StoreId, x.Code }).IsUnique();
             e.HasIndex(x => new { x.StoreId, x.Status });
@@ -211,6 +220,7 @@ public sealed class StoreDbContext : DbContext
             // section exists — active or not (STR-DB-004 states this unique
             // without the active-only qualifier it gives tables; rename frees it).
             e.HasIndex(x => new { x.BranchId, x.Name }).IsUnique();
+            e.HasAlternateKey(x => new { x.BranchId, x.Id });
             e.HasOne(x => x.Branch).WithMany(x => x.Sections).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<BranchTable>(e =>
@@ -235,9 +245,13 @@ public sealed class StoreDbContext : DbContext
             e.HasIndex(x => new { x.BranchId, x.IsActive });
             e.HasIndex(x => new { x.BranchId, x.SectionId });
             e.HasOne(x => x.Branch).WithMany(x => x.Tables).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
-            // Restrict: a section cannot be deleted under its tables. (Sections
-            // are never hard-deleted in the service at all; this is the backstop.)
-            e.HasOne(x => x.Section).WithMany(x => x.Tables).HasForeignKey(x => x.SectionId).OnDelete(DeleteBehavior.Restrict);
+            // F-06: a table's section must belong to the SAME branch —
+            // composite FK (BranchId, SectionId) -> section (BranchId, Id).
+            // Nullable SectionId keeps the FK optional (MATCH SIMPLE).
+            e.HasOne(x => x.Section).WithMany(x => x.Tables)
+                .HasForeignKey(x => new { x.BranchId, x.SectionId })
+                .HasPrincipalKey(x => new { x.BranchId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<BranchTableQr>(e =>
         {
@@ -320,7 +334,11 @@ public sealed class StoreDbContext : DbContext
             // Restrict on the branch mirrors the table→section posture
             // for optional parents.
             e.HasOne(x => x.Store).WithMany().HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
-            e.HasOne(x => x.Branch).WithMany().HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Restrict);
+            // F-06: branch-scope QR's branch must belong to its store.
+            e.HasOne(x => x.Branch).WithMany()
+                .HasForeignKey(x => new { x.StoreId, x.BranchId })
+                .HasPrincipalKey(x => new { x.StoreId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<StorefrontConfig>(e =>
         {
@@ -328,13 +346,22 @@ public sealed class StoreDbContext : DbContext
             // the branch rows (STR-SEC-004). Classification (a)
             // tenant-direct for the RLS gate package.
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("STO_StorefrontConfigs");
+            e.ToTable("STO_StorefrontConfigs", t =>
+            {
+                // F-20: bounded theme JSON (generous cap).
+                t.HasCheckConstraint("CK_STO_StorefrontConfigs_JsonLength",
+                    "(\"DraftJson\" IS NULL OR length(\"DraftJson\") <= 65536) AND (\"PublishedJson\" IS NULL OR length(\"PublishedJson\") <= 65536)");
+            });
             e.HasKey(x => x.Id);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // One config row per store, structurally.
             e.HasIndex(x => x.StoreId).IsUnique();
             e.HasIndex(x => x.TenantId);
-            e.HasOne(x => x.Store).WithMany().HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
+            // F-06 composite tenant FK.
+            e.HasOne(x => x.Store).WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.StoreId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<StoreDomain>(e =>
         {
@@ -362,7 +389,12 @@ public sealed class StoreDbContext : DbContext
             // At most one primary per store, structurally (bare-boolean
             // filter — the portable form the table-name index ships).
             e.HasIndex(x => x.StoreId).IsUnique().HasFilter("\"IsPrimary\"");
-            e.HasOne(x => x.Store).WithMany().HasForeignKey(x => x.StoreId).OnDelete(DeleteBehavior.Cascade);
+            // F-06 composite tenant FK: a domain can never name another
+            // tenant's store.
+            e.HasOne(x => x.Store).WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.StoreId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<StoreSlugAlias>(e =>
         {

@@ -78,8 +78,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var product = await CreateProductAsync(service, "Karahi", prepNotes: "Desi ghee only");
         Assert.Equal("Desi ghee only", product.PrepNotes);
 
-        var updated = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest(
-            "Karahi", null, null, null, null, 500m, "PKR", "Desi ghee only; extra green chillies"));
+        var updated = await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Karahi", null, null, 500m, "PKR", "Desi ghee only; extra green chillies"));
         Assert.True(updated.IsSuccess, updated.Failure?.Message);
         Assert.Equal("Desi ghee only; extra green chillies", updated.Value!.PrepNotes);
 
@@ -122,9 +121,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var service = Service();
         var groups = new[]
         {
-            new CatalogImportModifierGroupSpecDto("Extras", null, IsRequired: true,
-                MinSelections: 1, MaxSelections: 2, DisplayOrder: 0,
-                new[]
+            new CatalogImportModifierGroupSpecDto("Extras", IsRequired: true, MinSelections: 1, MaxSelections: 2, DisplayOrder: 0, new[]
                 {
                     new CatalogImportModifierSpecDto("Extra Cheese", PriceDelta: 80m),
                     new CatalogImportModifierSpecDto("Extra Sauce", PriceDelta: 0m, DisplayOrder: 1)
@@ -133,11 +130,9 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest("menu.xlsx",
             new[]
             {
-                new StageCatalogImportRowDto(null, "Mains", "Zinger", null, null, 550m, false, null,
-                    ImageUrl: "https://example.com/zinger.png", ModifierGroups: groups,
-                    PrepNotes: "Fry fresh, never hold"),
+                new StageCatalogImportRowDto(null, "Mains", "Zinger", null, 550m, false, null, ImageUrl: "https://example.com/zinger.png", ModifierGroups: groups, PrepNotes: "Fry fresh, never hold"),
                 // A row WITHOUT the new fields behaves exactly as before.
-                new StageCatalogImportRowDto(null, "Mains", "Plain Fries", null, null, 200m, false, null)
+                new StageCatalogImportRowDto(null, "Mains", "Plain Fries", null, 200m, false, null)
             }));
         Assert.True(staged.IsSuccess, staged.Failure?.Message);
         var rows = staged.Value!.Rows.OrderBy(x => x.ProductName).ToArray();
@@ -158,7 +153,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         Assert.True(confirmed.IsSuccess, confirmed.Failure?.Message);
         Assert.Equal(2, confirmed.Value!.Applied);
 
-        var products = await service.ListProductsAsync(1, 20, "Zinger");
+        var products = (await service.ListProductsAsync(1, 20, "Zinger")).Value!;
         var product = Assert.Single(products.Items);
         Assert.Equal("https://example.com/zinger.png", product.ImageUrl);
         Assert.Equal("Fry fresh, never hold", product.PrepNotes);
@@ -184,15 +179,12 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         // CRUD rule): min 0 on a required group is invalid at staging.
         var groups = new[]
         {
-            new CatalogImportModifierGroupSpecDto("Bad", null, IsRequired: true,
-                MinSelections: 0, MaxSelections: 1, DisplayOrder: 0,
-                new[] { new CatalogImportModifierSpecDto("Only") })
+            new CatalogImportModifierGroupSpecDto("Bad", IsRequired: true, MinSelections: 0, MaxSelections: 1, DisplayOrder: 0, new[] { new CatalogImportModifierSpecDto("Only") })
         };
         var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(null,
             new[]
             {
-                new StageCatalogImportRowDto(null, null, "Broken", null, null, 100m, false, null,
-                    ModifierGroups: groups)
+                new StageCatalogImportRowDto(null, null, "Broken", null, 100m, false, null, ModifierGroups: groups)
             }));
         Assert.True(staged.IsSuccess, staged.Failure?.Message);
         var row = Assert.Single(staged.Value!.Rows);
@@ -217,7 +209,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
             new CreateCatalogVariantRequest("Large", Price: 800m));
         Assert.True(variant.IsSuccess, variant.Failure?.Message);
         var group = await service.CreateModifierGroupAsync(source.Id,
-            new CreateCatalogModifierGroupRequest("Extras", null, false, 0, 2));
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 2));
         Assert.True(group.IsSuccess, group.Failure?.Message);
         var modifier = await service.CreateModifierAsync(source.Id, group.Value!.Id,
             new CreateCatalogModifierRequest("Extra Cheese", PriceDelta: 80m));
@@ -251,8 +243,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         Assert.Contains(menuDetail.Value!.Items, i => i.ProductId == detail.Product.Id && i.Price == 550m);
 
         // Independence: editing the copy leaves the source untouched.
-        var edited = await service.UpdateProductAsync(detail.Product.Id, new UpdateCatalogProductRequest(
-            "Burger Copy Renamed", null, null, null, null, 999m, "PKR", null));
+        var edited = await service.UpdateProductAsync(detail.Product.Id, new UpdateCatalogProductRequest("Burger Copy Renamed", null, null, 999m, "PKR", null));
         Assert.True(edited.IsSuccess, edited.Failure?.Message);
         var sourceAfter = await service.GetProductAsync(source.Id);
         Assert.Equal("Burger", sourceAfter.Value!.Name);
@@ -382,16 +373,16 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast Menu"));
         await service.CreateMenuAsync(new CreateCatalogMenuRequest("Dinner Menu"));
 
-        var all = await service.ListMenusAsync(1, 20);
+        var all = (await service.ListMenusAsync(1, 20)).Value!;
         Assert.Equal(3, all.TotalCount); // + the lazily created default menu
 
         // The products pattern is a plain contains (case-sensitive LIKE on
         // Postgres, instr on SQLite) — the search term matches case as typed.
-        var found = await service.ListMenusAsync(1, 20, "Break");
+        var found = (await service.ListMenusAsync(1, 20, "Break")).Value!;
         Assert.Equal(1, found.TotalCount);
         Assert.Equal("Breakfast Menu", Assert.Single(found.Items).Name);
 
-        var none = await service.ListMenusAsync(1, 20, "no-such-menu");
+        var none = (await service.ListMenusAsync(1, 20, "no-such-menu")).Value!;
         Assert.Equal(0, none.TotalCount);
     }
 }

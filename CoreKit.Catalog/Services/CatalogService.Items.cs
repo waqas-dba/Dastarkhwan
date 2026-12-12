@@ -48,8 +48,7 @@ public sealed partial class CatalogService
 
         var row = new CatalogMenuSection
         {
-            Id = Guid.NewGuid(), MenuId = menu!.Id, Name = name, NameUrdu = CleanText(request.NameUrdu),
-            // QA-02 append-order: the default DisplayOrder (0) means "put it
+            Id = Guid.NewGuid(), MenuId = menu!.Id, Name = name, // QA-02 append-order: the default DisplayOrder (0) means "put it
             // after what exists" once anything exists — imported/added
             // sections keep creation (sheet) order instead of all tying at 0.
             // An explicit non-zero order is honoured as supplied.
@@ -95,12 +94,11 @@ public sealed partial class CatalogService
         if (siblingNames.Any(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase)))
             return Fail<CatalogMenuSectionDto>("catalog.section_name_taken", "A section with that name already exists on this menu.", 409);
         // BE-15: identical replace — no revision bump, no audit.
-        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+        if (row.Name == name
             && row.DisplayOrder == request.DisplayOrder)
             return CatalogResult<CatalogMenuSectionDto>.Success(ToDto(row));
 
         row.Name = name;
-        row.NameUrdu = CleanText(request.NameUrdu);
         row.DisplayOrder = request.DisplayOrder;
         Touch(row);
         TouchMenu(menu!);
@@ -194,8 +192,7 @@ public sealed partial class CatalogService
         {
             Id = Guid.NewGuid(), MenuId = menu!.Id, SectionId = request.SectionId, ProductId = request.ProductId,
             DisplayOrder = displayOrder, Price = request.Price,
-            Description = CleanText(request.Description), DescriptionUrdu = CleanText(request.DescriptionUrdu),
-            IsAvailable = request.IsAvailable, DineIn = request.DineIn, Takeaway = request.Takeaway,
+            Description = CleanText(request.Description), IsAvailable = request.IsAvailable, DineIn = request.DineIn, Takeaway = request.Takeaway,
             WhatsAppOrdering = request.WhatsAppOrdering, Delivery = request.Delivery,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
@@ -248,7 +245,6 @@ public sealed partial class CatalogService
         // BE-15: identical replace — no revision bump, no audit.
         if (row.SectionId == request.SectionId && row.Price == request.Price
             && row.Description == CleanText(request.Description)
-            && row.DescriptionUrdu == CleanText(request.DescriptionUrdu)
             && row.DisplayOrder == request.DisplayOrder
             && row.IsAvailable == request.IsAvailable && row.DineIn == request.DineIn
             && row.Takeaway == request.Takeaway && row.WhatsAppOrdering == request.WhatsAppOrdering
@@ -264,7 +260,6 @@ public sealed partial class CatalogService
         row.SectionId = request.SectionId;
         row.Price = request.Price;
         row.Description = CleanText(request.Description);
-        row.DescriptionUrdu = CleanText(request.DescriptionUrdu);
         row.DisplayOrder = request.DisplayOrder;
         row.IsAvailable = request.IsAvailable;
         row.DineIn = request.DineIn;
@@ -318,21 +313,19 @@ public sealed partial class CatalogService
 
     // Internal since FluentValidation Stage 4: the section request validators
     // delegate to this lifted helper verbatim.
-    internal static string? ValidateSection(string? name, string? nameUrdu)
+    internal static string? ValidateSection(string? name)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 120) return "A section name of at most 120 characters is required.";
-        if (CleanText(nameUrdu) is { Length: > 160 }) return "The Urdu name must be at most 160 characters.";
         return null;
     }
 
     // Internal since FluentValidation Stage 4: the menu-item request
     // validators delegate to this lifted helper verbatim.
-    internal static string? ValidateItem(decimal? price, string? description, string? descriptionUrdu)
+    internal static string? ValidateItem(decimal? price, string? description)
     {
         if (ValidateMoney(price, "price") is { } moneyError) return moneyError;
         if (CleanText(description) is { Length: > 1000 }) return "The description must be at most 1000 characters.";
-        if (CleanText(descriptionUrdu) is { Length: > 1000 }) return "The Urdu description must be at most 1000 characters.";
         return null;
     }
 

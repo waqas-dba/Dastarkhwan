@@ -578,10 +578,10 @@ public sealed class StorePublicProfileTests : IDisposable
     // ------------------------------------------------------------- contacts
 
     [Fact]
-    public async Task Branch_contacts_resolve_own_copy_first_then_the_store_fallback()
+    public async Task Branch_contacts_are_own_copies_only_C_A07()
     {
         var (_, slug) = await SetupStoreAsync();
-        await AddBranchAsync("Main Branch"); // no overrides: inherits the store's
+        await AddBranchAsync("Main Branch"); // seed gives it its own phone (C-A07)
         var withOverride = await Service().CreateBranchAsync(
             new CreateBranchRequest("Override Branch", Phone: "03215556666", WhatsAppNumber: "03217778888"));
         Assert.True(withOverride.IsSuccess, withOverride.Failure?.Message);
@@ -591,8 +591,9 @@ public sealed class StorePublicProfileTests : IDisposable
 
         Assert.Equal(2, profile!.Branches.Count);
         var main = profile.Branches.Single(x => x.IsMain);
-        Assert.Equal("03001112222", main.Phone);
-        Assert.Equal("+923009998888", main.WhatsAppNumber);
+        // C-A07: branch-own copy only — the store's numbers never leak in.
+        Assert.Equal("+92 300 1234567", main.Phone);
+        Assert.Null(main.WhatsAppNumber);
         var over = profile.Branches.Single(x => !x.IsMain);
         Assert.Equal("03215556666", over.Phone);
         Assert.Equal("+923217778888", over.WhatsAppNumber);
@@ -802,18 +803,19 @@ public sealed class StorePublicProfileTests : IDisposable
         var branchA = await AddBranchAsync("Main Branch");
         await SetSaturdayHoursAsync(branchA.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.Takeaway, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branchA.Id,
-            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, true, false))).IsSuccess);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, false); // the downgrade
 
         // Store B: dine-in never configured (and now equally unentitled).
         var (_, slugB) = await SetupStoreAsync();
         var branchB = await AddBranchAsync("Main Branch");
         await SetSaturdayHoursAsync(branchB.Id);
-        // Opening required a configured channel (completeness gate); turn
-        // them all back off so B is again "never configured" in public shape.
+        // C-A05: an Active branch keeps >=1 channel, so B keeps takeaway
+        // (matching A's surviving channel) and never configures dine-in.
         Assert.True((await Service().UpdateBranchChannelsAsync(branchB.Id,
-            new UpdateBranchChannelsRequest(false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(false, true, false))).IsSuccess);
 
         var a = await Public().GetPublicProfileAsync(slugA, Instant);
         var b = await Public().GetPublicProfileAsync(slugB, Instant);

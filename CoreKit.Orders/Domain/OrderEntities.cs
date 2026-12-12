@@ -157,7 +157,6 @@ public sealed class OrderItem
     public Guid MenuItemId { get; set; }
     public Guid? VariantId { get; set; }
     public string ProductName { get; set; } = null!;
-    public string? ProductNameUrdu { get; set; }
     public string? VariantName { get; set; }
     public int Quantity { get; set; }
     public decimal UnitPrice { get; set; }

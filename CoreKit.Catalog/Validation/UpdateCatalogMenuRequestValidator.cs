@@ -16,7 +16,7 @@ public sealed class UpdateCatalogMenuRequestValidator : AbstractValidator<Update
     public UpdateCatalogMenuRequestValidator()
     {
         RuleFor(request => request)
-            .Must(request => CatalogService.ValidateMenu(request.Name, request.NameUrdu, request.Description) is null)
-            .WithMessage((request, _) => CatalogService.ValidateMenu(request.Name, request.NameUrdu, request.Description) ?? string.Empty);
+            .Must(request => CatalogService.ValidateMenu(request.Name, request.Description) is null)
+            .WithMessage((request, _) => CatalogService.ValidateMenu(request.Name, request.Description) ?? string.Empty);
     }
 }

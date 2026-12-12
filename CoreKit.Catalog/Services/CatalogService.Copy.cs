@@ -67,9 +67,7 @@ public sealed partial class CatalogService
         var copy = new CatalogProduct
         {
             Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
-            Name = CopyName(source.Name), NameUrdu = source.NameUrdu,
-            Description = source.Description, DescriptionUrdu = source.DescriptionUrdu,
-            ImageUrl = source.ImageUrl, PrepNotes = source.PrepNotes,
+            Name = CopyName(source.Name), Description = source.Description, ImageUrl = source.ImageUrl, PrepNotes = source.PrepNotes,
             BasePrice = source.BasePrice, Currency = source.Currency,
             // The copy starts INACTIVE (B-23 design default) even when the
             // source is live: activation is the merchant's explicit step.
@@ -80,8 +78,7 @@ public sealed partial class CatalogService
         foreach (var variant in variants)
             _db.ProductVariants.Add(new CatalogProductVariant
             {
-                Id = Guid.NewGuid(), ProductId = copy.Id, Name = variant.Name,
-                NameUrdu = variant.NameUrdu, Price = variant.Price,
+                Id = Guid.NewGuid(), ProductId = copy.Id, Name = variant.Name, Price = variant.Price,
                 DisplayOrder = variant.DisplayOrder, IsActive = variant.IsActive,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
             });
@@ -89,8 +86,7 @@ public sealed partial class CatalogService
         {
             var groupCopy = new CatalogModifierGroup
             {
-                Id = Guid.NewGuid(), ProductId = copy.Id, Name = group.Name,
-                NameUrdu = group.NameUrdu, IsRequired = group.IsRequired,
+                Id = Guid.NewGuid(), ProductId = copy.Id, Name = group.Name, IsRequired = group.IsRequired,
                 MinSelections = group.MinSelections, MaxSelections = group.MaxSelections,
                 DisplayOrder = group.DisplayOrder, IsActive = group.IsActive,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -99,8 +95,7 @@ public sealed partial class CatalogService
             foreach (var modifier in group.Modifiers.OrderBy(m => m.DisplayOrder).ThenBy(m => m.Id))
                 _db.Modifiers.Add(new CatalogModifier
                 {
-                    Id = Guid.NewGuid(), GroupId = groupCopy.Id, Name = modifier.Name,
-                    NameUrdu = modifier.NameUrdu, PriceDelta = modifier.PriceDelta,
+                    Id = Guid.NewGuid(), GroupId = groupCopy.Id, Name = modifier.Name, PriceDelta = modifier.PriceDelta,
                     DisplayOrder = modifier.DisplayOrder, IsActive = modifier.IsActive,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
@@ -111,9 +106,8 @@ public sealed partial class CatalogService
             var itemCopy = new CatalogMenuItem
             {
                 Id = Guid.NewGuid(), MenuId = placement.MenuId, SectionId = placement.SectionId,
-                ProductId = copy.Id, DisplayOrder = placement.DisplayOrder,
+                ProductId = copy.Id, DisplayOrder = placement.DisplayOrder, IsAvailable = placement.IsAvailable,
                 Price = placement.Price, Description = placement.Description,
-                DescriptionUrdu = placement.DescriptionUrdu, IsAvailable = placement.IsAvailable,
                 DineIn = placement.DineIn, Takeaway = placement.Takeaway,
                 WhatsAppOrdering = placement.WhatsAppOrdering, Delivery = placement.Delivery,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -168,8 +162,7 @@ public sealed partial class CatalogService
         var copy = new CatalogMenu
         {
             Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
-            Name = CopyName(source.Name), NameUrdu = source.NameUrdu,
-            Description = source.Description, DisplayOrder = source.DisplayOrder,
+            Name = CopyName(source.Name), Description = source.Description, DisplayOrder = source.DisplayOrder,
             // A copy is never the store's default and never published: it is
             // a fresh DRAFT with no snapshot pointer (B-23 design default),
             // even when the source menu is live.
@@ -183,8 +176,7 @@ public sealed partial class CatalogService
             var sectionCopy = new CatalogMenuSection
             {
                 Id = Guid.NewGuid(), MenuId = copy.Id, Name = section.Name,
-                NameUrdu = section.NameUrdu, DisplayOrder = section.DisplayOrder,
-                IsActive = section.IsActive, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                DisplayOrder = section.DisplayOrder, IsActive = section.IsActive, CreatedAtUtc = UtcNow, CreatedBy = ActorId
             };
             sectionMap[section.Id] = sectionCopy.Id;
             _db.MenuSections.Add(sectionCopy);
@@ -197,8 +189,7 @@ public sealed partial class CatalogService
                 SectionId = item.SectionId is { } sid && sectionMap.TryGetValue(sid, out var mapped)
                     ? mapped : null,
                 ProductId = item.ProductId, DisplayOrder = item.DisplayOrder,
-                Price = item.Price, Description = item.Description,
-                DescriptionUrdu = item.DescriptionUrdu, IsAvailable = item.IsAvailable,
+                Price = item.Price, Description = item.Description, IsAvailable = item.IsAvailable,
                 DineIn = item.DineIn, Takeaway = item.Takeaway,
                 WhatsAppOrdering = item.WhatsAppOrdering, Delivery = item.Delivery,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId

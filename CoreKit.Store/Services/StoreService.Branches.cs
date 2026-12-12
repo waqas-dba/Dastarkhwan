@@ -149,7 +149,7 @@ public sealed partial class StoreService
                     return Fail<StoreBranchDto>("store.branch_limit_reached",
                         $"The plan allows {limit.Limit} branch(es) and the store already has {count}; close a branch or upgrade the plan.", 409);
                 }
-                if (await _db.Branches.AnyAsync(x => x.StoreId == store.Id && x.Code == code, ct))
+                if (await _db.Branches.AnyAsync(x => x.StoreId == store.Id && x.Code.ToLower() == code.ToLower(), ct))
                     return Fail<StoreBranchDto>("store.branch_code_taken",
                         "That branch code is already in use within this store.", 409);
 
@@ -187,7 +187,7 @@ public sealed partial class StoreService
             // distinguishes the per-store code rule from the Main-index race
             // (D-036 catch discipline).
             _db.ChangeTracker.Clear();
-            if (await _db.Branches.AsPlatformAdmin().AnyAsync(x => x.StoreId == store!.Id && x.Code == code, ct))
+            if (await _db.Branches.AsPlatformAdmin().AnyAsync(x => x.StoreId == store!.Id && x.Code.ToLower() == code.ToLower(), ct))
                 return Fail<StoreBranchDto>("store.branch_code_taken",
                     "That branch code is already in use within this store.", 409);
             return ConcurrencyConflict<StoreBranchDto>();
@@ -209,7 +209,10 @@ public sealed partial class StoreService
         // over the branch name and its code.
         var term = CleanText(search);
         if (term is not null)
-            query = query.Where(x => x.Name.Contains(term) || x.Code.Contains(term));
+        {
+            var lowered = term.ToLowerInvariant();
+            query = query.Where(x => x.Name.ToLower().Contains(lowered) || x.Code.ToLower().Contains(lowered));
+        }
         query = query.OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id);
         var total = await query.CountAsync(ct);
         var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
@@ -268,17 +271,20 @@ public sealed partial class StoreService
         // the same helpers below.
         if (await FirstValidationErrorAsync(_updateBranchValidator, request, ct) is { } validation)
             return Fail<StoreBranchDto>("store.validation", validation);
+        if (row.Status == StoreBranchStatus.Closed)
+            return Fail<StoreBranchDto>("store.invalid_transition", "A Closed branch can no longer be changed.", 409);
+        if (row.Status == StoreBranchStatus.Active
+            && CleanText(request.Phone) is null
+            && StoreWhatsAppNumber.Normalize(request.WhatsAppNumber) is null)
+            return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep a phone or WhatsApp number customers can reach. Suspend the branch first if you need to remove it.", 409);
         var name = CleanText(request.Name)!;
         var timezone = NormalizeBranchTimezone(request.Timezone)!;
 
-        // Full replace of the scalar fields (the request record documents it): a
-        // null contact clears the branch's own copy and restores store inheritance.
+        // Full replace: a null contact clears the branch's own copy (no inheritance).
         // Code is not in the request — it is immutable in ST-03 (D-049).
         row.Name = name;
         row.Phone = CleanText(request.Phone);
-        // WhatsApp stored canonical (+92…), never as typed (audit
-        // S7); blank → null, clearing the override back to the
-        // store's number.
+        // WhatsApp stored canonical (+92…); blank clears branch copy.
         row.WhatsAppNumber = StoreWhatsAppNumber.Normalize(request.WhatsAppNumber);
         row.Email = CleanText(request.Email);
         row.Timezone = timezone;
@@ -307,6 +313,10 @@ public sealed partial class StoreService
         // it answers before store resolution, exactly as before.)
         if (await FirstValidationErrorAsync(_updateBranchAddressValidator, request, ct) is { } addressError)
             return Fail<StoreBranchDto>("store.validation", addressError);
+        if (row.Status == StoreBranchStatus.Closed)
+            return Fail<StoreBranchDto>("store.invalid_transition", "A Closed branch can no longer be changed.", 409);
+        if (row.Status == StoreBranchStatus.Active && IsEmptyAddress(request?.Address ?? EmptyAddress))
+            return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep its address. Suspend the branch first if you need to remove it.", 409);
 
         ApplyAddress(row, request?.Address ?? EmptyAddress);
         Touch(row);
@@ -328,6 +338,10 @@ public sealed partial class StoreService
         // delegates to the lifted ValidateLocation helper verbatim.
         if (await FirstValidationErrorAsync(_updateBranchLocationValidator, request, ct) is { } locationError)
             return Fail<StoreBranchDto>("store.validation", locationError);
+        if (row.Status == StoreBranchStatus.Closed)
+            return Fail<StoreBranchDto>("store.invalid_transition", "A Closed branch can no longer be changed.", 409);
+        if (row.Status == StoreBranchStatus.Active && (request.Latitude is null || request.Longitude is null))
+            return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep its place on the map (the pin). Suspend the branch first if you need to remove it.", 409);
 
         row.Latitude = request.Latitude;
         row.Longitude = request.Longitude;
@@ -541,16 +555,14 @@ public sealed partial class StoreService
     private static StoreBranchDto ToBranchDto(StoreBranch row, Domain.Store store) => new(
         row.Id, row.StoreId, row.TenantId, row.Name, row.Code, row.IsMain,
         row.Phone, row.WhatsAppNumber, row.Email,
-        // Read-time fallback (D-048 contact model): the branch's own copy wins;
-        // an unset override resolves to the store's number. The store's values are
-        // never written into the branch row.
-        row.Phone ?? store.Phone, row.WhatsAppNumber ?? store.WhatsAppNumber,
+        // Per-level copies (C-A07): resolved echoes branch-own only.
+        row.Phone, row.WhatsAppNumber,
         new StoreBranchAddressDto(row.Country, row.Province, row.District, row.City,
             row.Locality, row.Street, row.Building, row.Landmark, row.PostalCode),
         row.Latitude, row.Longitude, row.Timezone,
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
-        row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.ManualTransferEnabled, row.TableSessionLifetimeHours);
+        row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.TableSessionLifetimeHours);
 
     // Internal since FluentValidation Stage 4: the branch validators delegate to it verbatim.
     internal static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)
@@ -559,8 +571,7 @@ public sealed partial class StoreService
         // WhatsApp is stricter than the display phone (public-ordering
         // program, audit S7): it is the wa.me handoff recipient, so a
         // supplied number must be a Pakistani mobile the save path can
-        // normalize to +92… (StoreWhatsAppNumber). Blank stays valid —
-        // the branch then inherits the store's number (D-048).
+        // normalize to +92… (StoreWhatsAppNumber). Blank stays valid.
         if (!string.IsNullOrWhiteSpace(whatsApp)
             && StoreWhatsAppNumber.Normalize(whatsApp) is null)
             return "The branch WhatsApp number must be a valid Pakistani mobile number (for example 0300 1234567).";

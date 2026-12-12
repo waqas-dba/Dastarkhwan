@@ -90,4 +90,34 @@ public sealed class MediaFileValidatorTests
         Assert.False(result.IsValid);
         Assert.Equal("media.invalid_purpose", result.ErrorCode);
     }
+
+    // Audit T-01/C-A01: every purpose maps to the write permission that
+    // owns the surface it feeds; unknown purposes map to null (refused).
+    [Theory]
+    [InlineData("store-logo", "store.manage")]
+    [InlineData("store-cover", "store.manage")]
+    [InlineData("menu-item", "catalog.manage")]
+    [InlineData("payment-proof", "subscription.payments.submit")]
+    public void Purpose_maps_to_its_write_permission(string purpose, string permission)
+        => Assert.Equal(permission, MediaFileValidator.RequiredPermissionForPurpose(purpose));
+
+    [Theory]
+    [InlineData("avatar")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void Unknown_purpose_has_no_permission(string? purpose)
+        => Assert.Null(MediaFileValidator.RequiredPermissionForPurpose(purpose));
+
+    // Review R3 (H-1): private by default — only logo/cover/menu purposes
+    // are public; payment-proof and unknown/legacy (null) are private.
+    [Theory]
+    [InlineData("store-logo", true)]
+    [InlineData("store-cover", true)]
+    [InlineData("menu-item", true)]
+    [InlineData("payment-proof", false)]
+    [InlineData("avatar", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void Only_public_purposes_serve_anonymously(string? purpose, bool expected)
+        => Assert.Equal(expected, MediaFileValidator.IsPublicPurpose(purpose));
 }

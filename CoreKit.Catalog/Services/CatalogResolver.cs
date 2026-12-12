@@ -184,7 +184,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             ? agnostic
             : ProjectSections(content, branchId, channel);
         var sections = new List<CatalogPublicMenuSectionDto>();
-        foreach (var (name, nameUrdu, items) in projected)
+        foreach (var (name, items) in projected)
         {
             var dtos = new List<CatalogPublicMenuItemDto>();
             foreach (var item in items)
@@ -210,18 +210,18 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 // one, so the lookup cannot miss.
                 var itemCode = codeByItem[item];
                 dtos.Add(new CatalogPublicMenuItemDto(
-                    item.Name, item.NameUrdu, item.Description, item.DescriptionUrdu, item.ImageUrl,
+                    item.Name, item.Description, item.ImageUrl,
                     price, displayPrice, item.Currency,
                     item.Variants.Select((v, variantIdx) => new CatalogPublicVariantDto(
-                        v.Name, v.NameUrdu, v.Price, VariantOrderCode(itemCode, variantIdx))).ToArray(),
+                        v.Name, v.Price, VariantOrderCode(itemCode, variantIdx))).ToArray(),
                     item.ModifierGroups.Select((g, groupIdx) => new CatalogPublicModifierGroupDto(
-                        g.Name, g.NameUrdu, g.IsRequired, g.MinSelections, g.MaxSelections,
+                        g.Name, g.IsRequired, g.MinSelections, g.MaxSelections,
                         g.Modifiers.Select((m, modifierIdx) => new CatalogPublicModifierDto(
-                            m.Name, m.NameUrdu, m.PriceDelta,
+                            m.Name, m.PriceDelta,
                             ModifierOrderCode(itemCode, groupIdx, modifierIdx))).ToArray())).ToArray(),
                     itemCode));
             }
-            sections.Add(new CatalogPublicMenuSectionDto(name, nameUrdu, dtos));
+            sections.Add(new CatalogPublicMenuSectionDto(name, dtos));
         }
         return new CatalogPublicMenuDto(storeName, branchCode, branchName,
             menu.PublishedAtUtc ?? DateTime.MinValue, menu.PublishedVersion, sections);
@@ -242,18 +242,18 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// here — the store-wide public menu is channel-agnostic display; channel
     /// composition happens in order validation, where a channel exists.
     /// </summary>
-    private static List<(string? Name, string? NameUrdu, List<CatalogPublishedItem> Items)> ProjectSections(
+    private static List<(string? Name, List<CatalogPublishedItem> Items)> ProjectSections(
         CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null)
     {
-        var sections = new List<(string?, string?, List<CatalogPublishedItem>)>();
+        var sections = new List<(string? Name, List<CatalogPublishedItem> Items)>();
         var unsectioned = ProjectOrderableItems(content.UnsectionedItems, branchId, channel);
         if (unsectioned.Count > 0)
-            sections.Add((null, null, unsectioned));
+            sections.Add((null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
         {
             var items = ProjectOrderableItems(section.Items, branchId, channel);
             if (items.Count > 0)
-                sections.Add((section.Name, section.NameUrdu, items));
+                sections.Add((section.Name, items));
         }
         return sections;
     }
@@ -513,10 +513,9 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 .ToArray();
             var items = rawItems
                 .Select(item => new CatalogPublishedMenuItemReadDto(
-                    item.MenuItemId, item.Name, item.NameUrdu,
-                    item.Variants.Select(v => new CatalogPublishedVariantReadDto(v.VariantId, v.Name, v.NameUrdu)).ToArray(),
+                    item.MenuItemId, item.Name, item.Variants.Select(v => new CatalogPublishedVariantReadDto(v.VariantId, v.Name)).ToArray(),
                     item.ModifierGroups.SelectMany(g => g.Modifiers)
-                        .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.NameUrdu, m.PriceDelta)).ToArray(),
+                        .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.PriceDelta)).ToArray(),
                     // B-24: the frozen prep notes ride the trusted read so
                     // Orders snapshots them onto the line at placement.
                     item.PrepNotes))

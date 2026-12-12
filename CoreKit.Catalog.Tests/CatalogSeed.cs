@@ -51,17 +51,17 @@ internal static class CatalogSeed
         var service = Service(db, tenant, time, actor, stores, tenantStatus);
 
         var burger = (await service.CreateProductAsync(
-            new CreateCatalogProductRequest("Chicken Burger", "چکن برگر", BasePrice: 450m))).Value!;
+            new CreateCatalogProductRequest("Chicken Burger", BasePrice: 450m))).Value!;
         var large = (await service.CreateVariantAsync(burger.Id,
             new CreateCatalogVariantRequest("Large", Price: 650m))).Value!;
         var extras = (await service.CreateModifierGroupAsync(burger.Id,
-            new CreateCatalogModifierGroupRequest("Extras", null, false, 0, 2))).Value!;
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 2))).Value!;
         var cheese = (await service.CreateModifierAsync(burger.Id, extras.Id,
             new CreateCatalogModifierRequest("Extra Cheese", PriceDelta: 80m))).Value!;
         var friesMod = (await service.CreateModifierAsync(burger.Id, extras.Id,
             new CreateCatalogModifierRequest("Fries", PriceDelta: 50m))).Value!;
         var drink = (await service.CreateModifierGroupAsync(burger.Id,
-            new CreateCatalogModifierGroupRequest("Choose a drink", null, true, 1, 1))).Value!;
+            new CreateCatalogModifierGroupRequest("Choose a drink", true, 1, 1))).Value!;
         var cola = (await service.CreateModifierAsync(burger.Id, drink.Id,
             new CreateCatalogModifierRequest("Cola", PriceDelta: 60m))).Value!;
         var fries = (await service.CreateProductAsync(
@@ -69,7 +69,7 @@ internal static class CatalogSeed
 
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         var section = (await service.CreateSectionAsync(menu.Id,
-            new CreateCatalogMenuSectionRequest("Burgers", "برگر"))).Value!;
+            new CreateCatalogMenuSectionRequest("Burgers"))).Value!;
         var burgerItem = (await service.AddMenuItemAsync(menu.Id,
             new CreateCatalogMenuItemRequest(burger.Id, section.Id))).Value!;
         var friesItem = (await service.AddMenuItemAsync(menu.Id,
@@ -81,28 +81,20 @@ internal static class CatalogSeed
                 SourceDraftVersion: 1,
                 Sections: new[]
                 {
-                    new CatalogPublishedSection(section.Id, "Burgers", "برگر", 0, new[]
+                    new CatalogPublishedSection(section.Id, "Burgers", 0, new[]
                     {
-                        new CatalogPublishedItem(
-                            burgerItem.Id, burger.Id, "Chicken Burger", "چکن برگر",
-                            null, null, null,
-                            ItemPrice: null, ProductBasePrice: 450m, Currency: "PKR",
-                            IsAvailable: true, DineIn: true, Takeaway: true,
-                            WhatsAppOrdering: true, Delivery: true,
-                            Variants: new[] { new CatalogPublishedVariant(large.Id, "Large", null, 650m) },
-                            ModifierGroups: new[]
+                        new CatalogPublishedItem(burgerItem.Id, burger.Id, "Chicken Burger", null, null, ItemPrice: null, ProductBasePrice: 450m, Currency: "PKR", IsAvailable: true, DineIn: true, Takeaway: true, WhatsAppOrdering: true, Delivery: true, Variants: new[] { new CatalogPublishedVariant(large.Id, "Large", 650m) }, ModifierGroups: new[]
                             {
-                                new CatalogPublishedModifierGroup(extras.Id, "Extras", null, false, 0, 2, new[]
+                                new CatalogPublishedModifierGroup(extras.Id, "Extras", false, 0, 2, new[]
                                 {
-                                    new CatalogPublishedModifier(cheese.Id, "Extra Cheese", null, 80m),
-                                    new CatalogPublishedModifier(friesMod.Id, "Fries", null, 50m)
+                                    new CatalogPublishedModifier(cheese.Id, "Extra Cheese", 80m),
+                                    new CatalogPublishedModifier(friesMod.Id, "Fries", 50m)
                                 }),
-                                new CatalogPublishedModifierGroup(drink.Id, "Choose a drink", null, true, 1, 1, new[]
+                                new CatalogPublishedModifierGroup(drink.Id, "Choose a drink", true, 1, 1, new[]
                                 {
-                                    new CatalogPublishedModifier(cola.Id, "Cola", null, 60m)
+                                    new CatalogPublishedModifier(cola.Id, "Cola", 60m)
                                 })
-                            },
-                            BranchOverrides: new[]
+                            }, BranchOverrides: new[]
                             {
                                 new CatalogPublishedBranchOverride(branchB, 500m, true)
                             })
@@ -110,15 +102,7 @@ internal static class CatalogSeed
                 },
                 UnsectionedItems: new[]
                 {
-                    new CatalogPublishedItem(
-                        friesItem.Id, fries.Id, "Fries", null,
-                        null, null, null,
-                        ItemPrice: 200m, ProductBasePrice: null, Currency: "PKR",
-                        IsAvailable: true, DineIn: true, Takeaway: true,
-                        WhatsAppOrdering: true, Delivery: false,
-                        Variants: Array.Empty<CatalogPublishedVariant>(),
-                        ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
-                        BranchOverrides: new[]
+                    new CatalogPublishedItem(friesItem.Id, fries.Id, "Fries", null, null, ItemPrice: 200m, ProductBasePrice: null, Currency: "PKR", IsAvailable: true, DineIn: true, Takeaway: true, WhatsAppOrdering: true, Delivery: false, Variants: Array.Empty<CatalogPublishedVariant>(), ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(), BranchOverrides: new[]
                         {
                             new CatalogPublishedBranchOverride(branchB, 500m, true),
                             new CatalogPublishedBranchOverride(branchC, null, false)

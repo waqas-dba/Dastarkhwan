@@ -118,9 +118,8 @@ public sealed class OrdersReceiptTests : IDisposable
         Assert.Equal(1140m, unpaid.Value!.OutstandingAmount);
         Assert.Equal(PaymentStatus.Unpaid, unpaid.Value.PaymentStatus);
 
-        var paid = await s.Service.RecordPaymentAsync(placed.Id,
-            new RecordOrderPaymentRequest(1140m, OrderPaymentMethod.Cash, "rcpt-pay-1"));
-        Assert.True(paid.IsSuccess, paid.Failure?.Code);
+        // D-149: delivery cash is collected through the COD path.
+        await OrdersSeed.CollectCodAsync(s, placed);
 
         var settled = await s.Service.GetReceiptAsync(placed.Id);
         Assert.True(settled.IsSuccess, settled.Failure?.Code);

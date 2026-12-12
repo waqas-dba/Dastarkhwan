@@ -1,12 +1,11 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
-using CoreKit.Identity.Interfaces;
-using CoreKit.Identity.Normalization;
 using CoreKit.Identity.Persistence;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Orders.Persistence;
+using CoreKit.Payments.Persistence;
 using CoreKit.Identity.Seeding;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
@@ -44,6 +43,9 @@ public static class StartupComposition
             await scope.ServiceProvider.GetRequiredService<StoreDbContext>().Database.MigrateAsync();
             await scope.ServiceProvider.GetRequiredService<CatalogDbContext>().Database.MigrateAsync();
             await scope.ServiceProvider.GetRequiredService<OrdersDbContext>().Database.MigrateAsync();
+            // Payments LAST: its initial migration backfills COD rows from
+            // existing delivery orders (D-149).
+            await scope.ServiceProvider.GetRequiredService<PaymentsDbContext>().Database.MigrateAsync();
         }
         else
         {
@@ -58,7 +60,8 @@ public static class StartupComposition
                 sp.GetRequiredService<DeliveryDbContext>(),
                 sp.GetRequiredService<StoreDbContext>(),
                 sp.GetRequiredService<CatalogDbContext>(),
-                sp.GetRequiredService<OrdersDbContext>()
+                sp.GetRequiredService<OrdersDbContext>(),
+                sp.GetRequiredService<PaymentsDbContext>()
             })
             {
                 if (!await context.Database.CanConnectAsync())
@@ -118,6 +121,45 @@ public static class StartupComposition
                         throw new InvalidOperationException(
                             "Access:Rls:Enabled is true, but the PostgreSQL runtime role has superuser or BYPASSRLS privileges, which bypasses row-level security. Connect as the restricted runtime role (e.g. dastarkhwan_app).");
                     }
+                    await reader.CloseAsync();
+                    // F-09: enabled-but-unpolicied is the dangerous middle
+                    // state — verify tenant policies exist and FORCE is on
+                    // for the core tenant tables, and that the runtime role
+                    // does not own them (owners bypass unless FORCE, and
+                    // ownership also allows disabling RLS). Fail startup
+                    // listing exactly what is short; never auto-activate.
+                    await using var probe = conn.CreateCommand();
+                    probe.CommandText = """
+                        SELECT c.relname,
+                               c.relforcerowsecurity,
+                               EXISTS (SELECT 1 FROM pg_policies p
+                                       WHERE p.schemaname = n.nspname AND p.tablename = c.relname) AS has_policy,
+                               pg_get_userbyid(c.relowner) = current_user AS owned_by_runtime
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE c.relkind = 'r' AND c.relrowsecurity
+                        ORDER BY n.nspname, c.relname
+                        """;
+                    var shortfalls = new List<string>();
+                    var policied = 0;
+                    await using (var probeReader = await probe.ExecuteReaderAsync())
+                    {
+                        while (await probeReader.ReadAsync())
+                        {
+                            policied++;
+                            var table = probeReader.GetString(0);
+                            if (!probeReader.GetBoolean(1)) shortfalls.Add($"{table}: FORCE ROW LEVEL SECURITY is off");
+                            if (!probeReader.GetBoolean(2)) shortfalls.Add($"{table}: RLS enabled but no policy exists");
+                            if (probeReader.GetBoolean(3)) shortfalls.Add($"{table}: owned by the runtime role");
+                        }
+                    }
+                    if (policied == 0)
+                        shortfalls.Add("no table has ROW LEVEL SECURITY enabled (policy migrations not applied?)");
+                    if (shortfalls.Count > 0)
+                        throw new InvalidOperationException(
+                            "Access:Rls:Enabled is true but the database is short of the RLS activation checklist: "
+                            + string.Join("; ", shortfalls)
+                            + ". Complete docs/deployment/DEPLOYMENT.md §9 as one act; do not run half-activated.");
                 }
             }
         }
@@ -155,13 +197,19 @@ public static class StartupComposition
             var bootstrap = scope.ServiceProvider.GetRequiredService<IAccessBootstrap>();
             if (await bootstrap.IsInitialPlatformAdminBootstrapAvailableAsync())
             {
-                await scope.ServiceProvider.SeedIdentityAsync();
-
-                var userRepo = scope.ServiceProvider.GetRequiredService<IUserRepository>();
-                var seededUser = await userRepo.FindByNormalizedEmailAsync(
-                    IdentityNormalizer.NormalizeEmail(seedOptions.AdminEmail));
-                if (seededUser is not null)
-                    await bootstrap.BootstrapInitialPlatformAdminAsync(seededUser.Id);
+                // Audit A-02 (pre-hijack): bootstrap ONLY the identity the
+                // seeder itself just created from the seed configuration.
+                // A pre-existing account with the seed email proves nothing
+                // about operator ownership — abort loudly instead of
+                // granting it platform Administrator.
+                var createdUserId = await scope.ServiceProvider.SeedIdentityAsync();
+                if (createdUserId is not { } adminUserId)
+                    throw new InvalidOperationException(
+                        "Identity seed bootstrap aborted: no administrator identity was created from the seed configuration " +
+                        "(a user with Identity:Seed:AdminEmail may already exist, or the seed password is missing). " +
+                        "Refusing to grant platform Administrator to a pre-existing account. " +
+                        "Resolve the existing account deliberately, then re-run the seed ceremony.");
+                await bootstrap.BootstrapInitialPlatformAdminAsync(adminUserId);
             }
         }
     }

@@ -89,6 +89,18 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/payments", async (SubmitManualPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.SubmitPaymentAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.payments.submit").RequireRateLimiting("tenant.write");
+        // B-05: bounded withdraw of a still-pending manual payment.
+        group.MapPost("/payments/{paymentId:guid}/withdraw", async (Guid paymentId, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.WithdrawPaymentAsync(paymentId, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.payments.submit").RequireRateLimiting("tenant.write");
+        // G-08: non-billing operations-entitled surface. Authenticated
+        // tenant membership only (the tenant middleware resolves the
+        // tenant; the service requires an actor) — deliberately NO
+        // subscription.view, so managers can be pre-gated without billing
+        // visibility. Returns no billing facts.
+        group.MapGet("/operations-entitled", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetOperationsEntitledAsync(ct)))
+            .RequireAuthorization();
         return app;
     }
 
@@ -151,7 +163,7 @@ public static class SubscriptionEndpointExtensions
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPut("/{tenantId:guid}/overrides", async (Guid tenantId, SetSubscriptionOverridesRequest request,
             ISubscriptionService service, CancellationToken ct) =>
-            ToHttp(await service.SetOverridesAsync(tenantId, request.Overrides, new ChangeSubscriptionRequest(request.Reason), ct)))
+            ToHttp(await service.SetOverridesAsync(tenantId, request.Overrides, new ChangeSubscriptionRequest(request.Reason, request.ForceDowngrade), ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/{tenantId:guid}/suspend", async (Guid tenantId, ChangeSubscriptionRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.SuspendAsync(tenantId, request, ct)))

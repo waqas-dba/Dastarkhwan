@@ -1,4 +1,4 @@
-using Microsoft.AspNetCore.Http;
+﻿using Microsoft.AspNetCore.Http;
 
 namespace Dastarkhwan.Web.ErrorHandling;
 
@@ -51,6 +51,8 @@ public static class ProblemDetailsFactory
         StatusCodes.Status401Unauthorized => "Unauthorized",
         StatusCodes.Status403Forbidden => "Forbidden",
         StatusCodes.Status404NotFound => "Not found",
+        StatusCodes.Status405MethodNotAllowed => "Method not allowed",
+        StatusCodes.Status429TooManyRequests => "Too many requests",
         StatusCodes.Status409Conflict => "Conflict",
         StatusCodes.Status503ServiceUnavailable => "Service unavailable",
         StatusCodes.Status504GatewayTimeout => "Timed out",

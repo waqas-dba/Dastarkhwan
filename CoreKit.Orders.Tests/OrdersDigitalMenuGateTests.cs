@@ -84,7 +84,7 @@ public sealed class OrdersDigitalMenuGateTests : IDisposable
         var placed = await s.Service.PlacePublicDineInOrderAsync(new PublicDineInOrderRequest("dm-token",
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: "dm-3"));
+            IdempotencyKey: "dm-3", ExpectedTotal: 500m));
 
         Assert.False(placed.IsSuccess);
         Assert.Equal(404, placed.Failure!.HttpStatus);

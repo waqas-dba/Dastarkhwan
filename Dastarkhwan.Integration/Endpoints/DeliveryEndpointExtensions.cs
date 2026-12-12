@@ -1,4 +1,4 @@
-using Dastarkhwan.Integration.Authorization;
+﻿using Dastarkhwan.Integration.Authorization;
 using CoreKit.Delivery.Contracts;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -31,8 +31,18 @@ public static class DeliveryEndpointExtensions
                     ToHttp(await service.CheckAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.BoardView);
         group.MapGet("/board",
-                async (Guid? branchId, DeliveryStatus? status, IDeliveryService service, CancellationToken ct) =>
-                    ToHttp(await service.GetBoardAsync(branchId, status, ct)))
+                async (Guid? branchId, DeliveryStatus? status, HttpContext http, IDeliveryService service, CancellationToken ct) =>
+                {
+                    var result = await service.GetBoardAsync(branchId, status, ct);
+                    if (!result.IsSuccess) return ToHttp(result);
+                    // Audit D-04: body stays the bare row array (FE
+                    // contract); the cap signal is additive headers.
+                    http.Response.Headers["X-Delivery-Board-Total-Active"] =
+                        result.Value!.TotalActive.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    http.Response.Headers["X-Delivery-Board-Truncated"] =
+                        result.Value.Truncated ? "true" : "false";
+                    return Results.Ok(result.Value.Items);
+                })
             .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.BoardView);
         group.MapGet("/orders/{orderId:guid}",
                 async (Guid orderId, IDeliveryService service, CancellationToken ct) =>

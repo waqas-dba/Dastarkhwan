@@ -45,25 +45,25 @@ public sealed class SubmitManualPaymentRequestValidator : AbstractValidator<Subm
             .WithMessage("Invoice id is required.");
 
         // Payment proof (D-1xx, completion program): optional — but when a
-        // proof URL is supplied it must be URL-shaped and within the column
-        // cap: either one of this API's own media URLs (the /media/upload
-        // result, a same-origin path under /media/files/) or an absolute
-        // http/https URL. Anything else (relative junk, other schemes such
-        // as javascript:) is refused here rather than stored and later
-        // rendered as a link in the operator's review queue.
+        // proof URL is supplied it must be this API's strict media shape;
+        // the service additionally binds the scope segment to the caller
+        // tenant (B-09). External URLs are refused.
         RuleFor(request => request.ProofUrl)
-            .Must(IsAcceptableProofUrl)
-            .WithMessage("Payment proof must be an uploaded media URL or an absolute http/https URL of at most 2048 characters.");
+            .Must(url => IsAcceptableProofUrl(url))
+            .WithMessage("Payment proof must be this tenant's uploaded media URL.");
     }
 
-    private static bool IsAcceptableProofUrl(string? proofUrl)
+    internal static bool IsAcceptableProofUrl(string? proofUrl, Guid? tenantId = null)
     {
         if (string.IsNullOrWhiteSpace(proofUrl)) return true;
         var value = proofUrl.Trim();
         if (value.Length > 2048) return false;
-        if (value.Contains("..", StringComparison.Ordinal)) return false;
-        if (value.StartsWith("/media/files/", StringComparison.Ordinal)) return true;
-        return Uri.TryCreate(value, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+        var parts = value.Split('/');
+        if (parts.Length != 5 || parts[0].Length != 0 || parts[1] != "media" || parts[2] != "files") return false;
+        if (!Guid.TryParseExact(parts[3], "N", out var scope) || scope == Guid.Empty) return false;
+        if (tenantId is { } own && scope != own) return false;
+        var dot = parts[4].LastIndexOf('.');
+        if (dot <= 0 || !Guid.TryParseExact(parts[4][..dot], "N", out var fileId) || fileId == Guid.Empty) return false;
+        return parts[4][(dot + 1)..].ToLowerInvariant() is "jpg" or "png" or "webp" or "pdf";
     }
 }

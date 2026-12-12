@@ -72,7 +72,8 @@ public sealed class StoreTableArchitectureTests
         {
             Path.Combine("Persistence", "StoreDbContext.cs"),
             Path.Combine("Services", "StoreService.Tables.cs"),
-            Path.Combine("Services", "StoreResolver.cs")
+            Path.Combine("Services", "StoreResolver.cs"),
+            Path.Combine("Services", "StoreService.Purge.cs") // F-04 tenant purge
         };
         var offenders = ProductionFiles(storeDir)
             .Where(path => patterns.Any(p => File.ReadAllText(path).Contains(p, StringComparison.Ordinal)))

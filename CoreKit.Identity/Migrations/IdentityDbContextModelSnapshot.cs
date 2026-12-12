@@ -198,6 +198,33 @@ namespace CoreKit.Identity.Migrations
                     b.ToTable("Identity_OutboxMessages", "identity");
                 });
 
+            modelBuilder.Entity("CoreKit.Identity.Entities.PlatformRevokedToken", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("JtiHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime>("RevokedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAtUtc");
+
+                    b.HasIndex("JtiHash")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_PlatformRevokedTokens_JtiHash");
+
+                    b.ToTable("Identity_PlatformRevokedTokens", "identity");
+                });
+
             modelBuilder.Entity("CoreKit.Identity.Entities.RefreshToken", b =>
                 {
                     b.Property<Guid>("Id")
@@ -277,12 +304,18 @@ namespace CoreKit.Identity.Migrations
                     b.Property<bool>("IsActive")
                         .HasColumnType("boolean");
 
+                    b.Property<DateTime?>("LastPasswordResetRequestedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime?>("LockoutEnd")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Mobile")
                         .HasMaxLength(50)
                         .HasColumnType("character varying(50)");
+
+                    b.Property<bool>("MustChangePassword")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("NormalizedEmail")
                         .IsRequired()
@@ -297,6 +330,9 @@ namespace CoreKit.Identity.Migrations
                         .IsRequired()
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
+
+                    b.Property<int>("PasswordResetGeneration")
+                        .HasColumnType("integer");
 
                     b.Property<bool>("PlatformTotpEnabled")
                         .ValueGeneratedOnAdd()

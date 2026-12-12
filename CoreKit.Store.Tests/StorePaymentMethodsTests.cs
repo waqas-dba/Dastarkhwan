@@ -74,14 +74,13 @@ public sealed class StorePaymentMethodsTests : IDisposable
             .CountAsync(x => x.BranchId == branchId && x.Operation == "branch.payment_methods_updated");
 
     [Fact]
-    public async Task A_new_branch_accepts_all_three_payment_methods_by_default()
+    public async Task A_new_branch_accepts_both_cash_methods_by_default()
     {
         var (_, branch) = await SetupAsync();
 
         // The pre-B-07 behaviour, preserved: nothing was ever refused.
         Assert.True(branch.CashAtCounterEnabled);
         Assert.True(branch.CashOnDeliveryEnabled);
-        Assert.True(branch.ManualTransferEnabled);
     }
 
     [Fact]
@@ -90,13 +89,11 @@ public sealed class StorePaymentMethodsTests : IDisposable
         var (_, branch) = await SetupAsync();
 
         var result = await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
-            new UpdateBranchPaymentMethodsRequest(
-                CashAtCounterEnabled: true, CashOnDeliveryEnabled: false, ManualTransferEnabled: true));
+            new UpdateBranchPaymentMethodsRequest(CashAtCounterEnabled: true, CashOnDeliveryEnabled: false));
 
         Assert.True(result.IsSuccess, result.Failure?.Message);
         Assert.True(result.Value!.CashAtCounterEnabled);
         Assert.False(result.Value.CashOnDeliveryEnabled);
-        Assert.True(result.Value.ManualTransferEnabled);
 
         var reread = await Service().GetBranchAsync(branch.Id);
         Assert.True(reread.IsSuccess, reread.Failure?.Message);
@@ -109,10 +106,10 @@ public sealed class StorePaymentMethodsTests : IDisposable
     {
         var (_, branch) = await SetupAsync();
         Assert.True((await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
-            new UpdateBranchPaymentMethodsRequest(true, false, true))).IsSuccess);
+            new UpdateBranchPaymentMethodsRequest(true, false))).IsSuccess);
 
         var again = await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
-            new UpdateBranchPaymentMethodsRequest(true, false, true));
+            new UpdateBranchPaymentMethodsRequest(true, false));
 
         Assert.True(again.IsSuccess, again.Failure?.Message);
         Assert.Equal(1, await AuditCountAsync(branch.Id)); // still exactly one
@@ -123,7 +120,7 @@ public sealed class StorePaymentMethodsTests : IDisposable
     {
         var (tenantId, branch) = await SetupAsync();
         Assert.True((await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
-            new UpdateBranchPaymentMethodsRequest(false, true, false))).IsSuccess);
+            new UpdateBranchPaymentMethodsRequest(false, true))).IsSuccess);
 
         var reader = new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
         var settings = await ((IBranchOrderingSettingsReader)reader)
@@ -132,7 +129,6 @@ public sealed class StorePaymentMethodsTests : IDisposable
         Assert.NotNull(settings);
         Assert.False(settings!.CashAtCounterEnabled);
         Assert.True(settings.CashOnDeliveryEnabled);
-        Assert.False(settings.ManualTransferEnabled);
     }
 
     [Fact]
@@ -150,7 +146,7 @@ public sealed class StorePaymentMethodsTests : IDisposable
         Assert.True(otherStore.IsSuccess, otherStore.Failure?.Message);
 
         var result = await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
-            new UpdateBranchPaymentMethodsRequest(false, false, false));
+            new UpdateBranchPaymentMethodsRequest(false, false));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("store.not_found", result.Failure!.Code);
@@ -164,7 +160,7 @@ public sealed class StorePaymentMethodsTests : IDisposable
         Assert.True((await Service().CloseBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
 
         var result = await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
-            new UpdateBranchPaymentMethodsRequest(false, true, true));
+            new UpdateBranchPaymentMethodsRequest(false, true));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("store.invalid_transition", result.Failure!.Code);
@@ -178,7 +174,7 @@ public sealed class StorePaymentMethodsTests : IDisposable
         var denied = new FakeStorePermissionChecker(allowAll: false);
 
         var result = await Service(denied).UpdateBranchPaymentMethodsAsync(branch.Id,
-            new UpdateBranchPaymentMethodsRequest(false, true, true));
+            new UpdateBranchPaymentMethodsRequest(false, true));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("store.forbidden", result.Failure!.Code);

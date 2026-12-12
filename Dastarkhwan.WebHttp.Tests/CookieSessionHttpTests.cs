@@ -11,7 +11,10 @@ namespace Dastarkhwan.WebHttp.Tests;
 
 /// <summary>
 /// The HttpOnly refresh-cookie session (frontend planning package §17.1
-/// Option A, completion-program decision D-1xx) over real HTTP.
+/// Option A, completion-program decision D-1xx) over real HTTP. Audit
+/// A-01: the refresh token travels ONLY in the HttpOnly cookie — never in
+/// a JSON body any script can read; the body-token refresh/logout legs
+/// remain as endpoint back-compat for a token presented in the body.
 ///
 /// This suite gets its OWN host, like the rate-limit suites: it needs full
 /// control of Cookie headers, so every request goes through a raw
@@ -56,7 +59,7 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Login_sets_the_cookie_with_the_contract_attributes_and_keeps_the_body()
+    public async Task Login_sets_the_cookie_with_the_contract_attributes_and_keeps_it_out_of_the_body()
     {
         using var response = await PostJsonAsync("/identity/auth/login",
             new { email = Email, password = Password });
@@ -64,15 +67,15 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
 
         var body = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
-        var bodyRefreshToken = doc.RootElement.GetProperty("refreshToken").GetString();
-        Assert.False(string.IsNullOrWhiteSpace(bodyRefreshToken), $"Login body carried no refresh token: {body}");
+        // A-01: no refresh token in the body — the cookie is its only carrier.
+        Assert.False(doc.RootElement.TryGetProperty("refreshToken", out _),
+            $"Login body leaked the refresh token: {body}");
         Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("accessToken").GetString()));
 
         var setCookie = SingleSetCookie(response);
-        // The cookie carries exactly the body's refresh token (bearer clients
-        // and cookie clients share one session), with the contract flags:
-        // HttpOnly, SameSite=Lax, Path=/identity/auth, a positive Max-Age.
-        Assert.Equal(bodyRefreshToken, CookieValue(setCookie));
+        // The cookie carries the session's refresh token, with the contract
+        // flags: HttpOnly, SameSite=Lax, Path=/identity/auth, positive Max-Age.
+        Assert.False(string.IsNullOrWhiteSpace(CookieValue(setCookie)));
         Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("samesite=lax", setCookie, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("path=/identity/auth", setCookie, StringComparison.OrdinalIgnoreCase);
@@ -95,7 +98,8 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
         Assert.NotEqual(first, second);
         var refreshedBody = await refreshed.Content.ReadAsStringAsync();
         using (var doc = JsonDocument.Parse(refreshedBody))
-            Assert.Equal(second, doc.RootElement.GetProperty("refreshToken").GetString());
+            Assert.False(doc.RootElement.TryGetProperty("refreshToken", out _),
+                $"Refresh body leaked the refresh token: {refreshedBody}");
 
         // Replaying the rotated-out token is refused (401). It lands inside
         // the reuse-grace window, so the family stays alive — proven by the
@@ -124,20 +128,15 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
     [Fact]
     public async Task Refresh_via_body_still_works_with_no_cookie_and_no_csrf_header()
     {
-        string bodyToken;
-        using (var login = await PostJsonAsync("/identity/auth/login",
-                   new { email = Email, password = Password }))
-        {
-            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
-            using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-            bodyToken = doc.RootElement.GetProperty("refreshToken").GetString()!;
-        }
+        // A-01: issuance is cookie-only; the body leg is endpoint back-compat
+        // for a token presented in the body (here the cookie's own value,
+        // sent without the Cookie header).
+        var bodyToken = await LoginForCookieAsync();
 
         using var refreshed = await PostJsonAsync("/identity/auth/refresh",
             new { refreshToken = bodyToken });
         Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
-        using var refreshedDoc = JsonDocument.Parse(await refreshed.Content.ReadAsStringAsync());
-        Assert.NotEqual(bodyToken, refreshedDoc.RootElement.GetProperty("refreshToken").GetString());
+        Assert.NotEqual(bodyToken, CookieValue(SingleSetCookie(refreshed)));
     }
 
     [Fact]
@@ -184,14 +183,7 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
     [Fact]
     public async Task Logout_via_body_still_works_and_clears_the_cookie()
     {
-        string bodyToken;
-        using (var login = await PostJsonAsync("/identity/auth/login",
-                   new { email = Email, password = Password }))
-        {
-            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
-            using var doc = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-            bodyToken = doc.RootElement.GetProperty("refreshToken").GetString()!;
-        }
+        var bodyToken = await LoginForCookieAsync();
 
         using var logout = await PostJsonAsync("/identity/auth/logout",
             new { refreshToken = bodyToken });
@@ -208,8 +200,15 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
     {
         // The platform scheme (PlatformBearer + TOTP) is a separate flow and
         // must NOT gain the tenant cookie. Full enrolment mirrors
-        // WebHttpSurfaceTests: setup → confirm → login.
-        var (status, body) = await SendFormAsync("/platform/auth/mfa/setup", PlatformCredentials());
+        // WebHttpSurfaceTests: login (D-145 optional MFA in Development) →
+        // setup with that session (audit A-04) → confirm → login.
+        var (status, body) = await SendFormAsync("/platform/auth/login", PlatformCredentials());
+        Assert.Equal(HttpStatusCode.OK, status);
+        string sessionToken;
+        using (var doc = JsonDocument.Parse(body))
+            sessionToken = doc.RootElement.GetProperty("accessToken").GetString()!;
+
+        (status, body) = await SendFormAsync("/platform/auth/mfa/setup", PlatformCredentials(), sessionToken);
         Assert.Equal(HttpStatusCode.OK, status);
         string secret;
         using (var doc = JsonDocument.Parse(body))
@@ -267,13 +266,16 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
     }
 
     private async Task<HttpResponseMessage> PostJsonAsync(
-        string url, object body, string? cookie = null, bool csrf = false)
+        string url, object body, string? cookie = null, bool csrf = false, string? bearer = null)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(
                 JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
         };
+        if (bearer is not null)
+            request.Headers.Authorization =
+                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer);
         if (cookie is not null)
             request.Headers.Add("Cookie", $"dk_refresh={cookie}");
         if (csrf)
@@ -281,9 +283,10 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
         return await _raw.SendAsync(request);
     }
 
-    private async Task<(HttpStatusCode Status, string Body)> SendFormAsync(string url, object body)
+    private async Task<(HttpStatusCode Status, string Body)> SendFormAsync(
+        string url, object body, string? bearer = null)
     {
-        using var response = await PostJsonAsync(url, body);
+        using var response = await PostJsonAsync(url, body, bearer: bearer);
         return (response.StatusCode, await response.Content.ReadAsStringAsync());
     }
 

@@ -190,7 +190,18 @@ public sealed class PlatformSupportHttpTests : IAsyncLifetime
 
     private async Task<string> EnrollAndLoginPlatformAdminAsync()
     {
-        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/auth/mfa/setup", null,
+        // Audit A-04: password alone no longer begins MFA enrollment — setup
+        // requires an authenticated platform session for the same admin.
+        // MFA is optional in Development posture (D-145), so email+password
+        // login first, then setup carrying that platform token.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/auth/login", null,
+            PlatformCredentials());
+        Assert.Equal(HttpStatusCode.OK, status);
+        string sessionToken;
+        using (var doc = JsonDocument.Parse(body))
+            sessionToken = doc.RootElement.GetProperty("accessToken").GetString()!;
+
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/auth/mfa/setup", sessionToken,
             PlatformCredentials());
         Assert.Equal(HttpStatusCode.OK, status);
         string enrollmentUri;

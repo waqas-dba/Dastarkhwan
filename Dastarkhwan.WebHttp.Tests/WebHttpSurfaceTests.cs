@@ -195,7 +195,17 @@ public sealed class WebHttpSurfaceTests
     [Fact]
     public async Task Platform_admin_enrolls_totp_logs_in_and_reaches_a_platform_route()
     {
-        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/auth/mfa/setup", null,
+        // Audit A-04: enrollment setup requires an authenticated platform
+        // session for the same admin (password alone is refused); MFA is
+        // optional in Development (D-145), so login first, then setup.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/auth/login", null,
+            PlatformCredentials());
+        Assert.Equal(HttpStatusCode.OK, status);
+        string sessionToken;
+        using (var doc = JsonDocument.Parse(body))
+            sessionToken = doc.RootElement.GetProperty("accessToken").GetString()!;
+
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/auth/mfa/setup", sessionToken,
             PlatformCredentials());
         Assert.Equal(HttpStatusCode.OK, status);
         string enrollmentUri;

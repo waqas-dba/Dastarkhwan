@@ -43,10 +43,15 @@ public sealed class RoleTemplateCompositionTests
 
     public RoleTemplateCompositionTests(WebHttpFixture fx) => _fx = fx;
 
-    private AccessRoleTemplate Template(string name)
+    // D-153: Cashier/Waiter/Kitchen exist at BOTH tenant and branch scope
+    // (same job name, scope-specific permission sets — doc 04 §3). Template
+    // identity is (scope, name); provisioning filters by scope, so selection
+    // here must too. This suite pins the tenant-scope job templates.
+    private AccessRoleTemplate Template(string name, string scopeType = "tenant")
     {
         var catalog = _fx.Host.Services.GetRequiredService<AccessCatalog>();
-        return Assert.Single(catalog.RoleTemplates, t => t.Name == name);
+        return Assert.Single(catalog.RoleTemplates,
+            t => t.Name == name && t.ScopeType == scopeType);
     }
 
     private static void AssertCanPerform(AccessRoleTemplate template, params (string Step, string Permission)[] job)
@@ -138,6 +143,15 @@ public sealed class RoleTemplateCompositionTests
             ("list branches on the new-order page", "store.view"),
             ("read the menu on the new-order page", "catalog.view"),
             ("take payment / refund", "payments.confirm"));
+    }
+
+    [Fact]
+    public void Branch_templates_exist_once_per_branch_scope_job()
+    {
+        // D-153: the branch-scope twins of the tenant job templates, plus
+        // Branch Manager — exactly one template per (branch, name).
+        foreach (var name in new[] { "Branch Manager", "Cashier", "Waiter", "Kitchen" })
+            Assert.NotEmpty(Template(name, "branch").Permissions);
     }
 
     [Fact]

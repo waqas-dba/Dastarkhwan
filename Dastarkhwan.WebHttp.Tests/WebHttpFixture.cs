@@ -2,6 +2,9 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Domain;
+using CoreKit.Store.Persistence;
 using Dastarkhwan.Web.Email;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -15,8 +18,13 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// exercises the pipeline the tests then assert against; the one non-HTTP seam
 /// is reading the verification token out of the host's own Development inbox
 /// (the Console email sender's store — the same seam the host's /dev endpoints
-/// expose). Two tenants are seeded: A owns a public Active store, B owns a
-/// store that is never activated (Draft = hidden on the public surface).
+/// expose), plus tenant A's Active main branch: branch creation is
+/// entitlement-gated (store.max_branches) and this harness seeds no plan, so
+/// the HTTP create would fail closed at limit 0; the branch row is seeded
+/// directly, like PlatformSupportHttpTests seeds stuck outbox rows. Two
+/// tenants are seeded: A owns a public Active store with an Active main
+/// branch (code "main"), B owns a store that is never activated (Draft =
+/// hidden on the public surface).
 /// </summary>
 public sealed class WebHttpFixture : IAsyncLifetime
 {
@@ -81,6 +89,23 @@ public sealed class WebHttpFixture : IAsyncLifetime
 
         (status, body) = await SendAsync(HttpMethod.Post, "/store/activate", tenantToken);
         Require(status == HttpStatusCode.OK, $"POST /store/activate (tenant A) returned {(int)status}: {body}");
+
+        // Active main branch (code "main") for the public branch surface
+        // (/s/{slug}/branches/main) — seeded directly, see class remarks.
+        using var scope = Host.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<StoreDbContext>();
+        store.Branches.Add(new StoreBranch
+        {
+            Id = Guid.NewGuid(),
+            TenantId = PublicTenantId,
+            StoreId = PublicStoreId,
+            Name = "Main Branch",
+            Code = "main",
+            IsMain = true,
+            Status = StoreBranchStatus.Active,
+            CreatedAtUtc = DateTime.UtcNow,
+        });
+        await store.SaveChangesAsync();
     }
 
     private async Task SeedTenantBAsync()

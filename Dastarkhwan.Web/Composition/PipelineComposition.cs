@@ -3,6 +3,7 @@ using CoreKit.Access.Endpoints;
 using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
+using CoreKit.Delivery.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Identity.Constants;
 using CoreKit.Identity.Endpoints;
@@ -63,6 +64,9 @@ public static class PipelineComposition
             // D-115 (N-02): startup migrates seven contexts; readiness probes
             // all seven — a dead Orders database must not report "ready".
             OrdersDbContext orders,
+            // D-148: startup migrates eight contexts; readiness probes
+            // all eight — a dead Delivery database must not report "ready".
+            DeliveryDbContext delivery,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -78,7 +82,8 @@ public static class PipelineComposition
                         subscription.Database.CanConnectAsync(timeout.Token),
                         store.Database.CanConnectAsync(timeout.Token),
                         catalog.Database.CanConnectAsync(timeout.Token),
-                        orders.Database.CanConnectAsync(timeout.Token));
+                        orders.Database.CanConnectAsync(timeout.Token),
+                        delivery.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;
@@ -242,6 +247,7 @@ public static class PipelineComposition
         app.MapStoreQrResolution();
         app.MapStorefront();
         app.MapCatalog();
+        app.MapDelivery();
         app.MapOrders();
         app.MapOrdersPublic();
         app.MapOnboarding();

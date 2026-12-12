@@ -81,6 +81,20 @@ public sealed class WebHttpSurfaceTests
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    // P4/QA-04: the atomic reorder route exists and refuses anonymous
+    // callers (a missing route would answer 404 instead of 401).
+    [Fact]
+    public async Task Catalog_menu_reorder_route_rejects_anonymous_with_401()
+    {
+        using var content = new StringContent(
+            "{\"sectionIds\":[],\"itemsBySection\":[]}",
+            Encoding.UTF8, "application/json");
+        using var response = await Client.PutAsync(
+            $"/catalog/menus/{Guid.NewGuid()}/reorder", content);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
     // Coverage item 2: the public profile of an Active, public store answers
     // 200 with the sanitized §D.10 projection — and nothing internal leaks:
     // neither the store's nor the tenant's Guid appears anywhere in the body,

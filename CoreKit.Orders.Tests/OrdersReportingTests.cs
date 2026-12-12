@@ -1,4 +1,5 @@
 using CoreKit.Identity.Contracts;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
@@ -445,7 +446,7 @@ public sealed class OrdersReportingTests : IDisposable
             OrdersSeed.StaffRequest(s, "act-del", orderType: OrderType.Delivery) with
             { DeliveryAddress = "House 1, Street 2" });
         Assert.True(delivery.IsSuccess, delivery.Failure?.Code);
-        var assigned = await s.Service.AssignRiderAsync(delivery.Value!.Id, new AssignOrderRiderRequest(rider));
+        var assigned = await s.Delivery.AssignRiderAsync(delivery.Value!.Id, new AssignDeliveryRiderRequest(rider));
         Assert.True(assigned.IsSuccess, assigned.Failure?.Code);
 
         var waiter = Guid.NewGuid();

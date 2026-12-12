@@ -45,9 +45,9 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
-                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, x.AssignedRiderUserId))
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null))
             .ToListAsync(ct);
-        return new OrdersPage<OrderSummaryDto>(rows, page, pageSize, totalCount);
+        return new OrdersPage<OrderSummaryDto>(await EnrichSummariesAsync(tenantId, rows, ct), page, pageSize, totalCount);
     }
 
     public async Task<OrdersResult<OrderDetailDto>> GetOrderForTenantAsync(
@@ -62,7 +62,7 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
             .FirstOrDefaultAsync(x => x.Id == orderId && x.TenantId == tenantId, ct);
         return order is null
             ? Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404)
-            : OrdersResult<OrderDetailDto>.Success(ProjectDetail(order));
+            : OrdersResult<OrderDetailDto>.Success(await ProjectDetailAsync(order, ct));
     }
 
     // ---------------------------------------------------------------------------
@@ -95,7 +95,7 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Select(x => new
             {
-                x.OrderNumber, x.CreatedAtUtc, x.BranchId, x.Channel, x.OrderType, x.OrderStatus,
+                x.Id, x.TenantId, x.OrderNumber, x.CreatedAtUtc, x.BranchId, x.Channel, x.OrderType, x.OrderStatus,
                 x.PaymentStatus, x.FulfillmentStatus, x.CustomerName, x.CustomerPhone,
                 x.Subtotal, x.DiscountAmount, x.TaxAmount, x.ServiceChargeAmount, x.DeliveryCharge, x.Total, x.Currency,
                 x.AmountPaid, x.AmountRefunded
@@ -109,6 +109,15 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
             "Subtotal", "DiscountAmount", "TaxAmount", "ServiceChargeAmount", "DeliveryCharge", "Total", "Currency",
             "AmountPaid", "AmountRefunded"
         };
+        // Delivery fulfilment names compose from Delivery jobs.
+        var exportJobs = _delivery is null
+            ? new Dictionary<Guid, CoreKit.Delivery.Contracts.DeliveryJobDto>()
+            : await _delivery.GetJobsAsync(CurrentTenantId!.Value,
+                rows.Where(r => r.OrderType == OrderType.Delivery).Select(r => r.Id).ToArray(), ct);
+        string FulfillmentName(Guid id, OrderType type, FulfillmentStatus pickup) =>
+            type == OrderType.Delivery
+                ? (exportJobs.TryGetValue(id, out var job) ? job.Status.ToString() : "AwaitingDispatch")
+                : pickup.ToString();
         var csv = new StringBuilder();
         csv.AppendLine(string.Join(",", columns.Select(EscapeCsvCell)));
         foreach (var r in rows)
@@ -119,7 +128,7 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
                 r.CreatedAtUtc.ToString("o", CultureInfo.InvariantCulture),
                 r.BranchId.ToString(),
                 r.Channel.ToString(), r.OrderType.ToString(), r.OrderStatus.ToString(),
-                r.PaymentStatus.ToString(), r.FulfillmentStatus.ToString(),
+                r.PaymentStatus.ToString(), FulfillmentName(r.Id, r.OrderType, r.FulfillmentStatus),
                 r.CustomerName, r.CustomerPhone,
                 FormatCsvMoney(r.Subtotal), FormatCsvMoney(r.DiscountAmount),
                 FormatCsvMoney(r.TaxAmount), FormatCsvMoney(r.ServiceChargeAmount),

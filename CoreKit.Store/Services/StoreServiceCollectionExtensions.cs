@@ -35,6 +35,7 @@ public static class StoreServiceCollectionExtensions
         services.AddScoped<StoreService>();
         services.AddScoped<IStoreService>(sp => sp.GetRequiredService<StoreService>());
         services.AddScoped<StoreResolver>();
+        services.AddScoped<IStoreBranchFactsReader, StoreBranchFactsReader>();
         services.AddScoped<IStoreResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IBranchResolver>(sp => sp.GetRequiredService<StoreResolver>());
         // Public-ordering program: the branch-table name read Orders

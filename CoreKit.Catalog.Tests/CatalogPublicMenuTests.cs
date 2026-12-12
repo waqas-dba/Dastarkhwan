@@ -63,17 +63,20 @@ public sealed class CatalogPublicMenuTests : IDisposable
         var burgers = Assert.Single(menu.Sections, s => s.Name == "Burgers");
         var burger = Assert.Single(burgers.Items);
         Assert.Equal("Chicken Burger", burger.Name);
-        // B6: the burger is sized (Large 650) — a variant is required and
-        // its price replaces the base leg at checkout, so the display price
-        // is the size ("from") price, not the 450 base leg.
-        Assert.Equal(650m, burger.Price);
+        // PRICE-LEG SEPARATION: Price is the base leg alone (450, no
+        // variant minimum, no mandatory extras); DisplayPrice is the
+        // cheapest chargeable unit — sized Large 650 + mandatory Cola 60.
+        Assert.Equal(450m, burger.Price);
+        Assert.Equal(710m, burger.DisplayPrice);
         Assert.Equal("PKR", burger.Currency);
         var variant = Assert.Single(burger.Variants);
         Assert.Equal(650m, variant.Price);
         Assert.Equal(2, burger.ModifierGroups.Count);
         // The unsectioned fries lead the menu in a null-named section.
         var unsectioned = Assert.Single(menu.Sections, s => s.Name is null);
-        Assert.Equal(200m, Assert.Single(unsectioned.Items).Price);
+        var friesItem = Assert.Single(unsectioned.Items);
+        Assert.Equal(200m, friesItem.Price);
+        Assert.Equal(200m, friesItem.DisplayPrice);
     }
 
     [Fact]
@@ -86,12 +89,15 @@ public sealed class CatalogPublicMenuTests : IDisposable
         Assert.NotNull(menu);
         Assert.Equal("main", menu!.BranchCode);
         var burger = Assert.Single(Assert.Single(menu.Sections, s => s.Name == "Burgers").Items);
-        // B6: the burger is sized, so even the branch override leg (500,
-        // frozen in this legacy snapshot) is not displayed — checkout
-        // charges the size price (650) at every branch.
-        Assert.Equal(650m, burger.Price);
+        // PRICE-LEG SEPARATION at a branch: Price is the branch leg
+        // (override 500 outranks the 450 base, frozen in this legacy
+        // snapshot); DisplayPrice still composes from the size checkout
+        // charges (650) plus the mandatory drink (60).
+        Assert.Equal(500m, burger.Price);
+        Assert.Equal(710m, burger.DisplayPrice);
         var fries = Assert.Single(Assert.Single(menu.Sections, s => s.Name is null).Items);
         Assert.Equal(500m, fries.Price);
+        Assert.Equal(500m, fries.DisplayPrice);
     }
 
     [Fact]
@@ -140,8 +146,10 @@ public sealed class CatalogPublicMenuTests : IDisposable
         Assert.NotNull(menu);
         var projected = Assert.Single(Assert.Single(menu!.Sections).Items);
         Assert.Equal("Mint Margarita", projected.Name);
-        // The display price is the LOWEST variant price (the "from" price)…
-        Assert.Equal(250m, projected.Price);
+        // Variant-only: the base leg is honestly null; DisplayPrice is the
+        // LOWEST variant price (the "from" price)…
+        Assert.Null(projected.Price);
+        Assert.Equal(250m, projected.DisplayPrice);
         // …and every variant leg is exposed at its own exact price.
         Assert.Equal(new[] { 250m, 400m },
             projected.Variants.Select(v => v.Price).ToArray());
@@ -190,6 +198,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
         var shown = Assert.Single(Assert.Single(menu!.Sections).Items);
         Assert.Equal("Loaded Fries", shown.Name);
         Assert.Equal(200m, shown.Price);
+        Assert.Equal(200m, shown.DisplayPrice);
     }
 
     [Fact]
@@ -231,7 +240,9 @@ public sealed class CatalogPublicMenuTests : IDisposable
 
         var menu = await Resolver().GetPublicMenuAsync("al-noor");
         var burger = Assert.Single(Assert.Single(menu!.Sections, s => s.Name == "Burgers").Items);
-        Assert.Equal(650m, burger.Price);
+        // Frozen legs: base 450; display = size 650 + mandatory drink 60.
+        Assert.Equal(450m, burger.Price);
+        Assert.Equal(710m, burger.DisplayPrice);
     }
 
     private async Task<Guid> ProductIdOfBurgerAsync(CatalogScenario scenario)

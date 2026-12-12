@@ -78,7 +78,16 @@ public sealed partial class CatalogService
 
         var row = await _db.BranchItemOverrides.FirstOrDefaultAsync(
             x => x.MenuItemId == item.Id && x.BranchId == branchId, ct);
+        // SEC-05: a supplied stamp must match the row being replaced; a
+        // stamp supplied for a row that no longer exists is stale too.
+        if (request.ConcurrencyStamp is { } suppliedStamp
+            && (row is null || suppliedStamp != row.ConcurrencyStamp))
+            return ConcurrencyConflict<CatalogBranchItemOverrideDto>();
+        // BE-15: identical replace — no revision bump, no audit.
+        if (row is not null && row.Price == request.Price && row.IsAvailable == request.IsAvailable)
+            return CatalogResult<CatalogBranchItemOverrideDto>.Success(ToOverrideDto(row));
         var priceChanged = row is not null && row.Price != request.Price;
+        var oldOverridePrice = row?.Price;
         var isNew = row is null;
         if (isNew)
         {
@@ -97,7 +106,10 @@ public sealed partial class CatalogService
         TouchMenu(menu!);
         StageAudit(scope!.Store.StoreId,
             priceChanged ? "catalog.branch_override_price_changed" : "catalog.branch_override_set",
-            "branch_item_override", row.Id, null);
+            "branch_item_override", row.Id,
+            priceChanged
+                ? $"price {FormatNullableMoney(oldOverridePrice)} -> {FormatNullableMoney(request.Price)}"
+                : null);
         try
         {
             if (await TrySaveAsync<CatalogBranchItemOverrideDto>(ct) is { } conflict) return conflict;
@@ -115,7 +127,7 @@ public sealed partial class CatalogService
     }
 
     public async Task<CatalogResult<bool>> ClearBranchOverrideAsync(
-        Guid menuId, Guid itemId, Guid branchId, CancellationToken ct = default)
+        Guid menuId, Guid itemId, Guid branchId, Guid? concurrencyStamp = null, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<bool>(
             CatalogPermissionNames.Manage, fresh: true, ct);
@@ -130,6 +142,8 @@ public sealed partial class CatalogService
 
         var row = await _db.BranchItemOverrides.FirstOrDefaultAsync(
             x => x.MenuItemId == item.Id && x.BranchId == branchId, ct);
+        if (row is not null && CheckStamp<bool>(concurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
         // Clearing an override that does not exist is an idempotent no-op: the
         // branch already falls through to the item and product prices.
         if (row is null) return CatalogResult<bool>.Success(false);
@@ -160,6 +174,8 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuDto>("catalog.validation", branchError);
         var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuDto>(scope!, menuId, ct);
         if (menuFailure is not null) return menuFailure;
+        if (CheckStamp<CatalogMenuDto>(request.ConcurrencyStamp, menu!.ConcurrencyStamp) is { } stale)
+            return stale;
 
         // Every named branch must belong to the caller's own store; one foreign
         // or unknown id fails the whole replace with the generic not-found —
@@ -170,6 +186,10 @@ public sealed partial class CatalogService
                 return Fail<CatalogMenuDto>("catalog.not_found", "Branch was not found.", 404);
 
         var existing = await _db.MenuBranches.Where(x => x.MenuId == menu!.Id).ToListAsync(ct);
+        // BE-15: the identical assignment set is a no-op — no revision bump,
+        // no audit, no row churn.
+        if (existing.Select(x => x.BranchId).ToHashSet().SetEquals(branchIds))
+            return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
         _db.MenuBranches.RemoveRange(existing);
         foreach (var branchId in branchIds)
             _db.MenuBranches.Add(new CatalogMenuBranch
@@ -206,5 +226,5 @@ public sealed partial class CatalogService
 
     private static CatalogBranchItemOverrideDto ToOverrideDto(CatalogBranchItemOverride row) => new(
         row.Id, row.MenuItemId, row.BranchId, row.Price, row.IsAvailable,
-        row.CreatedAtUtc, row.UpdatedAtUtc);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 }

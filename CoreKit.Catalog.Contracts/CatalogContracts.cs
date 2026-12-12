@@ -82,7 +82,13 @@ public sealed record CatalogMenuDto(Guid Id, Guid TenantId, Guid StoreId, string
     // populated ONLY on the publish response so the operator sees them;
     // null on every other menu read. The result-level Warnings channel
     // existed but the HTTP mapping dropped it — the DTO now carries it.
-    IReadOnlyList<string>? Warnings = null);
+    IReadOnlyList<string>? Warnings = null,
+    // P5/BE-01 + M-4: populated on a publish response AND on menu-detail /
+    // menu-list reads of a published menu when this menu will not be the
+    // primary serving menu for every branch context (another published menu
+    // wins selection there) — honesty about shadowing, no serving-model
+    // change. Null when unpublished and when it serves everywhere it applies.
+    string? ServingWarning = null);
 
 /// <summary>Creates an additional menu. The merchant never needs this during
 /// onboarding — the default menu already exists by the time any Catalog call
@@ -124,16 +130,24 @@ public sealed record UpdateCatalogMenuSectionRequest(string Name, string? NameUr
 /// The placement of a product on a menu (spec §7.4): the product reference, the
 /// optional section, display order, the placement's own optional price and
 /// descriptions, its availability flag and its channel applicability. Placement
-/// data never overwrites the shared product identity. ResolvedPrice is the price
-/// decision 3 resolves for the placement WITHOUT a branch context (item price,
-/// else product base price); null means the item is not orderable until priced
-/// (or given a branch override). ProductName/ProductNameUrdu/ProductIsActive echo
+/// data never overwrites the shared product identity. PRICE-LEG SEPARATION
+/// (review C-2/H-1/H-2): ResolvedPrice is the BASE LEG without a branch
+/// context — item price, else product base price (nullable; NO variant
+/// minimum, NO mandatory extras folded in). DisplayPrice is the separate
+/// composed "from" price: (lowest active variant price when sized, else
+/// the base leg) plus the cheapest mandatory modifier choices — the
+/// cheapest one unit can actually cost; null when neither leg nor variant
+/// prices it. HasVariants / VariantFromPrice (lowest ACTIVE variant price,
+/// null when unsized) let the builder label a sized item without guessing
+/// from the legs. Export reads the base leg, never DisplayPrice.
+/// ProductName/ProductNameUrdu/ProductIsActive echo
 /// the product so a menu read is one round trip for the Menu Builder and the
 /// preview.
 /// </summary>
 public sealed record CatalogMenuItemDto(Guid Id, Guid MenuId, Guid? SectionId, Guid ProductId,
     string ProductName, string? ProductNameUrdu, bool ProductIsActive,
-    int DisplayOrder, decimal? Price, decimal? ResolvedPrice, string Currency,
+    int DisplayOrder, decimal? Price, decimal? ResolvedPrice,
+    decimal? DisplayPrice, bool HasVariants, decimal? VariantFromPrice, string Currency,
     string? Description, string? DescriptionUrdu, bool IsAvailable,
     bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
     DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
@@ -164,6 +178,31 @@ public sealed record UpdateCatalogMenuItemRequest(Guid? SectionId, decimal? Pric
 public sealed record CatalogMenuDetailDto(CatalogMenuDto Menu, IReadOnlyList<CatalogMenuSectionDto> Sections,
     IReadOnlyList<CatalogMenuItemDto> Items, IReadOnlyList<Guid> BranchIds);
 
+/// <summary>Atomic menu reorder (P4/QA-04): the FULL ordered section ids of
+/// the menu plus, per section (SectionId null = the unsectioned group), the
+/// FULL ordered item ids placed there. Together they must be an exact
+/// permutation of the menu's sections and items — anything else is refused
+/// whole, nothing partially reorders. An item listed under a different
+/// section than it currently sits in MOVES to that section. One transaction,
+/// one draft-version bump, one audit row. ConcurrencyStamp is the menu stamp
+/// the editor loaded; validated when supplied (409 on mismatch).</summary>
+public sealed record ReorderCatalogMenuRequest(IReadOnlyList<Guid> SectionIds,
+    IReadOnlyList<ReorderCatalogMenuSectionItems> ItemsBySection,
+    Guid? ConcurrencyStamp = null);
+
+/// <summary>One section's ordered items in a reorder (null SectionId = unsectioned).</summary>
+public sealed record ReorderCatalogMenuSectionItems(Guid? SectionId, IReadOnlyList<Guid> ItemIds);
+
+/// <summary>Optional body for menu publish/unpublish/archive (P7/SEC-05):
+/// the menu concurrency stamp the caller loaded, validated when supplied.
+/// The endpoints also accept ?concurrencyStamp= and an absent/empty body.</summary>
+public sealed record CatalogMenuActionRequest(Guid? ConcurrencyStamp = null);
+
+/// <summary>One structured publish-validation problem (P5/BE-05): a stable
+/// code, the plain-words message (the same text the failure detail carries),
+/// and the product it blames when one product is to blame.</summary>
+public sealed record CatalogPublishProblemDto(string Code, string Message, string? ProductName = null);
+
 public sealed record CatalogAuditDto(Guid Id, Guid TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
 
@@ -175,7 +214,11 @@ public sealed record CatalogFailure(string Code, string Message, int HttpStatus,
     // missing ones and are reported identically, so nothing cross-tenant
     // can leak). The endpoint maps them into the problem's extension data.
     // Null for every failure that blames no specific ids.
-    IReadOnlyList<Guid>? OffendingIds = null);
+    IReadOnlyList<Guid>? OffendingIds = null,
+    // P5/BE-05: structured publish problems, mapped by the endpoint into the
+    // problem's "problems" extension. Null for every other failure; the
+    // Message/detail shape is unchanged for existing consumers.
+    IReadOnlyList<CatalogPublishProblemDto>? Problems = null);
 
 public sealed class CatalogResult<T>
 {
@@ -204,6 +247,12 @@ public sealed class CatalogResult<T>
     /// the endpoint into the problem's extension data.</summary>
     public static CatalogResult<T> Fail(string code, string message, int httpStatus, IReadOnlyList<Guid> offendingIds)
         => new(default, new CatalogFailure(code, message, httpStatus, offendingIds));
+
+    /// <summary>A publish-validation failure carrying its structured problems
+    /// (P5/BE-05) alongside the unchanged human-readable message.</summary>
+    public static CatalogResult<T> FailWithProblems(string code, string message, int httpStatus,
+        IReadOnlyList<CatalogPublishProblemDto> problems)
+        => new(default, new CatalogFailure(code, message, httpStatus, Problems: problems));
 }
 
 /// <summary>
@@ -259,13 +308,13 @@ public interface ICatalogService
     Task<CatalogResult<CatalogMenuDto>> CreateMenuAsync(CreateCatalogMenuRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuDetailDto>> GetMenuAsync(Guid menuId, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuDto>> UpdateMenuAsync(Guid menuId, UpdateCatalogMenuRequest request, CancellationToken ct = default);
-    Task<CatalogResult<CatalogMenuDto>> ArchiveMenuAsync(Guid menuId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuDto>> ArchiveMenuAsync(Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default);
 
     /// <summary>Publishes the menu's draft (CAT-12): validates the composed menu,
     /// then ATOMICALLY writes the immutable snapshot and flips the menu's
     /// published pointer. No auto-publish ever happens on edit — this explicit
     /// operation is the only way draft content reaches customers.</summary>
-    Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(Guid menuId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default);
 
     /// <summary>Takes a published menu offline (D-146B): clears the published
     /// pointer so customers stop seeing it, WITHOUT archiving or touching the
@@ -276,7 +325,7 @@ public interface ICatalogService
     /// the publish gate otherwise lacks — a menu whose last sellable item is
     /// removed cannot re-publish, so without unpublish its stale snapshot
     /// stayed live forever.</summary>
-    Task<CatalogResult<CatalogMenuDto>> UnpublishMenuAsync(Guid menuId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuDto>> UnpublishMenuAsync(Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default);
 
     /// <summary>The menus placing one product (D-146B) — the read a product
     /// editor needs to republish exactly the live menus its edit touched,
@@ -296,6 +345,10 @@ public interface ICatalogService
     Task<CatalogResult<CatalogMenuItemDto>> AddMenuItemAsync(Guid menuId, CreateCatalogMenuItemRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuItemDto>> UpdateMenuItemAsync(Guid menuId, Guid itemId, UpdateCatalogMenuItemRequest request, CancellationToken ct = default);
     Task<CatalogResult<bool>> RemoveMenuItemAsync(Guid menuId, Guid itemId, CancellationToken ct = default);
+
+    /// <summary>Atomically reorders a menu's sections and items (P4/QA-04) —
+    /// see <see cref="ReorderCatalogMenuRequest"/>. Answers the full menu detail.</summary>
+    Task<CatalogResult<CatalogMenuDetailDto>> ReorderMenuAsync(Guid menuId, ReorderCatalogMenuRequest request, CancellationToken ct = default);
 
     // Variants (Phase 3) -----------------------------------------------------
 
@@ -336,7 +389,7 @@ public interface ICatalogService
 
     Task<CatalogResult<IReadOnlyList<CatalogBranchItemOverrideDto>>> ListBranchOverridesAsync(Guid menuId, Guid itemId, CancellationToken ct = default);
     Task<CatalogResult<CatalogBranchItemOverrideDto>> SetBranchOverrideAsync(Guid menuId, Guid itemId, Guid branchId, SetCatalogBranchOverrideRequest request, CancellationToken ct = default);
-    Task<CatalogResult<bool>> ClearBranchOverrideAsync(Guid menuId, Guid itemId, Guid branchId, CancellationToken ct = default);
+    Task<CatalogResult<bool>> ClearBranchOverrideAsync(Guid menuId, Guid itemId, Guid branchId, Guid? concurrencyStamp = null, CancellationToken ct = default);
 
     // Staff published menu (B7, 2026-12-11) ----------------------------------
 
@@ -368,16 +421,19 @@ public sealed record CatalogStaffModifierGroupDto(Guid GroupId, string Name, str
 /// <summary>One size/variant on the staff published menu (B7): absolute price as frozen.</summary>
 public sealed record CatalogStaffVariantDto(Guid VariantId, string Name, string? NameUrdu, decimal Price);
 
-/// <summary>One item on the staff published menu (B7). Price is the DISPLAY
-/// price for the requested branch context (CatalogPricing.ResolveDisplayPrice:
-/// branch override for unsized items, lowest size price for sized ones) —
-/// exactly the leg checkout composes from, so display == charged. Null Price
-/// = no price leg (not sellable). IsAvailable is the EFFECTIVE availability
+/// <summary>One item on the staff published menu (B7). PRICE-LEG
+/// SEPARATION (review C-2/H-1/H-2): Price is the BASE LEG for the requested
+/// branch context (branch override, else item price, else product base
+/// price; nullable, NO variant minimum, NO mandatory extras).
+/// DisplayPrice is the composed "from" price — (lowest variant price when
+/// sized, else the base leg) plus the mandatory-modifier minimum — the
+/// cheapest unit checkout can charge; null when no leg/variant prices it.
+/// Variant prices themselves are unchanged. IsAvailable is the EFFECTIVE availability
 /// for the branch (item leg AND branch leg); channel flags are the item's
 /// frozen applicability.</summary>
 public sealed record CatalogStaffMenuItemDto(Guid MenuItemId, Guid ProductId, string Name, string? NameUrdu,
     string? Description, string? DescriptionUrdu, string? ImageUrl,
-    decimal? Price, string Currency, bool IsAvailable,
+    decimal? Price, decimal? DisplayPrice, string Currency, bool IsAvailable,
     bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
     IReadOnlyList<CatalogStaffVariantDto> Variants,
     IReadOnlyList<CatalogStaffModifierGroupDto> ModifierGroups);
@@ -523,10 +579,14 @@ public sealed record CatalogProductDetailDto(CatalogProductDto Product,
 /// availability leg, kept as separate concepts (D-076 decisions 3 and 4).
 /// </summary>
 public sealed record CatalogBranchItemOverrideDto(Guid Id, Guid MenuItemId, Guid BranchId,
-    decimal? Price, bool IsAvailable, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+    decimal? Price, bool IsAvailable, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    // P7/SEC-05: the row's concurrency stamp, for guarded replace/clear.
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Sets (creates or replaces) a branch's override for one menu item.</summary>
-public sealed record SetCatalogBranchOverrideRequest(decimal? Price, bool IsAvailable = true);
+public sealed record SetCatalogBranchOverrideRequest(decimal? Price, bool IsAvailable = true,
+    // P7/SEC-05: stamp of the override being replaced; validated when supplied.
+    Guid? ConcurrencyStamp = null);
 
 // ---------------------------------------------------------------------------
 // Bulk menu edits (A-08, D-132 — PRD §3)
@@ -681,12 +741,43 @@ public static class CatalogPricing
             lowest = lowest is null || price < lowest.Value ? price : lowest;
         return lowest ?? ResolveBasePrice(branchOverridePrice, menuItemPrice, productBasePrice);
     }
+
+    /// <summary>The cheapest mandatory-modifier addition a customer cannot
+    /// avoid (P5/BE-03): per group, the sum of the MinSelections cheapest
+    /// deltas (clamped to the choices offered — an unsatisfiable group is a
+    /// publish problem, not a display-price invention). Optional groups
+    /// (MinSelections 0) add nothing.</summary>
+    public static decimal MandatoryModifierMinimum(
+        IEnumerable<(int MinSelections, IEnumerable<decimal> Deltas)> groups)
+    {
+        var total = 0m;
+        foreach (var (min, deltas) in groups)
+        {
+            if (min <= 0) continue;
+            total += deltas.OrderBy(d => d).Take(min).Sum();
+        }
+        return total;
+    }
+
+    /// <summary>Display price INCLUDING the mandatory-modifier minimum
+    /// (P5/BE-03): the cheapest amount a customer can actually be charged
+    /// for one unit — lowest variant (or resolved base) plus the cheapest
+    /// required choices. Charged pricing (ComposeUnitPrice) is unchanged;
+    /// a null base/variant leg stays null however large the deltas are.</summary>
+    public static decimal? ResolveDisplayPrice(decimal? branchOverridePrice, decimal? menuItemPrice,
+        decimal? productBasePrice, IEnumerable<decimal> variantPrices, decimal mandatoryModifierMinimum)
+    {
+        var display = ResolveDisplayPrice(branchOverridePrice, menuItemPrice, productBasePrice, variantPrices);
+        return display is null ? null : display.Value + mandatoryModifierMinimum;
+    }
 }
 
 /// <summary>Replaces a menu's branch assignment (CAT-10): the full set of branch
 /// ids the menu is assigned to. An EMPTY set means the menu applies to ALL of the
 /// store's branches (decision 4) — assignment narrows, never widens.</summary>
-public sealed record SetCatalogMenuBranchesRequest(IReadOnlyList<Guid> BranchIds);
+public sealed record SetCatalogMenuBranchesRequest(IReadOnlyList<Guid> BranchIds,
+    // P7/SEC-05: the menu stamp the editor loaded; validated when supplied.
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>The lifecycle of an Excel import session (CAT-13): Staged (uploaded,
 /// parsed, awaiting the merchant's review) → Confirmed (applied into a DRAFT
@@ -720,7 +811,12 @@ public sealed record CatalogImportRowDto(Guid Id, string SheetName, int RowNumbe
     // for them) reads null/empty here and behaves exactly as before.
     string? ImageUrl = null,
     IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // P6/BE-09: non-blocking staging warnings computed from the row itself
+    // (duplicate variant candidates / modifier groups / modifiers that
+    // confirm will skip and report). Null when the row carries none. These
+    // never block confirm — unlike Error, which does.
+    IReadOnlyList<string>? Warnings = null);
 
 /// <summary>One modifier inside an import row's modifier-group spec (B-22,
 /// D-128): the product modifier contract's shape, simplified for the import
@@ -792,7 +888,14 @@ public sealed record ConfirmCatalogImportRequest(Guid? TargetMenuId = null);
 /// (catalog.import_rows_invalid before anything is written, or
 /// catalog.import_confirm_failed with a full rollback) and applies nothing,
 /// leaving the session staged for a corrected retry.</summary>
-public sealed record CatalogImportConfirmResultDto(Guid SessionId, int Applied, int Skipped, int Failed);
+public sealed record CatalogImportConfirmResultDto(Guid SessionId, int Applied, int Skipped, int Failed,
+    // P6/BE-09: everything confirm skipped or did not apply while still
+    // counting the row applied — duplicate/invalid variant candidates,
+    // duplicate modifier groups/modifiers, and price changes to EXISTING
+    // variants/groups that import deliberately does not overwrite. Plain
+    // words, one entry per skip. Null on an idempotent re-confirm (the
+    // recorded outcome carries counts only) and when nothing was skipped.
+    IReadOnlyList<string>? Details = null);
 
 /// <summary>A generated file (export): content bytes, download name, media type.</summary>
 public sealed record CatalogFileDto(byte[] Content, string FileName, string ContentType);
@@ -850,12 +953,14 @@ public sealed record CatalogPublicModifierGroupDto(string Name, string? NameUrdu
 
 /// <summary>
 /// One orderable item on the public menu: the product's display identity, the
-/// display price FOR THIS READ (branch context applied — decision 3), currency,
-/// and the sellable configuration (variants, modifier groups). Price is the
-/// resolved DISPLAY price (CatalogPricing.ResolveDisplayPrice): the resolved
-/// base price when a base leg exists, otherwise — for an item priced only by
-/// its variants — the lowest variant price as the "from" price, with every
-/// variant's exact price carried in Variants. An item appears only when it is
+/// prices FOR THIS READ (branch context applied — decision 3), currency,
+/// and the sellable configuration (variants, modifier groups). PRICE-LEG
+/// SEPARATION (review C-2/H-1/H-2): Price is the BASE LEG (branch override,
+/// else item price, else product base price; nullable — a variant-only item
+/// carries null here, NO variant minimum and NO mandatory extras folded
+/// in). DisplayPrice is the composed "from" price: (lowest variant price
+/// when sized, else the base leg) plus the mandatory-modifier minimum,
+/// with every variant's exact price carried in Variants. An item appears only when it is
 /// orderable in this context: every availability leg composed server-side
 /// passed and at least one price leg exists (decision 4, D-078/F-1). No
 /// product/menu/item Guids — the snapshot's own ordering is the address,
@@ -870,7 +975,7 @@ public sealed record CatalogPublicModifierGroupDto(string Name, string? NameUrdu
 /// mismatch is a refusal, never a wrong-item order.
 /// </summary>
 public sealed record CatalogPublicMenuItemDto(string Name, string? NameUrdu, string? Description,
-    string? DescriptionUrdu, string? ImageUrl, decimal Price, string Currency,
+    string? DescriptionUrdu, string? ImageUrl, decimal? Price, decimal? DisplayPrice, string Currency,
     IReadOnlyList<CatalogPublicVariantDto> Variants, IReadOnlyList<CatalogPublicModifierGroupDto> ModifierGroups,
     string OrderCode);
 

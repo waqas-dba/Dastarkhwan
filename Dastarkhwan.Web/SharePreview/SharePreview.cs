@@ -1,5 +1,7 @@
 using System.Net;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Endpoints;
@@ -33,7 +35,11 @@ public sealed record SharePreviewTags(
     string Title,
     string Description,
     string ImageUrl,
-    string PageUrl);
+    string PageUrl,
+    // Store pages only: schema.org Restaurant JSON-LD built from the same
+    // public allow-list (never for brand/table previews, which must stay
+    // generic so they leak nothing about a hidden store or table).
+    string? JsonLd = null);
 
 public static class SharePreviewTagBuilder
 {
@@ -76,11 +82,19 @@ public static class SharePreviewTagBuilder
                 ? $"See the menu and order from {profile.Name} in {city}."
                 : $"See the menu and order from {profile.Name}.");
         var image = FirstNonBlank(profile.CoverUrl, profile.LogoUrl, DefaultImagePath)!;
+        // Canonical URL always names the store's CURRENT slug (an alias link
+        // still works, but search engines consolidate on the canonical page).
+        var canonicalPath = branch is null
+            ? $"/s/{Uri.EscapeDataString(profile.Slug)}"
+            : $"/s/{Uri.EscapeDataString(profile.Slug)}/b/{Uri.EscapeDataString(branch.Code)}";
+        var pageUrl = Absolute(baseUrl, canonicalPath);
+        var imageUrl = Absolute(baseUrl, image);
         return new SharePreviewTags(
             Truncate(title, 90),
             Truncate(description!, 200),
-            Absolute(baseUrl, image),
-            Absolute(baseUrl, pagePath));
+            imageUrl,
+            pageUrl,
+            BuildRestaurantJsonLd(profile, branch, description!, pageUrl, imageUrl));
     }
 
     /// <summary>Renders the meta block injected into the shell's head.</summary>
@@ -101,6 +115,11 @@ public static class SharePreviewTagBuilder
         Meta("name", "twitter:title", tags.Title);
         Meta("name", "twitter:description", tags.Description);
         Meta("name", "twitter:image", tags.ImageUrl);
+        sb.Append("    <link rel=\"canonical\" href=\"")
+          .Append(WebUtility.HtmlEncode(tags.PageUrl)).AppendLine("\" />");
+        if (!string.IsNullOrWhiteSpace(tags.JsonLd))
+            sb.Append("    <script type=\"application/ld+json\">")
+              .Append(tags.JsonLd).AppendLine("</script>");
         return sb.ToString();
     }
 
@@ -142,6 +161,58 @@ public static class SharePreviewTagBuilder
         $"    <p>{WebUtility.HtmlEncode(tags.Description)}</p>\n" +
         $"    <p><a href=\"{WebUtility.HtmlEncode(tags.PageUrl)}\">Open</a></p>\n" +
         "  </body>\n</html>\n";
+
+    /// <summary>schema.org Restaurant structured data from the public
+    /// allow-list only — name, description, canonical URL, image, public
+    /// phone, and the branch's public address/marker when present. No
+    /// ratings, prices or opening-hours claims are invented here.</summary>
+    private static string BuildRestaurantJsonLd(
+        StorePublicProfileDto profile,
+        StorePublicBranchDto? branch,
+        string description,
+        string pageUrl,
+        string imageUrl)
+    {
+        var shown = branch
+            ?? profile.Branches.FirstOrDefault(b => b.IsMain)
+            ?? profile.Branches.FirstOrDefault();
+        var data = new Dictionary<string, object?>
+        {
+            ["@context"] = "https://schema.org",
+            ["@type"] = "Restaurant",
+            ["name"] = branch is null ? profile.Name : $"{profile.Name} ({branch.Name})",
+            ["description"] = Truncate(description, 200),
+            ["url"] = pageUrl,
+            ["image"] = imageUrl,
+        };
+        var phone = FirstNonBlank(shown?.Phone, profile.Phone);
+        if (phone is not null) data["telephone"] = phone;
+        if (shown?.Address is { } address)
+        {
+            var street = string.Join(", ", new[]
+                { address.Building, address.Street, address.Locality, address.Landmark }
+                .Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v!.Trim()));
+            var postal = new Dictionary<string, object?> { ["@type"] = "PostalAddress" };
+            if (street.Length > 0) postal["streetAddress"] = street;
+            if (!string.IsNullOrWhiteSpace(address.City)) postal["addressLocality"] = address.City.Trim();
+            if (!string.IsNullOrWhiteSpace(address.Province)) postal["addressRegion"] = address.Province.Trim();
+            if (!string.IsNullOrWhiteSpace(address.PostalCode)) postal["postalCode"] = address.PostalCode.Trim();
+            if (!string.IsNullOrWhiteSpace(address.Country)) postal["addressCountry"] = address.Country.Trim();
+            if (postal.Count > 1) data["address"] = postal;
+        }
+        if (shown?.Latitude is { } lat && shown.Longitude is { } lng)
+            data["geo"] = new Dictionary<string, object?>
+            {
+                ["@type"] = "GeoCoordinates",
+                ["latitude"] = lat,
+                ["longitude"] = lng,
+            };
+        // Escape every "<" so owner text can never close or comment-escape
+        // the script element (\u003c is the same character to JSON parsers).
+        return JsonSerializer.Serialize(data,
+            new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping })
+            .Replace("<", "\\u003c", StringComparison.Ordinal);
+    }
 
     public static string Absolute(string baseUrl, string pathOrUrl)
     {

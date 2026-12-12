@@ -1,4 +1,5 @@
 using Xunit;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Validation;
 
@@ -86,10 +87,10 @@ public sealed class OrdersOperationValidatorTests
     [Fact]
     public void Fulfillment_ReasonLengthOnly()
     {
-        Assert.True(_fulfillment.Validate(new AdvanceFulfillmentRequest(FulfillmentStatus.Dispatched)).IsValid);
+        Assert.True(_fulfillment.Validate(new AdvanceFulfillmentRequest((FulfillmentStatus)(int)DeliveryStatus.Dispatched)).IsValid);
 
         var over = _fulfillment.Validate(new AdvanceFulfillmentRequest(
-            FulfillmentStatus.DeliveryFailed, null, new string('r', 501)));
+            (FulfillmentStatus)(int)DeliveryStatus.DeliveryFailed, null, new string('r', 501)));
         Assert.False(over.IsValid);
         Assert.Equal("The reason exceeds its maximum length of 500 characters.", over.Errors[0].ErrorMessage);
     }
@@ -236,10 +237,6 @@ public sealed class OrdersOperationValidatorTests
     [Fact]
     public void RuleFreeValidators_AcceptEverything()
     {
-        Assert.True(new AssignOrderRiderRequestValidator().Validate(
-            new AssignOrderRiderRequest(null)).IsValid);
-        Assert.True(new AssignOrderRiderRequestValidator().Validate(
-            new AssignOrderRiderRequest(Guid.NewGuid())).IsValid);
         Assert.True(new AssignSessionWaiterRequestValidator().Validate(
             new AssignSessionWaiterRequest(null)).IsValid);
         Assert.True(new PublicOrderStatusRequestValidator().Validate(

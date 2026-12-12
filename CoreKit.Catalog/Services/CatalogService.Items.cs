@@ -37,13 +37,26 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuSectionDto>("catalog.validation", error);
 
         var name = CleanText(request.Name)!;
-        if (await _db.MenuSections.AnyAsync(x => x.MenuId == menu!.Id && x.Name == name, ct))
+        // BE-13: section identity is case-insensitive for the merchant (the
+        // import section cache already matches this way) — "Burgers" and
+        // "burgers" must not coexist. Checked in memory (a menu's section
+        // set is small); the exact-name unique index stays the race backstop.
+        var existingSections = await _db.MenuSections.AsNoTracking()
+            .Where(x => x.MenuId == menu!.Id).ToListAsync(ct);
+        if (existingSections.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)))
             return Fail<CatalogMenuSectionDto>("catalog.section_name_taken", "A section with that name already exists on this menu.", 409);
 
         var row = new CatalogMenuSection
         {
             Id = Guid.NewGuid(), MenuId = menu!.Id, Name = name, NameUrdu = CleanText(request.NameUrdu),
-            DisplayOrder = request.DisplayOrder, IsActive = true, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            // QA-02 append-order: the default DisplayOrder (0) means "put it
+            // after what exists" once anything exists — imported/added
+            // sections keep creation (sheet) order instead of all tying at 0.
+            // An explicit non-zero order is honoured as supplied.
+            DisplayOrder = request.DisplayOrder == 0 && existingSections.Count > 0
+                ? existingSections.Max(x => x.DisplayOrder) + 1
+                : request.DisplayOrder,
+            IsActive = true, CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.MenuSections.Add(row);
         TouchMenu(menu);
@@ -77,8 +90,14 @@ public sealed partial class CatalogService
             return stale;
 
         var name = CleanText(request.Name)!;
-        if (await _db.MenuSections.AnyAsync(x => x.MenuId == menu!.Id && x.Name == name && x.Id != row.Id, ct))
+        var siblingNames = await _db.MenuSections.AsNoTracking()
+            .Where(x => x.MenuId == menu!.Id && x.Id != row.Id).Select(x => x.Name).ToListAsync(ct);
+        if (siblingNames.Any(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase)))
             return Fail<CatalogMenuSectionDto>("catalog.section_name_taken", "A section with that name already exists on this menu.", 409);
+        // BE-15: identical replace — no revision bump, no audit.
+        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+            && row.DisplayOrder == request.DisplayOrder)
+            return CatalogResult<CatalogMenuSectionDto>.Success(ToDto(row));
 
         row.Name = name;
         row.NameUrdu = CleanText(request.NameUrdu);
@@ -160,10 +179,21 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuItemDto>("catalog.duplicate_item",
                 "That product is already placed in this section of the menu; place it in another section or update the existing placement.", 409);
 
+        // QA-02 append-order within the item's section group (unsectioned is
+        // its own group): default 0 appends after the group's current max,
+        // so adds/imports keep arrival order; explicit non-zero is honoured.
+        var displayOrder = request.DisplayOrder;
+        if (displayOrder == 0)
+        {
+            var groupOrders = await _db.MenuItems.AsNoTracking()
+                .Where(x => x.MenuId == menu!.Id && x.SectionId == request.SectionId)
+                .Select(x => x.DisplayOrder).ToListAsync(ct);
+            if (groupOrders.Count > 0) displayOrder = groupOrders.Max() + 1;
+        }
         var row = new CatalogMenuItem
         {
             Id = Guid.NewGuid(), MenuId = menu!.Id, SectionId = request.SectionId, ProductId = request.ProductId,
-            DisplayOrder = request.DisplayOrder, Price = request.Price,
+            DisplayOrder = displayOrder, Price = request.Price,
             Description = CleanText(request.Description), DescriptionUrdu = CleanText(request.DescriptionUrdu),
             IsAvailable = request.IsAvailable, DineIn = request.DineIn, Takeaway = request.Takeaway,
             WhatsAppOrdering = request.WhatsAppOrdering, Delivery = request.Delivery,
@@ -184,7 +214,7 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuItemDto>("catalog.duplicate_item",
                 "That product is already placed in this section of the menu; place it in another section or update the existing placement.", 409);
         }
-        return CatalogResult<CatalogMenuItemDto>.Success(ToDto(row, product));
+        return CatalogResult<CatalogMenuItemDto>.Success(await ToItemDtoAsync(row, product, ct));
     }
 
     public async Task<CatalogResult<CatalogMenuItemDto>> UpdateMenuItemAsync(Guid menuId, Guid itemId, UpdateCatalogMenuItemRequest request, CancellationToken ct = default)
@@ -215,8 +245,22 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuItemDto>("catalog.duplicate_item",
                 "That product is already placed in this section of the menu.", 409);
 
+        // BE-15: identical replace — no revision bump, no audit.
+        if (row.SectionId == request.SectionId && row.Price == request.Price
+            && row.Description == CleanText(request.Description)
+            && row.DescriptionUrdu == CleanText(request.DescriptionUrdu)
+            && row.DisplayOrder == request.DisplayOrder
+            && row.IsAvailable == request.IsAvailable && row.DineIn == request.DineIn
+            && row.Takeaway == request.Takeaway && row.WhatsAppOrdering == request.WhatsAppOrdering
+            && row.Delivery == request.Delivery)
+        {
+            var currentProduct = await ProductRowAsync(scope, row.ProductId, ct);
+            return CatalogResult<CatalogMenuItemDto>.Success(await ToItemDtoAsync(row, currentProduct, ct));
+        }
+
         // A price-bearing change is audited distinctly (spec §16).
         var priceChanged = row.Price != request.Price;
+        var oldItemPrice = row.Price;
         row.SectionId = request.SectionId;
         row.Price = request.Price;
         row.Description = CleanText(request.Description);
@@ -230,7 +274,8 @@ public sealed partial class CatalogService
         Touch(row);
         TouchMenu(menu!);
         StageAudit(scope.Store.StoreId, priceChanged ? "catalog.menu_item_price_changed" : "catalog.menu_item_updated",
-            "menu_item", row.Id, null);
+            "menu_item", row.Id,
+            priceChanged ? $"price {FormatNullableMoney(oldItemPrice)} -> {FormatNullableMoney(request.Price)}" : null);
         try
         {
             if (await TrySaveAsync<CatalogMenuItemDto>(ct) is { } conflict) return conflict;
@@ -242,7 +287,7 @@ public sealed partial class CatalogService
                 "That product is already placed in this section of the menu.", 409);
         }
         var product = await ProductRowAsync(scope, row.ProductId, ct);
-        return CatalogResult<CatalogMenuItemDto>.Success(ToDto(row, product));
+        return CatalogResult<CatalogMenuItemDto>.Success(await ToItemDtoAsync(row, product, ct));
     }
 
     public async Task<CatalogResult<bool>> RemoveMenuItemAsync(Guid menuId, Guid itemId, CancellationToken ct = default)

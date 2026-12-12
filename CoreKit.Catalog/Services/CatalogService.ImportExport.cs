@@ -124,12 +124,26 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         for (var i = 0; i < input.Count; i++)
         {
             var row = input[i];
-            var candidates = row.VariantCandidates ?? Array.Empty<CatalogImportVariantCandidateDto>();
-            var productName = CleanText(row.ProductName) ?? string.Empty;
+            // BE-11: a client that parsed our own export carries the
+            // formula-neutralization prefix on EVERY text cell (section,
+            // product, Urdu, description, variant-column headers) — reverse
+            // it on all of them, not just the product name.
+            var candidates = (row.VariantCandidates ?? Array.Empty<CatalogImportVariantCandidateDto>())
+                .Select(c => c is null
+                    ? new CatalogImportVariantCandidateDto(string.Empty, null)
+                    : c with
+                {
+                    ColumnName = DenormalizeSpreadsheetFormula(CleanText(c.ColumnName) ?? string.Empty)
+                })
+                .ToArray();
+            var productName = DenormalizeSpreadsheetFormula(CleanText(row.ProductName) ?? string.Empty);
             var sheetName = CleanText(row.SheetName) ?? "Sheet1";
-            var sectionName = CleanText(row.SectionName);
-            var nameUrdu = CleanText(row.NameUrdu);
-            var description = CleanText(row.Description);
+            var sectionName = CleanText(row.SectionName) is { } rawSection
+                ? DenormalizeSpreadsheetFormula(rawSection) : null;
+            var nameUrdu = CleanText(row.NameUrdu) is { } rawUrdu
+                ? DenormalizeSpreadsheetFormula(rawUrdu) : null;
+            var description = CleanText(row.Description) is { } rawDescription
+                ? DenormalizeSpreadsheetFormula(rawDescription) : null;
             // B-22: the richer fields stage through the same row validation —
             // a bad image URL, over-length prep notes or an invalid modifier
             // spec become the row's review error, never a confirm-time loss.
@@ -244,6 +258,11 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogImportRowDto>("catalog.validation", "Row details are required.");
+        // BE-19: an undefined Resolution enum value (a raw number the client
+        // invented) is rejected, never stored to be misread at confirm.
+        if (!Enum.IsDefined(request.Resolution))
+            return Fail<CatalogImportRowDto>("catalog.validation",
+                "The row resolution is not a known value.");
         var session = await SessionRowAsync(scope!, sessionId, ct);
         if (session is null)
             return Fail<CatalogImportRowDto>("catalog.not_found", "Import session was not found.", 404);
@@ -260,6 +279,8 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (row is null)
             return Fail<CatalogImportRowDto>("catalog.not_found", "Import row was not found.", 404);
 
+        var oldPrice = row.Price;
+        var oldResolution = row.Resolution;
         var sectionName = CleanText(request.SectionName);
         var productName = CleanText(request.ProductName) ?? string.Empty;
         var nameUrdu = CleanText(request.NameUrdu);
@@ -302,7 +323,34 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         row.ModifierGroupsJson = request.ModifierGroups is null || request.ModifierGroups.Count == 0
             ? null : JsonSerializer.Serialize(request.ModifierGroups);
         row.PrepNotes = ClampToColumn(prepNotes, 1000);
-        if (await TrySaveAsync<CatalogImportRowDto>(ct) is { } conflict) return conflict;
+        // SEC-07: row edits are audited, with the price/resolution movement.
+        StageAudit(scope!.Store.StoreId, "catalog.import_row_updated", "import_row", row.Id,
+            $"price {FormatNullableMoney(oldPrice)} -> {FormatNullableMoney(row.Price)}; "
+            + $"resolution {oldResolution} -> {row.Resolution}");
+        // BE-10: the edit commits only while the session is still Staged and
+        // unclaimed. The conditional update takes the session row lock for
+        // the transaction, so a confirm claiming concurrently either blocks
+        // until this edit commits (and then re-reads the edited rows) or
+        // wins first and this edit matches nothing and refuses — an edit can
+        // never commit against an in-flight confirm.
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        var stillStaged = await _db.ImportSessions
+            .Where(x => x.Id == session.Id && x.StoreId == scope.Store.StoreId
+                && x.Status == CatalogImportStatus.Staged && x.ConfirmationKey == null)
+            .ExecuteUpdateAsync(x => x.SetProperty(v => v.FileName, session.FileName), ct);
+        if (stillStaged != 1)
+        {
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<CatalogImportRowDto>("catalog.import_confirm_in_progress",
+                "Another confirm of this import is already in progress.", 409);
+        }
+        if (await TrySaveAsync<CatalogImportRowDto>(ct) is { } conflict)
+        {
+            await tx.RollbackAsync(ct);
+            return conflict;
+        }
+        await tx.CommitAsync(ct);
         return CatalogResult<CatalogImportRowDto>.Success(ToRowDto(row));
     }
 
@@ -344,6 +392,9 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // halfway through.
         var rows = session.Rows.OrderBy(x => x.SheetName, StringComparer.Ordinal)
             .ThenBy(x => x.RowNumber).ToArray();
+        if (rows.Any(row => !Enum.IsDefined(row.Resolution)))
+            return Fail<CatalogImportConfirmResultDto>("catalog.validation",
+                "A staged row carries an unknown resolution; edit it before confirming.", 422);
         var blocked = rows.Count(row => row.Error is not null
             && EffectiveResolution(row) != CatalogImportRowResolution.Skip);
         if (blocked > 0)
@@ -385,12 +436,19 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         //    applied, the claim rolls back with it, and the session is Staged
         //    and retryable — never half-applied, never closed over a failure.
         var claimKey = Guid.NewGuid();
-        var applied = 0; var skipped = 0;
         var strategy = _db.Database.CreateExecutionStrategy();
         try
         {
             return await strategy.ExecuteAsync(async () =>
             {
+                // L-3: counters/details live INSIDE the execution-strategy
+                // delegate and reset on every attempt — a transient-failure
+                // retry re-runs the whole apply, and counts/details captured
+                // outside would double-count the rolled-back attempt.
+                var applied = 0; var skipped = 0;
+                // BE-09: every skip/non-application inside an applied row,
+                // in plain words, returned on the result instead of vanishing.
+                var details = new List<string>();
                 await using var tx = await _db.Database.BeginTransactionAsync(ct);
                 var claimed = await _db.ImportSessions
                     .Where(x => x.Id == session.Id && x.StoreId == scope!.Store.StoreId
@@ -398,13 +456,26 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                     .ExecuteUpdateAsync(s => s.SetProperty(x => x.ConfirmationKey, claimKey), ct);
                 if (claimed != 1) throw new ImportClaimLostException();
 
+                // BE-10: re-read the rows AFTER the claim, inside the
+                // transaction — a row edit that committed just before the
+                // claim is what this confirm applies, never the stale copy
+                // loaded before it. A fresh error row aborts the confirm.
+                var freshRows = await _db.ImportRows.AsNoTracking()
+                    .Where(x => x.SessionId == session.Id)
+                    .OrderBy(x => x.SheetName).ThenBy(x => x.RowNumber)
+                    .ToListAsync(ct);
+                if (freshRows.Any(row => !Enum.IsDefined(row.Resolution)
+                        || (row.Error is not null
+                            && EffectiveResolution(row) != CatalogImportRowResolution.Skip)))
+                    throw new ImportApplyFailedException();
+
                 var sectionCache = new Dictionary<string, Guid?>(StringComparer.OrdinalIgnoreCase);
                 // Products created by THIS confirm, by normalized name: a second
                 // row in the same file naming the same new product applies as an
                 // update of the product the first row just created — never as a
                 // duplicate product.
                 var createdByName = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
-                foreach (var row in rows)
+                foreach (var row in freshRows)
                 {
                     var resolution = EffectiveResolution(row);
                     if (resolution == CatalogImportRowResolution.Skip) { skipped++; continue; }
@@ -415,8 +486,8 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                         resolution = CatalogImportRowResolution.UpdateMatched;
                     }
                     var ok = resolution == CatalogImportRowResolution.UpdateMatched
-                        ? await ApplyUpdateMatchedAsync(scope!, target, row, sectionCache, ct)
-                        : await ApplyAddNewAsync(scope!, target, row, sectionCache, createdByName, ct);
+                        ? await ApplyUpdateMatchedAsync(scope!, target, row, sectionCache, details, ct)
+                        : await ApplyAddNewAsync(scope!, target, row, sectionCache, createdByName, details, ct);
                     if (!ok) throw new ImportApplyFailedException();
                     applied++;
                 }
@@ -433,11 +504,13 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 toClose.TargetMenuId = target.Id;
                 toClose.ConfirmationKey = claimKey;
                 StageAudit(scope!.Store.StoreId, "catalog.import_confirmed", "import_session", session.Id,
-                    $"applied {applied}, skipped {skipped}");
+                    $"applied {applied}, skipped {skipped}"
+                    + (details.Count > 0 ? $", {details.Count} detail(s) not applied" : string.Empty));
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
                 return CatalogResult<CatalogImportConfirmResultDto>.Success(
-                    new CatalogImportConfirmResultDto(session.Id, applied, skipped, 0));
+                    new CatalogImportConfirmResultDto(session.Id, applied, skipped, 0,
+                        details.Count > 0 ? details.ToArray() : null));
             });
         }
         catch (ImportClaimLostException)
@@ -490,7 +563,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     private async Task<bool> ApplyAddNewAsync(
         Scope scope, CatalogMenu target, CatalogImportRow row,
         Dictionary<string, Guid?> sectionCache, Dictionary<string, Guid> createdByName,
-        CancellationToken ct)
+        List<string> details, CancellationToken ct)
     {
         // B-22: the row's image URL and prep notes land on the new product
         // through the same create path every product takes.
@@ -500,15 +573,15 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (!created.IsSuccess) return false;
         var product = created.Value!;
         createdByName[NormalizeMatchKey(row.ProductName)] = product.Id;
-        await ApplyVariantsAsync(scope, product.Id, row, ct);
-        await ApplyModifierGroupsAsync(product.Id, row, ct);
+        await ApplyVariantsAsync(scope, product.Id, row, details, ct);
+        await ApplyModifierGroupsAsync(product.Id, row, details, ct);
         return await PlaceOnMenuAsync(scope, target, product.Id, row, sectionCache,
             updatePlacementPrice: false, ct);
     }
 
     private async Task<bool> ApplyUpdateMatchedAsync(
         Scope scope, CatalogMenu target, CatalogImportRow row,
-        Dictionary<string, Guid?> sectionCache, CancellationToken ct)
+        Dictionary<string, Guid?> sectionCache, List<string> details, CancellationToken ct)
     {
         if (row.MatchedProductId is not { } productId) return false;
         var current = await ProductRowAsync(scope, productId, ct);
@@ -524,8 +597,8 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             row.Price ?? current.BasePrice, current.Currency,
             row.PrepNotes ?? current.PrepNotes), ct);
         if (!updated.IsSuccess) return false;
-        await ApplyVariantsAsync(scope, productId, row, ct);
-        await ApplyModifierGroupsAsync(productId, row, ct);
+        await ApplyVariantsAsync(scope, productId, row, details, ct);
+        await ApplyModifierGroupsAsync(productId, row, details, ct);
         return await PlaceOnMenuAsync(scope, target, productId, row, sectionCache,
             updatePlacementPrice: true, ct);
     }
@@ -540,21 +613,55 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     /// operations carry their own guards and saves, which cannot nest inside
     /// the confirm's atomic apply) — the audit rows and menu-revision bumps
     /// follow the same discipline those operations apply.</summary>
-    private async Task ApplyModifierGroupsAsync(Guid productId, CatalogImportRow row, CancellationToken ct)
+    private async Task ApplyModifierGroupsAsync(
+        Guid productId, CatalogImportRow row, List<string> details, CancellationToken ct)
     {
         var spec = ReadModifierGroups(row);
         if (spec.Count == 0) return;
-        var existingNames = await _db.ModifierGroups.AsNoTracking()
-            .Where(x => x.ProductId == productId).Select(x => x.Name).ToListAsync(ct);
-        var taken = new HashSet<string>(existingNames, StringComparer.Ordinal);
+        var existingGroups = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => x.ProductId == productId)
+            .Include(x => x.Modifiers).ToListAsync(ct);
+        var taken = new HashSet<string>(
+            existingGroups.Select(x => x.Name), StringComparer.OrdinalIgnoreCase);
         var applied = false;
         foreach (var group in spec)
         {
-            if (group is null) continue;
+            if (group is null)
+            {
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': a modifier group was missing and was skipped.");
+                continue;
+            }
             var name = CleanText(group.Name);
-            if (name is null || taken.Contains(name)) continue;
+            if (name is null)
+            {
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': a modifier group with no name was skipped.");
+                continue;
+            }
+            if (taken.Contains(name))
+            {
+                // BE-09: an existing group is never overwritten by import —
+                // report it, including any modifier price change not applied.
+                var existing = existingGroups.FirstOrDefault(
+                    x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier group '{name}' already exists and was not changed.");
+                if (existing is not null && group.Modifiers is not null)
+                    foreach (var modifier in group.Modifiers)
+                    {
+                        var modifierName = CleanText(modifier?.Name);
+                        var existingModifier = modifierName is null ? null : existing.Modifiers.FirstOrDefault(
+                            m => string.Equals(m.Name, modifierName, StringComparison.OrdinalIgnoreCase));
+                        if (existingModifier is not null && modifier is not null
+                            && existingModifier.PriceDelta != modifier.PriceDelta)
+                            details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier '{modifierName}' in group '{name}' keeps its price {FormatMoney(existingModifier.PriceDelta)}; the imported {FormatMoney(modifier.PriceDelta)} was not applied.");
+                    }
+                continue;
+            }
             if (ValidateGroup(group.Name, group.NameUrdu, group.IsRequired,
-                    group.MinSelections, group.MaxSelections) is not null) continue;
+                    group.MinSelections, group.MaxSelections) is { } groupError)
+            {
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier group '{name}' was skipped — {groupError}");
+                continue;
+            }
             var groupRow = new CatalogModifierGroup
             {
                 Id = Guid.NewGuid(), ProductId = productId, Name = name,
@@ -567,13 +674,25 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             taken.Add(name);
             applied = true;
             if (group.Modifiers is null) continue;
-            var modifierNames = new HashSet<string>(StringComparer.Ordinal);
+            var modifierNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var modifier in group.Modifiers)
             {
-                if (modifier is null) continue;
+                if (modifier is null)
+                {
+                    details.Add($"Row {row.RowNumber} '{row.ProductName}': a modifier in group '{name}' was missing and was skipped.");
+                    continue;
+                }
                 var modifierName = CleanText(modifier.Name);
-                if (modifierName is null || !modifierNames.Add(modifierName)) continue;
-                if (ValidateNamedPrice(modifier.Name, modifier.NameUrdu, modifier.PriceDelta) is not null) continue;
+                if (modifierName is null || !modifierNames.Add(modifierName))
+                {
+                    details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier '{modifierName ?? "(no name)"}' in group '{name}' was a duplicate and was skipped.");
+                    continue;
+                }
+                if (ValidateNamedPrice(modifier.Name, modifier.NameUrdu, modifier.PriceDelta) is { } modifierError)
+                {
+                    details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier '{modifierName}' in group '{name}' was skipped — {modifierError}");
+                    continue;
+                }
                 _db.Modifiers.Add(new CatalogModifier
                 {
                     Id = Guid.NewGuid(), GroupId = groupRow.Id, Name = modifierName,
@@ -590,15 +709,56 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     }
 
     /// <summary>Accepted variant candidates become variants of the product —
-    /// best-effort per candidate: a duplicate name is skipped, never fatal.</summary>
-    private async Task ApplyVariantsAsync(Scope scope, Guid productId, CatalogImportRow row, CancellationToken ct)
+    /// best-effort per candidate: a duplicate name is skipped, never fatal,
+    /// and (BE-09) every skip is reported in <paramref name="details"/>,
+    /// including a price change to an EXISTING variant that import
+    /// deliberately does not overwrite.</summary>
+    private async Task ApplyVariantsAsync(
+        Scope scope, Guid productId, CatalogImportRow row, List<string> details, CancellationToken ct)
     {
-        if (!row.AcceptVariants) return;
-        foreach (var candidate in ReadCandidates(row))
+        var candidates = ReadCandidates(row);
+        if (candidates.Count == 0) return;
+        if (!row.AcceptVariants)
         {
-            if (candidate.Price is null) continue;
-            await CreateVariantCoreAsync(scope, productId,
-                new CreateCatalogVariantRequest(candidate.ColumnName, Price: candidate.Price.Value), ct);
+            var named = candidates
+                .Select(c => CleanText(c.ColumnName) ?? "(no name)").ToArray();
+            details.Add($"Row {row.RowNumber} '{row.ProductName}': variant columns ({string.Join(", ", named)}) were not accepted, so no sizes were created from them.");
+            return;
+        }
+        var existingVariants = await _db.ProductVariants.AsNoTracking()
+            .Where(x => x.ProductId == productId).ToListAsync(ct);
+        foreach (var candidate in candidates)
+        {
+            var candidateName = CleanText(candidate.ColumnName);
+            if (candidateName is null)
+            {
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': a variant column with no name was skipped.");
+                continue;
+            }
+            if (candidate.Price is null)
+            {
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': variant '{candidateName}' had no price and was skipped.");
+                continue;
+            }
+            var existing = existingVariants.FirstOrDefault(
+                x => string.Equals(x.Name, candidateName, StringComparison.OrdinalIgnoreCase));
+            if (existing is not null)
+            {
+                details.Add(existing.Price != candidate.Price.Value
+                    ? $"Row {row.RowNumber} '{row.ProductName}': size '{candidateName}' already exists at {FormatMoney(existing.Price)}; the imported price {FormatMoney(candidate.Price.Value)} was not applied."
+                    : $"Row {row.RowNumber} '{row.ProductName}': size '{candidateName}' already exists and was left as it is.");
+                continue;
+            }
+            var created = await CreateVariantCoreAsync(scope, productId,
+                new CreateCatalogVariantRequest(candidateName, Price: candidate.Price.Value), ct);
+            if (!created.IsSuccess)
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': variant '{candidateName}' was skipped — {created.Failure!.Message}");
+            else
+                existingVariants.Add(new CatalogProductVariant
+                {
+                    Id = created.Value!.Id, ProductId = productId,
+                    Name = candidateName, Price = candidate.Price.Value
+                });
         }
     }
 
@@ -676,9 +836,37 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             // session whose confirm transaction is still applying its rows.
             return Fail<bool>("catalog.import_confirm_in_progress",
                 "Another confirm of this import is already in progress.", 409);
-        session.Status = CatalogImportStatus.Discarded;
+        // BE-10: conditional discard — the status flips only while the
+        // session is still Staged and unclaimed, in the same transaction as
+        // its audit row. A confirm that claimed first makes this match
+        // nothing; a discard that wins makes the confirm's claim match
+        // nothing. Neither can commit against the other.
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        var discarded = await _db.ImportSessions
+            .Where(x => x.Id == session.Id && x.StoreId == scope!.Store.StoreId
+                && x.Status == CatalogImportStatus.Staged && x.ConfirmationKey == null)
+            .ExecuteUpdateAsync(x => x.SetProperty(v => v.Status, CatalogImportStatus.Discarded), ct);
+        if (discarded != 1)
+        {
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            var current = await _db.ImportSessions.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == session.Id, ct);
+            if (current?.Status == CatalogImportStatus.Discarded)
+                return CatalogResult<bool>.Success(true);
+            if (current?.Status == CatalogImportStatus.Confirmed)
+                return Fail<bool>("catalog.import_not_staged",
+                    "A confirmed import cannot be discarded; its changes are already in the draft.", 409);
+            return Fail<bool>("catalog.import_confirm_in_progress",
+                "Another confirm of this import is already in progress.", 409);
+        }
         StageAudit(scope!.Store.StoreId, "catalog.import_discarded", "import_session", session.Id, null);
-        if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
+        if (await TrySaveAsync<bool>(ct) is { } conflict)
+        {
+            await tx.RollbackAsync(ct);
+            return conflict;
+        }
+        await tx.CommitAsync(ct);
         return CatalogResult<bool>.Success(true);
     }
 
@@ -696,7 +884,12 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (!data.IsSuccess)
             return Fail<CatalogFileDto>(data.Failure!.Code, data.Failure.Message, data.Failure.HttpStatus);
 
-        var (menuName, columns, rows) = data.Value;
+        var (menuName, columns, rows, exportedMenuId) = data.Value;
+        // SEC-07: exporting the menu is audited (who took the data out, how
+        // much) — it was the one manage operation with no audit row.
+        StageAudit(scope!.Store.StoreId, "catalog.menu_exported", "menu", exportedMenuId,
+            $"{rows.Count} rows");
+        await _db.SaveChangesAsync(ct);
         var csv = new StringBuilder();
         csv.AppendLine(string.Join(",", columns.Select(EscapeCsv)));
         foreach (var row in rows)
@@ -718,18 +911,18 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
     /// preserves the catalog including extras. Older importers ignore the
     /// Modifiers column (its JSON cell is not a price, so it never stages as
     /// a variant candidate); older exports without it import as before.</summary>
-    private async Task<CatalogResult<(string MenuName, IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<object?>> Rows)>>
+    private async Task<CatalogResult<(string MenuName, IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<object?>> Rows, Guid MenuId)>>
         BuildExportAsync(Scope scope, Guid? menuId, Guid? branchId, CancellationToken ct)
     {
         var menu = menuId is { } id
             ? await MenuRowAsync(scope, id, ct)
             : await EnsureDefaultMenuAsync(scope, ct);
         if (menu is null)
-            return Fail<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>)>(
+            return Fail<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>, Guid)>(
                 "catalog.not_found", "Menu was not found.", 404);
         if (branchId is { } exportBranch
             && await ResolveOwnBranchAsync(scope, exportBranch, ct) is null)
-            return Fail<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>)>(
+            return Fail<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>, Guid)>(
                 "catalog.not_found", "Branch was not found.", 404);
         var detail = await BuildDetailAsync(menu, ct);
         var productIds = detail.Items.Select(i => i.ProductId).Distinct().ToArray();
@@ -775,16 +968,18 @@ return CatalogResult<CatalogFileDto>.Success(new CatalogFileDto(
         var rows = new List<IReadOnlyList<object?>>();
         foreach (var item in detail.Items.OrderBy(i => i.DisplayOrder))
         {
-            // The detail DTO's ResolvedPrice already composed item ?? product
-            // base; a branch override price outranks both (decision 3). The
-            // export is a DATA file, not a display surface: the Price leg
-            // round-trips the base leg faithfully and the variant columns
-            // beside it carry each size's exact price (B6 display==charged
-            // governs the menu/resolver/checkout surfaces, not this file —
-            // rewriting Price to the from-price would corrupt the base leg
-            // on re-import).
+            // The export is a DATA file, not a display surface: the Price
+            // leg round-trips the BASE leg (item ?? product base; a branch
+            // override outranks both) faithfully, and the variant columns
+            // beside it carry each size's exact price. It reads the legs
+            // themselves, never DisplayPrice (lowest variant + mandatory
+            // extras) — writing that here would corrupt the base leg on
+            // re-import. (ResolvedPrice is the same base leg since the
+            // price-leg separation; the branch override still outranks it.)
+            var baseLeg = item.Price
+                ?? products.GetValueOrDefault(item.ProductId)?.BasePrice;
             var resolved = overrides.TryGetValue(item.Id, out var ov) && ov.Price is not null
-                ? ov.Price : item.ResolvedPrice;
+                ? ov.Price : baseLeg;
             var cells = new List<object?>
             {
                 item.SectionId is { } sid ? sectionNames.GetValueOrDefault(sid) : null,
@@ -801,8 +996,8 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
             rows.Add(cells);
         }
         var slug = menu.Name.ToLowerInvariant().Replace(' ', '-');
-        return CatalogResult<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>)>
-            .Success((slug, columns, rows));
+        return CatalogResult<(string, IReadOnlyList<string>, IReadOnlyList<IReadOnlyList<object?>>, Guid)>
+            .Success((slug, columns, rows, menu.Id));
     }
 
     /// <summary>Spreadsheet formula-injection defense (CSV + XLSX): a cell whose
@@ -1019,11 +1214,34 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
         }
     }
 
-    private static CatalogImportRowDto ToRowDto(CatalogImportRow row) => new(
-        row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.NameUrdu,
-        row.Description, row.Price, row.PriceIsFormula, ReadCandidates(row), row.Resolution,
-        row.MatchedProductId, row.AcceptVariants, row.Error,
-        row.ImageUrl, ReadModifierGroups(row), row.PrepNotes);
+    private static CatalogImportRowDto ToRowDto(CatalogImportRow row)
+    {
+        var candidates = ReadCandidates(row);
+        var groups = ReadModifierGroups(row);
+        // BE-09 staging flags: duplicates confirm will skip are visible in
+        // review as non-blocking warnings (the row can still confirm; the
+        // confirm result reports the same skips as details).
+        var warnings = new List<string>();
+        foreach (var duplicate in candidates
+                     .GroupBy(c => CleanText(c.ColumnName) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                     .Where(g => g.Key.Length > 0 && g.Count() > 1))
+            warnings.Add($"Variant column '{duplicate.Key}' appears {duplicate.Count()} times; only the first will be used.");
+        foreach (var duplicate in groups.Where(g => g is not null)
+                     .GroupBy(g => CleanText(g.Name) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                     .Where(g => g.Key.Length > 0 && g.Count() > 1))
+            warnings.Add($"Modifier group '{duplicate.Key}' appears {duplicate.Count()} times; only the first will be used.");
+        foreach (var group in groups.Where(g => g is not null && g.Modifiers is not null))
+            foreach (var duplicate in group.Modifiers.Where(m => m is not null)
+                         .GroupBy(m => CleanText(m.Name) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                         .Where(g => g.Key.Length > 0 && g.Count() > 1))
+                warnings.Add($"Modifier '{duplicate.Key}' appears {duplicate.Count()} times in group '{group.Name}'; only the first will be used.");
+        return new CatalogImportRowDto(
+            row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.NameUrdu,
+            row.Description, row.Price, row.PriceIsFormula, candidates, row.Resolution,
+            row.MatchedProductId, row.AcceptVariants, row.Error,
+            row.ImageUrl, groups, row.PrepNotes,
+            warnings.Count > 0 ? warnings.ToArray() : null);
+    }
 
     // ---------------------------------------------------------------------------
     // CSV Parsing (replaces ClosedXML workbook parsing)
@@ -1094,9 +1312,21 @@ var variantsByProduct = variants.GroupBy(v => v.ProductId).ToDictionary(g => g.K
             var productName = DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(nameIdx)?.Trim() ?? string.Empty);
             var priceCell = priceIdx >= 0 ? cells.ElementAtOrDefault(priceIdx) : null;
             var price = ParsePrice(priceCell);
-            var sectionName = sectionIdx >= 0 ? cells.ElementAtOrDefault(sectionIdx)?.Trim() : null;
-            var nameUrdu = urduIdx >= 0 ? cells.ElementAtOrDefault(urduIdx)?.Trim() : null;
-            var description = descIdx >= 0 ? cells.ElementAtOrDefault(descIdx)?.Trim() : null;
+            // BE-11: every exported text cell carries the neutralization
+            // prefix when it starts with = + - @ — reverse it on section,
+            // Urdu and description too, not only the product name.
+            var sectionName = sectionIdx >= 0
+                ? DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(sectionIdx)?.Trim() ?? string.Empty)
+                : null;
+            if (string.IsNullOrWhiteSpace(sectionName)) sectionName = null;
+            var nameUrdu = urduIdx >= 0
+                ? DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(urduIdx)?.Trim() ?? string.Empty)
+                : null;
+            if (string.IsNullOrWhiteSpace(nameUrdu)) nameUrdu = null;
+            var description = descIdx >= 0
+                ? DenormalizeSpreadsheetFormula(cells.ElementAtOrDefault(descIdx)?.Trim() ?? string.Empty)
+                : null;
+            if (string.IsNullOrWhiteSpace(description)) description = null;
 
 // Collect variant candidates from any remaining numeric columns, but only
 // those that are plausibly variant price columns — known non-variant numeric
@@ -1109,7 +1339,9 @@ for (int i = 0; i < cells.Count; i++)
     if (i == nameIdx || i == urduIdx || i == descIdx || i == priceIdx || i == sectionIdx
         || i == modifiersIdx)
         continue;
-    var header = rawHeaders.ElementAtOrDefault(i)?.Trim() ?? string.Empty;
+    // BE-11: a variant header starting with = + - @ was neutralized on
+    // export like every other cell — reverse it so the size keeps its name.
+    var header = DenormalizeSpreadsheetFormula(rawHeaders.ElementAtOrDefault(i)?.Trim() ?? string.Empty);
     if (variantDenyList.Contains(header)) continue;
     var val = ParsePrice(cells[i]);
     if (val is not null)

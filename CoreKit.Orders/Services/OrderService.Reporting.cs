@@ -308,12 +308,19 @@ public sealed partial class OrderService
         // Deliveries: the CURRENT rider assignment on orders placed in
         // range (a snapshot of who holds deliveries now — D-130),
         // grouped by the rider, not the assigner.
-        var deliveries = await orders
-            .Where(x => x.AssignedRiderUserId != null)
-            .GroupBy(x => x.AssignedRiderUserId!.Value)
-            .Select(g => new { UserId = g.Key, Count = g.Count() })
-            .ToListAsync(ct);
-        foreach (var row in deliveries) For(row.UserId).DeliveriesAssigned = row.Count;
+        // Rider assignment is Delivery-owned: compose from jobs for the
+        // delivery orders placed in range.
+        if (_delivery is not null && CurrentTenantId is { } reportTenant)
+        {
+            var deliveryOrderIds = await orders
+                .Where(x => x.OrderType == OrderType.Delivery)
+                .Select(x => x.Id).ToListAsync(ct);
+            var jobs = await _delivery.GetJobsAsync(reportTenant, deliveryOrderIds, ct);
+            foreach (var group in jobs.Values
+                         .Where(j => j.AssignedRiderUserId != null)
+                         .GroupBy(j => j.AssignedRiderUserId!.Value))
+                For(group.Key).DeliveriesAssigned = group.Count();
+        }
 
         // Sessions: table sessions opened in range, grouped by their
         // waiter (sessions carry their own BranchId).

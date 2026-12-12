@@ -527,7 +527,7 @@ public sealed class StorePublicProfileTests : IDisposable
         // below — an unentitled enable is impossible by design, ST-07);
         // delivery is entitled but deliberately NOT configured below.
         var channels = await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, true, false, false));
+            new UpdateBranchChannelsRequest(true, true, false));
         Assert.True(channels.IsSuccess, channels.Failure?.Message);
 
         var profile = await Public().GetPublicProfileAsync(slug, Instant);
@@ -546,7 +546,7 @@ public sealed class StorePublicProfileTests : IDisposable
         var branch = await AddBranchAsync("Main Branch"); // no hours: closed at the instant
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         var channels = await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false));
+            new UpdateBranchChannelsRequest(true, false, false));
         Assert.True(channels.IsSuccess, channels.Failure?.Message);
 
         var profile = await Public().GetPublicProfileAsync(slug, Instant);
@@ -564,7 +564,7 @@ public sealed class StorePublicProfileTests : IDisposable
         await SetSaturdayHoursAsync(branch.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         // Downgrade: the plan loses dine-in AFTER configuration (config kept).
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, false);
 
@@ -770,7 +770,7 @@ public sealed class StorePublicProfileTests : IDisposable
         await SetSaturdayHoursAsync(branch.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
 
         IStorePublicProfile unwired = new StoreResolver(_db, _tenantStatus, entitlements: null);
         var profile = await unwired.GetPublicProfileAsync(slug, Instant);
@@ -803,7 +803,7 @@ public sealed class StorePublicProfileTests : IDisposable
         await SetSaturdayHoursAsync(branchA.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branchA.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, false); // the downgrade
 
         // Store B: dine-in never configured (and now equally unentitled).
@@ -813,7 +813,7 @@ public sealed class StorePublicProfileTests : IDisposable
         // Opening required a configured channel (completeness gate); turn
         // them all back off so B is again "never configured" in public shape.
         Assert.True((await Service().UpdateBranchChannelsAsync(branchB.Id,
-            new UpdateBranchChannelsRequest(false, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(false, false, false))).IsSuccess);
 
         var a = await Public().GetPublicProfileAsync(slugA, Instant);
         var b = await Public().GetPublicProfileAsync(slugB, Instant);

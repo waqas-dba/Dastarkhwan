@@ -164,6 +164,35 @@ public sealed class SharePreviewTests
     }
 
     [Fact]
+    public void Builder_canonicalizes_alias_and_emits_restaurant_json_ld()
+    {
+        var branch = new StorePublicBranchDto(
+            "City Branch", "city", true,
+            new StoreBranchAddressDto("PK", "AJK", "Muzaffarabad", "Muzaffarabad", null, "Main Road", null, null, "13100"),
+            34.37m, 73.47m, "+923001234567", null,
+            new StorePublicAvailabilityDto(true, [], null, null),
+            new StorePublicChannelsDto(false, true, false, true));
+        var profile = new StorePublicProfileDto(
+            "pizza-hut", "Pizza </script>Hut", null, "Hot and fresh.", null, null, null,
+            "+923009999999", null, null, true, [branch]);
+        // Reached via an old alias slug: canonical + og:url name the current slug.
+        var tags = SharePreviewTagBuilder.ForStore(
+            profile, null, "https://dastarkhwan.example", "/s/old-pizza-name");
+        Assert.Equal("https://dastarkhwan.example/s/pizza-hut", tags.PageUrl);
+        Assert.NotNull(tags.JsonLd);
+        Assert.Contains("\"@type\":\"Restaurant\"", tags.JsonLd);
+        Assert.Contains("\"addressLocality\":\"Muzaffarabad\"", tags.JsonLd);
+        Assert.Contains("\"telephone\":\"+923001234567\"", tags.JsonLd);
+        Assert.DoesNotContain("</script>", tags.JsonLd);
+        var block = SharePreviewTagBuilder.RenderMetaBlock(tags);
+        Assert.Contains("<link rel=\"canonical\" href=\"https://dastarkhwan.example/s/pizza-hut\" />", block);
+        Assert.Contains("application/ld+json", block);
+        // Brand/table previews stay generic: no structured data.
+        Assert.Null(SharePreviewTagBuilder.Brand("https://x.example", "/").JsonLd);
+        Assert.Null(SharePreviewTagBuilder.Table("https://x.example", "/t/abc").JsonLd);
+    }
+
+    [Fact]
     public void Shell_injection_replaces_title_and_static_meta_without_duplicates()
     {
         var shell = "<html><head><title>Dastarkhwan</title>" +

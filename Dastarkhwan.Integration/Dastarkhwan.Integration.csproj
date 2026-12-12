@@ -25,6 +25,7 @@
     <ProjectReference Include="..\CoreKit.Store.Contracts\CoreKit.Store.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Catalog.Contracts\CoreKit.Catalog.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Orders.Contracts\CoreKit.Orders.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.Delivery.Contracts\CoreKit.Delivery.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

@@ -27,14 +27,16 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Access.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Tenant.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Subscription.Contracts"] = Array.Empty<string>(),
-            ["CoreKit.Store.Contracts"] = Array.Empty<string>(),
+            ["CoreKit.Store.Contracts"] = new[] { "CoreKit.Delivery.Contracts" },
+            ["CoreKit.Delivery.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Catalog.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts" },
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
             ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
-            ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Delivery.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Delivery"] = new[] { "CoreKit.Delivery.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             ["CoreKit.Catalog"] = new[] { "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             // Orders (design §7): consumes the other modules' CONTRACTS only —
             // Catalog (validator + published-menu reader), Store (availability /
@@ -48,7 +50,7 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Orders"] = new[]
             {
                 "CoreKit.Orders.Contracts", "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts",
-                "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts",
+                "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Delivery.Contracts",
                 // B7: Identity.Contracts for IUserContactReader only — staff
                 // activity display names, composed through the contract.
                 "CoreKit.Identity.Contracts",
@@ -66,6 +68,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Store.Contracts",
                 "CoreKit.Catalog.Contracts",
                 "CoreKit.Orders.Contracts",
+                "CoreKit.Delivery.Contracts",
             },
         };
 
@@ -80,7 +83,8 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"] = Array.Empty<string>(),
-            ["CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj"] = new[] { "CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj" },
+            ["CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" },
@@ -101,10 +105,17 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Store/CoreKit.Store.csproj"] = new[]
             {
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
+                "CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj",
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
                 // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope —
                 // the anonymous resolver paths enter the system scope (N-11).
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+            },
+            ["CoreKit.Delivery/CoreKit.Delivery.csproj"] = new[]
+            {
+                "CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj",
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
             },
             ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = new[]
@@ -128,6 +139,7 @@ internal static class ModuleBoundaryMatrix
                 // scope (B1: without it FORCE RLS hides CAT_Menus and every
                 // public order refused orders.price_changed).
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                "CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj",
                 // B7: contracts-only, for IUserContactReader (staff names).
                 "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj"
             },
@@ -144,6 +156,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
                 "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
                 "CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj",
+                "CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj",
             },
             ["Dastarkhwan.Web/Dastarkhwan.Web.csproj"] = new[]
             {
@@ -154,6 +167,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Store/CoreKit.Store.csproj",
                 "CoreKit.Catalog/CoreKit.Catalog.csproj",
                 "CoreKit.Orders/CoreKit.Orders.csproj",
+                "CoreKit.Delivery/CoreKit.Delivery.csproj",
                 "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
                 "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
@@ -165,6 +179,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Store.Contracts/CoreKit.Store.Contracts.csproj",
                 "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
                 "CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj",
+                "CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj",
                 "Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj",
             },
             ["Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj"] = Array.Empty<string>(),
@@ -198,6 +213,8 @@ internal static class ModuleBoundaryMatrix
             "CoreKit.Catalog",
             "CoreKit.Orders.Contracts",
             "CoreKit.Orders",
+            "CoreKit.Delivery.Contracts",
+            "CoreKit.Delivery",
             "Dastarkhwan.Integration",
         };
 

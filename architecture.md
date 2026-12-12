@@ -19,7 +19,8 @@ These are responsibilities, not a requirement to create every project immediatel
 | Cart & Checkout | Cart, checkout validation and calculation | Payment settlement |
 | Orders | Order lifecycle, order lines, immutable price/currency snapshots | Provider internals or fulfillment execution |
 | Payments | Payment attempts/state, provider adapters, callback validation | Catalog management |
-| Fulfillment | Delivery/pickup tasks, assignment, fulfillment state | Payment settlement/pricing |
+| Delivery | Branch delivery settings, serviceability/fee quotes, rider assignment, delivery fulfilment lifecycle + history, delivery board (D-148) | Order placement/money snapshots (Orders), store/branch identity (Store), payment settlement/pricing |
+| Fulfillment | Pickup handover stays in Orders; delivery fulfilment is the Delivery module (D-148) | Payment settlement/pricing |
 | Gateway API | HTTP composition, request validation, response mapping | Duplicated business rules/private persistence |
 | Website/UI | Customer, merchant, platform interfaces | Replacement for server authorization |
 | Marketplace | Public store discovery/listing | Private merchant data |

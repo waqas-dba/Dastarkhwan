@@ -34,6 +34,7 @@ public sealed class StoreHoursServiceTests : IDisposable
     private readonly FakeSubscriptionEntitlementReader _entitlements = new();
     private readonly FakeStoreTenantStatusChecker _tenantStatus = new();
     private int _setupCount;
+    private readonly FakeDeliveryService _delivery = new();
 
     public StoreHoursServiceTests()
     {
@@ -57,7 +58,7 @@ public sealed class StoreHoursServiceTests : IDisposable
         checker ?? new FakeStorePermissionChecker(allowAll: true),
         new StoreEntitlementGate(_entitlements), _tenantStatus);
 
-    private IStoreAvailability Availability(StoreEntitlementGate? gate = null) => new StoreResolver(_db, _tenantStatus, gate);
+    private IStoreAvailability Availability(StoreEntitlementGate? gate = null) => new StoreResolver(_db, _tenantStatus, gate, delivery: _delivery);
 
     /// <summary>A gate over the shared fake reader, freshly built per call site:
     /// gate memoisation is per instance, so a test that re-scripts the reader
@@ -535,7 +536,7 @@ public sealed class StoreHoursServiceTests : IDisposable
             Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         var enabled = await service.UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false));
+            new UpdateBranchChannelsRequest(true, false, false));
         Assert.True(enabled.IsSuccess, enabled.Failure?.Message);
     }
 
@@ -650,7 +651,7 @@ public sealed class StoreHoursServiceTests : IDisposable
         var (tenantId, branch) = await SetupAsync();
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
 
         var verdict = await Availability(Gate()).GetBranchChannelEligibilityAsync(
             tenantId, branch.Id, BranchChannel.DineIn, MondayOpenUtc);
@@ -733,13 +734,13 @@ public sealed class StoreHoursServiceTests : IDisposable
         await ActivateStoreAndBranchAsync(branch);
         Assert.True((await Service().UpdateBranchHoursAsync(branch.Id,
             Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
-        // Takeaway and Delivery configured directly on the row; WhatsApp is not.
+        // Takeaway configured on the row, Delivery in delivery settings; WhatsApp is not.
         // All three keys entitled: only the CONFIGURED leg can differ per channel,
         // so a swapped column or key in the resolver's channel switch shows here.
         var row = await _db.Branches.FirstAsync(x => x.Id == branch.Id);
         row.TakeawayEnabled = true;
-        row.DeliveryEnabled = true;
         await _db.SaveChangesAsync();
+        _delivery.Set(branch.Id, enabled: true);
         _entitlements.ScriptBoolean(StoreFeatureKeys.Takeaway, true);
         _entitlements.ScriptBoolean(StoreFeatureKeys.WhatsAppOrdering, true);
         _entitlements.ScriptBoolean(StoreFeatureKeys.Delivery, true);

@@ -46,11 +46,13 @@ public sealed partial class CatalogService
         {
             var snapshotIds = menus.Select(m => m.PublishedSnapshotId!.Value).Distinct().ToArray();
             var snapshots = await _db.PublishedMenus.AsNoTracking()
-                .Where(x => snapshotIds.Contains(x.Id))
+                .Where(x => snapshotIds.Contains(x.Id)
+                    && x.TenantId == scope!.TenantId && x.StoreId == scope.Store.StoreId)
                 .ToDictionaryAsync(x => x.Id, ct);
             foreach (var menu in menus)
             {
                 if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
+                if (snapshot.MenuId != menu.Id) continue;
                 var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
                 if (content is null) continue;
                 if (branchId is { } bid && content.BranchIds.Count > 0
@@ -75,9 +77,14 @@ public sealed partial class CatalogService
             return new CatalogStaffMenuItemDto(
                 item.MenuItemId, item.ProductId, item.Name, item.NameUrdu,
                 item.Description, item.DescriptionUrdu, item.ImageUrl,
+                // PRICE-LEG SEPARATION: base leg, then composed display.
+                CatalogPricing.ResolveBasePrice(
+                    branchOverride?.Price, item.ItemPrice, item.ProductBasePrice),
                 CatalogPricing.ResolveDisplayPrice(
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
-                    item.Variants.Select(v => v.Price)),
+                    item.Variants.Select(v => v.Price),
+                    CatalogPricing.MandatoryModifierMinimum(item.ModifierGroups.Select(
+                        g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta))))),
                 item.Currency,
                 item.IsAvailable && branchOverride?.IsAvailable != false,
                 item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,

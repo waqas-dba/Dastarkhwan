@@ -67,7 +67,7 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
         await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Value!.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Value.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         return (tenantId, branch.Value);
     }
 

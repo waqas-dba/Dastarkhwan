@@ -1,3 +1,4 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Persistence;
 using Microsoft.Data.Sqlite;
@@ -121,15 +122,14 @@ public sealed class OrdersSummaryTests : IDisposable
                 await OrdersSeed.TransitionAsync(s, b.Value, OrderStatus.Confirmed),
                 OrderStatus.Preparing),
             OrderStatus.Ready);
-        var dispatched = await s.Service.AdvanceFulfillmentAsync(ready.Id,
-            new AdvanceFulfillmentRequest(TargetStatus: FulfillmentStatus.Dispatched,
-                ExpectedConcurrencyStamp: ready.ConcurrencyStamp));
+        var dispatched = await s.Delivery.TransitionAsync(ready.Id,
+            new DeliveryTransitionRequest(DeliveryStatus.Dispatched));
         Assert.True(dispatched.IsSuccess, dispatched.Failure?.Code);
-        var delivered = await s.Service.AdvanceFulfillmentAsync(dispatched.Value!.Id,
-            new AdvanceFulfillmentRequest(TargetStatus: FulfillmentStatus.Delivered,
-                ExpectedConcurrencyStamp: dispatched.Value.ConcurrencyStamp));
+        var delivered = await s.Delivery.TransitionAsync(ready.Id,
+            new DeliveryTransitionRequest(DeliveryStatus.Delivered));
         Assert.True(delivered.IsSuccess, delivered.Failure?.Code);
-        await OrdersSeed.TransitionAsync(s, delivered.Value!, OrderStatus.Completed);
+        await OrdersSeed.TransitionAsync(s,
+            (await s.Service.GetOrderAsync(ready.Id)).Value!, OrderStatus.Completed);
 
         // C: a discounted order left Pending — its money must NOT enter
         // any breakout (it is not a sale).

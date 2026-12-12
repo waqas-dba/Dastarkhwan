@@ -1,3 +1,4 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
@@ -32,6 +33,7 @@ public sealed class StorePublicPricingTests : IDisposable
     private readonly FakeSubscriptionEntitlementReader _entitlements = new();
     private readonly FakeStoreTenantStatusChecker _tenantStatus = new();
     private int _setupCount;
+    private readonly FakeDeliveryService _delivery = new();
 
     public StorePublicPricingTests()
     {
@@ -49,9 +51,9 @@ public sealed class StorePublicPricingTests : IDisposable
     private StoreService Service() => new(
         _db, _tenant, Accessor(), _time, new FakeTenantIdLookup(_knownTenants),
         new FakeStorePermissionChecker(allowAll: true),
-        new StoreEntitlementGate(_entitlements), _tenantStatus);
+        new StoreEntitlementGate(_entitlements), _tenantStatus, delivery: _delivery);
 
-    private StoreResolver Resolver() => new(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
+    private StoreResolver Resolver() => new(_db, _tenantStatus, new StoreEntitlementGate(_entitlements), delivery: _delivery);
 
     /// <summary>An Active, public store with one Active branch, returned
     /// with its slug.</summary>
@@ -80,8 +82,8 @@ public sealed class StorePublicPricingTests : IDisposable
     {
         var (_, slug, branch) = await SetupAsync();
         Assert.True((await Service().UpdateStoreTaxAsync(new UpdateStoreTaxRequest(16m))).IsSuccess);
-        Assert.True((await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
-            new UpdateBranchDeliverySettingsRequest(150m, 5.5m))).IsSuccess);
+        Assert.True((await _delivery.UpdateSettingsAsync(branch.Id,
+            new UpdateDeliverySettingsRequest(true, 150m, 5.5m))).IsSuccess);
 
         var profile = await ((IStorePublicProfile)Resolver()).GetPublicProfileAsync(slug, Instant);
 
@@ -93,16 +95,15 @@ public sealed class StorePublicPricingTests : IDisposable
     }
 
     [Fact]
-    public async Task The_fee_shown_is_the_fee_the_ordering_settings_reader_charges()
+    public async Task The_fee_shown_is_the_fee_the_delivery_settings_charge()
     {
         var (tenantId, slug, branch) = await SetupAsync();
-        Assert.True((await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
-            new UpdateBranchDeliverySettingsRequest(275m, null))).IsSuccess);
+        Assert.True((await _delivery.UpdateSettingsAsync(branch.Id,
+            new UpdateDeliverySettingsRequest(true, 275m, null))).IsSuccess);
 
         var shown = Assert.Single(
             (await ((IStorePublicProfile)Resolver()).GetPublicBranchesAsync(slug, Instant))!);
-        var charged = await ((IBranchOrderingSettingsReader)Resolver())
-            .GetBranchOrderingSettingsAsync(tenantId, branch.Id);
+        var charged = await _delivery.GetSettingsForBranchSystemAsync(tenantId, branch.Id);
 
         Assert.NotNull(charged);
         Assert.Equal(charged!.DeliveryFeeAmount, shown.DeliveryFeeAmount);
@@ -135,8 +136,8 @@ public sealed class StorePublicPricingTests : IDisposable
             new GeoPointDto(31.50m, 74.34m), new GeoPointDto(31.50m, 74.38m),
             new GeoPointDto(31.54m, 74.38m), new GeoPointDto(31.54m, 74.34m)
         };
-        Assert.True((await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
-            new UpdateBranchDeliverySettingsRequest(150m, null, DeliveryAreaTypes.Polygon, square))).IsSuccess);
+        Assert.True((await _delivery.UpdateSettingsAsync(branch.Id,
+            new UpdateDeliverySettingsRequest(true, 150m, null, DeliveryAreaTypes.Polygon, square))).IsSuccess);
 
         var main = Assert.Single(
             (await ((IStorePublicProfile)Resolver()).GetPublicBranchesAsync(slug, Instant))!);
@@ -144,8 +145,8 @@ public sealed class StorePublicPricingTests : IDisposable
         Assert.Equal(square, main.DeliveryPolygon!);
 
         // Back to radius: ring no longer projected (radius governs).
-        Assert.True((await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
-            new UpdateBranchDeliverySettingsRequest(150m, 5m, DeliveryAreaTypes.Radius, null))).IsSuccess);
+        Assert.True((await _delivery.UpdateSettingsAsync(branch.Id,
+            new UpdateDeliverySettingsRequest(true, 150m, 5m, DeliveryAreaTypes.Radius, null))).IsSuccess);
         var radius = Assert.Single(
             (await ((IStorePublicProfile)Resolver()).GetPublicBranchesAsync(slug, Instant))!);
         Assert.Equal("radius", radius.DeliveryAreaType);
@@ -156,8 +157,8 @@ public sealed class StorePublicPricingTests : IDisposable
     public async Task The_single_branch_read_carries_the_same_pricing_projection()
     {
         var (_, slug, branch) = await SetupAsync();
-        Assert.True((await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
-            new UpdateBranchDeliverySettingsRequest(150m, 5.5m))).IsSuccess);
+        Assert.True((await _delivery.UpdateSettingsAsync(branch.Id,
+            new UpdateDeliverySettingsRequest(true, 150m, 5.5m))).IsSuccess);
 
         var shown = await ((IStorePublicProfile)Resolver()).GetPublicBranchAsync(slug, branch.Code, Instant);
 

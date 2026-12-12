@@ -548,12 +548,8 @@ public sealed partial class StoreService
         new StoreBranchAddressDto(row.Country, row.Province, row.District, row.City,
             row.Locality, row.Street, row.Building, row.Landmark, row.PostalCode),
         row.Latitude, row.Longitude, row.Timezone,
-        row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled, row.DeliveryEnabled,
+        row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
-        row.DeliveryFeeAmount, row.DeliveryRadiusKm,
-        // A6: the service-area shape + ring, projected from the same
-        // columns Orders validates against.
-        row.DeliveryAreaType, ParseDeliveryPolygon(row.DeliveryPolygonJson),
         row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.ManualTransferEnabled, row.TableSessionLifetimeHours);
 
     // Internal since FluentValidation Stage 4: the branch validators delegate to it verbatim.

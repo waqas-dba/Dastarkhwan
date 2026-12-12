@@ -230,7 +230,7 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
 
     public StorePublicIdentity AddStore(Guid tenantId, Guid storeId, string slug = "al-noor", string name = "Al Noor")
     {
-        var identity = new StorePublicIdentity(storeId, tenantId, slug, name);
+        var identity = new StorePublicIdentity(storeId, tenantId, slug, name, DigitalMenuEnabled: true);
         _stores[slug] = identity;
         return identity;
     }

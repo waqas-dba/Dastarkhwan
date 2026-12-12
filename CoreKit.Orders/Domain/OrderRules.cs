@@ -43,30 +43,15 @@ public static class OrderStatusTransitions
         => to == OrderStatus.Rejected
            || (to == OrderStatus.Cancelled && from != OrderStatus.PendingConfirmation);
 
-    /// <summary>The fulfillment value that must be reached before an order of
-    /// this type may complete (design §8).</summary>
-    public static FulfillmentStatus TerminalFulfillmentFor(OrderType type)
-        => type == OrderType.Delivery ? FulfillmentStatus.Delivered : FulfillmentStatus.HandedOver;
-
-    /// <summary>The fulfillment value a fresh order of this type starts at.</summary>
+    /// <summary>Pickup initial value (also the stored placeholder for
+    /// delivery orders, whose fulfilment is Delivery-owned).</summary>
     public static FulfillmentStatus InitialFulfillmentFor(OrderType type)
-        => type == OrderType.Delivery ? FulfillmentStatus.AwaitingDispatch : FulfillmentStatus.AwaitingPickup;
+        => FulfillmentStatus.AwaitingPickup;
 
-    /// <summary>Legal fulfillment moves per current value (design §8); the
-    /// service additionally requires the order to be Ready before any move.</summary>
-    public static bool IsFulfillmentAdvanceAllowed(FulfillmentStatus from, FulfillmentStatus to) => (from, to) switch
-    {
-        (FulfillmentStatus.AwaitingPickup, FulfillmentStatus.HandedOver) => true,
-        (FulfillmentStatus.AwaitingDispatch, FulfillmentStatus.Dispatched) => true,
-        (FulfillmentStatus.AwaitingDispatch, FulfillmentStatus.DeliveryFailed) => true,
-        (FulfillmentStatus.Dispatched, FulfillmentStatus.Delivered) => true,
-        (FulfillmentStatus.Dispatched, FulfillmentStatus.DeliveryFailed) => true,
-        // Dispatch retry (ORD-17 F-3): a failed delivery is not a dead end —
-        // the rider goes out again. Ready→Completed still requires Delivered
-        // (TerminalFulfillmentFor), so a failed attempt can never complete.
-        (FulfillmentStatus.DeliveryFailed, FulfillmentStatus.Dispatched) => true,
-        _ => false
-    };
+    /// <summary>Pickup handover only; the delivery transition table lives
+    /// in CoreKit.Delivery.</summary>
+    public static bool IsFulfillmentAdvanceAllowed(FulfillmentStatus from, FulfillmentStatus to)
+        => from == FulfillmentStatus.AwaitingPickup && to == FulfillmentStatus.HandedOver;
 }
 
 /// <summary>

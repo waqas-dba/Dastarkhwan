@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
+using System.Text.Json;
 
 namespace Dastarkhwan.Integration.Endpoints;
 
@@ -71,21 +72,26 @@ public static class CatalogEndpointExtensions
         group.MapPut("/menus/{menuId:guid}", async (Guid menuId, UpdateCatalogMenuRequest request, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.UpdateMenuAsync(menuId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
-        group.MapPost("/menus/{menuId:guid}/archive", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.ArchiveMenuAsync(menuId, ct)))
+        group.MapPost("/menus/{menuId:guid}/archive", async (Guid menuId, HttpContext http, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ArchiveMenuAsync(menuId, await ReadActionStampAsync(http, ct), ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         // Publish (Phase 5): the explicit, atomic snapshot flip — the only way
         // draft content reaches the public menu. Folds under catalog.manage
         // (D-076 decision 9).
-        group.MapPost("/menus/{menuId:guid}/publish", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.PublishMenuAsync(menuId, ct)))
+        group.MapPost("/menus/{menuId:guid}/publish", async (Guid menuId, HttpContext http, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.PublishMenuAsync(menuId, await ReadActionStampAsync(http, ct), ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         // Unpublish (D-146B): take the menu offline without archiving it —
         // the exit for a menu that can no longer re-publish (e.g. its last
         // sellable item was removed) whose stale snapshot would otherwise
         // stay live forever.
-        group.MapPost("/menus/{menuId:guid}/unpublish", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.UnpublishMenuAsync(menuId, ct)))
+        group.MapPost("/menus/{menuId:guid}/unpublish", async (Guid menuId, HttpContext http, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.UnpublishMenuAsync(menuId, await ReadActionStampAsync(http, ct), ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // Atomic reorder (P4/QA-04): full ordered section/item ids, one
+        // transaction — replaces the builder's N sequential reorder PUTs.
+        group.MapPut("/menus/{menuId:guid}/reorder", async (Guid menuId, ReorderCatalogMenuRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ReorderMenuAsync(menuId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         // Menus containing a product (D-146B): the product editor's
         // republish-exactly-these read.
@@ -187,8 +193,8 @@ public static class CatalogEndpointExtensions
         group.MapPut("/menus/{menuId:guid}/items/{itemId:guid}/branch-overrides/{branchId:guid}", async (Guid menuId, Guid itemId, Guid branchId, SetCatalogBranchOverrideRequest request, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.SetBranchOverrideAsync(menuId, itemId, branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
-        group.MapDelete("/menus/{menuId:guid}/items/{itemId:guid}/branch-overrides/{branchId:guid}", async (Guid menuId, Guid itemId, Guid branchId, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.ClearBranchOverrideAsync(menuId, itemId, branchId, ct)))
+        group.MapDelete("/menus/{menuId:guid}/items/{itemId:guid}/branch-overrides/{branchId:guid}", async (Guid menuId, Guid itemId, Guid branchId, Guid? concurrencyStamp, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ClearBranchOverrideAsync(menuId, itemId, branchId, concurrencyStamp, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
         // CSV import/export (Phase 6): the staged workflow — upload, review,
@@ -255,19 +261,55 @@ public static class CatalogEndpointExtensions
         return app;
     }
 
+    /// <summary>Reads the optional concurrency stamp for a menu action
+    /// (publish/unpublish/archive, SEC-05): ?concurrencyStamp= wins, else a
+    /// JSON body { "concurrencyStamp": "..." } when one was sent. An absent
+    /// or empty body (every existing caller) reads as no stamp — the action
+    /// stays backward-compatible. A malformed body also reads as no stamp
+    /// rather than failing an action that never required one.</summary>
+    private static async Task<Guid?> ReadActionStampAsync(HttpContext http, CancellationToken ct)
+    {
+        if (Guid.TryParse(http.Request.Query["concurrencyStamp"], out var fromQuery))
+            return fromQuery;
+        if (http.Request.ContentLength is not > 0) return null;
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<CatalogMenuActionRequest>(
+                http.Request.Body,
+                new JsonSerializerOptions(JsonSerializerDefaults.Web), ct);
+            return body?.ConcurrencyStamp;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     private static IResult ToHttp<T>(CatalogResult<T> result)
+    {
         // D-146B: publish warnings are carried on CatalogMenuDto.Warnings by
         // the service, so the success body surfaces them (they were dropped
         // here before — the result-level Warnings never reached the wire).
-        => result.IsSuccess ? Results.Ok(result.Value) : result.Failure!.OffendingIds is { Count: > 0 } offending
-            // A-08 (D-132): a whole-batch failure names the offending ids in
-            // the problem's extension data — ids only, nothing else about
-            // the rows (foreign ≡ missing, reported identically).
-            ? CanonicalProblem.Create(
-                "catalog", result.Failure.Code, result.Failure.Message, result.Failure.HttpStatus,
-                new Dictionary<string, object?> { ["itemIds"] = offending.Select(id => id.ToString("N")).ToArray() })
-            : CanonicalProblem.Create(
-                "catalog", result.Failure.Code, result.Failure.Message, result.Failure.HttpStatus);
+        if (result.IsSuccess) return Results.Ok(result.Value);
+        var extensions = new Dictionary<string, object?>();
+        // A-08 (D-132): a whole-batch failure names the offending ids in the
+        // problem's extension data — ids only, nothing else about the rows
+        // (foreign ≡ missing, reported identically).
+        if (result.Failure!.OffendingIds is { Count: > 0 } offending)
+            extensions["itemIds"] = offending.Select(id => id.ToString("N")).ToArray();
+        // P5/BE-05: structured publish problems ride the "problems"
+        // extension; the detail message shape is unchanged.
+        if (result.Failure.Problems is { Count: > 0 } problems)
+            extensions["problems"] = problems.Select(problem => new Dictionary<string, object?>
+            {
+                ["code"] = problem.Code,
+                ["message"] = problem.Message,
+                ["productName"] = problem.ProductName
+            }).ToArray();
+        return CanonicalProblem.Create(
+            "catalog", result.Failure.Code, result.Failure.Message, result.Failure.HttpStatus,
+            extensions.Count > 0 ? extensions : null);
+    }
 
     private static IResult ToFile(CatalogResult<CatalogFileDto> result)
         => result.IsSuccess

@@ -21,6 +21,7 @@
     <ProjectReference Include="..\CoreKit.Identity\CoreKit.Identity.csproj" />
     <ProjectReference Include="..\CoreKit.Tenant\CoreKit.Tenant.csproj" />
     <ProjectReference Include="..\CoreKit.Subscription\CoreKit.Subscription.csproj" />
+    <ProjectReference Include="..\CoreKit.Delivery\CoreKit.Delivery.csproj" />
     <ProjectReference Include="..\CoreKit.Store\CoreKit.Store.csproj" />
     <ProjectReference Include="..\CoreKit.Catalog\CoreKit.Catalog.csproj" />
     <ProjectReference Include="..\CoreKit.Orders\CoreKit.Orders.csproj" />

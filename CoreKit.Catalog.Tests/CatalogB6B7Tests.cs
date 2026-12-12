@@ -153,11 +153,13 @@ public sealed class CatalogB6B7Tests : IDisposable
         Assert.Equal(1, read.Value!.PublishedVersion);
         var items = read.Value.Sections.SelectMany(s => s.Items).ToArray();
         var pizza = Assert.Single(items, i => i.Name == "Pizza");
-        Assert.Equal(700m, pizza.Price);            // lowest size, display == charged leg
+        Assert.Equal(900m, pizza.Price);            // base leg, nothing folded in
+        Assert.Equal(700m, pizza.DisplayPrice);     // lowest size == charged leg
         Assert.False(pizza.IsAvailable);            // branch availability composed
         Assert.Equal(new[] { 700m, 1200m }, pizza.Variants.Select(v => v.Price).OrderBy(p => p).ToArray());
         var fries = Assert.Single(items, i => i.Name == "Fries");
         Assert.Equal(300m, fries.Price);            // branch override, not draft 999
+        Assert.Equal(300m, fries.DisplayPrice);
         Assert.True(fries.IsAvailable);
 
         // No relevant permission: forbidden, nothing leaks.

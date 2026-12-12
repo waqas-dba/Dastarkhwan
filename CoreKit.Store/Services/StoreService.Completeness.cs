@@ -1,3 +1,4 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -63,17 +64,25 @@ public sealed partial class StoreService
             missing.Add("a phone or WhatsApp number customers can reach");
         if (!await _db.BranchHours.AnyAsync(x => x.BranchId == branch.Id, ct))
             missing.Add("opening hours (at least one day with open times)");
+        // Delivery configuration is Delivery-owned; read it through the
+        // system settings reader (absent reader/settings = not enabled).
+        var delivery = _delivery is null
+            ? null
+            : await _delivery.GetSettingsForBranchSystemAsync(branch.TenantId, branch.Id, ct);
+        var deliveryEnabled = delivery?.Enabled ?? false;
         if (!branch.DineInEnabled && !branch.TakeawayEnabled
-            && !branch.WhatsAppOrderingEnabled && !branch.DeliveryEnabled)
+            && !branch.WhatsAppOrderingEnabled && !deliveryEnabled)
             missing.Add("at least one way for customers to order (takeaway, delivery, dine-in or WhatsApp)");
-        if (branch.DeliveryEnabled)
+        if (deliveryEnabled && delivery is not null)
         {
-            if (branch.DeliveryAreaType == DeliveryAreaTypes.Polygon)
+            if (delivery.DeliveryAreaType == DeliveryAreaTypes.Polygon)
             {
-                if (ValidateDeliveryPolygon(ParseDeliveryPolygon(branch.DeliveryPolygonJson)) is not null)
+                if (delivery.DeliveryPolygon is null || delivery.DeliveryPolygon.Count < 3
+                    || delivery.DeliveryPolygon.Any(p => p.Latitude is < -90m or > 90m
+                        || p.Longitude is < -180m or > 180m))
                     missing.Add("your drawn delivery area on the map");
             }
-            else if (branch.DeliveryRadiusKm is null)
+            else if (delivery.DeliveryRadiusKm is null)
             {
                 missing.Add("how far you deliver (a distance around the branch, or draw your delivery area)");
             }

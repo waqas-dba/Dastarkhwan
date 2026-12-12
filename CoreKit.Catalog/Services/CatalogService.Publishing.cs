@@ -18,7 +18,7 @@ namespace CoreKit.Catalog.Services;
 public sealed partial class CatalogService
 {
     public async Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(
-        Guid menuId, CancellationToken ct = default)
+        Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
             CatalogPermissionNames.Manage, fresh: true, ct);
@@ -26,18 +26,51 @@ public sealed partial class CatalogService
         var menu = await MenuRowAsync(scope!, menuId, ct);
         if (menu is null)
             return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
+        if (CheckStamp<CatalogMenuDto>(concurrencyStamp, menu.ConcurrencyStamp) is { } stale)
+            return stale;
         if (menu.Status == CatalogMenuStatus.Archived)
             return Fail<CatalogMenuDto>("catalog.menu_archived", "An archived menu cannot be published.", 409);
+
+        // BE-06 no-change shortcut: the live snapshot already captured this
+        // exact draft revision (and is healthy) — republishing would mint a
+        // new PublishedVersion, staling every outstanding public order code,
+        // for byte-identical content. Answer the current state instead: no
+        // snapshot row, no version bump, no audit. The serving warning is
+        // still computed — shadowing honesty does not depend on new content.
+        if (menu.PublishedSnapshotId is { } liveSnapshotId)
+        {
+            var live = await _db.PublishedMenus.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == liveSnapshotId, ct);
+            var liveContent = live is null ? null
+                : CatalogPublishedContentSerializer.Deserialize(live.Content);
+            if (live is not null && liveContent is not null
+                && live.MenuId == menu.Id && live.StoreId == scope!.Store.StoreId
+                && live.TenantId == scope.TenantId
+                && live.SourceDraftVersion == menu.Version
+                && liveContent.SourceDraftVersion == menu.Version)
+            {
+                var serving = await ServingWarningAsync(scope, menu, liveContent.BranchIds, ct);
+                var current = await ToDtoAsync(menu, ct);
+                return CatalogResult<CatalogMenuDto>.Success(
+                    current with { ServingWarning = serving },
+                    serving is null ? Array.Empty<string>() : new[] { serving });
+            }
+        }
 
         var composed = await ComposeForPublishAsync(scope!, menu, ct);
         // A product placed in several sections reports each of its problems
         // once per placement; the merchant reads distinct problems.
-        var problems = composed.Problems.Distinct(StringComparer.Ordinal).ToArray();
+        var problems = composed.Problems
+            .DistinctBy(problem => (problem.Code, problem.Message, problem.ProductName))
+            .ToArray();
         var publishWarnings = composed.Warnings.Distinct(StringComparer.Ordinal).ToArray();
         if (problems.Length > 0)
-            return Fail<CatalogMenuDto>("catalog.publish_validation_failed",
-                "The menu cannot be published: " + string.Join("; ", problems.Take(5))
-                + (problems.Length > 5 ? $" (+{problems.Length - 5} more)" : string.Empty), 422);
+            return CatalogResult<CatalogMenuDto>.FailWithProblems(
+                "catalog.publish_validation_failed",
+                "The menu cannot be published: "
+                + string.Join("; ", problems.Take(5).Select(problem => problem.Message))
+                + (problems.Length > 5 ? $"; (+{problems.Length - 5} more)" : string.Empty),
+                422, problems);
 
         var now = UtcNow;
         var snapshot = new CatalogPublishedMenu
@@ -96,9 +129,22 @@ public sealed partial class CatalogService
         // (ToHttp previously dropped them, so a zero-priced food went live
         // free with no word to the operator).
         var dto = await ToDtoAsync(menu, ct);
+        // BE-01: say plainly when this publish will not be what customers
+        // see (another published menu wins primary selection). The warning
+        // rides its own DTO field; Warnings keeps the zero-price/dead-override
+        // advisories, and the result-level list carries both.
+        var servingWarning = await ServingWarningAsync(
+            scope, menu, composed.Content!.BranchIds, ct);
+        var resultWarnings = servingWarning is null
+            ? publishWarnings
+            : publishWarnings.Append(servingWarning).ToArray();
         return CatalogResult<CatalogMenuDto>.Success(
-            publishWarnings.Length > 0 ? dto with { Warnings = publishWarnings } : dto,
-            publishWarnings);
+            dto with
+            {
+                Warnings = publishWarnings.Length > 0 ? publishWarnings : null,
+                ServingWarning = servingWarning
+            },
+            resultWarnings);
     }
 
     /// <summary>
@@ -114,7 +160,7 @@ public sealed partial class CatalogService
     /// archived menus regardless).
     /// </summary>
     public async Task<CatalogResult<CatalogMenuDto>> UnpublishMenuAsync(
-        Guid menuId, CancellationToken ct = default)
+        Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
             CatalogPermissionNames.Manage, fresh: true, ct);
@@ -122,6 +168,8 @@ public sealed partial class CatalogService
         var menu = await MenuRowAsync(scope!, menuId, ct);
         if (menu is null)
             return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
+        if (CheckStamp<CatalogMenuDto>(concurrencyStamp, menu.ConcurrencyStamp) is { } stale)
+            return stale;
         if (menu.PublishedSnapshotId is null)
             return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
 
@@ -167,6 +215,146 @@ public sealed partial class CatalogService
     }
 
     /// <summary>
+    /// BE-01 serving honesty: will THIS menu be the primary serving menu —
+    /// the resolver's selection (default first, then display order, branch
+    /// assignment honoured per branch) — in every branch context, or is it
+    /// shadowed by another published menu? Null when it serves everywhere it
+    /// applies; otherwise a plain-words warning naming the shadowing menu.
+    /// This changes NO serving behaviour (the multi-menu model is an owner
+    /// decision, held) — it only stops a publish (M-4: or a later detail /
+    /// list read) from silently changing nothing for customers.
+    /// Corrupt/missing snapshots of other menus do not shadow (the resolver
+    /// skips them too). <paramref name="menuBranchIds"/> is the branch
+    /// assignment of the snapshot being judged (the just-composed content on
+    /// publish, the live snapshot's on a read) — never the draft assignment,
+    /// which customers do not see until a republish.
+    /// </summary>
+    private async Task<string?> ServingWarningAsync(
+        Scope scope, CatalogMenu menu, IReadOnlyList<Guid> menuBranchIds, CancellationToken ct)
+    {
+        var warnings = await ServingWarningsAsync(scope, ct,
+            new Dictionary<Guid, (CatalogMenu Menu, IReadOnlyList<Guid> BranchIds)>
+            {
+                [menu.Id] = (menu, menuBranchIds)
+            });
+        return warnings.GetValueOrDefault(menu.Id);
+    }
+
+    /// <summary>M-4 read path: the serving warning for one published menu,
+    /// judged from its LIVE snapshot. Null when the menu is unpublished,
+    /// archived, or its snapshot is missing/corrupt/foreign (it then does
+    /// not read as published at all — BE-07 — so there is nothing serving
+    /// to warn about).</summary>
+    private async Task<string?> ServingWarningForReadAsync(
+        Scope scope, CatalogMenu menu, CancellationToken ct)
+    {
+        if (menu.PublishedSnapshotId is not { } snapshotId
+            || menu.Status != CatalogMenuStatus.Draft)
+            return null;
+        var snapshot = await _db.PublishedMenus.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == snapshotId
+                && x.TenantId == scope.TenantId && x.StoreId == scope.Store.StoreId, ct);
+        if (snapshot is null || snapshot.MenuId != menu.Id) return null;
+        var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+        if (content is null || content.SourceDraftVersion != snapshot.SourceDraftVersion)
+            return null;
+        return await ServingWarningAsync(scope, menu, content.BranchIds, ct);
+    }
+
+    private static readonly IReadOnlyDictionary<Guid, string?> EmptyServingWarnings
+        = new Dictionary<Guid, string?>();
+
+    /// <summary>The batched core behind every serving warning (publish,
+    /// detail, list): ONE candidate query, ONE snapshot batch, ONE branch
+    /// list, then the warning for every usable published menu — the list
+    /// read never pays a per-menu round trip. Overrides pin a menu's branch
+    /// assignment (and include a just-published menu the candidate query
+    /// might not see yet) exactly as the single-menu path always did.</summary>
+    private async Task<IReadOnlyDictionary<Guid, string?>> ServingWarningsAsync(
+        Scope scope, CancellationToken ct,
+        IReadOnlyDictionary<Guid, (CatalogMenu Menu, IReadOnlyList<Guid> BranchIds)>? overrides = null)
+    {
+        var candidates = await _db.Menus.AsNoTracking()
+            .Where(x => x.StoreId == scope.Store.StoreId
+                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
+            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        if (overrides is not null)
+            foreach (var (id, pinned) in overrides)
+                if (candidates.All(x => x.Id != id)) candidates.Add(pinned.Menu);
+        var snapshotIds = candidates
+            .Where(x => x.PublishedSnapshotId is not null)
+            .Select(x => x.PublishedSnapshotId!.Value).Distinct().ToArray();
+        var snapshots = snapshotIds.Length == 0
+            ? new Dictionary<Guid, CatalogPublishedMenu>()
+            : await _db.PublishedMenus.AsNoTracking()
+                .Where(x => snapshotIds.Contains(x.Id)
+                    && x.TenantId == scope.TenantId && x.StoreId == scope.Store.StoreId)
+                .ToDictionaryAsync(x => x.Id, ct);
+        var usable = new List<(CatalogMenu Menu, IReadOnlyList<Guid> BranchIds)>();
+        foreach (var candidate in candidates)
+        {
+            if (overrides is not null && overrides.TryGetValue(candidate.Id, out var pinned))
+            {
+                usable.Add((candidate, pinned.BranchIds));
+                continue;
+            }
+            if (candidate.PublishedSnapshotId is not { } candidateSnapshotId
+                || !snapshots.TryGetValue(candidateSnapshotId, out var snapshot)
+                || snapshot.MenuId != candidate.Id)
+                continue;
+            var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+            if (content is null) continue;
+            usable.Add((candidate, content.BranchIds));
+        }
+        // Re-sort: a guard-appended override may have disturbed selection order.
+        usable = usable.OrderByDescending(x => x.Menu.IsDefault)
+            .ThenBy(x => x.Menu.DisplayOrder).ThenBy(x => x.Menu.CreatedAtUtc)
+            .ThenBy(x => x.Menu.Id).ToList();
+
+        var branches = _branches is null
+            ? Array.Empty<CoreKit.Store.Contracts.StoreBranchSummary>()
+            : (await _branches.ListBranchesAsync(scope.TenantId, ct))
+                .Where(b => b.StoreId == scope.Store.StoreId
+                    && b.Status == CoreKit.Store.Contracts.StoreBranchStatus.Active).ToArray();
+
+        CatalogMenu? PrimaryFor(Guid? branchId) => usable
+            .FirstOrDefault(x => branchId is null
+                || x.BranchIds.Count == 0 || x.BranchIds.Contains(branchId.Value)).Menu;
+
+        var warnings = new Dictionary<Guid, string?>();
+        foreach (var (menu, _) in usable)
+        {
+            if (branches.Length == 0)
+            {
+                var primary = PrimaryFor(null);
+                warnings[menu.Id] = primary is not null && primary.Id != menu.Id
+                    ? $"Customers mainly see the '{primary.Name}' menu — this menu is published but is not the main menu customers are shown."
+                    : null;
+                continue;
+            }
+            var servedBranches = branches.Count(b => PrimaryFor(b.BranchId)?.Id == menu.Id);
+            if (servedBranches == branches.Length)
+            {
+                warnings[menu.Id] = null;
+                continue;
+            }
+            var shadow = branches
+                .Select(b => PrimaryFor(b.BranchId))
+                .FirstOrDefault(m => m is not null && m.Id != menu.Id);
+            warnings[menu.Id] = servedBranches == 0
+                ? shadow is not null
+                    ? $"Customers mainly see the '{shadow.Name}' menu — this menu is published but customers are not shown it at any branch."
+                    : "This menu is published but customers are not shown it at any branch."
+                : shadow is not null
+                    ? $"Customers at some branches mainly see the '{shadow.Name}' menu — this menu is shown only at {servedBranches} of {branches.Length} branches."
+                    : $"This menu is shown only at {servedBranches} of {branches.Length} branches.";
+        }
+        return warnings;
+    }
+
+    /// <summary>
     /// Composes the publishable menu and collects EVERY validation problem
     /// (publish reports them together, not one round-trip per mistake):
     /// the menu must contain at least one sellable item; every sellable item
@@ -181,10 +369,10 @@ public sealed partial class CatalogService
     /// distinguishable from a deliberately free item only by the operator
     /// confirming it.
     /// </summary>
-    private async Task<(CatalogPublishedContent? Content, IReadOnlyList<string> Problems, IReadOnlyList<string> Warnings)> ComposeForPublishAsync(
+    private async Task<(CatalogPublishedContent? Content, IReadOnlyList<CatalogPublishProblemDto> Problems, IReadOnlyList<string> Warnings)> ComposeForPublishAsync(
         Scope scope, CatalogMenu menu, CancellationToken ct)
     {
-        var problems = new List<string>();
+        var problems = new List<CatalogPublishProblemDto>();
         var warnings = new List<string>();
         var sections = await _db.MenuSections.AsNoTracking().Where(x => x.MenuId == menu.Id)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
@@ -205,6 +393,20 @@ public sealed partial class CatalogService
         var overrides = await _db.BranchItemOverrides.AsNoTracking()
             .Where(x => itemIds.Contains(x.MenuItemId)).ToListAsync(ct);
         var branchIds = await MenuBranchIdsAsync(menu.Id, ct);
+        // The branches this menu could serve: its assignment when narrowed,
+        // else every branch of the store (through Store's resolver — Catalog
+        // never reads Store tables). Unknown/empty means branch reality
+        // cannot be proven, and sellable judgement stays permissive there.
+        var storeBranches = _branches is null
+            ? Array.Empty<CoreKit.Store.Contracts.StoreBranchSummary>()
+            : (await _branches.ListBranchesAsync(scope.TenantId, ct))
+                .Where(b => b.StoreId == scope.Store.StoreId).ToArray();
+        var branchNames = storeBranches.ToDictionary(b => b.BranchId, b => b.Name);
+        var relevantBranchIds = branchIds.Count > 0
+            ? branchIds
+            : storeBranches
+                .Where(b => b.Status == CoreKit.Store.Contracts.StoreBranchStatus.Active)
+                .Select(b => b.BranchId).ToArray();
 
         var variantsByProduct = variants.GroupBy(v => v.ProductId)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogProductVariant>)g.ToArray());
@@ -213,6 +415,7 @@ public sealed partial class CatalogService
         var overridesByItem = overrides.GroupBy(o => o.MenuItemId)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogBranchItemOverride>)g.ToArray());
 
+        var sellableCount = 0;
         CatalogPublishedItem? ComposeItem(CatalogMenuItem item)
         {
             if (!products.TryGetValue(item.ProductId, out var product) || !product.IsActive)
@@ -221,6 +424,24 @@ public sealed partial class CatalogService
                 ?? Array.Empty<CatalogProductVariant>();
             var productGroups = groupsByProduct.GetValueOrDefault(item.ProductId)
                 ?? Array.Empty<CatalogModifierGroup>();
+            var itemOverrides = overridesByItem.GetValueOrDefault(item.Id)
+                ?? Array.Empty<CatalogBranchItemOverride>();
+
+            // BE-05/QA-05 sellable definition: available, offered on at least
+            // one channel, and not branch-unavailable at every branch this
+            // menu could serve. Only SELLABLE items can block the publish
+            // (missing price, unsatisfiable modifiers) — one sold-out
+            // unpriced dish must not block every republish of the menu. A
+            // non-sellable item still freezes into the snapshot (flagged as
+            // it is); making it sellable is a draft edit + republish, which
+            // validates then.
+            var branchUnavailableEverywhere = relevantBranchIds.Count > 0
+                && relevantBranchIds.All(branchId => itemOverrides.Any(
+                    o => o.BranchId == branchId && !o.IsAvailable));
+            var sellable = item.IsAvailable
+                && (item.DineIn || item.Takeaway || item.WhatsAppOrdering || item.Delivery)
+                && !branchUnavailableEverywhere;
+            if (sellable) sellableCount++;
 
             // Priceability: some leg prices the item — a branch override counts
             // only for its branch, so the store-level legs or a variant must
@@ -231,19 +452,34 @@ public sealed partial class CatalogService
             // leg or a variant; the failure direction is closed, never open.
             var hasPrice = item.Price is not null || product.BasePrice is not null
                 || productVariants.Count > 0;
-            if (!hasPrice)
-                problems.Add($"'{product.Name}' has no price — set a product, menu-item or variant price before publishing.");
+            if (sellable && !hasPrice)
+                problems.Add(new CatalogPublishProblemDto(
+                    "catalog.publish_item_no_price",
+                    $"'{product.Name}' has no price — set a product, menu-item or variant price before publishing.",
+                    product.Name));
 
-            // Zero-price WARNING (N-19): a zero-priced variant counts as a price
-            // leg above, so an item can publish orderable at 0.00 — sometimes
-            // genuinely free, sometimes a price not yet entered. The gate does
-            // NOT block on it; it warns, so the operator confirms which case it
-            // is. The same applies to an explicitly zero store-level price when
-            // the item has no variants to price it.
-            foreach (var variant in productVariants.Where(v => v.Price == 0m))
-                warnings.Add($"'{product.Name}' variant '{variant.Name}' is priced at 0 — it will be orderable for free. Confirm the price was entered.");
-            if (productVariants.Count == 0 && (item.Price ?? product.BasePrice) == 0m)
-                warnings.Add($"'{product.Name}' is priced at 0 — it will be orderable for free. Confirm the price was entered.");
+            if (sellable)
+            {
+                // Zero-price WARNING (N-19): a zero-priced variant counts as a
+                // price leg above, so an item can publish orderable at 0.00 —
+                // sometimes genuinely free, sometimes a price not yet entered.
+                // The gate does NOT block on it; it warns.
+                foreach (var variant in productVariants.Where(v => v.Price == 0m))
+                    warnings.Add($"'{product.Name}' variant '{variant.Name}' is priced at 0 — it will be orderable for free. Confirm the price was entered.");
+                if (productVariants.Count == 0 && (item.Price ?? product.BasePrice) == 0m)
+                    warnings.Add($"'{product.Name}' is priced at 0 — it will be orderable for free. Confirm the price was entered.");
+                // BE-04b: a zero BRANCH override price is the same free-item
+                // trap at one branch — warn with the branch named.
+                foreach (var branchOverride in itemOverrides.Where(
+                             o => o.Price == 0m && o.IsAvailable && productVariants.Count == 0))
+                    warnings.Add($"'{product.Name}' is priced at 0 at branch '{branchNames.GetValueOrDefault(branchOverride.BranchId, "one branch")}' — it will be orderable for free there. Confirm the price was entered.");
+                // BE-04a: a branch price set before sizes existed is DEAD once
+                // variants price the item (variant price replaces every leg) —
+                // say so instead of letting the merchant trust it.
+                foreach (var branchOverride in itemOverrides.Where(
+                             o => o.Price is not null && productVariants.Count > 0))
+                    warnings.Add($"'{product.Name}' has a branch price at '{branchNames.GetValueOrDefault(branchOverride.BranchId, "one branch")}' that no longer applies — sizes keep their own price at every branch.");
+            }
 
             var frozenGroups = new List<CatalogPublishedModifierGroup>();
             foreach (var group in productGroups)
@@ -252,11 +488,26 @@ public sealed partial class CatalogService
                     .OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id).ToArray();
                 if (activeModifiers.Length == 0)
                 {
-                    problems.Add($"'{product.Name}' modifier group '{group.Name}' has no active choices.");
+                    if (sellable)
+                        problems.Add(new CatalogPublishProblemDto(
+                            "catalog.publish_modifier_group_no_choices",
+                            $"'{product.Name}' modifier group '{group.Name}' has no active choices.",
+                            product.Name));
                     continue;
                 }
                 if (group.MinSelections > activeModifiers.Length)
-                    problems.Add($"'{product.Name}' modifier group '{group.Name}' requires at least {group.MinSelections} selections but offers only {activeModifiers.Length} active choices.");
+                {
+                    if (sellable)
+                        problems.Add(new CatalogPublishProblemDto(
+                            "catalog.publish_modifier_group_unsatisfiable",
+                            $"'{product.Name}' modifier group '{group.Name}' requires at least {group.MinSelections} selections but offers only {activeModifiers.Length} active choices.",
+                            product.Name));
+                    // An unsatisfiable group never freezes: a snapshot group a
+                    // customer cannot satisfy would break ordering for the
+                    // item the moment it becomes sellable in a later snapshot
+                    // composition — and that composition re-validates anyway.
+                    continue;
+                }
                 frozenGroups.Add(new CatalogPublishedModifierGroup(
                     group.Id, group.Name, group.NameUrdu, group.IsRequired,
                     group.MinSelections, group.MaxSelections,
@@ -299,12 +550,12 @@ public sealed partial class CatalogService
         // names no section of this menu cannot exist through the service; the
         // unsectioned predicate's second leg is defensive only.)
 
-        // D-076(5) requires "≥1 available item": counting every frozen item let a menu whose
-        // only item is unavailable publish, and the resolver then served an empty menu.
-        var sellable = frozenSections.Sum(s => s.Items.Count(i => i.IsAvailable))
-            + unsectioned.Count(i => i.IsAvailable);
-        if (sellable == 0)
-            problems.Add("The menu has no sellable items — place at least one active product before publishing.");
+        // D-076(5) requires "≥1 sellable item" (BE-05 definition above:
+        // available, on a channel, not branch-unavailable everywhere).
+        if (sellableCount == 0)
+            problems.Add(new CatalogPublishProblemDto(
+                "catalog.publish_no_sellable_items",
+                "The menu has no sellable items — place at least one active product before publishing."));
 
         var content = new CatalogPublishedContent(
             menu.Version, frozenSections, unsectioned, branchIds);

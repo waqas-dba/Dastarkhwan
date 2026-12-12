@@ -1,3 +1,5 @@
+using CoreKit.Delivery.Contracts;
+
 namespace CoreKit.Store.Contracts;
 
 /// <summary>
@@ -108,22 +110,10 @@ public sealed record StoreBranchAddressDto(string? Country, string? Province, st
 public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string Name, string Code, bool IsMain,
     string? Phone, string? WhatsAppNumber, string? Email, string? ResolvedPhone, string? ResolvedWhatsAppNumber,
     StoreBranchAddressDto Address, decimal? Latitude, decimal? Longitude, string Timezone,
-    bool DineInEnabled, bool TakeawayEnabled, bool WhatsAppOrderingEnabled, bool DeliveryEnabled,
+    bool DineInEnabled, bool TakeawayEnabled, bool WhatsAppOrderingEnabled,
     StoreBranchStatus Status, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
-    // D-118 (F1): the branch's delivery settings, appended at the end.
-    // DeliveryFeeAmount is the flat per-order delivery fee (delivery is
-    // dispatched per branch, so the fee is per branch); DeliveryRadiusKm is
-    // the F4 service-area radius (null = no restriction), carried here
-    // because the one delivery-settings operation writes both.
-    decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null,
-    // Completion program (A6): the branch's delivery service-area shape,
-    // appended at the end. DeliveryAreaType is DeliveryAreaTypes.Radius
-    // (the default — the D-118 radius behaviour, unchanged) or
-    // DeliveryAreaTypes.Polygon, in which case DeliveryPolygon is the
-    // ring of [lat,lng] pairs placement validates against (GeoPolygon).
-    // Both change only through the dedicated delivery-settings operation,
-    // which now carries all four values.
-    string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null,
+    // Delivery configuration (enabled/fee/area) lives in CoreKit.Delivery
+    // (GET/PUT /delivery/branches/{id}/settings), not on this DTO.
     // D-125 (B-07): the branch's accepted payment methods, appended at the
     // end. All three default ON (the pre-B-07 behaviour: every method was
     // implicitly accepted); they change only through the dedicated
@@ -181,7 +171,7 @@ public sealed record UpdateBranchLocationRequest(decimal? Latitude, decimal? Lon
 /// <see cref="BranchChannelEligibilityDto"/>) stops honouring them.
 /// </summary>
 public sealed record UpdateBranchChannelsRequest(bool DineInEnabled, bool TakeawayEnabled,
-    bool WhatsAppOrderingEnabled, bool DeliveryEnabled);
+    bool WhatsAppOrderingEnabled);
 
 /// <summary>
 /// The store's tax rate (D-118, F1): a percentage, 0–100 with at most two
@@ -219,36 +209,6 @@ public sealed record UpdateStoreServiceChargeRequest(decimal ServiceChargeRatePe
 /// orders. Null (the default) means "no approval tier".
 /// </summary>
 public sealed record UpdateStoreDiscountThresholdRequest(decimal? DiscountApprovalThresholdPercent);
-
-/// <summary>
-/// One branch's delivery settings (D-118, F1/F4): the flat per-order delivery
-/// fee and the delivery service-area radius, carried by their OWN dedicated
-/// operation (STR-SEC-008). DeliveryFeeAmount is a D-100 money value
-/// (≥ 0, at most two decimal places; zero = free delivery). DeliveryRadiusKm
-/// is the F4 service-area mechanism: null means no geo restriction (the
-/// branch delivers address-only); a set radius is validated at placement
-/// against the branch's location marker.
-/// </summary>
-public sealed record UpdateBranchDeliverySettingsRequest(decimal DeliveryFeeAmount, decimal? DeliveryRadiusKm,
-    // Completion program (A6): the service-area shape, appended as optional
-    // parameters so every pre-A6 caller keeps compiling and behaving
-    // identically — a null DeliveryAreaType means "radius" (the default),
-    // and a null DeliveryPolygon leaves any stored polygon untouched in
-    // radius mode. In polygon mode the polygon is REQUIRED: at least
-    // three [lat,lng] points, each in range; the ring is treated as
-    // closed (the last point connects back to the first).
-    string? DeliveryAreaType = null, IReadOnlyList<GeoPointDto>? DeliveryPolygon = null);
-
-/// <summary>The two delivery service-area shapes (completion program, A6):
-/// the wire values of the branch's DeliveryAreaType. Radius is the D-118
-/// behaviour (a circle around the branch marker, or no restriction when
-/// the radius is null); Polygon replaces the circle with the branch's own
-/// drawn ring (<see cref="GeoPolygon"/>). Stored and compared lowercase.</summary>
-public static class DeliveryAreaTypes
-{
-    public const string Radius = "radius";
-    public const string Polygon = "polygon";
-}
 
 /// <summary>
 /// One branch's accepted payment methods (D-125, B-07): three booleans —
@@ -613,7 +573,11 @@ public interface IStoreQrResolver
 /// </summary>
 public sealed record TableContextDto(Guid TenantId, Guid StoreId, string StoreSlug, string StoreName,
     Guid BranchId, string BranchCode, string BranchName,
-    Guid TableId, string TableName, Guid? SectionId, string? SectionName);
+    Guid TableId, string TableName, Guid? SectionId, string? SectionName,
+    // S-5: store.digital_menu entitlement composed by Store (fail-closed
+    // default) so Orders can gate the anonymous QR plane without reading
+    // entitlements itself. Staff placement never consults it.
+    bool DigitalMenuEnabled = false);
 
 /// <summary>
 /// Table-context resolution for other modules (ST-08): given the raw token from
@@ -682,7 +646,8 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // D-125 (B-08): the branch's delivery economics, appended at the end —
     // the flat delivery fee a Delivery order will be charged and the
     // service-area radius (null = no geo restriction, the address-only
-    // posture), projected from the SAME columns Orders charges from, so
+    // posture), projected from the Delivery module's settings row — the
+    // same source Orders quotes from, so
     // the fee shown is the fee charged. DISPLAY ONLY: placement stays
     // server-priced and never trusts a client-computed figure.
     decimal DeliveryFeeAmount = 0m, decimal? DeliveryRadiusKm = null,
@@ -691,7 +656,7 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // predate the projection; the resolver always populates it.
     StorePublicPaymentMethodsDto? PaymentMethods = null,
     // B9: delivery service-area shape, appended — same shape as the staff
-    // StoreBranchDto (DeliveryAreaTypes + [lat,lng] ring) so checkout can
+    // delivery settings DTO (DeliveryAreaTypes + [lat,lng] ring) so checkout can
     // validate-first instead of discovering out-of-area only at placement.
     // The ring is the branch's published delivery area (no private data);
     // projected only in polygon mode, null in radius mode.
@@ -790,7 +755,9 @@ public interface IStorePublicProfile
 /// visibility truth table before answering, so an id handed out here always
 /// names a store that may be served publicly right now.
 /// </summary>
-public sealed record StorePublicIdentity(Guid StoreId, Guid TenantId, string Slug, string Name);
+public sealed record StorePublicIdentity(Guid StoreId, Guid TenantId, string Slug, string Name,
+    // S-5: as TableContextDto.DigitalMenuEnabled — public placement gate.
+    bool DigitalMenuEnabled = false);
 
 /// <summary>The internal identity of one Active branch of a publicly visible
 /// store, addressed by its public code under the store's slug.</summary>
@@ -1172,13 +1139,6 @@ public interface IStoreService
 
     Task<StoreResult<StoreDto>> UpdateStoreDiscountThresholdAsync(UpdateStoreDiscountThresholdRequest request, CancellationToken ct = default);
 
-    // Branch delivery settings (D-118, F1/F4): the dedicated operation for
-    // the branch's delivery fee + service-area radius. Fresh store.manage
-    // guard; a Closed branch is frozen; a no-change request succeeds without
-    // a save or an audit row.
-
-    Task<StoreResult<StoreBranchDto>> UpdateBranchDeliverySettingsAsync(Guid branchId, UpdateBranchDeliverySettingsRequest request, CancellationToken ct = default);
-
     // Branch payment methods (D-125, B-07): the dedicated operation for the
     // branch's accepted payment methods (cash at counter / cash on delivery
     // / manual transfer). Fresh store.manage guard; a Closed branch is
@@ -1328,34 +1288,13 @@ public interface IBranchTableResolver
 /// are the CURRENT settings at read time; the consumer (Orders) snapshots
 /// what it uses onto the order at placement.
 /// </summary>
-public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFeeAmount,
-    decimal TaxRatePercent, decimal? DeliveryRadiusKm, decimal? Latitude, decimal? Longitude,
-    // D-125 (B-07): the branch's accepted payment methods, appended — Orders
-    // validates a placement's stated payment intent against these flags in
-    // the same settings read that supplies the fee/tax, so intent
-    // validation costs no extra cross-module call. Defaults keep every
-    // pre-B-07 composition answering "all methods accepted".
+public sealed record BranchOrderingSettingsDto(Guid BranchId,
+    decimal TaxRatePercent, decimal? Latitude, decimal? Longitude,
     bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
     bool ManualTransferEnabled = true,
-    // D-126 (B-14): the branch's table-session lifetime in hours, appended —
-    // Orders snapshots ExpiresAtUtc from it at session open.
     int TableSessionLifetimeHours = 12,
-    // D-124 (B-03): the parent store's discount-approval threshold,
-    // resolved inside the reader like the tax rate (appended optional —
-    // null = no approval tier).
     decimal? DiscountApprovalThresholdPercent = null,
-    // D-133 (A-05): the parent store's service-charge rate, resolved
-    // inside the reader from the SAME store probe that reads the tax
-    // rate (appended, defaulted — the resolver always supplies the
-    // real value).
-    decimal ServiceChargeRatePercent = 0m,
-    // Completion program (A6): the branch's delivery service-area shape,
-    // appended — Orders' placement seam branches on it: "polygon"
-    // validates the customer's coordinates against DeliveryPolygon
-    // (GeoPolygon.Contains) instead of the radius, with the SAME
-    // orders.delivery_out_of_area refusal. Defaults keep every pre-A6
-    // composition answering "radius".
-    string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null);
+    decimal ServiceChargeRatePercent = 0m);
 
 /// <summary>
 /// Server-side ordering-settings resolution for other modules (D-118), on
@@ -1367,6 +1306,20 @@ public sealed record BranchOrderingSettingsDto(Guid BranchId, decimal DeliveryFe
 public interface IBranchOrderingSettingsReader
 {
     Task<BranchOrderingSettingsDto?> GetBranchOrderingSettingsAsync(Guid tenantId, Guid branchId, CancellationToken ct = default);
+}
+
+/// <summary>Trusted branch facts for the Delivery module's branch port
+/// (Integration adapter): existence inside the tenant, marker pin, and
+/// the Closed-freeze verdicts. Explicit tenant; missing = null.</summary>
+public sealed record StoreBranchFactsDto(Guid BranchId, string Name,
+    decimal? Latitude, decimal? Longitude, bool IsStoreClosed, bool IsBranchClosed);
+
+public interface IStoreBranchFactsReader
+{
+    Task<StoreBranchFactsDto?> GetBranchFactsAsync(Guid tenantId, Guid branchId, CancellationToken ct = default);
+    /// <summary>Batch twin: facts for the branches that exist in the
+    /// tenant (missing/foreign absent), one query for the set.</summary>
+    Task<IReadOnlyList<StoreBranchFactsDto>> GetBranchFactsAsync(Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default);
 }
 
 /// <summary>The permission names Store operations are authorized against. They are the

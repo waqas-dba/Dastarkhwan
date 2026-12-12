@@ -23,7 +23,6 @@ public sealed class StoreRequestValidatorTests
     private readonly UpdateStoreTaxRequestValidator _tax = new();
     private readonly UpdateStoreServiceChargeRequestValidator _serviceCharge = new();
     private readonly UpdateStoreDiscountThresholdRequestValidator _threshold = new();
-    private readonly UpdateBranchDeliverySettingsRequestValidator _delivery = new();
     private readonly UpdateBranchSessionSettingsRequestValidator _session = new();
     private readonly CreateBranchSectionRequestValidator _createSection = new();
     private readonly CreateBranchTableRequestValidator _createTable = new();
@@ -353,37 +352,6 @@ public sealed class StoreRequestValidatorTests
         Assert.False(_threshold.Validate(new UpdateStoreDiscountThresholdRequest(5.555m)).IsValid);
     }
 
-    // --- Delivery settings --------------------------------------------------------------
-
-    [Fact]
-    public void Delivery_Valid_Passes()
-    {
-        Assert.True(_delivery.Validate(new UpdateBranchDeliverySettingsRequest(0m, null)).IsValid);
-        Assert.True(_delivery.Validate(new UpdateBranchDeliverySettingsRequest(250m, 20000m)).IsValid);
-    }
-
-    [Fact]
-    public void Delivery_FeeMoneyRule()
-    {
-        Assert.Equal("The delivery fee must be between zero and the supported maximum.",
-            _delivery.Validate(new UpdateBranchDeliverySettingsRequest(-1m, null)).Errors[0].ErrorMessage);
-        Assert.Equal("The delivery fee must have at most two decimal places.",
-            _delivery.Validate(new UpdateBranchDeliverySettingsRequest(10.999m, null)).Errors[0].ErrorMessage);
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(-5)]
-    [InlineData(20000.01)]
-    [InlineData(5.555)]
-    public void Delivery_RadiusInvalid_Fails(decimal radius)
-    {
-        var result = _delivery.Validate(new UpdateBranchDeliverySettingsRequest(100m, radius));
-        Assert.False(result.IsValid);
-        Assert.Equal("The delivery radius must be a positive number of kilometres up to 20,000 with at most two decimal places.",
-            result.Errors[0].ErrorMessage);
-    }
-
     // --- Session settings -------------------------------------------------------------------
 
     [Theory]
@@ -440,8 +408,8 @@ public sealed class StoreRequestValidatorTests
         // Channels / payment methods: every boolean combination is legal; the
         // entitlement gating and the all-off posture are service business rules.
         var channels = new UpdateBranchChannelsRequestValidator();
-        Assert.True(channels.Validate(new UpdateBranchChannelsRequest(false, false, false, false)).IsValid);
-        Assert.True(channels.Validate(new UpdateBranchChannelsRequest(true, true, true, true)).IsValid);
+        Assert.True(channels.Validate(new UpdateBranchChannelsRequest(false, false, false)).IsValid);
+        Assert.True(channels.Validate(new UpdateBranchChannelsRequest(true, true, true)).IsValid);
         var payments = new UpdateBranchPaymentMethodsRequestValidator();
         Assert.True(payments.Validate(new UpdateBranchPaymentMethodsRequest(false, false, false)).IsValid);
 

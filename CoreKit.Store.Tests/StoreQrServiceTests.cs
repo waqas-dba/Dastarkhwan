@@ -88,7 +88,7 @@ public sealed class StoreQrServiceTests : IDisposable
         await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         return (tenantId, branch);
     }
 
@@ -555,7 +555,7 @@ public sealed class StoreQrServiceTests : IDisposable
         Assert.Null(await Resolver().ResolveTableContextAsync(raw));
         // Configured — now it resolves.
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         Assert.NotNull(await Resolver().ResolveTableContextAsync(raw));
         // Downgrade: entitlement withdrawn — configuration survives, function stops.
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, false);
@@ -646,10 +646,10 @@ public sealed class StoreQrServiceTests : IDisposable
 
         Assert.True((await Service().ReactivateBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(false, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(false, false, false))).IsSuccess);
         outcomes.Add(await Resolver().ResolveTableContextAsync(liveRaw));             // dine-in not configured
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(true, false, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         Assert.True((await Service().SuspendAsync(new ChangeStoreStatusRequest())).IsSuccess);
         outcomes.Add(await Resolver().ResolveTableContextAsync(liveRaw));             // store suspended
 

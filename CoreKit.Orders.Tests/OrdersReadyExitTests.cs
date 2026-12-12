@@ -1,3 +1,4 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Persistence;
 using Microsoft.Data.Sqlite;
@@ -45,10 +46,10 @@ public sealed class OrdersReadyExitTests : IDisposable
 
     private static async Task<OrderDetailDto> AdvanceAsync(OrdersScenario s, OrderDetailDto order, FulfillmentStatus target)
     {
-        var result = await s.Service.AdvanceFulfillmentAsync(order.Id,
-            new AdvanceFulfillmentRequest(TargetStatus: target, ExpectedConcurrencyStamp: order.ConcurrencyStamp));
+        var result = await s.Delivery.TransitionAsync(order.Id,
+            new DeliveryTransitionRequest((DeliveryStatus)(int)target));
         Assert.True(result.IsSuccess, result.Failure?.Code);
-        return result.Value!;
+        return (await s.Service.GetOrderAsync(order.Id)).Value!;
     }
 
     [Fact]
@@ -97,9 +98,9 @@ public sealed class OrdersReadyExitTests : IDisposable
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Confirmed);
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Preparing);
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Ready);
-        order = await AdvanceAsync(s, order, FulfillmentStatus.Dispatched);
-        order = await AdvanceAsync(s, order, FulfillmentStatus.DeliveryFailed);
-        Assert.Equal(FulfillmentStatus.DeliveryFailed, order.FulfillmentStatus);
+        order = await AdvanceAsync(s, order, (FulfillmentStatus)(int)DeliveryStatus.Dispatched);
+        order = await AdvanceAsync(s, order, (FulfillmentStatus)(int)DeliveryStatus.DeliveryFailed);
+        Assert.Equal((FulfillmentStatus)(int)DeliveryStatus.DeliveryFailed, order.FulfillmentStatus);
 
         // A failed delivery can never complete (terminal-for-type is
         // Delivered, not DeliveryFailed).
@@ -114,7 +115,7 @@ public sealed class OrdersReadyExitTests : IDisposable
         var cancelled = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Cancelled,
             reason: "Delivery failed permanently: address unreachable");
         Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
-        Assert.Equal(FulfillmentStatus.DeliveryFailed, cancelled.FulfillmentStatus);
+        Assert.Equal((FulfillmentStatus)(int)DeliveryStatus.DeliveryFailed, cancelled.FulfillmentStatus);
     }
 
     [Fact]

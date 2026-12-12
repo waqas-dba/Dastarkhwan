@@ -9,6 +9,7 @@ using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Outbox;
 using CoreKit.Catalog.Contracts;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
@@ -162,6 +163,22 @@ public static class IntegrationServiceCollectionExtensions
         // Catalog's hard-delete guard port (B-25(a), D-128): Orders is the
         // authority for order history; this adapter gives Catalog its own
         // port over Orders' placement-reference contract.
+        // Delivery module ports (extraction): permission/tenant-status
+        // bridges in the same shape as Store/Orders, plus the branch,
+        // order, membership and entitlement adapters over the owning
+        // modules' contracts. Delivery references none of them.
+        services.TryAddScoped<IDeliveryPermissionChecker>(sp =>
+            new DeliveryPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        services.TryAddScoped<IDeliveryTenantStatusChecker>(sp =>
+            new DeliveryTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
+        services.TryAddScoped<IDeliveryMembershipPort>(sp =>
+            new DeliveryMembershipBridge(sp.GetRequiredService<ITenantMembershipReader>()));
+        services.TryAddScoped<IDeliveryBranchPort>(sp =>
+            new DeliveryBranchBridge(sp.GetRequiredService<IStoreBranchFactsReader>()));
+        services.TryAddScoped<IDeliveryOrderPort>(sp =>
+            new DeliveryOrderBridge(sp.GetRequiredService<IOrderDeliveryFactsReader>()));
+        services.TryAddScoped<IDeliveryEntitlementPort>(sp =>
+            new DeliveryEntitlementBridge(sp.GetService<ISubscriptionEntitlementReader>()));
         services.TryAddScoped<ICatalogOrderedProductChecker>(sp =>
             new CatalogOrderedProductCheckerBridge(sp.GetRequiredService<IOrderPlacementReferenceChecker>()));
         services.TryAddScoped<CoreKit.Tenant.Abstractions.IOwnerUserValidator, IdentityOwnerUserValidator>();
@@ -344,6 +361,97 @@ public static class IntegrationServiceCollectionExtensions
         {
             try { return await _inner.AnyOrderReferencesPlacementsAsync(tenantId, menuItemIds, ct); }
             catch (Exception) when (!ct.IsCancellationRequested) { return true; }
+        }
+    }
+    private sealed class DeliveryPermissionCheckerBridge : IDeliveryPermissionChecker
+    {
+        private readonly IPermissionChecker _inner;
+        public DeliveryPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPermissionAsync(permission, ct);
+        public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasFreshPermissionAsync(permission, ct);
+    }
+
+    private sealed class DeliveryTenantStatusCheckerBridge : IDeliveryTenantStatusChecker
+    {
+        private readonly ITenantInfoProvider? _tenants;
+        public DeliveryTenantStatusCheckerBridge(ITenantInfoProvider? tenants) => _tenants = tenants;
+        public async Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default)
+            => _tenants is not null
+               && (await _tenants.GetByIdAsync(tenantId, ct))?.Status == TenantStatus.Active;
+    }
+
+    // Oracle-free membership, mirroring the Orders rider bridge exactly.
+    private sealed class DeliveryMembershipBridge : IDeliveryMembershipPort
+    {
+        private readonly ITenantMembershipReader _reader;
+        public DeliveryMembershipBridge(ITenantMembershipReader reader) => _reader = reader;
+        public async Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+        {
+            try { return await _reader.FindFreshAsync(tenantId, userId, ct) is not null; }
+            catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        }
+    }
+
+    private sealed class DeliveryBranchBridge : IDeliveryBranchPort
+    {
+        private readonly IStoreBranchFactsReader _reader;
+        public DeliveryBranchBridge(IStoreBranchFactsReader reader) => _reader = reader;
+        public async Task<DeliveryBranchFactsDto?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
+        {
+            var facts = await _reader.GetBranchFactsAsync(tenantId, branchId, ct);
+            return facts is null ? null : new DeliveryBranchFactsDto(
+                facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
+                facts.IsStoreClosed, facts.IsBranchClosed);
+        }
+        public async Task<IReadOnlyList<DeliveryBranchFactsDto>> GetBranchesAsync(
+            Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default)
+            => (await _reader.GetBranchFactsAsync(tenantId, branchIds, ct))
+                .Select(facts => new DeliveryBranchFactsDto(
+                    facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
+                    facts.IsStoreClosed, facts.IsBranchClosed)).ToArray();
+    }
+
+    private sealed class DeliveryOrderBridge : IDeliveryOrderPort
+    {
+        private readonly IOrderDeliveryFactsReader _reader;
+        public DeliveryOrderBridge(IOrderDeliveryFactsReader reader) => _reader = reader;
+
+        private static DeliveryOrderFactsDto Map(OrderDeliveryFactsDto o) => new(
+            o.OrderId, o.TenantId, o.BranchId, o.OrderNumber,
+            o.OrderType.ToString(), o.OrderStatus.ToString(),
+            o.OrderStatus is OrderStatus.Completed or OrderStatus.Rejected or OrderStatus.Cancelled,
+            o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions,
+            o.DeliveryLatitude, o.DeliveryLongitude, o.Total, o.Currency,
+            o.DeliveryCharge, o.CreatedAtUtc);
+
+        public async Task<DeliveryOrderFactsDto?> GetOrderAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        {
+            var facts = await _reader.GetOrderFactsAsync(tenantId, orderId, ct);
+            return facts is null ? null : Map(facts);
+        }
+
+        public async Task<IReadOnlyList<DeliveryOrderFactsDto>> ListDeliveryOrdersAsync(
+            Guid tenantId, Guid? branchId, CancellationToken ct = default)
+            => (await _reader.ListDeliveryOrderFactsAsync(tenantId, branchId, ct)).Select(Map).ToArray();
+    }
+
+    // Fail-closed boolean entitlement: only a configured Boolean true
+    // grants; absent/mis-typed/throwing denies (the Store gate's rule).
+    private sealed class DeliveryEntitlementBridge : IDeliveryEntitlementPort
+    {
+        private readonly ISubscriptionEntitlementReader? _reader;
+        public DeliveryEntitlementBridge(ISubscriptionEntitlementReader? reader) => _reader = reader;
+        public async Task<bool> HasDeliveryEntitlementAsync(Guid tenantId, CancellationToken ct = default)
+        {
+            if (_reader is null) return false;
+            try
+            {
+                var dto = await _reader.GetEntitlementAsync(tenantId, DeliveryFeatureKeys.Delivery, ct);
+                return dto is { Configured: true, Type: EntitlementType.Boolean, BooleanValue: true };
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { return false; }
         }
     }
 }

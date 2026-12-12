@@ -118,7 +118,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         StorePublicIdentity store, StorePublicBranchIdentity? branch, CancellationToken ct)
     {
         var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.StoreId == store.StoreId && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+            .Where(x => x.TenantId == store.TenantId && x.StoreId == store.StoreId && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
             .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
             .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .ToListAsync(ct);
@@ -134,12 +134,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             .Distinct()
             .ToArray();
         var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => snapshotIds.Contains(x.Id))
+            .Where(x => snapshotIds.Contains(x.Id)
+                && x.TenantId == store.TenantId && x.StoreId == store.StoreId)
             .ToDictionaryAsync(x => x.Id, ct);
 
         foreach (var menu in menus)
         {
             if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
+            if (snapshot.MenuId != menu.Id) continue;
             var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
             if (content is null) continue;
             if (branch is not null && content.BranchIds.Count > 0
@@ -190,9 +192,17 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 CatalogPublishedBranchOverride? branchOverride = branchId is { } id
                     ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                     : null;
-                var price = CatalogPricing.ResolveDisplayPrice(
+                // PRICE-LEG SEPARATION (C-2/H-1/H-2): Price is the base leg
+                // only (branch override ?? item ?? product base, nullable);
+                // DisplayPrice is the cheapest chargeable unit — lowest
+                // variant/base plus the mandatory-modifier minimum.
+                var price = CatalogPricing.ResolveBasePrice(
+                    branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
+                var displayPrice = CatalogPricing.ResolveDisplayPrice(
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
-                    item.Variants.Select(v => v.Price));
+                    item.Variants.Select(v => v.Price),
+                    CatalogPricing.MandatoryModifierMinimum(item.ModifierGroups.Select(
+                        g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta)))));
                 // ProjectSections already applied the price leg: an item is
                 // present only when a display price resolved. The code is
                 // the item's agnostic-projection address (D-143 above); the
@@ -201,7 +211,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 var itemCode = codeByItem[item];
                 dtos.Add(new CatalogPublicMenuItemDto(
                     item.Name, item.NameUrdu, item.Description, item.DescriptionUrdu, item.ImageUrl,
-                    price!.Value, item.Currency,
+                    price, displayPrice, item.Currency,
                     item.Variants.Select((v, variantIdx) => new CatalogPublicVariantDto(
                         v.Name, v.NameUrdu, v.Price, VariantOrderCode(itemCode, variantIdx))).ToArray(),
                     item.ModifierGroups.Select((g, groupIdx) => new CatalogPublicModifierGroupDto(
@@ -342,6 +352,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     public async Task<CatalogPublicOrderResolution> ResolveAsync(
         CatalogPublicOrderResolutionRequest request, CancellationToken ct = default)
     {
+        // SEC-06/BE-18: trusted-plane reads name tenant/store explicitly and
+        // run in the RLS system scope like the public menu — correctness
+        // must not depend on the caller having set a tenant GUC.
+        using var _ = _rls?.EnterSystem();
         ArgumentNullException.ThrowIfNull(request);
         if (request.Lines is null || request.Lines.Count == 0)
             return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
@@ -375,12 +389,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 .Distinct()
                 .ToArray();
             var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-                .Where(x => snapshotIds.Contains(x.Id))
+                .Where(x => snapshotIds.Contains(x.Id)
+                    && x.TenantId == request.TenantId && x.StoreId == request.StoreId)
                 .ToDictionaryAsync(x => x.Id, ct);
 
             foreach (var candidate in menus)
             {
-                var snapshot = snapshots.TryGetValue(candidate.PublishedSnapshotId!.Value, out var s) ? s : null;
+                var snapshot = snapshots.TryGetValue(candidate.PublishedSnapshotId!.Value, out var s)
+                    && s.MenuId == candidate.Id ? s : null;
                 var parsed = snapshot is null ? null
                     : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
                 if (parsed is null) continue;
@@ -464,6 +480,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     public async Task<CatalogPublishedMenuReadDto?> GetPublishedMenuAsync(
         Guid tenantId, Guid storeId, Guid? branchId, CancellationToken ct = default)
     {
+        using var _ = _rls?.EnterSystem();
         var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.StoreId == storeId
                 && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
@@ -477,12 +494,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             .Distinct()
             .ToArray();
         var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => snapshotIds.Contains(x.Id))
+            .Where(x => snapshotIds.Contains(x.Id)
+                && x.TenantId == tenantId && x.StoreId == storeId)
             .ToDictionaryAsync(x => x.Id, ct);
 
         foreach (var menu in menus)
         {
             if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
+            if (snapshot.MenuId != menu.Id) continue;
             var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
             if (content is null) continue;
             if (branchId is { } bid && content.BranchIds.Count > 0 && !content.BranchIds.Contains(bid))
@@ -526,6 +545,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     public async Task<CatalogOrderValidationResult> ValidateAsync(
         CatalogOrderValidationRequest request, CancellationToken ct = default)
     {
+        using var _ = _rls?.EnterSystem();
         ArgumentNullException.ThrowIfNull(request);
         if (request.Lines is null || request.Lines.Count == 0)
             return CatalogOrderValidationResult.Invalid("catalog.empty_order");
@@ -565,12 +585,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 .Distinct()
                 .ToArray();
             var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-                .Where(x => snapshotIds.Contains(x.Id))
+                .Where(x => snapshotIds.Contains(x.Id)
+                    && x.TenantId == request.TenantId && x.StoreId == request.StoreId)
                 .ToDictionaryAsync(x => x.Id, ct);
 
             foreach (var menu in menus)
             {
-                var snapshot = snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var s) ? s : null;
+                var snapshot = snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var s)
+                    && s.MenuId == menu.Id ? s : null;
                 var parsed = snapshot is null ? null
                     : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
                 if (parsed is null) continue;

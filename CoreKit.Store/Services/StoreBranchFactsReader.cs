@@ -1,0 +1,48 @@
+using CoreKit.Store.Contracts;
+using CoreKit.Store.Persistence;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.Store.Services;
+
+/// <summary>Trusted branch-facts read for Delivery's branch port. Separate
+/// from StoreResolver on purpose: StoreResolver composes delivery settings
+/// through IDeliveryService, whose branch port reads these facts — one
+/// class behind both would be a DI cycle. Explicit tenant, missing = null.</summary>
+public sealed class StoreBranchFactsReader : IStoreBranchFactsReader
+{
+    private readonly StoreDbContext _db;
+    public StoreBranchFactsReader(StoreDbContext db) => _db = db;
+
+    public async Task<StoreBranchFactsDto?> GetBranchFactsAsync(
+        Guid tenantId, Guid branchId, CancellationToken ct = default)
+    {
+        var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Id == branchId)
+            .Select(x => new { x.Id, x.StoreId, x.Name, x.Latitude, x.Longitude, x.Status })
+            .FirstOrDefaultAsync(ct);
+        if (branch is null) return null;
+        var storeStatus = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.Id == branch.StoreId && x.TenantId == tenantId)
+            .Select(x => (StoreStatus?)x.Status)
+            .FirstOrDefaultAsync(ct);
+        if (storeStatus is null) return null;
+        return new StoreBranchFactsDto(branch.Id, branch.Name, branch.Latitude, branch.Longitude,
+            storeStatus == StoreStatus.Closed, branch.Status == StoreBranchStatus.Closed);
+    }
+
+    public async Task<IReadOnlyList<StoreBranchFactsDto>> GetBranchFactsAsync(
+        Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default)
+    {
+        if (branchIds.Count == 0) return Array.Empty<StoreBranchFactsDto>();
+        // One joined query for the whole set (M6: no per-branch N+1).
+        var rows = await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && branchIds.Contains(x.Id))
+            .Join(_db.Stores.AsPlatformAdmin().AsNoTracking()
+                    .Where(s => s.TenantId == tenantId),
+                b => b.StoreId, s => s.Id,
+                (b, s) => new { b.Id, b.Name, b.Latitude, b.Longitude, BranchStatus = b.Status, StoreStatus = s.Status })
+            .ToListAsync(ct);
+        return rows.Select(r => new StoreBranchFactsDto(r.Id, r.Name, r.Latitude, r.Longitude,
+            r.StoreStatus == StoreStatus.Closed, r.BranchStatus == StoreBranchStatus.Closed)).ToArray();
+    }
+}

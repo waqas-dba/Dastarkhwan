@@ -9,6 +9,8 @@ using CoreKit.Identity.Extensions;
 using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Persistence;
 using CoreKit.Catalog.Persistence;
+using CoreKit.Delivery.Persistence;
+using CoreKit.Delivery.Services;
 using CoreKit.Catalog.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Orders.Services;
@@ -121,6 +123,7 @@ public static class ServiceComposition
             .On<TenantDbContext>()
             .On<AccessDbContext>()
             .On<SubscriptionDbContext>()
+            .On<DeliveryDbContext>()
             .On<StoreDbContext>()
             .On<CatalogDbContext>()
             .On<OrdersDbContext>());
@@ -142,6 +145,10 @@ public static class ServiceComposition
         // inside Integration, the shape Subscription grew into and the Full-App Review
         // flagged. Integration contributes Store's permission bridge, catalog
         // declarations and endpoint mapping only.
+        // Delivery registers FIRST-CLASS before Store/Orders, which compose
+        // its settings/jobs at runtime; its ports are Integration adapters
+        // over Store/Orders facts readers (no DI cycle).
+        builder.Services.AddDelivery(builder.Configuration);
         builder.Services.AddStore(builder.Configuration);
 
         // Catalog registers FIRST-CLASS from the composition root (D-076), on the

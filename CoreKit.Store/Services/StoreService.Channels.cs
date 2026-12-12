@@ -6,7 +6,7 @@ namespace CoreKit.Store.Services;
 
 /// <summary>
 /// Branch channel configuration (ST-07, STR-FR-017): the dedicated operation that
-/// flips the four capability columns on a branch. The four concepts of STR-FR-016
+/// flips the three capability columns on a branch. The four concepts of STR-FR-016
 /// stay separate here — this operation owns CONFIGURATION only. An enable
 /// (false → true) is granted only when the tenant's subscription entitles the
 /// channel, read through the ST-02 gate (the sole entitlement-reader call site);
@@ -47,9 +47,6 @@ public sealed partial class StoreService
         new(StoreFeatureKeys.WhatsAppOrdering, "WhatsApp ordering", "whatsapp",
             row => row.WhatsAppOrderingEnabled, request => request.WhatsAppOrderingEnabled,
             (row, value) => row.WhatsAppOrderingEnabled = value),
-        new(StoreFeatureKeys.Delivery, "delivery", "delivery",
-            row => row.DeliveryEnabled, request => request.DeliveryEnabled,
-            (row, value) => row.DeliveryEnabled = value),
     };
 
     public async Task<StoreResult<StoreBranchDto>> UpdateBranchChannelsAsync(
@@ -64,7 +61,7 @@ public sealed partial class StoreService
         if (row is null) return BranchNotFound<StoreBranchDto>();
 
         // Shape validation (FluentValidation Stage 4): UpdateBranchChannelsRequestValidator
-        // is deliberately rule-free (four booleans, every combination a legal desired
+        // is deliberately rule-free (three booleans, every combination a legal desired
         // configuration), so this execution point can never fail today. The entitlement
         // leg below is a subscription business rule and stays here verbatim.
         if (await FirstValidationErrorAsync(_updateBranchChannelsValidator, request, ct) is { } validation)

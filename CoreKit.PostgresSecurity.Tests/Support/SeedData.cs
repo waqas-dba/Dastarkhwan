@@ -93,9 +93,12 @@ public static class SeedData
         INSERT INTO store."STO_Stores" ("Id","TenantId","Name","Slug","Status","DefaultCurrency","DefaultLocale","IsPublic","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{StoreA}','{TenantA}','Store A','store-a','Active','PKR','en-PK',true,{Now},'{Stamp}'),
           ('{StoreB}','{TenantB}','Store B','store-b','Active','PKR','en-PK',true,{Now},'{Stamp}');
-        INSERT INTO store."STO_Branches" ("Id","TenantId","StoreId","Name","Code","Status","Country","Timezone","IsMain","DineInEnabled","TakeawayEnabled","DeliveryEnabled","WhatsAppOrderingEnabled","CreatedAtUtc","ConcurrencyStamp") VALUES
-          ('{BranchA}','{TenantA}','{StoreA}','Main A','main','Active','PK','Asia/Karachi',true,true,true,false,true,{Now},'{Stamp}'),
-          ('{BranchB}','{TenantB}','{StoreB}','Main B','main','Active','PK','Asia/Karachi',true,true,true,false,true,{Now},'{Stamp}');
+        INSERT INTO store."STO_Branches" ("Id","TenantId","StoreId","Name","Code","Status","Country","Timezone","IsMain","DineInEnabled","TakeawayEnabled","WhatsAppOrderingEnabled","CreatedAtUtc","ConcurrencyStamp") VALUES
+          ('{BranchA}','{TenantA}','{StoreA}','Main A','main','Active','PK','Asia/Karachi',true,true,true,true,{Now},'{Stamp}'),
+          ('{BranchB}','{TenantB}','{StoreB}','Main B','main','Active','PK','Asia/Karachi',true,true,true,true,{Now},'{Stamp}');
+        INSERT INTO delivery."DEL_BranchDeliverySettings" ("Id","TenantId","BranchId","Enabled","FeeAmount","AreaType","CreatedAtUtc","ConcurrencyStamp") VALUES
+          (gen_random_uuid(),'{TenantA}','{BranchA}',false,0,'radius',{Now},'{Stamp}'),
+          (gen_random_uuid(),'{TenantB}','{BranchB}',false,0,'radius',{Now},'{Stamp}');
         INSERT INTO store."STO_StoreSlugAliases" ("Id","StoreId","OldSlug","CreatedAtUtc") VALUES
           (gen_random_uuid(),'{StoreA}','store-a-old',{Now});
         INSERT INTO store."STO_BranchTables" ("Id","BranchId","Name","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES

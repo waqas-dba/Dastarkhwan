@@ -101,7 +101,6 @@ public sealed class StoreBranchServiceTests : IDisposable
         Assert.False(branch.DineInEnabled);
         Assert.False(branch.TakeawayEnabled);
         Assert.False(branch.WhatsAppOrderingEnabled);
-        Assert.False(branch.DeliveryEnabled);
         Assert.Null(branch.Phone);
     }
 

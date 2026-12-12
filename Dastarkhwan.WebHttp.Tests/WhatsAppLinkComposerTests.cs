@@ -1,3 +1,4 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using Dastarkhwan.Integration.Endpoints;
 using Xunit;
@@ -20,7 +21,7 @@ public sealed class WhatsAppLinkComposerTests
     private static OrderDetailDto Detail(string? phone = "+923001234567", string? address = "House 1, Street 2, Lahore") => new(
         Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
         "ORD-1001", OrderChannel.Website, OrderType.Delivery,
-        OrderStatus.Confirmed, PaymentStatus.Unpaid, FulfillmentStatus.AwaitingDispatch,
+        OrderStatus.Confirmed, PaymentStatus.Unpaid, (FulfillmentStatus)(int)DeliveryStatus.AwaitingDispatch,
         "Ayesha Khan", phone!, address, null, null,
         1450m, 150m,
         OrderDiscountType.None, 0m, 0m, null,

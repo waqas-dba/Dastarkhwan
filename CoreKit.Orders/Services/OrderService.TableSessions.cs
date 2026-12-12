@@ -365,7 +365,9 @@ public sealed partial class OrderService
         // table with no live Open session is indistinguishable from all of
         // them — one identical orders.not_found.
         var context = await _tableContexts.ResolveTableContextAsync(request.Token, ct);
-        if (context is null)
+        // S-5: same digital-menu gate as website placement (see
+        // PlacePublicOrderAsync), collapsing to the identical not-found.
+        if (context is null || !context.DigitalMenuEnabled)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         // The waiter-activation control (PRD §6): the customer can only ADD
         // to a session staff already opened for this table, and only while

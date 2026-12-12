@@ -462,25 +462,6 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<Guid?>("CreatedBy")
                         .HasColumnType("uuid");
 
-                    b.Property<string>("DeliveryAreaType")
-                        .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("character varying(16)");
-
-                    b.Property<bool>("DeliveryEnabled")
-                        .HasColumnType("boolean");
-
-                    b.Property<decimal>("DeliveryFeeAmount")
-                        .HasPrecision(18, 2)
-                        .HasColumnType("numeric(18,2)");
-
-                    b.Property<string>("DeliveryPolygonJson")
-                        .HasColumnType("text");
-
-                    b.Property<decimal?>("DeliveryRadiusKm")
-                        .HasPrecision(8, 2)
-                        .HasColumnType("numeric(8,2)");
-
                     b.Property<bool>("DineInEnabled")
                         .HasColumnType("boolean");
 
@@ -586,8 +567,6 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.ToTable("STO_Branches", "store", t =>
                         {
                             t.HasCheckConstraint("CK_STO_Branches_CoordinatesPaired", "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" IS NOT NULL AND \"Longitude\" IS NOT NULL)");
-
-                            t.HasCheckConstraint("CK_STO_Branches_DeliveryAreaType", "\"DeliveryAreaType\" IN ('radius','polygon')");
 
                             t.HasCheckConstraint("CK_STO_Branches_LatitudeRange", "\"Latitude\" IS NULL OR (CAST(\"Latitude\" AS NUMERIC) >= -90 AND CAST(\"Latitude\" AS NUMERIC) <= 90)");
 

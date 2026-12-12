@@ -39,7 +39,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
 
     private CatalogService Service(ICatalogOrderedProductChecker? ordered = null)
         => new(_db, _tenant, new TestHttpContextAccessor(_actor), _time, _stores,
-            AllowAll, _tenantStatus, branches: _stores, orderedProducts: ordered);
+            AllowAll, _tenantStatus, branches: _stores, entitlements: new FakeEntitlementReader(), orderedProducts: ordered);
 
     private void SetupTenant()
     {

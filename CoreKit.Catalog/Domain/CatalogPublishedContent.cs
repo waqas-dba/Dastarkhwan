@@ -79,12 +79,39 @@ public static class CatalogPublishedContentSerializer
             var content = JsonSerializer.Deserialize<CatalogPublishedContent>(json, Options);
             // A "{}" document deserializes with null collections: structurally
             // incomplete snapshots are unusable, not partially readable.
-            return content is { Sections: not null, UnsectionedItems: not null, BranchIds: not null }
-                ? content : null;
+            // BE-07: the guard is NESTED — a null section/item/variant/group/
+            // modifier/override or a null collection/name anywhere inside
+            // would otherwise throw in a projection instead of answering
+            // "no usable snapshot".
+            return content is not null && IsStructurallyComplete(content) ? content : null;
         }
         catch (JsonException)
         {
             return null;
         }
+    }
+
+    private static bool IsStructurallyComplete(CatalogPublishedContent content)
+    {
+        if (content.Sections is null || content.UnsectionedItems is null
+            || content.BranchIds is null || content.SourceDraftVersion < 0)
+            return false;
+        foreach (var section in content.Sections)
+        {
+            if (section is null || section.Name is null || section.Items is null)
+                return false;
+            if (section.Items.Any(item => !IsComplete(item))) return false;
+        }
+        return content.UnsectionedItems.All(IsComplete);
+
+        static bool IsComplete(CatalogPublishedItem? item)
+            => item is not null && item.Name is not null && item.Currency is not null
+                && item.Variants is not null && item.ModifierGroups is not null
+                && item.BranchOverrides is not null
+                && item.Variants.All(v => v is not null && v.Name is not null)
+                && item.BranchOverrides.All(o => o is not null)
+                && item.ModifierGroups.All(g => g is not null && g.Name is not null
+                    && g.Modifiers is not null
+                    && g.Modifiers.All(m => m is not null && m.Name is not null));
     }
 }

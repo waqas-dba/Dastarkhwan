@@ -137,15 +137,6 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
 
-                    b.Property<DateTime?>("AssignedRiderAtUtc")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<Guid?>("AssignedRiderByUserId")
-                        .HasColumnType("uuid");
-
-                    b.Property<Guid?>("AssignedRiderUserId")
-                        .HasColumnType("uuid");
-
                     b.Property<Guid>("BranchId")
                         .HasColumnType("uuid");
 

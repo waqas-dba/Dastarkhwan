@@ -17,7 +17,7 @@ namespace CoreKit.Orders.Tests;
 internal sealed record OrdersScenario(
     Guid TenantId, Guid StoreId, Guid BranchId, string BranchCode,
     Guid BurgerItemId, Guid FriesItemId, Guid LargeVariantId, Guid CheeseId, Guid ColaId,
-    OrderService Service);
+    OrderService Service, FakeDeliveryService Delivery);
 
 internal static class OrdersSeed
 {
@@ -41,7 +41,8 @@ internal static class OrdersSeed
         FakeTableContextResolver? tableContexts = null,
         FakeCatalogPublicOrderResolver? publicResolver = null,
         CoreKit.Identity.Contracts.IUserContactReader? contacts = null,
-        FakeBranchTableResolver? tableNames = null)
+        FakeBranchTableResolver? tableNames = null,
+        FakeDeliveryService? delivery = null)
     {
         return new OrderService(db, tenant, new TestHttpContextAccessor(actor), time,
             permissions: permissions, tenantStatus: tenantStatus,
@@ -52,7 +53,10 @@ internal static class OrdersSeed
             tableContexts: tableContexts ?? new FakeTableContextResolver(),
             publicResolver: publicResolver ?? new FakeCatalogPublicOrderResolver(),
             contacts: contacts,
-            tableNames: tableNames ?? new FakeBranchTableResolver());
+            tableNames: tableNames ?? new FakeBranchTableResolver(),
+            delivery: delivery ?? new FakeDeliveryService(
+                orderingSettings ?? new FakeBranchOrderingSettingsReader(),
+                membership ?? new FakeOrdersStaffMembershipChecker(), time, actor));
     }
 
     /// <summary>Registers a tenant, its store and its main branch in every fake,
@@ -78,9 +82,12 @@ internal static class OrdersSeed
         var branch = stores.AddBranch(tenantId, store.StoreId, BranchCode, "Main Branch");
         lookup.AddBranch(Slug, branch.BranchId, BranchCode, "Main Branch");
 
+        orderingSettings ??= new FakeBranchOrderingSettingsReader();
+        membership ??= new FakeOrdersStaffMembershipChecker();
+        var delivery = new FakeDeliveryService(orderingSettings, membership, time, actor);
         var service = Service(db, tenant, time, actor, stores, lookup, validator,
             availability, menuReader, permissions, tenantStatus, orderingSettings, membership, tableContexts,
-            publicResolver, tableNames: tableNames);
+            publicResolver, tableNames: tableNames, delivery: delivery);
 
         var burgerItemId = Guid.NewGuid();
         var friesItemId = Guid.NewGuid();
@@ -97,7 +104,7 @@ internal static class OrdersSeed
         menuReader.AddItem(friesItemId, "Fries");
 
         return new OrdersScenario(tenantId, store.StoreId, branch.BranchId, BranchCode,
-            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service);
+            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery);
     }
 
     /// <summary>A valid staff-plane order: two burgers on the Takeaway type

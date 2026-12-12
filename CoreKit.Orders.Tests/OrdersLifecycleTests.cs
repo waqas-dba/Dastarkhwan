@@ -1,3 +1,4 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Persistence;
 using Microsoft.Data.Sqlite;
@@ -231,30 +232,31 @@ public sealed class OrdersLifecycleTests : IDisposable
                 with { DeliveryAddress = "House 12, Street 3, Lahore" });
         Assert.True(created.IsSuccess, created.Failure?.Code);
         var order = created.Value!;
-        Assert.Equal(FulfillmentStatus.AwaitingDispatch, order.FulfillmentStatus);
+        Assert.Equal((FulfillmentStatus)(int)DeliveryStatus.AwaitingDispatch, order.FulfillmentStatus);
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Confirmed);
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Preparing);
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Ready);
 
         async Task<OrderDetailDto> Advance(OrderDetailDto current, FulfillmentStatus target)
         {
-            var result = await s.Service.AdvanceFulfillmentAsync(current.Id,
-                new AdvanceFulfillmentRequest(TargetStatus: target, ExpectedConcurrencyStamp: current.ConcurrencyStamp));
+            // Delivery fulfilment advances through the Delivery module.
+            var result = await s.Delivery.TransitionAsync(current.Id,
+                new DeliveryTransitionRequest((DeliveryStatus)(int)target));
             Assert.True(result.IsSuccess, result.Failure?.Code);
-            return result.Value!;
+            return (await s.Service.GetOrderAsync(current.Id)).Value!;
         }
 
-        order = await Advance(order, FulfillmentStatus.Dispatched);
-        order = await Advance(order, FulfillmentStatus.DeliveryFailed);
-        Assert.Equal(FulfillmentStatus.DeliveryFailed, order.FulfillmentStatus);
+        order = await Advance(order, (FulfillmentStatus)(int)DeliveryStatus.Dispatched);
+        order = await Advance(order, (FulfillmentStatus)(int)DeliveryStatus.DeliveryFailed);
+        Assert.Equal((FulfillmentStatus)(int)DeliveryStatus.DeliveryFailed, order.FulfillmentStatus);
         // The failed attempt is NOT a dead end and NOT completable: re-dispatch
         // is the retry, and only Delivered opens Completed.
-        order = await Advance(order, FulfillmentStatus.Dispatched);
-        order = await Advance(order, FulfillmentStatus.Delivered);
+        order = await Advance(order, (FulfillmentStatus)(int)DeliveryStatus.Dispatched);
+        order = await Advance(order, (FulfillmentStatus)(int)DeliveryStatus.Delivered);
         order = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Completed);
 
         Assert.Equal(OrderStatus.Completed, order.Status);
-        Assert.Equal(FulfillmentStatus.Delivered, order.FulfillmentStatus);
+        Assert.Equal((FulfillmentStatus)(int)DeliveryStatus.Delivered, order.FulfillmentStatus);
     }
 
     // -- Fulfillment gate on Completed (§8) -------------------------------------

@@ -202,19 +202,11 @@ public static class OrdersEndpointExtensions
         group.MapPost("/kitchen/{orderId:guid}/transition", async (Guid orderId, OrderTransitionRequest request, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.TransitionAsync(orderId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("kitchen.update").RequireRateLimiting("tenant.write");
-        // Fulfillment advance (design §8): legal only from Ready, along the
-        // chain for the order's type — HandedOver for Takeaway/WalkIn,
-        // Dispatched/Delivered for Delivery. Folds under orders.update.
+        // Pickup fulfillment advance: HandedOver for Takeaway/WalkIn/DineIn,
+        // legal only from Ready. Delivery fulfilment advances through the
+        // Delivery module (/delivery/orders/{id}/transition).
         group.MapPost("/{orderId:guid}/fulfillment", async (Guid orderId, AdvanceFulfillmentRequest request, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.AdvanceFulfillmentAsync(orderId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
-        // Rider assignment (D-120, F4): assign / reassign / unassign the
-        // rider on a Delivery order under orders.update (the service
-        // re-checks fresh in-layer and validates tenant membership through
-        // the membership port). Deliberately no endpoint or service gate
-        // ties fulfillment advance to an assignment existing.
-        group.MapPost("/{orderId:guid}/delivery/assign", async (Guid orderId, AssignOrderRiderRequest request, IOrderService service, CancellationToken ct) =>
-            ToHttp(await service.AssignRiderAsync(orderId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         // Payment recording (design §9/§10): append-only cash / manual
         // bank-transfer collection; the order stays Unpaid until an authorized

@@ -63,18 +63,11 @@ internal static class CompletenessSeed
                 }));
             Assert.True(hours.IsSuccess, hours.Failure?.Message);
         }
-        if (!b.DineInEnabled && !b.TakeawayEnabled && !b.WhatsAppOrderingEnabled && !b.DeliveryEnabled)
+        if (!b.DineInEnabled && !b.TakeawayEnabled && !b.WhatsAppOrderingEnabled)
         {
             var channels = await service.UpdateBranchChannelsAsync(
-                branchId, new UpdateBranchChannelsRequest(false, true, false, false));
+                branchId, new UpdateBranchChannelsRequest(false, true, false));
             Assert.True(channels.IsSuccess, channels.Failure?.Message);
-        }
-        else if (b.DeliveryEnabled && b.DeliveryAreaType != DeliveryAreaTypes.Polygon
-                 && b.DeliveryRadiusKm is null)
-        {
-            var delivery = await service.UpdateBranchDeliverySettingsAsync(branchId,
-                new UpdateBranchDeliverySettingsRequest(b.DeliveryFeeAmount, 5m, DeliveryAreaTypes.Radius, null));
-            Assert.True(delivery.IsSuccess, delivery.Failure?.Message);
         }
     }
 

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using CoreKit.Access.Contracts;
 using CoreKit.Catalog.Contracts;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Identity.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
@@ -13,6 +14,7 @@ using CoreKit.Tenant.Abstractions;
 using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Orders.Services;
 
@@ -74,6 +76,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IRlsSystemScope? _rls;
     private readonly IUserContactReader? _contacts;
     private readonly IBranchTableResolver? _tableNames;
+    private readonly IDeliveryService? _delivery;
+    private readonly ILogger<OrderService>? _logger;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -129,7 +133,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // the composed message is the pre-existing fulfilment-only
         // shape — enrichment, never a gate. Production composition
         // registers it in AddStore.
-        IBranchTableResolver? tableNames = null)
+        IBranchTableResolver? tableNames = null,
+        // Delivery extraction: the Delivery module service (quote, job
+        // creation, fulfilment composition). Optional trailing port;
+        // absent, delivery placement/completion fail closed.
+        IDeliveryService? delivery = null,
+        ILogger<OrderService>? logger = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -165,6 +174,27 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _rls = rls;
         _contacts = contacts;
         _tableNames = tableNames;
+        _delivery = delivery;
+        _logger = logger;
+    }
+
+    /// <summary>M1: delivery-job creation is post-commit enrichment of a
+    /// placement that has already succeeded — its failure must never
+    /// fail (or appear to fail) the placement. The job heals on the
+    /// idempotent replay and on assign/transition load-or-create, and
+    /// reads synthesize AwaitingDispatch meanwhile.</summary>
+    private async Task EnsureDeliveryJobNonFatalAsync(
+        Guid tenantId, Guid orderId, Guid branchId, CancellationToken ct)
+    {
+        if (_delivery is null) return;
+        try { await _delivery.EnsureJobAsync(tenantId, orderId, branchId, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex,
+                "Delivery job creation failed for order {OrderId} of tenant {TenantId}; " +
+                "placement stands, the job heals on replay/assign/transition.",
+                orderId, tenantId);
+        }
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -388,7 +418,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // hidden/unknown store, an unknown branch and an ineligible branch are
         // indistinguishable from the outside.
         var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
-        if (store is null)
+        // S-5: a plan without store.digital_menu hides the menu ("order by
+        // phone") — anonymous placement must refuse identically, or a deep
+        // link/direct API call with known codes bypasses the entitlement.
+        // Staff placement never passes through here and is unaffected.
+        if (store is null || !store.DigitalMenuEnabled)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         var branch = await _publicLookup.GetPublicBranchIdentityAsync(slug, branchCode, ct);
         if (branch is null)
@@ -552,10 +586,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // -- Idempotency pre-check (§14: same key + same details ⇒ existing) ---
         var existing = await FindByIdempotencyKeyAsync(input.TenantId, input.IdempotencyKey, ct);
         if (existing is not null)
+        {
+            if (existing.IdempotencyFingerprint == fingerprint
+                && existing.OrderType == OrderType.Delivery)
+                await EnsureDeliveryJobNonFatalAsync(input.TenantId, existing.Id, existing.BranchId, ct);
             return existing.IdempotencyFingerprint == fingerprint
                 ? OrdersResult<Guid?>.Success(existing.Id)
                 : Fail<Guid?>("orders.idempotency_conflict",
                     "Idempotency key was already used with different order details.", 409);
+        }
 
         // -- Eligibility (Store legs: entitled ∧ configured ∧ open) ------------
         var branchChannel = BranchChannelFor(input.Channel, input.OrderType);
@@ -618,59 +657,35 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     "This branch does not accept the stated payment method.", 409);
         }
 
-        // -- Service-area validation (D-120, F4; A6 polygon extension):
-        // after eligibility and the settings read, before pricing. Only a
-        // Delivery order against a branch that configured a service area
-        // is geo-checked — a radius (D-120) or, when the branch's area
-        // type is polygon, its drawn ring (A6, the branch below); with
-        // neither configured there is no validation at all and
-        // coordinates stay optional (the address-only PRD §2.6 minimum). The computed
-        // distance is kept for the placement snapshot below whenever it can
-        // be computed (customer coordinates + branch marker both present),
-        // radius or not — it is the audit evidence for the decision.
-        double? deliveryDistance = null;
-        if (input.OrderType == OrderType.Delivery
-            && input.DeliveryLatitude is { } customerLat && input.DeliveryLongitude is { } customerLon
-            && settings.Latitude is { } branchLat && settings.Longitude is { } branchLon)
-            deliveryDistance = GeoDistance.DistanceKm(branchLat, branchLon, customerLat, customerLon);
-        // The snapshot rounds the computed distance to the column's 2dp;
-        // the radius COMPARISON below uses the unrounded value, so an
-        // order a few metres outside the radius can never round its way in.
-        decimal? deliveryDistanceKm = deliveryDistance is { } distance
-            ? decimal.Round((decimal)distance, 2, MidpointRounding.AwayFromZero)
-            : null;
-        if (input.OrderType == OrderType.Delivery && settings.DeliveryAreaType == DeliveryAreaTypes.Polygon)
+        // -- Service-area validation + fee quote (Delivery module): the
+        // exact former placement semantics live in IDeliveryService
+        // .QuoteAsync (pin required only when a radius/polygon is
+        // configured, broken config fails closed, boundary = inside).
+        // Placement error codes/messages stay the Orders ones customers
+        // already see. Absent Delivery service = fail closed.
+        decimal? deliveryDistanceKm = null;
+        var deliveryFee = 0m;
+        if (input.OrderType == OrderType.Delivery)
         {
-            // Polygon service area (completion program, A6): the SAME
-            // seam, the SAME two failures — the branch opted into
-            // geo-validation by drawing an area, so a location-less
-            // order cannot be accepted blind, and a missing/unusable
-            // polygon (never stored, or a ring GeoPolygon cannot
-            // honour) is a configuration error that fails closed with
-            // the area refusal, exactly like a radius with no marker.
-            // The point-in-polygon verdict is GeoPolygon.Contains
-            // (Store.Contracts, beside GeoDistance): a point on the
-            // drawn boundary counts as inside.
-            if (input.DeliveryLatitude is null || input.DeliveryLongitude is null)
-                return Fail<Guid?>("orders.validation",
-                    "A delivery location is required for this branch.", 400);
-            if (!GeoPolygon.Contains(settings.DeliveryPolygon,
-                    input.DeliveryLatitude.Value, input.DeliveryLongitude.Value))
-                return Fail<Guid?>("orders.delivery_out_of_area",
-                    "The delivery address is outside this branch's delivery area.", 409);
-        }
-        else if (input.OrderType == OrderType.Delivery && settings.DeliveryRadiusKm is { } radius)
-        {
-            // The branch opted into geo-validation, so a location-less
-            // order cannot be accepted blind.
-            if (input.DeliveryLatitude is null || input.DeliveryLongitude is null)
-                return Fail<Guid?>("orders.validation",
-                    "A delivery location is required for this branch.", 400);
-            // A radius with no branch marker is a configuration error: fail
-            // closed with the area refusal, never silently pass.
-            if (deliveryDistance is null || deliveryDistance.Value > (double)radius)
-                return Fail<Guid?>("orders.delivery_out_of_area",
-                    "The delivery address is outside this branch's delivery area.", 409);
+            if (_delivery is null)
+                return Fail<Guid?>("orders.channel_not_eligible",
+                    "This branch cannot accept orders for this channel right now.", 409);
+            var quote = await _delivery.QuoteAsync(input.TenantId, input.BranchId,
+                input.DeliveryLatitude, input.DeliveryLongitude, ct);
+            deliveryDistanceKm = quote.DistanceKm;
+            deliveryFee = quote.DeliveryFeeAmount;
+            if (!quote.IsAvailable)
+            {
+                return quote.ReasonCode switch
+                {
+                    "pin_required" => Fail<Guid?>("orders.validation",
+                        "A delivery location is required for this branch.", 400),
+                    "out_of_area" => Fail<Guid?>("orders.delivery_out_of_area",
+                        "The delivery address is outside this branch's delivery area.", 409),
+                    _ => Fail<Guid?>("orders.channel_not_eligible",
+                        "This branch cannot accept orders for this channel right now.", 409),
+                };
+            }
         }
 
         // -- Pricing: the validator is the ONLY price source --------------------
@@ -757,7 +772,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // computation; the module's third rounding point.
         var serviceChargeAmount = decimal.Round(
             taxableBase * settings.ServiceChargeRatePercent / 100m, 2, MidpointRounding.AwayFromZero);
-        var deliveryCharge = input.OrderType == OrderType.Delivery ? settings.DeliveryFeeAmount : 0m;
+        var deliveryCharge = input.OrderType == OrderType.Delivery ? deliveryFee : 0m;
         var total = taxableBase + taxAmount + serviceChargeAmount + deliveryCharge;
         if (OrdersMoney.Validate(total, "total") is { } moneyError)
             return Fail<Guid?>("orders.validation", moneyError, 400);
@@ -973,6 +988,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             await UpsertCustomerForOrderAsync(order, ct);
             await _db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
+            // Delivery job (extraction): created idempotently right after
+            // the order commits, so rider assignment before Ready works
+            // exactly as before. A crash between the two writes heals on
+            // the idempotent replay below (and assign/transition
+            // load-or-create in Delivery).
+            if (input.OrderType == OrderType.Delivery)
+                await EnsureDeliveryJobNonFatalAsync(input.TenantId, order.Id, input.BranchId, ct);
             return OrdersResult<Guid?>.Success(order.Id);
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
@@ -983,10 +1005,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             _db.ChangeTracker.Clear();
             var winner = await FindByIdempotencyKeyAsync(input.TenantId, input.IdempotencyKey, ct);
             if (winner is not null)
+            {
+                if (winner.IdempotencyFingerprint == fingerprint
+                    && winner.OrderType == OrderType.Delivery)
+                    await EnsureDeliveryJobNonFatalAsync(input.TenantId, winner.Id, winner.BranchId, ct);
                 return winner.IdempotencyFingerprint == fingerprint
                     ? OrdersResult<Guid?>.Success(winner.Id)
                     : Fail<Guid?>("orders.idempotency_conflict",
                         "Idempotency key was already used with different order details.", 409);
+            }
             // A-01 (D-131): no idempotency winner, but the violation was
             // the customer unique index — a concurrent first order for
             // the same phone at another branch won the customer insert.
@@ -1159,9 +1186,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
-                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, x.AssignedRiderUserId))
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null))
             .ToListAsync(ct);
-        return new OrdersPage<OrderSummaryDto>(rows, page, pageSize, totalCount);
+        return new OrdersPage<OrderSummaryDto>(await EnrichSummariesAsync(CurrentTenantId.Value, rows, ct), page, pageSize, totalCount);
     }
 
     public async Task<OrdersResult<OrderDetailDto>> GetOrderAsync(Guid orderId, CancellationToken ct = default)
@@ -1171,7 +1198,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var order = await LoadTrackedOrNullAsync(orderId, tracking: false, ct);
         return order is null
             ? Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404)
-            : OrdersResult<OrderDetailDto>.Success(ProjectDetail(order));
+            : OrdersResult<OrderDetailDto>.Success(await ProjectDetailAsync(order, ct));
     }
 
     /// <summary>The ONE OrderListQuery filter application (design §10): the
@@ -1216,7 +1243,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return OrdersResult<OrderReceiptDto>.Success(new OrderReceiptDto(
             order.Id, order.OrderNumber, order.BranchId, branch?.Name ?? string.Empty,
             store?.Slug ?? string.Empty, order.Channel, order.OrderType,
-            order.OrderStatus, order.PaymentStatus, order.FulfillmentStatus,
+            order.OrderStatus, order.PaymentStatus, await ComposedFulfillmentAsync(order, ct),
             order.CustomerName, order.CustomerPhone, order.DeliveryAddress, order.Notes,
             order.Items.Select(ProjectItem).ToArray(),
             order.Subtotal, order.DiscountType, order.DiscountValue, order.DiscountAmount, order.DiscountReason,
@@ -1365,10 +1392,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // (FluentValidation Stage 4) at the former check's position.
         if (await FirstValidationErrorAsync(_transitionValidator, request, ct) is { } transitionValidation)
             return Fail<OrderDetailDto>("orders.validation", transitionValidation, 400);
-        if (to == OrderStatus.Completed
-            && order.FulfillmentStatus != OrderStatusTransitions.TerminalFulfillmentFor(order.OrderType))
-            return Fail<OrderDetailDto>("orders.invalid_transition",
-                "The order cannot complete before its fulfillment is finished.", 409);
+        if (to == OrderStatus.Completed)
+        {
+            // Delivery completion is Delivery-owned (job Delivered);
+            // pickup completion keeps the HandedOver leg here.
+            var fulfillmentDone = order.OrderType == OrderType.Delivery
+                ? _delivery is not null && await _delivery.IsDeliveredAsync(order.TenantId, order.Id, ct)
+                : order.FulfillmentStatus == FulfillmentStatus.HandedOver;
+            if (!fulfillmentDone)
+                return Fail<OrderDetailDto>("orders.invalid_transition",
+                    "The order cannot complete before its fulfillment is finished.", 409);
+        }
 
         order.OrderStatus = to;
         order.UpdatedAtUtc = UtcNow;
@@ -1403,6 +1437,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<OrderDetailDto>("orders.concurrency_conflict",
                 "The order was changed by someone else; reload and retry.", 409);
         }
+        if (to is OrderStatus.Cancelled or OrderStatus.Rejected && _delivery is not null)
+            await _delivery.OnOrderCancelledAsync(order.TenantId, order.Id, ct);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
 
@@ -1422,8 +1458,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // (FluentValidation Stage 4) at the former check's position.
         if (await FirstValidationErrorAsync(_advanceFulfillmentValidator, request, ct) is { } fulfillmentValidation)
             return Fail<OrderDetailDto>("orders.validation", fulfillmentValidation, 400);
+        // Pickup handover only: a delivery order's fulfilment advances
+        // through the Delivery module (/delivery/orders/{id}/transition).
         // Fulfillment advances ONLY from Ready (design §8).
-        if (order.OrderStatus != OrderStatus.Ready
+        if (order.OrderType == OrderType.Delivery
+            || order.OrderStatus != OrderStatus.Ready
             || !OrderStatusTransitions.IsFulfillmentAdvanceAllowed(order.FulfillmentStatus, request.TargetStatus))
             return Fail<OrderDetailDto>("orders.invalid_transition",
                 "Fulfillment cannot advance from its current state.", 409);
@@ -1698,7 +1737,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
-            order.OrderNumber, order.OrderStatus, order.PaymentStatus, order.FulfillmentStatus,
+            order.OrderNumber, order.OrderStatus, order.PaymentStatus,
+            await ComposedFulfillmentAsync(order, ct),
             order.Total, order.Currency, order.CreatedAtUtc));
     }
 
@@ -1841,8 +1881,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<PublicOrderStatusDto>("orders.concurrency_conflict",
                 "The order was changed by someone else; reload and retry.", 409);
         }
+        if (_delivery is not null)
+            await _delivery.OnOrderCancelledAsync(order.TenantId, order.Id, ct);
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
-            order.OrderNumber, order.OrderStatus, order.PaymentStatus, order.FulfillmentStatus,
+            order.OrderNumber, order.OrderStatus, order.PaymentStatus,
+            await ComposedFulfillmentAsync(order, ct),
             order.Total, order.Currency, order.CreatedAtUtc));
     }
 
@@ -1917,7 +1960,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .Include(x => x.History)
             .Include(x => x.Payments)
             .FirstAsync(x => x.Id == orderId, ct);
-        return ProjectDetail(order);
+        return await ProjectDetailAsync(order, ct);
     }
 
     /// <summary>The public receipt's line projection (D-119 review fix-up):
@@ -1938,20 +1981,78 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // above is a separate projection and never carries it.
         i.PrepNotes);
 
-    private static OrderDetailDto ProjectDetail(Order o)
+    /// <summary>Composed fulfilment for DTOs: pickup orders report their
+    /// stored pickup value; delivery orders report the Delivery job
+    /// status numeric (2-5, the former FulfillmentStatus values). A
+    /// missing job/absent service reports AwaitingDispatch, the initial
+    /// delivery state.</summary>
+    private async Task<FulfillmentStatus> ComposedFulfillmentAsync(Order order, CancellationToken ct)
     {
+        if (order.OrderType != OrderType.Delivery) return order.FulfillmentStatus;
+        if (_delivery is null) return (FulfillmentStatus)(int)DeliveryStatus.AwaitingDispatch;
+        var jobs = await _delivery.GetJobsAsync(order.TenantId, new[] { order.Id }, ct);
+        return jobs.TryGetValue(order.Id, out var job)
+            ? (FulfillmentStatus)(int)job.Status
+            : (FulfillmentStatus)(int)DeliveryStatus.AwaitingDispatch;
+    }
+
+    private async Task<IReadOnlyList<OrderSummaryDto>> EnrichSummariesAsync(
+        Guid tenantId, IReadOnlyList<OrderSummaryDto> rows, CancellationToken ct)
+    {
+        var deliveryIds = rows.Where(r => r.OrderType == OrderType.Delivery)
+            .Select(r => r.Id).ToArray();
+        if (deliveryIds.Length == 0 || _delivery is null)
+            return rows.Select(r => r.OrderType == OrderType.Delivery
+                ? r with { FulfillmentStatus = (FulfillmentStatus)(int)DeliveryStatus.AwaitingDispatch }
+                : r).ToArray();
+        var jobs = await _delivery.GetJobsAsync(tenantId, deliveryIds, ct);
+        return rows.Select(r =>
+        {
+            if (r.OrderType != OrderType.Delivery) return r;
+            return jobs.TryGetValue(r.Id, out var job)
+                ? r with
+                {
+                    FulfillmentStatus = (FulfillmentStatus)(int)job.Status,
+                    AssignedRiderUserId = job.AssignedRiderUserId
+                }
+                : r with { FulfillmentStatus = (FulfillmentStatus)(int)DeliveryStatus.AwaitingDispatch };
+        }).ToArray();
+    }
+
+    private async Task<OrderDetailDto> ProjectDetailAsync(Order o, CancellationToken ct)
+    {
+        DeliveryJobDto? job = null;
+        IReadOnlyList<DeliveryHistoryDto> deliveryHistory = Array.Empty<DeliveryHistoryDto>();
+        if (o.OrderType == OrderType.Delivery && _delivery is not null)
+        {
+            var jobs = await _delivery.GetJobsAsync(o.TenantId, new[] { o.Id }, ct);
+            jobs.TryGetValue(o.Id, out job);
+            deliveryHistory = await _delivery.GetHistoryAsync(o.TenantId, o.Id, ct);
+        }
         // The one history stream (D-124, B-05): status and fulfillment
-        // entries interleaved by time — the ordering both kinds share.
-        var history = o.History.OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id).ToArray();
-        // Dispatch/delivery timestamps (D-124, B-05): projected from the
-        // fulfillment entries — the LATEST move into each state, so a
-        // re-dispatch after a failed delivery reports the retry's time.
-        DateTime? LatestFulfillmentAt(FulfillmentStatus target) => history
-            .Where(h => h.Kind == OrderHistoryKind.Fulfillment && h.ToFulfillmentStatus == target)
-            .Select(h => (DateTime?)h.CreatedAtUtc).LastOrDefault();
+        // entries interleaved by time. Delivery fulfilment entries now
+        // live in DeliveryHistory and merge back here, so the detail
+        // timeline is unchanged for staff.
+        var history = o.History
+            .Select(h => new OrderStatusHistoryDto(h.Id, h.FromStatus, h.ToStatus,
+                h.ActorUserId, h.ActorKind, h.Reason, h.CreatedAtUtc,
+                h.Kind, h.FromFulfillmentStatus, h.ToFulfillmentStatus))
+            // M5: a delivery move is recorded while the order sits at
+            // Ready (the only status delivery advances from) — that
+            // recorded value, not the order's CURRENT status.
+            .Concat(deliveryHistory.Select(h => new OrderStatusHistoryDto(
+                h.Id, OrderStatus.Ready, OrderStatus.Ready, h.ActorUserId,
+                OrderActorKind.Staff, h.Reason, h.CreatedAtUtc,
+                OrderHistoryKind.Fulfillment,
+                h.FromStatus is { } from ? (FulfillmentStatus)(int)from : null,
+                (FulfillmentStatus)(int)h.ToStatus)))
+            .OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id).ToArray();
+        var fulfillment = o.OrderType == OrderType.Delivery
+            ? (FulfillmentStatus)(int)(job?.Status ?? DeliveryStatus.AwaitingDispatch)
+            : o.FulfillmentStatus;
         return new OrderDetailDto(
             o.Id, o.TenantId, o.StoreId, o.BranchId, o.OrderNumber, o.Channel, o.OrderType,
-            o.OrderStatus, o.PaymentStatus, o.FulfillmentStatus,
+            o.OrderStatus, o.PaymentStatus, fulfillment,
             o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions, o.Notes,
             o.Subtotal, o.DeliveryCharge,
             o.DiscountType, o.DiscountValue, o.DiscountAmount, o.DiscountReason,
@@ -1960,19 +2061,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             o.Total, o.Currency, o.AmountPaid, o.AmountRefunded,
             o.CreatedByUserId, o.CreatedAtUtc, o.UpdatedAtUtc, o.ConcurrencyStamp,
             o.Items.Select(ProjectItem).ToArray(),
-            history.Select(h => new OrderStatusHistoryDto(h.Id, h.FromStatus, h.ToStatus,
-                h.ActorUserId, h.ActorKind, h.Reason, h.CreatedAtUtc,
-                h.Kind, h.FromFulfillmentStatus, h.ToFulfillmentStatus)).ToArray(),
+            history,
             o.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
                 .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
                     p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
-            o.AssignedRiderUserId, o.AssignedRiderAtUtc, o.AssignedRiderByUserId,
+            job?.AssignedRiderUserId, job?.AssignedRiderAtUtc, job?.AssignedRiderByUserId,
             o.DeliveryLatitude, o.DeliveryLongitude, o.DeliveryDistanceKm,
             o.TableSessionId, o.TableId,
             o.PaymentIntent, CustomerWhatsAppUrl(o), o.IsPossibleDuplicate,
             o.DiscountApprovalThresholdPercent, o.DiscountApprovalExercised,
-            LatestFulfillmentAt(FulfillmentStatus.Dispatched),
-            LatestFulfillmentAt(FulfillmentStatus.Delivered));
+            job?.DispatchedAtUtc, job?.DeliveredAtUtc);
     }
 
     /// <summary>The staff one-tap WhatsApp contact for an order's customer

@@ -46,20 +46,20 @@ public enum OrderStatus
 public enum PaymentStatus { Unpaid = 0, Pending = 1, Paid = 2, Failed = 3, Refunded = 4 }
 
 /// <summary>
-/// Fulfillment state, kept SEPARATE from the order lifecycle (design §8).
-/// Takeaway/WalkIn orders use AwaitingPickup → HandedOver; Delivery orders use
-/// AwaitingDispatch → Dispatched → Delivered (or DeliveryFailed). Fulfillment
-/// advances only from Ready, and Completed requires the terminal-for-type value
-/// (HandedOver / Delivered).
+/// Pickup fulfilment state, kept SEPARATE from the order lifecycle.
+/// Takeaway/WalkIn/DineIn orders use AwaitingPickup → HandedOver.
+/// Delivery fulfilment (AwaitingDispatch=2, Dispatched=3, Delivered=4,
+/// DeliveryFailed=5) is owned by CoreKit.Delivery (DeliveryStatus, same
+/// numeric values); order DTOs compose a delivery order's
+/// FulfillmentStatus from its delivery job, so the wire numbers are
+/// unchanged even though this enum names only the pickup values.
+/// Fulfillment advances only from Ready, and Completed requires the
+/// terminal-for-type value (HandedOver / Delivered).
 /// </summary>
 public enum FulfillmentStatus
 {
     AwaitingPickup = 0,
-    HandedOver = 1,
-    AwaitingDispatch = 2,
-    Dispatched = 3,
-    Delivered = 4,
-    DeliveryFailed = 5
+    HandedOver = 1
 }
 
 /// <summary>
@@ -589,22 +589,6 @@ public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, G
     bool IsPossibleDuplicate = false);
 
 // ---------------------------------------------------------------------------
-// Delivery completion (D-120, F4 — PRD §2.6)
-// ---------------------------------------------------------------------------
-
-/// <summary>
-/// Assigns (or, with a null <see cref="RiderUserId"/>, unassigns) the rider
-/// for a Delivery order. The rider must be a member of the order's tenant —
-/// validated through <see cref="IOrdersStaffMembershipChecker"/>; membership
-/// only, NOT a role check (there is no Rider role template, and any tenant
-/// member — owner, manager, waiter — may ride). Assignment is re-assignable
-/// while the order is non-terminal and is deliberately NOT a dispatch gate:
-/// fulfillment may advance without a rider (the owner often delivers
-/// personally); PRD §2.6 requires the assignment capability, not a gate.
-/// </summary>
-public sealed record AssignOrderRiderRequest(Guid? RiderUserId);
-
-// ---------------------------------------------------------------------------
 // Dine-in table sessions (D-121, F5 — PRD §2.4/§6; amends D-004)
 // ---------------------------------------------------------------------------
 
@@ -687,8 +671,8 @@ public sealed record TableSessionDto(Guid Id, Guid BranchId, Guid TableId, Table
 
 /// <summary>
 /// Reassigns the waiter of a table session (D-126, B-13 — PRD §5's
-/// assign/**reassign** leg, the session counterpart of
-/// <see cref="AssignOrderRiderRequest"/>). A null <see cref="WaiterUserId"/>
+/// assign/**reassign** leg, the session counterpart of the Delivery
+/// module's rider assignment). A null <see cref="WaiterUserId"/>
 /// unassigns. The waiter must be a member of the session's tenant — the
 /// same open-time validation, answering orders.waiter_not_member.
 /// Reassignment is allowed only while the session is Open or BillRequested.
@@ -957,12 +941,6 @@ public interface IOrderService
     /// notification is orders.not_found.</summary>
     Task<OrdersResult<OrderNotificationDto>> MarkOrderNotificationReadAsync(Guid notificationId, CancellationToken ct = default);
 
-    /// <summary>Assigns or unassigns the rider on a Delivery order
-    /// (orders.update, fresh; D-120/F4). A rider who is not a member of the
-    /// order's tenant answers orders.rider_not_member; a non-Delivery order
-    /// answers orders.validation; a terminal order (or one already
-    /// Delivered) answers orders.invalid_transition.</summary>
-    Task<OrdersResult<OrderDetailDto>> AssignRiderAsync(Guid orderId, AssignOrderRiderRequest request, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -1190,6 +1168,28 @@ public interface IOrderPublicService
 }
 
 // ---------------------------------------------------------------------------
+// Trusted order facts for the Delivery module (Integration adapter)
+// ---------------------------------------------------------------------------
+
+/// <summary>Order facts the Delivery board/detail/guards compose from.
+/// Trusted server code only; explicit tenant; missing = null.</summary>
+public sealed record OrderDeliveryFactsDto(Guid OrderId, Guid TenantId, Guid BranchId,
+    string OrderNumber, OrderType OrderType, OrderStatus OrderStatus,
+    string CustomerName, string CustomerPhone,
+    string? DeliveryAddress, string? DeliveryInstructions,
+    decimal? DeliveryLatitude, decimal? DeliveryLongitude,
+    decimal Total, string Currency, decimal DeliveryCharge, DateTime CreatedAtUtc);
+
+public interface IOrderDeliveryFactsReader
+{
+    Task<OrderDeliveryFactsDto?> GetOrderFactsAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+    /// <summary>Delivery-type orders for the board, newest first:
+    /// Cancelled/Rejected excluded; active (non-terminal) unbounded;
+    /// Completed bounded to the newest 200 (the Delivered tab).</summary>
+    Task<IReadOnlyList<OrderDeliveryFactsDto>> ListDeliveryOrderFactsAsync(Guid tenantId, Guid? branchId, CancellationToken ct = default);
+}
+
+// ---------------------------------------------------------------------------
 // Permission names and context ports (the Catalog port pattern)
 // ---------------------------------------------------------------------------
 
@@ -1327,8 +1327,8 @@ public interface IOrderDataErasureService
 /// (TenantScopeMembershipProvider is the precedent) — Orders never touches
 /// Tenant's data directly. Fail-closed by contract: unknown tenant, unknown
 /// user, cross-tenant user and an unanswerable check all mean false.
-/// Membership only — deliberately NOT a role check (see
-/// <see cref="AssignOrderRiderRequest"/>).
+/// Membership only — deliberately NOT a role check (the Delivery module's
+/// rider assignment consumes the same rule through its own port).
 /// </summary>
 public interface IOrdersStaffMembershipChecker
 {

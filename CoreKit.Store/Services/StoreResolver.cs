@@ -1,4 +1,5 @@
 using CoreKit.Access.Contracts;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -18,14 +19,17 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     private readonly IStoreTenantStatusChecker? _tenantStatus;
     private readonly StoreEntitlementGate? _entitlements;
     private readonly IRlsSystemScope? _rls;
+    private readonly IDeliveryService? _delivery;
 
     public StoreResolver(StoreDbContext db, IStoreTenantStatusChecker? tenantStatus = null,
-        StoreEntitlementGate? entitlements = null, IRlsSystemScope? rls = null)
+        StoreEntitlementGate? entitlements = null, IRlsSystemScope? rls = null,
+        IDeliveryService? delivery = null)
     {
         _db = db;
         _tenantStatus = tenantStatus;
         _entitlements = entitlements;
         _rls = rls;
+        _delivery = delivery;
     }
 
     public async Task<StoreSummary?> GetStoreByTenantAsync(Guid tenantId, CancellationToken ct = default)
@@ -83,9 +87,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new { x.StoreId, x.DeliveryFeeAmount, x.DeliveryRadiusKm, x.Latitude, x.Longitude,
-                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled, x.TableSessionLifetimeHours,
-                x.DeliveryAreaType, x.DeliveryPolygonJson })
+            .Select(x => new { x.StoreId, x.Latitude, x.Longitude,
+                x.CashAtCounterEnabled, x.CashOnDeliveryEnabled, x.ManualTransferEnabled, x.TableSessionLifetimeHours })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
         var storeLeg = await _db.Stores.AsPlatformAdmin().AsNoTracking()
@@ -93,14 +96,11 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Select(x => new { x.TaxRatePercent, x.DiscountApprovalThresholdPercent, x.ServiceChargeRatePercent })
             .FirstOrDefaultAsync(ct);
         if (storeLeg is null) return null;
-        return new BranchOrderingSettingsDto(branchId, branch.DeliveryFeeAmount,
-            storeLeg.TaxRatePercent, branch.DeliveryRadiusKm, branch.Latitude, branch.Longitude,
+        return new BranchOrderingSettingsDto(branchId,
+            storeLeg.TaxRatePercent, branch.Latitude, branch.Longitude,
             branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled, branch.ManualTransferEnabled,
             branch.TableSessionLifetimeHours, storeLeg.DiscountApprovalThresholdPercent,
-            storeLeg.ServiceChargeRatePercent,
-            // A6: the service-area shape + ring join the same read — Orders'
-            // placement seam branches on them, no extra cross-module call.
-            branch.DeliveryAreaType, StoreService.ParseDeliveryPolygon(branch.DeliveryPolygonJson));
+            storeLeg.ServiceChargeRatePercent);
     }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
@@ -127,19 +127,23 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new { x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled, x.DeliveryEnabled })
+            .Select(x => new { x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
 
         // An undefined channel value (reachable through a numeric cast in server
         // code) names no column and no key: every leg answers false rather than
         // throwing or default-mapping onto a real channel.
+        // Delivery configuration is Delivery-owned: the configured leg
+        // composes from the delivery settings reader (absent = disabled).
+        var deliveryConfigured = channel == BranchChannel.Delivery && _delivery is not null
+            && (await _delivery.GetSettingsForBranchSystemAsync(tenantId, branchId, ct))?.Enabled == true;
         var (featureKey, configured) = channel switch
         {
             BranchChannel.DineIn => (StoreFeatureKeys.DineIn, branch.DineInEnabled),
             BranchChannel.Takeaway => (StoreFeatureKeys.Takeaway, branch.TakeawayEnabled),
             BranchChannel.WhatsAppOrdering => (StoreFeatureKeys.WhatsAppOrdering, branch.WhatsAppOrderingEnabled),
-            BranchChannel.Delivery => (StoreFeatureKeys.Delivery, branch.DeliveryEnabled),
+            BranchChannel.Delivery => (StoreFeatureKeys.Delivery, deliveryConfigured),
             _ => ((string?)null, false)
         };
         if (featureKey is null)
@@ -302,10 +306,13 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         // and fails closed on every non-grant shape, an unwired gate included.
         if (_entitlements is null) return await Fail();
         if (!await _entitlements.HasFeatureAsync(chain.BranchTenantId, StoreFeatureKeys.DineIn, ct)) return await Fail();
+        var digitalMenu = await _entitlements.HasFeatureAsync(
+            chain.BranchTenantId, StoreFeatureKeys.DigitalMenu, ct);
 
         return new TableContextDto(chain.BranchTenantId, chain.StoreId, chain.StoreSlug, chain.StoreName,
             chain.BranchId, chain.BranchCode, chain.BranchName,
-            chain.TableId, chain.TableName, chain.SectionId, chain.SectionName);
+            chain.TableId, chain.TableName, chain.SectionId, chain.SectionName,
+            digitalMenu);
     }
 
     // Store/branch QR resolution (A-02, PRD §2.2, D-134): the table
@@ -479,7 +486,10 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         // Anonymous path (N-11): explicit RLS system scope, as ResolveTableContextAsync.
         using var _ = _rls?.EnterSystem();
         var store = await ResolvePublicStoreAsync(slug, ct);
-        return store is null ? null : new StorePublicIdentity(store.Id, store.TenantId, store.Slug, store.Name);
+        if (store is null) return null;
+        var digitalMenu = _entitlements is not null
+            && await _entitlements.HasFeatureAsync(store.TenantId, StoreFeatureKeys.DigitalMenu, ct);
+        return new StorePublicIdentity(store.Id, store.TenantId, store.Slug, store.Name, digitalMenu);
     }
 
     public async Task<StorePublicBranchIdentity?> GetPublicBranchIdentityAsync(string? slug, string? branchCode, CancellationToken ct = default)
@@ -671,6 +681,9 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             entitled[channel] = _entitlements is not null
                 && await _entitlements.HasFeatureAsync(store.TenantId, key, ct);
 
+        var deliverySettings = _delivery is null
+            ? new Dictionary<Guid, BranchDeliverySettingsDto>()
+            : await _delivery.GetSettingsForBranchesSystemAsync(store.TenantId, branchIds, ct);
         var result = new List<StorePublicBranchDto>(branches.Count);
         foreach (var branch in branches)
         {
@@ -678,11 +691,12 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 weekly.Where(x => x.BranchId == branch.Id),
                 specials.Where(x => x.BranchId == branch.Id));
             var verdict = BranchHoursEvaluator.Evaluate(branch.Id, hours, utcInstant);
+            var delivery = deliverySettings.TryGetValue(branch.Id, out var found) ? found : null;
             var channels = new StorePublicChannelsDto(
                 entitled[BranchChannel.DineIn] && branch.DineInEnabled && verdict.IsOpen,
                 entitled[BranchChannel.Takeaway] && branch.TakeawayEnabled && verdict.IsOpen,
                 entitled[BranchChannel.WhatsAppOrdering] && branch.WhatsAppOrderingEnabled && verdict.IsOpen,
-                entitled[BranchChannel.Delivery] && branch.DeliveryEnabled && verdict.IsOpen);
+                entitled[BranchChannel.Delivery] && (delivery?.Enabled ?? false) && verdict.IsOpen);
             result.Add(new StorePublicBranchDto(branch.Name, branch.Code, branch.IsMain,
                 new StoreBranchAddressDto(branch.Country, branch.Province, branch.District, branch.City,
                     branch.Locality, branch.Street, branch.Building, branch.Landmark, branch.PostalCode),
@@ -696,7 +710,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 // B-08 (D-125): the branch's delivery fee + radius, from the
                 // SAME columns the ordering-settings reader charges from —
                 // the fee shown is the fee charged, by construction.
-                branch.DeliveryFeeAmount, branch.DeliveryRadiusKm,
+                delivery?.DeliveryFeeAmount ?? 0m, delivery?.DeliveryRadiusKm,
                 // D-146B: accepted payment methods from the SAME toggle
                 // columns Orders checks a stated intent against.
                 new StorePublicPaymentMethodsDto(
@@ -705,9 +719,9 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 // B9: service-area shape for checkout validate-first; the
                 // ring only in polygon mode (a stale ring in radius mode
                 // would contradict the radius verdict placement applies).
-                branch.DeliveryAreaType,
-                branch.DeliveryAreaType == DeliveryAreaTypes.Polygon
-                    ? StoreService.ParseDeliveryPolygon(branch.DeliveryPolygonJson)
+                delivery?.DeliveryAreaType ?? DeliveryAreaTypes.Radius,
+                delivery?.DeliveryAreaType == DeliveryAreaTypes.Polygon
+                    ? delivery.DeliveryPolygon
                     : null));
         }
         return result;

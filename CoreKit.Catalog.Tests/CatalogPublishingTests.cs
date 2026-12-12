@@ -248,7 +248,10 @@ public sealed class CatalogPublishingTests : IDisposable
         Assert.NotNull(publicMenu);
         var projected = Assert.Single(Assert.Single(publicMenu!.Sections).Items);
         Assert.Equal("Mint Margarita", projected.Name);
-        Assert.Equal(300m, projected.Price);
+        // Price-leg separation: variant-only => null base leg, display is
+        // the lowest variant price.
+        Assert.Null(projected.Price);
+        Assert.Equal(300m, projected.DisplayPrice);
         Assert.Equal(2, projected.Variants.Count);
 
         var validation = await Resolver().ValidateAsync(new CatalogOrderValidationRequest(

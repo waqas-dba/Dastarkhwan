@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using CoreKit.Catalog.Contracts;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
@@ -243,11 +244,9 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
         Calls.Add((tenantId, branchId));
         return Task.FromResult(ReturnNull
             ? null
-            : new BranchOrderingSettingsDto(branchId, DeliveryFeeAmount, TaxRatePercent,
-                DeliveryRadiusKm, Latitude, Longitude,
+            : new BranchOrderingSettingsDto(branchId, TaxRatePercent, Latitude, Longitude,
                 CashAtCounterEnabled, CashOnDeliveryEnabled, ManualTransferEnabled, TableSessionLifetimeHours,
-                DiscountApprovalThresholdPercent, ServiceChargeRatePercent,
-                DeliveryAreaType, DeliveryPolygon));
+                DiscountApprovalThresholdPercent, ServiceChargeRatePercent));
     }
 }
 
@@ -292,10 +291,10 @@ public sealed class FakeTableContextResolver : ITableContextResolver
     public List<string?> Calls { get; } = new();
 
     public TableContextDto AddTable(string token, Guid tenantId, Guid storeId, Guid branchId, Guid tableId,
-        string slug = "al-noor", string branchCode = "main")
+        string slug = "al-noor", string branchCode = "main", bool digitalMenuEnabled = true)
     {
         var context = new TableContextDto(tenantId, storeId, slug, "Al Noor",
-            branchId, branchCode, "Main Branch", tableId, "Table 1", null, null);
+            branchId, branchCode, "Main Branch", tableId, "Table 1", null, null, digitalMenuEnabled);
         _contexts[token] = context;
         return context;
     }
@@ -397,9 +396,10 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
     private readonly Dictionary<string, StoreReceiptIdentity> _receiptStores = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Slug, string Code), StorePublicBranchIdentity> _branches = new();
 
-    public StorePublicIdentity AddStore(Guid tenantId, Guid storeId, string slug = "al-noor", string name = "Al Noor")
+    public StorePublicIdentity AddStore(Guid tenantId, Guid storeId, string slug = "al-noor", string name = "Al Noor",
+        bool digitalMenuEnabled = true)
     {
-        var identity = new StorePublicIdentity(storeId, tenantId, slug, name);
+        var identity = new StorePublicIdentity(storeId, tenantId, slug, name, digitalMenuEnabled);
         _stores[slug] = identity;
         _receiptStores[slug] = new StoreReceiptIdentity(storeId, tenantId, slug, name,
             "03009998888", Array.Empty<StoreReceiptBranchIdentity>());
@@ -561,4 +561,176 @@ public sealed class FakeStoreAvailability : IStoreAvailability
         return Task.FromResult<BranchChannelEligibilityDto?>(
             new BranchChannelEligibilityDto(branchId, channel, eligible, eligible, eligible, eligible));
     }
+}
+
+
+/// <summary>
+/// In-memory IDeliveryService for Orders seam tests. Quote semantics mirror
+/// the real Delivery module (pin required only when radius/polygon is
+/// configured, boundary = inside, fail-closed broken config) driven by the
+/// same FakeBranchOrderingSettingsReader properties tests already set, so
+/// placement-seam tests keep their arrange shape. Jobs/history are plain
+/// dictionaries; the real lifecycle rules are proven in
+/// CoreKit.Delivery.Tests — here only the composition seam matters.
+/// </summary>
+public sealed class FakeDeliveryService : IDeliveryService
+{
+    private readonly FakeBranchOrderingSettingsReader _settings;
+    private readonly FakeOrdersStaffMembershipChecker _membership;
+    private readonly TestTime _time;
+    private readonly Guid _actor;
+    private readonly Dictionary<Guid, DeliveryJobDto> _jobs = new();
+    private readonly Dictionary<Guid, List<DeliveryHistoryDto>> _history = new();
+    private readonly Dictionary<Guid, Guid> _jobTenants = new();
+
+    public FakeDeliveryService(FakeBranchOrderingSettingsReader settings,
+        FakeOrdersStaffMembershipChecker membership, TestTime time, Guid actor)
+    {
+        _settings = settings; _membership = membership; _time = time; _actor = actor;
+    }
+
+    public bool Enabled { get; set; } = true;
+    public bool ThrowOnEnsureJob { get; set; }
+    public bool Entitled { get; set; } = true;
+    public IReadOnlyDictionary<Guid, DeliveryJobDto> Jobs => _jobs;
+
+    public Task<DeliveryQuoteDto> QuoteAsync(Guid tenantId, Guid branchId,
+        decimal? latitude, decimal? longitude, CancellationToken ct = default)
+    {
+        decimal? distanceKm = null;
+        double? raw = null;
+        if (latitude is { } clat && longitude is { } clon
+            && _settings.Latitude is { } blat && _settings.Longitude is { } blon)
+        {
+            raw = GeoDistance.DistanceKm(blat, blon, clat, clon);
+            distanceKm = decimal.Round((decimal)raw.Value, 2, MidpointRounding.AwayFromZero);
+        }
+        var polygon = _settings.DeliveryAreaType == DeliveryAreaTypes.Polygon;
+        var pinRequired = polygon || _settings.DeliveryRadiusKm is not null;
+        DeliveryQuoteDto Verdict(bool ok, string code, string msg) =>
+            new(ok, code, msg, _settings.DeliveryFeeAmount, distanceKm, pinRequired);
+        if (!Entitled) return Task.FromResult(Verdict(false, "delivery_not_entitled", "Delivery is not included in the current plan."));
+        if (!Enabled) return Task.FromResult(Verdict(false, "delivery_disabled", "Delivery is not available from this branch."));
+        if (polygon)
+        {
+            if (latitude is null || longitude is null)
+                return Task.FromResult(Verdict(false, "pin_required", "A delivery location is required for this branch."));
+            return Task.FromResult(GeoPolygon.Contains(_settings.DeliveryPolygon, latitude.Value, longitude.Value)
+                ? Verdict(true, "available", "Delivery is available.")
+                : Verdict(false, "out_of_area", "The delivery address is outside this branch's delivery area."));
+        }
+        if (_settings.DeliveryRadiusKm is { } radius)
+        {
+            if (latitude is null || longitude is null)
+                return Task.FromResult(Verdict(false, "pin_required", "A delivery location is required for this branch."));
+            return Task.FromResult(raw is not null && raw.Value <= (double)radius
+                ? Verdict(true, "available", "Delivery is available.")
+                : Verdict(false, "out_of_area", "The delivery address is outside this branch's delivery area."));
+        }
+        return Task.FromResult(Verdict(true, "available", "Delivery is available."));
+    }
+
+    public Task EnsureJobAsync(Guid tenantId, Guid orderId, Guid branchId, CancellationToken ct = default)
+    {
+        if (ThrowOnEnsureJob) throw new InvalidOperationException("delivery store unavailable");
+        if (!_jobs.ContainsKey(orderId))
+        {
+            _jobs[orderId] = new DeliveryJobDto(orderId, branchId, DeliveryStatus.AwaitingDispatch,
+                null, null, null, null, null, _time.Now.UtcDateTime, null, Guid.NewGuid());
+            _jobTenants[orderId] = tenantId;
+        }
+        return Task.CompletedTask;
+    }
+
+    public async Task<DeliveryResult<DeliveryJobDto>> AssignRiderAsync(
+        Guid orderId, AssignDeliveryRiderRequest request, CancellationToken ct = default)
+    {
+        if (!_jobs.TryGetValue(orderId, out var job))
+            return DeliveryResult<DeliveryJobDto>.Fail("delivery.not_found", "The delivery job was not found.", 404);
+        if (request.RiderUserId is { } rider
+            && !await _membership.IsTenantMemberAsync(_jobTenants[orderId], rider, ct))
+            return DeliveryResult<DeliveryJobDto>.Fail("delivery.rider_not_member",
+                "The rider must be a member of this business.", 400);
+        var updated = job with
+        {
+            AssignedRiderUserId = request.RiderUserId,
+            AssignedRiderAtUtc = request.RiderUserId is null ? null : _time.Now.UtcDateTime,
+            AssignedRiderByUserId = request.RiderUserId is null ? null : _actor,
+            UpdatedAtUtc = _time.Now.UtcDateTime,
+            ConcurrencyStamp = Guid.NewGuid()
+        };
+        _jobs[orderId] = updated;
+        return DeliveryResult<DeliveryJobDto>.Success(updated);
+    }
+
+    public Task<DeliveryResult<DeliveryJobDto>> TransitionAsync(
+        Guid orderId, DeliveryTransitionRequest request, CancellationToken ct = default)
+    {
+        if (request.Reason is not null && request.Reason.Trim().Length > 500)
+            return Task.FromResult(DeliveryResult<DeliveryJobDto>.Fail(
+                "delivery.validation", "The reason may be at most 500 characters.", 400));
+        if (!_jobs.TryGetValue(orderId, out var job))
+            return Task.FromResult(DeliveryResult<DeliveryJobDto>.Fail(
+                "delivery.not_found", "The delivery job was not found.", 404));
+        var legal = (job.Status, request.TargetStatus) switch
+        {
+            (DeliveryStatus.AwaitingDispatch, DeliveryStatus.Dispatched) => true,
+            (DeliveryStatus.AwaitingDispatch, DeliveryStatus.DeliveryFailed) => true,
+            (DeliveryStatus.Dispatched, DeliveryStatus.Delivered) => true,
+            (DeliveryStatus.Dispatched, DeliveryStatus.DeliveryFailed) => true,
+            (DeliveryStatus.DeliveryFailed, DeliveryStatus.Dispatched) => true,
+            _ => false
+        };
+        if (!legal)
+            return Task.FromResult(DeliveryResult<DeliveryJobDto>.Fail(
+                "delivery.invalid_transition", "Fulfillment cannot advance from its current state.", 409));
+        var now = _time.Now.UtcDateTime;
+        var updated = job with
+        {
+            Status = request.TargetStatus,
+            DispatchedAtUtc = request.TargetStatus == DeliveryStatus.Dispatched ? now : job.DispatchedAtUtc,
+            DeliveredAtUtc = request.TargetStatus == DeliveryStatus.Delivered ? now : job.DeliveredAtUtc,
+            UpdatedAtUtc = now,
+            ConcurrencyStamp = Guid.NewGuid()
+        };
+        _jobs[orderId] = updated;
+        if (!_history.TryGetValue(orderId, out var list)) _history[orderId] = list = new();
+        list.Add(new DeliveryHistoryDto(Guid.NewGuid(), orderId, job.Status, request.TargetStatus,
+            string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim(), _actor, now));
+        return Task.FromResult(DeliveryResult<DeliveryJobDto>.Success(updated));
+    }
+
+    public Task<IReadOnlyDictionary<Guid, DeliveryJobDto>> GetJobsAsync(
+        Guid tenantId, IReadOnlyList<Guid> orderIds, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyDictionary<Guid, DeliveryJobDto>>(
+            _jobs.Where(kv => orderIds.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value));
+
+    public Task<IReadOnlyList<DeliveryHistoryDto>> GetHistoryAsync(
+        Guid tenantId, Guid orderId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<DeliveryHistoryDto>>(
+            _history.TryGetValue(orderId, out var list) ? list.ToArray() : Array.Empty<DeliveryHistoryDto>());
+
+    public Task<bool> IsDeliveredAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        => Task.FromResult(_jobs.TryGetValue(orderId, out var job) && job.Status == DeliveryStatus.Delivered);
+
+    public Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    // Staff surfaces not exercised through Orders: honest not-implemented.
+    public Task<DeliveryResult<BranchDeliverySettingsDto>> GetSettingsAsync(Guid branchId, CancellationToken ct = default)
+        => throw new NotImplementedException();
+    public Task<DeliveryResult<BranchDeliverySettingsDto>> UpdateSettingsAsync(Guid branchId, UpdateDeliverySettingsRequest request, CancellationToken ct = default)
+        => throw new NotImplementedException();
+    public Task<BranchDeliverySettingsDto?> GetSettingsForBranchSystemAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
+        => Task.FromResult<BranchDeliverySettingsDto?>(new BranchDeliverySettingsDto(branchId, Enabled,
+            _settings.DeliveryFeeAmount, _settings.DeliveryRadiusKm, _settings.DeliveryAreaType,
+            _settings.DeliveryPolygon, _settings.Latitude, _settings.Longitude));
+    public Task<IReadOnlyDictionary<Guid, BranchDeliverySettingsDto>> GetSettingsForBranchesSystemAsync(Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default)
+        => throw new NotImplementedException();
+    public Task<DeliveryResult<DeliveryQuoteDto>> CheckAsync(Guid branchId, DeliveryCheckRequest request, CancellationToken ct = default)
+        => throw new NotImplementedException();
+    public Task<DeliveryResult<DeliveryOrderDetailDto>> GetJobAsync(Guid orderId, CancellationToken ct = default)
+        => throw new NotImplementedException();
+    public Task<DeliveryResult<IReadOnlyList<DeliveryBoardItemDto>>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default)
+        => throw new NotImplementedException();
 }

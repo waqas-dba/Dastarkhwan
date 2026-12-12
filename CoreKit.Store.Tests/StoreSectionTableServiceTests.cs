@@ -537,7 +537,7 @@ public sealed class StoreSectionTableServiceTests : IDisposable
         var (_, branch) = await SetupAsync();
         _entitlements.ScriptBoolean(StoreFeatureKeys.Takeaway, true);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
-            new UpdateBranchChannelsRequest(false, true, false, false))).IsSuccess);
+            new UpdateBranchChannelsRequest(false, true, false))).IsSuccess);
 
         var sections = await Service().ListSectionsAsync(branch.Id);
         var tables = await Service().ListTablesAsync(branch.Id);

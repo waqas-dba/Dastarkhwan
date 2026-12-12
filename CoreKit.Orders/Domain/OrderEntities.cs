@@ -26,6 +26,9 @@ public sealed class Order
     public OrderType OrderType { get; set; }
     public OrderStatus OrderStatus { get; set; } = OrderStatus.PendingConfirmation;
     public PaymentStatus PaymentStatus { get; set; } = PaymentStatus.Unpaid;
+    /// <summary>Pickup fulfilment only. A Delivery order's fulfilment is
+    /// its CoreKit.Delivery job status (composed into DTOs); this column
+    /// stays AwaitingPickup for delivery orders and is never read for them.</summary>
     public FulfillmentStatus FulfillmentStatus { get; set; }
     public string CustomerName { get; set; } = null!;
     /// <summary>Stored normalized to E.164 (+92…) by the same rule Identity's
@@ -92,13 +95,6 @@ public sealed class Order
     /// placement (km), when both the customer coordinates and the branch
     /// marker were present.</summary>
     public decimal? DeliveryDistanceKm { get; set; }
-    /// <summary>The staff member assigned to deliver this order; null =
-    /// unassigned. Assignment is NOT a dispatch gate (D-120).</summary>
-    public Guid? AssignedRiderUserId { get; set; }
-    /// <summary>When the current rider assignment was made (UTC).</summary>
-    public DateTime? AssignedRiderAtUtc { get; set; }
-    /// <summary>Which staff member made the current assignment.</summary>
-    public Guid? AssignedRiderByUserId { get; set; }
     // Dine-in link (D-121, F5): set once at placement for DineIn orders and
     // null for every other type. Plain values — the session is Orders' own
     // row (same schema, deliberately no FK: the session row and its orders

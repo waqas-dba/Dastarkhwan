@@ -1,3 +1,4 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
@@ -28,6 +29,7 @@ public sealed class StoreCompletenessGateTests : IDisposable
     private readonly FakeSubscriptionEntitlementReader _entitlements = new();
     private readonly FakeStoreTenantStatusChecker _tenantStatus = new();
     private TestHttpContextAccessor? _accessor;
+    private readonly FakeDeliveryService _delivery = new();
 
     public StoreCompletenessGateTests()
     {
@@ -42,7 +44,7 @@ public sealed class StoreCompletenessGateTests : IDisposable
         _db, _tenant, _accessor ??= new TestHttpContextAccessor(_actor), _time,
         new FakeTenantIdLookup(_knownTenants),
         new FakeStorePermissionChecker(allowAll: true),
-        new StoreEntitlementGate(_entitlements), _tenantStatus);
+        new StoreEntitlementGate(_entitlements), _tenantStatus, delivery: _delivery);
 
     private async Task<StoreBranchDto> SetupDraftBranchAsync()
     {
@@ -83,18 +85,18 @@ public sealed class StoreCompletenessGateTests : IDisposable
             }));
         Assert.True(hours.IsSuccess, hours.Failure?.Message);
         var channels = await Service().UpdateBranchChannelsAsync(
-            branchId, new UpdateBranchChannelsRequest(false, true, false, true));
+            branchId, new UpdateBranchChannelsRequest(false, true, false));
         Assert.True(channels.IsSuccess, channels.Failure?.Message);
         var delivery = polygon
-            ? await Service().UpdateBranchDeliverySettingsAsync(branchId,
-                new UpdateBranchDeliverySettingsRequest(150m, null, DeliveryAreaTypes.Polygon,
+            ? await _delivery.UpdateSettingsAsync(branchId,
+                new UpdateDeliverySettingsRequest(true, 150m, null, DeliveryAreaTypes.Polygon,
                     new[]
                     {
                         new GeoPointDto(31.50m, 74.33m), new GeoPointDto(31.55m, 74.33m),
                         new GeoPointDto(31.55m, 74.39m), new GeoPointDto(31.50m, 74.39m)
                     }))
-            : await Service().UpdateBranchDeliverySettingsAsync(branchId,
-                new UpdateBranchDeliverySettingsRequest(150m, 5m, DeliveryAreaTypes.Radius, null));
+            : await _delivery.UpdateSettingsAsync(branchId,
+                new UpdateDeliverySettingsRequest(true, 150m, 5m, DeliveryAreaTypes.Radius, null));
         Assert.True(delivery.IsSuccess, delivery.Failure?.Message);
     }
 
@@ -120,8 +122,8 @@ public sealed class StoreCompletenessGateTests : IDisposable
         await CompleteStoreProfileAsync();
         await CompleteBranchAsync(branch.Id, polygon: false);
         // Back to radius mode with no radius: stored state is legal, opening is not.
-        var cleared = await Service().UpdateBranchDeliverySettingsAsync(branch.Id,
-            new UpdateBranchDeliverySettingsRequest(150m, null, DeliveryAreaTypes.Radius, null));
+        var cleared = await _delivery.UpdateSettingsAsync(branch.Id,
+            new UpdateDeliverySettingsRequest(true, 150m, null, DeliveryAreaTypes.Radius, null));
         Assert.True(cleared.IsSuccess, cleared.Failure?.Message);
 
         var result = await Service().ActivateBranchAsync(branch.Id, new ChangeBranchStatusRequest());

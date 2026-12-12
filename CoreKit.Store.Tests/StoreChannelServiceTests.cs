@@ -77,8 +77,8 @@ public sealed class StoreChannelServiceTests : IDisposable
     }
 
     private static UpdateBranchChannelsRequest Channels(
-        bool dineIn = false, bool takeaway = false, bool whatsApp = false, bool delivery = false)
-        => new(dineIn, takeaway, whatsApp, delivery);
+        bool dineIn = false, bool takeaway = false, bool whatsApp = false)
+        => new(dineIn, takeaway, whatsApp);
 
     private async Task<int> AuditCountAsync(Guid branchId)
         => await _db.AuditLogs.IgnoreQueryFilters()
@@ -106,7 +106,6 @@ public sealed class StoreChannelServiceTests : IDisposable
         Assert.True(result.Value!.DineInEnabled);
         Assert.False(result.Value.TakeawayEnabled);
         Assert.False(result.Value.WhatsAppOrderingEnabled);
-        Assert.False(result.Value.DeliveryEnabled);
         var reread = await Service().GetBranchAsync(branch.Id);
         Assert.True(reread.Value!.DineInEnabled); // persisted, not just echoed
     }
@@ -126,11 +125,7 @@ public sealed class StoreChannelServiceTests : IDisposable
         _entitlements.ScriptBoolean(StoreFeatureKeys.WhatsAppOrdering, true);
         var whatsApp = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(takeaway: true, whatsApp: true));
         Assert.True(whatsApp.IsSuccess, whatsApp.Failure?.Message);
-        var delivery = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(takeaway: true, whatsApp: true, delivery: true));
-        Assert.False(delivery.IsSuccess);
-        Assert.Equal("store.channel_not_entitled", delivery.Failure!.Code);
-
-        // The channel→key mapping is pinned exactly, for all four channels: a
+        // The channel→key mapping is pinned exactly, for all three channels: a
         // swapped constant or column wiring fails here and nowhere else.
         var asked = _entitlements.Calls
             .Select(call => call.FeatureKey)
@@ -139,7 +134,7 @@ public sealed class StoreChannelServiceTests : IDisposable
         Assert.Equal(new[]
         {
             StoreFeatureKeys.Takeaway, StoreFeatureKeys.DineIn,
-            StoreFeatureKeys.WhatsAppOrdering, StoreFeatureKeys.Delivery
+            StoreFeatureKeys.WhatsAppOrdering
         }, asked);
     }
 
@@ -147,39 +142,28 @@ public sealed class StoreChannelServiceTests : IDisposable
     public async Task The_first_denied_channel_in_fixed_order_is_the_one_named()
     {
         var (_, branch) = await SetupAsync();
-        // Nothing scripted: DineIn and Delivery are both unentitled enables in
+        // Nothing scripted: DineIn and WhatsApp are both unentitled enables in
         // one request. The fixed evaluation order (DineIn first) decides which
         // channel the denial names (D-051(e)).
-        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, delivery: true));
+        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, whatsApp: true));
         Assert.False(result.IsSuccess);
         Assert.Equal("store.channel_not_entitled", result.Failure!.Code);
         Assert.Contains("dine-in", result.Failure.Message);
-        Assert.DoesNotContain("delivery", result.Failure.Message);
+        Assert.DoesNotContain("WhatsApp", result.Failure.Message);
     }
 
     [Fact]
-    public async Task Enabling_whatsapp_and_delivery_flips_only_their_own_flags()
+    public async Task Enabling_whatsapp_flips_only_its_own_flag()
     {
         var (_, branch) = await SetupAsync();
         var service = Service();
-
-        // Each key is scripted only when its own channel is enabled: if the two
-        // channels' keys or columns were swapped, the first enable would consult
-        // the unscripted delivery key and be denied.
         _entitlements.ScriptBoolean(StoreFeatureKeys.WhatsAppOrdering, true);
         var whatsApp = await service.UpdateBranchChannelsAsync(branch.Id, Channels(whatsApp: true));
         Assert.True(whatsApp.IsSuccess, whatsApp.Failure?.Message);
         Assert.True(whatsApp.Value!.WhatsAppOrderingEnabled);
-        Assert.False(whatsApp.Value.DeliveryEnabled);
-
-        _entitlements.ScriptBoolean(StoreFeatureKeys.Delivery, true);
-        var delivery = await service.UpdateBranchChannelsAsync(branch.Id, Channels(whatsApp: true, delivery: true));
-        Assert.True(delivery.IsSuccess, delivery.Failure?.Message);
-        Assert.True(delivery.Value!.DeliveryEnabled);
-        Assert.False(delivery.Value.DineInEnabled);
-        Assert.False(delivery.Value.TakeawayEnabled);
+        Assert.False(whatsApp.Value.DineInEnabled);
+        Assert.False(whatsApp.Value.TakeawayEnabled);
     }
-
     [Fact]
     public async Task Enable_with_unconfigured_key_is_not_entitled()
     {
@@ -251,12 +235,11 @@ public sealed class StoreChannelServiceTests : IDisposable
         var (_, branch) = await SetupAsync();
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         // Delivery stays unconfigured: the entitled flip must not persist either.
-        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, delivery: true));
+        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, whatsApp: true));
         Assert.False(result.IsSuccess);
         Assert.Equal("store.channel_not_entitled", result.Failure!.Code);
         var reread = await Service().GetBranchAsync(branch.Id);
         Assert.False(reread.Value!.DineInEnabled);
-        Assert.False(reread.Value.DeliveryEnabled);
         Assert.Equal(0, await AuditCountAsync(branch.Id));
     }
 
@@ -343,8 +326,8 @@ public sealed class StoreChannelServiceTests : IDisposable
         await EnableDineInAsync(branch.Id);
         Assert.True((await Service().CloseBranchAsync(branch.Id, new ChangeBranchStatusRequest())).IsSuccess);
 
-        _entitlements.ScriptBoolean(StoreFeatureKeys.Delivery, true);
-        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, delivery: true));
+        _entitlements.ScriptBoolean(StoreFeatureKeys.WhatsAppOrdering, true);
+        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, whatsApp: true));
         Assert.False(result.IsSuccess);
         Assert.Equal("store.invalid_transition", result.Failure!.Code);
         Assert.Equal(409, result.Failure.HttpStatus);
@@ -359,7 +342,7 @@ public sealed class StoreChannelServiceTests : IDisposable
 
         // STR-FR-017's order: the entitlement leg is evaluated BEFORE the
         // branch-status leg, so this answers 403, not 409.
-        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, delivery: true));
+        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, whatsApp: true));
         Assert.False(result.IsSuccess);
         Assert.Equal("store.channel_not_entitled", result.Failure!.Code);
     }
@@ -498,9 +481,9 @@ public sealed class StoreChannelServiceTests : IDisposable
     {
         var (_, branch) = await SetupAsync();
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
-        _entitlements.ScriptBoolean(StoreFeatureKeys.Delivery, true);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.WhatsAppOrdering, true);
 
-        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, delivery: true));
+        var result = await Service().UpdateBranchChannelsAsync(branch.Id, Channels(dineIn: true, whatsApp: true));
         Assert.True(result.IsSuccess, result.Failure?.Message);
 
         var rows = await _db.AuditLogs.IgnoreQueryFilters()
@@ -509,6 +492,6 @@ public sealed class StoreChannelServiceTests : IDisposable
         var row = Assert.Single(rows); // two flips, ONE row (single save)
         // Exact equality, not Contains: the reason must record each flip once,
         // in the fixed channel order, with nothing extra (D-051(f)).
-        Assert.Equal("dine-in:off->on; delivery:off->on", row.Reason);
+        Assert.Equal("dine-in:off->on; whatsapp:off->on", row.Reason);
     }
 }

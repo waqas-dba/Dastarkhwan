@@ -54,7 +54,9 @@ public sealed class OrdersSecurityTests : IDisposable
         var service = OrdersSeed.Service(_db, _tenant, _time, _actor, _stores, _lookup,
             _validator, _availability, _menuReader, _permissions, _tenantStatus);
         return new OrdersScenario(otherTenant, store.StoreId, branch.BranchId, "main",
-            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), service);
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), service,
+            new FakeDeliveryService(new FakeBranchOrderingSettingsReader(),
+                new FakeOrdersStaffMembershipChecker(), _time, _actor));
     }
 
     [Fact]

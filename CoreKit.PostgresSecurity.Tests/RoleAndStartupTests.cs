@@ -1,6 +1,7 @@
 using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
+using CoreKit.Delivery.Persistence;
 using CoreKit.Identity.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.PostgresSecurity.Tests.Support;
@@ -51,6 +52,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // D-131 (A-01): ORD_Customers (tenant-direct) + ORD_CustomerAddresses
             // (child-via-parent) take orders 10 → 12.
             Assert.Equal(12, bySchema["orders"]);
+            // D-148: the Delivery module's four tenant-direct tables
+            // (settings, jobs, history, audit).
+            Assert.Equal(4, bySchema["delivery"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -58,11 +62,12 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             SELECT count(*) FROM pg_class cl
             JOIN pg_namespace n ON n.oid = cl.relnamespace
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
-              AND n.nspname IN ('tenant','access','subscription','store','catalog','orders')
+              AND n.nspname IN ('tenant','access','subscription','delivery','store','catalog','orders')
             """, owner);
         // 52 + the completion program's two tenant-direct Store tables
-        // (STO_StorefrontConfigs, STO_StoreDomains) = 54.
-        Assert.Equal(54L, (long)(await forced.ExecuteScalarAsync())!);
+        // (STO_StorefrontConfigs, STO_StoreDomains) = 54; + D-148's four
+        // Delivery tables = 58.
+        Assert.Equal(58L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]
@@ -133,7 +138,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
     {
         if (!Available) return;
 
-        // The Web host's composition shape (ServiceComposition): the seven contexts over
+        // The Web host's composition shape (ServiceComposition): the eight contexts over
         // the runtime role's connection, AddAccessRls enabled, interceptors attached
         // to every context through the builder. Each context is registered through its
         // own module's production options wiring (configurator for Identity/Tenant/
@@ -156,6 +161,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         services.AddDbContext<AccessDbContext>(o => AccessDbContextConfigurator.Configure(o, appConnectionString));
         services.AddDbContext<SubscriptionDbContext>(o => o.UseNpgsql(appConnectionString,
             npgsql => npgsql.MigrationsHistoryTable(SubscriptionDbContext.MigrationsHistoryTable, SubscriptionDbContext.Schema)));
+        services.AddDbContext<DeliveryDbContext>(o => o.UseNpgsql(appConnectionString,
+            npgsql => npgsql.MigrationsHistoryTable(DeliveryDbContext.MigrationsHistoryTable, DeliveryDbContext.Schema)));
         services.AddDbContext<StoreDbContext>(o => o.UseNpgsql(appConnectionString,
             npgsql => npgsql.MigrationsHistoryTable(StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema)));
         services.AddDbContext<CatalogDbContext>(o => o.UseNpgsql(appConnectionString,
@@ -167,6 +174,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             .On<TenantDbContext>()
             .On<AccessDbContext>()
             .On<SubscriptionDbContext>()
+            .On<DeliveryDbContext>()
             .On<StoreDbContext>()
             .On<CatalogDbContext>()
             .On<OrdersDbContext>());
@@ -181,6 +189,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         Assert.Empty(await sp.GetRequiredService<TenantDbContext>().Database.GetPendingMigrationsAsync());
         Assert.Empty(await sp.GetRequiredService<AccessDbContext>().Database.GetPendingMigrationsAsync());
         Assert.Empty(await sp.GetRequiredService<SubscriptionDbContext>().Database.GetPendingMigrationsAsync());
+        Assert.Empty(await sp.GetRequiredService<DeliveryDbContext>().Database.GetPendingMigrationsAsync());
         Assert.Empty(await sp.GetRequiredService<StoreDbContext>().Database.GetPendingMigrationsAsync());
         Assert.Empty(await sp.GetRequiredService<CatalogDbContext>().Database.GetPendingMigrationsAsync());
         Assert.Empty(await sp.GetRequiredService<OrdersDbContext>().Database.GetPendingMigrationsAsync());

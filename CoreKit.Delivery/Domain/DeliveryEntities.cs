@@ -1,0 +1,74 @@
+using CoreKit.Delivery.Contracts;
+
+namespace CoreKit.Delivery.Domain;
+
+/// <summary>One branch's delivery settings (enabled, flat fee, radius XOR
+/// polygon area). Exactly one row per (tenant, branch); created lazily by
+/// the first settings write (absent row = disabled defaults).</summary>
+public sealed class BranchDeliverySettings
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid BranchId { get; set; }
+    public bool Enabled { get; set; }
+    public decimal FeeAmount { get; set; }
+    public decimal? RadiusKm { get; set; }
+    public string AreaType { get; set; } = DeliveryAreaTypes.Radius;
+    public string? PolygonJson { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>The delivery fulfilment job for one Delivery order. Created
+/// AwaitingDispatch at placement so rider assignment before Ready works.
+/// Dispatched/Delivered stamps mirror the latest history moves (the
+/// former Orders detail projection), maintained in the same save.</summary>
+public sealed class DeliveryJob
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid OrderId { get; set; }
+    public Guid BranchId { get; set; }
+    public DeliveryStatus Status { get; set; } = DeliveryStatus.AwaitingDispatch;
+    public Guid? AssignedRiderUserId { get; set; }
+    public DateTime? AssignedRiderAtUtc { get; set; }
+    public Guid? AssignedRiderByUserId { get; set; }
+    public DateTime? DispatchedAtUtc { get; set; }
+    public DateTime? DeliveredAtUtc { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<DeliveryHistory> History { get; set; } = new List<DeliveryHistory>();
+}
+
+/// <summary>Append-only delivery transition history (actor/time/reason).</summary>
+public sealed class DeliveryHistory
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid JobId { get; set; }
+    public Guid OrderId { get; set; }
+    public DeliveryStatus? FromStatus { get; set; }
+    public DeliveryStatus ToStatus { get; set; }
+    public string? Reason { get; set; }
+    public Guid? ActorUserId { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DeliveryJob Job { get; set; } = null!;
+}
+
+/// <summary>Delivery audit entry, mirroring Store's audit shape.</summary>
+public sealed class DeliveryAuditLog
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid? BranchId { get; set; }
+    public string Operation { get; set; } = null!;
+    public string EntityType { get; set; } = null!;
+    public string EntityId { get; set; } = null!;
+    public Guid? ActorId { get; set; }
+    public string? Reason { get; set; }
+    public DateTime OccurredAtUtc { get; set; }
+}

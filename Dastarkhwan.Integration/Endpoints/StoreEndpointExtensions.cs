@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Threading.RateLimiting;
 using CoreKit.Access.Endpoints;
 using CoreKit.Catalog.Contracts;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Authorization;
@@ -172,12 +173,6 @@ public static class StoreEndpointExtensions
         // carries.
         group.MapPut("/branches/{branchId:guid}/channels", async (Guid branchId, UpdateBranchChannelsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchChannelsAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
-        // Branch delivery settings (D-118, F1/F4): the dedicated operation
-        // for the branch's delivery fee + service-area radius, same write
-        // discipline as every branch write.
-        group.MapPut("/branches/{branchId:guid}/delivery-settings", async (Guid branchId, UpdateBranchDeliverySettingsRequest request, IStoreService service, CancellationToken ct) =>
-            ToHttp(await service.UpdateBranchDeliverySettingsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch payment methods (D-125, B-07): the dedicated operation for
         // the branch's accepted payment methods (cash at counter / COD /
@@ -452,6 +447,9 @@ public static class StoreEndpointExtensions
             // ordering-settings values placement snapshots (display only).
             var sessionState = await orders.GetPublicTableSessionStateAsync(token, ct);
             var rates = await settings.GetBranchOrderingSettingsAsync(context.TenantId, context.BranchId, ct);
+            var deliverySettings = http.RequestServices.GetService<IDeliveryService>() is { } deliveryService
+                ? await deliveryService.GetSettingsForBranchSystemAsync(context.TenantId, context.BranchId, ct)
+                : null;
             return Results.Ok(new TableQrValidationResponse(
                 context.StoreName, context.BranchName, context.TableName, context.SectionName, context.StoreSlug,
                 context.BranchCode,
@@ -459,7 +457,7 @@ public static class StoreEndpointExtensions
                 HasOpenSession: sessionState == TableSessionStatus.Open,
                 TaxRatePercent: rates?.TaxRatePercent ?? 0m,
                 ServiceChargeRatePercent: rates?.ServiceChargeRatePercent ?? 0m,
-                DeliveryFeeAmount: rates?.DeliveryFeeAmount ?? 0m));
+                DeliveryFeeAmount: deliverySettings?.DeliveryFeeAmount ?? 0m));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }

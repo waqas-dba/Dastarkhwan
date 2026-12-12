@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using CoreKit.Store.Persistence;
@@ -38,7 +39,7 @@ public sealed partial class StoreService : IStoreService
     private readonly IValidator<UpdateStoreTaxRequest> _updateTaxValidator;
     private readonly IValidator<UpdateStoreServiceChargeRequest> _updateServiceChargeValidator;
     private readonly IValidator<UpdateStoreDiscountThresholdRequest> _updateDiscountThresholdValidator;
-    private readonly IValidator<UpdateBranchDeliverySettingsRequest> _updateDeliverySettingsValidator;
+    private readonly IDeliveryService? _delivery;
     private readonly IValidator<UpdateBranchPaymentMethodsRequest> _updatePaymentMethodsValidator;
     private readonly IValidator<UpdateBranchSessionSettingsRequest> _updateSessionSettingsValidator;
     private readonly IValidator<ChangeBranchStatusRequest> _changeBranchStatusValidator;
@@ -71,7 +72,6 @@ public sealed partial class StoreService : IStoreService
         IValidator<UpdateStoreTaxRequest>? updateTaxValidator = null,
         IValidator<UpdateStoreServiceChargeRequest>? updateServiceChargeValidator = null,
         IValidator<UpdateStoreDiscountThresholdRequest>? updateDiscountThresholdValidator = null,
-        IValidator<UpdateBranchDeliverySettingsRequest>? updateDeliverySettingsValidator = null,
         IValidator<UpdateBranchPaymentMethodsRequest>? updatePaymentMethodsValidator = null,
         IValidator<UpdateBranchSessionSettingsRequest>? updateSessionSettingsValidator = null,
         IValidator<ChangeBranchStatusRequest>? changeBranchStatusValidator = null,
@@ -85,7 +85,8 @@ public sealed partial class StoreService : IStoreService
         IValidator<RevokeStoreQrRequest>? revokeStoreQrValidator = null,
         IValidator<SaveStorefrontConfigDraftRequest>? saveStorefrontDraftValidator = null,
         IValidator<CreateStoreDomainRequest>? createDomainValidator = null,
-        IDomainTxtResolver? txtResolver = null)
+        IDomainTxtResolver? txtResolver = null,
+        IDeliveryService? delivery = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
@@ -108,7 +109,7 @@ public sealed partial class StoreService : IStoreService
         _updateTaxValidator = updateTaxValidator ?? new UpdateStoreTaxRequestValidator();
         _updateServiceChargeValidator = updateServiceChargeValidator ?? new UpdateStoreServiceChargeRequestValidator();
         _updateDiscountThresholdValidator = updateDiscountThresholdValidator ?? new UpdateStoreDiscountThresholdRequestValidator();
-        _updateDeliverySettingsValidator = updateDeliverySettingsValidator ?? new UpdateBranchDeliverySettingsRequestValidator();
+        _delivery = delivery;
         _updatePaymentMethodsValidator = updatePaymentMethodsValidator ?? new UpdateBranchPaymentMethodsRequestValidator();
         _updateSessionSettingsValidator = updateSessionSettingsValidator ?? new UpdateBranchSessionSettingsRequestValidator();
         _changeBranchStatusValidator = changeBranchStatusValidator ?? new ChangeBranchStatusRequestValidator();

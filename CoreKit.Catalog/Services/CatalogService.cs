@@ -47,6 +47,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly IValidator<BulkAvailabilityRequest> _bulkAvailabilityValidator;
     private readonly IValidator<BulkPriceRequest> _bulkPriceValidator;
     private readonly IValidator<StageCatalogImportRowsRequest> _stageImportRowsValidator;
+    private readonly IValidator<ReorderCatalogMenuRequest> _reorderMenuValidator;
 
     public CatalogService(CatalogDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         IStoreResolver? stores = null, ICatalogPermissionChecker? permissions = null,
@@ -71,7 +72,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         IValidator<SetCatalogMenuBranchesRequest>? setMenuBranchesValidator = null,
         IValidator<BulkAvailabilityRequest>? bulkAvailabilityValidator = null,
         IValidator<BulkPriceRequest>? bulkPriceValidator = null,
-        IValidator<StageCatalogImportRowsRequest>? stageImportRowsValidator = null)
+        IValidator<StageCatalogImportRowsRequest>? stageImportRowsValidator = null,
+        IValidator<ReorderCatalogMenuRequest>? reorderMenuValidator = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
@@ -99,6 +101,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         _bulkAvailabilityValidator = bulkAvailabilityValidator ?? new BulkAvailabilityRequestValidator();
         _bulkPriceValidator = bulkPriceValidator ?? new BulkPriceRequestValidator();
         _stageImportRowsValidator = stageImportRowsValidator ?? new StageCatalogImportRowsRequestValidator();
+        _reorderMenuValidator = reorderMenuValidator ?? new ReorderCatalogMenuRequestValidator();
         // B-25(a): the hard-delete guard's Orders port — appended optional like
         // every other port; absent means the guard fails closed (no delete of
         // a placed product), never open.
@@ -518,7 +521,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var query = _db.Products.AsNoTracking().Where(x => x.StoreId == scope.Store.StoreId);
         var term = CleanText(search);
         if (term is not null)
-            query = query.Where(x => x.Name.Contains(term) || (x.NameUrdu != null && x.NameUrdu.Contains(term)));
+        {
+            // BE-13: case-insensitive on every provider — PostgreSQL Contains
+            // is case-sensitive (unlike the contract's claim); lower() both
+            // sides translates on PostgreSQL and SQLite alike.
+            var lowered = term.ToLowerInvariant();
+            query = query.Where(x => x.Name.ToLower().Contains(lowered)
+                || (x.NameUrdu != null && x.NameUrdu.ToLower().Contains(lowered)));
+        }
         var total = await query.CountAsync(ct);
         var rows = await query.OrderBy(x => x.Name).ThenBy(x => x.Id)
             .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
@@ -556,9 +566,22 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (CheckStamp<CatalogProductDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
             return stale;
 
+        // BE-15: an identical full replace is a no-op — no touch, no menu
+        // revision bump, no audit row (a false HasUnpublishedChanges is a lie
+        // the merchant then chases). Compared in cleaned/normalized shape.
+        if (row.Name == CleanText(request.Name) && row.NameUrdu == CleanText(request.NameUrdu)
+            && row.Description == CleanText(request.Description)
+            && row.DescriptionUrdu == CleanText(request.DescriptionUrdu)
+            && row.ImageUrl == CleanText(request.ImageUrl)
+            && row.PrepNotes == CleanText(request.PrepNotes)
+            && row.BasePrice == request.BasePrice
+            && row.Currency == NormalizeCurrency(request.Currency))
+            return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+
         // A price-bearing change is audited distinctly (spec §16): the audit trail
         // must show WHEN a product's base price moved, not merely that it was edited.
         var priceChanged = row.BasePrice != request.BasePrice || row.Currency != NormalizeCurrency(request.Currency);
+        var oldBasePrice = row.BasePrice;
         row.Name = CleanText(request.Name)!;
         row.NameUrdu = CleanText(request.NameUrdu);
         row.Description = CleanText(request.Description);
@@ -570,7 +593,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         Touch(row);
         await BumpMenusContainingProductAsync(row.Id, ct);
         StageAudit(scope.Store.StoreId, priceChanged ? "catalog.product_price_changed" : "catalog.product_updated",
-            "product", row.Id, null);
+            "product", row.Id,
+            priceChanged ? $"base price {FormatNullableMoney(oldBasePrice)} -> {FormatNullableMoney(request.BasePrice)}" : null);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogProductDto>.Success(ToDto(row));
     }
@@ -625,7 +649,11 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // contains over the name and the Urdu name.
         var term = CleanText(search);
         if (term is not null)
-            query = query.Where(x => x.Name.Contains(term) || (x.NameUrdu != null && x.NameUrdu.Contains(term)));
+        {
+            var lowered = term.ToLowerInvariant();
+            query = query.Where(x => x.Name.ToLower().Contains(lowered)
+                || (x.NameUrdu != null && x.NameUrdu.ToLower().Contains(lowered)));
+        }
         var total = await query.CountAsync(ct);
         var rows = await query.OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
             .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
@@ -637,7 +665,21 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var sourceVersions = await PublishedSourceVersionsAsync(
             rows.Where(x => x.PublishedSnapshotId is not null)
                 .Select(x => x.PublishedSnapshotId!.Value), ct);
-        var result = rows.Select(row => ToDto(row, sourceVersions)).ToArray();
+        // M-4: serving honesty on the list read too, not only on publish —
+        // one batched candidate/snapshot/branch load for the whole page,
+        // attached only to menus that actually read as published.
+        var servingWarnings = rows.Any(x => x.PublishedSnapshotId is not null
+                && x.Status == CatalogMenuStatus.Draft)
+            ? await ServingWarningsAsync(scope, ct)
+            : EmptyServingWarnings;
+        var result = rows.Select(row =>
+        {
+            var dto = ToDto(row, sourceVersions);
+            return dto.IsPublished && row.Status == CatalogMenuStatus.Draft
+                && servingWarnings.TryGetValue(row.Id, out var warning)
+                ? dto with { ServingWarning = warning }
+                : dto;
+        }).ToArray();
         return new CatalogPage<CatalogMenuDto>(result, normalizedPage, normalizedSize, total);
     }
 
@@ -672,7 +714,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (failure is not null) return failure;
         var menu = await MenuRowAsync(scope!, menuId, ct);
         if (menu is null) return Fail<CatalogMenuDetailDto>("catalog.not_found", "Menu was not found.", 404);
-        return CatalogResult<CatalogMenuDetailDto>.Success(await BuildDetailAsync(menu, ct));
+        return CatalogResult<CatalogMenuDetailDto>.Success(await BuildDetailAsync(menu, ct, scope));
     }
 
     public async Task<CatalogResult<CatalogMenuDto>> UpdateMenuAsync(Guid menuId, UpdateCatalogMenuRequest request, CancellationToken ct = default)
@@ -691,6 +733,11 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<CatalogMenuDto>("catalog.validation", error);
         if (CheckStamp<CatalogMenuDto>(request.ConcurrencyStamp, menu.ConcurrencyStamp) is { } stale)
             return stale;
+        // BE-15: identical replace — no revision bump, no audit.
+        if (menu.Name == CleanText(request.Name) && menu.NameUrdu == CleanText(request.NameUrdu)
+            && menu.Description == CleanText(request.Description)
+            && menu.DisplayOrder == request.DisplayOrder)
+            return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
 
         menu.Name = CleanText(request.Name)!;
         menu.NameUrdu = CleanText(request.NameUrdu);
@@ -702,12 +749,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
     }
 
-    public async Task<CatalogResult<CatalogMenuDto>> ArchiveMenuAsync(Guid menuId, CancellationToken ct = default)
+    public async Task<CatalogResult<CatalogMenuDto>> ArchiveMenuAsync(Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
         var menu = await MenuRowAsync(scope!, menuId, ct);
         if (menu is null) return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
+        if (CheckStamp<CatalogMenuDto>(concurrencyStamp, menu.ConcurrencyStamp) is { } stale)
+            return stale;
         if (menu.Status == CatalogMenuStatus.Archived)
             return Fail<CatalogMenuDto>("catalog.invalid_transition", "The menu is already archived.", 409);
         // The default menu is never archivable (D-076 decision 6): lazy init
@@ -770,7 +819,13 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return (null, menu);
     }
 
-    private async Task<CatalogMenuDetailDto> BuildDetailAsync(CatalogMenu menu, CancellationToken ct)
+    /// <summary>The builder detail projection. When <paramref name="scope"/>
+    /// is supplied (the menu-detail read, reorder) and the menu is published,
+    /// the DTO also carries the M-4 serving warning computed from the LIVE
+    /// snapshot's branch assignment; internal callers without a scope
+    /// (export, copy of an unpublished menu) skip it.</summary>
+    private async Task<CatalogMenuDetailDto> BuildDetailAsync(
+        CatalogMenu menu, CancellationToken ct, Scope? scope = null)
     {
         var sections = await _db.MenuSections.AsNoTracking().Where(x => x.MenuId == menu.Id)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
@@ -779,10 +834,28 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var productIds = items.Select(x => x.ProductId).Distinct().ToArray();
         var products = await _db.Products.AsNoTracking()
             .Where(x => productIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
+        // PRICE-LEG SEPARATION: ResolvedPrice stays the base leg; the
+        // variant prices + mandatory minimum feed DisplayPrice /
+        // HasVariants / VariantFromPrice beside it (see ToDto).
+        var variantPrices = await _db.ProductVariants.AsNoTracking()
+            .Where(x => productIds.Contains(x.ProductId) && x.IsActive)
+            .Select(x => new { x.ProductId, x.Price }).ToListAsync(ct);
+        var variantsByProduct = variantPrices.GroupBy(x => x.ProductId)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.Price).ToArray());
+        var mandatoryByProduct = await MandatoryModifierMinimumsAsync(productIds, ct);
         var itemDtos = items
-            .Select(x => ToDto(x, products.TryGetValue(x.ProductId, out var p) ? p : null))
+            .Select(x => ToDto(x, products.TryGetValue(x.ProductId, out var p) ? p : null,
+                variantsByProduct.GetValueOrDefault(x.ProductId) ?? Array.Empty<decimal>(),
+                mandatoryByProduct.GetValueOrDefault(x.ProductId)))
             .ToArray();
-        return new CatalogMenuDetailDto(await ToDtoAsync(menu, ct),
+        var menuDto = await ToDtoAsync(menu, ct);
+        if (scope is not null && menuDto.IsPublished
+            && menu.Status == CatalogMenuStatus.Draft)
+            menuDto = menuDto with
+            {
+                ServingWarning = await ServingWarningForReadAsync(scope, menu, ct)
+            };
+        return new CatalogMenuDetailDto(menuDto,
             sections.Select(ToDto).ToArray(), itemDtos, await MenuBranchIdsAsync(menu.Id, ct));
     }
 
@@ -803,44 +876,104 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // only for menus that have ever published. Single-menu callers load
         // just their own snapshot's version; the list path batches the whole
         // page through the same lookup (PublishedSourceVersionsAsync).
-        IReadOnlyDictionary<Guid, int> sourceVersions = row.PublishedSnapshotId is { } snapshotId
+        IReadOnlyDictionary<Guid, SnapshotHealth> sourceVersions = row.PublishedSnapshotId is { } snapshotId
             ? await PublishedSourceVersionsAsync(new[] { snapshotId }, ct)
-            : EmptySourceVersions;
+            : EmptySnapshotHealth;
         return ToDto(row, sourceVersions);
     }
 
-    private static readonly IReadOnlyDictionary<Guid, int> EmptySourceVersions
-        = new Dictionary<Guid, int>();
+    private static readonly IReadOnlyDictionary<Guid, SnapshotHealth> EmptySnapshotHealth
+        = new Dictionary<Guid, SnapshotHealth>();
+
+    /// <summary>One snapshot row's health for the admin projection (BE-07):
+    /// the draft revision it captured, and whether the row is actually usable
+    /// (present, owned by this menu/store/tenant, content deserializes and
+    /// agrees with the row's revision).</summary>
+    private sealed record SnapshotHealth(int SourceDraftVersion, bool IsHealthy,
+        Guid MenuId, Guid StoreId, Guid TenantId);
 
     /// <summary>The pure projection shared by the single-menu and list paths, so
     /// both derive every field — HasUnpublishedChanges included — identically.
-    /// A snapshot id missing from the map (the row is gone) reads exactly as
-    /// the single-row lookup's null did: no unpublished-changes signal.</summary>
+    /// BE-07: a missing/corrupt/foreign snapshot reads HONESTLY — not
+    /// published, with unpublished changes (republish is the repair) — never
+    /// the old healthy-looking IsPublished=true the resolver contradicted by
+    /// serving nothing.</summary>
     private static CatalogMenuDto ToDto(
-        CatalogMenu row, IReadOnlyDictionary<Guid, int> sourceVersions)
+        CatalogMenu row, IReadOnlyDictionary<Guid, SnapshotHealth> snapshots)
     {
+        var isPublished = false;
         var hasUnpublished = false;
-        if (row.PublishedSnapshotId is { } snapshotId
-            && sourceVersions.TryGetValue(snapshotId, out var source))
-            hasUnpublished = source != row.Version;
+        if (row.PublishedSnapshotId is { } snapshotId)
+        {
+            if (snapshots.TryGetValue(snapshotId, out var health) && health.IsHealthy
+                && health.MenuId == row.Id && health.StoreId == row.StoreId
+                && health.TenantId == row.TenantId)
+            {
+                isPublished = true;
+                hasUnpublished = health.SourceDraftVersion != row.Version;
+            }
+            else
+            {
+                hasUnpublished = true;
+            }
+        }
         return new CatalogMenuDto(row.Id, row.TenantId, row.StoreId, row.Name, row.NameUrdu, row.Description,
             row.DisplayOrder, row.IsDefault, row.Status,
-            row.PublishedSnapshotId is not null, row.PublishedVersion, row.PublishedAtUtc, hasUnpublished,
+            isPublished, row.PublishedVersion, row.PublishedAtUtc, hasUnpublished,
             row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
     }
 
-    /// <summary>The draft revisions the given snapshots captured, in ONE query
-    /// for the whole id set (tenant-filtered: an admin read names its own
-    /// tenant). Missing ids are simply absent from the result.</summary>
-    private async Task<IReadOnlyDictionary<Guid, int>> PublishedSourceVersionsAsync(
+    /// <summary>Snapshot health for the given ids, in ONE query for the whole
+    /// set (tenant-filtered: an admin read names its own tenant). Content is
+    /// loaded so corruption is detected, not assumed away (BE-07); missing
+    /// ids are simply absent from the result.</summary>
+    private async Task<IReadOnlyDictionary<Guid, SnapshotHealth>> PublishedSourceVersionsAsync(
         IEnumerable<Guid> snapshotIds, CancellationToken ct)
     {
         var ids = snapshotIds.Distinct().ToArray();
-        if (ids.Length == 0) return EmptySourceVersions;
-        return await _db.PublishedMenus.AsNoTracking().Where(x => ids.Contains(x.Id))
-            .Select(x => new { x.Id, x.SourceDraftVersion })
-            .ToDictionaryAsync(x => x.Id, x => x.SourceDraftVersion, ct);
+        if (ids.Length == 0) return EmptySnapshotHealth;
+        var rows = await _db.PublishedMenus.AsNoTracking().Where(x => ids.Contains(x.Id))
+            .ToListAsync(ct);
+        return rows.ToDictionary(x => x.Id, x =>
+        {
+            var content = CatalogPublishedContentSerializer.Deserialize(x.Content);
+            var healthy = content is not null
+                && content.SourceDraftVersion == x.SourceDraftVersion;
+            return new SnapshotHealth(x.SourceDraftVersion, healthy, x.MenuId, x.StoreId, x.TenantId);
+        });
     }
+
+    /// <summary>Per-product mandatory-modifier minimums (BE-03) for a set of
+    /// products, from their ACTIVE groups/modifiers — the draft twin of the
+    /// snapshot computation the public/staff projections run.</summary>
+    private async Task<IReadOnlyDictionary<Guid, decimal>> MandatoryModifierMinimumsAsync(
+        IReadOnlyCollection<Guid> productIds, CancellationToken ct)
+    {
+        if (productIds.Count == 0) return new Dictionary<Guid, decimal>();
+        var groups = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => productIds.Contains(x.ProductId) && x.IsActive && x.MinSelections > 0)
+            .Include(x => x.Modifiers).ToListAsync(ct);
+        return groups.GroupBy(g => g.ProductId).ToDictionary(
+            g => g.Key,
+            g => CatalogPricing.MandatoryModifierMinimum(g.Select(group => (
+                group.MinSelections,
+                group.Modifiers.Where(m => m.IsActive).Select(m => m.PriceDelta)))));
+    }
+
+    /// <summary>One item DTO with its price legs composed — the
+    /// single-item twin of BuildDetailAsync's batched projection.</summary>
+    private async Task<CatalogMenuItemDto> ToItemDtoAsync(
+        CatalogMenuItem row, CatalogProduct? product, CancellationToken ct)
+    {
+        var variantPrices = await _db.ProductVariants.AsNoTracking()
+            .Where(x => x.ProductId == row.ProductId && x.IsActive)
+            .Select(x => x.Price).ToListAsync(ct);
+        var mandatory = await MandatoryModifierMinimumsAsync(new[] { row.ProductId }, ct);
+        return ToDto(row, product, variantPrices, mandatory.GetValueOrDefault(row.ProductId));
+    }
+
+    private static string FormatNullableMoney(decimal? value)
+        => value is { } amount ? FormatMoney(amount) : "none";
 
     private static CatalogProductDto ToDto(CatalogProduct row) => new(row.Id, row.TenantId, row.StoreId,
         row.Name, row.NameUrdu, row.Description, row.DescriptionUrdu, row.ImageUrl, row.BasePrice, row.Currency,
@@ -850,13 +983,28 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.NameUrdu, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc,
         row.ConcurrencyStamp);
 
-    private static CatalogMenuItemDto ToDto(CatalogMenuItem row, CatalogProduct? product) => new(row.Id, row.MenuId,
+    private static CatalogMenuItemDto ToDto(CatalogMenuItem row, CatalogProduct? product,
+        IReadOnlyCollection<decimal>? variantPrices = null, decimal mandatoryModifierMinimum = 0m)
+    {
+        var variants = variantPrices ?? Array.Empty<decimal>();
+        return new(row.Id, row.MenuId,
         row.SectionId, row.ProductId,
         product?.Name ?? string.Empty, product?.NameUrdu, product?.IsActive ?? false,
-        row.DisplayOrder, row.Price, row.Price ?? product?.BasePrice, product?.Currency ?? "PKR",
+        row.DisplayOrder, row.Price,
+        // PRICE-LEG SEPARATION (C-2/H-1/H-2): ResolvedPrice = base leg
+        // (item ?? product base, nullable, nothing folded in);
+        // DisplayPrice = (variant min when sized, else leg) + mandatory
+        // minimum; VariantFromPrice = the variant minimum alone.
+        CatalogPricing.ResolveBasePrice(null, row.Price, product?.BasePrice),
+        CatalogPricing.ResolveDisplayPrice(null, row.Price, product?.BasePrice,
+            variants, mandatoryModifierMinimum),
+        variants.Count > 0,
+        variants.Count > 0 ? variants.Min() : null,
+        product?.Currency ?? "PKR",
         row.Description, row.DescriptionUrdu, row.IsAvailable,
         row.DineIn, row.Takeaway, row.WhatsAppOrdering, row.Delivery,
         row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
+    }
 
     // Internal since FluentValidation Stage 4: the product request validators
     // delegate to this lifted helper verbatim.

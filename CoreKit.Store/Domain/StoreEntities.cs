@@ -147,41 +147,6 @@ public sealed class StoreBranch
     public bool TakeawayEnabled { get; set; }
     /// <summary>See <see cref="DineInEnabled"/>.</summary>
     public bool WhatsAppOrderingEnabled { get; set; }
-    /// <summary>See <see cref="DineInEnabled"/>.</summary>
-    public bool DeliveryEnabled { get; set; }
-    /// <summary>The branch's flat per-order delivery fee (D-118, F1): delivery
-    /// is dispatched per branch, so the fee is per branch — a store-level fee
-    /// could not differ between a city-centre and a suburban branch. 0 (the
-    /// default) means free delivery. A D-100 money value (≥ 0, ≤ 2dp),
-    /// written only through the dedicated delivery-settings operation and
-    /// snapshotted onto each Delivery order at placement.</summary>
-    public decimal DeliveryFeeAmount { get; set; }
-    /// <summary>The branch's delivery service-area radius in kilometres
-    /// (D-118, placed here for F4 so Store migrates once for the whole MVP
-    /// program): null (the default) means no geo restriction — the branch
-    /// delivers address-only. When set, placement validates the customer's
-    /// coordinates against the branch's location marker. Written through the
-    /// same delivery-settings operation as <see cref="DeliveryFeeAmount"/>.</summary>
-    public decimal? DeliveryRadiusKm { get; set; }
-    /// <summary>The branch's delivery service-area SHAPE (completion
-    /// program, A6): "radius" (the default — the D-118 behaviour,
-    /// byte-for-byte) or "polygon". A plain string column, stored
-    /// lowercase, backstopped by a check constraint — the value set is
-    /// two words and the DTO contract is the string itself, so no enum
-    /// conversion layer earns its keep here. Written only through the
-    /// dedicated delivery-settings operation.</summary>
-    public string DeliveryAreaType { get; set; } = "radius";
-    /// <summary>The branch's delivery-area polygon (A6): the ring as a
-    /// JSON array of [lat,lng] pairs (GeoPointDto's pinned wire shape),
-    /// stored as portable text — the geometry is a small drawn ring read
-    /// whole at placement, never queried by coordinate, so no spatial
-    /// type or jsonb indexing earns its keep (the DEC-06 no-PostGIS
-    /// posture). Null when no polygon is stored. Consulted only when
-    /// <see cref="DeliveryAreaType"/> is "polygon"; validated (≥ 3
-    /// points, in-range) by the delivery-settings operation at write
-    /// time and re-parsed defensively at read time (an unparseable ring
-    /// fails closed in Orders' seam, exactly like a missing marker).</summary>
-    public string? DeliveryPolygonJson { get; set; }
     /// <summary>Whether the branch accepts cash at the counter (D-125,
     /// B-07): one of the three payment-method toggles. Default TRUE — before
     /// B-07 every method was implicitly accepted, so an existing branch must

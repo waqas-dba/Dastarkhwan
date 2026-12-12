@@ -76,7 +76,8 @@ public sealed partial class CatalogService
             return Fail<CatalogProductVariantDto>("catalog.not_found", "Product was not found.", 404);
 
         var name = CleanText(request.Name)!;
-        if (await _db.ProductVariants.AnyAsync(x => x.ProductId == productId && x.Name == name, ct))
+        if (await NameTakenAsync(_db.ProductVariants.Where(x => x.ProductId == productId)
+                .Select(x => x.Name), name, ct))
             return DuplicateVariantName();
 
         var row = new CatalogProductVariant
@@ -124,12 +125,16 @@ public sealed partial class CatalogService
             return stale;
 
         var name = CleanText(request.Name)!;
-        if (!string.Equals(row.Name, name, StringComparison.Ordinal)
-            && await _db.ProductVariants.AnyAsync(
-                x => x.ProductId == productId && x.Name == name && x.Id != row.Id, ct))
+        if (await NameTakenAsync(_db.ProductVariants
+                .Where(x => x.ProductId == productId && x.Id != row.Id).Select(x => x.Name), name, ct))
             return DuplicateVariantName();
+        // BE-15: identical replace — no menu bump, no audit.
+        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+            && row.Price == request.Price && row.DisplayOrder == request.DisplayOrder)
+            return CatalogResult<CatalogProductVariantDto>.Success(ToVariantDto(row));
 
         var priceChanged = row.Price != request.Price;
+        var oldVariantPrice = row.Price;
         row.Name = name;
         row.NameUrdu = CleanText(request.NameUrdu);
         row.Price = request.Price;
@@ -138,7 +143,8 @@ public sealed partial class CatalogService
         await BumpMenusContainingProductAsync(productId, ct);
         StageAudit(scope!.Store.StoreId,
             priceChanged ? "catalog.variant_price_changed" : "catalog.variant_updated",
-            "variant", row.Id, null);
+            "variant", row.Id,
+            priceChanged ? $"price {FormatMoney(oldVariantPrice)} -> {FormatMoney(request.Price)}" : null);
         try
         {
             if (await TrySaveAsync<CatalogProductVariantDto>(ct) is { } conflict) return conflict;
@@ -202,7 +208,8 @@ public sealed partial class CatalogService
             return Fail<CatalogModifierGroupDto>("catalog.not_found", "Product was not found.", 404);
 
         var name = CleanText(request.Name)!;
-        if (await _db.ModifierGroups.AnyAsync(x => x.ProductId == productId && x.Name == name, ct))
+        if (await NameTakenAsync(_db.ModifierGroups.Where(x => x.ProductId == productId)
+                .Select(x => x.Name), name, ct))
             return DuplicateGroupName();
 
         var row = new CatalogModifierGroup
@@ -251,10 +258,15 @@ public sealed partial class CatalogService
             return stale;
 
         var name = CleanText(request.Name)!;
-        if (!string.Equals(row.Name, name, StringComparison.Ordinal)
-            && await _db.ModifierGroups.AnyAsync(
-                x => x.ProductId == productId && x.Name == name && x.Id != row.Id, ct))
+        if (await NameTakenAsync(_db.ModifierGroups
+                .Where(x => x.ProductId == productId && x.Id != row.Id).Select(x => x.Name), name, ct))
             return DuplicateGroupName();
+        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+            && row.IsRequired == request.IsRequired
+            && row.MinSelections == request.MinSelections
+            && row.MaxSelections == request.MaxSelections
+            && row.DisplayOrder == request.DisplayOrder)
+            return CatalogResult<CatalogModifierGroupDto>.Success(await ReloadGroupDtoAsync(row.Id, ct));
 
         row.Name = name;
         row.NameUrdu = CleanText(request.NameUrdu);
@@ -332,7 +344,8 @@ public sealed partial class CatalogService
             return Fail<CatalogModifierDto>("catalog.not_found", "Modifier group was not found.", 404);
 
         var name = CleanText(request.Name)!;
-        if (await _db.Modifiers.AnyAsync(x => x.GroupId == groupId && x.Name == name, ct))
+        if (await NameTakenAsync(_db.Modifiers.Where(x => x.GroupId == groupId)
+                .Select(x => x.Name), name, ct))
             return DuplicateModifierName();
 
         var row = new CatalogModifier
@@ -383,12 +396,15 @@ public sealed partial class CatalogService
             return stale;
 
         var name = CleanText(request.Name)!;
-        if (!string.Equals(row.Name, name, StringComparison.Ordinal)
-            && await _db.Modifiers.AnyAsync(
-                x => x.GroupId == groupId && x.Name == name && x.Id != row.Id, ct))
+        if (await NameTakenAsync(_db.Modifiers
+                .Where(x => x.GroupId == groupId && x.Id != row.Id).Select(x => x.Name), name, ct))
             return DuplicateModifierName();
+        if (row.Name == name && row.NameUrdu == CleanText(request.NameUrdu)
+            && row.PriceDelta == request.PriceDelta && row.DisplayOrder == request.DisplayOrder)
+            return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
 
         var priceChanged = row.PriceDelta != request.PriceDelta;
+        var oldDelta = row.PriceDelta;
         row.Name = name;
         row.NameUrdu = CleanText(request.NameUrdu);
         row.PriceDelta = request.PriceDelta;
@@ -397,7 +413,8 @@ public sealed partial class CatalogService
         await BumpMenusContainingProductAsync(productId, ct);
         StageAudit(scope!.Store.StoreId,
             priceChanged ? "catalog.modifier_price_changed" : "catalog.modifier_updated",
-            "modifier", row.Id, null);
+            "modifier", row.Id,
+            priceChanged ? $"price delta {FormatMoney(oldDelta)} -> {FormatMoney(request.PriceDelta)}" : null);
         try
         {
             if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;
@@ -449,6 +466,19 @@ public sealed partial class CatalogService
     // ---------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------
+
+    /// <summary>BE-13: name uniqueness is case-insensitive, matching import
+    /// name matching — "Large" and "large" must not coexist on one product.
+    /// The candidate set is one product's/group's names (small), compared in
+    /// memory; the exact-name unique indexes stay the race backstop (a
+    /// case-variant race on PostgreSQL can still slip past both checks —
+    /// closing that needs a functional unique index, a migration decision).</summary>
+    private static async Task<bool> NameTakenAsync(
+        IQueryable<string> candidateNames, string name, CancellationToken ct)
+    {
+        var names = await candidateNames.ToListAsync(ct);
+        return names.Any(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
+    }
 
     // Internal since FluentValidation Stage 4: the variant/modifier request
     // validators delegate to this lifted helper verbatim.

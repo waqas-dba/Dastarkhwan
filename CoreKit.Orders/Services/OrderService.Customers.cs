@@ -236,9 +236,9 @@ public sealed partial class OrderService : IOrderCustomerService
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
-                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, x.AssignedRiderUserId))
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null))
             .ToListAsync(ct);
-        return new OrdersPage<OrderSummaryDto>(rows, page, pageSize, totalCount);
+        return new OrdersPage<OrderSummaryDto>(await EnrichSummariesAsync(CurrentTenantId.Value, rows, ct), page, pageSize, totalCount);
     }
 
     // -------------------------------------------------------------------

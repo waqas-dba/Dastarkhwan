@@ -27,6 +27,10 @@
     <ProjectReference Include="..\CoreKit.Orders\CoreKit.Orders.csproj" />
     <ProjectReference Include="..\CoreKit.Orders.Contracts\CoreKit.Orders.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Tenant\CoreKit.Tenant.csproj" />
+    <ProjectReference Include="..\CoreKit.Delivery\CoreKit.Delivery.csproj" />
+    <ProjectReference Include="..\CoreKit.Delivery.Contracts\CoreKit.Delivery.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.Payments\CoreKit.Payments.csproj" />
+    <ProjectReference Include="..\CoreKit.Payments.Contracts\CoreKit.Payments.Contracts.csproj" />
     <ProjectReference Include="..\Dastarkhwan.Integration\Dastarkhwan.Integration.csproj" />
   </ItemGroup>
 

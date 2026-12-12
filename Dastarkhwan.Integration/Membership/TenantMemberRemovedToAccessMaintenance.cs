@@ -1,4 +1,5 @@
 using CoreKit.Access.Contracts;
+using CoreKit.Store.Contracts;
 using CoreKit.Tenant.Abstractions;
 
 namespace Dastarkhwan.Integration.Membership;
@@ -18,10 +19,16 @@ namespace Dastarkhwan.Integration.Membership;
 public sealed class TenantMemberRemovedToAccessMaintenance : ITenantIntegrationEventHandler<TenantMemberRemoved>
 {
     private readonly IAccessMaintenance _maintenance;
+    private readonly IBranchResolver? _branches;
 
-    public TenantMemberRemovedToAccessMaintenance(IAccessMaintenance maintenance)
+    // IBranchResolver is an optional port: partial compositions without
+    // Store still remove tenant-scope access; branch-scope cleanup below
+    // runs wherever Store is composed (the full host).
+    public TenantMemberRemovedToAccessMaintenance(
+        IAccessMaintenance maintenance, IBranchResolver? branches = null)
     {
         _maintenance = maintenance ?? throw new ArgumentNullException(nameof(maintenance));
+        _branches = branches;
     }
 
     public async Task HandleAsync(TenantMemberRemoved integrationEvent, CancellationToken ct = default)
@@ -31,5 +38,16 @@ public sealed class TenantMemberRemovedToAccessMaintenance : ITenantIntegrationE
         // starts from a clean state.
         await _maintenance.RemoveUserAsync(
             AccessScope.ForTenant(integrationEvent.TenantId), integrationEvent.UserId, ct);
+
+        // D-153: branch assignments are access in this tenant too — leaving
+        // the tenant removes them from every branch of it (each removal also
+        // invalidates that branch scope's cache entry). Assignments in other
+        // tenants' branches are untouched: the branch list is tenant-scoped.
+        if (_branches is not null)
+        {
+            foreach (var branch in await _branches.ListBranchesAsync(integrationEvent.TenantId, ct))
+                await _maintenance.RemoveUserAsync(
+                    AccessScope.ForBranch(branch.BranchId), integrationEvent.UserId, ct);
+        }
     }
 }

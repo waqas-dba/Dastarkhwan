@@ -1,4 +1,5 @@
 using CoreKit.Access.Contracts;
+using CoreKit.Store.Contracts;
 using CoreKit.Tenant.Abstractions;
 
 namespace Dastarkhwan.Integration.Membership;
@@ -15,12 +16,26 @@ namespace Dastarkhwan.Integration.Membership;
 public sealed class TenantDeletedToAccessCleanup : ITenantIntegrationEventHandler<TenantDeleted>
 {
     private readonly IAccessMaintenance _maintenance;
+    private readonly IBranchResolver? _branches;
 
-    public TenantDeletedToAccessCleanup(IAccessMaintenance maintenance)
+    // Optional port, same partial-composition rule as member removal.
+    public TenantDeletedToAccessCleanup(
+        IAccessMaintenance maintenance, IBranchResolver? branches = null)
     {
         _maintenance = maintenance ?? throw new ArgumentNullException(nameof(maintenance));
+        _branches = branches;
     }
 
-    public Task HandleAsync(TenantDeleted integrationEvent, CancellationToken ct = default)
-        => _maintenance.RemoveScopeAsync(AccessScope.ForTenant(integrationEvent.TenantId), ct);
+    public async Task HandleAsync(TenantDeleted integrationEvent, CancellationToken ct = default)
+    {
+        await _maintenance.RemoveScopeAsync(AccessScope.ForTenant(integrationEvent.TenantId), ct);
+
+        // D-153: the tenant's branch scopes are authorization data of the
+        // deleted tenant too — remove their roles/assignments as well.
+        if (_branches is not null)
+        {
+            foreach (var branch in await _branches.ListBranchesAsync(integrationEvent.TenantId, ct))
+                await _maintenance.RemoveScopeAsync(AccessScope.ForBranch(branch.BranchId), ct);
+        }
+    }
 }

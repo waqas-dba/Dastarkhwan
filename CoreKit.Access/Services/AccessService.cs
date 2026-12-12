@@ -238,7 +238,12 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
             ? current.Id : (Guid?)null;
         foreach (var scope in scopes.Where(s => s.Type == AccessScope.BranchType).OrderBy(s => s.Id))
         {
-            var access = await GetAccessAsync(userId, scope, ct);
+            // Fresh, never cached: this list is the revocation surface
+            // (/access/me branches[] + my-branches). A membership-generation
+            // advance (remove/re-add) must stop a stale branch assignment
+            // resolving here immediately, exactly as the fresh guard does;
+            // the cached path would keep reporting it until expiry.
+            var access = await GetFreshAccessAsync(userId, scope, ct);
             if (!access.IsMember || access.Roles.Count == 0)
                 continue;
             var permissions = access.Permissions;

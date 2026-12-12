@@ -256,28 +256,21 @@ public sealed class OrdersMigrationSnapshotTests
     }
 
     [Fact]
-    public void DeliveryAssignmentAndGeoColumnsCarryTheirFacets()
+    public void DeliveryGeoColumnsCarryTheirFacets()
     {
-        // D-120 (F4), the N-12 lesson applied to the new columns in BOTH
-        // models: all six are nullable; the geo snapshots mirror Store's
-        // branch-marker precisions (latitude numeric(8,6), longitude
-        // numeric(9,6)) and the computed distance is numeric(18,2).
+        // D-120 (F4) geo snapshots, the N-12 lesson applied in BOTH models:
+        // nullable, mirroring Store's branch-marker precisions (latitude
+        // numeric(8,6), longitude numeric(9,6)), distance numeric(18,2).
+        // Rider assignment columns left ORD_Orders with the Delivery module
+        // extraction (D-148) — assignment now lives on the delivery job, so
+        // their absence here is pinned, not merely unasserted.
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {
             var orders = ByTable(model, "ORD_Orders");
 
-            foreach (var name in new[] { "AssignedRiderUserId", "AssignedRiderByUserId" })
-            {
-                var rider = orders.FindProperty(name);
-                Assert.NotNull(rider);
-                // Nullable Guid columns carry ClrType Guid? (see above).
-                Assert.Equal(typeof(Guid?), rider!.ClrType);
-                Assert.True(rider.IsNullable);
-            }
-
-            var assignedAt = orders.FindProperty("AssignedRiderAtUtc");
-            Assert.NotNull(assignedAt);
-            Assert.True(assignedAt!.IsNullable);
+            foreach (var name in new[]
+                     { "AssignedRiderUserId", "AssignedRiderByUserId", "AssignedRiderAtUtc" })
+                Assert.Null(orders.FindProperty(name));
 
             var latitude = orders.FindProperty("DeliveryLatitude");
             Assert.NotNull(latitude);

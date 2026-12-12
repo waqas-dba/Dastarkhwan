@@ -205,6 +205,12 @@ public sealed partial class StoreService
         // Main first (it is the storefront default), then creation order — a stable,
         // explainable list for the owner, not an arbitrary database order.
         var query = _db.Branches.Where(x => x.StoreId == store!.Id);
+        // D-153: branch-only holders list only their branches.
+        IReadOnlyList<Guid>? authorizedBranches = null;
+        if (_branchGuard is not null && !IsSystemCall)
+            authorizedBranches = await _branchGuard.AuthorizedBranchIdsAsync(StorePermissionNames.View, ct);
+        if (authorizedBranches is not null)
+            query = query.Where(x => authorizedBranches.Contains(x.Id));
         // B-25(b): the search leg, the products/orders pattern — a contains
         // over the branch name and its code.
         var term = CleanText(search);
@@ -216,8 +222,12 @@ public sealed partial class StoreService
         query = query.OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id);
         var total = await query.CountAsync(ct);
         var rows = await query.Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
-        var branchCount = await _db.Branches.CountAsync(
-            x => x.StoreId == store!.Id && x.Status != StoreBranchStatus.Closed, ct);
+        var branchCount = authorizedBranches is null
+            ? await _db.Branches.CountAsync(
+                x => x.StoreId == store!.Id && x.Status != StoreBranchStatus.Closed, ct)
+            : await _db.Branches.CountAsync(
+                x => x.StoreId == store!.Id && x.Status != StoreBranchStatus.Closed
+                     && authorizedBranches.Contains(x.Id), ct);
         var limit = await _entitlements.GetBranchLimitAsync(tenantId, ct);
         return StoreResult<StoreBranchListDto>.Success(new StoreBranchListDto(
             rows.Select(x => ToBranchDto(x, store!)).ToArray(), normalizedPage, normalizedSize, total,
@@ -242,6 +252,18 @@ public sealed partial class StoreService
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Select(x => new StoreBranchSummaryDto(x.Id, x.Name, x.Code, x.IsMain, x.Status))
             .ToListAsync(ct);
+        // D-153: summaries intersect with branches the caller may view
+        // (tenant store.view/catalog.view = all; branch grants = theirs).
+        if (_branchGuard is not null && !IsSystemCall)
+        {
+            var byStoreView = await _branchGuard.AuthorizedBranchIdsAsync(StorePermissionNames.View, ct);
+            var byCatalogView = await _branchGuard.AuthorizedBranchIdsAsync(StorePermissionNames.CatalogView, ct);
+            if (byStoreView is not null && byCatalogView is not null)
+            {
+                var allowed = byStoreView.Concat(byCatalogView).ToHashSet();
+                rows = rows.Where(x => allowed.Contains(x.Id)).ToList();
+            }
+        }
         return StoreResult<IReadOnlyList<StoreBranchSummaryDto>>.Success(rows);
     }
 
@@ -252,7 +274,9 @@ public sealed partial class StoreService
         var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: false, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
-        return row is null ? BranchNotFound<StoreBranchDto>() : StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (await GuardBranchViewAsync<StoreBranchDto>(row.Id, ct) is { } branchGuard) return branchGuard;
+        return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
     }
 
     public async Task<StoreResult<StoreBranchDto>> UpdateBranchAsync(Guid branchId, UpdateBranchRequest request, CancellationToken ct = default)

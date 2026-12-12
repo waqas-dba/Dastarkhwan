@@ -36,6 +36,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<BranchHoursDto>();
+        if (await GuardBranchViewAsync<BranchHoursDto>(row.Id, ct) is { } branchGuard) return branchGuard;
         return StoreResult<BranchHoursDto>.Success(await LoadBranchHoursAsync(row, ct));
     }
 

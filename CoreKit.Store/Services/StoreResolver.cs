@@ -54,6 +54,12 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
             .FirstOrDefaultAsync(ct);
 
+    public async Task<StoreBranchSummary?> GetBranchByIdAsync(Guid branchId, CancellationToken ct = default)
+        => await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.Id == branchId)
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .FirstOrDefaultAsync(ct);
+
     public async Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)

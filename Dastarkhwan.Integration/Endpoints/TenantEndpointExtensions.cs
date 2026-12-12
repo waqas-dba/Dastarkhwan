@@ -1,4 +1,5 @@
 using CoreKit.Access.Common;
+using CoreKit.Access.Contracts;
 using CoreKit.Access.Endpoints;
 using CoreKit.Identity.Contracts;
 using CoreKit.Tenant.Abstractions;
@@ -86,6 +87,8 @@ public static class TenantEndpointExtensions
     }
 
     public sealed record SwitchTenantRequest(Guid TenantId);
+
+    public sealed record LookupMemberRequest(string Identifier);
 
     /// <summary>Maps tenant lifecycle administration at platform scope, on the platform host only.</summary>
     public static IEndpointRouteBuilder MapPlatformTenants(this IEndpointRouteBuilder app, string prefix = "/platform/tenants", string? locationPrefix = null)
@@ -236,6 +239,38 @@ public static class TenantEndpointExtensions
                 return result.ToHttpResult();
             })
             .RequireAccessPermission(TenantPermissionNames.MembersRead);
+
+        // D-153 employee lookup onboarding: exact email/mobile, gated by
+        // fresh tenants.members.manage + rate limit (no enumeration surface
+        // for anyone else); returns the minimum to confirm identity.
+        members.MapPost("/lookup", async (
+                Guid tenantId, LookupMemberRequest r, IBranchAccessGuard guard,
+                IUserLookupReader lookup, ITenantMembershipReader memberships,
+                CancellationToken ct) =>
+            {
+                if (string.IsNullOrWhiteSpace(r?.Identifier))
+                    return CanonicalProblem.Create("tenant", "tenant.validation",
+                        "An email or mobile number is required.", StatusCodes.Status400BadRequest);
+                if (!await guard.HasTenantPermissionAsync(
+                        TenantPermissionNames.MembersManage, fresh: true, ct))
+                    return CanonicalProblem.Create("access", "access.denied",
+                        "You do not have permission to do this.", StatusCodes.Status403Forbidden);
+                var found = await lookup.FindByIdentifierAsync(r.Identifier, ct);
+                if (found is null)
+                    return Results.Ok(new
+                    {
+                        found = false, userId = (Guid?)null, displayName = (string?)null,
+                        emailConfirmed = false, isAlreadyMember = false
+                    });
+                var isMember = await memberships.FindFreshAsync(tenantId, found.UserId, ct) is not null;
+                return Results.Ok(new
+                {
+                    found = true, userId = (Guid?)found.UserId, displayName = found.DisplayName,
+                    emailConfirmed = found.EmailConfirmed, isAlreadyMember = isMember
+                });
+            })
+            .RequireAccessPermission(TenantPermissionNames.MembersManage)
+            .RequireRateLimiting(TenantWritePolicy);
 
         members.MapPost("/", async (
                 Guid tenantId, AddTenantMemberRequest r, ITenantMembershipService s,

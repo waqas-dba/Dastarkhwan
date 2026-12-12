@@ -27,7 +27,10 @@ public sealed class AccessDbContext : DbContext
         
         modelBuilder.Entity<AccessRole>(b =>
         {
-            b.ToTable("ACCESS_Roles");
+            // D-153: scope vocabulary is closed (tenant/platform/branch).
+            b.ToTable("ACCESS_Roles", t => t.HasCheckConstraint(
+                "CK_ACCESS_Roles_ScopeType",
+                "\"ScopeType\" IN ('tenant', 'platform', 'branch')"));
             b.HasKey(x => x.Id);
             b.Property(x => x.Id).ValueGeneratedNever();
             b.Property(x => x.ScopeType).IsRequired().HasMaxLength(AccessScope.MaxTypeLength);
@@ -56,7 +59,9 @@ public sealed class AccessDbContext : DbContext
 
         modelBuilder.Entity<AccessAssignment>(b =>
         {
-            b.ToTable("ACCESS_Assignments");
+            b.ToTable("ACCESS_Assignments", t => t.HasCheckConstraint(
+                "CK_ACCESS_Assignments_ScopeType",
+                "\"ScopeType\" IN ('tenant', 'platform', 'branch')"));
             b.HasKey(x => new { x.RoleId, x.UserId });
             b.Property(x => x.ScopeType).IsRequired().HasMaxLength(AccessScope.MaxTypeLength);
             b.Property(x => x.MembershipGeneration).IsRequired();

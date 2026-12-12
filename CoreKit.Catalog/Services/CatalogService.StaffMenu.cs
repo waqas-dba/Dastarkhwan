@@ -32,6 +32,18 @@ public sealed partial class CatalogService
         if (branchId is { } namedBranch
             && await ResolveOwnBranchAsync(scope!, namedBranch, ct) is null)
             return Fail<CatalogStaffMenuDto>("catalog.not_found", "Branch was not found.", 404);
+        // D-153: a named branch's composed menu needs a staff permission there.
+        if (branchId is { } staffBranch && _branchGuard is not null && !IsSystemCall)
+        {
+            var allowed = false;
+            foreach (var permission in StaffMenuPermissions)
+            {
+                if (await _branchGuard.HasPermissionForBranchAsync(staffBranch, permission, fresh: false, ct))
+                { allowed = true; break; }
+            }
+            if (!allowed)
+                return Fail<CatalogStaffMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
+        }
 
         // The validator's selection, verbatim: the store's menus with a
         // published snapshot, default first, then display order; a branch

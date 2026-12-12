@@ -39,6 +39,12 @@ public static class TenantErrors
     public static TenantError InvalidTransition(TenantStatus from, TenantStatus to)
         => new(TenantErrorKind.Conflict, "tenant.invalid_transition", $"A {from} tenant cannot become {to}.");
 
+    /// <summary>D-153 (A-02): member/owner eligibility requires an active,
+    /// email-confirmed account.</summary>
+    public static readonly TenantError UserNotEligible = new(
+        TenantErrorKind.Validation, "tenant.user_not_eligible",
+        "The user does not exist, is not active, or has not confirmed their email.");
+
     public static TenantError Validation(string message)
         => new(TenantErrorKind.Validation, "validation.failed", message);
 

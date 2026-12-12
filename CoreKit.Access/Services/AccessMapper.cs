@@ -26,11 +26,15 @@ internal static class AccessMapper
     /// merely shares the name in the other scope type is ordinary.
     /// </summary>
     public static bool IsProtected(AccessRole role)
-        => role.ScopeType == AccessScope.TenantType
-            ? string.Equals(role.NormalizedName,
+        => role.ScopeType switch
+        {
+            AccessScope.TenantType => string.Equals(role.NormalizedName,
                 AccessValidation.NormalizeName(AccessPlatformInvariants.TenantOwnerRoleName),
-                StringComparison.Ordinal)
-            : string.Equals(role.NormalizedName,
+                StringComparison.Ordinal),
+            AccessScope.PlatformType => string.Equals(role.NormalizedName,
                 AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName),
-                StringComparison.Ordinal);
+                StringComparison.Ordinal),
+            // D-153: branch roles (incl. "Branch Manager") are ordinary roles.
+            _ => false
+        };
 }

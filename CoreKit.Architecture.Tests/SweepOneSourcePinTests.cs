@@ -75,4 +75,39 @@ public sealed class SweepOneSourcePinTests
         Assert.Contains("\"platform-write:{actor}\"", source, StringComparison.Ordinal);
         Assert.Contains("PermitLimit = 20", source, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Media_endpoints_gate_tenant_scope_only_R01()
+    {
+        var source = ReadProduction("Dastarkhwan.Web", "Media", "MediaEndpoints.cs");
+        // Upload/private-read/delete all use the tenant-only guard; the
+        // ambient checker survives only for the platform-reviewer leg.
+        Assert.Equal(1, Count(source, "HasTenantPermissionAsync(required, fresh: true"));
+        Assert.Equal(4, Count(source, "tenantPermissions.HasTenantPermissionAsync("));
+        Assert.Equal(3, Count(source, "permissions.HasTenantPermissionAsync("));
+        Assert.DoesNotContain("HasPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("HasFreshPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
+        Assert.Contains("HasPlatformPermissionAsync(\"platform.subscriptions.manage\"", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Branch_assignable_members_picker_no_contacts_R02()
+    {
+        var source = ReadProduction("Dastarkhwan.Integration", "Endpoints", "BranchAccessEndpointExtensions.cs");
+        Assert.Contains("/branches/{branchId:guid}/assignable-members", source, StringComparison.Ordinal);
+        Assert.Contains("record AssignableMemberDto(Guid UserId, string? DisplayName, bool IsTenantOwner)", source, StringComparison.Ordinal);
+        // Same fresh gate as the assignment write it feeds.
+        Assert.Contains("branchId, \"access.assignments.manage\", fresh: true, ct))\n                return Denied();\n            var rows = await members.ListMembersAsync(tenantId, ct);", source, StringComparison.Ordinal);
+        // Staff contacts stay behind tenant tenants.members.read.
+        Assert.Contains("var showContacts = await guard.HasTenantPermissionAsync(", source, StringComparison.Ordinal);
+        Assert.Contains("showContacts ? contact?.Email : null", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Member_lookup_stays_tenant_only_R02()
+    {
+        var source = ReadProduction("Dastarkhwan.Integration", "Endpoints", "TenantEndpointExtensions.cs");
+        Assert.Contains("members.MapPost(\"/lookup\"", source, StringComparison.Ordinal);
+        Assert.Contains("TenantPermissionNames.MembersManage, fresh: true", source, StringComparison.Ordinal);
+    }
 }

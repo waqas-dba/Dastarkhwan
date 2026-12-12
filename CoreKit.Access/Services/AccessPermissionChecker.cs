@@ -17,17 +17,9 @@ internal sealed class AccessPermissionChecker : IPermissionChecker
     public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
         => _access.HasPermissionAsync(permission, ct);
 
-    public async Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
-    {
-        // Fail closed: no scope, no user, or not authenticated.
-        if (_scopeContext.Current is not { } scope || !scope.IsValid)
-            return false;
-        if (_actor.UserId is not { } userId || userId == Guid.Empty || !_actor.IsAuthenticated)
-            return false;
-
-        var freshAccess = await _access.GetFreshAccessAsync(userId, scope, ct);
-        return freshAccess.Has(permission);
-    }
+    public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+        // D-153: fresh ambient check incl. the selected-branch union.
+        => _access.HasFreshPermissionAsync(permission, ct);
 
     public async Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
     {

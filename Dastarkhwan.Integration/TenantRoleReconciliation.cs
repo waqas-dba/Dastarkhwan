@@ -1,4 +1,5 @@
 using CoreKit.Access.Contracts;
+using CoreKit.Store.Contracts;
 using CoreKit.Tenant.Abstractions;
 using Dastarkhwan.Integration.Membership;
 using Microsoft.Extensions.DependencyInjection;
@@ -67,6 +68,27 @@ public static class TenantRoleReconciliation
 
             logger.LogInformation(
                 "Tenant role reconciliation finished: {Checked} tenant(s) checked, {Failed} failed.", checkedCount, failedCount);
+        }
+
+        // D-153: backfill branch role templates for existing branches
+        // (idempotent, provision-once permissions).
+        var branchResolver = scope.ServiceProvider.GetService<IBranchResolver>();
+        if (branchResolver is not null)
+        {
+            foreach (var tenantId in tenantIds)
+            {
+                try
+                {
+                    var branches = await branchResolver.ListBranchesAsync(tenantId, ct);
+                    if (branches.Count > 0)
+                        await maintenance.ProvisionMissingScopesAsync(
+                            branches.Select(b => AccessScope.ForBranch(b.BranchId)).ToList(), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogError(ex, "Provisioning branch roles failed for tenant {TenantId}.", tenantId);
+                }
+            }
         }
 
         var ownersChecked = 0;

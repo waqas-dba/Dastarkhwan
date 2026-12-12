@@ -62,6 +62,8 @@ public sealed partial class OrderService
         pageSize = Math.Clamp(pageSize, 1, 100);
         var query = _db.OrderNotifications.AsNoTracking().AsQueryable();
         if (branchId is { } bid) query = query.Where(x => x.BranchId == bid);
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            query = query.Where(x => authorized.Contains(x.BranchId));
         var total = await query.CountAsync(ct);
         var rows = await query.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
@@ -84,11 +86,15 @@ public sealed partial class OrderService
         // for them — GuardAsync has already refused actorless non-system
         // callers above.
         var actorId = ActorId;
+        // D-153: branch-only holders count only their authorized branches,
+        // matching the list restriction above.
+        var query = _db.OrderNotifications.AsNoTracking().AsQueryable();
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            query = query.Where(x => authorized.Contains(x.BranchId));
         var count = actorId is { } userId
-            ? await _db.OrderNotifications.AsNoTracking()
-                .CountAsync(x => !_db.OrderNotificationReads
-                    .Any(r => r.NotificationId == x.Id && r.UserId == userId), ct)
-            : await _db.OrderNotifications.AsNoTracking().CountAsync(ct);
+            ? await query.CountAsync(x => !_db.OrderNotificationReads
+                .Any(r => r.NotificationId == x.Id && r.UserId == userId), ct)
+            : await query.CountAsync(ct);
         return OrdersResult<int>.Success(count);
     }
 
@@ -101,6 +107,8 @@ public sealed partial class OrderService
             .FirstOrDefaultAsync(x => x.Id == notificationId, ct);
         if (row is null)
             return Fail<OrderNotificationDto>(NotFoundCode, "The notification was not found.", 404);
+        if (await GuardBranchAsync<OrderNotificationDto>(row.BranchId, OrdersPermissionNames.View, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
         // Per-user mark (D-124, B-06): insert the CALLER's read row. The
         // composite key makes it idempotent — re-marking finds the row and
         // changes nothing, so the first read time stands (the Subscription

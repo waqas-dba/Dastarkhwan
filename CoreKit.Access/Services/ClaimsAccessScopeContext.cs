@@ -5,11 +5,26 @@ using System.Security.Claims;
 
 namespace CoreKit.Access.Services;
 
-public sealed class ClaimsAccessScopeContext : IAccessScopeContext
+public sealed class ClaimsAccessScopeContext : IAccessScopeContext, IBranchContext
 {
     private readonly IHttpContextAccessor _accessor;
 
     public ClaimsAccessScopeContext(IHttpContextAccessor accessor) => _accessor = accessor;
+
+    /// <summary>D-153: the client-selected branch (X-Branch-Id). Selection
+    /// only — AccessService/BranchAccessGuard validate it against the
+    /// resolved tenant and the caller's branch assignments before granting.</summary>
+    public Guid? BranchId
+    {
+        get
+        {
+            var raw = _accessor.HttpContext?.Request.Headers["X-Branch-Id"].ToString();
+            return Guid.TryParse(raw, out var id) && id != Guid.Empty ? id : null;
+        }
+    }
+
+    public bool HeaderPresent
+        => _accessor.HttpContext?.Request.Headers.ContainsKey("X-Branch-Id") == true;
 
     public AccessScope? Current
     {

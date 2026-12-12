@@ -97,6 +97,7 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<IReadOnlyList<StoreDomainDto>>(StorePermissionNames.View, fresh: false, ct);
         if (preambleFailure is not null) return preambleFailure;
+        if (await GuardTenantOnlyAsync<IReadOnlyList<StoreDomainDto>>(StorePermissionNames.View, ct) is { } tenantOnly) return tenantOnly;
         var (store, storeFailure) = await StoreStoreAsync<IReadOnlyList<StoreDomainDto>>(tenantId, ct);
         if (storeFailure is not null) return storeFailure;
         await PruneExpiredPendingDomainsAsync(store!.Id, ct);

@@ -50,6 +50,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<IReadOnlyList<BranchSectionDto>>();
+        if (await GuardTablesBranchAsync<IReadOnlyList<BranchSectionDto>>(branch.Id, write: false, ct) is { } branchGuard) return branchGuard;
 
         var rows = await _db.BranchSections.Where(x => x.BranchId == branch.Id)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
@@ -67,6 +68,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchSectionDto>();
+        if (await GuardTablesBranchAsync<BranchSectionDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchSectionDto>("store.invalid_transition", "A Closed branch's sections can no longer be changed.", 409);
         // Shape validation (FluentValidation Stage 4) at the position the former
@@ -104,6 +106,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchSectionDto>();
+        if (await GuardTablesBranchAsync<BranchSectionDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchSectionDto>("store.invalid_transition", "A Closed branch's sections can no longer be changed.", 409);
         var row = await SectionRowAsync(branch, sectionId, ct);
@@ -148,6 +151,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchSectionDto>();
+        if (await GuardTablesBranchAsync<BranchSectionDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchSectionDto>("store.invalid_transition", "A Closed branch's sections can no longer be changed.", 409);
         var row = await SectionRowAsync(branch, sectionId, ct);
@@ -173,6 +177,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<IReadOnlyList<BranchTableDto>>();
+        if (await GuardTablesBranchAsync<IReadOnlyList<BranchTableDto>>(branch.Id, write: false, ct) is { } branchGuard) return branchGuard;
 
         var rows = await _db.BranchTables.Where(x => x.BranchId == branch.Id)
             .Include(x => x.Section)
@@ -213,6 +218,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchTableDto>();
+        if (await GuardTablesBranchAsync<BranchTableDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchTableDto>("store.invalid_transition", "A Closed branch's tables can no longer be changed.", 409);
         // Shape validation (FluentValidation Stage 4) at the position the former
@@ -256,6 +262,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchTableDto>();
+        if (await GuardTablesBranchAsync<BranchTableDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchTableDto>("store.invalid_transition", "A Closed branch's tables can no longer be changed.", 409);
         var row = await TableRowAsync(branch, tableId, ct);
@@ -307,6 +314,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchTableDto>();
+        if (await GuardTablesBranchAsync<BranchTableDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchTableDto>("store.invalid_transition", "A Closed branch's tables can no longer be changed.", 409);
         var row = await TableRowAsync(branch, tableId, ct);
@@ -384,6 +392,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchTableDto>();
+        if (await GuardTablesBranchAsync<BranchTableDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchTableDto>("store.invalid_transition", "A Closed branch's tables can no longer be changed.", 409);
         var row = await TableRowAsync(branch, tableId, ct);
@@ -422,6 +431,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchTableQrDto?>();
+        if (await GuardTablesBranchAsync<BranchTableQrDto?>(branch.Id, write: false, ct) is { } branchGuard) return branchGuard;
         var table = await TableRowAsync(branch, tableId, ct);
         if (table is null) return TableNotFound<BranchTableQrDto?>();
         // Metadata only — the token and its hash are never readable back (the
@@ -450,6 +460,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<IssueBranchTableQrResult>();
+        if (await GuardTablesBranchAsync<IssueBranchTableQrResult>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<IssueBranchTableQrResult>("store.invalid_transition", "A Closed branch's table QR codes can no longer be changed.", 409);
         var table = await TableRowAsync(branch, tableId, ct);
@@ -538,6 +549,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<BranchTableQrDto>();
+        if (await GuardTablesBranchAsync<BranchTableQrDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
         if (branch.Status == StoreBranchStatus.Closed)
             return Fail<BranchTableQrDto>("store.invalid_transition", "A Closed branch's table QR codes can no longer be changed.", 409);
         var table = await TableRowAsync(branch, tableId, ct);

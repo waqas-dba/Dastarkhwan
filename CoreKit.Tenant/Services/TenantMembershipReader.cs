@@ -91,6 +91,18 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
             .ToList();
     }
 
+    public async Task<IReadOnlyList<(Guid UserId, bool IsOwner)>> ListMembersAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        if (tenantId == Guid.Empty)
+            return Array.Empty<(Guid, bool)>();
+        var tenant = await _tenants.FindByIdAsync(tenantId, ct);
+        if (tenant is not { Status: TenantStatus.Active })
+            return Array.Empty<(Guid, bool)>();
+        var members = await _members.ListAsync(tenantId, ct);
+        return members.Select(m => (m.UserId, m.IsOwner)).ToList();
+    }
+
     private static string MakeKey(Guid tenantId, Guid userId)
         => $"{KeyPrefix}{tenantId:N}:{userId:N}";
 }

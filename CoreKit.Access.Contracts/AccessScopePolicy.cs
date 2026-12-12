@@ -1,7 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-
 namespace CoreKit.Access.Contracts;
 
 public enum AccessPermissionScope
@@ -12,20 +8,34 @@ public enum AccessPermissionScope
 }
 
 /// <summary>
-/// Permissions that only make sense at platform scope. A tenant role (or a tenant owner's
-/// implicit "everything") must never carry them.
+/// The branch-scope permission policy (D-153): the closed set of permissions
+/// a branch role may carry. Everything else — store.manage, subscription.*,
+/// tenants.members.manage, access.roles.manage, access.audit.read, billing,
+/// platform/identity — is tenant- or platform-scope only and is stripped /
+/// rejected in branch scope (fail closed). This replaces the former dead
+/// IsPlatformOnly parallel definition; the catalogue Scope field remains the
+/// tenant/platform mechanism and this set is the branch leg of it.
 /// </summary>
 public static class AccessScopePolicy
 {
-    private static readonly HashSet<string> Exact = new(StringComparer.Ordinal)
+    public static IReadOnlySet<string> BranchAllowablePermissions { get; } = new HashSet<string>(StringComparer.Ordinal)
     {
-        "tenants.platform", "tenants.create", "tenants.manage_status", "tenants.delete",
-        "platform.members.manage"
+        "store.view", "catalog.view", "catalog.manage",
+        "orders.view", "orders.create", "orders.update", "orders.discount",
+        "payments.confirm", "tables.view", "tables.manage",
+        "kitchen.view", "kitchen.update", "discounts.approve",
+        "access.roles.read", "access.assignments.read", "access.assignments.manage",
+        "tenants.members.read"
     };
 
-    private static readonly string[] Prefixes = { "platform.", "identity.users." };
+    /// <summary>On a Suspended branch only these branch permissions still
+    /// resolve, so a branch manager can clean up staffing; operational
+    /// permissions deny until reactivation. Closed denies all branch grants.</summary>
+    public static IReadOnlySet<string> SuspendedBranchPermissions { get; } = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "access.roles.read", "access.assignments.read", "access.assignments.manage"
+    };
 
-    public static bool IsPlatformOnly(string permission)
-        => permission is not null
-           && (Exact.Contains(permission) || Prefixes.Any(p => permission.StartsWith(p, StringComparison.Ordinal)));
+    public static bool IsBranchAllowable(string? permission)
+        => permission is not null && BranchAllowablePermissions.Contains(permission);
 }

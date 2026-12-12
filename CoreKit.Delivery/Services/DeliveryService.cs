@@ -41,6 +41,7 @@ public sealed partial class DeliveryService : IDeliveryService
     private readonly IValidator<DeliveryCheckRequest> _checkValidator;
     private readonly IValidator<DeliveryTransitionRequest> _transitionValidator;
     private readonly IValidator<AssignDeliveryRiderRequest> _assignValidator;
+    private readonly IBranchAccessGuard? _branchGuard;
 
     public DeliveryService(DeliveryDbContext db, ICurrentTenant tenant, IHttpContextAccessor http,
         TimeProvider time,
@@ -56,7 +57,8 @@ public sealed partial class DeliveryService : IDeliveryService
         IValidator<DeliveryCheckRequest>? checkValidator = null,
         IValidator<DeliveryTransitionRequest>? transitionValidator = null,
         IValidator<AssignDeliveryRiderRequest>? assignValidator = null,
-        IDeliveryCodPort? cod = null)
+        IDeliveryCodPort? cod = null,
+        IBranchAccessGuard? branchGuard = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _permissions = permissions; _tenantStatus = tenantStatus;
@@ -67,6 +69,7 @@ public sealed partial class DeliveryService : IDeliveryService
         _checkValidator = checkValidator ?? new DeliveryCheckRequestValidator();
         _transitionValidator = transitionValidator ?? new DeliveryTransitionRequestValidator();
         _assignValidator = assignValidator ?? new AssignDeliveryRiderRequestValidator();
+        _branchGuard = branchGuard;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -91,6 +94,11 @@ public sealed partial class DeliveryService : IDeliveryService
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
+        if (!allowed && _branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+        {
+            var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+            allowed = branches is null || branches.Count > 0;
+        }
         return allowed ? null
             : Fail<T>("delivery.forbidden", "The current user does not have permission to perform this delivery operation.", 403);
     }
@@ -102,9 +110,23 @@ public sealed partial class DeliveryService : IDeliveryService
         if (ActorId is null || _permissions is null)
             return Fail<T>("delivery.forbidden", "The current user does not have permission to perform this delivery operation.", 403);
         foreach (var permission in permissions)
+        {
             if (await _permissions.HasPermissionAsync(permission, ct)) return null;
+            if (_branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+            {
+                var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+                if (branches is null || branches.Count > 0) return null;
+            }
+        }
         return Fail<T>("delivery.forbidden", "The current user does not have permission to perform this delivery operation.", 403);
     }
+
+    private async Task<DeliveryResult<T>?> GuardBranchAsync<T>(
+        Guid branchId, string permission, bool fresh, CancellationToken ct)
+        => _branchGuard is null
+           || await _branchGuard.HasPermissionForBranchAsync(branchId, permission, fresh, ct)
+            ? null
+            : Fail<T>("delivery.forbidden", "The current user does not have permission to perform this delivery operation.", 403);
 
     private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
     {
@@ -313,6 +335,10 @@ public sealed partial class DeliveryService : IDeliveryService
         if (failure is not null) return failure;
         var branch = _branches is null ? null : await _branches.GetBranchAsync(tenantId, branchId, ct);
         if (branch is null) return Fail<BranchDeliverySettingsDto>("delivery.not_found", "Branch was not found.", 404);
+        if (_branchGuard is not null
+            && !await _branchGuard.HasTenantPermissionAsync(DeliveryPermissionNames.SettingsManage, fresh: false, ct)
+            && await GuardBranchAsync<BranchDeliverySettingsDto>(branchId, DeliveryPermissionNames.BoardView, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
         var row = await SettingsRowAsync(tenantId, branchId, tracking: false, ct);
         return DeliveryResult<BranchDeliverySettingsDto>.Success(ToSettingsDto(branchId, row, branch));
     }
@@ -504,6 +530,8 @@ public sealed partial class DeliveryService : IDeliveryService
             return Fail<DeliveryQuoteDto>("delivery.validation", "A delivery check is required.");
         if (await FirstValidationErrorAsync(_checkValidator, request, ct) is { } validation)
             return Fail<DeliveryQuoteDto>("delivery.validation", validation);
+        if (await GuardBranchAsync<DeliveryQuoteDto>(branchId, DeliveryPermissionNames.BoardView, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
         var quote = await QuoteAsync(tenantId, branchId, request.Latitude, request.Longitude, ct);
         if (quote.ReasonCode == "branch_not_found")
             return Fail<DeliveryQuoteDto>("delivery.not_found", "Branch was not found.", 404);
@@ -575,6 +603,8 @@ public sealed partial class DeliveryService : IDeliveryService
             return Fail<DeliveryJobDto>("delivery.validation", assignValidation);
         var order = _orders is null ? null : await _orders.GetOrderAsync(tenantId, orderId, ct);
         if (order is null) return Fail<DeliveryJobDto>("delivery.not_found", "The order was not found.", 404);
+        if (await GuardBranchAsync<DeliveryJobDto>(order.BranchId, DeliveryPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (order.OrderType != "Delivery")
             return Fail<DeliveryJobDto>("delivery.validation",
                 "Only a delivery order can be assigned a rider.", 400);
@@ -646,6 +676,8 @@ public sealed partial class DeliveryService : IDeliveryService
             return Fail<DeliveryJobDto>("delivery.validation", "A delivery transition is required.");
         var order = _orders is null ? null : await _orders.GetOrderAsync(tenantId, orderId, ct);
         if (order is null) return Fail<DeliveryJobDto>("delivery.not_found", "The order was not found.", 404);
+        if (await GuardBranchAsync<DeliveryJobDto>(order.BranchId, DeliveryPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (order.OrderType != "Delivery")
             return Fail<DeliveryJobDto>("delivery.validation",
                 "Only a delivery order has a delivery lifecycle.", 400);
@@ -710,6 +742,8 @@ public sealed partial class DeliveryService : IDeliveryService
         var order = _orders is null ? null : await _orders.GetOrderAsync(tenantId, orderId, ct);
         if (order is null || order.OrderType != "Delivery")
             return Fail<DeliveryOrderDetailDto>("delivery.not_found", "The order was not found.", 404);
+        if (await GuardBranchAsync<DeliveryOrderDetailDto>(order.BranchId, DeliveryPermissionNames.BoardView, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
         var job = await JobRowAsync(tenantId, orderId, tracking: false, ct);
         var history = await GetHistoryAsync(tenantId, orderId, ct);
         var assignments = await _db.AssignmentHistory.IgnoreQueryFilters().AsNoTracking()
@@ -755,6 +789,16 @@ public sealed partial class DeliveryService : IDeliveryService
             ? new DeliveryBoardFactsDto(Array.Empty<DeliveryOrderFactsDto>(), 0, false)
             : await _orders.ListDeliveryOrdersAsync(tenantId, branchId, ct);
         var orders = boardFacts.Items;
+        // D-153: branch-only holders board only their branches.
+        var boardTotal = boardFacts.TotalActive;
+        var boardTruncated = boardFacts.Truncated;
+        if (_branchGuard is not null
+            && await _branchGuard.AuthorizedBranchIdsAsync(DeliveryPermissionNames.BoardView, ct) is { } authorized)
+        {
+            orders = orders.Where(o => authorized.Contains(o.BranchId)).ToList();
+            boardTotal = orders.Count;
+            boardTruncated = false;
+        }
         var jobs = await GetJobsAsync(tenantId, orders.Select(o => o.OrderId).ToArray(), ct);
         // D-07 heal-on-read: placement-time job creation is post-commit and
         // can fail; the board is where a missing job would strand dispatch,
@@ -797,7 +841,7 @@ public sealed partial class DeliveryService : IDeliveryService
                 job.ConcurrencyStamp, job.IsSynthetic));
         }
         return DeliveryResult<DeliveryBoardDto>.Success(
-            new DeliveryBoardDto(items, boardFacts.TotalActive, boardFacts.Truncated));
+            new DeliveryBoardDto(items, boardTotal, boardTruncated));
     }
 
     public async Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)

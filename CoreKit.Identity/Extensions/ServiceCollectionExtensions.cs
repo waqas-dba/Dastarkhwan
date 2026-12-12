@@ -256,6 +256,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IAccountDeletionService, AccountDeletionService>();
         services.TryAddScoped<IUserStatusReader, UserStatusReader>();
         services.TryAddScoped<IUserContactReader, UserContactReader>();
+        services.TryAddScoped<IUserLookupReader, UserLookupReader>();
 
         // Standalone fail-closed / neutral defaults (Integration overrides these when composed).
         services.TryAddScoped<IPlatformAdministratorProvider, EmptyPlatformAdministratorProvider>();

@@ -50,12 +50,18 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         var call = await _guard.RequireAsync(AccessPermissionNames.AssignmentsRead, ct);
         if (call.IsFailure)
             return call.Error!;
-        if (userId == Guid.Empty)
+        return await GetRolesInScopeAsync(call.Value.Scope, userId, ct);
+    }
+
+    public async Task<AccessResult<IReadOnlyList<AccessRoleDto>>> GetRolesInScopeAsync(
+        AccessScope scope, Guid userId, CancellationToken ct = default)
+    {
+        if (!scope.IsValid || userId == Guid.Empty)
             return AccessErrors.Validation("A user id is required.");
-        var member = await _membership.FindAsync(call.Value.Scope, userId, ct);
+        var member = await _membership.FindAsync(scope, userId, ct);
         if (member is null)
             return AccessErrors.Validation("The user is not a member of this scope.");
-        return AccessResult.Success(await LoadRolesAsync(call.Value.Scope, userId, member.MembershipGeneration, ct));
+        return AccessResult.Success(await LoadRolesAsync(scope, userId, member.MembershipGeneration, ct));
     }
 
     public async Task<AccessResult<IReadOnlyList<AccessRoleDto>>> SetRolesAsync(
@@ -65,6 +71,21 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         if (call.IsFailure)
             return call.Error!;
         var (scope, actorId, _) = call.Value;
+        return await SetRolesCoreAsync(scope, actorId, actorPermissions: null, userId, request, ct);
+    }
+
+    public Task<AccessResult<IReadOnlyList<AccessRoleDto>>> SetRolesInScopeAsync(
+        AccessScope scope, Guid actorId, IReadOnlySet<string> actorPermissions,
+        Guid userId, SetAccessUserRolesRequest request, CancellationToken ct = default)
+        => !scope.IsValid || actorId == Guid.Empty
+            ? Task.FromResult<AccessResult<IReadOnlyList<AccessRoleDto>>>(
+                AccessErrors.Validation("A scope and actor are required."))
+            : SetRolesCoreAsync(scope, actorId, actorPermissions, userId, request, ct);
+
+    private async Task<AccessResult<IReadOnlyList<AccessRoleDto>>> SetRolesCoreAsync(
+        AccessScope scope, Guid actorId, IReadOnlySet<string>? actorPermissions,
+        Guid userId, SetAccessUserRolesRequest request, CancellationToken ct)
+    {
         // Service-boundary validation point (FluentValidation Stage 4) after the
         // authorization gate above. The validator is deliberately rule-free (see
         // SetAccessUserRolesRequestValidator): a null list, empty ids and
@@ -107,7 +128,11 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
             var keepsAdministratorRole = wantedRoles.Any(r => r.NormalizedName == adminName);
             var keepsOwnerRole = wantedRoles.Any(r => r.NormalizedName == ownerName);
             var generation = liveMember.MembershipGeneration;
-            var freshAccess = await _access.GetFreshAccessAsync(actorId, scope, innerCt);
+            // D-153: ambient path subsets against fresh scope access; the
+            // explicit branch path subsets against the caller's supplied
+            // tenant-union-branch effective set (computed fresh by caller).
+            var subset = actorPermissions
+                ?? (await _access.GetFreshAccessAsync(actorId, scope, innerCt)).Permissions;
             if (scope.Type == AccessScope.PlatformType
                 && !keepsAdministratorRole
                 && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
@@ -144,7 +169,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
                 .Distinct()
                 .ToList();
             var changedRoles = await _roles.FindManyAsync(scope, changedRoleIds, innerCt);
-            if (!AccessGuard.Holds(freshAccess, changedRoles.SelectMany(r => r.Permissions.Select(p => p.Permission))))
+            if (!changedRoles.SelectMany(r => r.Permissions.Select(p => p.Permission)).All(subset.Contains))
             {
                 earlyError = AccessErrors.Escalation;
                 return;

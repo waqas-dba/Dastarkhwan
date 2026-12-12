@@ -122,6 +122,9 @@ public static class IntegrationServiceCollectionExtensions
         });
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, TenantScopeMembershipProvider>());
+        // D-153 branch scope: provider + validator over Store/Tenant public readers.
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, BranchScopeMembershipProvider>());
+        services.TryAddScoped<IBranchScopeValidator, BranchScopeValidator>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorityPolicyContributor, PlatformSensitiveAuthorityContributor>());
 
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToAccessMaintenance>());
@@ -145,7 +148,10 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddScoped<ITenantCurrentUser>(sp =>
             new TenantCurrentUserBridge(sp.GetRequiredService<IAccessCurrentUser>()));
         services.TryAddScoped<ITenantPermissionChecker>(sp =>
-            new TenantPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+            new TenantPermissionCheckerBridge(
+                sp.GetRequiredService<IPermissionChecker>(),
+                sp.GetService<IBranchAccessGuard>(),
+                sp.GetService<IAccessScopeContext>()));
         services.TryAddScoped<ISubscriptionPermissionChecker>(sp =>
             new SubscriptionPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<IStorePermissionChecker>(sp =>
@@ -223,13 +229,32 @@ public static class IntegrationServiceCollectionExtensions
     private sealed class TenantPermissionCheckerBridge : ITenantPermissionChecker
     {
         private readonly IPermissionChecker _inner;
-        public TenantPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+        private readonly IBranchAccessGuard? _branchGuard;
+        private readonly IAccessScopeContext? _scopeContext;
+        public TenantPermissionCheckerBridge(
+            IPermissionChecker inner, IBranchAccessGuard? branchGuard = null,
+            IAccessScopeContext? scopeContext = null)
+        {
+            _inner = inner;
+            _branchGuard = branchGuard;
+            _scopeContext = scopeContext;
+        }
 
+        // D-153: tenant surfaces are tenant-scope only — a branch grant
+        // (tenants.members.read is branch-allowable for the branch staff
+        // list) must never unlock the tenant member list. Platform-scope
+        // callers keep the platform check.
         public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
-            => _inner.HasPermissionAsync(permission, ct);
+            => _branchGuard is not null
+               && _scopeContext?.Current is { Type: AccessScope.TenantType }
+                ? _branchGuard.HasTenantPermissionAsync(permission, fresh: false, ct)
+                : _inner.HasPermissionAsync(permission, ct);
 
         public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
-            => _inner.HasFreshPermissionAsync(permission, ct);
+            => _branchGuard is not null
+               && _scopeContext?.Current is { Type: AccessScope.TenantType }
+                ? _branchGuard.HasTenantPermissionAsync(permission, fresh: true, ct)
+                : _inner.HasFreshPermissionAsync(permission, ct);
 
         public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
             => _inner.HasPlatformPermissionAsync(permission, ct);

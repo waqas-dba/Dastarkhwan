@@ -63,7 +63,7 @@ public static class MediaEndpoints
     public static WebApplication MapMedia(this WebApplication app)
     {
         app.MapPost("/media/upload", async (HttpContext http, IFileStorage storage,
-            ICurrentTenant tenant, IPermissionChecker permissions,
+            ICurrentTenant tenant, IBranchAccessGuard permissions,
             IOptions<MediaOptions> options, CancellationToken ct) =>
         {
             var maxBytes = options.Value.MaxBytes;
@@ -87,8 +87,11 @@ public static class MediaEndpoints
             // limits) — the gate prevents storage, not buffering. An
             // unknown purpose falls through to the validator's
             // media.invalid_purpose refusal below.
+            // D-153 R-01: media is a tenant-wide surface — tenant-scope
+            // permission only; a branch catalog.manage grant (ambient union
+            // via X-Branch-Id) must never unlock upload/read/delete.
             if (MediaFileValidator.RequiredPermissionForPurpose(purpose) is { } required
-                && !await permissions.HasFreshPermissionAsync(required, ct))
+                && !await permissions.HasTenantPermissionAsync(required, fresh: true, ct))
                 return Problem("media.forbidden",
                     "You do not have permission to upload this kind of file.",
                     StatusCodes.Status403Forbidden);
@@ -129,7 +132,8 @@ public static class MediaEndpoints
 
         app.MapGet("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
             HttpContext http, IFileStorage storage, ICurrentTenant tenant,
-            IPermissionChecker permissions, CancellationToken ct) =>
+            IPermissionChecker permissions, IBranchAccessGuard tenantPermissions,
+            CancellationToken ct) =>
         {
             // Strict shape: a 32-hex tenant scope and a GUID file name with a
             // known raster/PDF extension. Anything else is a plain 404 — the
@@ -152,10 +156,10 @@ public static class MediaEndpoints
                 var ownTenant = tenant.IsResolved
                     && string.Equals(tenantScope, tenant.Id?.ToString("N"), StringComparison.Ordinal);
                 var allowed = ownTenant
-                    ? await permissions.HasPermissionAsync("subscription.view", ct)
-                        || await permissions.HasPermissionAsync("subscription.payments.submit", ct)
-                        || await permissions.HasPermissionAsync("store.manage", ct)
-                        || await permissions.HasPermissionAsync("catalog.manage", ct)
+                    ? await tenantPermissions.HasTenantPermissionAsync("subscription.view", fresh: false, ct)
+                        || await tenantPermissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: false, ct)
+                        || await tenantPermissions.HasTenantPermissionAsync("store.manage", fresh: false, ct)
+                        || await tenantPermissions.HasTenantPermissionAsync("catalog.manage", fresh: false, ct)
                     : await permissions.HasPlatformPermissionAsync("platform.subscriptions.manage", ct);
                 if (!allowed) return Results.NotFound();
                 var proof = await storage.ReadAsync(key, ct);
@@ -174,16 +178,16 @@ public static class MediaEndpoints
         }).AllowAnonymous();
 
         app.MapDelete("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
-            IFileStorage storage, ICurrentTenant tenant, IPermissionChecker permissions, CancellationToken ct) =>
+            IFileStorage storage, ICurrentTenant tenant, IBranchAccessGuard permissions, CancellationToken ct) =>
         {
             // Own-tenant scope only, strict file shape — every other answer
             // is the identical 404 (foreign scope ≡ missing file).
             if (!IsHexScope(tenantScope) || !IsGuidFileName(fileName)
                 || !string.Equals(tenantScope, tenant.RequiredId.ToString("N"), StringComparison.Ordinal))
                 return Results.NotFound();
-            var allowed = await permissions.HasFreshPermissionAsync("store.manage", ct)
-                || await permissions.HasFreshPermissionAsync("catalog.manage", ct)
-                || await permissions.HasFreshPermissionAsync("subscription.payments.submit", ct);
+            var allowed = await permissions.HasTenantPermissionAsync("store.manage", fresh: true, ct)
+                || await permissions.HasTenantPermissionAsync("catalog.manage", fresh: true, ct)
+                || await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: true, ct);
             if (!allowed) return Results.Forbid();
             await storage.DeleteAsync($"{tenantScope}/{fileName}", ct);
             return Results.NoContent();

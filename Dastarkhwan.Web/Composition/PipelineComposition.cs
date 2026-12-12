@@ -261,6 +261,7 @@ public static class PipelineComposition
         app.MapOnboarding();
         app.MapOnboardingBusiness();
         app.MapAccess();
+        app.MapBranchAccess();
         // Media (D-1xx, completion A1): host-owned upload + file serving.
         app.MapMedia();
 

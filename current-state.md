@@ -166,6 +166,8 @@ Only one agent may modify the shared working tree at a time. Routine implementat
 
 | 2026-12-12 | Delivery module extraction (D-148, baseline `f949fcc`, working tree): `CoreKit.Delivery(.Contracts/.Tests)` owns branch delivery settings, quotes, rider assignment, delivery fulfilment + history and board reads; Store/Orders delivery columns, operations and routes removed; migrations backfill then drop (Delivery migrates before Store/Orders); public DTO and placement error shapes unchanged | Decision record D-148; scoped reflection-runner totals in the handover report (sandbox testhost cannot connect); CI is the executed verdict |
 
+| 2026-12-12 | Branch-scoped RBAC (D-153, baseline `d9b9140`): Platform+Tenant+Branch scopes (Store not a scope), closed branch-allowable permission set, per-branch Branch Manager/Cashier/Waiter/Kitchen templates, assignment=membership via Integration branch provider, `X-Branch-Id` selection + `IBranchAccessGuard` resource checks across Orders/Catalog/Store/Delivery/Payments, tenant-wide surfaces stay tenant-only, `/access/me` branches + my-branches/branch roles/staff API, member lookup + confirmed-email eligibility (`tenant.user_not_eligible`), A-09 switch/default rejects non-Active tenants, check-constraint migration `20261212082907_BranchScopeAccess` (in-repo only). RLS branch policy leg deferred as a production-activation gate (see D-153 §5) | Decision record D-153; full-solution build 0 errors; new Access/Tenant tests compile-verified (sandbox test host cannot connect); CI is the executed verdict |
+
 ## Update rules
 
 - Before updating this file, verify actual HEAD and local working-tree state and inspect relevant code.

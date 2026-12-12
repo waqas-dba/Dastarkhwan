@@ -48,11 +48,15 @@ public sealed partial class OrderService
 
     /// <summary>The range-scoped order set every order-based report leg
     /// starts from (the tenant query filter applies on top).</summary>
-    private IQueryable<Order> ReportOrders(DateTime fromUtc, DateTime toUtc, Guid? branchId)
+    private async Task<IQueryable<Order>> ReportOrdersAsync(
+        DateTime fromUtc, DateTime toUtc, Guid? branchId, CancellationToken ct)
     {
         var q = _db.Orders.AsNoTracking()
             .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc);
         if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+        // D-153: branch-only holders report on their branches only.
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            q = q.Where(x => authorized.Contains(x.BranchId));
         return q;
     }
 
@@ -84,7 +88,7 @@ public sealed partial class OrderService
             return guard;
         if (GuardReportRange<IReadOnlyList<DailySalesDto>>(fromUtc, toUtc) is { } range)
             return range;
-        var q = ReportOrders(fromUtc, toUtc, branchId);
+        var q = await ReportOrdersAsync(fromUtc, toUtc, branchId, ct);
         var currency = await ReportCurrencyAsync(q, ct);
         // Bucketed by SHOP-LOCAL date (D-146C, superseding D-130's UTC
         // buckets): CreatedAtUtc shifted by the reporting timezone's UTC
@@ -126,7 +130,7 @@ public sealed partial class OrderService
             return guard;
         if (GuardReportRange<IReadOnlyList<BranchSalesDto>>(fromUtc, toUtc) is { } range)
             return range;
-        var q = ReportOrders(fromUtc, toUtc, branchId: null);
+        var q = await ReportOrdersAsync(fromUtc, toUtc, branchId: null, ct);
         var currency = await ReportCurrencyAsync(q, ct);
         var groups = await q.GroupBy(x => x.BranchId)
             .Select(g => new
@@ -173,7 +177,8 @@ public sealed partial class OrderService
             return guard;
         if (GuardReportRange<IReadOnlyList<PaymentMethodTotalDto>>(fromUtc, toUtc) is { } range)
             return range;
-        var currency = await ReportCurrencyAsync(ReportOrders(fromUtc, toUtc, branchId), ct);
+        var authorized = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
+        var currency = await ReportCurrencyAsync(await ReportOrdersAsync(fromUtc, toUtc, branchId, ct), ct);
         // Bucketed by the day the money MOVED (the payment row's own
         // CreatedAtUtc — D-130), unlike the order-date-based summary:
         // this is the day-end cash-reconciliation question. The branch
@@ -181,7 +186,8 @@ public sealed partial class OrderService
         var groups = await _db.OrderPayments.AsNoTracking()
             .Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc <= toUtc)
             .Where(p => _db.Orders.Any(o => o.Id == p.OrderId
-                && (branchId == null || o.BranchId == branchId)))
+                && (branchId == null || o.BranchId == branchId)
+                && (authorized == null || authorized.Contains(o.BranchId))))
             .GroupBy(p => p.Method)
             .Select(g => new
             {
@@ -212,6 +218,7 @@ public sealed partial class OrderService
         if (GuardReportRange<IReadOnlyList<TopProductDto>>(fromUtc, toUtc) is { } range)
             return range;
         var take = Math.Clamp(limit, 1, 50);
+        var authorized = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
         // The LIVE order set (the summary's: Cancelled/Rejected
         // excluded — a cancelled order's items were never sold), read
         // from the item SNAPSHOTS through the parent-order correlation.
@@ -223,6 +230,7 @@ public sealed partial class OrderService
             .Where(i => _db.Orders.Any(o => o.Id == i.OrderId
                 && o.CreatedAtUtc >= fromUtc && o.CreatedAtUtc <= toUtc
                 && (branchId == null || o.BranchId == branchId)
+                && (authorized == null || authorized.Contains(o.BranchId))
                 && o.OrderStatus != OrderStatus.Cancelled && o.OrderStatus != OrderStatus.Rejected))
             .GroupBy(i => new { i.MenuItemId, i.ProductName, i.VariantName })
             .OrderByDescending(g => g.Sum(i => i.Quantity))
@@ -247,7 +255,8 @@ public sealed partial class OrderService
         StaffActivityAccumulator For(Guid userId)
             => byUser.TryGetValue(userId, out var acc) ? acc : byUser[userId] = new StaffActivityAccumulator();
 
-        var orders = ReportOrders(fromUtc, toUtc, branchId);
+        var authorized = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
+        var orders = await ReportOrdersAsync(fromUtc, toUtc, branchId, ct);
 
         // Created: orders grouped by their creator (public/session
         // placements carry no staff creator and are excluded by the
@@ -271,7 +280,8 @@ public sealed partial class OrderService
                 && h.ToStatus == OrderStatus.Completed
                 && h.CreatedAtUtc >= fromUtc && h.CreatedAtUtc <= toUtc)
             .Where(h => _db.Orders.Any(o => o.Id == h.OrderId
-                && (branchId == null || o.BranchId == branchId)))
+                && (branchId == null || o.BranchId == branchId)
+                && (authorized == null || authorized.Contains(o.BranchId))))
             .GroupBy(h => h.ActorUserId!.Value)
             .Select(g => new { UserId = g.Key, Count = g.Count() })
             .ToListAsync(ct);
@@ -285,7 +295,8 @@ public sealed partial class OrderService
             .Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc <= toUtc
                 && p.RecordedByUserId != null)
             .Where(p => _db.Orders.Any(o => o.Id == p.OrderId
-                && (branchId == null || o.BranchId == branchId)))
+                && (branchId == null || o.BranchId == branchId)
+                && (authorized == null || authorized.Contains(o.BranchId))))
             .GroupBy(p => p.RecordedByUserId!.Value)
             .Select(g => new
             {
@@ -328,6 +339,7 @@ public sealed partial class OrderService
             .Where(x => x.OpenedAtUtc >= fromUtc && x.OpenedAtUtc <= toUtc
                 && x.WaiterUserId != null);
         if (branchId is { } sessionBranch) sessions = sessions.Where(x => x.BranchId == sessionBranch);
+        if (authorized is not null) sessions = sessions.Where(x => authorized.Contains(x.BranchId));
         var served = await sessions
             .GroupBy(x => x.WaiterUserId!.Value)
             .Select(g => new { UserId = g.Key, Count = g.Count() })

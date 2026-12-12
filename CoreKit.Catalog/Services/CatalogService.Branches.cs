@@ -34,6 +34,10 @@ public sealed partial class CatalogService
             .Where(x => x.MenuItemId == item.Id)
             .OrderBy(x => x.BranchId)
             .ToListAsync(ct);
+        // D-153: branch-only viewers see only their branches' overrides.
+        if (_branchGuard is not null && !IsSystemCall
+            && await _branchGuard.AuthorizedBranchIdsAsync(CatalogPermissionNames.View, ct) is { } authorized)
+            rows = rows.Where(x => authorized.Contains(x.BranchId)).ToList();
         return CatalogResult<IReadOnlyList<CatalogBranchItemOverrideDto>>.Success(
             rows.Select(ToOverrideDto).ToArray());
     }
@@ -43,7 +47,7 @@ public sealed partial class CatalogService
         CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogBranchItemOverrideDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct, branchIds: new[] { branchId });
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogBranchItemOverrideDto>(
@@ -130,7 +134,7 @@ public sealed partial class CatalogService
         Guid menuId, Guid itemId, Guid branchId, Guid? concurrencyStamp = null, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<bool>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct, branchIds: new[] { branchId });
         if (failure is not null) return failure;
         var (menuFailure, menu) = await LoadEditableMenuAsync<bool>(scope!, menuId, ct);
         if (menuFailure is not null) return menuFailure;
@@ -163,7 +167,8 @@ public sealed partial class CatalogService
         Guid menuId, SetCatalogMenuBranchesRequest request, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct,
+            branchIds: request?.BranchIds?.ToArray() ?? Array.Empty<Guid>());
         if (failure is not null) return failure;
         // Shape validation (FluentValidation Stage 4) at the position the former
         // null guard ran: SetCatalogMenuBranchesRequestValidator lifts it
@@ -186,6 +191,16 @@ public sealed partial class CatalogService
                 return Fail<CatalogMenuDto>("catalog.not_found", "Branch was not found.", 404);
 
         var existing = await _db.MenuBranches.Where(x => x.MenuId == menu!.Id).ToListAsync(ct);
+        // D-153: removing another branch's assignment needs manage there too.
+        if (_branchGuard is not null && !IsSystemCall)
+        {
+            foreach (var existingBranchId in existing.Select(x => x.BranchId).Distinct())
+            {
+                if (!await _branchGuard.HasPermissionForBranchAsync(
+                        existingBranchId, CatalogPermissionNames.Manage, fresh: true, ct))
+                    return Fail<CatalogMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
+            }
+        }
         // BE-15: the identical assignment set is a no-op — no revision bump,
         // no audit, no row churn.
         if (existing.Select(x => x.BranchId).ToHashSet().SetEquals(branchIds))

@@ -58,7 +58,10 @@ namespace CoreKit.Access.Migrations
                         .IsUnique()
                         .HasDatabaseName("UX_ACCESS_Assignments_Scope_User_Role");
 
-                    b.ToTable("ACCESS_Assignments", "access");
+                    b.ToTable("ACCESS_Assignments", "access", t =>
+                        {
+                            t.HasCheckConstraint("CK_ACCESS_Assignments_ScopeType", "\"ScopeType\" IN ('tenant', 'platform', 'branch')");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Access.Entities.AccessAuditEntry", b =>
@@ -198,7 +201,10 @@ namespace CoreKit.Access.Migrations
                         .IsUnique()
                         .HasDatabaseName("UX_ACCESS_Roles_Scope_Name");
 
-                    b.ToTable("ACCESS_Roles", "access");
+                    b.ToTable("ACCESS_Roles", "access", t =>
+                        {
+                            t.HasCheckConstraint("CK_ACCESS_Roles_ScopeType", "\"ScopeType\" IN ('tenant', 'platform', 'branch')");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Access.Entities.AccessRolePermission", b =>

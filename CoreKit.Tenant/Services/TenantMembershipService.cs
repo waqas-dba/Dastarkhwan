@@ -115,7 +115,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
             return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
         if (_ownerUserValidator is not null
             && !await _ownerUserValidator.ValidateOwnerUserAsync(request.UserId, ct))
-            return TenantErrors.Validation("The user does not exist or is not active.");
+            return TenantErrors.UserNotEligible;
         TenantMember? member = null;
         string? eventType = null;
         var result = await _unitOfWork.ExecuteWithAdvisoryLockAsync(
@@ -331,6 +331,14 @@ public sealed class TenantMembershipService : ITenantMembershipService
         var target = memberships.FirstOrDefault(m => m.TenantId == tenantId);
         if (target is null)
             return TenantErrors.NotFound("Membership");
+        // D-153 (A-09): never switch/default to a non-Active tenant — the
+        // minted token cannot carry it, so the client would be told it
+        // switched shops while its token scopes another shop.
+        var tenant = await _tenants.FindByIdAsync(tenantId, ct);
+        if (tenant is null)
+            return TenantErrors.NotFound("Membership");
+        if (tenant.Status != TenantStatus.Active)
+            return TenantErrors.ForStatus(tenant.Status);
         foreach (var membership in memberships)
             membership.IsDefault = membership.TenantId == tenantId;
         _audit.Record(tenantId, TenantAuditActions.DefaultChanged, $"user: {userId}");

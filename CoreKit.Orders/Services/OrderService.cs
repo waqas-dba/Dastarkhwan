@@ -79,6 +79,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IDeliveryService? _delivery;
     private readonly IOrderCodLifecyclePort? _cod;
     private readonly ILogger<OrderService>? _logger;
+    private readonly IBranchAccessGuard? _branchGuard;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -143,7 +144,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // Optional trailing port; absent, COD ensure is skipped and the
         // completion guard falls back to the order's own payment state.
         IOrderCodLifecyclePort? cod = null,
-        ILogger<OrderService>? logger = null)
+        ILogger<OrderService>? logger = null,
+        IBranchAccessGuard? branchGuard = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -182,6 +184,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _delivery = delivery;
         _cod = cod;
         _logger = logger;
+        _branchGuard = branchGuard;
     }
 
     /// <summary>M1: delivery-job creation is post-commit enrichment of a
@@ -297,8 +300,41 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
+        // D-153: branch-only holders pass the coarse gate; the resource /
+        // list branch restriction below is the authoritative narrowing.
+        if (!allowed && _branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+        {
+            var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+            allowed = branches is null || branches.Count > 0;
+        }
         return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
+
+    /// <summary>D-153 resource-branch check (tenant OR that exact branch).</summary>
+    private async Task<OrdersResult<T>?> GuardBranchAsync<T>(
+        Guid branchId, string permission, bool fresh, CancellationToken ct)
+    {
+        if (IsSystemCall || _branchGuard is null) return null;
+        return await _branchGuard.HasPermissionForBranchAsync(branchId, permission, fresh, ct)
+            ? null
+            : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    private async Task<bool> BranchAllowedAsync(
+        Guid branchId, string permission, bool fresh, CancellationToken ct)
+        => IsSystemCall || _branchGuard is null
+           || await _branchGuard.HasPermissionForBranchAsync(branchId, permission, fresh, ct);
+
+    /// <summary>D-153 tenant-wide surfaces (customer directory) stay tenant-only.</summary>
+    private async Task<bool> TenantOnlyAsync(string permission, bool fresh, CancellationToken ct)
+        => IsSystemCall || _branchGuard is null
+           || await _branchGuard.HasTenantPermissionAsync(permission, fresh, ct);
+
+    /// <summary>Null = tenant-wide; otherwise restrict to these branches.</summary>
+    private async Task<IReadOnlyList<Guid>?> AuthorizedBranchesAsync(string permission, CancellationToken ct)
+        => IsSystemCall || _branchGuard is null
+            ? null
+            : await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
 
     /// <summary>Kitchen moves (start-preparing / mark-ready) accept kitchen.update
     /// OR orders.update (design §10); both checks are fresh on this write path.</summary>
@@ -308,6 +344,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (ActorId is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         if (await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.KitchenUpdate, ct)) return null;
         if (await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.Update, ct)) return null;
+        if (_branchGuard is not null)
+        {
+            foreach (var permission in new[] { OrdersPermissionNames.KitchenUpdate, OrdersPermissionNames.Update })
+            {
+                var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+                if (branches is null || branches.Count > 0) return null;
+            }
+        }
         return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
@@ -315,7 +359,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     {
         if (IsSystemCall) return true;
         if (ActorId is null) return false;
-        return await _permissions.HasPermissionAsync(permission, ct);
+        if (await _permissions.HasPermissionAsync(permission, ct)) return true;
+        if (_branchGuard is null || !AccessScopePolicy.IsBranchAllowable(permission)) return false;
+        var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+        return branches is null || branches.Count > 0;
     }
 
     private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
@@ -407,6 +454,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var branch = await _branches.GetBranchAsync(tenantId, request.BranchId, ct);
         if (branch is null || branch.StoreId != store.StoreId)
             return Fail<OrderDetailDto>(NotFoundCode, "The branch was not found.", 404);
+        if (await GuardBranchAsync<OrderDetailDto>(branch.BranchId, OrdersPermissionNames.Create, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
+        if (request.DiscountType != OrderDiscountType.None
+            && await GuardBranchAsync<OrderDetailDto>(branch.BranchId, OrdersPermissionNames.Discount, fresh: true, ct) is { } discountBranchGuard)
+            return discountBranchGuard;
         // Request shape (FluentValidation Stage 4): the funnel's former
         // request-validation block for this plane, executed here at exactly
         // its position — after the guards and branch resolution above.
@@ -802,10 +854,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 : subtotal > 0m ? discountAmount / subtotal * 100m : 0m;
             if (effectivePercent > approvalThreshold)
             {
+                // D-153: approval must hold for THIS branch (tenant or branch grant).
                 var approved = IsSystemCall
                     || (input.ActorUserId is not null
-                        && await _permissions.HasFreshPermissionAsync(
-                            OrdersPermissionNames.DiscountsApprove, ct));
+                        && (_branchGuard is not null
+                            ? await _branchGuard.HasPermissionForBranchAsync(input.BranchId,
+                                OrdersPermissionNames.DiscountsApprove, fresh: true, ct)
+                            : await _permissions.HasFreshPermissionAsync(
+                                OrdersPermissionNames.DiscountsApprove, ct)));
                 if (!approved)
                     return Fail<Guid?>("orders.discount_approval_required",
                         "This discount exceeds the store's approval threshold; the discounts.approve permission is required.", 403);
@@ -1235,6 +1291,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var page = Math.Max(1, query.Page);
         var pageSize = Math.Clamp(query.PageSize, 1, 100);
         var q = ApplyListFilters(_db.Orders.AsNoTracking().AsQueryable(), query);
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            q = q.Where(x => authorized.Contains(x.BranchId));
         var totalCount = await q.CountAsync(ct);
         var rows = await q
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
@@ -1251,9 +1309,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (await GuardAsync<OrderDetailDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
         var order = await LoadTrackedOrNullAsync(orderId, tracking: false, ct);
-        return order is null
-            ? Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404)
-            : OrdersResult<OrderDetailDto>.Success(await ProjectDetailAsync(order, ct));
+        if (order is null)
+            return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardBranchAsync<OrderDetailDto>(order.BranchId, OrdersPermissionNames.View, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
+        return OrdersResult<OrderDetailDto>.Success(await ProjectDetailAsync(order, ct));
     }
 
     /// <summary>The ONE OrderListQuery filter application (design §10): the
@@ -1293,6 +1353,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var order = await LoadTrackedOrNullAsync(orderId, tracking: false, ct);
         if (order is null)
             return Fail<OrderReceiptDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardBranchAsync<OrderReceiptDto>(order.BranchId, OrdersPermissionNames.View, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
         var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
         var store = await _stores.GetStoreByTenantAsync(order.TenantId, ct);
         return OrdersResult<OrderReceiptDto>.Success(new OrderReceiptDto(
@@ -1323,6 +1385,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     {
         if (await GuardAsync<KitchenQueueDto>(OrdersPermissionNames.KitchenView, fresh: false, ct) is { } guard)
             return guard;
+        if (await GuardBranchAsync<KitchenQueueDto>(branchId, OrdersPermissionNames.KitchenView, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
         var live = _db.Orders.AsNoTracking()
             .Where(x => x.BranchId == branchId
                 && (x.OrderStatus == OrderStatus.Confirmed || x.OrderStatus == OrderStatus.Preparing));
@@ -1357,6 +1421,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var q = _db.Orders.AsNoTracking()
             .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc);
         if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            q = q.Where(x => authorized.Contains(x.BranchId));
         // D-115 (N-22): aggregation happens IN THE DATABASE (GroupBy +
         // aggregate queries) — the previous implementation loaded the whole
         // unbounded range into memory and summed there. The DTO contract is
@@ -1421,6 +1487,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
 
         var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
         if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        // D-153: kitchen moves need kitchen.update or orders.update on this branch.
+        var branchAllowed = isKitchenMove
+            ? await BranchAllowedAsync(order.BranchId, OrdersPermissionNames.KitchenUpdate, fresh: true, ct)
+              || await BranchAllowedAsync(order.BranchId, OrdersPermissionNames.Update, fresh: true, ct)
+            : await BranchAllowedAsync(order.BranchId, OrdersPermissionNames.Update, fresh: true, ct);
+        if (!branchAllowed) return Fail<OrderDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
         if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
         if (request.ExpectedConcurrencyStamp is { } expected && expected != order.ConcurrencyStamp)
             return Fail<OrderDetailDto>("orders.concurrency_conflict",
@@ -1518,6 +1590,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return guard;
         var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
         if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardBranchAsync<OrderDetailDto>(order.BranchId, OrdersPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
         if (request.ExpectedConcurrencyStamp is { } expected && expected != order.ConcurrencyStamp)
             return Fail<OrderDetailDto>("orders.concurrency_conflict",
@@ -1584,6 +1658,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return guard;
         var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
         if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardBranchAsync<OrderDetailDto>(order.BranchId, OrdersPermissionNames.PaymentsConfirm, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
 
         // Request shape (FluentValidation Stage 4), via
@@ -1701,6 +1777,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return guard;
         var order = await LoadTrackedOrNullAsync(orderId, tracking: true, ct);
         if (order is null) return Fail<OrderDetailDto>(NotFoundCode, NotFoundMessage, 404);
+        if (await GuardBranchAsync<OrderDetailDto>(order.BranchId, OrdersPermissionNames.PaymentsConfirm, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (await GuardTenantActiveAsync<OrderDetailDto>(order.TenantId, ct) is { } suspended) return suspended;
 
         // Request shape (FluentValidation Stage 4), via

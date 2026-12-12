@@ -21,6 +21,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
     private readonly IAccessUnitOfWork _unitOfWork;
     private readonly IOptions<AccessOptions> _options;
     private readonly IAccessBackgroundContext? _background;
+    private readonly IBranchContext? _branchContext;
+    private readonly IBranchScopeValidator? _branchValidator;
     private readonly TimeProvider _time;
     private readonly Dictionary<(AccessScope Scope, Guid UserId), (AccessCacheToken Token, EffectiveAccess Access)> _requestMemo = new();
 
@@ -36,7 +38,9 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         IAccessUnitOfWork unitOfWork,
         IOptions<AccessOptions> options,
         IAccessBackgroundContext? background = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        IBranchContext? branchContext = null,
+        IBranchScopeValidator? branchValidator = null)
     {
         _membership = membership;
         _assignments = assignments;
@@ -50,6 +54,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         _options = options;
         _background = background;
         _time = time ?? TimeProvider.System;
+        _branchContext = branchContext;
+        _branchValidator = branchValidator;
     }
 
     public async Task<EffectiveAccess> GetAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default)
@@ -102,7 +108,7 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         if (!access.IsMember || _background?.Current is not { AllowedPermissions: { } allowed })
             return access;
         var kept = access.Permissions.Where(allowed.Contains).ToHashSet(StringComparer.Ordinal);
-        return new EffectiveAccess(true, false, kept, access.Roles);
+        return new EffectiveAccess(true, false, kept, access.Roles, access.OwnerPermissions, access.Branches);
     }
 
     public async Task<EffectiveAccess> GetFreshAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default)
@@ -150,11 +156,40 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         return access.Has(permission);
     }
 
-    public async Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+    public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+        => HasAmbientPermissionAsync(permission, fresh: false, ct);
+
+    public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+        => HasAmbientPermissionAsync(permission, fresh: true, ct);
+
+    /// <summary>D-153 union: tenant-scope permission, OR (branch-allowable
+    /// permission AND a selected X-Branch-Id branch proven to belong to the
+    /// resolved tenant AND the caller holds it in that branch). An invalid /
+    /// foreign / Closed branch header grants nothing (fail closed; it never
+    /// widens and never substitutes for the resource-branch guard in modules).
+    /// Platform scope never unions with branch.</summary>
+    private async Task<bool> HasAmbientPermissionAsync(string permission, bool fresh, CancellationToken ct)
     {
         if (_scopeContext.Current is not { } scope || _actor.UserId is not { } userId || !_actor.IsAuthenticated)
             return false;
-        return await HasPermissionAsync(userId, scope, permission, ct);
+        var ambient = fresh
+            ? await GetFreshAccessAsync(userId, scope, ct)
+            : await GetAccessAsync(userId, scope, ct);
+        if (ambient.Has(permission))
+            return true;
+        if (scope.Type != AccessScope.TenantType
+            || !AccessScopePolicy.IsBranchAllowable(permission)
+            || _branchContext?.BranchId is not { } branchId || branchId == Guid.Empty
+            || _branchValidator is null)
+            return false;
+        var info = await _branchValidator.ValidateAsync(scope.Id, branchId, ct);
+        if (info is null || info.IsClosed
+            || (info.IsSuspended && !AccessScopePolicy.SuspendedBranchPermissions.Contains(permission)))
+            return false;
+        var branchAccess = fresh
+            ? await GetFreshAccessAsync(userId, AccessScope.ForBranch(branchId), ct)
+            : await GetAccessAsync(userId, AccessScope.ForBranch(branchId), ct);
+        return branchAccess.Has(permission);
     }
 
     public async Task<AccessResult<EffectiveAccess>> GetMyAccessAsync(CancellationToken ct = default)
@@ -163,8 +198,73 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
             return AccessErrors.ScopeRequired;
         if (_actor.UserId is not { } userId || !_actor.IsAuthenticated)
             return AccessErrors.NotAuthenticated;
-        return AccessResult.Success(await GetAccessAsync(userId, scope, ct));
+        var access = await GetAccessAsync(userId, scope, ct);
+        if (scope.Type == AccessScope.TenantType && access.IsMember)
+        {
+            // D-153: per-branch breakdown for role-true UI. Only branches of
+            // THIS tenant (validator-proven); without a validator the branch
+            // feature is not composed and the list stays empty (fail closed).
+            var branches = new List<BranchAccessDto>();
+            if (_branchValidator is not null)
+            {
+                foreach (var branch in await GetBranchAccessAsync(userId, ct))
+                {
+                    if (await _branchValidator.ValidateAsync(scope.Id, branch.BranchId, ct) is not null)
+                        branches.Add(branch);
+                }
+            }
+            access = access with { Branches = branches };
+        }
+        else
+        {
+            access = access with { Branches = Array.Empty<BranchAccessDto>() };
+        }
+        return AccessResult.Success(access);
     }
+
+    public async Task<IReadOnlyList<BranchAccessDto>> GetBranchAccessAsync(
+        Guid userId, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty)
+            return Array.Empty<BranchAccessDto>();
+        var scopes = await _assignments.ListScopesForUserAsync(userId, ct);
+        var result = new List<BranchAccessDto>();
+        // D-153 R-04: reported branch permissions are EFFECTIVE permissions,
+        // matching guard semantics — Closed branch: permissions [] (roles
+        // stay listed so the UI can show the assignment; FE nav keys off
+        // permissions), Suspended: only the cleanup set. This one place
+        // feeds both /access/me branches[] and /access/my-branches.
+        var tenantId = _scopeContext.Current is { Type: AccessScope.TenantType } current
+            ? current.Id : (Guid?)null;
+        foreach (var scope in scopes.Where(s => s.Type == AccessScope.BranchType).OrderBy(s => s.Id))
+        {
+            var access = await GetAccessAsync(userId, scope, ct);
+            if (!access.IsMember || access.Roles.Count == 0)
+                continue;
+            var permissions = access.Permissions;
+            if (tenantId is { } tid && _branchValidator is not null)
+            {
+                var info = await _branchValidator.ValidateAsync(tid, scope.Id, ct);
+                if (info is null)
+                    continue; // foreign/missing branch: never reported
+                if (info.IsClosed)
+                    permissions = new HashSet<string>(StringComparer.Ordinal);
+                else if (info.IsSuspended)
+                    permissions = permissions
+                        .Where(AccessScopePolicy.SuspendedBranchPermissions.Contains)
+                        .ToHashSet(StringComparer.Ordinal);
+            }
+            result.Add(new BranchAccessDto(scope.Id, access.Roles,
+                permissions.Order(StringComparer.Ordinal).ToList()));
+        }
+        return result;
+    }
+
+    public Task<IReadOnlyList<ScopeAssignmentDto>> ListScopeAssignmentsAsync(
+        AccessScope scope, CancellationToken ct = default)
+        => scope.IsValid
+            ? _assignments.ListAssignmentsInScopeAsync(scope, ct)
+            : Task.FromResult<IReadOnlyList<ScopeAssignmentDto>>(Array.Empty<ScopeAssignmentDto>());
 
     public async Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(
         AccessScope scope, string roleName, long? membershipGeneration, CancellationToken ct = default)

@@ -1,5 +1,7 @@
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
+using CoreKit.Identity.Normalization;
+using CoreKit.Identity.Validation;
 
 namespace CoreKit.Identity.Services;
 
@@ -19,5 +21,37 @@ internal sealed class UserStatusReader : IUserStatusReader
 
         var user = await _users.FindByIdAsync(userId, ct);
         return user is not null && user.IsActive;
+    }
+
+    public async Task<bool> IsActiveConfirmedUserAsync(Guid userId, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty)
+            return false;
+        var user = await _users.FindByIdAsync(userId, ct);
+        return user is not null && user.IsActive && user.EmailConfirmed;
+    }
+}
+
+/// <summary>D-153 exact email/mobile lookup (login identifier rules, D-044).</summary>
+internal sealed class UserLookupReader : IUserLookupReader
+{
+    private readonly IUserRepository _users;
+
+    public UserLookupReader(IUserRepository users) => _users = users;
+
+    public async Task<UserLookupDto?> FindByIdentifierAsync(
+        string identifier, CancellationToken ct = default)
+    {
+        var id = identifier?.Trim() ?? string.Empty;
+        if (id.Length == 0)
+            return null;
+        var user = id.Contains('@')
+            ? await _users.FindByNormalizedEmailAsync(IdentityNormalizer.NormalizeEmail(id), ct)
+            : MobileValidator.Normalize(id) is { } mobile
+                ? await _users.FindByNormalizedMobileAsync(mobile, ct)
+                : null;
+        return user is null
+            ? null
+            : new UserLookupDto(user.Id, user.DisplayName, user.EmailConfirmed, user.IsActive);
     }
 }

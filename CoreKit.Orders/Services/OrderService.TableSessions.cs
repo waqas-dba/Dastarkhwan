@@ -134,6 +134,8 @@ public sealed partial class OrderService
         var branch = await _branches.GetBranchAsync(tenantId, request.BranchId, ct);
         if (branch is null || branch.StoreId != store.StoreId)
             return Fail<TableSessionDto>(NotFoundCode, "The branch was not found.", 404);
+        if (await GuardBranchAsync<TableSessionDto>(branch.BranchId, OrdersPermissionNames.Create, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         // Customer defaults are validated now so a session never carries a
         // phone its orders cannot use: a supplied phone must normalize
         // (OrdersPhone, the order-phone rule), a supplied name must fit.
@@ -236,7 +238,8 @@ public sealed partial class OrderService
     public async Task<OrdersPage<TableSessionDto>> ListTableSessionsAsync(
         Guid branchId, TableSessionStatus? status, int page, int pageSize, CancellationToken ct = default)
     {
-        if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null)
+        if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null
+            || !await BranchAllowedAsync(branchId, OrdersPermissionNames.View, fresh: false, ct))
             return new OrdersPage<TableSessionDto>(Array.Empty<TableSessionDto>(), 1, 0, 0);
         await ExpireLiveSessionsAsync(ct);
         page = Math.Max(1, page);
@@ -257,6 +260,8 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: false, ct);
         if (session is null)
             return Fail<TableSessionDetailDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardBranchAsync<TableSessionDetailDto>(session.BranchId, OrdersPermissionNames.View, fresh: false, ct) is { } branchGuard)
+            return branchGuard;
         session = await ExpireSessionIfPastAsync(session, ct);
         return OrdersResult<TableSessionDetailDto>.Success(
             new TableSessionDetailDto(ToSessionDto(session), await BuildBillAsync(session, ct)));
@@ -303,6 +308,8 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: false, ct);
         if (session is null)
             return Fail<OrderDetailDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardBranchAsync<OrderDetailDto>(session.BranchId, OrdersPermissionNames.Create, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         session = await ExpireSessionIfPastAsync(session, ct);
         if (await GuardTenantActiveAsync<OrderDetailDto>(session.TenantId, ct) is { } suspended)
             return suspended;
@@ -506,6 +513,8 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: true, ct);
         if (session is null)
             return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardBranchAsync<TableSessionDto>(session.BranchId, OrdersPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
         session = await ExpireSessionIfPastAsync(session, ct);
         // Reassignment is a live-service operation (PRD §5): only while the
@@ -549,6 +558,8 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: true, ct);
         if (session is null)
             return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardBranchAsync<TableSessionDto>(session.BranchId, OrdersPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
         session = await ExpireSessionIfPastAsync(session, ct);
         if (session.Status != TableSessionStatus.Open)
@@ -570,6 +581,8 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: true, ct);
         if (session is null)
             return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardBranchAsync<TableSessionDto>(session.BranchId, OrdersPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
         session = await ExpireSessionIfPastAsync(session, ct);
         if (request.ExpectedConcurrencyStamp is { } expected && expected != session.ConcurrencyStamp)
@@ -606,6 +619,8 @@ public sealed partial class OrderService
         var session = await LoadSessionAsync(sessionId, tracking: true, ct);
         if (session is null)
             return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardBranchAsync<TableSessionDto>(session.BranchId, OrdersPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
         session = await ExpireSessionIfPastAsync(session, ct);
         if (request.ExpectedConcurrencyStamp is { } expected && expected != session.ConcurrencyStamp)

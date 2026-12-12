@@ -30,6 +30,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly ISubscriptionEntitlementReader? _entitlements;
     private readonly ICatalogOrderedProductChecker? _orderedProducts;
     private readonly IRlsSystemScope? _rls;
+    private readonly IBranchAccessGuard? _branchGuard;
     private readonly IValidator<CreateCatalogProductRequest> _createProductValidator;
     private readonly IValidator<UpdateCatalogProductRequest> _updateProductValidator;
     private readonly IValidator<CreateCatalogMenuRequest> _createMenuValidator;
@@ -76,11 +77,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         IValidator<BulkPriceRequest>? bulkPriceValidator = null,
         IValidator<StageCatalogImportRowsRequest>? stageImportRowsValidator = null,
         IValidator<ReorderCatalogMenuRequest>? reorderMenuValidator = null,
-        IRlsSystemScope? rls = null)
+        IRlsSystemScope? rls = null,
+        IBranchAccessGuard? branchGuard = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
-        _entitlements = entitlements; _rls = rls;
+        _entitlements = entitlements; _rls = rls; _branchGuard = branchGuard;
         // Request-shape validators (FluentValidation Stage 4): optional so
         // hand-built instances (tools, tests) keep working with the module's
         // own validators; production composition supplies the registered
@@ -208,8 +210,21 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
+        if (!allowed && _branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+        {
+            var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+            allowed = branches is null || branches.Count > 0;
+        }
         return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
+
+    /// <summary>D-153 R-05: tenant-wide catalog surfaces (audit list) stay
+    /// tenant-only — a branch catalog.view grant must not unlock them.</summary>
+    private async Task<CatalogResult<T>?> GuardTenantOnlyAsync<T>(string permission, CancellationToken ct)
+        => IsSystemCall || _branchGuard is null
+           || await _branchGuard.HasTenantPermissionAsync(permission, fresh: false, ct)
+            ? null
+            : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
 
     /// <summary>Any-of variant (B7, staff menu read; the Store D-146A
     /// precedent): allowed when the caller holds ANY of the named
@@ -220,7 +235,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (IsSystemCall) return null;
         if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
         foreach (var permission in permissions)
+        {
             if (await _permissions.HasPermissionAsync(permission, ct)) return null;
+            if (_branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+            {
+                var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+                if (branches is null || branches.Count > 0) return null;
+            }
+        }
         return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
@@ -352,9 +374,32 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private sealed record Scope(Guid TenantId, StoreSummary Store);
 
     private async Task<(CatalogResult<T>? Failure, Scope? Scope)> ResolveScopeAsync<T>(
-        string permission, bool fresh, CancellationToken ct, bool requireMenuEntitlement = true)
+        string permission, bool fresh, CancellationToken ct, bool requireMenuEntitlement = true,
+        IReadOnlyCollection<Guid>? branchIds = null)
     {
         if (await GuardTenantAsync<T>(permission, fresh, ct) is { } denied) return (denied, null);
+        // D-153: catalog.manage is branch-allowable for branch availability /
+        // overrides only. Global menu writes (branchIds null) stay tenant-only;
+        // branch-targeted writes need manage on every named branch.
+        if (permission == CatalogPermissionNames.Manage && _branchGuard is not null && !IsSystemCall)
+        {
+            if (branchIds is null)
+            {
+                if (!await _branchGuard.HasTenantPermissionAsync(permission, fresh, ct))
+                    return (Fail<T>(ForbiddenCode, ForbiddenMessage, 403), null);
+            }
+            else
+            {
+                foreach (var branchId in branchIds.Distinct())
+                {
+                    if (!await _branchGuard.HasPermissionForBranchAsync(branchId, permission, fresh, ct))
+                        return (Fail<T>(ForbiddenCode, ForbiddenMessage, 403), null);
+                }
+                if (branchIds.Count == 0
+                    && !await _branchGuard.HasTenantPermissionAsync(permission, fresh, ct))
+                    return (Fail<T>(ForbiddenCode, ForbiddenMessage, 403), null);
+            }
+        }
         if (CurrentTenantId is not { } tenantId)
             return (Fail<T>("tenant.required", "A resolved tenant is required.", 400), null);
         if (await GuardTenantActiveAsync<T>(tenantId, ct) is { } suspended) return (suspended, null);
@@ -769,6 +814,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
         if (await GuardTenantAsync<CatalogPage<CatalogAuditDto>>(CatalogPermissionNames.View, fresh: false, ct) is { } denied)
             return denied;
+        if (await GuardTenantOnlyAsync<CatalogPage<CatalogAuditDto>>(CatalogPermissionNames.View, ct) is { } tenantOnly)
+            return tenantOnly;
         if (CurrentTenantId is not { } tenantId)
             return Fail<CatalogPage<CatalogAuditDto>>("tenant.required", "A resolved tenant is required.", 400);
         if (await GuardTenantActiveAsync<CatalogPage<CatalogAuditDto>>(tenantId, ct) is { } suspended)

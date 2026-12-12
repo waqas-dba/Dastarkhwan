@@ -86,6 +86,8 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
         // The tenant plane's own filtered set (ambient tenant filter + the
         // shared predicates): the export can never see another tenant's row.
         var q = ApplyListFilters(_db.Orders.AsNoTracking().AsQueryable(), query);
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            q = q.Where(x => authorized.Contains(x.BranchId));
         var totalCount = await q.CountAsync(ct);
         if (totalCount > ExportRowCap)
             return Fail<OrdersFileDto>("orders.export_limit_exceeded",

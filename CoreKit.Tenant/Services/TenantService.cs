@@ -133,7 +133,7 @@ public sealed class TenantService : ITenantService
         {
             var isValidOwner = await _ownerUserValidator.ValidateOwnerUserAsync(ownerUserId, ct);
             if (!isValidOwner)
-                return TenantErrors.Validation("The specified owner user does not exist or is not active.");
+                return TenantErrors.UserNotEligible;
         }
 
         return await CreateTenantCoreAsync(

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Threading.RateLimiting;
+using CoreKit.Access.Contracts;
 using CoreKit.Access.Endpoints;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Delivery.Contracts;
@@ -119,8 +120,20 @@ public static class StoreEndpointExtensions
         // Branch surface (ST-03, STR-API-002): same group, same discipline — reads
         // require store.view, writes require store.manage plus the tenant.write
         // rate limit, and the service layer re-checks both (fresh on writes).
-        group.MapPost("/branches", async (CreateBranchRequest request, IStoreService service, CancellationToken ct) =>
-            ToHttp(await service.CreateBranchAsync(request, ct)))
+        group.MapPost("/branches", async (CreateBranchRequest request, IStoreService service,
+                IAccessMaintenance maintenance, CancellationToken ct) =>
+            {
+                var result = await service.CreateBranchAsync(request, ct);
+                if (result.IsSuccess)
+                {
+                    // D-153: provision branch role templates for the new
+                    // branch (idempotent; startup reconciliation + lazy
+                    // ensure on the branch-access API are the backstops).
+                    try { await maintenance.ProvisionScopeAsync(AccessScope.ForBranch(result.Value!.Id), ct); }
+                    catch (Exception) when (!ct.IsCancellationRequested) { /* backstops heal */ }
+                }
+                return ToHttp(result);
+            })
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/branches", async (int? page, int? pageSize, string? search, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ListBranchesAsync(page ?? 1, pageSize ?? 20, search, ct)))

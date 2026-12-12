@@ -374,7 +374,7 @@ public static class ServiceComposition
                 // for table bills, so the table floor must be visible
                 // (read only; tables.manage stays with Manager/Owner).
                 "tables.view",
-                "products.view", "billing.view", "payments.confirm");
+                "products.view", "payments.confirm"); // D-153: billing.view removed (unenforced; blocked Manager staffing, B-05)
             p.AddRoleTemplate(
                 "Waiter", "Serves tables and takes orders",
                 // D-123 (B-02): payments.confirm joins the set — PRD §5/§8's
@@ -428,6 +428,25 @@ public static class ServiceComposition
                 "discounts.approve",
                 "tables.view", "tables.manage",
                 "kitchen.view", "kitchen.update");
+            // D-153 branch-scope templates: provisioned per branch as role
+            // rows (ScopeType=branch). Only branch-allowable permissions;
+            // Business Manager is the tenant Manager template above.
+            p.AddRoleTemplateForScope("Branch Manager", "Runs one branch day to day", AccessScope.BranchType,
+                "orders.view", "orders.create", "orders.update", "orders.discount",
+                "payments.confirm", "tables.view", "tables.manage", "discounts.approve",
+                "store.view", "catalog.view", "catalog.manage",
+                "kitchen.view", "kitchen.update",
+                "tenants.members.read",
+                AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead,
+                AccessPermissionNames.AssignmentsManage);
+            p.AddRoleTemplateForScope("Cashier", "Rings up sales at one branch", AccessScope.BranchType,
+                "orders.create", "orders.view", "store.view", "catalog.view",
+                "tables.view", "payments.confirm");
+            p.AddRoleTemplateForScope("Waiter", "Serves tables at one branch", AccessScope.BranchType,
+                "orders.view", "orders.create", "orders.update", "tables.view",
+                "store.view", "catalog.view", "payments.confirm");
+            p.AddRoleTemplateForScope("Kitchen", "Works one branch's kitchen queue", AccessScope.BranchType,
+                "kitchen.view", "kitchen.update", "orders.view", "store.view", "catalog.view");
         });
         return services;
     }

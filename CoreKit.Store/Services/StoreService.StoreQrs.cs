@@ -41,6 +41,7 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreQrDto?>(StorePermissionNames.View, fresh: false, ct);
         if (preambleFailure is not null) return preambleFailure;
+        if (await GuardTenantOnlyAsync<StoreQrDto?>(StorePermissionNames.View, ct) is { } tenantOnly) return tenantOnly;
         var (store, storeFailure) = await BranchStoreAsync<StoreQrDto?>(tenantId, forWrite: false, ct);
         if (storeFailure is not null) return storeFailure;
         // Metadata only — the token and its hash are never readable back.
@@ -176,6 +177,7 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var branch = await BranchRowAsync(store!, branchId, ct);
         if (branch is null) return BranchNotFound<StoreQrDto?>();
+        if (await GuardBranchViewAsync<StoreQrDto?>(branch.Id, ct) is { } branchGuard) return branchGuard;
         var live = await LiveBranchQrAsync(branch.Id, ct);
         return StoreResult<StoreQrDto?>.Success(live is null ? null : ToStoreQrDto(live));
     }

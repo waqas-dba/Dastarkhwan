@@ -43,6 +43,10 @@ public interface IAccessAssignmentRepository
     /// <summary>Stages deletion of every assignment in a scope. Called before role removal so the
     /// Restrict FK on AccessAssignment.Role does not block the cascade.</summary>
     Task RemoveScopeAsync(AccessScope scope, CancellationToken ct = default);
+
+    /// <summary>D-153: every assignment row of a scope with role names (branch staff list).</summary>
+    Task<IReadOnlyList<ScopeAssignmentDto>> ListAssignmentsInScopeAsync(AccessScope scope, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<ScopeAssignmentDto>>(Array.Empty<ScopeAssignmentDto>());
 }
 
 internal sealed class AccessAssignmentRepository : IAccessAssignmentRepository
@@ -168,6 +172,15 @@ internal sealed class AccessAssignmentRepository : IAccessAssignmentRepository
         if (assignments.Count > 0)
             _db.Assignments.RemoveRange(assignments);
     }
+
+    public async Task<IReadOnlyList<ScopeAssignmentDto>> ListAssignmentsInScopeAsync(
+        AccessScope scope, CancellationToken ct = default)
+        => await (from a in _db.Assignments.AsNoTracking()
+                  join r in _db.Roles.AsNoTracking() on a.RoleId equals r.Id
+                  where a.ScopeType == scope.Type && a.ScopeId == scope.Id
+                      && r.ScopeType == scope.Type && r.ScopeId == scope.Id
+                  orderby a.UserId, r.NormalizedName
+                  select new ScopeAssignmentDto(a.UserId, a.RoleId, r.Name, a.MembershipGeneration)).ToListAsync(ct);
 
     public async Task RemoveScopeAsync(AccessScope scope, CancellationToken ct = default)
     {

@@ -1249,6 +1249,13 @@ public sealed record StoreBranchSummary(Guid BranchId, Guid StoreId, Guid Tenant
 public interface IBranchResolver
 {
     Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default);
+
+    /// <summary>D-153: branch by id alone for trusted server composition
+    /// (the branch membership provider must learn the branch's tenant).
+    /// Never expose request input through this; callers re-validate the
+    /// returned TenantId against the resolved tenant. Default: null.</summary>
+    Task<StoreBranchSummary?> GetBranchByIdAsync(Guid branchId, CancellationToken ct = default)
+        => Task.FromResult<StoreBranchSummary?>(null);
     Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default);
     Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default);
 }

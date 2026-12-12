@@ -121,10 +121,16 @@ public sealed class AccessCatalog
     {
         var definition = Permissions.FirstOrDefault(p => p.Name == permission);
         if (definition is null) return false;
-        return scope.Type == AccessScope.TenantType
-            ? definition.Scope is AccessPermissionScope.TenantOnly or AccessPermissionScope.Both
-            : scope.Type == AccessScope.PlatformType
-                && definition.Scope is AccessPermissionScope.PlatformOnly or AccessPermissionScope.Both;
+        return scope.Type switch
+        {
+            AccessScope.TenantType => definition.Scope is AccessPermissionScope.TenantOnly or AccessPermissionScope.Both,
+            AccessScope.PlatformType => definition.Scope is AccessPermissionScope.PlatformOnly or AccessPermissionScope.Both,
+            // D-153: branch scope admits only the closed branch-allowable set,
+            // and only when the permission is tenant-declared (never platform-only).
+            AccessScope.BranchType => definition.Scope != AccessPermissionScope.PlatformOnly
+                && AccessScopePolicy.IsBranchAllowable(permission),
+            _ => false
+        };
     }
 
     public bool Contains(string permission) => _names.Contains(permission);
@@ -156,6 +162,11 @@ public sealed class AccessCatalog
                     && permission.Scope == AccessPermissionScope.TenantOnly)
                     throw new InvalidOperationException(
                         $"The platform role template '{template.Name}' uses the tenant-only permission '{permissionName}'.");
+                if (string.Equals(template.ScopeType, AccessScope.BranchType, StringComparison.Ordinal)
+                    && (permission.Scope == AccessPermissionScope.PlatformOnly
+                        || !AccessScopePolicy.IsBranchAllowable(permissionName)))
+                    throw new InvalidOperationException(
+                        $"The branch role template '{template.Name}' uses the permission '{permissionName}', which is not branch-allowable.");
             }
         }
 

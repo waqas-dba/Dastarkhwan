@@ -10,6 +10,7 @@ public readonly record struct AccessScope(string Type, Guid Id)
 {
     public const string TenantType = "tenant";
     public const string PlatformType = "platform";
+    public const string BranchType = "branch";
     public const int MaxTypeLength = 30;
 
     public static readonly Guid PlatformId = Guid.Parse("00000000-0000-0000-0000-000000000001");
@@ -17,6 +18,8 @@ public readonly record struct AccessScope(string Type, Guid Id)
     public static AccessScope ForTenant(Guid tenantId) => new(TenantType, tenantId);
 
     public static AccessScope ForPlatform(Guid platformId) => new(PlatformType, platformId);
+
+    public static AccessScope ForBranch(Guid branchId) => new(BranchType, branchId);
 
     public bool IsValid => !string.IsNullOrWhiteSpace(Type) && Type.Length <= MaxTypeLength && Id != Guid.Empty;
 

@@ -46,7 +46,9 @@ public sealed partial class CatalogService
         BulkAvailabilityRequest request, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<BulkOperationResultDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct,
+            branchIds: request is { Target: BulkAvailabilityTarget.BranchOverride, BranchId: { } bid }
+                ? new[] { bid } : null);
         if (failure is not null) return failure;
         if (request is null)
             return Fail<BulkOperationResultDto>("catalog.validation", "Bulk availability details are required.");
@@ -169,7 +171,9 @@ public sealed partial class CatalogService
         BulkPriceRequest request, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<BulkOperationResultDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct,
+            branchIds: request is { Target: BulkPriceTarget.BranchOverridePrice, BranchId: { } bid }
+                ? new[] { bid } : null);
         if (failure is not null) return failure;
         if (request is null)
             return Fail<BulkOperationResultDto>("catalog.validation", "Bulk price details are required.");

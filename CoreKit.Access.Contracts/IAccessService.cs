@@ -3,10 +3,12 @@ namespace CoreKit.Access.Contracts;
 /// <summary>What a person may do in a scope, resolved from membership and roles.</summary>
 public sealed record EffectiveAccess(
     bool IsMember, bool IsOwner, IReadOnlySet<string> Permissions, IReadOnlyList<string> Roles,
-    IReadOnlySet<string>? OwnerPermissions = null)
+    IReadOnlySet<string>? OwnerPermissions = null,
+    IReadOnlyList<BranchAccessDto>? Branches = null)
 {
     public static EffectiveAccess None { get; } =
-        new(false, false, new HashSet<string>(StringComparer.Ordinal), Array.Empty<string>());
+        new(false, false, new HashSet<string>(StringComparer.Ordinal), Array.Empty<string>(),
+            null, Array.Empty<BranchAccessDto>());
 
     public bool Has(string permission) => IsMember && Permissions.Contains(permission);
 }
@@ -69,6 +71,12 @@ public interface IAccessService
     /// <summary>For the signed-in user in the current scope.</summary>
     Task<AccessResult<EffectiveAccess>> GetMyAccessAsync(CancellationToken ct = default);
 
+    /// <summary>Fresh (cache-bypassing) ambient check, same tenant-or-selected-branch
+    /// union as HasPermissionAsync(string). Default falls back to the cached check
+    /// for fakes; the real service overrides it.</summary>
+    Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+        => HasPermissionAsync(permission, ct);
+
     /// <summary>User ids holding a role by name in a scope (current membership generation). Used by platform
     /// administration to find, for example, the active administrators of the platform.</summary>
     Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(AccessScope scope, string roleName, long? membershipGeneration, CancellationToken ct = default);
@@ -86,6 +94,17 @@ public interface IAccessService
     /// <summary>Fresh access for a user in a scope, bypassing any cache. Used for security-critical
     /// authorization decisions that must reflect the latest membership and role state.</summary>
     Task<EffectiveAccess> GetFreshAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default);
+
+    /// <summary>Branch-scope access for every branch the user holds assignments in
+    /// (D-153), unfiltered by tenant: trusted server callers intersect with the
+    /// branches of the resolved tenant. Default: none, for fakes.</summary>
+    Task<IReadOnlyList<BranchAccessDto>> GetBranchAccessAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<BranchAccessDto>>(Array.Empty<BranchAccessDto>());
+
+    /// <summary>All assignment rows of a scope (read-only, unguarded; the
+    /// ListRolesAsync posture). Default: none, for fakes.</summary>
+    Task<IReadOnlyList<ScopeAssignmentDto>> ListScopeAssignmentsAsync(AccessScope scope, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<ScopeAssignmentDto>>(Array.Empty<ScopeAssignmentDto>());
 }
 
 public static class AccessServiceCompatExtensions

@@ -56,6 +56,7 @@ public sealed partial class StoreService : IStoreService
     private readonly IValidator<CreateStoreDomainRequest> _createDomainValidator;
     private readonly IDomainTxtResolver? _txtResolver;
     private readonly IRlsSystemScope? _rls;
+    private readonly IBranchAccessGuard? _branchGuard;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
@@ -88,7 +89,8 @@ public sealed partial class StoreService : IStoreService
         IValidator<SaveStorefrontConfigDraftRequest>? saveStorefrontDraftValidator = null,
         IValidator<CreateStoreDomainRequest>? createDomainValidator = null,
         IDomainTxtResolver? txtResolver = null,
-        IDeliveryService? delivery = null, IRlsSystemScope? rls = null)
+        IDeliveryService? delivery = null, IRlsSystemScope? rls = null,
+        IBranchAccessGuard? branchGuard = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
@@ -128,7 +130,7 @@ public sealed partial class StoreService : IStoreService
         // A5b: the DNS TXT port — optional so hand-built instances keep
         // working; an unwired resolver makes Verify answer the retryable
         // dns_unreachable failure, never a false "not verified".
-        _txtResolver = txtResolver; _rls = rls;
+        _txtResolver = txtResolver; _rls = rls; _branchGuard = branchGuard;
         // Optional logger (D-060, Theme G / QA-8): the SubscriptionService precedent —
         // null in direct test construction, supplied by DI in the host. Logging sits at
         // lifecycle/mutation decision points only and complements the audit rows; it
@@ -195,7 +197,45 @@ public sealed partial class StoreService : IStoreService
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
+        if (!allowed && _branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+        {
+            var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+            allowed = branches is null || branches.Count > 0;
+        }
         return allowed ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
+    /// <summary>D-153: tenant-wide store surfaces stay tenant-only.</summary>
+    private async Task<StoreResult<T>?> GuardTenantOnlyAsync<T>(string permission, CancellationToken ct)
+        => IsSystemCall || _branchGuard is null
+           || await _branchGuard.HasTenantPermissionAsync(permission, fresh: false, ct)
+            ? null
+            : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+
+    /// <summary>D-153: branch read needs store.view on that branch (or tenant).</summary>
+    private async Task<StoreResult<T>?> GuardBranchViewAsync<T>(Guid branchId, CancellationToken ct)
+        => IsSystemCall || _branchGuard is null
+           || await _branchGuard.HasPermissionForBranchAsync(
+               branchId, StorePermissionNames.View, fresh: false, ct)
+            ? null
+            : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+
+    /// <summary>D-153 tables surface: tenant store.* or branch tables.*.</summary>
+    private async Task<StoreResult<T>?> GuardTablesBranchAsync<T>(
+        Guid branchId, bool write, CancellationToken ct)
+    {
+        if (IsSystemCall || _branchGuard is null) return null;
+        if (await _branchGuard.HasTenantPermissionAsync(
+                write ? StorePermissionNames.Manage : StorePermissionNames.View, write, ct))
+            return null;
+        if (await _branchGuard.HasPermissionForBranchAsync(
+                branchId, write ? StorePermissionNames.TablesManage : StorePermissionNames.TablesView,
+                write, ct))
+            return null;
+        if (!write && await _branchGuard.HasPermissionForBranchAsync(
+                branchId, StorePermissionNames.View, fresh: false, ct))
+            return null;
+        return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
     /// <summary>Any-of variant (D-146A, table surface): allowed when the caller
@@ -210,6 +250,11 @@ public sealed partial class StoreService : IStoreService
             var allowed = fresh
                 ? await _permissions.HasFreshPermissionAsync(permission, ct)
                 : await _permissions.HasPermissionAsync(permission, ct);
+            if (!allowed && _branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+            {
+                var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+                allowed = branches is null || branches.Count > 0;
+            }
             if (allowed) return null;
         }
         return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
@@ -380,6 +425,7 @@ public sealed partial class StoreService : IStoreService
     public async Task<StoreResult<StoreDto>> GetCurrentStoreAsync(CancellationToken ct = default)
     {
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.View, fresh: false, ct) is { } denied) return denied;
+        if (await GuardTenantOnlyAsync<StoreDto>(StorePermissionNames.View, ct) is { } tenantOnly) return tenantOnly;
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         var row = await CurrentStoreRowAsync(tenantId, ct);
@@ -391,6 +437,7 @@ public sealed partial class StoreService : IStoreService
     public async Task<StoreResult<StoreDto>> GetStoreAsync(Guid storeId, CancellationToken ct = default)
     {
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.View, fresh: false, ct) is { } denied) return denied;
+        if (await GuardTenantOnlyAsync<StoreDto>(StorePermissionNames.View, ct) is { } tenantOnly) return tenantOnly;
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
         if (await GuardTenantActiveAsync<StoreDto>(tenantId, ct) is { } suspended) return suspended;
         // The tenant query filter scopes this read: another tenant's store is
@@ -584,6 +631,8 @@ public sealed partial class StoreService : IStoreService
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
         if (await GuardTenantAsync<StorePage<StoreAuditDto>>(StorePermissionNames.View, fresh: false, ct) is { } denied)
             return denied;
+        if (await GuardTenantOnlyAsync<StorePage<StoreAuditDto>>(StorePermissionNames.View, ct) is { } tenantOnly)
+            return tenantOnly;
         if (CurrentTenantId is not { } tenantId)
             return Fail<StorePage<StoreAuditDto>>("tenant.required", "A resolved tenant is required.", 400);
         if (await GuardTenantActiveAsync<StorePage<StoreAuditDto>>(tenantId, ct) is { } suspended)

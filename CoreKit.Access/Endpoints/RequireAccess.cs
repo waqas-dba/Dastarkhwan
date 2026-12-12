@@ -134,14 +134,16 @@ public sealed class RequireAccessFilter : IEndpointFilter
     private readonly IAccessCurrentUser _currentUser;
     private readonly IAccessService _access;
     private readonly IAuthorityPolicy _authority;
+    private readonly IBranchAccessGuard? _branchGuard;
 
     public RequireAccessFilter(
         string permission,
         IAccessScopeContext scopeContext,
         IAccessCurrentUser currentUser,
         IAccessService access,
-        IAuthorityPolicy authority)
-        : this(new[] { permission }, scopeContext, currentUser, access, authority)
+        IAuthorityPolicy authority,
+        IBranchAccessGuard? branchGuard = null)
+        : this(new[] { permission }, scopeContext, currentUser, access, authority, branchGuard)
     {
     }
 
@@ -150,13 +152,15 @@ public sealed class RequireAccessFilter : IEndpointFilter
         IAccessScopeContext scopeContext,
         IAccessCurrentUser currentUser,
         IAccessService access,
-        IAuthorityPolicy authority)
+        IAuthorityPolicy authority,
+        IBranchAccessGuard? branchGuard = null)
     {
         _permissions = permissions;
         _scopeContext = scopeContext;
         _currentUser = currentUser;
         _access = access;
         _authority = authority;
+        _branchGuard = branchGuard;
     }
 
     public async ValueTask<object?> InvokeAsync(
@@ -179,13 +183,28 @@ public sealed class RequireAccessFilter : IEndpointFilter
         {
             if (_authority.RequiresFreshAuthority(permission))
             {
-                var freshAccess = await _access.GetFreshAccessAsync(
-                    userId, _scopeContext.Current!.Value, context.HttpContext.RequestAborted);
-                allowed = freshAccess.Has(permission);
+                // D-153: fresh ambient union (tenant OR selected branch).
+                // Tenant-scope Access/Tenant surfaces re-check tenant scope
+                // in their services, so a branch grant cannot unlock them.
+                allowed = await _access.HasFreshPermissionAsync(
+                    permission, context.HttpContext.RequestAborted);
             }
             else
             {
                 allowed = await _access.HasPermissionAsync(permission, context.HttpContext.RequestAborted);
+            }
+            if (!allowed && _branchGuard is not null
+                && AccessScopePolicy.IsBranchAllowable(permission)
+                && _scopeContext.Current is { Type: AccessScope.TenantType })
+            {
+                // D-153: a branch-only holder passes the endpoint filter when
+                // they hold the permission in at least one assigned branch;
+                // the service's resource-branch guard / list restriction is
+                // the authoritative narrowing (tenant-wide surfaces re-check
+                // tenant scope in their services and still deny).
+                var branches = await _branchGuard.AuthorizedBranchIdsAsync(
+                    permission, context.HttpContext.RequestAborted);
+                allowed = branches is null || branches.Count > 0;
             }
             if (allowed) break;
         }

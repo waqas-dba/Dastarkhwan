@@ -41,6 +41,7 @@ public sealed partial class StoreService
     public async Task<StoreResult<StorefrontConfigDto>> GetStorefrontConfigAsync(CancellationToken ct = default)
     {
         if (await GuardTenantAsync<StorefrontConfigDto>(StorePermissionNames.View, fresh: false, ct) is { } denied) return denied;
+        if (await GuardTenantOnlyAsync<StorefrontConfigDto>(StorePermissionNames.View, ct) is { } tenantOnly) return tenantOnly;
         if (CurrentTenantId is not { } tenantId) return Fail<StorefrontConfigDto>("tenant.required", "A resolved tenant is required.", 400);
         if (await GuardTenantActiveAsync<StorefrontConfigDto>(tenantId, ct) is { } suspended) return suspended;
         var store = await CurrentStoreRowAsync(tenantId, ct);

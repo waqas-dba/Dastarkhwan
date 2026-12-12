@@ -107,6 +107,8 @@ public static class AccessServiceCollectionExtensions
 
         // Default scope context: reads the validated HTTP tenant scope item. Without a valid scope, scoped calls are refused.
         services.TryAddScoped<IAccessScopeContext, ClaimsAccessScopeContext>();
+        services.TryAddScoped<IBranchContext, ClaimsAccessScopeContext>();
+        services.AddScoped<IBranchAccessGuard, BranchAccessGuard>();
 
         // Platform membership management: add, revoke, is-member.
         services.AddScoped<IPlatformMembershipService, PlatformMembershipService>();

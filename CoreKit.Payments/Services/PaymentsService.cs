@@ -30,6 +30,7 @@ public sealed partial class PaymentsService : IPaymentsService
     private readonly ILogger<PaymentsService>? _logger;
     private readonly IValidator<CollectCodRequest> _collectValidator;
     private readonly IValidator<FailCodRequest> _failValidator;
+    private readonly IBranchAccessGuard? _branchGuard;
 
     public PaymentsService(PaymentsDbContext db, ICurrentTenant tenant, IHttpContextAccessor http,
         TimeProvider time,
@@ -39,13 +40,15 @@ public sealed partial class PaymentsService : IPaymentsService
         IRlsSystemScope? rls = null,
         ILogger<PaymentsService>? logger = null,
         IValidator<CollectCodRequest>? collectValidator = null,
-        IValidator<FailCodRequest>? failValidator = null)
+        IValidator<FailCodRequest>? failValidator = null,
+        IBranchAccessGuard? branchGuard = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _permissions = permissions; _tenantStatus = tenantStatus;
         _orders = orders; _rls = rls; _logger = logger;
         _collectValidator = collectValidator ?? new CollectCodRequestValidator();
         _failValidator = failValidator ?? new FailCodRequestValidator();
+        _branchGuard = branchGuard;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -70,9 +73,21 @@ public sealed partial class PaymentsService : IPaymentsService
         var allowed = fresh
             ? await _permissions.HasFreshPermissionAsync(permission, ct)
             : await _permissions.HasPermissionAsync(permission, ct);
+        if (!allowed && _branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
+        {
+            var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
+            allowed = branches is null || branches.Count > 0;
+        }
         return allowed ? null
             : Fail<T>("payments.forbidden", "The current user does not have permission to perform this payment operation.", 403);
     }
+
+    private async Task<PaymentsResult<T>?> GuardBranchAsync<T>(
+        Guid branchId, string permission, bool fresh, CancellationToken ct)
+        => _branchGuard is null
+           || await _branchGuard.HasPermissionForBranchAsync(branchId, permission, fresh, ct)
+            ? null
+            : Fail<T>("payments.forbidden", "The current user does not have permission to perform this payment operation.", 403);
 
     private async Task<bool> IsTenantActiveAsync(Guid tenantId, CancellationToken ct)
     {
@@ -236,6 +251,7 @@ public sealed partial class PaymentsService : IPaymentsService
         if (failure is not null) return failure;
         var order = await OrderAsync(tenantId, orderId, ct);
         if (OrderGate(order) is { } gate) return gate;
+        if (await GuardBranchAsync<CodPaymentDto>(order!.BranchId, PaymentsPermissionNames.View, fresh: false, ct) is { } branchGuard) return branchGuard;
         var row = await RowAsync(tenantId, orderId, tracking: false, ct);
         return PaymentsResult<CodPaymentDto>.Success(
             row is null ? SyntheticDto(order!) : ToDto(row, order));
@@ -252,6 +268,7 @@ public sealed partial class PaymentsService : IPaymentsService
         if (failure is not null) return failure;
         var order = await OrderAsync(tenantId, orderId, ct);
         if (OrderGate(order) is { } gate) return gate;
+        if (await GuardBranchAsync<CodPaymentDto>(order!.BranchId, PaymentsPermissionNames.View, fresh: true, ct) is { } branchGuard) return branchGuard;
         var row = await RowAsync(tenantId, orderId, tracking: true, ct);
         var created = row is null;
         row ??= NewRow(tenantId, order!);
@@ -307,6 +324,7 @@ public sealed partial class PaymentsService : IPaymentsService
             return Fail<CodPaymentDto>("payments.validation", validation.Errors[0].ErrorMessage);
         var order = await OrderAsync(tenantId, orderId, ct);
         if (OrderGate(order) is { } gate) return gate;
+        if (await GuardBranchAsync<CodPaymentDto>(order!.BranchId, PaymentsPermissionNames.Collect, fresh: true, ct) is { } branchGuard) return branchGuard;
         if (order!.OrderStatus is "Cancelled" or "Rejected")
             return Fail<CodPaymentDto>("payments.invalid_transition",
                 "Cash cannot be collected against a cancelled or rejected order.", 409);
@@ -423,6 +441,7 @@ public sealed partial class PaymentsService : IPaymentsService
             return Fail<CodPaymentDto>("payments.validation", validation.Errors[0].ErrorMessage);
         var order = await OrderAsync(tenantId, orderId, ct);
         if (OrderGate(order) is { } gate) return gate;
+        if (await GuardBranchAsync<CodPaymentDto>(order!.BranchId, PaymentsPermissionNames.Collect, fresh: true, ct) is { } branchGuard) return branchGuard;
         // M-2: a cancelled/rejected order has no collectable COD to fail,
         // and an already-paid order cannot fail either.
         if (order!.OrderStatus is "Cancelled" or "Rejected")
@@ -490,6 +509,9 @@ public sealed partial class PaymentsService : IPaymentsService
         var q = _db.CodPayments.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == tenantId);
         if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+        if (_branchGuard is not null
+            && await _branchGuard.AuthorizedBranchIdsAsync(PaymentsPermissionNames.View, ct) is { } authorized)
+            q = q.Where(x => authorized.Contains(x.BranchId));
         if (status is { } wanted) q = q.Where(x => x.Status == wanted);
         var total = await q.CountAsync(ct);
         var active = await q

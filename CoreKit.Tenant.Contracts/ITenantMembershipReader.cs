@@ -22,6 +22,16 @@ public interface ITenantMembershipReader
     /// </summary>
     Task<IReadOnlyList<(Guid TenantId, bool IsOwner, long MembershipGeneration)>> ListForUserIncludingRemovedAsync(
         Guid userId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Current members of one tenant (user id + owner flag only — no contact
+    /// channels). Trusted server-side callers only; the HTTP surface that
+    /// exposes it (branch assignable-members, D-153 R-02) authorizes first.
+    /// Default keeps existing implementers compiling; production overrides.
+    /// </summary>
+    Task<IReadOnlyList<(Guid UserId, bool IsOwner)>> ListMembersAsync(
+        Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<(Guid, bool)>>(Array.Empty<(Guid, bool)>());
 }
 
 /// <summary>Membership information returned by <see cref="ITenantMembershipReader"/>.</summary>

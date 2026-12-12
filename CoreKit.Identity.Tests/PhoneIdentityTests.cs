@@ -160,6 +160,63 @@ public sealed class PhoneIdentityTests : IDisposable
         Assert.Equal(_env.OwnerUserId, response.User.Id);
     }
 
+    // D-044 regression pin (owner report 2026-12-12: "login only work with
+    // mobile number, but not working on email"): BOTH identifiers are required
+    // working paths. Email login must succeed in every case/spacing spelling,
+    // exactly as phone login succeeds in every spelling above.
+    [Theory]
+    [InlineData("owner@example.com")]
+    [InlineData("Owner@Example.com")]
+    [InlineData("OWNER@EXAMPLE.COM")]
+    [InlineData("  owner@example.com  ")]
+    public async Task Login_ByEmail_Succeeds_InEveryCaseSpelling(string identifier)
+    {
+        var result = await _env.AuthService.LoginAsync(new LoginRequest
+        {
+            Email = identifier,
+            Password = "OwnerPass123!"
+        });
+
+        var response = ResultAssert.Ok(result);
+        Assert.Equal(_env.OwnerUserId, response.User.Id);
+    }
+
+    [Fact]
+    public async Task Register_PlusAddressedEmail_LoginByEmailAndMobile_BothSucceed()
+    {
+        // Plus-addressing, subdomain and hyphenated domain are valid login
+        // emails (EmailValidator) and must resolve after confirmation, with
+        // the mobile path working for the same account.
+        ResultAssert.Ok(await _registration.RegisterAsync(
+            Signup("Waqas.Test+shop@Mail.Example-Domain.com.pk", "03211234567")));
+
+        using (var db = _env.NewContext())
+        {
+            var user = await db.Users.SingleAsync(
+                u => u.NormalizedEmail == IdentityNormalizer.NormalizeEmail("waqas.test+shop@mail.example-domain.com.pk"));
+            user.EmailConfirmed = true;
+            await db.SaveChangesAsync();
+        }
+
+        var strict = new AuthService(
+            _env.UserRepository, _env.RefreshTokenRepository, _env.Hasher,
+            new FakeTokenService(), new FakeSessionIssuer(), _env.CurrentUser,
+            Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = true }),
+            _env.LockoutOptions, _env.Time, new FakeLoginRiskGate(),
+            NullLogger<AuthService>.Instance);
+
+        ResultAssert.Ok(await strict.LoginAsync(new LoginRequest
+        {
+            Email = "waqas.test+shop@mail.example-domain.com.pk",
+            Password = "SignupPass123!"
+        }));
+        ResultAssert.Ok(await strict.LoginAsync(new LoginRequest
+        {
+            Email = "03211234567",
+            Password = "SignupPass123!"
+        }));
+    }
+
     [Fact]
     public async Task Login_ByPhone_WithWrongPassword_GivesTheGenericFailure()
     {

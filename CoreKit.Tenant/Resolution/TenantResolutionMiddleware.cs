@@ -159,16 +159,35 @@ public sealed class TenantResolutionMiddleware
         await _next(context);
     }
 
-    private static async Task<TenantMemberInfo?> FindMembershipAsync(
+    private async Task<TenantMemberInfo?> FindMembershipAsync(
         HttpContext context,
         ITenantMembershipReader membershipReader,
         Guid tenantId,
         Guid userId,
         CancellationToken ct)
     {
-        using var systemScope = context.RequestServices
-            .GetService<CoreKit.Access.Contracts.IRlsSystemScope>()?.EnterSystem();
-        return await membershipReader.FindFreshAsync(tenantId, userId, ct);
+        // Fail closed: a membership lookup that cannot run — no request
+        // services in a partial composition, or the reader itself failing —
+        // denies access (403 via the null member path), never a 500 and
+        // never an accidental pass. The RLS system scope is still entered
+        // whenever it is available.
+        try
+        {
+            using var systemScope = context.RequestServices?
+                .GetService<CoreKit.Access.Contracts.IRlsSystemScope>()?.EnterSystem();
+            return await membershipReader.FindFreshAsync(tenantId, userId, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex,
+                "Membership lookup failed for user {UserId} in tenant {TenantId}; denying access",
+                userId, tenantId);
+            return null;
+        }
     }
 
     private static async Task WriteErrorAsync(HttpContext context, TenantError error)

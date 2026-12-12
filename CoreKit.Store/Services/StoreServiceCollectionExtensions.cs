@@ -36,7 +36,9 @@ public static class StoreServiceCollectionExtensions
         services.AddScoped<IStoreService>(sp => sp.GetRequiredService<StoreService>());
         services.AddScoped<CoreKit.Store.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<StoreService>());
         services.AddScoped<StoreResolver>();
-        services.AddScoped<IStoreBranchFactsReader, StoreBranchFactsReader>();
+        services.AddScoped<StoreBranchFactsReader>();
+        services.AddScoped<IStoreBranchFactsReader>(sp => sp.GetRequiredService<StoreBranchFactsReader>());
+        services.AddScoped<IStoreBranchScopeReader>(sp => sp.GetRequiredService<StoreBranchFactsReader>());
         services.AddScoped<IStoreResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IBranchResolver>(sp => sp.GetRequiredService<StoreResolver>());
         // Public-ordering program: the branch-table name read Orders

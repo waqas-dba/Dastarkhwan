@@ -72,17 +72,17 @@ public static class TenantRoleReconciliation
 
         // D-153: backfill branch role templates for existing branches
         // (idempotent, provision-once permissions).
-        var branchResolver = scope.ServiceProvider.GetService<IBranchResolver>();
+        var branchResolver = scope.ServiceProvider.GetService<IStoreBranchScopeReader>();
         if (branchResolver is not null)
         {
             foreach (var tenantId in tenantIds)
             {
                 try
                 {
-                    var branches = await branchResolver.ListBranchesAsync(tenantId, ct);
-                    if (branches.Count > 0)
+                    var branchIds = await branchResolver.ListBranchIdsAsync(tenantId, ct);
+                    if (branchIds.Count > 0)
                         await maintenance.ProvisionMissingScopesAsync(
-                            branches.Select(b => AccessScope.ForBranch(b.BranchId)).ToList(), ct);
+                            branchIds.Select(AccessScope.ForBranch).ToList(), ct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

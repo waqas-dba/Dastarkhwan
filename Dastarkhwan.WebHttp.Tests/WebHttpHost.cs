@@ -139,7 +139,9 @@ public sealed class WebHttpHost : IAsyncDisposable
 
         await app.StartAsync();
 
-        var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}") };
+        // Bounded client: a hung endpoint fails the test in 30s instead of
+        // HttpClient's 100s default stacking across the suite.
+        var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}"), Timeout = TimeSpan.FromSeconds(30) };
         return new WebHttpHost(app, directory, client);
     }
 
@@ -274,7 +276,8 @@ public sealed class WebHttpHost : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Client.Dispose();
-        await _app.StopAsync();
+        using var stopTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await _app.StopAsync(stopTimeout.Token);
         await _app.DisposeAsync();
         try { Directory.Delete(_directory, recursive: true); }
         catch (IOException) { /* best effort: temp files are per-run and disposable */ }

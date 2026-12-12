@@ -1322,6 +1322,28 @@ public interface IStoreBranchFactsReader
     Task<IReadOnlyList<StoreBranchFactsDto>> GetBranchFactsAsync(Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default);
 }
 
+/// <summary>Branch identity for Access composition (D-153): which tenant a
+/// branch belongs to and its lifecycle status. Deliberately NOT
+/// <see cref="IBranchResolver"/>: that resolver composes delivery settings
+/// through IDeliveryService, whose permission/branch-guard ports resolve
+/// back into Access — Access-adjacent callers (branch membership provider,
+/// branch scope validator, member-removal cleanup, startup reconciliation)
+/// depending on it closes a DI cycle that hangs host startup. This reader
+/// is backed by the DbContext-only facts reader, so it cannot cycle.
+/// Trusted server callers only; missing = null.</summary>
+public sealed record StoreBranchScopeDto(Guid BranchId, Guid TenantId, StoreBranchStatus Status);
+
+public interface IStoreBranchScopeReader
+{
+    /// <summary>Branch by id alone (the membership provider must learn the
+    /// branch's tenant); callers re-validate TenantId against the resolved
+    /// tenant. Never feed request input through this.</summary>
+    Task<StoreBranchScopeDto?> GetBranchScopeAsync(Guid branchId, CancellationToken ct = default);
+    /// <summary>Every branch id of the tenant (assignment cleanup /
+    /// role-template backfill).</summary>
+    Task<IReadOnlyList<Guid>> ListBranchIdsAsync(Guid tenantId, CancellationToken ct = default);
+}
+
 /// <summary>Current usage for safer plan downgrades (B-10), trusted server
 /// callers with explicit tenant. ActiveBranches counts Active branches;
 /// channel flags mean at least one non-Closed branch has it configured;

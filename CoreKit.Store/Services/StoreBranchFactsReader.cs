@@ -8,7 +8,7 @@ namespace CoreKit.Store.Services;
 /// from StoreResolver on purpose: StoreResolver composes delivery settings
 /// through IDeliveryService, whose branch port reads these facts — one
 /// class behind both would be a DI cycle. Explicit tenant, missing = null.</summary>
-public sealed class StoreBranchFactsReader : IStoreBranchFactsReader
+public sealed class StoreBranchFactsReader : IStoreBranchFactsReader, IStoreBranchScopeReader
 {
     private readonly StoreDbContext _db;
     public StoreBranchFactsReader(StoreDbContext db) => _db = db;
@@ -45,4 +45,17 @@ public sealed class StoreBranchFactsReader : IStoreBranchFactsReader
         return rows.Select(r => new StoreBranchFactsDto(r.Id, r.Name, r.Latitude, r.Longitude,
             r.StoreStatus == StoreStatus.Closed, r.BranchStatus == StoreBranchStatus.Closed)).ToArray();
     }
+
+    public async Task<StoreBranchScopeDto?> GetBranchScopeAsync(Guid branchId, CancellationToken ct = default)
+        => await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.Id == branchId)
+            .Select(x => new StoreBranchScopeDto(x.Id, x.TenantId, x.Status))
+            .FirstOrDefaultAsync(ct);
+
+    public async Task<IReadOnlyList<Guid>> ListBranchIdsAsync(Guid tenantId, CancellationToken ct = default)
+        => await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Select(x => x.Id)
+            .ToListAsync(ct);
 }

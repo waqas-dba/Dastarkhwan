@@ -16,11 +16,11 @@ namespace Dastarkhwan.Integration.Membership;
 public sealed class TenantDeletedToAccessCleanup : ITenantIntegrationEventHandler<TenantDeleted>
 {
     private readonly IAccessMaintenance _maintenance;
-    private readonly IBranchResolver? _branches;
+    private readonly IStoreBranchScopeReader? _branches;
 
     // Optional port, same partial-composition rule as member removal.
     public TenantDeletedToAccessCleanup(
-        IAccessMaintenance maintenance, IBranchResolver? branches = null)
+        IAccessMaintenance maintenance, IStoreBranchScopeReader? branches = null)
     {
         _maintenance = maintenance ?? throw new ArgumentNullException(nameof(maintenance));
         _branches = branches;
@@ -34,8 +34,8 @@ public sealed class TenantDeletedToAccessCleanup : ITenantIntegrationEventHandle
         // deleted tenant too — remove their roles/assignments as well.
         if (_branches is not null)
         {
-            foreach (var branch in await _branches.ListBranchesAsync(integrationEvent.TenantId, ct))
-                await _maintenance.RemoveScopeAsync(AccessScope.ForBranch(branch.BranchId), ct);
+            foreach (var branchId in await _branches.ListBranchIdsAsync(integrationEvent.TenantId, ct))
+                await _maintenance.RemoveScopeAsync(AccessScope.ForBranch(branchId), ct);
         }
     }
 }

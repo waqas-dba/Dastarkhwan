@@ -19,13 +19,13 @@ namespace Dastarkhwan.Integration.Membership;
 public sealed class TenantMemberRemovedToAccessMaintenance : ITenantIntegrationEventHandler<TenantMemberRemoved>
 {
     private readonly IAccessMaintenance _maintenance;
-    private readonly IBranchResolver? _branches;
+    private readonly IStoreBranchScopeReader? _branches;
 
-    // IBranchResolver is an optional port: partial compositions without
+    // IStoreBranchScopeReader is an optional port: partial compositions without
     // Store still remove tenant-scope access; branch-scope cleanup below
     // runs wherever Store is composed (the full host).
     public TenantMemberRemovedToAccessMaintenance(
-        IAccessMaintenance maintenance, IBranchResolver? branches = null)
+        IAccessMaintenance maintenance, IStoreBranchScopeReader? branches = null)
     {
         _maintenance = maintenance ?? throw new ArgumentNullException(nameof(maintenance));
         _branches = branches;
@@ -45,9 +45,9 @@ public sealed class TenantMemberRemovedToAccessMaintenance : ITenantIntegrationE
         // tenants' branches are untouched: the branch list is tenant-scoped.
         if (_branches is not null)
         {
-            foreach (var branch in await _branches.ListBranchesAsync(integrationEvent.TenantId, ct))
+            foreach (var branchId in await _branches.ListBranchIdsAsync(integrationEvent.TenantId, ct))
                 await _maintenance.RemoveUserAsync(
-                    AccessScope.ForBranch(branch.BranchId), integrationEvent.UserId, ct);
+                    AccessScope.ForBranch(branchId), integrationEvent.UserId, ct);
         }
     }
 }

@@ -15,14 +15,18 @@ namespace Dastarkhwan.Integration.Membership;
 /// </summary>
 public sealed class BranchScopeMembershipProvider : IScopeMembershipProvider
 {
-    private readonly IBranchResolver? _branches;
+    private readonly IStoreBranchScopeReader? _branches;
     private readonly ITenantMembershipReader _members;
 
-    // IBranchResolver is an optional port (the BranchAccessGuard validator
-    // precedent): partial compositions without Store (e.g. Tenant-only test
-    // hosts) must still activate every IScopeMembershipProvider, and branch
-    // membership then fails closed (null) instead of breaking tenant access.
-    public BranchScopeMembershipProvider(ITenantMembershipReader members, IBranchResolver? branches = null)
+    // IStoreBranchScopeReader is an optional port (the BranchAccessGuard
+    // validator precedent): partial compositions without Store (e.g.
+    // Tenant-only test hosts) must still activate every
+    // IScopeMembershipProvider, and branch membership then fails closed
+    // (null) instead of breaking tenant access. It is deliberately the
+    // DbContext-only scope reader, never IBranchResolver: the resolver
+    // composes IDeliveryService, whose ports resolve back into Access, so
+    // depending on it here closes a DI cycle that hangs host startup.
+    public BranchScopeMembershipProvider(ITenantMembershipReader members, IStoreBranchScopeReader? branches = null)
     {
         _branches = branches;
         _members = members;
@@ -34,7 +38,7 @@ public sealed class BranchScopeMembershipProvider : IScopeMembershipProvider
     {
         if (_branches is null)
             return null;
-        var branch = await _branches.GetBranchByIdAsync(scopeId, ct);
+        var branch = await _branches.GetBranchScopeAsync(scopeId, ct);
         if (branch is null)
             return null;
         var member = await _members.FindFreshAsync(branch.TenantId, userId, ct);
@@ -51,18 +55,18 @@ public sealed class BranchScopeMembershipProvider : IScopeMembershipProvider
 /// Store's public resolver; foreign ≡ missing.</summary>
 public sealed class BranchScopeValidator : IBranchScopeValidator
 {
-    private readonly IBranchResolver? _branches;
+    private readonly IStoreBranchScopeReader? _branches;
 
     // Optional port, fail closed when Store is not composed (see provider).
-    public BranchScopeValidator(IBranchResolver? branches = null) => _branches = branches;
+    public BranchScopeValidator(IStoreBranchScopeReader? branches = null) => _branches = branches;
 
     public async Task<BranchScopeInfo?> ValidateAsync(
         Guid tenantId, Guid branchId, CancellationToken ct = default)
     {
         if (_branches is null)
             return null;
-        var branch = await _branches.GetBranchAsync(tenantId, branchId, ct);
-        return branch is null
+        var branch = await _branches.GetBranchScopeAsync(branchId, ct);
+        return branch is null || branch.TenantId != tenantId
             ? null
             : new BranchScopeInfo(branch.BranchId, branch.TenantId, branch.Status.ToString());
     }

@@ -45,8 +45,9 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         var result = await _service.ListKnownEntitlementKeysAsync();
         Assert.True(result.IsSuccess);
         var byKey = result.Value!.ToDictionary(x => x.Key);
-        Assert.Equal(8, byKey.Count); // + store.custom_domain (D-150)
+        Assert.Equal(9, byKey.Count); // + store.max_employees_per_branch (D-154)
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_branches"].Type);
+        Assert.Equal(EntitlementType.Numeric, byKey["store.max_employees_per_branch"].Type);
         foreach (var key in new[]
                  {
                      "ordering.dine_in", "ordering.takeaway", "ordering.whatsapp",

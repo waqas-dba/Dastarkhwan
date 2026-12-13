@@ -11,7 +11,11 @@ public sealed class RefreshTokenConfiguration : IEntityTypeConfiguration<Refresh
 {
     public void Configure(EntityTypeBuilder<RefreshToken> builder)
     {
-        builder.ToTable("Identity_RefreshTokens");
+        // AUTH-PL-07: the purpose vocabulary is closed at the database too,
+        // so a stray writer can never mint a family neither surface owns.
+        builder.ToTable("Identity_RefreshTokens", t => t.HasCheckConstraint(
+            "CK_Identity_RefreshTokens_Purpose",
+            "\"Purpose\" IN ('tenant', 'platform')"));
 
         builder.HasKey(x => x.Id);
         builder.Property(x => x.Id).ValueGeneratedNever();
@@ -20,7 +24,8 @@ public sealed class RefreshTokenConfiguration : IEntityTypeConfiguration<Refresh
 
         builder.Property(x => x.FamilyId).IsRequired();
 
-        builder.Property(x => x.RevokedReason);
+        // AUTH-PL-07: bounded reason vocabulary (RefreshTokenRevokedReasons).
+        builder.Property(x => x.RevokedReason).HasMaxLength(64);
 
         // T5 remember-me. Deliberately NO HasDefaultValue here: EF treats
         // the CLR default as the "unset" sentinel for a store-defaulted

@@ -87,6 +87,13 @@ public sealed class RefreshTokenRepository : IRefreshTokenRepository
                 .SetProperty(t => t.RevokedAt, (DateTime?)now)
                 .SetProperty(t => t.RevokedReason, reason), ct);
 
+    public Task<int> RevokeAllForUserByPurposeAsync(Guid userId, string purpose, string reason, DateTime now, CancellationToken ct = default)
+        => _db.RefreshTokens
+            .Where(t => t.UserId == userId && t.Purpose == purpose && t.RevokedAt == null)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(t => t.RevokedAt, (DateTime?)now)
+                .SetProperty(t => t.RevokedReason, reason), ct);
+
     public async Task<bool> HasActiveTokenInFamilyAsync(Guid familyId, DateTime now, CancellationToken ct = default)
         => await _db.RefreshTokens
             .AnyAsync(t => t.FamilyId == familyId && t.RevokedAt == null && t.ExpiresAt > now, ct);
@@ -146,10 +153,25 @@ public sealed class RefreshTokenRepository : IRefreshTokenRepository
 
                     var grace = reuseGrace > TimeSpan.Zero ? reuseGrace : TimeSpan.Zero;
 
+                    // REV-A-03: 409 (concurrent rotation) only while the
+                    // family is actually alive — an active successor the
+                    // loser can retry with. If the family has no active
+                    // token (logout/revocation/expiry already ended it),
+                    // this presentation is invalid/replay, not a retryable
+                    // race. Future revokedAt (clock skew between writers)
+                    // is clamped: small skew counts as "just now", skew
+                    // beyond the grace window is not a benign race.
+                    var elapsed = previous is { RevokedAt: { } revokedAtValue }
+                        ? now - revokedAtValue
+                        : TimeSpan.MaxValue;
                     if (grace > TimeSpan.Zero
-                        && previous is { RevokedAt: { } revokedAt }
+                        && previous is { RevokedAt: not null }
                         && previous.RevokedReason == RefreshTokenRevokedReasons.Rotated
-                        && now - revokedAt <= grace)
+                        && elapsed <= grace
+                        && elapsed >= -grace
+                        && await _db.RefreshTokens.AnyAsync(
+                            t => t.FamilyId == familyId && t.RevokedAt == null && t.ExpiresAt > now,
+                            innerCt))
                     {
                         await transaction.RollbackAsync(innerCt);
                         return RotationResult.ConcurrentRotation;

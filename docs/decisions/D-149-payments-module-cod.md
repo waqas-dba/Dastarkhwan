@@ -58,7 +58,7 @@ controls.
    possible through the refund path (it records money returned, it does
    not create a new online/manual payment channel).
 5. **Login persistence / logout window (A-14):** refresh is a persistent
-   rotating HttpOnly cookie (30-day token, 90-day family cap, reuse
+   rotating HttpOnly cookie (14-day sliding token, 90-day family cap, reuse
    detection); the refresh token is cookie-only and never in JSON (A-01).
    Logout revokes the refresh family; an already-issued access token
    remains valid for its short 15-minute life — accepted, documented

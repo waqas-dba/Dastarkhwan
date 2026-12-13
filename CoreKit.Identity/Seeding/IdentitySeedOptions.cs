@@ -49,4 +49,15 @@ public sealed class IdentitySeedOptions
     /// once any platform member exists.
     /// </summary>
     public string? MfaEnrollmentToken { get; set; }
+    /// </summary>
+
+    /// <summary>
+    /// AUTH-PL-04: the seeded administrator's password is a bootstrap
+    /// secret (it travelled through env vars / deployment notes), so by
+    /// default the account is created with MustChangePassword=true: the
+    /// first sign-in must rotate it (tenant login → change-password)
+    /// before the account can use the platform surface. Setting this
+    /// false is for throwaway test harnesses only.
+    /// </summary>
+    public bool MustChangePassword { get; set; } = true;
 }

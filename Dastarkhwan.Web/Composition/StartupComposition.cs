@@ -29,6 +29,25 @@ public static class StartupComposition
     /// </summary>
     public static async Task ValidateDatabaseAsync(this WebApplication app)
     {
+        // AUTH-PL-03: platform security posture guard + posture log line,
+        // before any database work so a weakened production config fails
+        // fast with the exact shortfall named.
+        var postureLogger = app.Services.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("Dastarkhwan.Startup");
+        foreach (var line in PlatformSecurityPosture.Validate(
+            app.Environment.IsDevelopment(),
+            app.Configuration.GetValue<bool>("Identity:PlatformTotp:RequireMfa"),
+            app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? true,
+            app.Configuration.GetValue<bool>(PlatformSecurityPosture.AcknowledgementKey),
+            app.Configuration.GetValue<bool>("Identity:Seed:Enabled"),
+            app.Configuration.GetValue<bool?>("Identity:Seed:MustChangePassword") ?? true))
+        {
+            if (line.StartsWith("WARNING", StringComparison.Ordinal))
+                postureLogger.LogWarning("{Posture}", line);
+            else
+                postureLogger.LogInformation("{Posture}", line);
+        }
+
         if (app.Environment.IsDevelopment())
         {
             using var scope = app.Services.CreateScope();

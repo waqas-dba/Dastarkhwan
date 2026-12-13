@@ -1,4 +1,4 @@
-using CoreKit.Identity.Constants;
+﻿using CoreKit.Identity.Constants;
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
@@ -86,7 +86,20 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             return IdentityErrors.InvalidCredentials;
         var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null) return authError!;
-        if (!_currentUser.IsAuthenticated || _currentUser.UserId != user.Id
+        // REV-C-06: password + membership proven, so the must-change
+        // signal is safe to distinguish — and enrollment must not begin
+        // (staging a secret) until the bootstrap password is rotated.
+        if (user.MustChangePassword)
+            return IdentityErrors.MustChangePassword;
+        // AUTH-PL-01 (critical): the session leg must be a PLATFORM-audience
+        // principal. The pipeline authenticates the default (tenant) scheme
+        // first and only replaces the principal when PlatformBearer succeeds,
+        // and this route group is anonymous — so a tenant-audience token for
+        // the same user (which may even carry platform_admin via the claims
+        // contributor) otherwise survives into this check and satisfies it.
+        // IsAuthenticated + UserId + membership is NOT enough: require
+        // aud == platform audience AND platform_admin == true AND sub match.
+        if (!HasPlatformSessionFor(user.Id)
             || !await _members.IsPlatformMemberAsync(user.Id, ct))
             return IdentityErrors.InvalidCredentials;
         return await BeginEnrollmentCoreAsync(user, ct);
@@ -152,23 +165,48 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         if (!TokenMatches(storedHash, OpaqueToken.Hash(enrollmentToken ?? string.Empty)))
             return IdentityErrors.InvalidCredentials;
 
+        // AUTH-PL-08: verify password + membership BEFORE consuming. The
+        // token alone is never sufficient: the member completes the SAME
+        // authentication as the password path (password + captcha + platform
+        // membership + active account) before enrollment begins — and a
+        // wrong password (or withdrawn membership) must not burn the
+        // single-use token the admin issued.
+        var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
+        if (user is null) return authError!;
+        if (user.Id != candidate.Id)
+            return IdentityErrors.InvalidCredentials;
+
+        // REV-C-03: a session that IS presented must be a platform-audience
+        // session for this same user (mirrors confirm) — refused BEFORE
+        // the token is consumed, so a stray tenant/other-user session in
+        // the browser cannot burn the single-use token.
+        if (PresentedPrincipalIsAuthenticated() && !HasPlatformSessionFor(user.Id))
+            return IdentityErrors.InvalidCredentials;
+        // REV-C-06: rotate the bootstrap password first; the token is
+        // preserved for the retry after rotation (REV-C-01 ceremony).
+        if (user.MustChangePassword)
+            return IdentityErrors.MustChangePassword;
+        // REV-C-05: already-enrolled is decided BEFORE consumption, so an
+        // outstanding token is not burned by a doomed enrollment attempt.
+        if (user.PlatformTotpEnabled)
+            return IdentityErrors.Conflict("Platform MFA is already enabled. Contact another platform owner to reset it.");
+
         // Consume atomically, single-use: the conditional update only lands while the
-        // row still carries the exact hash that was just validated, so a racing second
-        // use (or a re-issuance in between) loses and answers generically — the same
-        // expected-state discipline as TryConsumeStoredCodeAsync.
+        // row still carries the exact hash that was just validated AND is still
+        // unexpired (REV-C-05: the expiry check above is a read; this predicate
+        // is the atomic one), so a racing second use (or a re-issuance, or the
+        // expiry instant passing mid-request) loses and answers generically —
+        // the same expected-state discipline as TryConsumeStoredCodeAsync.
+        var consumeNow = _time.GetUtcNow().UtcDateTime;
         var consumed = await _db.Users
-            .Where(x => x.Id == candidate.Id && x.EnrollmentToken == storedHash)
+            .Where(x => x.Id == candidate.Id && x.EnrollmentToken == storedHash
+                && x.EnrollmentTokenExpiresAt > consumeNow)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(x => x.EnrollmentToken, (string?)null)
                 .SetProperty(x => x.EnrollmentTokenExpiresAt, (DateTime?)null), ct);
         if (consumed != 1)
             return IdentityErrors.InvalidCredentials;
 
-        // The token alone is never sufficient: the member completes the SAME
-        // authentication as the password path (password + captcha + platform
-        // membership + active account) before enrollment begins.
-        var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
-        if (user is null) return authError!;
         return await BeginEnrollmentCoreAsync(user, ct);
     }
 
@@ -238,11 +276,34 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             return IdentityErrors.InvalidCredentials;
         var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null) return authError!;
+        // AUTH-PL-01 defense-in-depth: confirmation may legitimately arrive
+        // with NO session (setup-with-token flow), but a session that IS
+        // presented must be a platform-audience session for this same user —
+        // a tenant-audience token must not ride along here either.
+        if (PresentedPrincipalIsAuthenticated() && !HasPlatformSessionFor(user.Id))
+            return IdentityErrors.InvalidCredentials;
+        // REV-C-06: refuse before the TOTP step is consumed.
+        if (user.MustChangePassword)
+            return IdentityErrors.MustChangePassword;
         if (user.PlatformTotpSecret is null || user.PlatformTotpEnabled ||
             !await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: true, ct))
             return IdentityErrors.InvalidCredentials;
+        // REV-C-02: the enable update bumped SecurityVersion; drop the
+        // cached (secver, active, must-change) triple so pre-enrollment
+        // access tokens fail validation immediately, not at cache expiry.
+        _cache?.Remove(SecurityVersionCacheKeys.For(user.Id));
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformMfaEnrollmentConfirmed, user.Id, null, ct);
-        return IssuePlatformToken(user);
+        // AUTH-PL-10: enrollment is a credential-posture change — every
+        // pre-enrollment platform-purpose family dies before the
+        // post-enrollment session is issued, so a remembered cookie minted
+        // under password-only trust cannot outlive MFA enrollment.
+        await _refreshTokens.RevokeAllForUserByPurposeAsync(
+            user.Id, Entities.RefreshTokenPurposes.Platform,
+            RefreshTokenRevokedReasons.MfaEnrolled, _time.GetUtcNow().UtcDateTime, ct);
+        // AUTH-BE-02: honour rememberMe exactly like platform login —
+        // absent = access token only, true = persistent family,
+        // false = session-only family.
+        return await IssuePlatformTokenAsync(user, request.RememberMe, ct);
     }
 
     public async Task<IdentityResult<PlatformAuthResponse>> LoginAsync(PlatformAuthRequest request, CancellationToken ct = default)
@@ -252,6 +313,16 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);
         if (user is null)
             return authError!;
+        // REV-C-06: a must-change account (fresh seeded admin) gets the
+        // distinct signal and NO session/cookie, ahead of the MFA signal:
+        // rotate on the tenant surface first, then enroll (REV-C-01).
+        if (user.MustChangePassword)
+        {
+            _logger.LogWarning(
+                "Platform sign-in refused for user {UserId}: password change is required first (auth.must_change_password).",
+                user.Id);
+            return IdentityErrors.MustChangePassword;
+        }
         if (!user.PlatformTotpEnabled)
         {
             // D-145 (owner decision): MFA is optional for platform admins.
@@ -340,6 +411,17 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             return IdentityErrors.InvalidRefreshToken;
         }
 
+        // REV-C-06: same distinct refusal as login; no cookie is issued.
+        // (Password rotation revokes every family, so this family is
+        // already dead once the user complies.)
+        if (token.User.MustChangePassword)
+        {
+            _logger.LogWarning(
+                "Platform refresh refused for user {UserId}: password change is required first (auth.must_change_password).",
+                token.UserId);
+            return IdentityErrors.MustChangePassword;
+        }
+
         if (!token.User.PlatformTotpEnabled && _totpOptions.RequireMfa)
         {
             _logger.LogWarning(
@@ -380,7 +462,10 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             if (rotation == RotationResult.ReplayDetected)
                 await _audit.RecordAsync(
                     IdentityAuditEventTypes.RefreshTokenReuseDetected, token.UserId, null, ct);
-            return IdentityErrors.InvalidRefreshToken;
+            // AUTH-BE-01: concurrent rotation inside grace = retryable 409.
+            return rotation == RotationResult.ConcurrentRotation
+                ? IdentityErrors.RefreshConcurrent
+                : IdentityErrors.InvalidRefreshToken;
         }
 
         var access = CreatePlatformAccessToken(token.User);
@@ -473,6 +558,12 @@ internal sealed class PlatformAuthService : IPlatformAuthService
     {
         if (!_currentUser.IsAuthenticated || _currentUser.UserId is not { } userId)
             return IdentityErrors.NotAuthenticated;
+        // REV-C-03: JTI revocation is a platform-session act. A tenant-
+        // audience (or other-user) principal presented here must not
+        // blocklist a JTI — only a platform-audience session for the
+        // same user may revoke its own token.
+        if (!HasPlatformSessionFor(userId))
+            return IdentityErrors.NotAuthenticated;
 
         var context = _httpContextAccessor.HttpContext;
         if (context is null) return IdentityErrors.NotFound("Request context");
@@ -492,6 +583,32 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         await _audit.RecordAsync(CoreKit.Identity.Constants.IdentityAuditEventTypes.PlatformTokenRevoked, userId, null, ct);
         return CoreKit.Identity.Common.IdentityResult.Success();
     }
+
+    /// <summary>
+    /// AUTH-PL-01: true only when the presented principal is an authenticated
+    /// PLATFORM-audience session for <paramref name="userId"/>: sub matches,
+    /// an aud claim equals the configured platform audience, and
+    /// platform_admin is true. A tenant-audience token fails on aud even
+    /// when the claims contributor stamped platform_admin on it.
+    /// </summary>
+    private bool HasPlatformSessionFor(Guid userId)
+    {
+        var principal = _httpContextAccessor.HttpContext?.User;
+        if (principal?.Identity?.IsAuthenticated != true)
+            return false;
+        var sub = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value
+                  ?? principal.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (!Guid.TryParse(sub, out var principalUserId) || principalUserId != userId)
+            return false;
+        var hasPlatformAudience = principal.FindAll(JwtRegisteredClaimNames.Aud)
+            .Any(c => string.Equals(c.Value, _jwt.PlatformAudience, StringComparison.Ordinal));
+        var isPlatformAdmin = principal.FindAll(PlatformAdminClaim)
+            .Any(c => string.Equals(c.Value, "true", StringComparison.OrdinalIgnoreCase));
+        return hasPlatformAudience && isPlatformAdmin;
+    }
+
+    private bool PresentedPrincipalIsAuthenticated()
+        => _httpContextAccessor.HttpContext?.User?.Identity?.IsAuthenticated == true;
 
     /// <summary>
     /// Password-authenticates and proves platform membership. On failure
@@ -664,8 +781,18 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             return false;
         }
 
+        // REV-C-02: enabling MFA is a credential-posture change, so the
+        // enable update is ALSO guarded on the expected SecurityVersion
+        // and bumps it atomically in the same statement. Any in-flight
+        // login/refresh still carrying the old version then fails its
+        // guarded issuance/rotation closed, and pre-enrollment access
+        // tokens (old secver claim) stop validating. Ordinary TOTP
+        // consumption (enableMfa: false) must NOT bump — it happens on
+        // every platform login.
+        var expectedSecurityVersion = user.SecurityVersion;
         var userAtExpectedMfaState = _db.Users.Where(x => x.Id == user.Id &&
             x.PlatformTotpSecret == encryptedSecret && x.PlatformTotpEnabled == user.PlatformTotpEnabled &&
+            (!enableMfa || x.SecurityVersion == expectedSecurityVersion) &&
             (x.PlatformTotpLastUsedStep == null || x.PlatformTotpLastUsedStep < step));
         var updated = enableMfa
             ? await userAtExpectedMfaState.ExecuteUpdateAsync(setters => setters
@@ -673,6 +800,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
                 .SetProperty(x => x.PlatformTotpEnabled, true)
                 .SetProperty(x => x.PlatformTotpFailedCount, 0)
                 .SetProperty(x => x.PlatformTotpLockoutEnd, (DateTime?)null)
+                .SetProperty(x => x.SecurityVersion, x => x.SecurityVersion + 1)
                 .SetProperty(x => x.PlatformTotpSecret, upgradedSecret ?? encryptedSecret), ct)
             : await userAtExpectedMfaState.ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.PlatformTotpLastUsedStep, (long?)step)
@@ -694,7 +822,13 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             user.PlatformTotpSecret = upgradedSecret;
             _logger.LogInformation("Platform MFA secret for user {UserId} upgraded to the dedicated TOTP key.", user.Id);
         }
-        if (enableMfa) user.PlatformTotpEnabled = true;
+        if (enableMfa)
+        {
+            user.PlatformTotpEnabled = true;
+            // Keep the in-memory copy at the bumped version so the
+            // post-enrollment session is issued under the NEW secver.
+            user.SecurityVersion = expectedSecurityVersion + 1;
+        }
         return true;
     }
 

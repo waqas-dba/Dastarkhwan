@@ -20,8 +20,35 @@ public static class IdentityErrors
         IdentityErrorKind.Forbidden, "auth.mfa_enrollment_required",
         "Authenticator setup is required before platform sign-in. Please set up your authenticator app first.");
 
+    /// <summary>
+    /// REV-C-01/C-06: platform sign-in/refresh/MFA-confirm with a CORRECT
+    /// password (or a valid platform family) for an account still flagged
+    /// MustChangePassword — e.g. the freshly seeded sole administrator.
+    /// Machine-readable so the client routes to tenant-login →
+    /// change-password instead of looping on a generic credential failure.
+    /// Safe to distinguish for the same reason as
+    /// <see cref="MfaEnrollmentRequired"/>: only reachable after password
+    /// authentication AND platform membership (or a valid platform family)
+    /// have been proven. No session/cookie is issued with this refusal.
+    /// </summary>
+    public static readonly IdentityError MustChangePassword = new(
+        IdentityErrorKind.Forbidden, "auth.must_change_password",
+        "You must change your password before using the platform. Please sign in and change your password first.");
+
     public static readonly IdentityError InvalidRefreshToken = new(
         IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token", "The refresh token is not valid. Please sign in again.");
+
+    /// <summary>
+    /// AUTH-BE-01: the presented refresh token was rotated moments ago by a
+    /// concurrent request (two tabs, a retried request) and is still inside
+    /// the reuse-grace window. 409, NOT 401: the session family is alive,
+    /// so the client must retry with the rotated cookie instead of
+    /// clearing the session. Beyond the grace window the same presentation
+    /// is replay and answers InvalidRefreshToken with the family revoked.
+    /// </summary>
+    public static readonly IdentityError RefreshConcurrent = new(
+        IdentityErrorKind.Conflict, "auth.refresh_concurrent",
+        "This session was refreshed by another request. Please retry.");
 
     public static readonly IdentityError NotAuthenticated = new(
         IdentityErrorKind.Unauthorized, "auth.not_authenticated", "You are not signed in.");

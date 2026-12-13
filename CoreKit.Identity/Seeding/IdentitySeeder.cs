@@ -114,6 +114,8 @@ public sealed class IdentitySeeder
             return null;
         }
 
+        var now = _time.GetUtcNow().UtcDateTime;
+
         var user = new User
         {
             Id = Guid.NewGuid(),
@@ -125,7 +127,9 @@ public sealed class IdentitySeeder
             DisplayName = _options.AdminDisplayName,
             IsActive = true,
             EmailConfirmed = true,
-            CreatedAt = _time.GetUtcNow().UtcDateTime
+            // AUTH-PL-04: bootstrap password must be rotated on first use.
+            MustChangePassword = _options.MustChangePassword,
+            CreatedAt = now
         };
 
         // Store ONLY the hash of the one-time bootstrap enrollment token
@@ -139,8 +143,9 @@ public sealed class IdentitySeeder
         if (bootstrapTokenIssued)
         {
             user.EnrollmentToken = OpaqueToken.Hash(bootstrapToken!);
-            user.EnrollmentTokenExpiresAt =
-                _time.GetUtcNow().UtcDateTime.AddHours(_totpOptions.EnrollmentTokenHours);
+            var tokenHours = _totpOptions.EnrollmentTokenHours > 0
+                ? _totpOptions.EnrollmentTokenHours : 24;
+            user.EnrollmentTokenExpiresAt = now.AddHours(tokenHours);
         }
 
         _db.Users.Add(user);
@@ -151,8 +156,11 @@ public sealed class IdentitySeeder
         {
             _logger.LogWarning(
                 "A one-time MFA enrollment token was provisioned for the first administrator {UserId} " +
-                "(expires {ExpiresAt:u}). Complete enrollment via POST /platform/auth/mfa/setup-with-token, " +
-                "confirm the authenticator code, then remove ALL Identity__Seed__* variables and restart.",
+                "(expires {ExpiresAt:u}). Ceremony: (1) sign in on the tenant surface and change the " +
+                "seed password (AUTH-PL-04 must-change refuses every platform path until rotated; the " +
+                "token is preserved), (2) complete enrollment via POST /platform/auth/mfa/setup-with-token " +
+                "with the new password + token, (3) confirm the authenticator code, then remove ALL " +
+                "Identity__Seed__* variables and restart.",
                 user.Id, user.EnrollmentTokenExpiresAt);
             if (_audit is not null)
                 await _audit.RecordAsync(
@@ -162,7 +170,8 @@ public sealed class IdentitySeeder
         {
             _logger.LogWarning(
                 "No MFA enrollment token was provisioned for the first administrator {UserId} " +
-                "(Identity:PlatformTotp:RequireMfa is off). Enroll an authenticator before RequireMfa is switched on.",
+                "(Identity:PlatformTotp:RequireMfa is off). Change the seed password on the tenant " +
+                "surface, sign in to the platform and enroll an authenticator before RequireMfa is switched on.",
                 user.Id);
         }
         return user.Id;

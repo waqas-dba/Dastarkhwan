@@ -155,7 +155,7 @@ public static class ServiceCollectionExtensions
 
         services.AddOptions<IdentityRateLimitOptions>()
             .Bind(configuration.GetSection(IdentityRateLimitOptions.SectionName))
-            .Validate(o => o.PermitLimit >= 1 && o.WindowSeconds >= 1, "Identity:RateLimit values must be positive.");
+            .Validate(o => o.PermitLimit >= 1 && o.RefreshPermitLimit >= 1 && o.WindowSeconds >= 1, "Identity:RateLimit values must be positive.");
 
         services.AddOptions<IdentityEmailVerificationOptions>()
             .Bind(configuration.GetSection(IdentityEmailVerificationOptions.SectionName))
@@ -328,6 +328,28 @@ public static class ServiceCollectionExtensions
                 return RateLimitPartition.GetFixedWindowLimiter(client, _ => new FixedWindowRateLimiterOptions
                 {
                     PermitLimit = settings.PermitLimit,
+                    Window = TimeSpan.FromSeconds(settings.WindowSeconds),
+                    QueueLimit = 0
+                });
+            });
+
+            // AUTH-BE-04: refresh has its own higher per-IP limit (cookie
+            // possession, not credential guessing). Partitioned by IP +
+            // path like AuthPolicy so tenant and platform refresh do not
+            // share one bucket.
+            limiter.AddPolicy(IdentityRateLimiting.RefreshPolicy, httpContext =>
+            {
+                var settings = httpContext.RequestServices.GetRequiredService<IOptions<IdentityRateLimitOptions>>().Value;
+
+                if (!settings.Enabled)
+                    return RateLimitPartition.GetNoLimiter("identity-refresh-unlimited");
+
+                var normalizedPath = (httpContext.Request.Path.Value ?? string.Empty).TrimEnd('/').ToLowerInvariant();
+                var client = (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown") + ":" + normalizedPath;
+
+                return RateLimitPartition.GetFixedWindowLimiter(client, _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = settings.RefreshPermitLimit,
                     Window = TimeSpan.FromSeconds(settings.WindowSeconds),
                     QueueLimit = 0
                 });

@@ -1,9 +1,10 @@
-using CoreKit.Identity.Extensions;
+﻿using CoreKit.Identity.Extensions;
 using CoreKit.Identity.Repositories;
 using CoreKit.Identity.Seeding;
 using FluentValidation;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Identity.Tests;
 
@@ -32,6 +33,67 @@ public sealed class AuditRemediationIdentityTests
         var user = await env.Db.Users.SingleAsync(u => u.Id == id);
         Assert.Equal("root@example.com", user.Email);
         Assert.True(user.EmailConfirmed);
+        // AUTH-PL-04: the bootstrap password must be rotated on first use.
+        Assert.True(user.MustChangePassword);
+    }
+
+    [Fact]
+    public async Task Seeder_stores_operator_bootstrap_token_hash_only_and_never_logs_it()
+    {
+        // REV-C-01 reconciled with Phase 2 Lane C: ONE ceremony. The
+        // operator generates the one-time enrollment token and supplies
+        // it via Identity:Seed:MfaEnrollmentToken; the seeder stores
+        // only its hash + expiry, the raw value appears in NO log line,
+        // and the admin is must-change-password (AUTH-PL-04). A later
+        // start (user exists) issues nothing and changes nothing.
+        using var env = new TestEnv();
+        var logger = new CapturingLogger<IdentitySeeder>();
+        var raw = Convert.ToBase64String(Enumerable.Repeat((byte)23, 32).ToArray());
+        IdentitySeeder SeederWithLogger() => new(
+            env.Db, env.Hasher, env.Time,
+            Options.Create(new IdentitySeedOptions
+            {
+                Enabled = true,
+                AdminEmail = "root@example.com",
+                AdminMobile = "03001999999",
+                AdminPassword = "SeedPass123!x",
+                AdminDisplayName = "Administrator",
+                MfaEnrollmentToken = raw
+            }),
+            logger,
+            Options.Create(new CoreKit.Identity.Settings.PlatformTotpOptions
+            {
+                RequireMfa = true
+            }));
+
+        var id = await SeederWithLogger().SeedAsync();
+        Assert.NotNull(id);
+        var user = await env.Db.Users.AsNoTracking().SingleAsync(u => u.Id == id);
+        Assert.Equal(OpaqueToken.Hash(raw), user.EnrollmentToken);
+        Assert.Equal(env.Time.GetUtcNow().UtcDateTime.AddHours(24), user.EnrollmentTokenExpiresAt);
+        Assert.True(user.MustChangePassword);
+        Assert.DoesNotContain(logger.Lines,
+            l => l.Message.Contains(raw, StringComparison.Ordinal));
+        Assert.Contains(logger.Lines, l => l.Level == LogLevel.Warning
+            && l.Message.Contains("setup-with-token", StringComparison.Ordinal));
+
+        // Later start: no creation, no token issued/logged, hash untouched.
+        logger.Lines.Clear();
+        Assert.Null(await SeederWithLogger().SeedAsync());
+        Assert.DoesNotContain(logger.Lines,
+            l => l.Message.Contains(raw, StringComparison.Ordinal));
+        var after = await env.Db.Users.AsNoTracking().SingleAsync(u => u.Id == id);
+        Assert.Equal(user.EnrollmentToken, after.EnrollmentToken);
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Lines { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+            => Lines.Add((logLevel, formatter(state, exception)));
     }
 
     [Fact]

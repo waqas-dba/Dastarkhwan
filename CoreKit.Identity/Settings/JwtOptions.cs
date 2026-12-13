@@ -12,7 +12,7 @@ public sealed class JwtOptions
     public int PlatformAccessTokenMinutes { get; set; } = 10;
     public int AccessTokenMinutes { get; set; } = 15;
 
-    /// <summary>Sliding lifetime of each refresh token.</summary>
+    /// <summary>Sliding lifetime of each refresh token (14d, AUTH-BE-06).</summary>
     public int RefreshTokenDays { get; set; } = 14;
 
     /// <summary>
@@ -23,7 +23,8 @@ public sealed class JwtOptions
 
     /// <summary>
     /// How long after a rotation the previous token may be presented again without being treated as theft
-    /// (two tabs, a retried request). The late caller gets a normal 401 and the family stays alive.
+    /// (two tabs, a retried request). The late caller gets a retryable 409
+    /// (auth.refresh_concurrent, AUTH-BE-01) and the family stays alive.
     /// </summary>
     public int RefreshReuseGraceSeconds { get; set; } = 10;
 

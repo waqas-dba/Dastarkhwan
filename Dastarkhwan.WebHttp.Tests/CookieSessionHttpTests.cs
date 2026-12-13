@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -101,12 +101,14 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
             Assert.False(doc.RootElement.TryGetProperty("refreshToken", out _),
                 $"Refresh body leaked the refresh token: {refreshedBody}");
 
-        // Replaying the rotated-out token is refused (401). It lands inside
-        // the reuse-grace window, so the family stays alive — proven by the
-        // current cookie still refreshing afterwards.
+        // Replaying the rotated-out token inside the reuse-grace window is
+        // refused as 409 auth.refresh_concurrent (AUTH-BE-01: concurrent
+        // rotation, retry with the rotated cookie — not a definitive 401),
+        // and the family stays alive — proven by the current cookie still
+        // refreshing afterwards.
         using var replay = await PostJsonAsync("/identity/auth/refresh", new { },
             cookie: first, csrf: true);
-        Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
 
         using var stillAlive = await PostJsonAsync("/identity/auth/refresh", new { },
             cookie: second, csrf: true);

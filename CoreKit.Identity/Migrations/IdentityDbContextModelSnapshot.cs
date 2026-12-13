@@ -298,7 +298,8 @@ namespace CoreKit.Identity.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("RevokedReason")
-                        .HasColumnType("text");
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
 
                     b.Property<string>("TokenHash")
                         .IsRequired()
@@ -320,7 +321,10 @@ namespace CoreKit.Identity.Migrations
 
                     b.HasIndex("UserId");
 
-                    b.ToTable("Identity_RefreshTokens", "identity");
+                    b.ToTable("Identity_RefreshTokens", "identity", t =>
+                        {
+                            t.HasCheckConstraint("CK_Identity_RefreshTokens_Purpose", "\"Purpose\" IN ('tenant', 'platform')");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Identity.Entities.User", b =>
@@ -413,6 +417,11 @@ namespace CoreKit.Identity.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("EnrollmentToken")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_Users_EnrollmentToken")
+                        .HasFilter("\"EnrollmentToken\" IS NOT NULL");
 
                     b.HasIndex("NormalizedEmail")
                         .IsUnique()

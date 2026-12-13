@@ -163,18 +163,26 @@ first admin has neither — so the ceremony provisions the token:
    Administrator. If the token is missing while MFA is required, the
    seeder refuses and creates nobody — there is no MFA-off window and
    no password-only enrollment.
-3. On `https://<PLATFORM_HOST>` complete enrollment:
+3. **Rotate the seed password first (AUTH-PL-04).** The seeded admin is
+   created with must-change-password: every platform path (including
+   setup-with-token, which preserves the token) refuses with
+   `auth.must_change_password` until rotated. Sign in on the tenant/app
+   surface with the seed email (or mobile) + seed password and change
+   the password. (`Identity__Seed__MustChangePassword` must stay `true`
+   — the default — outside Development; the startup posture guard
+   refuses otherwise unless the owner acknowledgement in §4 is set.)
+4. On `https://<PLATFORM_HOST>` complete enrollment:
    `POST /platform/auth/mfa/setup-with-token` with email + password +
-   the token (the portal's authenticator-setup flow), scan the QR /
+   the token with the NEW password (the portal's authenticator-setup flow), scan the QR /
    enter the setup key in an authenticator app, then confirm with the
    6-digit code (`POST /platform/auth/mfa/setup/confirm`). The token
    is consumed atomically on first use; confirmation enables MFA and
    issues the first platform session.
-4. **Blank all five `SEED_*` values in `.env` and restart**
+5. **Blank all five `SEED_*` values in `.env` and restart**
    (`docker compose up -d`). Left set, they are inert (seeding
    self-disables once a platform member exists, and startup logs a
    warning) but they carry a password and must not linger.
-5. Verify: sign in on the platform host with password + TOTP code, and
+6. Verify: sign in on the platform host with password + TOTP code, and
    confirm `/platform/*` does not answer on the app host.
 
 If the token expires unused (24 h) before enrollment, there is no
@@ -233,6 +241,36 @@ duplicates; resolve and re-run, nothing is silently merged.
 
 ---
 
+**Identity migration preflight (REV-D-02)** — before applying
+`20261213110000_RefreshTokenPurposeConstraintAndEnrollmentTokenIndex`
+(purpose CHECK constraint, unique enrollment-token index,
+`RevokedReason` → `varchar(64)`), run these read-only queries as the
+owner role. Every query must return zero rows; resolve any rows
+deliberately first (do not truncate/merge silently):
+
+```sql
+-- 1. RevokedReason values that would not fit varchar(64).
+--    Code writes only short constants (RefreshTokenRevokedReasons,
+--    "platform_login", "EmployeeActivated"), so rows here mean
+--    out-of-band data.
+SELECT "Id", length("RevokedReason") AS len
+FROM identity."Identity_RefreshTokens"
+WHERE length("RevokedReason") > 64;
+
+-- 2. Purpose values outside the closed vocabulary.
+SELECT "Purpose", count(*) AS rows
+FROM identity."Identity_RefreshTokens"
+WHERE "Purpose" NOT IN ('tenant', 'platform')
+GROUP BY "Purpose";
+
+-- 3. Duplicate live enrollment-token hashes (unique index would fail).
+SELECT "EnrollmentToken", count(*) AS rows
+FROM identity."Identity_Users"
+WHERE "EnrollmentToken" IS NOT NULL
+GROUP BY "EnrollmentToken"
+HAVING count(*) > 1;
+```
+
 ## 4. Production checklist
 
 - [ ] `.env` is `chmod 600`, uncommitted, every §1 required value real
@@ -254,6 +292,20 @@ duplicates; resolve and re-run, nothing is silently merged.
       (A/AAAA or CNAME to `APP_HOST`); each host (apex and `www`
       separately) is verified + activated in the portal before it can
       resolve or obtain a certificate.
+
+- [ ] **Proxy contract (WEB-03):** platform-host security relies on the proxy. The proxy
+      in front of the platform host must *strip/replace* any client-supplied
+      `X-Forwarded-Host` and set it itself, and its address must be listed in
+      `ForwardedHeaders:KnownProxies` (env: `ForwardedHeaders__KnownProxies__0=<proxy-ip-or-cidr>`).
+      Without this, `/platform/*` must be considered unexposed — do not publish the web
+      port directly for platform use.
+- [ ] Startup log shows a strong platform security posture and **no**
+      `OwnerAcknowledgedInsecurePosture` WARNING. That acknowledgement
+      (`Identity:PlatformSecurity:OwnerAcknowledgedInsecurePosture=true`) is a single
+      temporary flag covering every posture shortfall at once (RequireMfa off, cookie
+      RequireSecure off, seed MustChangePassword off while seeding) — it always logs a
+      loud WARNING at startup, even when the posture is currently strong, and must be
+      removed as soon as the posture is restored (REV-C-04).
 
 ### Go-live gates — hard blockers for real tenant data
 

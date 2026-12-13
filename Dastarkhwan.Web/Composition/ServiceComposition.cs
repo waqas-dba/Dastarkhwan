@@ -277,6 +277,18 @@ public static class ServiceComposition
             // platform-write partition at 20/min.
             options.AddPolicy("platform.write", context =>
             {
+                // AUTH-BE-04: platform refresh is governed by its own
+                // higher identity-refresh limit (cookie possession, not
+                // guessing); the platform.write ceiling must not stack
+                // on top of it and re-impose the strict limit.
+                // REV-A-05: trailing-slash normalization — routing treats
+                // /platform/auth/refresh/ as the same endpoint, so the
+                // exemption must too, or the slash form stacks the 20/min
+                // platform.write ceiling back on top of refresh.
+                if (string.Equals(
+                        (context.Request.Path.Value ?? string.Empty).TrimEnd('/'),
+                        "/platform/auth/refresh", StringComparison.OrdinalIgnoreCase))
+                    return RateLimitPartition.GetNoLimiter("platform-refresh-exempt");
                 var actor = context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
                 return HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)
                     ? RateLimitPartition.GetFixedWindowLimiter(

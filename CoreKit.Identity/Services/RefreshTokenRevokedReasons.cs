@@ -11,4 +11,5 @@ public static class RefreshTokenRevokedReasons
     public const string UserDeactivated = "user_deactivated";
     public const string EmailNotConfirmed = "email_not_confirmed";
     public const string MfaReset = "mfa_reset";
+    public const string MfaEnrolled = "mfa_enrolled";
 }

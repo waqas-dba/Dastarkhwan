@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.Reflection;
 using System.Security.Cryptography;
 using CoreKit.Identity.Repositories;
@@ -58,6 +58,9 @@ public sealed class PlatformBootstrapMfaTests : IDisposable
         Assert.Equal(OpaqueToken.Hash(BootstrapToken), admin.EnrollmentToken);
         Assert.Equal(_env.Time.GetUtcNow().UtcDateTime.AddHours(24), admin.EnrollmentTokenExpiresAt);
         Assert.False(admin.PlatformTotpEnabled);
+        // AUTH-PL-04 (auth mission): the seed password must be rotated
+        // before any platform path, setup-with-token included.
+        Assert.True(admin.MustChangePassword);
         Assert.Contains(IdentityAuditEventTypes.EnrollmentInitiated, _audit.Events);
         Assert.DoesNotContain(_audit.Identifiers, id => id is not null && id.Contains(BootstrapToken));
     }
@@ -103,6 +106,18 @@ public sealed class PlatformBootstrapMfaTests : IDisposable
         var adminId = (await SeedAsync(requireMfa: true, BootstrapToken))!.Value;
         _members.Members.Add(adminId);
         var request = new PlatformAuthRequest(AdminEmail, AdminPassword);
+
+        // AUTH-PL-04 first: the seed password must be rotated (tenant
+        // login -> change-password; pinned over HTTP in
+        // AuthMissionBootstrapCeremonyHttpTests) before ANY platform
+        // path. The refusal is distinct and the token is preserved.
+        ResultAssert.Fails(await CreateService().LoginAsync(request),
+            IdentityErrorKind.Forbidden, "auth.must_change_password");
+        ResultAssert.Fails(
+            await CreateService().BeginMfaEnrollmentWithTokenAsync(request, BootstrapToken),
+            IdentityErrorKind.Forbidden, "auth.must_change_password");
+        Assert.NotNull((await ReadUserAsync(adminId)).EnrollmentToken);
+        await RotateSeedPasswordAsync(adminId);
 
         // The deadlock state, honestly reported: correct password +
         // membership, but sign-in is refused until MFA is enrolled.
@@ -157,6 +172,7 @@ public sealed class PlatformBootstrapMfaTests : IDisposable
         var adminId = (await SeedAsync(requireMfa: true, BootstrapToken))!.Value;
         _members.Members.Add(adminId);
         var request = new PlatformAuthRequest(AdminEmail, AdminPassword);
+        await RotateSeedPasswordAsync(adminId);
         ResultAssert.Ok(await CreateService().BeginMfaEnrollmentWithTokenAsync(request, BootstrapToken));
 
         // Seed variables left set by mistake: the identity already
@@ -190,6 +206,17 @@ public sealed class PlatformBootstrapMfaTests : IDisposable
             NullLogger<IdentitySeeder>.Instance,
             Options.Create(new PlatformTotpOptions { RequireMfa = requireMfa }),
             _audit);
+
+    /// <summary>Simulates the tenant-surface change-password rotation
+    /// (AUTH-PL-04) that precedes setup-with-token in the ceremony; the
+    /// real rotation is pinned over HTTP in the WebHttp ceremony test.</summary>
+    private async Task RotateSeedPasswordAsync(Guid id)
+    {
+        using var db = _env.NewContext();
+        var user = await db.Users.SingleAsync(u => u.Id == id);
+        user.MustChangePassword = false;
+        await db.SaveChangesAsync();
+    }
 
     private async Task<User> ReadUserAsync(Guid id)
     {

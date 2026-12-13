@@ -92,6 +92,54 @@ public sealed class FakeOrdersPermissionChecker : IOrdersPermissionChecker
 }
 
 /// <summary>
+/// Test double for the D-153 branch guard (lane-2 F-04: branch-scoped
+/// behaviour was untestable while OrdersSeed never passed a guard).
+/// Models the production contract per permission: a tenant grant passes
+/// every branch and answers AuthorizedBranchIds null (unrestricted);
+/// branch grants pass only their exact branches and answer that list
+/// (possibly empty). Follows the Catalog suite's BranchOnlyGuard
+/// precedent, parameterised per permission so a test can hold e.g.
+/// orders.create in branch B and orders.discount only in branch A.
+/// </summary>
+public sealed class FakeBranchAccessGuard : CoreKit.Access.Contracts.IBranchAccessGuard
+{
+    private readonly HashSet<string> _tenantPermissions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<Guid>> _branchPermissions = new(StringComparer.Ordinal);
+
+    public FakeBranchAccessGuard GrantTenant(params string[] permissions)
+    {
+        foreach (var permission in permissions) _tenantPermissions.Add(permission);
+        return this;
+    }
+
+    public FakeBranchAccessGuard GrantBranch(string permission, params Guid[] branchIds)
+    {
+        if (!_branchPermissions.TryGetValue(permission, out var branches))
+            _branchPermissions[permission] = branches = new HashSet<Guid>();
+        foreach (var branchId in branchIds) branches.Add(branchId);
+        return this;
+    }
+
+    public Task<bool> HasPermissionForBranchAsync(
+        Guid branchId, string permission, bool fresh = false, CancellationToken ct = default)
+        => Task.FromResult(_tenantPermissions.Contains(permission)
+            || (_branchPermissions.TryGetValue(permission, out var branches)
+                && branches.Contains(branchId)));
+
+    public Task<bool> HasTenantPermissionAsync(
+        string permission, bool fresh = false, CancellationToken ct = default)
+        => Task.FromResult(_tenantPermissions.Contains(permission));
+
+    public Task<IReadOnlyList<Guid>?> AuthorizedBranchIdsAsync(
+        string permission, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<Guid>?>(_tenantPermissions.Contains(permission)
+            ? null
+            : _branchPermissions.TryGetValue(permission, out var branches)
+                ? branches.ToArray()
+                : Array.Empty<Guid>());
+}
+
+/// <summary>
 /// Test double for the Orders tenant-status port. Every tenant answers Active unless
 /// it is placed in <see cref="NonActive"/>, or the checker is made to throw —
 /// mirroring how the Integration bridge fails closed when Tenant cannot answer.
@@ -596,6 +644,10 @@ public sealed class FakeDeliveryService : IDeliveryService
 
     public bool Enabled { get; set; } = true;
     public bool ThrowOnEnsureJob { get; set; }
+    /// <summary>ARCH-01: models the Delivery store failing on the
+    /// post-commit cancel fan-out leg.</summary>
+    public bool ThrowOnCancel { get; set; }
+    public List<Guid> CancelCalls { get; } = new();
     public bool Entitled { get; set; } = true;
     public IReadOnlyDictionary<Guid, DeliveryJobDto> Jobs => _jobs;
 
@@ -719,7 +771,12 @@ public sealed class FakeDeliveryService : IDeliveryService
         => Task.FromResult(_jobs.TryGetValue(orderId, out var job) && job.Status == DeliveryStatus.Delivered);
 
     public Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
-        => Task.CompletedTask;
+    {
+        CancelCalls.Add(orderId);
+        return ThrowOnCancel
+            ? throw new InvalidOperationException("delivery store unavailable")
+            : Task.CompletedTask;
+    }
 
     // Staff surfaces not exercised through Orders: honest not-implemented.
     public Task<DeliveryResult<BranchDeliverySettingsDto>> GetSettingsAsync(Guid branchId, CancellationToken ct = default)
@@ -738,4 +795,47 @@ public sealed class FakeDeliveryService : IDeliveryService
         => throw new NotImplementedException();
     public Task<DeliveryResult<DeliveryBoardDto>> GetBoardAsync(Guid? branchId, DeliveryStatus? status, CancellationToken ct = default)
         => throw new NotImplementedException();
+}
+
+/// <summary>
+/// Test double for Orders' view of the Payments COD lifecycle
+/// (IOrderCodLifecyclePort): records every leg so a test can prove the
+/// post-commit fan-out attempted it, and can be made to throw per leg
+/// (ARCH-01 / L4 F-1 non-fatal pins). The real lifecycle rules are
+/// proven in CoreKit.Payments.Tests — here only the seam matters.
+/// </summary>
+public sealed class FakeOrderCodLifecyclePort : IOrderCodLifecyclePort
+{
+    public bool ThrowOnCancel { get; set; }
+    public bool ThrowOnRefund { get; set; }
+    public bool Collected { get; set; }
+    public List<Guid> EnsureCalls { get; } = new();
+    public List<Guid> CancelCalls { get; } = new();
+    public List<Guid> RefundCalls { get; } = new();
+
+    public Task EnsureCodAsync(Guid tenantId, Guid orderId, Guid branchId,
+        decimal expectedAmount, string currency, CancellationToken ct = default)
+    {
+        EnsureCalls.Add(orderId);
+        return Task.CompletedTask;
+    }
+
+    public Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+    {
+        CancelCalls.Add(orderId);
+        return ThrowOnCancel
+            ? throw new InvalidOperationException("payments store unavailable")
+            : Task.CompletedTask;
+    }
+
+    public Task OnOrderRefundedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+    {
+        RefundCalls.Add(orderId);
+        return ThrowOnRefund
+            ? throw new InvalidOperationException("payments store unavailable")
+            : Task.CompletedTask;
+    }
+
+    public Task<bool> IsCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        => Task.FromResult(Collected);
 }

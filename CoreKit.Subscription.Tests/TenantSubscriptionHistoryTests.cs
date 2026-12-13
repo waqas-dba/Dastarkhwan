@@ -121,12 +121,12 @@ public sealed class TenantSubscriptionHistoryTests : IDisposable
         if (!_featureCreated)
         {
             Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-                new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
+                new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
             _featureCreated = true;
         }
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard", PlanVisibility.Public,
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, PlanVisibility.Public,
             1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true) }));
+            new[] { new EntitlementInput("store.digital_menu", true) }));
         Assert.True(created.IsSuccess, created.Failure?.Code);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess, published.Failure?.Code);

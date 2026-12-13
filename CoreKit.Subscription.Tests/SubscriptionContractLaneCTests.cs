@@ -44,13 +44,13 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
 
         var publicPlan = Assert.Single((await _service.ListPlansAsync(false, 1, 10)).Items);
         var publicKeys = publicPlan.Entitlements.Select(e => e.FeatureKey).ToArray();
-        Assert.Contains("digital_menu", publicKeys);
-        Assert.DoesNotContain("internal_flag", publicKeys);
+        Assert.Contains("store.digital_menu", publicKeys);
+        Assert.DoesNotContain("store.custom_domain", publicKeys);
         Assert.All(publicPlan.Entitlements, e => Assert.Equal(EntitlementSources.Plan, e.Source));
 
         // The platform listing keeps every entitlement.
         var adminPlan = Assert.Single((await _service.ListPlansAsync(true, 1, 10)).Items);
-        Assert.Contains("internal_flag", adminPlan.Entitlements.Select(e => e.FeatureKey));
+        Assert.Contains("store.custom_domain", adminPlan.Entitlements.Select(e => e.FeatureKey));
     }
 
     [Fact]
@@ -71,12 +71,12 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
 
         // Override one value: its projection is stamped Override, the rest Plan.
         var overridden = await _service.SetOverridesAsync(_tenant.Id.Value,
-            new[] { new EntitlementInput("staff_limit", NumericValue: 25) }, new ChangeSubscriptionRequest("lane c"));
+            new[] { new EntitlementInput("store.max_employees_per_branch", NumericValue: 25) }, new ChangeSubscriptionRequest("lane c"));
         Assert.True(overridden.IsSuccess, overridden.Failure?.Code);
         Assert.Equal(EntitlementSources.Override,
-            overridden.Value!.Entitlements.Single(e => e.FeatureKey == "staff_limit").Source);
+            overridden.Value!.Entitlements.Single(e => e.FeatureKey == "store.max_employees_per_branch").Source);
         Assert.Equal(EntitlementSources.Plan,
-            overridden.Value.Entitlements.Single(e => e.FeatureKey == "digital_menu").Source);
+            overridden.Value.Entitlements.Single(e => e.FeatureKey == "store.digital_menu").Source);
 
         var change = await _service.RequestChangeAsync(
             new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Annual, AtNextRenewal: true));
@@ -117,23 +117,23 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
     private async Task AddFeaturesAsync()
     {
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
+            new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
+            new FeatureInput("store.max_employees_per_branch", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("internal_flag", "Internal flag", null, EntitlementType.Boolean,
-                PubliclyDisplayed: false), AcknowledgeUnknownKey: true))).IsSuccess);
+            new FeatureInput("store.custom_domain", "Internal flag", null, EntitlementType.Boolean,
+                PubliclyDisplayed: false)))).IsSuccess);
     }
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, decimal monthlyPrice = 1000m)
     {
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard",
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
             new[]
             {
-                new EntitlementInput("digital_menu", true),
-                new EntitlementInput("staff_limit", NumericValue: 10),
-                new EntitlementInput("internal_flag", true)
+                new EntitlementInput("store.digital_menu", true),
+                new EntitlementInput("store.max_employees_per_branch", NumericValue: 10),
+                new EntitlementInput("store.custom_domain", true)
             }));
         if (!created.IsSuccess) return created;
         return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));

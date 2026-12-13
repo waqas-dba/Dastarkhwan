@@ -322,6 +322,14 @@ public sealed partial class OrderService
         if (request.DiscountType != OrderDiscountType.None
             && await GuardAsync<OrderDetailDto>(OrdersPermissionNames.Discount, fresh: true, ct) is { } discountGuard)
             return discountGuard;
+        // Audit F-02 (D-153): the coarse guard above admits a discount
+        // grant held in ANY branch; generic placement additionally
+        // requires the grant in the order's exact branch, and a session
+        // add must too — the session's branch, fresh. A tenant-scope
+        // grant passes the branch guard by construction.
+        if (request.DiscountType != OrderDiscountType.None
+            && await GuardBranchAsync<OrderDetailDto>(session.BranchId, OrdersPermissionNames.Discount, fresh: true, ct) is { } discountBranchGuard)
+            return discountBranchGuard;
         // Open only: BillRequested has asked for the bill, Closed/Cancelled
         // are history — no plane may add to any of them (D-121 reading).
         if (session.Status != TableSessionStatus.Open)

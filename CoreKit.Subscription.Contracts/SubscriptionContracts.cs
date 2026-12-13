@@ -47,19 +47,27 @@ public static class EntitlementSources
 /// Drafts may
 /// still be incomplete while they are being edited.</summary>
 public sealed record FeatureInput(string Key, string Name, string? Description, EntitlementType Type, string? Unit = null, bool PubliclyDisplayed = true, bool UnlimitedAllowed = false, bool Mandatory = false);
-public sealed record CreatePlanRequest(string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
+/// <summary>Create a plan (T7, owner 2026-12-13): the plan CODE is
+/// auto-generated server-side from Name (upper-case kebab slug, collision
+/// suffix -2, -3, …) and is immutable thereafter — there is no code field
+/// to type in the UI. Code stays in the contract, nullable and IGNORED,
+/// purely for backward compatibility: older clients still sending a code
+/// (and C# callers passing one positionally) keep working, a payload
+/// omitting it binds null, and whatever value arrives never influences the
+/// generated code. Existing plans keep their stored codes.</summary>
+public sealed record CreatePlanRequest(string? Code, string Name, string? Description, PlanVisibility Visibility,
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
     int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
-public sealed record UpdateDraftPlanRequest(string Name, string? Description, string Category, PlanVisibility Visibility,
+public sealed record UpdateDraftPlanRequest(string Name, string? Description, PlanVisibility Visibility,
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
     int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
-/// <summary>Create a catalogue feature. AcknowledgeUnknownKey is the
-/// operator's explicit acknowledgement that Key is NOT one of the
-/// <see cref="KnownEntitlementKeys"/> the application actually reads: a
-/// custom key is stored and can be put on plans, but no module enforces it
-/// until code is taught to read it. Without the acknowledgement an unknown
-/// key is refused (subscription.feature_key_unknown) so a typo of a known
-/// key can never silently create a dead feature. Ignored for known keys.</summary>
+/// <summary>Create a catalogue feature. Only keys the application
+/// actually reads (<see cref="KnownEntitlementKeys"/>) can be created
+/// (T6-01, owner 2026-12-13): an unknown/custom key is refused
+/// unconditionally (subscription.feature_key_unknown) — it would enforce
+/// nothing yet could be sold on a plan. AcknowledgeUnknownKey is retained
+/// in the contract, IGNORED, only so older clients still sending it do
+/// not break; it no longer permits anything.</summary>
 public sealed record CreateFeatureRequest(FeatureInput Feature, bool AcknowledgeUnknownKey = false);
 /// <summary>Edit a feature's display facts (Lane D): name, description,
 /// unit, pricing visibility and unlimited-allowed. Key and kind are
@@ -71,7 +79,7 @@ public sealed record UpdateFeatureRequest(string Name, string? Description, stri
     // subscription.feature_kind_mismatch. Kind itself never changes.
     EntitlementType? Type = null);
 public sealed record PublishPlanRequest(DateTime EffectiveAtUtc);
-public sealed record PlanDto(Guid Id, string Code, string Name, string? Description, string Category, PlanVisibility Visibility,
+public sealed record PlanDto(Guid Id, string Code, string Name, string? Description, PlanVisibility Visibility,
     PlanStatus Status, int DisplayOrder, bool Recommended, Guid? PublishedVersionId, int? PublishedVersionNumber,
     decimal? MonthlyPrice, decimal? AnnualPrice, string? Currency, int? TrialDays, int? GracePeriodDays,
     IReadOnlyList<EntitlementInput> Entitlements, PlanVersionDto? DraftVersion = null,
@@ -93,8 +101,13 @@ public sealed record FeatureDto(string Key, string Name, string? Description, En
     int OverrideUsageCount = 0, bool IsKnownKey = false);
 /// <summary>One entitlement key the application code actually reads, with
 /// the kind it must be created as, what it controls in plain English, and
-/// the menu/module group it belongs to.</summary>
-public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, string Purpose, string Group);
+/// the menu/module group it belongs to. Name is the plain display name
+/// for pickers/pricing (T6-04: the registry, not each client, owns the
+/// words — clients must never humanize the key), Unit the suggested unit
+/// for a Numeric limit (null for Boolean), and UnlimitedAllowed the
+/// suggested unlimited flag when the feature is created from this key.</summary>
+public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, string Purpose, string Group,
+    string Name = "", string? Unit = null, bool UnlimitedAllowed = false);
 
 /// <summary>
 /// The single backend source of truth for entitlement keys consumed by
@@ -104,8 +117,8 @@ public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, st
 /// because Store.Contracts references no other project by architecture
 /// rule; a Store.Tests pin asserts the two never drift). Feature creation
 /// validates against this registry: a known key created with the wrong
-/// kind is refused, and an unknown key needs the operator's explicit
-/// acknowledgement. Adding a key here without code that reads it, or code
+/// kind is refused, and an unknown key is refused unconditionally
+/// (T6-01). Adding a key here without code that reads it, or code
 /// that reads a key absent here, breaks the contract this registry states.
 /// </summary>
 public static class KnownEntitlementKeys
@@ -120,26 +133,39 @@ public static class KnownEntitlementKeys
     public const string StoreCustomDomain = "store.custom_domain";
     public const string StoreMaxEmployeesPerBranch = "store.max_employees_per_branch";
 
+    // Plain names are the lane-13 matrix words the frontend already uses
+    // for pricing/pickers; the two Numeric keys are counts, so their
+    // suggested unit names the thing counted and unlimited is a sensible
+    // creation default for both.
     public static IReadOnlyList<KnownEntitlementKeyDto> All { get; } = new[]
     {
         new KnownEntitlementKeyDto(StoreMaxBranches, EntitlementType.Numeric,
-            "Maximum number of branches the business may have open at once.", "Store"),
+            "Maximum number of branches the business may have open at once.", "Store",
+            "Branches", "branches", UnlimitedAllowed: true),
         new KnownEntitlementKeyDto(StoreDigitalMenu, EntitlementType.Boolean,
-            "Shows the business's digital menu on its public store page.", "Store"),
+            "Shows the business's digital menu on its public store page.", "Store",
+            "Online menu for customers"),
         new KnownEntitlementKeyDto(OrderingDineIn, EntitlementType.Boolean,
-            "Allows dine-in ordering at the business's tables.", "Ordering"),
+            "Allows dine-in ordering at the business's tables.", "Ordering",
+            "Dine-in ordering (at the table)"),
         new KnownEntitlementKeyDto(OrderingTakeaway, EntitlementType.Boolean,
-            "Allows takeaway (pickup) ordering.", "Ordering"),
+            "Allows takeaway (pickup) ordering.", "Ordering",
+            "Takeaway ordering"),
         new KnownEntitlementKeyDto(OrderingWhatsApp, EntitlementType.Boolean,
-            "Allows ordering through WhatsApp.", "Ordering"),
+            "Allows ordering through WhatsApp.", "Ordering",
+            "WhatsApp ordering"),
         new KnownEntitlementKeyDto(OrderingDelivery, EntitlementType.Boolean,
-            "Allows delivery ordering.", "Ordering"),
+            "Allows delivery ordering.", "Ordering",
+            "Delivery ordering"),
         new KnownEntitlementKeyDto(StorefrontCustomization, EntitlementType.Boolean,
-            "Allows customizing the public storefront's theme and colours.", "Storefront"),
+            "Allows customizing the public storefront's theme and colours.", "Storefront",
+            "Shop page colours and style"),
         new KnownEntitlementKeyDto(StoreCustomDomain, EntitlementType.Boolean,
-            "Allows serving the public storefront on the business's own verified domain.", "Store"),
+            "Allows serving the public storefront on the business's own verified domain.", "Store",
+            "Your own web address"),
         new KnownEntitlementKeyDto(StoreMaxEmployeesPerBranch, EntitlementType.Numeric,
-            "Maximum number of employees who may be assigned to each branch.", "Store"),
+            "Maximum number of employees who may be assigned to each branch.", "Store",
+            "Employees per branch", "employees", UnlimitedAllowed: true),
     };
 
     private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =
@@ -338,8 +364,8 @@ public interface IPlatformSubscriptionService
         => Task.FromResult(SubscriptionResult<FeatureDto>.Fail("subscription.not_found", "Feature was not found.", 404));
     Task<SubscriptionResult<FeatureDto>> SetFeatureActiveAsync(string key, bool active, CancellationToken ct = default);
     Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default);
-    /// <summary>Searchable plan list: search matches plan code, name or
-    /// category (case-insensitive substring; null/blank = unfiltered).
+    /// <summary>Searchable plan list: search matches plan code or name
+    /// (case-insensitive substring; null/blank = unfiltered).
     /// Default body keeps test fakes compiling; SubscriptionService
     /// implements the filtered query.</summary>
     Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, string? search, CancellationToken ct = default)

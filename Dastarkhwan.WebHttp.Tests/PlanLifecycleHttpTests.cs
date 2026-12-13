@@ -9,7 +9,7 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// Plan creation contract over real HTTP, using the EXACT payloads the
 /// platform UI sends (frontend planContract.ts): feature create wraps
 /// { feature: {...} } with numeric enum types; plan create carries every
-/// required field (code, category, visibility, both prices, currency,
+/// required field (code, visibility, both prices, currency,
 /// trial/grace, entitlements); publish carries effectiveAtUtc; feature
 /// activation binds `active` from the query string. Pins the lifecycle:
 /// create draft → publish → public pricing reflects it → next draft →
@@ -159,7 +159,7 @@ public sealed class PlanLifecycleHttpTests : IAsyncLifetime
     [Fact]
     public async Task PlanCreate_InvalidPayloadsAreRefused()
     {
-        // Missing category (the old UI never sent it) → validation refusal.
+        // Missing required fields (visibility/prices/currency/entitlements) → validation refusal. Plan category was removed 2026-12-13 (T8); a stray category member is ignored.
         var (status, _) = await _fx.SendAsync(HttpMethod.Post, "/platform/subscriptions/plans", _platformToken,
             new { name = "Broken", code = "BROKEN", description = "x" });
         Assert.Equal(HttpStatusCode.BadRequest, status);

@@ -41,6 +41,16 @@ public sealed partial class SubscriptionService
         if (KnownEntitlementKeys.TryGet(row.Key, out var known) && known.Type != row.Type)
             return Fail<FeatureDto>("subscription.feature_kind_mismatch",
                 $"Feature '{row.Key}' is stored as {row.Type} but the application reads it as {known.Type}, so it can never take effect. Remove it from every plan, delete it, and recreate it as {known.Type}.", 409);
+        // REV-R2-06: a legacy unknown/custom key (pre-registry data)
+        // must not be edited INTO mandatory or publicly displayed —
+        // creation refuses unknown keys outright (T6-01) because they
+        // enforce nothing, yet the edit path let one become a mandate
+        // every plan must carry or a pricing-page promise. Renaming it
+        // or switching those flags OFF stays allowed, so legacy rows
+        // can still be cleaned up and deleted.
+        if (!KnownEntitlementKeys.IsKnown(row.Key) && (request.Mandatory || request.PubliclyDisplayed))
+            return Fail<FeatureDto>("subscription.feature_key_unknown",
+                $"Feature '{row.Key}' is not a key the application reads, so it cannot be made mandatory or shown on pricing. Switch those off, or delete it and use one of the known keys instead.", 409);
 
         // Same shape rules as creation (name/unit/description limits),
         // validated through the one FeatureInputValidator with the stored

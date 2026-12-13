@@ -8,8 +8,8 @@ namespace CoreKit.Store.Services;
 /// <summary>
 /// Completeness-before-public gate (owner directive 2026-12-10): a store is
 /// created IsPublic=true, so ACTIVATION is the publish act — and until now
-/// activation checked only the business type (store) / nothing at all
-/// (branch). A Draft shop with no address, no map pin, no hours, no ordering
+/// activation checked almost nothing at store level and nothing at all for
+/// a branch. A Draft shop with no address, no map pin, no hours, no ordering
 /// channel and no delivery area could go "open" and then refuse every order
 /// for reasons invisible to the owner. This partial enumerates, from the
 /// backend's own rules, what must be complete before a branch or the store
@@ -35,8 +35,10 @@ namespace CoreKit.Store.Services;
 ///  - at least one payment method enabled (Orders refuses every placement
 ///    whose payment intent is disabled).
 ///
-/// Store requirements: business type (STR-FR-001, unchanged) and a public
-/// contact (phone or WhatsApp). An Active store with no Active branch still
+/// Store requirements: a public contact (phone or WhatsApp). Business type
+/// is deliberately NOT required (owner ruling 2026-12-13, superseding
+/// STR-FR-001): the field stays descriptive-only and optional in every
+/// lifecycle state. An Active store with no Active branch still
 /// resolves its public profile with an empty branch list (STR-FR-008, a
 /// recorded spec decision this gate does not overturn) — but it can take no
 /// order, so the workspace checklist blocks Start until a branch is open.
@@ -96,8 +98,6 @@ public sealed partial class StoreService
     private Task<IReadOnlyList<string>> StoreMissingAsync(Domain.Store store, CancellationToken ct)
     {
         var missing = new List<string>();
-        if (store.BusinessType is null)
-            missing.Add("the kind of business");
         if (CleanText(store.Phone) is null && CleanText(store.WhatsAppNumber) is null)
             missing.Add("a phone or WhatsApp number customers can reach");
         return Task.FromResult<IReadOnlyList<string>>(missing);

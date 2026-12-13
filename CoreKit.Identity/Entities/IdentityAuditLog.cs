@@ -3,9 +3,9 @@ namespace CoreKit.Identity.Entities;
 /// <summary>
 /// One persisted authentication event (SEC-4): login success/failure, lockout,
 /// credential-change rejection, password-reset completion, refresh-token reuse.
-/// Append-only forensic record — nothing updates or deletes these rows in code,
-/// and there is deliberately no read API; platform forensics query the table
-/// directly.
+/// Append-only forensic record — nothing updates or deletes these rows in code.
+/// Read back through IIdentityAuditLog (T4-05, GET /platform/users/audit,
+/// identity.users.read).
 ///
 /// UserId is a plain nullable column with NO foreign key: a failed login for an
 /// unknown identifier has no user, and the row must survive deletion of the user

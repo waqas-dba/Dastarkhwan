@@ -31,10 +31,6 @@ public sealed class UpdateDraftPlanRequestValidator : AbstractValidator<UpdateDr
             .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160)
             .WithMessage("Plan name is required and limited to 160 characters.");
 
-        RuleFor(request => request.Category)
-            .Must(category => !string.IsNullOrWhiteSpace(category) && category.Trim().Length <= 40)
-            .WithMessage("Plan category is required and limited to 40 characters.");
-
         RuleFor(request => request.Description)
             .Must(d => d is null || d.Trim().Length <= 2000)
             .WithMessage("Plan description is limited to 2000 characters.");

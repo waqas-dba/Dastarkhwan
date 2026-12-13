@@ -8,7 +8,6 @@ public sealed class SubscriptionPlan
     public string Code { get; set; } = null!;
     public string Name { get; set; } = null!;
     public string? Description { get; set; }
-    public string Category { get; set; } = null!;
     public PlanVisibility Visibility { get; set; }
     public PlanStatus Status { get; set; }
     public int DisplayOrder { get; set; }

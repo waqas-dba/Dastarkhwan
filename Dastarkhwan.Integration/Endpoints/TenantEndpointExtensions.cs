@@ -288,8 +288,20 @@ public static class TenantEndpointExtensions
         members.MapDelete("/{userId:guid}", async (
                 Guid tenantId, Guid userId, ITenantMembershipService s,
                 IAccessCurrentUser actor, IAccessService access,
+                IBranchAccessGuard guard,
                 ITenantMembershipReader memberships, CancellationToken ct) =>
             {
+                // Audit F-01 residual: removal is tenant level — the
+                // same fresh tenants.members.manage (route permission)
+                // AND access.assignments.manage pair the employee
+                // remove endpoint requires. Without this leg a custom
+                // role holding only members.manage could bypass the
+                // employee lifecycle pair rule through this endpoint.
+                if (!await guard.HasTenantPermissionAsync(
+                        "access.assignments.manage", fresh: true, ct))
+                    return CanonicalProblem.Create("access", "access.denied",
+                        "You do not have permission to do this.",
+                        StatusCodes.Status403Forbidden);
                 // Review M3: members.manage (Business Manager) must
                 // not remove a peer Business Manager or the owner
                 // through this pre-existing endpoint either — same

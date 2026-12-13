@@ -17,6 +17,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
     private readonly TimeProvider _time;
     private readonly IValidator<SetAccessUserRolesRequest> _setRolesValidator;
     private readonly IBranchEmployeeLimitPort? _employeeLimits;
+    private readonly IAccessUserDirectory? _users;
 
     public AccessAssignmentService(
         AccessGuard guard,
@@ -30,7 +31,8 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         IOptions<AccessOptions> options,
         TimeProvider time,
         IValidator<SetAccessUserRolesRequest>? setRolesValidator = null,
-        IBranchEmployeeLimitPort? employeeLimits = null)
+        IBranchEmployeeLimitPort? employeeLimits = null,
+        IAccessUserDirectory? users = null)
     {
         _guard = guard;
         _access = access;
@@ -49,6 +51,10 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         // without the limit port grants no NEW branch seats (existing
         // holders' role changes/removals are never blocked).
         _employeeLimits = employeeLimits;
+        // T4-02 optional port, fail-closed when unwired: the sole-
+        // administrator guard cannot verify a second holder can sign
+        // in, so stripping the Administrator role is refused.
+        _users = users;
     }
 
     public async Task<AccessResult<IReadOnlyList<AccessRoleDto>>> GetRolesAsync(Guid userId, CancellationToken ct = default)
@@ -109,6 +115,19 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         var wanted = (request.RoleIds ?? new List<Guid>()).Where(id => id != Guid.Empty).Distinct().ToList();
         if (wanted.Count > _options.MaxRolesPerUser)
             return AccessErrors.Conflict($"A person can hold at most {_options.MaxRolesPerUser} roles.");
+        // REV-R2-01: granting platform roles is provenance-guarded like
+        // adding a member, so the fragment PUT cannot complete a
+        // takeover the staff-create guard refused. Membership is
+        // already established above (active member), so the leg that
+        // bites here is the open D-154 activation token: whoever holds
+        // that link must not inherit platform roles. Stripping roles
+        // (empty wanted) is cleanup and is never blocked.
+        if (scope.Type == AccessScope.PlatformType && wanted.Count > 0 && _users is not null
+            && !await _users.CanReceivePlatformGrantAsync(userId, isExistingMember: true, ct))
+            return AccessErrors.Conflict(
+                "This account cannot be given platform access yet. It may be a pending " +
+                "employee account, or its email is not verified. Ask the person to finish " +
+                "activation or verify their email first, then add them as staff.");
 
         // D-154: resolve the seat limit BEFORE the lock (entitlement
         // lives on another module's context; store.max_branches
@@ -155,7 +174,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
                 ?? (await _access.GetFreshAccessAsync(actorId, scope, innerCt)).Permissions;
             if (scope.Type == AccessScope.PlatformType
                 && !keepsAdministratorRole
-                && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, _users, innerCt))
             {
                 earlyError = AccessErrors.Conflict("The last platform administrator cannot lose the Administrator role.");
                 return;

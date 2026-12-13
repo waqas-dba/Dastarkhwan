@@ -45,14 +45,66 @@ public static class IdentityEndpointExtensions
             (await service.BeginMfaEnrollmentWithTokenAsync(request.Auth, request.EnrollmentToken, ct)).ToHttpResult());
         limited.MapPost("/mfa/confirm", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
             (await service.ConfirmMfaEnrollmentAsync(request, ct)).ToHttpResult());
-        limited.MapPost("/login", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
-            (await service.LoginAsync(request, ct)).ToHttpResult());
-        limited.MapPost("/logout", async (IPlatformAuthService service, CancellationToken ct) =>
-            (await service.RevokePlatformTokenAsync(ct)).ToHttpResult())
-            .RequireAuthorization(new Microsoft.AspNetCore.Authorization.AuthorizeAttribute
+        // Login sets the dk_platform_refresh cookie ONLY when the
+        // request carried an explicit rememberMe (T5); absent keeps the
+        // historic access-token-only response, cookie included.
+        limited.MapPost("/login", async (PlatformAuthRequest request, IPlatformAuthService service,
+                HttpContext http, IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
             {
-                AuthenticationSchemes = "PlatformBearer"
+                var result = await service.LoginAsync(request, ct);
+                if (result.IsSuccess)
+                    RefreshCookieSession.AppendPlatform(http, result.Value, cookieOptions.Value);
+                return result.ToHttpResult();
             });
+
+        // T5 remembered-session refresh: cookie-only (a body token is
+        // never accepted on the platform surface), CSRF header required,
+        // same platform.auth rate limit as the rest of the group. The
+        // rotated cookie preserves the family's remember-me mode.
+        limited.MapPost("/refresh", async (IPlatformAuthService service,
+                HttpContext http, IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                if (!RefreshCookieSession.TryReadPlatform(http, cookieOptions.Value, out var cookieToken))
+                    return Common.IdentityResult.Failure<PlatformAuthResponse>(IdentityErrors.InvalidRefreshToken).ToHttpResult();
+                if (!RefreshCookieSession.HasCsrfHeader(http))
+                    return Common.IdentityResult.Failure<PlatformAuthResponse>(IdentityErrors.CsrfCheckFailed).ToHttpResult();
+
+                var result = await service.RefreshAsync(cookieToken, ct);
+                if (result.IsSuccess)
+                    RefreshCookieSession.AppendPlatform(http, result.Value, cookieOptions.Value);
+                return result.ToHttpResult();
+            });
+
+        // Logout: JTI revocation as before, PLUS (T5) revocation of the
+        // platform refresh family when its cookie is presented — under
+        // the CSRF header rule, since the cookie is what authorizes
+        // that leg — and the cookie is cleared either way so the
+        // browser drops it. REV-T58-02: the access token lives 10
+        // minutes, so requiring it here would strand a remembered
+        // family when an idle admin clicks log out. The cookie leg
+        // therefore works without a bearer token (possession of the
+        // HttpOnly cookie + CSRF header authorizes revoking its own
+        // family, exactly like tenant logout); the JTI leg still only
+        // runs for an authenticated platform caller. Neither leg
+        // present = not authenticated.
+        limited.MapPost("/logout", async (IPlatformAuthService service,
+                HttpContext http, IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                var hasCookie = RefreshCookieSession.TryReadPlatform(
+                    http, cookieOptions.Value, out var cookieToken);
+                if (hasCookie && !RefreshCookieSession.HasCsrfHeader(http))
+                    return Common.IdentityResult.Failure(IdentityErrors.CsrfCheckFailed).ToHttpResult();
+
+                var result = await service.RevokePlatformTokenAsync(ct);
+                if (hasCookie)
+                {
+                    await service.RevokePlatformRefreshFamilyAsync(cookieToken, ct);
+                    RefreshCookieSession.ClearPlatform(http, cookieOptions.Value);
+                    return Common.IdentityResult.Success().ToHttpResult();
+                }
+                return result.ToHttpResult();
+            })
+            .AllowAnonymous();
         return app;
     }
 
@@ -240,6 +292,15 @@ public static class IdentityEndpointExtensions
 
             return (await s.ListAsync(query, ct)).ToHttpResult();
         }).RequireIdentityAdminOperation(IdentityAdminOperation.ReadUsers);
+
+        // T4-05: identity audit read (admin user/MFA/login events),
+        // newest first, under the same ReadUsers operation as the user
+        // list. Literal segment, mapped before /{id:guid} for clarity.
+        users.MapGet("/audit", async (
+                int? page, int? pageSize, Guid? userId, string? eventType,
+                IIdentityAuditLog s, CancellationToken ct) =>
+                (await s.ListAsync(page ?? 1, pageSize ?? 50, userId, eventType, ct)).ToHttpResult())
+            .RequireIdentityAdminOperation(IdentityAdminOperation.ReadUsers);
 
         users.MapGet("/{id:guid}", async (Guid id, IUserService s, CancellationToken ct) =>
                 (await s.GetAsync(id, ct)).ToHttpResult())

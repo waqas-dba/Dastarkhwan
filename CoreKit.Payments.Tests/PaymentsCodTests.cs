@@ -276,4 +276,110 @@ public sealed class PaymentsCodTests : IDisposable
         var r = await _svc.GetCodAsync(id);
         Assert.Equal(CodPaymentStatus.Cancelled, r.Value!.Status);
     }
+
+    // ---- L4 F-1: refund after COD collection ----
+    [Fact] public async Task Collect_FullRefund_GateRefuses_RecollectNewKey_GatePasses()
+    {
+        var id = AddOrder();
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1"))).IsSuccess);
+        Assert.True(await _svc.IsCollectedAsync(_tenantId, id));
+
+        // The refund lands in Orders (facts move); the hook reopens the row.
+        _orders.Orders[id] = _orders.Orders[id] with
+            { AmountRefunded = 1000m, PaymentStatus = "Refunded" };
+        await _svc.OnOrderRefundedAsync(_tenantId, id);
+
+        var g = await _svc.GetCodAsync(id);
+        Assert.Equal(CodPaymentStatus.Pending, g.Value!.Status);
+        Assert.Equal(1000m, g.Value.ExpectedAmount);
+        Assert.Null(g.Value.CollectedAmount);
+        Assert.False(await _svc.IsCollectedAsync(_tenantId, id));
+
+        // Replaying the ORIGINAL collection key must not pretend the
+        // refunded cash is held again — re-collection needs a new key.
+        Assert.Equal("payments.idempotency_conflict",
+            (await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1"))).Failure!.Code);
+
+        var recollected = await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k2"));
+        Assert.True(recollected.IsSuccess, recollected.Failure?.Code);
+        Assert.Equal(CodPaymentStatus.Collected, recollected.Value!.Status);
+        Assert.True(await _svc.IsCollectedAsync(_tenantId, id));
+        Assert.Equal(2, _orders.Ledger.Count);
+    }
+
+    [Fact] public async Task Collect_PartialRefund_GateRefusesWithoutHook_RecollectOutstanding()
+    {
+        var id = AddOrder();
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1"))).IsSuccess);
+
+        // No refund hook: the gate itself reconciles (missed-hook heal).
+        _orders.Orders[id] = _orders.Orders[id] with { AmountRefunded = 250m };
+        Assert.False(await _svc.IsCollectedAsync(_tenantId, id));
+
+        var g = await _svc.GetCodAsync(id);
+        Assert.Equal(CodPaymentStatus.Pending, g.Value!.Status);
+        Assert.Equal(250m, g.Value.ExpectedAmount);
+
+        var recollected = await _svc.CollectAsync(id, new CollectCodRequest(250m, "k2"));
+        Assert.True(recollected.IsSuccess, recollected.Failure?.Code);
+        Assert.True(await _svc.IsCollectedAsync(_tenantId, id));
+    }
+
+    [Fact] public async Task RefundBeforeCollect_RowUnchanged_CollectStillWorks()
+    {
+        var id = AddOrder();
+        Assert.True((await _svc.EnsureCodAsync(id)).IsSuccess);
+        // Prepaid then fully refunded before any COD collection.
+        _orders.Orders[id] = _orders.Orders[id] with
+            { AmountPaid = 1000m, AmountRefunded = 1000m, PaymentStatus = "Refunded" };
+        await _svc.OnOrderRefundedAsync(_tenantId, id);
+
+        var g = await _svc.GetCodAsync(id);
+        Assert.Equal(CodPaymentStatus.Pending, g.Value!.Status);
+        Assert.Equal(1000m, g.Value.ExpectedAmount);
+        Assert.False(await _svc.IsCollectedAsync(_tenantId, id));
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k"))).IsSuccess);
+        Assert.True(await _svc.IsCollectedAsync(_tenantId, id));
+    }
+
+    [Fact] public async Task RefundLeavingOrderNetPaid_CollectedRowStays()
+    {
+        var id = AddOrder();
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1"))).IsSuccess);
+        // Over-collection refunded back to exactly net-paid: nothing due.
+        _orders.Orders[id] = _orders.Orders[id] with
+            { AmountPaid = 1200m, AmountRefunded = 200m, PaymentStatus = "Paid" };
+        await _svc.OnOrderRefundedAsync(_tenantId, id);
+
+        Assert.True(await _svc.IsCollectedAsync(_tenantId, id));
+        var g = await _svc.GetCodAsync(id);
+        Assert.Equal(CodPaymentStatus.Collected, g.Value!.Status);
+    }
+
+    [Fact] public async Task Collect_RefundThenCancel_RowCancelled_NotCollectable()
+    {
+        var id = AddOrder();
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1"))).IsSuccess);
+        _orders.Orders[id] = _orders.Orders[id] with
+            { AmountRefunded = 1000m, PaymentStatus = "Refunded", OrderStatus = "Cancelled" };
+        await _svc.OnOrderCancelledAsync(_tenantId, id);
+
+        var g = await _svc.GetCodAsync(id);
+        Assert.Equal(CodPaymentStatus.Cancelled, g.Value!.Status);
+        Assert.False(await _svc.IsCollectedAsync(_tenantId, id));
+        Assert.False((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k2"))).IsSuccess);
+    }
+
+    [Fact] public async Task Collect_Refund_ThenFail_Succeeds()
+    {
+        var id = AddOrder();
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1"))).IsSuccess);
+        _orders.Orders[id] = _orders.Orders[id] with
+            { AmountRefunded = 1000m, PaymentStatus = "Refunded" };
+
+        var f = await _svc.FailAsync(id, new FailCodRequest("Customer refused to pay again"));
+        Assert.True(f.IsSuccess, f.Failure?.Code);
+        Assert.Equal(CodPaymentStatus.Failed, f.Value!.Status);
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k2"))).IsSuccess);
+    }
 }

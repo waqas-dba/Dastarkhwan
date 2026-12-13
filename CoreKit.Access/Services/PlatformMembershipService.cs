@@ -48,7 +48,15 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         _addMemberValidator = addMemberValidator ?? new AddPlatformMemberRequestValidator();
     }
 
-    public async Task<PlatformMemberResult> AddMemberAsync(Guid userId, CancellationToken ct = default)
+    public Task<PlatformMemberResult> AddMemberAsync(Guid userId, CancellationToken ct = default)
+        => AddMemberCoreAsync(userId, provenanceVerified: false, ct);
+
+    public Task<PlatformMemberResult> AddMemberWithVerifiedProvenanceAsync(
+        Guid userId, CancellationToken ct = default)
+        => AddMemberCoreAsync(userId, provenanceVerified: true, ct);
+
+    private async Task<PlatformMemberResult> AddMemberCoreAsync(
+        Guid userId, bool provenanceVerified, CancellationToken ct)
     {
         // Shape validation (FluentValidation Stage 4): AddPlatformMemberRequestValidator
         // lifts this method's former empty-user-id check verbatim — same position
@@ -68,6 +76,22 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
 
         var existing = await _db.PlatformMembers
             .FirstOrDefaultAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId, ct);
+        // REV-R2-01: re-adding a current member grants nothing new and
+        // stays idempotent; a NEW grant (first add or reactivation of a
+        // revoked membership) must pass the provenance guard, so the
+        // fragment endpoint cannot hand platform access to a pending
+        // D-154 employee or an unconfirmed non-member account. No
+        // directory wired = standalone Access with no Identity
+        // provenance to check (previous behaviour, as with the active
+        // check above). The orchestrated staff-create path verifies
+        // provenance itself and uses the verified leg.
+        if (!provenanceVerified && _users is not null
+            && existing is not { RevokedAt: null }
+            && !await _users.CanReceivePlatformGrantAsync(userId, isExistingMember: false, ct))
+            return PlatformMemberResult.Fail(AccessErrorKind.Conflict, "conflict",
+                "This account cannot be given platform access yet. It may be a pending " +
+                "employee account, or its email is not verified. Ask the person to finish " +
+                "activation or verify their email first, then add them as staff.");
         var now = _time.GetUtcNow().UtcDateTime;
         if (existing is not null)
         {
@@ -136,7 +160,7 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
                     nothingToRevoke = true;
                     return;
                 }
-                if (await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                if (await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, _users, innerCt))
                 {
                     lastAdministrator = true;
                     return;
@@ -167,6 +191,26 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
             return false;
         return await _db.PlatformMembers
             .AnyAsync(m => m.UserId == userId && m.PlatformId == AccessScope.PlatformId && m.RevokedAt == null, ct);
+    }
+
+    public async Task<IReadOnlyList<PlatformMemberDto>> ListMembersAsync(
+        bool includeRevoked = false, CancellationToken ct = default)
+    {
+        var query = _db.PlatformMembers.AsNoTracking()
+            .Where(m => m.PlatformId == AccessScope.PlatformId);
+        if (!includeRevoked)
+            query = query.Where(m => m.RevokedAt == null);
+        var rows = await query
+            .OrderBy(m => m.JoinedAt).ThenBy(m => m.UserId)
+            .ToListAsync(ct);
+        return rows.Select(m => new PlatformMemberDto
+        {
+            UserId = m.UserId,
+            PlatformId = m.PlatformId,
+            MembershipGeneration = m.MembershipGeneration,
+            JoinedAt = m.JoinedAt,
+            RevokedAt = m.RevokedAt
+        }).ToList();
     }
 
     private async Task<long> NextGenerationAsync(CancellationToken ct)

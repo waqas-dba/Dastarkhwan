@@ -428,6 +428,180 @@ public sealed class EmployeeHttpTests
             "SuspPass12345!");
     }
 
+    /// <summary>Audit F-01: tenant level is one rule on every
+    /// lifecycle endpoint — fresh tenants.members.manage AND
+    /// access.assignments.manage, as on create. A custom role holding
+    /// only one of the pair cannot reactivate, remove, reissue an
+    /// activation link (the pending-Branch-Manager takeover) or
+    /// remove-from-branch at tenant level; the pair holder can;
+    /// Branch Manager own-branch paths are unchanged.</summary>
+    [Fact]
+    public async Task Single_permission_tenant_role_cannot_run_employee_lifecycle()
+    {
+        await using var host = await WebHttpHost.StartAsync();
+        var ownerToken = await RegisterOwnerAsync(host);
+        var (tenantId, storeId) = await CreateStoreAsync(host, ownerToken);
+        var branchId = await SeedBranchAsync(host, tenantId, storeId, "Main", "main", isMain: true);
+        await SeedEntitlementAsync(host, tenantId, limit: 20);
+        var roles = await GetJsonAsync(host, $"/access/branches/{branchId}/roles", ownerToken);
+        var branchManagerRole = RoleId(roles, "Branch Manager");
+        var cashierRole = RoleId(roles, "Cashier");
+
+        async Task<Guid> CreateCustomRoleAsync(string name, params string[] permissions)
+        {
+            var (s, b) = await SendAsync(host, HttpMethod.Post, "/access/roles", ownerToken,
+                new { name, description = (string?)null, permissions });
+            Assert.True(s == HttpStatusCode.Created, $"create role {name}: {(int)s} {b}");
+            using var doc = JsonDocument.Parse(b);
+            return doc.RootElement.GetProperty("id").GetGuid();
+        }
+
+        var membersOnlyRole = await CreateCustomRoleAsync(
+            "Members Only", "tenants.members.manage");
+        var assignmentsOnlyRole = await CreateCustomRoleAsync(
+            "Assignments Only", "access.assignments.manage");
+        var pairRole = await CreateCustomRoleAsync(
+            "Lifecycle Pair", "tenants.members.manage", "access.assignments.manage");
+
+        async Task<string> MakeActorAsync(
+            string name, string email, string mobile, string password,
+            Guid branchRoleId, Guid? tenantRoleId)
+        {
+            var (userId, token, _) = await CreateEmployeeAsync(
+                host, ownerToken, tenantId, branchId, branchRoleId, name, email, mobile);
+            await ActivateAsync(host, token!, password);
+            if (tenantRoleId is { } roleId)
+            {
+                var (s, b) = await SendAsync(host, HttpMethod.Put,
+                    $"/access/users/{userId}/roles", ownerToken,
+                    new { roleIds = new[] { roleId } });
+                Assert.True(s == HttpStatusCode.OK, $"assign role {email}: {(int)s} {b}");
+            }
+            return await LoginAsync(host, email, password);
+        }
+
+        var membersOnly = await MakeActorAsync("Members Only Actor",
+            "members-only@example.com", "03004440001", "MembersOnly123!",
+            cashierRole, membersOnlyRole);
+        var assignmentsOnly = await MakeActorAsync("Assignments Only Actor",
+            "assignments-only@example.com", "03004440002", "AssignmentsOnly123!",
+            cashierRole, assignmentsOnlyRole);
+        var pair = await MakeActorAsync("Lifecycle Pair Actor",
+            "lifecycle-pair@example.com", "03004440003", "LifecyclePair123!",
+            cashierRole, pairRole);
+        var bm = await MakeActorAsync("Branch Mgr Lifecycle",
+            "bm-lifecycle@example.com", "03004440004", "BmLifecycle123!",
+            branchManagerRole, null);
+
+        // Reissue: neither single-permission actor may reissue the
+        // pending Branch Manager's activation link; the pair may.
+        var (pendingBmId, _, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, branchManagerRole,
+            "Pending Branch Mgr", "pending-bm@example.com", "03004440005");
+        var (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{pendingBmId}/activation-link", membersOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{pendingBmId}/activation-link", assignmentsOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{pendingBmId}/activation-link", pair);
+        Assert.Equal(HttpStatusCode.OK, status);
+
+        // Reactivate: single-permission actors refused, pair allowed.
+        var (suspendedId, _, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, cashierRole,
+            "Suspended Cashier", "suspended-cashier@example.com", "03004440006");
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{suspendedId}/deactivate", ownerToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{suspendedId}/reactivate", membersOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{suspendedId}/reactivate", assignmentsOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{suspendedId}/reactivate", bm);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{suspendedId}/reactivate", pair);
+        Assert.Equal(HttpStatusCode.OK, status);
+
+        // Remove: single-permission actors (and a Branch Manager)
+        // refused, pair allowed.
+        var (removableId, _, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, cashierRole,
+            "Removable Cashier", "removable-cashier@example.com", "03004440007");
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{removableId}", membersOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{removableId}", assignmentsOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{removableId}", bm);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{removableId}", pair);
+        Assert.Equal(HttpStatusCode.NoContent, status);
+
+        // Members-delete bypass (audit F-01 residual): the pre-existing
+        // DELETE /tenants/{id}/members/{userId} required only
+        // tenants.members.manage, so the members-only actor could
+        // remove through it what the employee endpoint just refused.
+        // It now requires the same fresh pair; the pair holder removes.
+        var (memberTargetId, _, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, cashierRole,
+            "Member Target", "member-target@example.com", "03004440010");
+        (status, var memberDeniedBody) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/members/{memberTargetId}", membersOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        Assert.Contains("access.denied", memberDeniedBody, StringComparison.Ordinal);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/members/{memberTargetId}", assignmentsOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/members/{memberTargetId}", bm);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        // The target survived every refused attempt.
+        var stillThere = await GetJsonAsync(host, $"/tenants/{tenantId}/employees", ownerToken);
+        Assert.Contains(stillThere.RootElement.EnumerateArray(),
+            e => e.GetProperty("userId").GetGuid() == memberTargetId);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/members/{memberTargetId}", pair);
+        Assert.True(status is HttpStatusCode.NoContent or HttpStatusCode.OK,
+            $"pair members remove: {(int)status}");
+
+        // Remove-from-branch: tenant level is the pair, not
+        // assignments.manage alone; the Branch Manager's own-branch
+        // path still works.
+        var (branchTargetId, _, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, cashierRole,
+            "Branch Target", "branch-target@example.com", "03004440008");
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{branchTargetId}/branches/{branchId}",
+            assignmentsOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{branchTargetId}/branches/{branchId}",
+            membersOnly);
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{branchTargetId}/branches/{branchId}", pair);
+        Assert.Equal(HttpStatusCode.OK, status);
+
+        var (bmTargetId, _, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, cashierRole,
+            "Bm Branch Target", "bm-branch-target@example.com", "03004440009");
+        (status, _) = await SendAsync(host, HttpMethod.Post,
+            $"/tenants/{tenantId}/employees/{bmTargetId}/activation-link", bm);
+        Assert.Equal(HttpStatusCode.OK, status);
+        (status, _) = await SendAsync(host, HttpMethod.Delete,
+            $"/tenants/{tenantId}/employees/{bmTargetId}/branches/{branchId}", bm);
+        Assert.Equal(HttpStatusCode.OK, status);
+    }
+
     private static async Task<(Guid UserId, string? Token, string? CacheControl)>
         CreateEmployeeAsync(
             WebHttpHost host, string actorToken, Guid tenantId, Guid branchId,
@@ -535,7 +709,7 @@ public sealed class EmployeeHttpTests
         var plan = new SubscriptionPlan
         {
             Id = Guid.NewGuid(), Code = "EMPTEST", Name = "Employee Test",
-            Category = "test", Visibility = PlanVisibility.Private,
+            Visibility = PlanVisibility.Private,
             Status = PlanStatus.Published, CreatedAtUtc = now
         };
         var version = new SubscriptionPlanVersion

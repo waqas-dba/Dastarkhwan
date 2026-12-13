@@ -136,11 +136,57 @@ public sealed partial class PaymentsService : IPaymentsService
     /// collection is expected to collect" — the CURRENT outstanding for a
     /// Pending/Failed row (so expected-collected is the true due after a
     /// partial prior payment or refund), and the amount that was expected
-    /// at collection time for a Collected row.</summary>
+    /// at collection time for a Collected row. L4 F-1: a Collected row
+    /// whose cash was refunded (outstanding &gt; 0 again) projects as the
+    /// reopened Pending/Cancelled state it reconciles to on the next
+    /// write path, never as a misleading Collected.</summary>
     private static CodPaymentDto ToDto(CodPayment row, PaymentsOrderFactsDto? order)
-        => order is not null && row.Status is CodPaymentStatus.Pending or CodPaymentStatus.Failed
-            ? ToDto(row) with { ExpectedAmount = Math.Max(order.Outstanding, 0m) }
-            : ToDto(row);
+    {
+        if (order is null) return ToDto(row);
+        if (row.Status is CodPaymentStatus.Pending or CodPaymentStatus.Failed)
+            return ToDto(row) with { ExpectedAmount = Math.Max(order.Outstanding, 0m) };
+        if (row.Status == CodPaymentStatus.Collected && order.Outstanding > 0)
+            return ToDto(row) with
+            {
+                Status = order.OrderStatus is "Cancelled" or "Rejected"
+                    ? CodPaymentStatus.Cancelled : CodPaymentStatus.Pending,
+                ExpectedAmount = order.Outstanding,
+                CollectedAmount = null,
+                CollectedByUserId = null,
+                CollectedAtUtc = null,
+            };
+        return ToDto(row);
+    }
+
+    /// <summary>L4 F-1: reopen a Collected row whose collected cash was
+    /// refunded — outstanding is due again, so the lifecycle returns to
+    /// Pending (Cancelled when the order itself was cancelled/rejected
+    /// after the refund) and re-collection becomes possible. The prior
+    /// collection's idempotency key/reference are KEPT: replaying that
+    /// key must conflict, never silently re-collect through the Orders
+    /// ledger replay (the cash row for that key already exists there);
+    /// re-collection requires a new key, which overwrites them. Caller
+    /// saves. Returns whether the row changed.</summary>
+    private bool ReopenRefunded(CodPayment row, PaymentsOrderFactsDto order)
+    {
+        if (row.Status != CodPaymentStatus.Collected || order.Outstanding <= 0)
+            return false;
+        var from = row.Status;
+        row.Status = order.OrderStatus is "Cancelled" or "Rejected"
+            ? CodPaymentStatus.Cancelled : CodPaymentStatus.Pending;
+        row.ExpectedAmount = order.Outstanding;
+        row.CollectedAmount = null;
+        row.CollectedByUserId = null;
+        row.CollectedAtUtc = null;
+        row.FailureReason = null;
+        row.UpdatedAtUtc = UtcNow;
+        row.ConcurrencyStamp = Guid.NewGuid();
+        StageHistory(row, from, order.Outstanding,
+            "Collected cash was refunded; cash on delivery is due again.", ActorId);
+        StageAudit(row.TenantId, row.BranchId, "payments.cod_reopened_after_refund",
+            row.Id, "Collected cash was refunded; cash on delivery is due again.");
+        return true;
+    }
 
     /// <summary>Review R3 (H-3): heal a Pending/Failed row whose order is
     /// already net-paid (zero-total order, cash recorded but the Payments
@@ -276,7 +322,9 @@ public sealed partial class PaymentsService : IPaymentsService
             StageAudit(tenantId, row.BranchId, "payments.cod_created", row.Id, null);
         // H-3: a zero-total / already-paid order auto-collects at ensure;
         // a cancelled/rejected unpaid order materialises as Cancelled.
-        var dirty = created;
+        // L4 F-1: a refunded Collected row reopens here too (the board's
+        // heal path), so ensure never reports it Collected while due.
+        var dirty = created || ReopenRefunded(row, order!);
         if (row.Status is CodPaymentStatus.Pending or CodPaymentStatus.Failed)
         {
             if (order!.Outstanding <= 0)
@@ -330,6 +378,24 @@ public sealed partial class PaymentsService : IPaymentsService
                 "Cash cannot be collected against a cancelled or rejected order.", 409);
 
         var row = await RowAsync(tenantId, orderId, tracking: true, ct);
+        // L4 F-1: a refunded Collected row reopens BEFORE the replay /
+        // already-collected checks, so re-collection (new key, exact
+        // outstanding) proceeds and replaying the ORIGINAL collection key
+        // conflicts instead of pretending the refunded cash is held. The
+        // caller's expected stamp is judged against the pre-reopen row —
+        // the stamp a Get projection showed — then the reopen persists.
+        var reopened = false;
+        if (row is not null && row.Status == CodPaymentStatus.Collected && order.Outstanding > 0)
+        {
+            if (request.ExpectedConcurrencyStamp is { } expectedStamp
+                && row.ConcurrencyStamp != Guid.Empty
+                && expectedStamp != row.ConcurrencyStamp)
+                return Fail<CodPaymentDto>("payments.concurrency_conflict",
+                    "The payment record was changed by someone else; reload and retry.", 409);
+            reopened = ReopenRefunded(row, order);
+            if (reopened && await TrySaveAsync<CodPaymentDto>(ct) is { } reopenConflict)
+                return reopenConflict;
+        }
         // Idempotent replay: same key + same details returns the collected
         // record; same key + different details conflicts (money §14 rule).
         if (row is not null && row.CollectIdempotencyKey == request.IdempotencyKey)
@@ -358,7 +424,7 @@ public sealed partial class PaymentsService : IPaymentsService
         if (row is not null && row.Status == CodPaymentStatus.Cancelled)
             return Fail<CodPaymentDto>("payments.invalid_transition",
                 "This cash-on-delivery record was cancelled with its order.", 409);
-        if (request.ExpectedConcurrencyStamp is { } expected
+        if (!reopened && request.ExpectedConcurrencyStamp is { } expected
             && row is not null && row.ConcurrencyStamp != Guid.Empty
             && expected != row.ConcurrencyStamp)
             return Fail<CodPaymentDto>("payments.concurrency_conflict",
@@ -452,6 +518,22 @@ public sealed partial class PaymentsService : IPaymentsService
                 "This order has already been paid in full.", 409);
         var row = await RowAsync(tenantId, orderId, tracking: true, ct)
             ?? NewRow(tenantId, order!);
+        // L4 F-1: a refunded Collected row reopens to Pending first, so
+        // the re-collection can be marked failed like any pending one.
+        // The expected stamp is judged pre-reopen (the Get projection's).
+        var reopened = false;
+        if (row.Status == CodPaymentStatus.Collected && order.Outstanding > 0)
+        {
+            if (request.ExpectedConcurrencyStamp is { } expectedStamp
+                && row.ConcurrencyStamp != Guid.Empty
+                && expectedStamp != row.ConcurrencyStamp)
+            {
+                _db.ChangeTracker.Clear();
+                return Fail<CodPaymentDto>("payments.concurrency_conflict",
+                    "The payment record was changed by someone else; reload and retry.", 409);
+            }
+            reopened = ReopenRefunded(row, order);
+        }
         if (row.Status is CodPaymentStatus.Collected or CodPaymentStatus.Cancelled)
         {
             _db.ChangeTracker.Clear();
@@ -465,7 +547,7 @@ public sealed partial class PaymentsService : IPaymentsService
             _db.ChangeTracker.Clear();
             return PaymentsResult<CodPaymentDto>.Success(ToDto(row, order));
         }
-        if (request.ExpectedConcurrencyStamp is { } expected
+        if (!reopened && request.ExpectedConcurrencyStamp is { } expected
             && row.ConcurrencyStamp != Guid.Empty && expected != row.ConcurrencyStamp)
         {
             _db.ChangeTracker.Clear();
@@ -535,7 +617,15 @@ public sealed partial class PaymentsService : IPaymentsService
         decimal expectedAmount, string currency, CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();
-        if (await RowAsync(tenantId, orderId, tracking: false, ct) is not null) return;
+        if (await RowAsync(tenantId, orderId, tracking: true, ct) is { } existing)
+        {
+            // L4 F-1: an idempotent replay's ensure also reconciles a
+            // refunded Collected row instead of leaving it stranded.
+            if (await OrderAsync(tenantId, orderId, ct) is { } facts
+                && ReopenRefunded(existing, facts))
+                await _db.SaveChangesAsync(ct);
+            return;
+        }
         // H-3: a zero-expected (zero-total) order has nothing to collect;
         // materialise directly as Collected so completion never deadlocks.
         var zero = expectedAmount <= 0;
@@ -564,8 +654,21 @@ public sealed partial class PaymentsService : IPaymentsService
     {
         using var _ = _rls?.EnterSystem();
         var row = await RowAsync(tenantId, orderId, tracking: true, ct);
-        if (row is null || row.Status is CodPaymentStatus.Collected or CodPaymentStatus.Cancelled)
+        if (row is null || row.Status == CodPaymentStatus.Cancelled)
             return;
+        // L4 F-1: a Collected row is voided only when a refund left money
+        // outstanding (refund-then-cancel); a net-paid Collected row is
+        // the record of cash held and stays. Without order facts the row
+        // alone decides, as before.
+        if (row.Status == CodPaymentStatus.Collected)
+        {
+            var facts = await OrderAsync(tenantId, orderId, ct);
+            if (facts is null || facts.Outstanding <= 0) return;
+            row.CollectedAmount = null;
+            row.CollectedByUserId = null;
+            row.CollectedAtUtc = null;
+            row.ExpectedAmount = facts.Outstanding;
+        }
         var from = row.Status;
         row.Status = CodPaymentStatus.Cancelled;
         row.UpdatedAtUtc = UtcNow;
@@ -575,18 +678,47 @@ public sealed partial class PaymentsService : IPaymentsService
         await _db.SaveChangesAsync(ct);
     }
 
+    public async Task OnOrderRefundedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var row = await RowAsync(tenantId, orderId, tracking: true, ct);
+        if (row is null) return;
+        // Without order facts the outstanding cannot be judged; the
+        // gate/collect/ensure reconciliation still reopens the row.
+        if (await OrderAsync(tenantId, orderId, ct) is not { } order) return;
+        if (ReopenRefunded(row, order))
+            await _db.SaveChangesAsync(ct);
+    }
+
     public async Task<bool> IsCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();
-        var row = await RowAsync(tenantId, orderId, tracking: false, ct);
-        if (row?.Status == CodPaymentStatus.Collected) return true;
+        var row = await RowAsync(tenantId, orderId, tracking: true, ct);
+        // Without the order port the row alone decides (fail closed for
+        // a missing/Pending row, as before).
+        if (_orders is null) return row?.Status == CodPaymentStatus.Collected;
+        var order = await OrderAsync(tenantId, orderId, ct);
+        if (order is null || order.OrderType != "Delivery")
+            return row?.Status == CodPaymentStatus.Collected && order is null;
+        // L4 F-1: Collected is NOT a short-circuit — a refund makes the
+        // cash due again, so the gate refuses and the row reopens here
+        // even if the refund hook never ran. The save is best-effort:
+        // the outstanding fact already decides the gate.
+        if (row is not null && ReopenRefunded(row, order))
+        {
+            try { await _db.SaveChangesAsync(ct); }
+            catch (DbUpdateException ex) when (!ct.IsCancellationRequested)
+            {
+                _db.ChangeTracker.Clear();
+                _logger?.LogWarning(ex,
+                    "COD reopen after refund failed for order {OrderId} of tenant {TenantId}; " +
+                    "the gate still refuses and the row reconciles on its next touch.",
+                    orderId, tenantId);
+            }
+        }
         // H-3: outstanding <= 0 is collected in substance — zero-total
         // orders and cash recorded before a crash must not deadlock
         // completion/delivery waiting for a row state nobody can reach.
-        // The row itself heals on the next ensure/collect. Without the
-        // order port the row alone decides (fail closed).
-        if (_orders is null) return false;
-        var order = await OrderAsync(tenantId, orderId, ct);
-        return order is not null && order.OrderType == "Delivery" && order.Outstanding <= 0;
+        return order.Outstanding <= 0;
     }
 }

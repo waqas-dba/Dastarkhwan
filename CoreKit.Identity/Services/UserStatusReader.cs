@@ -1,7 +1,9 @@
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Normalization;
+using CoreKit.Identity.Persistence;
 using CoreKit.Identity.Validation;
+using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Identity.Services;
 
@@ -11,8 +13,13 @@ namespace CoreKit.Identity.Services;
 internal sealed class UserStatusReader : IUserStatusReader
 {
     private readonly IUserRepository _users;
+    private readonly IdentityDbContext _db;
 
-    public UserStatusReader(IUserRepository users) => _users = users;
+    public UserStatusReader(IUserRepository users, IdentityDbContext db)
+    {
+        _users = users;
+        _db = db;
+    }
 
     public async Task<bool> IsActiveUserAsync(Guid userId, CancellationToken ct = default)
     {
@@ -29,6 +36,24 @@ internal sealed class UserStatusReader : IUserStatusReader
             return false;
         var user = await _users.FindByIdAsync(userId, ct);
         return user is not null && user.IsActive && user.EmailConfirmed;
+    }
+
+    public async Task<bool> IsMfaEnrolledAsync(Guid userId, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty)
+            return false;
+        var user = await _users.FindByIdAsync(userId, ct);
+        return user is not null && user.PlatformTotpEnabled;
+    }
+
+    public async Task<bool> HasOpenAccountActivationTokenAsync(
+        Guid userId, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty)
+            return false;
+        return await _db.AccountActivationTokens.AsNoTracking()
+            .AnyAsync(t => t.UserId == userId
+                && t.UsedAt == null && t.RevokedAt == null, ct);
     }
 }
 

@@ -944,6 +944,17 @@ public interface IOrderService
     /// notification is orders.not_found.</summary>
     Task<OrdersResult<OrderNotificationDto>> MarkOrderNotificationReadAsync(Guid notificationId, CancellationToken ct = default);
 
+    /// <summary>Marks every currently-visible unread staff notification read
+    /// for the CALLING user (orders.view, D-119/F3 + D-124 per-user reads):
+    /// the set-based form of <see cref="MarkOrderNotificationReadAsync"/>,
+    /// restricted to the caller's tenant and authorized branches exactly
+    /// like the list/count, with the same optional branch filter as the
+    /// list. Returns how many notifications this call newly marked read;
+    /// idempotent — a repeat call returns 0, other users' read state is
+    /// untouched, and first-read times of already-read rows stand. An
+    /// actorless system call marks nothing and returns 0.</summary>
+    Task<OrdersResult<int>> MarkAllOrderNotificationsReadAsync(Guid? branchId = null, CancellationToken ct = default);
+
 }
 
 /// <summary>
@@ -1236,6 +1247,18 @@ public interface IOrderCodLifecyclePort
     Task EnsureCodAsync(Guid tenantId, Guid orderId, Guid branchId, decimal expectedAmount, string currency, CancellationToken ct = default);
     Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
     Task<bool> IsCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+
+    /// <summary>L4 F-1: a refund was recorded against a delivery order.
+    /// A Collected COD row whose cash was handed back must reopen
+    /// (Pending, due again) so the Delivered/Complete gates refuse until
+    /// re-collection. The default is a no-op for partial compositions:
+    /// Payments reconciles the row against order facts on its
+    /// gate/collect/ensure paths regardless, so correctness never
+    /// depends on this hook — the production Integration bridge
+    /// overrides it to delegate to IPaymentsService.OnOrderRefundedAsync
+    /// so the stored row (and COD list) is truthful immediately.</summary>
+    Task OnOrderRefundedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        => Task.CompletedTask;
 }
 
 // ---------------------------------------------------------------------------

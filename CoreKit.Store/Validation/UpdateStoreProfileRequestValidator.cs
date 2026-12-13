@@ -12,9 +12,8 @@ namespace CoreKit.Store.Validation;
 /// phone a plausible contact number, WhatsApp (when supplied) a Pakistani
 /// mobile normalizable to +92…; email plausible; website an
 /// absolute http/https URL; currency a three-letter code in the supported
-/// set; locale in the supported set. The business-type invariant (an Active
-/// or Suspended store may not clear its type) depends on the persisted row
-/// and stays in the service.
+/// set; locale in the supported set; business type optional, but a supplied
+/// value must be a defined StoreBusinessType member.
 /// </summary>
 public sealed class UpdateStoreProfileRequestValidator : AbstractValidator<UpdateStoreProfileRequest>
 {

@@ -17,6 +17,16 @@ public sealed class LoginRequest
 
     public string Password { get; set; } = string.Empty;
     public string? CaptchaToken { get; set; }
+
+    /// <summary>
+    /// Remember-me (T5, 2026-12-13): absent/null or true issues the
+    /// persistent dk_refresh cookie (Expires/Max-Age set, survives a
+    /// browser restart — the behaviour existing clients already have);
+    /// false issues a session-only cookie (no Expires/Max-Age, discarded
+    /// when the browser closes). The server-side refresh token, its
+    /// sliding/absolute expiry and revocation are identical either way.
+    /// </summary>
+    public bool? RememberMe { get; set; }
 }
 
 /// <summary>
@@ -54,6 +64,12 @@ public sealed class LoginResponse
 
     [JsonIgnore]
     public DateTime RefreshTokenExpiresAt { get; set; }
+
+    /// <summary>Server-internal (T5): the refresh family's persistence
+    /// mode, so the cookie layer re-issues the cookie in the family's
+    /// mode on login and on every rotation. Never serialized.</summary>
+    [JsonIgnore]
+    public bool RefreshPersistent { get; set; } = true;
 
     public UserDto User { get; set; } = null!;
 }

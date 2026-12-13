@@ -371,7 +371,6 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             PlanBody("BAD2", currency: "PK"),
             PlanBody("BAD3", trialDays: 366),
             PlanBody("BAD4", graceDays: 91),
-            PlanBody("BAD5", category: ""),
         })
         {
             var (status, body) = await Post("/platform/subscriptions/plans", _platform, bad);

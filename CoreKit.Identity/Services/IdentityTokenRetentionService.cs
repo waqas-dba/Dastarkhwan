@@ -83,10 +83,83 @@ public sealed class IdentityTokenRetentionService : BackgroundService
         // freeing the squatted email/mobile. The deletion event runs so
         // Tenant/Access clean up anything attached (normally nothing:
         // onboarding requires a verified email).
+        //
+        // T4-01 exemptions — an unconfirmed account that somebody with
+        // authority already attached to a live structure is NOT a
+        // squatted registration and must never be swept:
+        // - active platform members (admin-created staff awaiting
+        //   verification, possibly holding Administrator assignments);
+        // - pending D-154 employees: an unused, unrevoked activation
+        //   token means a manager still expects them (removal/deactivate
+        //   revokes the token, which ends the exemption). Token expiry
+        //   alone does not end it — the manager can reissue the link,
+        //   but cannot resurrect a deleted account.
+        // The member check resolves from the pass scope (the provider
+        // is scoped; this worker is a singleton). If it throws, the
+        // stale sweep is skipped this pass rather than deleting on
+        // unknown membership. No provider wired = standalone Identity
+        // with no platform concept, previous behaviour.
         var staleCutoff = _time.GetUtcNow().UtcDateTime.AddDays(-30);
-        var stale = await db.Users
-            .Where(u => !u.EmailConfirmed && u.CreatedAt < staleCutoff)
-            .OrderBy(u => u.CreatedAt).Take(batchSize).ToListAsync(ct);
+        // REV-R2-04: exemptions must not starve the sweep. Taking the
+        // oldest batch and filtering exemptions in memory meant 1000
+        // exempt oldest accounts hid every deletable account behind
+        // them, forever. Pending employees are now excluded IN the
+        // query (same context), and the platform-member exemption
+        // (external provider) is paged past: pages are scanned in a
+        // stable order until a full batch of deletable accounts is
+        // collected or the stale set is exhausted. Nothing is deleted
+        // during the scan, so offset paging is stable. If the member
+        // check throws at any page, the whole sweep is skipped this
+        // pass rather than deleting on unknown membership.
+        var memberProvider = scope.ServiceProvider
+            .GetService<CoreKit.Identity.Contracts.IPlatformMemberProvider>();
+        var stale = new List<CoreKit.Identity.Entities.User>();
+        var keptExempt = 0;
+        var membershipUnknown = false;
+        for (var page = 0; stale.Count < batchSize; page++)
+        {
+            var candidates = await db.Users
+                .Where(u => !u.EmailConfirmed && u.CreatedAt < staleCutoff
+                    && !db.AccountActivationTokens.Any(t => t.UserId == u.Id
+                        && t.UsedAt == null && t.RevokedAt == null))
+                .OrderBy(u => u.CreatedAt).ThenBy(u => u.Id)
+                .Skip(page * batchSize).Take(batchSize).ToListAsync(ct);
+            if (candidates.Count == 0)
+                break;
+            IReadOnlySet<Guid> platformMemberIds = new HashSet<Guid>();
+            if (memberProvider is not null)
+            {
+                try
+                {
+                    platformMemberIds = await memberProvider
+                        .GetPlatformMemberIdsAsync(
+                            candidates.Select(u => u.Id).ToList(), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogError(ex,
+                        "Identity retention could not verify platform membership; " +
+                        "skipping the stale-unconfirmed sweep this pass.");
+                    membershipUnknown = true;
+                    break;
+                }
+            }
+            keptExempt += candidates.Count(u => platformMemberIds.Contains(u.Id));
+            stale.AddRange(candidates.Where(u => !platformMemberIds.Contains(u.Id)));
+            if (candidates.Count < batchSize)
+                break;
+        }
+        if (membershipUnknown)
+            stale = new List<CoreKit.Identity.Entities.User>();
+        else
+        {
+            if (keptExempt > 0)
+                _logger.LogInformation(
+                    "Identity retention kept {Count} stale unconfirmed account(s) " +
+                    "that are platform members (pending employees are excluded in-query).",
+                    keptExempt);
+            stale = stale.Take(batchSize).ToList();
+        }
         if (stale.Count > 0)
         {
             var publisher = scope.ServiceProvider

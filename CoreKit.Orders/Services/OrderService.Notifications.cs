@@ -149,6 +149,66 @@ public sealed partial class OrderService
         return OrdersResult<OrderNotificationDto>.Success(ToNotificationDto(row, existing));
     }
 
+    public async Task<OrdersResult<int>> MarkAllOrderNotificationsReadAsync(
+        Guid? branchId = null, CancellationToken ct = default)
+    {
+        // Identical permission posture to single mark-read: orders.view,
+        // cached (non-fresh) check; branch-only holders pass the coarse
+        // gate and are narrowed by the authorized-branch intersection below.
+        if (await GuardAsync<int>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        // An actorless system call has no user to key read rows to: it
+        // marks nothing (the single mark-read precedent). A non-system
+        // actorless caller was already refused by GuardAsync above.
+        if (ActorId is not { } userId)
+            return OrdersResult<int>.Success(0);
+
+        // The caller's currently-visible unread set: tenant query filter,
+        // optional branch filter intersected with authorized branches
+        // (list lines above), minus notifications this user already read
+        // (count anti-join above). An empty authorized set, or a branchId
+        // outside it, intersects to nothing and marks 0 — never a 403,
+        // matching the list.
+        var query = _db.OrderNotifications.AsNoTracking().AsQueryable();
+        if (branchId is { } bid) query = query.Where(x => x.BranchId == bid);
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            query = query.Where(x => authorized.Contains(x.BranchId));
+        query = query.Where(x => !_db.OrderNotificationReads
+            .Any(r => r.NotificationId == x.Id && r.UserId == userId));
+
+        // One anti-join id select + one SaveChanges per attempt (EF batches
+        // the inserts); already-read rows are never touched, so first-read
+        // times stand. A concurrent mark-one/mark-all by the same user can
+        // win some rows between select and insert: the composite PK turns
+        // that into a unique violation, the whole attempt rolls back, and
+        // the retry re-selects only what is still unread — so the returned
+        // count is exactly the rows THIS call inserted (truthful), and a
+        // repeat call selects nothing and returns 0 (idempotent).
+        var marked = 0;
+        for (var attempt = 0; ; attempt++)
+        {
+            var unreadIds = await query.Select(x => x.Id).ToListAsync(ct);
+            if (unreadIds.Count == 0)
+                return OrdersResult<int>.Success(marked);
+            var now = UtcNow;
+            _db.OrderNotificationReads.AddRange(unreadIds.Select(id => new OrderNotificationRead
+            {
+                NotificationId = id,
+                UserId = userId,
+                ReadAtUtc = now,
+            }));
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+                return OrdersResult<int>.Success(marked + unreadIds.Count);
+            }
+            catch (DbUpdateException ex) when (IsUniqueViolation(ex) && attempt < 2)
+            {
+                _db.ChangeTracker.Clear();
+            }
+        }
+    }
+
     /// <summary>The calling user's read rows for the given notifications,
     /// keyed by notification id (D-124, B-06). An actorless caller (system
     /// call) has no personal read state and gets an empty map — every

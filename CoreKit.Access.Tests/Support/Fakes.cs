@@ -46,6 +46,32 @@ public sealed class FakeMembership : IAccessMembership
     }
 }
 
+/// <summary>T4-02/T4-06 host directory fake: everyone is sign-in-capable
+/// and MFA-unenrolled unless the test marks them otherwise.</summary>
+public sealed class FakeAccessUserDirectory : IAccessUserDirectory
+{
+    public HashSet<Guid> Incapable { get; } = new();
+    public HashSet<Guid> MfaEnrolledUsers { get; } = new();
+    /// <summary>REV-R2-01: pending D-154 employees (open activation token).</summary>
+    public HashSet<Guid> PendingEmployees { get; } = new();
+    /// <summary>REV-R2-01: accounts whose email is not confirmed.</summary>
+    public HashSet<Guid> UnconfirmedUsers { get; } = new();
+
+    public Task<bool> IsActiveUserAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult(!Incapable.Contains(userId));
+
+    public Task<bool> IsSignInCapableUserAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult(!Incapable.Contains(userId));
+
+    public Task<bool> IsMfaEnrolledAsync(Guid userId, CancellationToken ct = default)
+        => Task.FromResult(MfaEnrolledUsers.Contains(userId));
+
+    public Task<bool> CanReceivePlatformGrantAsync(
+        Guid userId, bool isExistingMember, CancellationToken ct = default)
+        => Task.FromResult(!PendingEmployees.Contains(userId)
+            && (isExistingMember || !UnconfirmedUsers.Contains(userId)));
+}
+
 internal static class ResultAssert
 {
     public static T Ok<T>(AccessResult<T> result)

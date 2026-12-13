@@ -276,25 +276,29 @@ internal sealed class FakePlatformAdministratorProvider : IPlatformAdministrator
 internal sealed class FakeSessionIssuer : ISessionIssuer
 {
     public Task<IdentityResult<LoginResponse>> IssueForLoginAsync(
-        User user, int expectedSecurityVersion, CancellationToken ct = default)
-        => Task.FromResult(IdentityResult.Success(Build(user)));
+        User user, int expectedSecurityVersion, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
+        => Task.FromResult(IdentityResult.Success(Build(user, persistent)));
 
     public Task<IdentityResult<LoginResponse>> IssueForRefreshAsync(
         User user, int expectedSecurityVersion, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default)
-        => Task.FromResult(IdentityResult.Success(Build(user)));
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
+        => Task.FromResult(IdentityResult.Success(Build(user, persistent)));
 
     public Task<IdentityResult<LoginResponse>> RotateAsync(
         User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default)
-        => Task.FromResult(IdentityResult.Success(Build(user)));
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
+        => Task.FromResult(IdentityResult.Success(Build(user, persistent)));
 
-    private static LoginResponse Build(User user) => new()
+    private static LoginResponse Build(User user, bool persistent = true) => new()
     {
         AccessToken = "fake-access-token",
         AccessTokenExpiresAt = DateTime.UtcNow.AddMinutes(5),
         RefreshToken = "fake-refresh-token",
         RefreshTokenExpiresAt = DateTime.UtcNow.AddDays(7),
+        RefreshPersistent = persistent,
         User = new UserDto
         {
             Id = user.Id,

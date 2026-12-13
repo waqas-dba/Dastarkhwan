@@ -197,6 +197,8 @@ public sealed class OrdersHttpTests
         Assert.Equal(HttpStatusCode.Unauthorized, status);
         (status, _) = await _fx.SendAsync(HttpMethod.Post, $"/orders/notifications/{Guid.NewGuid()}/read", null, new { });
         Assert.Equal(HttpStatusCode.Unauthorized, status);
+        (status, _) = await _fx.SendAsync(HttpMethod.Post, "/orders/notifications/read-all", null, new { });
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
 
         // The owner reaches the inbox: an empty page and a zero unread
         // count (this fixture places no orders).
@@ -215,6 +217,22 @@ public sealed class OrdersHttpTests
         Assert.Equal(HttpStatusCode.NotFound, status);
         using var readDoc = JsonDocument.Parse(body);
         Assert.Equal("orders.not_found", readDoc.RootElement.GetProperty("errorCode").GetString());
+
+        // Mark-all-read (lane-2 F-01): the owner marks the (empty)
+        // inbox read — bare int 0, idempotent on repeat, and a random
+        // branch filter intersects to nothing rather than refusing.
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/notifications/read-all",
+            _fx.TenantAToken, new { });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(0, JsonDocument.Parse(body).RootElement.GetInt32());
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/orders/notifications/read-all",
+            _fx.TenantAToken, new { });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(0, JsonDocument.Parse(body).RootElement.GetInt32());
+        (status, body) = await _fx.SendAsync(HttpMethod.Post,
+            $"/orders/notifications/read-all?branchId={Guid.NewGuid()}", _fx.TenantAToken, new { });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(0, JsonDocument.Parse(body).RootElement.GetInt32());
     }
 
     [Fact]

@@ -238,7 +238,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IAdministratorGuard>(sp => new AdministratorGuard(
             sp.GetRequiredService<IPlatformAdministratorProvider>(),
             sp.GetRequiredService<IUserRepository>(),
-            sp.GetRequiredService<IdentityDbContext>()));
+            sp.GetRequiredService<IdentityDbContext>(),
+            // REV-R2-02: RequireMfa joins the sign-in-capable predicate.
+            sp.GetService<IOptions<PlatformTotpOptions>>()));
         services.AddScoped<ISessionIssuer, SessionIssuer>();
         services.AddSingleton<ITokenService, TokenService>();
         services.AddScoped<ICurrentUserService, CurrentUserService>();
@@ -255,6 +257,10 @@ public static class ServiceCollectionExtensions
         // B-21(b), D-128: the self-service deactivation→deletion pipeline.
         services.AddScoped<IAccountDeletionService, AccountDeletionService>();
         services.TryAddScoped<IUserStatusReader, UserStatusReader>();
+        // T4-05/T4-03: identity audit read + platform staff summaries.
+        services.TryAddScoped<IdentityAdminQueries>();
+        services.TryAddScoped<IIdentityAuditLog>(sp => sp.GetRequiredService<IdentityAdminQueries>());
+        services.TryAddScoped<IPlatformStaffDirectory>(sp => sp.GetRequiredService<IdentityAdminQueries>());
         services.TryAddScoped<IUserContactReader, UserContactReader>();
         services.TryAddScoped<IUserLookupReader, UserLookupReader>();
         services.TryAddScoped<IEmployeeAccountProvisioner, EmployeeAccountProvisioner>();

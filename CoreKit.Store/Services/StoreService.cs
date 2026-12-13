@@ -466,14 +466,11 @@ public sealed partial class StoreService : IStoreService
             && CleanText(request.Phone) is null
             && StoreWhatsAppNumber.Normalize(request.WhatsAppNumber) is null)
             return Fail<StoreDto>("store.incomplete", "An open shop must keep a phone or WhatsApp number customers can reach. Suspend the shop first if you need to remove it.", 409);
-        // Invariant (BL-2, D-066): Active ⇒ BusinessType set, at EVERY door. The
-        // activation gate alone was not enough — clearing the type here while the
-        // store was Suspended and then reactivating produced an Active store with
-        // no type. An Active or Suspended store may change its type but may not
-        // clear it; a Draft (or Closed) store may still sit without one.
-        if (request.BusinessType is null && row.BusinessType is not null
-            && row.Status is StoreStatus.Active or StoreStatus.Suspended)
-            return Fail<StoreDto>("store.validation", "An active or suspended store must keep its business type; choose a business type instead of clearing it.");
+        // Business type is optional (owner ruling 2026-12-13, superseding
+        // STR-FR-001's activation requirement): it may be set, changed or
+        // cleared in any lifecycle state, and never gates activation or
+        // reactivation. When supplied it must still be a defined enum value
+        // (ValidateProfile). The column/enum/public-profile field stay.
 
         row.Name = CleanText(request.Name)!;
         row.DescriptionShort = CleanText(request.DescriptionShort);
@@ -567,19 +564,19 @@ public sealed partial class StoreService : IStoreService
     }
 
     public Task<StoreResult<StoreDto>> ActivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Draft }, StoreStatus.Active, "store.activated", requireBusinessType: true, ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Draft }, StoreStatus.Active, "store.activated", requireCompleteness: true, ct);
 
     public Task<StoreResult<StoreDto>> SuspendAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Active }, StoreStatus.Suspended, "store.suspended", requireBusinessType: false, ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Active }, StoreStatus.Suspended, "store.suspended", requireCompleteness: false, ct);
 
     public Task<StoreResult<StoreDto>> ReactivateAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Suspended }, StoreStatus.Active, "store.reactivated", requireBusinessType: true, ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Suspended }, StoreStatus.Active, "store.reactivated", requireCompleteness: true, ct);
 
     public Task<StoreResult<StoreDto>> CloseAsync(ChangeStoreStatusRequest request, CancellationToken ct = default)
-        => ChangeStatusAsync(request, new[] { StoreStatus.Draft, StoreStatus.Active, StoreStatus.Suspended }, StoreStatus.Closed, "store.closed", requireBusinessType: false, ct);
+        => ChangeStatusAsync(request, new[] { StoreStatus.Draft, StoreStatus.Active, StoreStatus.Suspended }, StoreStatus.Closed, "store.closed", requireCompleteness: false, ct);
 
     private async Task<StoreResult<StoreDto>> ChangeStatusAsync(ChangeStoreStatusRequest? request,
-        StoreStatus[] allowedFrom, StoreStatus target, string operation, bool requireBusinessType, CancellationToken ct)
+        StoreStatus[] allowedFrom, StoreStatus target, string operation, bool requireCompleteness, CancellationToken ct)
     {
         if (await GuardTenantAsync<StoreDto>(StorePermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (CurrentTenantId is not { } tenantId) return Fail<StoreDto>("tenant.required", "A resolved tenant is required.", 400);
@@ -595,15 +592,15 @@ public sealed partial class StoreService : IStoreService
         if (!allowedFrom.Contains(row.Status))
             return Fail<StoreDto>("store.invalid_transition",
                 $"A {row.Status} store cannot become {target}; the transition is not part of the store lifecycle.", 409);
-        // Activation gate (STR-FR-001/028 + completeness-before-public, owner
-        // directive 2026-12-10): a store may sit in Draft incomplete, but it
-        // may not go Active — activation IS publishing, the row is created
-        // IsPublic — until it is complete: business type recorded (no silent
-        // OtherFoodBusiness default) and a public contact
-        // (StoreService.Completeness). The gate guards EVERY
-        // entry into Active, first activation and reactivation alike (BL-2,
-        // D-066): "it was Active before" is not proof it is still complete.
-        if (requireBusinessType && await StoreMissingAsync(row, ct) is { Count: > 0 } missing)
+        // Activation gate (completeness-before-public, owner directive
+        // 2026-12-10): a store may sit in Draft incomplete, but it may not go
+        // Active — activation IS publishing, the row is created IsPublic —
+        // until it is complete: a public contact (StoreService.Completeness).
+        // Business type is NOT part of completeness (owner ruling 2026-12-13).
+        // The gate guards EVERY entry into Active, first activation and
+        // reactivation alike: "it was Active before" is not proof it is still
+        // complete.
+        if (requireCompleteness && await StoreMissingAsync(row, ct) is { Count: > 0 } missing)
             return Fail<StoreDto>("store.incomplete", IncompleteMessage("Your shop", missing), 409);
 
         var fromStatus = row.Status;
@@ -729,6 +726,10 @@ public sealed partial class StoreService : IStoreService
             && StoreWhatsAppNumber.Normalize(request.WhatsAppNumber) is null)
             return "The WhatsApp number must be a valid Pakistani mobile number (for example 0300 1234567).";
         if (!IsPlausibleEmail(request.Email)) return "The public email address is not a valid email address.";
+        // Business type is optional, but a supplied value must be a defined
+        // member of the controlled vocabulary (never an arbitrary cast).
+        if (request.BusinessType is { } businessType && !Enum.IsDefined(businessType))
+            return "The business type is not recognized.";
         if (!IsAbsoluteHttpUrl(request.WebsiteUrl)) return "The website must be an absolute https URL.";
         var currency = NormalizeCurrency(request.DefaultCurrency);
         if (currency.Length != 3 || currency.Any(c => c is < 'A' or > 'Z')) return "The default currency must be a three-letter currency code.";

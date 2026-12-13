@@ -80,11 +80,11 @@ public static class OrdersEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("orders.view");
         // Staff order-notification inbox (D-119, F3): the Orders mirror of
         // the Subscription alert inbox routes — list and unread count are
-        // orders.view reads; mark-read is an orders.view operation riding
-        // the tenant.write rate limit, exactly like POST /subscription/
-        // alerts/{id}/read. The literal /notifications routes are mapped
-        // before /{orderId:guid} for readability (the :guid constraint
-        // already prevents any collision).
+        // orders.view reads; mark-read and mark-all-read are orders.view
+        // operations riding the tenant.write rate limit, exactly like
+        // POST /subscription/alerts/{id}/read. The literal /notifications
+        // routes are mapped before /{orderId:guid} for readability (the
+        // :guid constraint already prevents any collision).
         group.MapGet("/notifications", async (int? page, int? pageSize, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             Results.Ok(await service.ListOrderNotificationsAsync(page ?? 1, pageSize ?? 20, branchId, ct)))
@@ -92,6 +92,9 @@ public static class OrdersEndpointExtensions
         group.MapGet("/notifications/unread-count", async (IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetUnreadNotificationCountAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
+        group.MapPost("/notifications/read-all", async (Guid? branchId, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.MarkAllOrderNotificationsReadAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view").RequireRateLimiting("tenant.write");
         group.MapPost("/notifications/{notificationId:guid}/read", async (Guid notificationId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.MarkOrderNotificationReadAsync(notificationId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view").RequireRateLimiting("tenant.write");

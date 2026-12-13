@@ -116,7 +116,8 @@ public sealed class StorePublicProfileTests : IDisposable
     }
 
     /// <summary>Creates a store for a fresh tenant (Draft, not yet public).</summary>
-    private async Task<(Guid TenantId, string Slug)> SetupStoreAsync(bool publish = true, bool activate = true)
+    private async Task<(Guid TenantId, string Slug)> SetupStoreAsync(bool publish = true, bool activate = true,
+        StoreBusinessType? businessType = StoreBusinessType.Restaurant)
     {
         var tenantId = Guid.NewGuid();
         _knownTenants.Add(tenantId);
@@ -128,7 +129,7 @@ public sealed class StorePublicProfileTests : IDisposable
         var profile = await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Karachi Kitchen", "Short desc", "Full desc", "03001112222", "03009998888",
             "hello@karachikitchen.example", "https://karachikitchen.example",
-            "PKR", "en-PK", publish, StoreBusinessType.Restaurant));
+            "PKR", "en-PK", publish, businessType));
         Assert.True(profile.IsSuccess, profile.Failure?.Message);
         // Branding rides its own operation (URL references only).
         var branding = await Service().UpdateBrandingAsync(new UpdateStoreBrandingRequest(
@@ -187,6 +188,30 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.Equal("Main Branch", main.Name);
         Assert.Equal(branch.Code, main.Code);
         Assert.True(main.IsMain);
+    }
+
+    [Fact]
+    public async Task An_active_public_store_without_business_type_resolves_with_the_same_profile_shape()
+    {
+        // Business type is optional (owner ruling 2026-12-13): the store
+        // activates without one and the public profile keeps its exact shape,
+        // with businessType simply null (the with-type shape is pinned by
+        // An_active_public_store_resolves_with_the_allow_listed_profile).
+        var (_, slug) = await SetupStoreAsync(businessType: null);
+        var branch = await AddBranchAsync("Main Branch");
+        await SetSaturdayHoursAsync(branch.Id);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.DigitalMenu, true);
+
+        var profile = await Public().GetPublicProfileAsync(slug, Instant);
+
+        Assert.NotNull(profile);
+        Assert.Equal(slug, profile!.Slug);
+        Assert.Equal("Karachi Kitchen", profile.Name);
+        Assert.Null(profile.BusinessType);
+        Assert.Equal("Short desc", profile.DescriptionShort);
+        Assert.Equal("03001112222", profile.Phone);
+        Assert.True(profile.DigitalMenuEnabled);
+        Assert.Single(profile.Branches);
     }
 
     // -------------------------------------------- the visibility truth table

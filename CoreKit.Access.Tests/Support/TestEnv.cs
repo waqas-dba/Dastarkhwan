@@ -53,7 +53,8 @@ internal sealed class TestEnv : IDisposable
         Audit = new AccessAuditRecorder(AuditRepo, User, Time);
         // Use test authority policy if provided, otherwise default to false (no fresh authority required)
         var authPolicy = authorityPolicy ?? new TestAuthorityPolicy();
-        Access = new AccessService(Membership, Assignments, Roles, Cache, Catalog, ScopeContext, User, authPolicy, UnitOfWork, Options.Create(Config));
+        Access = new AccessService(Membership, Assignments, Roles, Cache, Catalog, ScopeContext, User, authPolicy, UnitOfWork, Options.Create(Config),
+            users: UserDirectory);
         Guard = new AccessGuard(ScopeContext, User, Access, authPolicy);
         ScopeProviders = new IScopeMembershipProvider[] { new FakeTenantScopeMembershipProvider(Membership) };
     }
@@ -104,6 +105,9 @@ internal sealed class TestEnv : IDisposable
 
     public AccessService Access { get; }
 
+    /// <summary>T4-02/T4-06 directory fake wired into the services below.</summary>
+    public FakeAccessUserDirectory UserDirectory { get; } = new();
+
     public AccessGuard Guard { get; }
 
     public IReadOnlyList<IScopeMembershipProvider> ScopeProviders { get; }
@@ -127,7 +131,13 @@ internal sealed class TestEnv : IDisposable
 
     public AccessAssignmentService CreateAssignmentService() => new(
         Guard, Access, Membership, Roles, Assignments, Audit, UnitOfWork, Cache, Options.Create(Config), Time,
-        employeeLimits: new FakeEmployeeLimitPort(this));
+        employeeLimits: new FakeEmployeeLimitPort(this),
+        users: UserDirectory);
+
+    public PlatformMembershipService CreatePlatformMembershipService(
+        IAccessUserDirectory? users = null, bool useDirectory = true) => new(
+        Db, UnitOfWork, Audit, User, Cache, Time, Guard, Assignments,
+        users: useDirectory ? users ?? UserDirectory : null);
 
     public AccessMaintenance CreateMaintenance() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time, ScopeProviders, Options.Create(Config));
 

@@ -52,7 +52,7 @@ public sealed class SubscriptionDbContext : DbContext
         {
             e.ToTable("SUB_Plans"); e.HasKey(x => x.Id); e.Property(x => x.Code).HasMaxLength(80).IsRequired();
             e.Property(x => x.Name).HasMaxLength(160).IsRequired(); e.Property(x => x.Description).HasMaxLength(2000);
-            e.Property(x => x.Category).HasMaxLength(40).IsRequired(); e.Property(x => x.Visibility).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Visibility).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16); e.HasIndex(x => x.Code).IsUnique();
             e.HasIndex(x => new { x.Status, x.Visibility, x.DisplayOrder });
             e.HasMany(x => x.Versions).WithOne(x => x.Plan).HasForeignKey(x => x.PlanId).OnDelete(DeleteBehavior.Restrict);

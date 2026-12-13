@@ -232,6 +232,161 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
             ? string.Join("\n", values)
             : string.Empty;
         Assert.DoesNotContain("dk_refresh", setCookies);
+        // T5: absent rememberMe keeps platform login cookie-free entirely.
+        Assert.DoesNotContain("dk_platform_refresh", setCookies);
+    }
+
+    // ---- T5 remember-me (2026-12-13) ----
+
+    [Fact]
+    public async Task Tenant_login_remember_me_false_sets_a_session_cookie_and_rotation_preserves_it()
+    {
+        using var login = await PostJsonAsync("/identity/auth/login",
+            new { email = Email, password = Password, rememberMe = false });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var setCookie = SingleSetCookie(login);
+        AssertSessionCookie(setCookie, "/identity/auth");
+        var cookie = CookieValue(setCookie);
+
+        // Session-mode refresh works within the session and the rotated
+        // cookie stays session-only.
+        using var refreshed = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: cookie, csrf: true);
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        var rotated = SingleSetCookie(refreshed);
+        AssertSessionCookie(rotated, "/identity/auth");
+        var rotatedValue = CookieValue(rotated);
+        Assert.NotEqual(cookie, rotatedValue);
+
+        // Logout revokes + clears in session mode too.
+        using var logout = await PostJsonAsync("/identity/auth/logout", new { },
+            cookie: rotatedValue, csrf: true);
+        Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+        Assert.Equal(string.Empty, CookieValue(SingleSetCookie(logout)));
+        using var after = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: rotatedValue, csrf: true);
+        Assert.Equal(HttpStatusCode.Unauthorized, after.StatusCode);
+    }
+
+    [Fact]
+    public async Task Tenant_login_remember_me_true_sets_a_persistent_cookie_and_rotation_preserves_it()
+    {
+        using var login = await PostJsonAsync("/identity/auth/login",
+            new { email = Email, password = Password, rememberMe = true });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var setCookie = SingleSetCookie(login);
+        AssertPersistentCookie(setCookie, "/identity/auth");
+
+        using var refreshed = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: CookieValue(setCookie), csrf: true);
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        AssertPersistentCookie(SingleSetCookie(refreshed), "/identity/auth");
+    }
+
+    [Fact]
+    public async Task Platform_login_remember_me_true_sets_persistent_platform_cookie_refresh_rotates_logout_revokes()
+    {
+        // MFA is optional in Development (D-145) and this host is fresh,
+        // so password-only platform login succeeds unenrolled.
+        using var login = await PostJsonAsync("/platform/auth/login",
+            new { email = WebHttpSeed.PlatformAdminEmail, password = WebHttpSeed.PlatformAdminPassword, rememberMe = true });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var body = await login.Content.ReadAsStringAsync();
+        string accessToken;
+        using (var doc = JsonDocument.Parse(body))
+        {
+            // A-01: the platform refresh token is cookie-only, never in the body.
+            Assert.False(doc.RootElement.TryGetProperty("refreshToken", out _),
+                $"Platform login body leaked the refresh token: {body}");
+            accessToken = doc.RootElement.GetProperty("accessToken").GetString()!;
+        }
+        var setCookie = SingleSetCookie(login, "dk_platform_refresh");
+        AssertPersistentCookie(setCookie, "/platform/auth");
+        var cookie = CookieValue(setCookie, "dk_platform_refresh");
+        Assert.False(string.IsNullOrWhiteSpace(cookie));
+        // The tenant cookie is not set by platform login.
+        Assert.DoesNotContain("dk_refresh=",
+            string.Join("\n", login.Headers.GetValues("Set-Cookie")));
+
+        // Cookie refresh without the CSRF header is refused and does not rotate.
+        using var noCsrf = await PostJsonAsync("/platform/auth/refresh", new { },
+            cookie: cookie, cookieName: "dk_platform_refresh", csrf: false);
+        Assert.Equal(HttpStatusCode.Forbidden, noCsrf.StatusCode);
+
+        // A body token alone never refreshes the platform surface.
+        using var bodyOnly = await PostJsonAsync("/platform/auth/refresh",
+            new { refreshToken = cookie }, csrf: true);
+        Assert.Equal(HttpStatusCode.Unauthorized, bodyOnly.StatusCode);
+
+        using var refreshed = await PostJsonAsync("/platform/auth/refresh", new { },
+            cookie: cookie, cookieName: "dk_platform_refresh", csrf: true);
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        var rotated = SingleSetCookie(refreshed, "dk_platform_refresh");
+        AssertPersistentCookie(rotated, "/platform/auth");
+        var rotatedValue = CookieValue(rotated, "dk_platform_refresh");
+        Assert.NotEqual(cookie, rotatedValue);
+        using (var doc = JsonDocument.Parse(await refreshed.Content.ReadAsStringAsync()))
+        {
+            Assert.False(doc.RootElement.TryGetProperty("refreshToken", out _));
+            accessToken = doc.RootElement.GetProperty("accessToken").GetString()!;
+        }
+
+        // Logout (bearer + cookie + CSRF) revokes the family and clears the cookie.
+        using var logout = await PostJsonAsync("/platform/auth/logout", new { },
+            cookie: rotatedValue, cookieName: "dk_platform_refresh", csrf: true, bearer: accessToken);
+        Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+        var clearing = SingleSetCookie(logout, "dk_platform_refresh");
+        Assert.Equal(string.Empty, CookieValue(clearing, "dk_platform_refresh"));
+        Assert.Contains("path=/platform/auth", clearing, StringComparison.OrdinalIgnoreCase);
+
+        using var after = await PostJsonAsync("/platform/auth/refresh", new { },
+            cookie: rotatedValue, cookieName: "dk_platform_refresh", csrf: true);
+        Assert.Equal(HttpStatusCode.Unauthorized, after.StatusCode);
+    }
+
+    [Fact]
+    public async Task Platform_login_remember_me_false_sets_a_session_cookie_and_refresh_preserves_it()
+    {
+        using var login = await PostJsonAsync("/platform/auth/login",
+            new { email = WebHttpSeed.PlatformAdminEmail, password = WebHttpSeed.PlatformAdminPassword, rememberMe = false });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var setCookie = SingleSetCookie(login, "dk_platform_refresh");
+        AssertSessionCookie(setCookie, "/platform/auth");
+        var cookie = CookieValue(setCookie, "dk_platform_refresh");
+
+        using var refreshed = await PostJsonAsync("/platform/auth/refresh", new { },
+            cookie: cookie, cookieName: "dk_platform_refresh", csrf: true);
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        AssertSessionCookie(SingleSetCookie(refreshed, "dk_platform_refresh"), "/platform/auth");
+    }
+
+    [Fact]
+    public async Task Cross_purpose_cookies_are_refused_on_the_other_surface_and_families_stay_alive()
+    {
+        var tenantCookie = await LoginForCookieAsync();
+        using var platformLogin = await PostJsonAsync("/platform/auth/login",
+            new { email = WebHttpSeed.PlatformAdminEmail, password = WebHttpSeed.PlatformAdminPassword, rememberMe = true });
+        Assert.Equal(HttpStatusCode.OK, platformLogin.StatusCode);
+        var platformCookie = CookieValue(
+            SingleSetCookie(platformLogin, "dk_platform_refresh"), "dk_platform_refresh");
+
+        // Tenant token presented to platform refresh: refused.
+        using var tenantAtPlatform = await PostJsonAsync("/platform/auth/refresh", new { },
+            cookie: tenantCookie, cookieName: "dk_platform_refresh", csrf: true);
+        Assert.Equal(HttpStatusCode.Unauthorized, tenantAtPlatform.StatusCode);
+
+        // Platform token presented to tenant refresh: refused.
+        using var platformAtTenant = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: platformCookie, csrf: true);
+        Assert.Equal(HttpStatusCode.Unauthorized, platformAtTenant.StatusCode);
+
+        // Neither refusal revoked the other surface's family.
+        using var tenantAlive = await PostJsonAsync("/identity/auth/refresh", new { },
+            cookie: tenantCookie, csrf: true);
+        Assert.Equal(HttpStatusCode.OK, tenantAlive.StatusCode);
+        using var platformAlive = await PostJsonAsync("/platform/auth/refresh", new { },
+            cookie: platformCookie, cookieName: "dk_platform_refresh", csrf: true);
+        Assert.Equal(HttpStatusCode.OK, platformAlive.StatusCode);
     }
 
     // -----------------------------------------------------------------------
@@ -266,7 +421,8 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
     }
 
     private async Task<HttpResponseMessage> PostJsonAsync(
-        string url, object body, string? cookie = null, bool csrf = false, string? bearer = null)
+        string url, object body, string? cookie = null, bool csrf = false, string? bearer = null,
+        string cookieName = "dk_refresh")
     {
         var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -277,7 +433,7 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
             request.Headers.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer);
         if (cookie is not null)
-            request.Headers.Add("Cookie", $"dk_refresh={cookie}");
+            request.Headers.Add("Cookie", $"{cookieName}={cookie}");
         if (csrf)
             request.Headers.Add(CsrfHeader, CsrfValue);
         return await _raw.SendAsync(request);
@@ -295,19 +451,42 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
             ? new { email = WebHttpSeed.PlatformAdminEmail, password = WebHttpSeed.PlatformAdminPassword }
             : new { email = WebHttpSeed.PlatformAdminEmail, password = WebHttpSeed.PlatformAdminPassword, code };
 
-    private static string SingleSetCookie(HttpResponseMessage response)
+    private static string SingleSetCookie(HttpResponseMessage response, string name = "dk_refresh")
     {
         Assert.True(response.Headers.TryGetValues("Set-Cookie", out var values),
             "Response carried no Set-Cookie header.");
-        var cookie = values!.SingleOrDefault(v => v.StartsWith("dk_refresh=", StringComparison.Ordinal));
-        Assert.False(cookie is null, $"No dk_refresh Set-Cookie among: {string.Join(" | ", values!)}");
+        var cookie = values!.SingleOrDefault(v => v.StartsWith(name + "=", StringComparison.Ordinal));
+        Assert.False(cookie is null, $"No {name} Set-Cookie among: {string.Join(" | ", values!)}");
         return cookie!;
     }
 
-    private static string CookieValue(string setCookie)
+    private static string CookieValue(string setCookie, string name = "dk_refresh")
     {
         var first = setCookie.Split(';')[0];
-        Assert.StartsWith("dk_refresh=", first);
-        return first["dk_refresh=".Length..];
+        Assert.StartsWith(name + "=", first);
+        return first[(name.Length + 1)..];
+    }
+
+    /// <summary>T5 persistent mode: Expires + positive Max-Age, contract flags.</summary>
+    private static void AssertPersistentCookie(string setCookie, string path)
+    {
+        Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=lax", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains($"path={path}", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("expires=", setCookie, StringComparison.OrdinalIgnoreCase);
+        var maxAge = Regex.Match(setCookie, @"max-age=(\d+)", RegexOptions.IgnoreCase);
+        Assert.True(maxAge.Success && long.Parse(maxAge.Groups[1].Value) > 0,
+            $"Persistent Set-Cookie carried no positive max-age: {setCookie}");
+    }
+
+    /// <summary>T5 session mode: NO Expires, NO Max-Age — the absence is
+    /// what makes the browser discard the cookie on close.</summary>
+    private static void AssertSessionCookie(string setCookie, string path)
+    {
+        Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=lax", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains($"path={path}", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("expires=", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("max-age=", setCookie, StringComparison.OrdinalIgnoreCase);
     }
 }

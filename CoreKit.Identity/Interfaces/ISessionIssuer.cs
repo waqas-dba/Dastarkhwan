@@ -15,8 +15,13 @@ public interface ISessionIssuer
     /// </summary>
     /// <param name="user">The authenticated user entity.</param>
     /// <param name="expectedSecurityVersion">The version observed together with the verified password hash.</param>
+    /// <param name="persistent">Remember-me mode of the new family (T5):
+    /// true = persistent cookie, false = session-only cookie.</param>
+    /// <param name="purpose">Sign-in surface the family belongs to
+    /// (<see cref="RefreshTokenPurposes"/>); tenant unless stated.</param>
     Task<IdentityResult<LoginResponse>> IssueForLoginAsync(
-        User user, int expectedSecurityVersion, CancellationToken ct = default);
+        User user, int expectedSecurityVersion, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default);
 
     /// <summary>
     /// Issues a session for a valid refresh token. Same guarded insertion as
@@ -27,9 +32,12 @@ public interface ISessionIssuer
     /// <param name="expectedSecurityVersion">The version observed when the refresh token was read.</param>
     /// <param name="familyId">The family ID of the token being refreshed. All tokens in a rotation chain share the same family ID.</param>
     /// <param name="familyStartedAt">When the session (family) began. Defaults to now, which starts a fresh absolute cap.</param>
+    /// <param name="persistent">The family's remember-me mode (T5), carried through.</param>
+    /// <param name="purpose">The family's purpose (T5), carried through.</param>
     Task<IdentityResult<LoginResponse>> IssueForRefreshAsync(
         User user, int expectedSecurityVersion, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default);
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default);
 
     /// <summary>
     /// Atomically rotates a refresh token: revokes the old token and issues a new one in a single
@@ -41,7 +49,10 @@ public interface ISessionIssuer
     /// <param name="oldTokenId">The ID of the token being rotated (consumed).</param>
     /// <param name="familyId">The family ID of the token being refreshed. All tokens in a rotation chain share the same family ID.</param>
     /// <param name="familyStartedAt">When the session (family) began. Defaults to now, which starts a fresh absolute cap.</param>
+    /// <param name="persistent">The family's remember-me mode (T5), preserved by rotation.</param>
+    /// <param name="purpose">The family's purpose (T5), preserved by rotation.</param>
     Task<IdentityResult<LoginResponse>> RotateAsync(
         User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default);
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default);
 }

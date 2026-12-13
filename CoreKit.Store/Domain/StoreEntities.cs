@@ -16,9 +16,9 @@ public sealed class Store
     /// public namespace is global even though ownership is per-tenant.</summary>
     public string Slug { get; set; } = null!;
     /// <summary>What kind of food business this is (STR-BR-002). Descriptive only —
-    /// it never gates a capability (STR-BR-003). Nullable while the store is a Draft;
-    /// activation is blocked until it is set (STR-FR-001), so no silent default can
-    /// poison the reporting the field exists for.</summary>
+    /// it never gates a capability (STR-BR-003) and is optional in every
+    /// lifecycle state (owner ruling 2026-12-13): null means "not stated",
+    /// never a silent default.</summary>
     public StoreBusinessType? BusinessType { get; set; }
     public string? DescriptionShort { get; set; }
     public string? DescriptionFull { get; set; }

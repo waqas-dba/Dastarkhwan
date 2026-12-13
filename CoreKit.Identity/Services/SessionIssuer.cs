@@ -37,21 +37,24 @@ public sealed class SessionIssuer : ISessionIssuer
     }
 
     public Task<IdentityResult<LoginResponse>> IssueForLoginAsync(
-        User user, int expectedSecurityVersion, CancellationToken ct = default)
+        User user, int expectedSecurityVersion, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
         => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: true, IdentityErrors.InvalidCredentials,
-            familyId: null, oldTokenId: null, familyStartedAt: null, ct);
+            familyId: null, oldTokenId: null, familyStartedAt: null, persistent, purpose, ct);
 
     public Task<IdentityResult<LoginResponse>> IssueForRefreshAsync(
         User user, int expectedSecurityVersion, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default)
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
         => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: false, IdentityErrors.InvalidRefreshToken,
-            familyId, oldTokenId: null, familyStartedAt, ct);
+            familyId, oldTokenId: null, familyStartedAt, persistent, purpose, ct);
 
     public Task<IdentityResult<LoginResponse>> RotateAsync(
         User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default)
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
         => IssueCoreAsync(user, expectedSecurityVersion, requireUnlocked: false, IdentityErrors.InvalidRefreshToken,
-            familyId, oldTokenId, familyStartedAt, ct);
+            familyId, oldTokenId, familyStartedAt, persistent, purpose, ct);
 
     private async Task<IdentityResult<LoginResponse>> IssueCoreAsync(
         User user,
@@ -61,6 +64,8 @@ public sealed class SessionIssuer : ISessionIssuer
         Guid? familyId,
         Guid? oldTokenId,
         DateTime? familyStartedAt,
+        bool persistent,
+        string purpose,
         CancellationToken ct)
     {
         // Collect extra claims from all registered contributors.
@@ -100,7 +105,11 @@ public sealed class SessionIssuer : ISessionIssuer
             CreatedAt = now,
             ExpiresAt = expiresAt,
             FamilyId = tokenFamilyId,
-            FamilyStartedAt = startedAt
+            FamilyStartedAt = startedAt,
+            // T5: the family carries its purpose and remember-me mode
+            // through every rotation, unchanged.
+            Purpose = purpose,
+            Persistent = persistent
         };
 
         GuardedIssuanceResult issuance;
@@ -155,6 +164,7 @@ public sealed class SessionIssuer : ISessionIssuer
             AccessTokenExpiresAt = accessToken.ExpiresAt,
             RefreshToken = refreshToken.RawToken,
             RefreshTokenExpiresAt = expiresAt,
+            RefreshPersistent = persistent,
             User = IdentityMapper.ToDto(user)
         });
     }

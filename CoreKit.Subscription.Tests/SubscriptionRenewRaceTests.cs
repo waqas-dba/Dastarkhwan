@@ -111,12 +111,12 @@ public sealed class SubscriptionRenewRaceTests : IDisposable
     private async Task<(Guid SubscriptionId, DateTime PeriodEnd)> ActiveSubscriptionAsync()
     {
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
+            new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest("RENEWRACE", "Plan RENEWRACE", null, "Standard",
+            new FeatureInput("store.max_employees_per_branch", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest("RENEWRACE", "Plan RENEWRACE", null,
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
         Assert.True(created.IsSuccess);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);

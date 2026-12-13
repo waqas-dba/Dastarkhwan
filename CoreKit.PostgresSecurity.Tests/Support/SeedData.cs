@@ -141,8 +141,8 @@ public static class SeedData
         -- are a designed case for this key, hence "UnlimitedAllowed").
         INSERT INTO subscription."SUB_Features" ("Key","Name","Type","Unit","Active","PubliclyDisplayed","UnlimitedAllowed","CreatedAtUtc") VALUES
           ('store.max_branches','Maximum branches','Numeric','branches',true,true,true,{Now});
-        INSERT INTO subscription."SUB_Plans" ("Id","Code","Name","Category","Status","Visibility","DisplayOrder","Recommended","CreatedAtUtc") VALUES
-          ('{Plan}','standard','Standard','Core','Active','Public',0,true,{Now});
+        INSERT INTO subscription."SUB_Plans" ("Id","Code","Name","Status","Visibility","DisplayOrder","Recommended","CreatedAtUtc") VALUES
+          ('{Plan}','standard','Standard','Active','Public',0,true,{Now});
         INSERT INTO subscription."SUB_PlanVersions" ("Id","PlanId","VersionNumber","Name","Status","MonthlyPrice","AnnualPrice","Currency","GracePeriodDays","TrialDays","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{PlanVersion}','{Plan}',1,'Standard v1','Published',1000,10000,'PKR',7,14,{Now},'{Stamp}');
         INSERT INTO subscription."SUB_Subscriptions" ("Id","TenantId","PlanId","PlanVersionId","PlanVersionNumber","PlanNameSnapshot","Status","BillingCycle","AgreedPrice","Currency","StartsAtUtc","CurrentPeriodStartsAtUtc","GracePeriodDays","GraceExtensionDays","ConcurrencyStamp") VALUES

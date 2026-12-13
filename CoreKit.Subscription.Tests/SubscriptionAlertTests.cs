@@ -278,15 +278,15 @@ public sealed class SubscriptionAlertTests : IDisposable
 
     private async Task AddFeaturesAsync()
     {
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.max_employees_per_branch", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
     }
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, int trialDays, decimal monthlyPrice = 1000m)
     {
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard", PlanVisibility.Public,
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, PlanVisibility.Public,
             1, false, monthlyPrice, monthlyPrice * 10, "PKR", trialDays, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
         if (!created.IsSuccess) return created;
         return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
     }

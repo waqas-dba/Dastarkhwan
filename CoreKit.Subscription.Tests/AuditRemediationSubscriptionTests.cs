@@ -219,8 +219,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
 
     private async Task CreateFeatureAsync()
         => Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean),
-            AcknowledgeUnknownKey: true))).IsSuccess);
+            new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
 
     private async Task<(Guid Basic, Guid Pro, Guid Max)> CreatePlansAsync()
     {
@@ -232,9 +231,9 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
 
     private async Task<Guid> CreatePlanAsync(string code, decimal monthlyPrice)
     {
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard",
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true) }));
+            new[] { new EntitlementInput("store.digital_menu", true) }));
         Assert.True(created.IsSuccess, created.Failure?.Code);
         return created.Value!.Id;
     }

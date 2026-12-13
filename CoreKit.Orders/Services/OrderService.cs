@@ -224,16 +224,48 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         }
     }
 
+    /// <summary>ARCH-01: the cancel/reject transition has already committed
+    /// when this runs, so BOTH fan-out legs are independently non-fatal —
+    /// a Delivery failure must neither 500 a cancel that succeeded nor
+    /// skip the COD leg (and vice versa). Each leg heals on its module's
+    /// next touch (Delivery load-or-create / COD ensure-cancel).</summary>
     private async Task OnOrderCancelledNonFatalAsync(Guid tenantId, Guid orderId, CancellationToken ct)
     {
         if (_delivery is not null)
-            await _delivery.OnOrderCancelledAsync(tenantId, orderId, ct);
+        {
+            try { await _delivery.OnOrderCancelledAsync(tenantId, orderId, ct); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(ex,
+                    "Delivery cancellation failed for order {OrderId} of tenant {TenantId}; " +
+                    "the cancellation stands and the COD leg still runs.",
+                    orderId, tenantId);
+            }
+        }
         if (_cod is null) return;
         try { await _cod.OnOrderCancelledAsync(tenantId, orderId, ct); }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             _logger?.LogWarning(ex,
                 "COD cancellation failed for order {OrderId} of tenant {TenantId}.",
+                orderId, tenantId);
+        }
+    }
+
+    /// <summary>L4 F-1: a refund has already committed when this runs, so
+    /// reopening the COD lifecycle is non-fatal here — Payments also
+    /// reconciles a refunded Collected row against order facts on its
+    /// gate/collect/ensure paths, so a missed hook can never leave the
+    /// Delivered/Complete gates passing unpaid.</summary>
+    private async Task OnOrderRefundedNonFatalAsync(Guid tenantId, Guid orderId, CancellationToken ct)
+    {
+        if (_cod is null) return;
+        try { await _cod.OnOrderRefundedAsync(tenantId, orderId, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex,
+                "COD reopen after refund failed for order {OrderId} of tenant {TenantId}; " +
+                "the refund stands and Payments reconciles on its next touch.",
                 orderId, tenantId);
         }
     }
@@ -789,24 +821,57 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         }
 
         // -- Pricing: the validator is the ONLY price source --------------------
-        var validation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
-            input.TenantId, input.StoreId, input.BranchId, CatalogChannelFor(branchChannel),
-            input.Lines.Select(l => new CatalogOrderLineRequest(
-                l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
-        if (!validation.IsValid)
-            return Fail<Guid?>(validation.FailureCode ?? "catalog.not_found",
-                "The order could not be validated against the published menu.", 400);
-        // D-115 (N-03, Catalog leg): every item must ALSO be offered for
-        // Delivery when the order type is Delivery and the source channel
-        // was not already validated as Delivery.
-        if (input.OrderType == OrderType.Delivery && branchChannel != BranchChannel.Delivery)
+        // L3 F-1 / L4 F-5 (snapshot consistency): the validator prices from
+        // the published snapshot but returns no names/deltas, so the
+        // snapshot payload comes from the Guid-bearing published-menu read
+        // (§11 (a)). Two independent reads let a republish between them
+        // snapshot names/deltas from a different menu version than the one
+        // charged (deltas not summing to the unit price, a charged modifier
+        // silently dropped). Until Catalog's validator returns the snapshot
+        // payload from its own single read, placement BRACKETS validation
+        // with menu reads: the ordered items' payload (names, prep notes,
+        // variants, modifier names/deltas) must be identical before and
+        // after validation, proving the snapshot and the charged prices
+        // describe the same menu version. A change mid-placement retries
+        // the bracket ONCE against the new menu (the ExpectedTotal guard
+        // below still refuses a public order whose price moved); a menu
+        // still changing, or absent on both reads, fails placement —
+        // never a mixed snapshot.
+        CatalogOrderValidationResult validation;
+        CatalogPublishedMenuReadDto menu;
+        for (var bracketAttempt = 0; ; bracketAttempt++)
         {
-            var deliveryValidation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
-                input.TenantId, input.StoreId, input.BranchId, CatalogChannel.Delivery,
+            var menuBefore = await _menuReader.GetPublishedMenuAsync(
+                input.TenantId, input.StoreId, input.BranchId, ct);
+            validation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
+                input.TenantId, input.StoreId, input.BranchId, CatalogChannelFor(branchChannel),
                 input.Lines.Select(l => new CatalogOrderLineRequest(
                     l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
-            if (!deliveryValidation.IsValid)
-                return Fail<Guid?>(deliveryValidation.FailureCode ?? "catalog.not_found",
+            if (!validation.IsValid)
+                return Fail<Guid?>(validation.FailureCode ?? "catalog.not_found",
+                    "The order could not be validated against the published menu.", 400);
+            // D-115 (N-03, Catalog leg): every item must ALSO be offered for
+            // Delivery when the order type is Delivery and the source channel
+            // was not already validated as Delivery.
+            if (input.OrderType == OrderType.Delivery && branchChannel != BranchChannel.Delivery)
+            {
+                var deliveryValidation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
+                    input.TenantId, input.StoreId, input.BranchId, CatalogChannel.Delivery,
+                    input.Lines.Select(l => new CatalogOrderLineRequest(
+                        l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
+                if (!deliveryValidation.IsValid)
+                    return Fail<Guid?>(deliveryValidation.FailureCode ?? "catalog.not_found",
+                        "The order could not be validated against the published menu.", 400);
+            }
+            var menuAfter = await _menuReader.GetPublishedMenuAsync(
+                input.TenantId, input.StoreId, input.BranchId, ct);
+            if (menuAfter is not null && SnapshotPayloadUnchanged(menuBefore, menuAfter, input.Lines))
+            {
+                menu = menuAfter;
+                break;
+            }
+            if (bracketAttempt == 1)
+                return Fail<Guid?>("catalog.menu_not_published",
                     "The order could not be validated against the published menu.", 400);
         }
 
@@ -886,11 +951,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<Guid?>("orders.price_changed",
                 $"The menu prices have changed; the current total is {total:0.00}.", 409);
 
-        // -- Name snapshots from the Guid-bearing published read (§11 (a)) -----
-        var menu = await _menuReader.GetPublishedMenuAsync(input.TenantId, input.StoreId, input.BranchId, ct);
-        if (menu is null)
-            return Fail<Guid?>("catalog.menu_not_published",
-                "The order could not be validated against the published menu.", 400);
+        // -- Name snapshots from the bracket-proven published read (§11 (a)) --
         var menuById = menu.Items.ToDictionary(i => i.MenuItemId);
 
         // -- Duplicate detection (D-126, B-15, detection-lite) ----------------
@@ -982,6 +1043,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             if (!menuById.TryGetValue(line.MenuItemId, out var menuItem))
                 return Fail<Guid?>("catalog.item_not_found",
                     "The order could not be validated against the published menu.", 400);
+            // L4 F-5: a charged variant/modifier missing from the snapshot
+            // payload is a HARD failure, never a silent drop — the kitchen
+            // and receipt must show everything the customer was charged for.
+            string? variantName = null;
+            if (line.VariantId is { } vid)
+            {
+                variantName = menuItem.Variants.FirstOrDefault(v => v.VariantId == vid)?.Name;
+                if (variantName is null)
+                    return Fail<Guid?>("catalog.variant_invalid",
+                        "The order could not be validated against the published menu.", 400);
+            }
             var item = new OrderItem
             {
                 Id = Guid.NewGuid(),
@@ -989,9 +1061,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 MenuItemId = line.MenuItemId,
                 VariantId = line.VariantId,
                 ProductName = menuItem.Name,
-                VariantName = line.VariantId is { } vid
-                    ? menuItem.Variants.FirstOrDefault(v => v.VariantId == vid)?.Name
-                    : null,
+                VariantName = variantName,
                 Quantity = line.Quantity,
                 UnitPrice = line.UnitPrice,
                 LineTotal = line.LineTotal,
@@ -1004,7 +1074,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             foreach (var modifierId in (requestLine.ModifierIds ?? Array.Empty<Guid>()).Distinct())
             {
                 var modifier = menuItem.Modifiers.FirstOrDefault(m => m.ModifierId == modifierId);
-                if (modifier is null) continue; // the validator already rejected unknown ids
+                if (modifier is null)
+                    return Fail<Guid?>("catalog.modifier_invalid",
+                        "The order could not be validated against the published menu.", 400);
                 item.Modifiers.Add(new OrderItemModifier
                 {
                     Id = Guid.NewGuid(),
@@ -1178,6 +1250,40 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private async Task<Order?> FindByIdempotencyKeyAsync(Guid tenantId, string key, CancellationToken ct)
         => await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
+
+    /// <summary>L3 F-1 bracket check: the ordered items' snapshot payload
+    /// (product name, prep notes, variant names, modifier names/deltas)
+    /// and the menu currency are identical on both menu reads bracketing
+    /// validation. Unrelated items may change freely — only what this
+    /// order snapshots must prove it came from the version that was
+    /// priced. A missing item on either read is a change (the retry
+    /// re-validates, and the snapshot loop hard-fails a still-missing
+    /// charged item/variant/modifier).</summary>
+    private static bool SnapshotPayloadUnchanged(
+        CatalogPublishedMenuReadDto? before, CatalogPublishedMenuReadDto after,
+        IReadOnlyList<OrderLineRequest> lines)
+    {
+        if (before is null) return false;
+        if (!string.Equals(before.Currency, after.Currency, StringComparison.Ordinal))
+            return false;
+        var beforeById = before.Items.ToDictionary(i => i.MenuItemId);
+        var afterById = after.Items.ToDictionary(i => i.MenuItemId);
+        foreach (var itemId in lines.Select(l => l.MenuItemId).Distinct())
+        {
+            var inBefore = beforeById.TryGetValue(itemId, out var a);
+            var inAfter = afterById.TryGetValue(itemId, out var b);
+            // Absent on BOTH reads is unchanged — the snapshot loop then
+            // hard-fails the charged item as catalog.item_not_found.
+            if (!inBefore && !inAfter) continue;
+            if (!inBefore || !inAfter) return false;
+            if (!string.Equals(a!.Name, b!.Name, StringComparison.Ordinal)
+                || !string.Equals(a.PrepNotes, b.PrepNotes, StringComparison.Ordinal)
+                || !a.Variants.SequenceEqual(b.Variants)
+                || !a.Modifiers.SequenceEqual(b.Modifiers))
+                return false;
+        }
+        return true;
+    }
 
     /// <summary>The detail fingerprint an idempotent replay must match (§14
     /// "same details"): a SHA-256 hex digest (64 lowercase chars) of the
@@ -1802,10 +1908,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var existing = await _db.OrderPayments.AsNoTracking()
             .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
         if (existing is not null)
-            return existing.Status == PaymentStatus.Refunded && SameRefundDetails(existing, request)
-                ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct))
-                : Fail<OrderDetailDto>("orders.idempotency_conflict",
+        {
+            if (existing.Status != PaymentStatus.Refunded || !SameRefundDetails(existing, request))
+                return Fail<OrderDetailDto>("orders.idempotency_conflict",
                     "Idempotency key was already used with different payment details.", 409);
+            // Replay also re-offers the COD reopen (L4 F-1): a first refund
+            // whose hook was missed heals here instead of stranding the row.
+            if (order.OrderType == OrderType.Delivery)
+                await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
+            return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+        }
 
         var refundable = order.AmountPaid - order.AmountRefunded;
         if (refundable <= 0)
@@ -1848,12 +1960,20 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             var winner = await _db.OrderPayments.AsNoTracking()
                 .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
             if (winner is not null)
-                return winner.Status == PaymentStatus.Refunded && SameRefundDetails(winner, request)
-                    ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct))
-                    : Fail<OrderDetailDto>("orders.idempotency_conflict",
+            {
+                if (winner.Status != PaymentStatus.Refunded || !SameRefundDetails(winner, request))
+                    return Fail<OrderDetailDto>("orders.idempotency_conflict",
                         "Idempotency key was already used with different payment details.", 409);
+                if (order.OrderType == OrderType.Delivery)
+                    await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
+                return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct));
+            }
             throw;
         }
+        // L4 F-1: the refund committed — reopen the COD lifecycle so the
+        // Delivered/Complete gates refuse until the cash is re-collected.
+        if (order.OrderType == OrderType.Delivery)
+            await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
 

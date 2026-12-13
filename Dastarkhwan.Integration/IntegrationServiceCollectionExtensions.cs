@@ -572,6 +572,11 @@ public static class IntegrationServiceCollectionExtensions
                 ? Task.CompletedTask
                 : _payments.OnOrderCancelledAsync(tenantId, orderId, ct);
 
+        public Task OnOrderRefundedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+            => _payments is null
+                ? Task.CompletedTask
+                : _payments.OnOrderRefundedAsync(tenantId, orderId, ct);
+
         public Task<bool> IsCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
             => _payments is null
                 ? Task.FromResult(false)

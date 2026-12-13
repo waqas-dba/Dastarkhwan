@@ -23,6 +23,7 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
     private readonly IAccessBackgroundContext? _background;
     private readonly IBranchContext? _branchContext;
     private readonly IBranchScopeValidator? _branchValidator;
+    private readonly IAccessUserDirectory? _users;
     private readonly TimeProvider _time;
     private readonly Dictionary<(AccessScope Scope, Guid UserId), (AccessCacheToken Token, EffectiveAccess Access)> _requestMemo = new();
 
@@ -40,7 +41,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         IAccessBackgroundContext? background = null,
         TimeProvider? time = null,
         IBranchContext? branchContext = null,
-        IBranchScopeValidator? branchValidator = null)
+        IBranchScopeValidator? branchValidator = null,
+        IAccessUserDirectory? users = null)
     {
         _membership = membership;
         _assignments = assignments;
@@ -56,6 +58,8 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         _time = time ?? TimeProvider.System;
         _branchContext = branchContext;
         _branchValidator = branchValidator;
+        // T4-06 optional port: self MFA state for /platform/access/me.
+        _users = users;
     }
 
     public async Task<EffectiveAccess> GetAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default)
@@ -108,7 +112,7 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         if (!access.IsMember || _background?.Current is not { AllowedPermissions: { } allowed })
             return access;
         var kept = access.Permissions.Where(allowed.Contains).ToHashSet(StringComparer.Ordinal);
-        return new EffectiveAccess(true, false, kept, access.Roles, access.OwnerPermissions, access.Branches);
+        return new EffectiveAccess(true, false, kept, access.Roles, access.OwnerPermissions, access.Branches, access.MfaEnrolled);
     }
 
     public async Task<EffectiveAccess> GetFreshAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default)
@@ -219,6 +223,12 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         {
             access = access with { Branches = Array.Empty<BranchAccessDto>() };
         }
+        // T4-06: the caller's own MFA enrolment state, platform scope
+        // only (self read; no permission beyond platform sign-in, the
+        // same posture as the rest of /platform/access/me). Unwired
+        // port answers false, never an invented enrolled state.
+        if (scope.Type == AccessScope.PlatformType && _users is not null)
+            access = access with { MfaEnrolled = await _users.IsMfaEnrolledAsync(userId, ct) };
         return AccessResult.Success(access);
     }
 

@@ -12,7 +12,9 @@ public enum StoreStatus { Draft, Active, Suspended, Closed }
 /// <summary>
 /// What kind of food business a store is (STR-BR-002): a controlled application-level
 /// enum — no free text, no admin-managed taxonomy, no multi-select flags. The value is
-/// DESCRIPTIVE ONLY (STR-BR-003): it serves discovery, reporting and overridable
+/// DESCRIPTIVE ONLY (STR-BR-003) and OPTIONAL (owner ruling 2026-12-13): it never
+/// blocks onboarding, profile save, completeness, activation or reactivation, and may
+/// be cleared while Active/Suspended. It serves discovery, reporting and overridable
 /// onboarding defaults, and must never grant, deny or force any branch capability —
 /// a restaurant may run takeaway-only and a bakery may deliver. Persisted
 /// string-converted like every other Store enum.

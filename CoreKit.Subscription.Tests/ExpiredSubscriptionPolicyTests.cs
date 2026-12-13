@@ -46,19 +46,19 @@ public sealed class ExpiredSubscriptionPolicyTests : IDisposable
     public async Task Expired_subscription_loses_every_entitlement()
     {
         var tenantId = await AssignAndActivateAsync("EXPOFF");
-        Assert.True((await _entitlements.GetEntitlementAsync(tenantId, "digital_menu")).Configured);
-        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
-        Assert.Equal(10m, await _entitlements.GetNumericLimitAsync(tenantId, "staff_limit"));
+        Assert.True((await _entitlements.GetEntitlementAsync(tenantId, "store.digital_menu")).Configured);
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
+        Assert.Equal(10m, await _entitlements.GetNumericLimitAsync(tenantId, "store.max_employees_per_branch"));
 
         await ExpireAsync(tenantId);
 
         // Leg 1: gated capabilities off — identical answers to a tenant that
         // never subscribed (fail closed, no residue of the lapsed plan).
-        var after = await _entitlements.GetEntitlementAsync(tenantId, "digital_menu");
+        var after = await _entitlements.GetEntitlementAsync(tenantId, "store.digital_menu");
         Assert.False(after.Configured);
-        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
-        Assert.Null(await _entitlements.GetNumericLimitAsync(tenantId, "staff_limit"));
-        Assert.False(await _entitlements.IsWithinLimitAsync(tenantId, "staff_limit", 0));
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
+        Assert.Null(await _entitlements.GetNumericLimitAsync(tenantId, "store.max_employees_per_branch"));
+        Assert.False(await _entitlements.IsWithinLimitAsync(tenantId, "store.max_employees_per_branch", 0));
         Assert.Equal(SubscriptionStatus.Expired, await _entitlements.GetStatusAsync(tenantId));
     }
 
@@ -141,15 +141,15 @@ public sealed class ExpiredSubscriptionPolicyTests : IDisposable
 
     private async Task AddFeaturesAsync()
     {
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.max_employees_per_branch", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
     }
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code)
     {
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard", PlanVisibility.Public,
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, PlanVisibility.Public,
             1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
         if (!created.IsSuccess) return created;
         return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
     }

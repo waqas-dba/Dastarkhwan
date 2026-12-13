@@ -8,14 +8,16 @@ namespace CoreKit.Subscription.Validation;
 /// Validates the shape of a plan-creation request. Rules lifted verbatim from
 /// SubscriptionService.CreatePlanAsync and its ValidatePlanInput helper
 /// (SubscriptionPlanOperations), in the order the service checks them: visibility
-/// defined; code required, trimmed length at most 80; name required, at most 160;
-/// category required, at most 40; prices under the D-100 money standard (range
+/// defined; name required, at most 160 (the plan code is auto-generated
+/// from the name server-side, T7 — a Code value in the request is ignored
+/// and therefore not validated);
+/// prices under the D-100 money standard (range
 /// [0, SubscriptionOptions.MaxSubscriptionPrice], at most two decimal places —
 /// rejected, never rounded); currency a three-letter code; trial days 0–365 and
 /// grace days 0–90; entitlements present, with each input's feature key required
-/// (EntitlementInputValidator). Plan-code uniqueness and the entitlement
-/// existence/duplicate/value checks are database/business checks and stay in the
-/// service (subscription.plan_duplicate / subscription.invalid_entitlement).
+/// (EntitlementInputValidator). Plan-code generation/collision handling and
+/// the entitlement existence/duplicate/value checks are database/business
+/// checks and stay in the service (subscription.invalid_entitlement).
 /// </summary>
 public sealed class CreatePlanRequestValidator : AbstractValidator<CreatePlanRequest>
 {
@@ -31,17 +33,9 @@ public sealed class CreatePlanRequestValidator : AbstractValidator<CreatePlanReq
             .Must(visibility => Enum.IsDefined(visibility))
             .WithMessage("Plan visibility is invalid.");
 
-        RuleFor(request => request.Code)
-            .Must(code => !string.IsNullOrWhiteSpace(code) && code.Trim().Length <= 80)
-            .WithMessage("Plan code is required and limited to 80 characters.");
-
         RuleFor(request => request.Name)
             .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160)
             .WithMessage("Plan name is required and limited to 160 characters.");
-
-        RuleFor(request => request.Category)
-            .Must(category => !string.IsNullOrWhiteSpace(category) && category.Trim().Length <= 40)
-            .WithMessage("Plan category is required and limited to 40 characters.");
 
         RuleFor(request => request.Description)
             .Must(d => d is null || d.Trim().Length <= 2000)

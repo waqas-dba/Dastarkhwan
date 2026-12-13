@@ -158,7 +158,7 @@ public sealed class StoreCompletenessGateTests : IDisposable
     }
 
     [Fact]
-    public async Task Store_without_business_type_or_contact_cannot_open()
+    public async Task Store_without_contact_cannot_open_and_business_type_is_not_required()
     {
         var branch = await SetupDraftBranchAsync();
         await CompleteBranchAsync(branch.Id, polygon: false, withContact: false);
@@ -168,10 +168,22 @@ public sealed class StoreCompletenessGateTests : IDisposable
         Assert.False(branchOpen.IsSuccess);
         Assert.Contains("phone or WhatsApp", branchOpen.Failure!.Message);
 
+        // Store completeness is the public contact only: business type is
+        // optional (owner ruling 2026-12-13) and must not be named missing.
         var storeOpen = await Service().ActivateAsync(new ChangeStoreStatusRequest());
         Assert.False(storeOpen.IsSuccess);
         Assert.Equal("store.incomplete", storeOpen.Failure!.Code);
-        Assert.Contains("kind of business", storeOpen.Failure.Message);
         Assert.Contains("phone or WhatsApp", storeOpen.Failure.Message);
+        Assert.DoesNotContain("kind of business", storeOpen.Failure.Message);
+
+        // Contact present, business type still unstated: the store opens.
+        var profile = await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
+            "Gate Kitchen", null, null, "+92 300 1234567", null, null, null,
+            "PKR", "en-PK", true, BusinessType: null));
+        Assert.True(profile.IsSuccess, profile.Failure?.Message);
+        var opened = await Service().ActivateAsync(new ChangeStoreStatusRequest());
+        Assert.True(opened.IsSuccess, opened.Failure?.Message);
+        Assert.Equal(StoreStatus.Active, opened.Value!.Status);
+        Assert.Null(opened.Value.BusinessType);
     }
 }

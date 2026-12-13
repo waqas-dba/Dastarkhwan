@@ -45,7 +45,7 @@ public sealed class ReviewRound3SubscriptionTests : IDisposable
     private async Task<Guid> CreatePublishedPlanAsync(string code, decimal price, decimal branches)
     {
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
-            "Standard", PlanVisibility.Public, 1, false, price, price * 10, "PKR", 0, 3,
+            PlanVisibility.Public, 1, false, price, price * 10, "PKR", 0, 3,
             new[] { new EntitlementInput(KnownEntitlementKeys.StoreMaxBranches, NumericValue: branches) }));
         Assert.True(created.IsSuccess, created.Failure?.Code);
         var published = await _service.PublishAsync(created.Value!.Id,

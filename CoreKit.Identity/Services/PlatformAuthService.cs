@@ -269,7 +269,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
             _logger.LogInformation(
                 "Platform sign-in for user {UserId}: MFA not enrolled and not required (D-145) — password-only sign-in.",
                 user.Id);
-            return IssuePlatformToken(user);
+            return await IssuePlatformTokenAsync(user, request.RememberMe, ct);
         }
         if (string.IsNullOrWhiteSpace(user.PlatformTotpSecret))
         {
@@ -282,7 +282,134 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         }
         if (!await TryConsumeStoredCodeAsync(user, request.Code, enableMfa: false, ct))
             return IdentityErrors.InvalidCredentials;
-        return IssuePlatformToken(user);
+        return await IssuePlatformTokenAsync(user, request.RememberMe, ct);
+    }
+
+    /// <summary>
+    /// T5 remember-me refresh: rotates a platform-purpose family and
+    /// mints a fresh platform access token. The endpoint supplies the
+    /// token from the dk_platform_refresh cookie only (CSRF header
+    /// enforced there). Every refusal is the generic invalid-refresh
+    /// error except the MFA-enrollment signal, which — exactly as at
+    /// login (B8) — is only reachable after the caller proved a valid
+    /// platform family, active account and platform membership.
+    /// </summary>
+    public async Task<IdentityResult<PlatformAuthResponse>> RefreshAsync(string? refreshToken, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(refreshToken))
+            return IdentityErrors.InvalidRefreshToken;
+
+        var token = await _refreshTokens.FindByHashWithUserAsync(
+            _tokens.HashRefreshToken(refreshToken.Trim()), ct);
+        if (token is null)
+            return IdentityErrors.InvalidRefreshToken;
+
+        // Cross-purpose guard: a tenant family never refreshes on the
+        // platform surface, and is not revoked for being presented here.
+        if (!string.Equals(token.Purpose, Entities.RefreshTokenPurposes.Platform, StringComparison.Ordinal))
+            return IdentityErrors.InvalidRefreshToken;
+
+        var now = _time.GetUtcNow().UtcDateTime;
+
+        // Same adjudication split as tenant refresh (AuthService): an
+        // expired never-revoked token short-circuits; a revoked token
+        // goes through rotation, which alone decides benign concurrent
+        // rotation vs replay (family revocation) atomically.
+        if (token.ExpiresAt <= now && token.RevokedAt is null)
+            return IdentityErrors.InvalidRefreshToken;
+
+        if (!token.User.IsActive)
+        {
+            await _refreshTokens.RevokeAllForUserAsync(
+                token.UserId, RefreshTokenRevokedReasons.UserDeactivated, now, ct);
+            return IdentityErrors.InvalidRefreshToken;
+        }
+
+        // Membership and MFA posture are re-proven on every refresh: a
+        // member removed from the platform, or an account whose MFA
+        // posture no longer satisfies D-145, must not keep renewing a
+        // platform session from a remembered cookie.
+        if (!await _members.IsPlatformMemberAsync(token.UserId, ct))
+        {
+            _logger.LogWarning(
+                "Platform refresh refused for user {UserId}: not a platform member.", token.UserId);
+            return IdentityErrors.InvalidRefreshToken;
+        }
+
+        if (!token.User.PlatformTotpEnabled && _totpOptions.RequireMfa)
+        {
+            _logger.LogWarning(
+                "Platform refresh refused for user {UserId}: MFA is not enrolled yet and Identity:PlatformTotp:RequireMfa is on.",
+                token.UserId);
+            return IdentityErrors.MfaEnrollmentRequired;
+        }
+
+        if (token.User.PlatformTotpEnabled && string.IsNullOrWhiteSpace(token.User.PlatformTotpSecret))
+        {
+            // Enrolled flag set but no secret stored: corrupt state,
+            // never renew on password-equivalent trust alone (mirrors login).
+            _logger.LogError(
+                "Platform refresh refused for user {UserId}: MFA is marked enabled but no secret is stored.",
+                token.UserId);
+            return IdentityErrors.InvalidRefreshToken;
+        }
+
+        var familyStartedAt = token.FamilyStartedAt ?? token.CreatedAt;
+        var (newToken, rawToken, expiresAt) = BuildPlatformRefreshToken(
+            token.UserId, token.FamilyId, familyStartedAt, token.Persistent, now);
+        if (newToken is null)
+            return IdentityErrors.InvalidRefreshToken;
+
+        var rotation = await _refreshTokens.TryRotateAsync(
+            token.UserId,
+            token.Id,
+            token.FamilyId,
+            token.User.SecurityVersion,
+            now,
+            RefreshTokenRevokedReasons.Rotated,
+            TimeSpan.FromSeconds(Math.Max(_jwt.RefreshReuseGraceSeconds, 0)),
+            newToken,
+            ct);
+
+        if (rotation != RotationResult.Rotated)
+        {
+            if (rotation == RotationResult.ReplayDetected)
+                await _audit.RecordAsync(
+                    IdentityAuditEventTypes.RefreshTokenReuseDetected, token.UserId, null, ct);
+            return IdentityErrors.InvalidRefreshToken;
+        }
+
+        var access = CreatePlatformAccessToken(token.User);
+        return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(
+            access.Token, access.ExpiresAt)
+        {
+            RefreshToken = rawToken,
+            RefreshTokenExpiresAt = expiresAt,
+            RefreshPersistent = token.Persistent,
+        });
+    }
+
+    /// <summary>
+    /// T5 platform logout leg: revokes the platform-purpose family the
+    /// presented cookie belongs to, in either remember-me mode.
+    /// Unknown, absent or tenant-purpose tokens are a no-op success.
+    /// </summary>
+    public async Task<CoreKit.Identity.Common.IdentityResult> RevokePlatformRefreshFamilyAsync(
+        string? refreshToken, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(refreshToken))
+            return CoreKit.Identity.Common.IdentityResult.Success();
+
+        var token = await _refreshTokens.FindByHashWithUserAsync(
+            _tokens.HashRefreshToken(refreshToken.Trim()), ct);
+        if (token is not null
+            && string.Equals(token.Purpose, Entities.RefreshTokenPurposes.Platform, StringComparison.Ordinal))
+        {
+            await _refreshTokens.RevokeAllInFamilyAsync(
+                token.FamilyId, RefreshTokenRevokedReasons.Logout, _time.GetUtcNow().UtcDateTime, ct);
+        }
+
+        return CoreKit.Identity.Common.IdentityResult.Success();
     }
 
     public async Task<CoreKit.Identity.Common.IdentityResult> ResetMfaAsync(Guid targetUserId, CancellationToken ct = default)
@@ -399,9 +526,89 @@ internal sealed class PlatformAuthService : IPlatformAuthService
 
     private IdentityResult<PlatformAuthResponse> IssuePlatformToken(Entities.User user)
     {
-        var expires = _time.GetUtcNow().UtcDateTime.AddMinutes(_jwt.PlatformAccessTokenMinutes);
-        var token = _tokens.CreateAccessToken(user, [new Claim(PlatformAdminClaim, "true")], _jwt.PlatformAudience, _jwt.PlatformAccessTokenMinutes);
+        var token = CreatePlatformAccessToken(user);
         return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(token.Token, token.ExpiresAt));
+    }
+
+    private AccessTokenResult CreatePlatformAccessToken(Entities.User user)
+        => _tokens.CreateAccessToken(user, [new Claim(PlatformAdminClaim, "true")], _jwt.PlatformAudience, _jwt.PlatformAccessTokenMinutes);
+
+    /// <summary>
+    /// Platform login issuance with T5 remember-me. Absent rememberMe
+    /// (null) is the historic behaviour exactly: access token only, no
+    /// refresh family. An explicit true/false additionally issues a
+    /// platform-purpose refresh family (persistent / session-only
+    /// cookie) through the same guarded insertion tenant login uses —
+    /// the inner tenant-purpose token from AuthenticateAndRevokeAsync
+    /// stays revoked either way. If the guarded insertion refuses (the
+    /// account changed under the login), the login fails rather than
+    /// silently issuing an unremembered session the user asked to keep.
+    /// </summary>
+    private async Task<IdentityResult<PlatformAuthResponse>> IssuePlatformTokenAsync(
+        Entities.User user, bool? rememberMe, CancellationToken ct)
+    {
+        if (rememberMe is not { } persistent)
+            return IssuePlatformToken(user);
+
+        var now = _time.GetUtcNow().UtcDateTime;
+        var (refreshToken, rawToken, expiresAt) = BuildPlatformRefreshToken(
+            user.Id, Guid.NewGuid(), now, persistent, now);
+        if (refreshToken is null)
+            return IdentityErrors.InvalidCredentials;
+
+        var issuance = await _refreshTokens.TryIssueGuardedAsync(
+            user.Id, user.SecurityVersion, requireUnlocked: true, now, refreshToken, ct);
+        if (issuance != GuardedIssuanceResult.Issued)
+        {
+            _logger.LogWarning(
+                "Platform sign-in refused for user {UserId}: remembered-session issuance was refused (account changed during login).",
+                user.Id);
+            return IdentityErrors.InvalidCredentials;
+        }
+
+        var access = CreatePlatformAccessToken(user);
+        return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(
+            access.Token, access.ExpiresAt)
+        {
+            RefreshToken = rawToken,
+            RefreshTokenExpiresAt = expiresAt,
+            RefreshPersistent = persistent,
+        });
+    }
+
+    /// <summary>
+    /// Builds one platform-purpose refresh-token row: sliding expiry
+    /// from the token service, capped by the family's absolute session
+    /// cap exactly as SessionIssuer caps tenant families. Returns a
+    /// null token when the cap has already passed.
+    /// </summary>
+    private (Entities.RefreshToken? Token, string RawToken, DateTime ExpiresAt) BuildPlatformRefreshToken(
+        Guid userId, Guid familyId, DateTime familyStartedAt, bool persistent, DateTime now)
+    {
+        var generated = _tokens.CreateRefreshToken();
+        var expiresAt = generated.ExpiresAt;
+        if (_jwt.RefreshTokenAbsoluteDays > 0)
+        {
+            var cap = familyStartedAt.AddDays(_jwt.RefreshTokenAbsoluteDays);
+            if (expiresAt > cap)
+                expiresAt = cap;
+        }
+
+        if (expiresAt <= now)
+            return (null, string.Empty, expiresAt);
+
+        return (new Entities.RefreshToken
+        {
+            Id = Guid.NewGuid(),
+            UserId = userId,
+            TokenHash = generated.TokenHash,
+            CreatedAt = now,
+            ExpiresAt = expiresAt,
+            FamilyId = familyId,
+            FamilyStartedAt = familyStartedAt,
+            Purpose = Entities.RefreshTokenPurposes.Platform,
+            Persistent = persistent,
+        }, generated.RawToken, expiresAt);
     }
 
     private async Task<bool> TryConsumeStoredCodeAsync(Entities.User user, string? supplied, bool enableMfa, CancellationToken ct)

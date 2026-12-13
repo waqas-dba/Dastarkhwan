@@ -176,4 +176,55 @@ public sealed class OrdersSessionDiscountTests : IDisposable
         Assert.Equal(0m, order.DiscountAmount);
         Assert.False(order.DiscountApprovalExercised);
     }
+
+    /// <summary>Audit F-02 (D-153): the session-add discount guard was
+    /// any-branch — orders.create in the session's branch plus
+    /// orders.discount only in ANOTHER branch could discount here.
+    /// Generic placement requires the discount grant in the order's
+    /// exact branch; the session add now mirrors it. A tenant-scope
+    /// discount grant still passes.</summary>
+    [Fact]
+    public async Task A_session_discount_requires_the_grant_in_the_session_branch()
+    {
+        var s = Build();
+        var session = await OpenAsync(s);
+        var otherBranchId = Guid.NewGuid();
+
+        // Branch-scoped caller: create in the session branch, discount
+        // only in the other branch. The tenant checker grants nothing,
+        // so admission is entirely through the branch guard.
+        var branchScoped = OrdersSeed.Service(_db, _tenant, _time, _actor, _stores, _lookup,
+            _validator, _availability, _menuReader, new FakeOrdersPermissionChecker(),
+            _tenantStatus, _settings, _membership, _tableContexts,
+            branchGuard: new FakeBranchAccessGuard()
+                .GrantBranch(OrdersPermissionNames.Create, s.BranchId)
+                .GrantBranch(OrdersPermissionNames.Discount, otherBranchId));
+
+        var denied = await branchScoped.AddSessionOrderAsync(session.Id,
+            SessionOrder(s, "sd-branch-denied", OrderDiscountType.Percent, 10m, "Family regulars"));
+        Assert.False(denied.IsSuccess);
+        Assert.Equal("orders.forbidden", denied.Failure!.Code);
+        Assert.Equal(403, denied.Failure.HttpStatus);
+        Assert.Equal(0, await _db.Orders.IgnoreQueryFilters().CountAsync());
+
+        // The same caller may still add an undiscounted order — only
+        // the discount leg is branch-exact.
+        var plain = await branchScoped.AddSessionOrderAsync(session.Id,
+            SessionOrder(s, "sd-branch-plain"));
+        Assert.True(plain.IsSuccess, plain.Failure?.Code);
+        Assert.Equal(0m, plain.Value!.DiscountAmount);
+
+        // A tenant-scope discount holder (create still branch-scoped)
+        // discounts in the session branch as before.
+        var tenantHolder = OrdersSeed.Service(_db, _tenant, _time, _actor, _stores, _lookup,
+            _validator, _availability, _menuReader, new FakeOrdersPermissionChecker(),
+            _tenantStatus, _settings, _membership, _tableContexts,
+            branchGuard: new FakeBranchAccessGuard()
+                .GrantBranch(OrdersPermissionNames.Create, s.BranchId)
+                .GrantTenant(OrdersPermissionNames.Discount));
+        var allowed = await tenantHolder.AddSessionOrderAsync(session.Id,
+            SessionOrder(s, "sd-tenant-ok", OrderDiscountType.Percent, 10m, "Family regulars"));
+        Assert.True(allowed.IsSuccess, allowed.Failure?.Code);
+        Assert.Equal(50m, allowed.Value!.DiscountAmount);
+    }
 }

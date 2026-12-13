@@ -22,6 +22,17 @@ public sealed class RefreshTokenConfiguration : IEntityTypeConfiguration<Refresh
 
         builder.Property(x => x.RevokedReason);
 
+        // T5 remember-me. Deliberately NO HasDefaultValue here: EF treats
+        // the CLR default as the "unset" sentinel for a store-defaulted
+        // property, so HasDefaultValue(true) would make Persistent=false
+        // (the CLR default) look unset and the database default would
+        // silently flip session-mode families back to persistent. The
+        // defaults for pre-T5 rows live in the migration's AddColumn
+        // defaultValue instead; every insert sends both values explicitly
+        // (entity defaults: tenant / persistent).
+        builder.Property(x => x.Purpose).IsRequired().HasMaxLength(16);
+        builder.Property(x => x.Persistent).IsRequired();
+
         builder.HasOne(x => x.User)
             .WithMany(x => x.RefreshTokens)
             .HasForeignKey(x => x.UserId)

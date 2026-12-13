@@ -434,11 +434,6 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
-                    b.Property<string>("Category")
-                        .IsRequired()
-                        .HasMaxLength(40)
-                        .HasColumnType("character varying(40)");
-
                     b.Property<string>("Code")
                         .IsRequired()
                         .HasMaxLength(80)

@@ -7,8 +7,8 @@ namespace CoreKit.Store.Tests.Support;
 /// <summary>
 /// Completeness-before-public gate (2026-12-10): a branch may open only when
 /// complete (address, map pin, contact, hours, a way to order, delivery area
-/// when delivery is on, a way to pay) and a store only with business type,
-/// contact. (An Active store with no open branch still resolves
+/// when delivery is on, a way to pay) and a store only with a public
+/// contact (business type is optional, owner ruling 2026-12-13). (An Active store with no open branch still resolves
 /// per STR-FR-008; the workspace checklist blocks Start until a branch opens.) Suites that activate a branch/store
 /// incidentally (to reach the behaviour they actually test) complete the
 /// branch through here instead of weakening the gate.
@@ -70,7 +70,7 @@ internal static class CompletenessSeed
     /// <summary>Opens branch then store (the order the gate requires):
     /// completes the branch, opens it, ensures the store carries a contact
     /// number (preserving its other profile fields), then activates it.
-    /// The store's business type must already be set by the caller.</summary>
+    /// Business type is not required and is preserved as-is.</summary>
     public static async Task OpenShopAsync(
         StoreService service, FakeSubscriptionEntitlementReader entitlements, Guid branchId)
     {

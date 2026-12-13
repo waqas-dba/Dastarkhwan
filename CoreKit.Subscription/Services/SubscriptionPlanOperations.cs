@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -10,37 +12,108 @@ public sealed partial class SubscriptionService
     {
         if (await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (request is null) return Fail<PlanDto>("subscription.validation", "Plan details are required.");
-        // Shape validation (visibility, code/name/category limits, the D-100 money
+        // Shape validation (visibility, name limits, the D-100 money
         // standard, currency, trial/grace ranges, entitlement keys) — lifted into
         // CreatePlanRequestValidator; the first failure message answers exactly as
         // the former ValidatePlanInput checks did.
         if (await FirstValidationErrorAsync(_createPlanValidator, request, ct) is { } validation)
             return Fail<PlanDto>("subscription.validation", validation);
-        var code = request.Code.Trim().ToUpperInvariant();
-        if (await _db.Plans.AnyAsync(x => x.Code == code, ct)) return Fail<PlanDto>("subscription.plan_duplicate", "That plan code is already in use.", 409);
-
-        var plan = new SubscriptionPlan
+        // T7 (owner 2026-12-13): the plan code is auto-generated from the
+        // name — request.Code is ignored (kept in the contract only for
+        // backward compatibility). Collisions take the next -2, -3, …
+        // suffix automatically; the operator never sees a duplicate-code
+        // error for an ordinary same-name plan. A concurrent create can
+        // still win the unique index between allocation and save, so a
+        // unique violation retries with a freshly allocated suffix,
+        // bounded — only exhausting every attempt answers plan_duplicate.
+        var baseCode = SlugifyPlanName(request.Name);
+        for (var attempt = 0; ; attempt++)
         {
-            Id = Guid.NewGuid(), Code = code, Name = request.Name.Trim(), Description = CleanDescription(request.Description),
-            Category = request.Category.Trim(), Visibility = request.Visibility, Status = PlanStatus.Draft,
-            DisplayOrder = request.DisplayOrder, Recommended = request.Recommended,
-            CreatedAtUtc = UtcNow, CreatedBy = ActorId
-        };
-        var version = CreateVersion(plan.Id, 1, request.Name, request.Description, request.MonthlyPrice,
-            request.AnnualPrice, request.Currency, request.TrialDays, request.GracePeriodDays);
-        var error = await AddEntitlementsAsync(version, request.Entitlements, ct);
-        if (error is not null) return Fail<PlanDto>("subscription.invalid_entitlement", error);
-        plan.Versions.Add(version);
-        _db.Plans.Add(plan);
-        await AddAuditAsync(null, "plan.created", "plan", plan.Id, null, ct);
-        try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
-        {
-            // A concurrent create with the same code won the race; the unique index is the arbiter.
-            _db.ChangeTracker.Clear();
-            return Fail<PlanDto>("subscription.plan_duplicate", "That plan code is already in use.", 409);
+            var code = await AllocatePlanCodeAsync(baseCode, ct);
+            var plan = new SubscriptionPlan
+            {
+                Id = Guid.NewGuid(), Code = code, Name = request.Name.Trim(), Description = CleanDescription(request.Description),
+                Visibility = request.Visibility, Status = PlanStatus.Draft,
+                DisplayOrder = request.DisplayOrder, Recommended = request.Recommended,
+                CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            };
+            var version = CreateVersion(plan.Id, 1, request.Name, request.Description, request.MonthlyPrice,
+                request.AnnualPrice, request.Currency, request.TrialDays, request.GracePeriodDays);
+            var error = await AddEntitlementsAsync(version, request.Entitlements, ct);
+            if (error is not null) return Fail<PlanDto>("subscription.invalid_entitlement", error);
+            plan.Versions.Add(version);
+            _db.Plans.Add(plan);
+            await AddAuditAsync(null, "plan.created", "plan", plan.Id, null, ct);
+            try { await _db.SaveChangesAsync(ct); }
+            catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+            {
+                _db.ChangeTracker.Clear();
+                if (attempt + 1 >= MaxPlanCodeAttempts)
+                    return Fail<PlanDto>("subscription.plan_duplicate", "That plan code is already in use.", 409);
+                continue;
+            }
+            return SubscriptionResult<PlanDto>.Success(await ToPlanDtoAsync(plan, ct, includeDraft: true));
         }
-        return SubscriptionResult<PlanDto>.Success(await ToPlanDtoAsync(plan, ct, includeDraft: true));
+    }
+
+    // Bounded unique-violation retries for plan-code allocation (T7): each
+    // retry re-reads the taken codes, so it only exhausts under sustained
+    // concurrent same-name creation.
+    private const int MaxPlanCodeAttempts = 5;
+    private const int MaxPlanCodeLength = 80; // SUB_Plans.Code column
+    private const string FallbackPlanCode = "PLAN";
+
+    // Upper-case kebab slug of the plan name, matching the UPPER style of
+    // existing stored codes: accents fold to their base letter, every run
+    // of non-alphanumerics collapses to one '-', edge dashes drop, and the
+    // result fits the 80-char column. A name with no Latin letters/digits
+    // at all (punctuation-only, Urdu-only, …) falls back to PLAN, whose
+    // collisions then suffix like any other base.
+    private static string SlugifyPlanName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return FallbackPlanCode;
+        var slug = new StringBuilder();
+        var pendingDash = false;
+        foreach (var ch in name.Trim().Normalize(NormalizationForm.FormD))
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.NonSpacingMark)
+                continue; // accent of the preceding letter
+            var upper = char.ToUpperInvariant(ch);
+            if (upper is (>= 'A' and <= 'Z') or (>= '0' and <= '9'))
+            {
+                if (pendingDash && slug.Length > 0) slug.Append('-');
+                pendingDash = false;
+                slug.Append(upper);
+            }
+            else pendingDash = true;
+        }
+        if (slug.Length == 0) return FallbackPlanCode;
+        var code = slug.ToString();
+        if (code.Length > MaxPlanCodeLength) code = code[..MaxPlanCodeLength].TrimEnd('-');
+        return code.Length == 0 ? FallbackPlanCode : code;
+    }
+
+    // First free code in base, base-2, base-3, … against the stored codes
+    // (compared upper-case: generated codes are UPPER, legacy rows were
+    // upper-cased on create, but a hand-seeded lower-case row must still
+    // block its upper-case twin). One prefix read covers every candidate:
+    // suffixing a full-length base shortens the stem, so the prefix is
+    // capped well inside the shortest possible stem.
+    private async Task<string> AllocatePlanCodeAsync(string baseCode, CancellationToken ct)
+    {
+        var prefix = baseCode[..Math.Min(baseCode.Length, 64)];
+        var taken = (await _db.Plans.AsNoTracking()
+                .Where(x => x.Code.ToUpper().StartsWith(prefix))
+                .Select(x => x.Code).ToListAsync(ct))
+            .Select(x => x.ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
+        if (!taken.Contains(baseCode)) return baseCode;
+        for (var n = 2; ; n++)
+        {
+            var suffix = $"-{n}";
+            var stem = baseCode[..Math.Min(baseCode.Length, MaxPlanCodeLength - suffix.Length)].TrimEnd('-');
+            var candidate = stem + suffix;
+            if (!taken.Contains(candidate)) return candidate;
+        }
     }
 
     public async Task<SubscriptionResult<PlanDto>> UpdateDraftAsync(Guid planId, UpdateDraftPlanRequest request, CancellationToken ct = default)
@@ -63,7 +136,7 @@ public sealed partial class SubscriptionService
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "Create a draft version before editing this plan.", 409);
 
         plan.Name = request.Name.Trim(); plan.Description = CleanDescription(request.Description);
-        plan.Category = request.Category.Trim(); plan.Visibility = request.Visibility;
+        plan.Visibility = request.Visibility;
         plan.DisplayOrder = request.DisplayOrder; plan.Recommended = request.Recommended;
         draft.Name = plan.Name; draft.Description = plan.Description; draft.MonthlyPrice = request.MonthlyPrice;
         draft.AnnualPrice = request.AnnualPrice; draft.Currency = NormalizeCurrency(request.Currency);
@@ -121,6 +194,17 @@ public sealed partial class SubscriptionService
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "There is no draft version to publish.", 409);
         if (draft.Entitlements.Any(x => !x.Feature.Active)) return Fail<PlanDto>("subscription.feature_inactive", "A draft references an inactive feature.", 409);
+        // T6-02/T6-05: save-time validation now refuses non-registry keys,
+        // legacy wrong-kind rows and fractional counts, but a draft written
+        // before that (or copied by CreateNextDraft) must not publish them
+        // either — publishing is where an inert entitlement starts being sold.
+        foreach (var entitlement in draft.Entitlements)
+        {
+            var invalid = ValidateEntitlementValue(
+                new EntitlementInput(entitlement.FeatureKey, entitlement.BooleanValue,
+                    entitlement.NumericValue, entitlement.Unlimited), entitlement.Feature);
+            if (invalid is not null) return Fail<PlanDto>("subscription.invalid_entitlement", invalid, 409);
+        }
         // B2: a version missing an active mandatory feature cannot publish —
         // the backend enforcement behind the plan designer's mandatory rule.
         var missingMandatory = await MissingMandatoryKeysAsync(draft.Entitlements, ct);
@@ -166,22 +250,24 @@ public sealed partial class SubscriptionService
         if (await FirstValidationErrorAsync(_createFeatureValidator, request, ct) is { } validation)
             return Fail<FeatureDto>("subscription.validation", validation);
         var key = input.Key.Trim().ToLowerInvariant();
-        // Registry truth (feature/plan gap program): a known key created
-        // with the wrong kind would never grant what its name promises —
-        // hard refuse. An unknown key is allowed only as a deliberate
-        // custom feature the operator acknowledges no module reads yet;
-        // without that, a typo of a known key would silently create a
-        // dead feature.
+        // Registry truth (T6-01, owner 2026-12-13): only keys the
+        // application reads can be created. A known key created with the
+        // wrong kind would never grant what its name promises — hard
+        // refuse. An unknown/custom key is refused unconditionally (the
+        // former acknowledgeUnknownKey path is gone; the field is ignored):
+        // it would enforce nothing yet could be put on plans, made
+        // mandatory and sold on pricing. Legacy custom rows stay deletable
+        // via DeleteFeatureAsync, they just cannot be created or sold.
         if (KnownEntitlementKeys.TryGet(key, out var known))
         {
             if (known.Type != input.Type)
                 return Fail<FeatureDto>("subscription.feature_kind_mismatch",
                     $"Feature '{key}' is read by the application as a {known.Type} feature ({known.Purpose}) Create it as {known.Type}, not {input.Type}.", 409);
         }
-        else if (!request.AcknowledgeUnknownKey)
+        else
         {
             return Fail<FeatureDto>("subscription.feature_key_unknown",
-                $"Feature key '{key}' is not a key the application reads, so putting it on a plan would change nothing for customers. Check the spelling against the known keys, or resend with acknowledgeUnknownKey=true to create it as a custom feature.", 400);
+                $"Feature key '{key}' is not a key the application reads, so it would change nothing for customers and cannot be created. Pick one of the known keys instead.", 400);
         }
         if (await _db.Features.AnyAsync(x => x.Key == key, ct)) return Fail<FeatureDto>("subscription.feature_duplicate", "Feature key already exists.", 409);
         // B2: creating a feature already mandatory must not silently make
@@ -246,8 +332,7 @@ public sealed partial class SubscriptionService
         if (!includePrivate)
             query = query.Where(x => x.Status == PlanStatus.Published && x.Visibility == PlanVisibility.Public);
         if (NormalizeSearch(search) is { } term)
-            query = query.Where(x => x.Code.ToLower().Contains(term) || x.Name.ToLower().Contains(term)
-                || x.Category.ToLower().Contains(term));
+            query = query.Where(x => x.Code.ToLower().Contains(term) || x.Name.ToLower().Contains(term));
         var total = await query.CountAsync(ct);
         var rows = await query.OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).Skip((page - 1) * pageSize).Take(pageSize)
             .Include(x => x.Versions).ThenInclude(x => x.Entitlements).ToListAsync(ct);
@@ -263,7 +348,10 @@ public sealed partial class SubscriptionService
             .Select(x => new { x.Key, x.Name, x.PubliclyDisplayed }).ToListAsync(ct);
         var featureNames = catalogue.ToDictionary(x => x.Key, x => x.Name, StringComparer.Ordinal);
         if (!includePrivate)
-            publicKeys = catalogue.Where(x => x.PubliclyDisplayed)
+            // T6-03: public pricing must never sell a legacy custom key
+            // with a tick — only registry keys the application enforces
+            // may appear, however the row was created.
+            publicKeys = catalogue.Where(x => x.PubliclyDisplayed && KnownEntitlementKeys.IsKnown(x.Key))
                 .Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
         // Map synchronously from the included collections: firing per-plan queries via Task.WhenAll
         // on one scoped DbContext is both an N+1 and an EF Core concurrency violation (PERF-01).
@@ -414,16 +502,27 @@ public sealed partial class SubscriptionService
         return null;
     }
 
+    // The one entitlement-value rule for plan drafts, publish and tenant
+    // overrides (ValidateOverridesAsync funnels here too). T6-02: the key
+    // must be in the registry and the stored kind must match it — a legacy
+    // custom row or wrong-kind row can no longer be put on a plan or
+    // override, where it would grant nothing while looking sold. T6-05:
+    // every registry Numeric key is a count (branches, employees), so its
+    // value must be a whole number — pricing and enforcement then agree.
     private string? ValidateEntitlementValue(EntitlementInput input, SubscriptionFeature feature)
     {
         if (!Enum.IsDefined(feature.Type)) return $"Feature '{feature.Key}' has an invalid type.";
+        if (!KnownEntitlementKeys.TryGet(feature.Key, out var known))
+            return $"Feature '{feature.Key}' is not a key the application reads, so it cannot be put on a plan or override. Remove it; only known keys can be sold.";
+        if (known.Type != feature.Type)
+            return $"Feature '{feature.Key}' is stored as {feature.Type} but the application reads it as {known.Type}, so it can never take effect. Remove it from every plan, delete it, and recreate it as {known.Type}.";
         if (feature.Type == EntitlementType.Boolean && (input.BooleanValue is null || input.NumericValue is not null || input.Unlimited))
             return $"Boolean feature '{feature.Key}' requires only a Boolean value.";
         if (feature.Type == EntitlementType.Numeric && (input.BooleanValue is not null || input.Unlimited && !feature.UnlimitedAllowed
             || !input.Unlimited && input.NumericValue is null or < 0 || input.NumericValue > _options.MaxEntitlementValue))
             return $"Numeric feature '{feature.Key}' requires a non-negative value or an allowed explicit unlimited value.";
-        if (input.NumericValue is { } numeric && decimal.Round(numeric, 4) != numeric)
-            return $"Numeric feature '{feature.Key}' must have at most four decimal places.";
+        if (input.NumericValue is { } numeric && decimal.Truncate(numeric) != numeric)
+            return $"Numeric feature '{feature.Key}' is a count and must be a whole number (for example 2, not 2.5), or unlimited where allowed.";
         return null;
     }
 
@@ -452,7 +551,7 @@ public sealed partial class SubscriptionService
                 .OrderBy(x => x.FeatureKey)
                 .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan,
                     featureNames is not null && featureNames.TryGetValue(x.FeatureKey, out var n) ? n : x.Feature?.Name)).ToArray();
-        return new PlanDto(plan.Id, plan.Code, plan.Name, plan.Description, plan.Category, plan.Visibility,
+        return new PlanDto(plan.Id, plan.Code, plan.Name, plan.Description, plan.Visibility,
             plan.Status, plan.DisplayOrder, plan.Recommended, version?.Id, version?.VersionNumber,
             version?.MonthlyPrice, version?.AnnualPrice, version?.Currency, version?.TrialDays, version?.GracePeriodDays,
             entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft, featureNames) : null,
@@ -469,7 +568,7 @@ public sealed partial class SubscriptionService
         var draftNames = draft is null ? null : await _db.Features.AsNoTracking()
             .Where(x => draft.Entitlements.Select(e => e.FeatureKey).Contains(x.Key))
             .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
-        return new PlanDto(plan.Id, plan.Code, plan.Name, plan.Description, plan.Category, plan.Visibility,
+        return new PlanDto(plan.Id, plan.Code, plan.Name, plan.Description, plan.Visibility,
             plan.Status, plan.DisplayOrder, plan.Recommended, version?.Id, version?.VersionNumber,
             version?.MonthlyPrice, version?.AnnualPrice, version?.Currency, version?.TrialDays, version?.GracePeriodDays,
             entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft, draftNames) : null,

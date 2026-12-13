@@ -9,6 +9,7 @@ using CoreKit.Identity.Validation;
 using CoreKit.Identity.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using FluentValidation;
 
 namespace CoreKit.Identity.Services;
@@ -34,6 +35,8 @@ public sealed class UserService : IUserService
     private readonly IValidator<CreateUserRequest> _createValidator;
     private readonly IValidator<UpdateUserRequest> _updateValidator;
     private readonly IIdentityAuditRecorder _audit;
+    private readonly IIdentityBackgroundWork? _work;
+    private readonly ILogger<UserService>? _logger;
 
     public UserService(
         IUserRepository userRepository,
@@ -49,7 +52,9 @@ public sealed class UserService : IUserService
         IValidator<CreateUserRequest>? createValidator = null,
         IValidator<UpdateUserRequest>? updateValidator = null,
         IPlatformMemberProvider? platformMembers = null,
-        IIdentityAuditRecorder? audit = null)
+        IIdentityAuditRecorder? audit = null,
+        IIdentityBackgroundWork? work = null,
+        ILogger<UserService>? logger = null)
     {
         _userRepository = userRepository;
         _db = db;
@@ -69,6 +74,11 @@ public sealed class UserService : IUserService
         // composition supplies the registered validators (AddIdentity).
         _createValidator = createValidator ?? new CreateUserRequestValidator();
         _updateValidator = updateValidator ?? new UpdateUserRequestValidator();
+        // T4-01 optional: queues the verification email on admin create
+        // (registration precedent). Hand-built instances without it keep
+        // the old no-mail behaviour; production composition supplies it.
+        _work = work;
+        _logger = logger;
     }
 
     public async Task<IdentityResult<PagedResult<UserDto>>> ListAsync(UserListQuery query, CancellationToken ct = default)
@@ -172,6 +182,33 @@ public sealed class UserService : IUserService
 
         await _audit.RecordAsync(IdentityAuditEventTypes.AdminUserCreated, user.Id,
             $"actor:{_currentUser.UserId}", ct);
+
+        // T4-01: an admin-created account starts email-unconfirmed, and
+        // Production refuses unconfirmed sign-in — without this mail the
+        // new platform staff member could never complete first sign-in
+        // (and the 30-day retention sweep deleted the account). Queue
+        // the existing verification mail off the request path, exactly
+        // as registration does; a queue/send failure is logged, never
+        // fails the create (the person can use resend-verification, and
+        // POST /platform/staff re-sends on roll-forward).
+        if (user.IsActive && _work is not null)
+        {
+            var userId = user.Id;
+            var queued = _work.TryEnqueue(async (sp, token) =>
+            {
+                var sent = await sp.GetRequiredService<CoreKit.Identity.Interfaces.IEmailVerificationService>()
+                    .SendAsync(userId, token);
+                if (sent.IsFailure)
+                    _logger?.LogWarning(
+                        "Verification email for admin-created user {UserId} was not sent: {Code}.",
+                        userId, sent.Error!.Code);
+            });
+            if (!queued)
+                _logger?.LogWarning(
+                    "Verification email for admin-created user {UserId} could not be queued; " +
+                    "the user can use resend-verification.", userId);
+        }
+
         return await LoadDtoAsync(user.Id, ct);
     }
 

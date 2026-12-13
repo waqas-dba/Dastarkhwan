@@ -920,13 +920,10 @@ public sealed partial class SubscriptionService
             if (!seen.Add(key)) return $"Duplicate override '{key}'.";
             var feature = await _db.Features.FirstOrDefaultAsync(x => x.Key == key && x.Active, ct);
             if (feature is null) return $"Unknown or inactive feature '{key}'.";
-            if (feature.Type == EntitlementType.Boolean && (value.BooleanValue is null || value.NumericValue is not null || value.Unlimited))
-                return $"Boolean feature '{key}' requires only a Boolean value.";
-            if (feature.Type == EntitlementType.Numeric && (value.BooleanValue is not null || value.Unlimited && !feature.UnlimitedAllowed
-                || !value.Unlimited && value.NumericValue is null or < 0 || value.NumericValue > _options.MaxEntitlementValue))
-                return $"Numeric feature '{key}' requires a non-negative value or an allowed explicit unlimited value.";
-            if (value.NumericValue is { } numeric && decimal.Round(numeric, 4) != numeric)
-                return $"Numeric feature '{key}' must have at most four decimal places.";
+            // One value rule with plan drafts/publish (T6-02/T6-05):
+            // registry key, stored kind matches registry, counts integral.
+            var invalid = ValidateEntitlementValue(value, feature);
+            if (invalid is not null) return invalid;
             // B2: an override may raise a mandatory feature for one tenant,
             // never switch it off — mandatory means every agreement has it.
             if (feature.Mandatory && !SatisfiesMandatory(feature.Type, value.BooleanValue, value.NumericValue, value.Unlimited))

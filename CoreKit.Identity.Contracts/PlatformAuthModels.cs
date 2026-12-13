@@ -1,7 +1,36 @@
+using System.Text.Json.Serialization;
+
 namespace CoreKit.Identity.Models;
 
-public sealed record PlatformAuthRequest(string Email, string Password, string? Code = null, string? CaptchaToken = null);
-public sealed record PlatformAuthResponse(string? AccessToken, DateTime? ExpiresAt, string? EnrollmentUri = null);
+/// <summary>
+/// Platform sign-in / MFA request. RememberMe (T5, 2026-12-13) is
+/// honoured on POST /platform/auth/login only: absent/null keeps the
+/// historic behaviour exactly (access token only, no refresh cookie);
+/// true issues a persistent dk_platform_refresh cookie and false a
+/// session-only one. The MFA setup/confirm flows ignore it and never
+/// issue a cookie — the login after enrolment carries the flag.
+/// </summary>
+public sealed record PlatformAuthRequest(
+    string Email, string Password, string? Code = null, string? CaptchaToken = null,
+    bool? RememberMe = null);
+
+public sealed record PlatformAuthResponse(string? AccessToken, DateTime? ExpiresAt, string? EnrollmentUri = null)
+{
+    /// <summary>Audit A-01 (T5): the platform refresh token travels ONLY
+    /// in the HttpOnly dk_platform_refresh cookie, never in a JSON body.
+    /// Server-internal issuance fields, excluded from serialization;
+    /// null when no refresh family was issued (absent rememberMe).</summary>
+    [JsonIgnore]
+    public string? RefreshToken { get; init; }
+
+    [JsonIgnore]
+    public DateTime? RefreshTokenExpiresAt { get; init; }
+
+    /// <summary>Server-internal (T5): the platform refresh family's
+    /// persistence mode, for the cookie layer. Never serialized.</summary>
+    [JsonIgnore]
+    public bool RefreshPersistent { get; init; } = true;
+}
 
 /// <summary>
 /// MFA setup with an admin-issued enrollment token: the member's normal

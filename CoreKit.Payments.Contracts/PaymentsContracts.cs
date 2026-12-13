@@ -115,13 +115,25 @@ public interface IPaymentsService
         decimal expectedAmount, string currency, CancellationToken ct = default);
 
     /// <summary>Trusted system hook: order cancelled/rejected voids a
-    /// Pending/Failed COD row. Collected rows are untouched (refund gate
-    /// in Orders runs first).</summary>
+    /// Pending/Failed COD row. A Collected row is voided only when a
+    /// refund left money outstanding (L4 F-1); a net-paid Collected row
+    /// is untouched (the Orders refund gate runs before a cancel).</summary>
     Task OnOrderCancelledAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
 
-    /// <summary>Completion guard fact: true when a Collected row exists
-    /// OR the order is net-paid (outstanding &lt;= 0 — zero-total and
-    /// crash-heal cases, review H-3).</summary>
+    /// <summary>Trusted system hook (L4 F-1): a refund was recorded
+    /// against a delivery order. A Collected row with money outstanding
+    /// again reopens to Pending (due again, re-collectable under a NEW
+    /// idempotency key); a refund that leaves the order net-paid, and a
+    /// Pending/Failed row, are untouched. Idempotent. The same
+    /// reconciliation also runs on the gate/collect/ensure paths, so a
+    /// missed hook heals instead of stranding the row Collected.</summary>
+    Task OnOrderRefundedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+
+    /// <summary>Completion guard fact: true only when the order is
+    /// net-paid (outstanding &lt;= 0 — zero-total and crash-heal cases,
+    /// review H-3). A Collected row with outstanding &gt; 0 is a refunded
+    /// collection (L4 F-1): it reopens and answers false, never a
+    /// short-circuit true.</summary>
     Task<bool> IsCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
 }
 

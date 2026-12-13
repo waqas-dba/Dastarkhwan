@@ -20,15 +20,50 @@ internal static class AccessPlatformInvariants
             ? AdministratorsLockKey
             : $"access.assign:{scope.Type}:{scope.Id:N}";
 
+    /// <summary>
+    /// T4-02: "last administrator" means the last holder who can actually
+    /// sign in. The assignment rows alone counted a deactivated or
+    /// email-unconfirmed second administrator as cover for removing the
+    /// only usable one — a routine offboarding sequence (deactivate B,
+    /// then revoke/strip A) left the portal with zero sign-in-capable
+    /// administrators. Holders are therefore filtered through the host's
+    /// <see cref="IAccessUserDirectory.IsSignInCapableUserAsync"/> port
+    /// (active + email-confirmed, + MFA-enrolled when the host requires
+    /// MFA — REV-R2-02). Rules:
+    /// - the target does not hold the role: not sole (nothing to protect);
+    /// - the target holds it but cannot sign in: not sole — removing an
+    ///   unusable holder loses no working administrator, and refusing
+    ///   would block cleaning up exactly the stale holder;
+    /// - another holder can sign in: not sole;
+    /// - otherwise sole. With no directory wired the other holders are
+    ///   unverifiable and never count as cover (fail closed, the D-154
+    ///   seat-limit port posture): a composition without the port cannot
+    ///   remove/strip an Administrator holder at all.
+    /// Callers keep the administrators advisory lock around this check.
+    /// </summary>
     public static async Task<bool> IsSoleAdministratorAsync(
-        IAccessAssignmentRepository assignments, Guid userId, CancellationToken ct)
+        IAccessAssignmentRepository assignments, Guid userId,
+        IAccessUserDirectory? users, CancellationToken ct)
     {
         var admins = await assignments.ListUserIdsWithRoleAsync(
             AccessScope.ForPlatform(AccessScope.PlatformId),
             AccessValidation.NormalizeName(AdministratorRoleName),
             null,
             ct);
-        return admins.Count == 1 && admins[0] == userId;
+        if (!admins.Contains(userId))
+            return false;
+        if (users is null)
+            return true;
+        if (!await users.IsSignInCapableUserAsync(userId, ct))
+            return false;
+        foreach (var other in admins)
+        {
+            if (other == userId)
+                continue;
+            if (await users.IsSignInCapableUserAsync(other, ct))
+                return false;
+        }
+        return true;
     }
 
     // "Last owner" means the last EFFECTIVE holder of the tenant scope's

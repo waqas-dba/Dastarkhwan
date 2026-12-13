@@ -206,6 +206,11 @@ public static class PipelineComposition
                 .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = "PlatformBearer" })
                 .RequireRateLimiting("platform.write");
             platform.MapPlatformAccess("/access", "/platform/access");
+            // T4-03/T4-04: platform staff member list + orchestrated
+            // staff creation, composed in Integration over Identity +
+            // Access contracts (GET /platform/access/members,
+            // POST /platform/staff).
+            platform.MapPlatformStaff();
             platform.MapPlatformTenants("/tenants", "/platform/tenants");
             platform.MapPlatformSubscriptions();
             platform.MapPlatformOrdersDataErasure();

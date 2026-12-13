@@ -6,7 +6,8 @@ namespace CoreKit.Subscription.Tests.Validation;
 
 // Validator unit tests for the plan/feature request shapes (FluentValidation
 // Stage 4). The limits asserted here are the ones lifted verbatim from the
-// Subscription service operation files — plan code 80, name 160, category 40,
+// Subscription service operation files — name 160 (the plan code is
+// auto-generated from the name since T7 and is not validated),
 // feature key 100, feature name 160, the D-100 money standard — never invented.
 public sealed class PlanRequestValidatorTests
 {
@@ -14,14 +15,14 @@ public sealed class PlanRequestValidatorTests
     private readonly UpdateDraftPlanRequestValidator _updateDraft = new();
 
     private static CreatePlanRequest ValidCreatePlan() => new(
-        "STANDARD", "Standard plan", null, "Standard", PlanVisibility.Public, 1, false,
+        "STANDARD", "Standard plan", null, PlanVisibility.Public, 1, false,
         1000m, 10000m, "PKR", 14, 7,
-        new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) });
+        new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) });
 
     private static UpdateDraftPlanRequest ValidUpdateDraft() => new(
-        "Standard plan", null, "Standard", PlanVisibility.Public, 1, false,
+        "Standard plan", null, PlanVisibility.Public, 1, false,
         1000m, 10000m, "PKR", 14, 7,
-        new[] { new EntitlementInput("digital_menu", true) });
+        new[] { new EntitlementInput("store.digital_menu", true) });
 
     [Fact]
     public void CreatePlan_Valid_Passes()
@@ -31,24 +32,20 @@ public sealed class PlanRequestValidatorTests
     public void UpdateDraft_Valid_Passes()
         => Assert.True(_updateDraft.Validate(ValidUpdateDraft()).IsValid);
 
+    // T7: the code is auto-generated server-side from the name; a Code
+    // value in the request is ignored for backward compatibility, so
+    // missing, blank or over-long codes all validate.
     [Theory]
+    [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]
-    public void CreatePlan_CodeMissing_Fails(string code)
-    {
-        var result = _createPlan.Validate(ValidCreatePlan() with { Code = code });
-        Assert.False(result.IsValid);
-        Assert.Equal("Plan code is required and limited to 80 characters.", result.Errors[0].ErrorMessage);
-    }
+    public void CreatePlan_CodeMissingOrBlank_Passes(string? code)
+        => Assert.True(_createPlan.Validate(ValidCreatePlan() with { Code = code }).IsValid);
 
     [Fact]
-    public void CreatePlan_CodeLengthBoundary_80Passes_81Fails()
-    {
-        Assert.True(_createPlan.Validate(ValidCreatePlan() with { Code = new string('C', 80) }).IsValid);
-        var over = _createPlan.Validate(ValidCreatePlan() with { Code = new string('C', 81) });
-        Assert.False(over.IsValid);
-        Assert.Equal("Plan code is required and limited to 80 characters.", over.Errors[0].ErrorMessage);
-    }
+    public void CreatePlan_CodeIgnored_AnyLengthPasses()
+        => Assert.True(_createPlan.Validate(
+            ValidCreatePlan() with { Code = new string('C', 200) }).IsValid);
 
     [Fact]
     public void CreatePlan_NameLengthBoundary_160Passes_161Fails()
@@ -57,13 +54,6 @@ public sealed class PlanRequestValidatorTests
         var over = _createPlan.Validate(ValidCreatePlan() with { Name = new string('N', 161) });
         Assert.False(over.IsValid);
         Assert.Equal("Plan name is required and limited to 160 characters.", over.Errors[0].ErrorMessage);
-    }
-
-    [Fact]
-    public void CreatePlan_CategoryLengthBoundary_40Passes_41Fails()
-    {
-        Assert.True(_createPlan.Validate(ValidCreatePlan() with { Category = new string('K', 40) }).IsValid);
-        Assert.False(_createPlan.Validate(ValidCreatePlan() with { Category = new string('K', 41) }).IsValid);
     }
 
     [Fact]
@@ -181,7 +171,7 @@ public sealed class FeatureRequestValidatorTests
     private readonly FeatureInputValidator _feature = new();
     private readonly EntitlementInputValidator _entitlement = new();
 
-    private static FeatureInput ValidFeature() => new("digital_menu", "Digital menu", null, EntitlementType.Boolean);
+    private static FeatureInput ValidFeature() => new("store.digital_menu", "Digital menu", null, EntitlementType.Boolean);
 
     [Fact]
     public void CreateFeature_Valid_Passes()
@@ -233,7 +223,7 @@ public sealed class FeatureRequestValidatorTests
     [Fact]
     public void Entitlement_KeyPresent_Passes_BlankKey_Fails()
     {
-        Assert.True(_entitlement.Validate(new EntitlementInput("staff_limit", NumericValue: 5)).IsValid);
+        Assert.True(_entitlement.Validate(new EntitlementInput("store.max_employees_per_branch", NumericValue: 5)).IsValid);
         var blank = _entitlement.Validate(new EntitlementInput(" ", true));
         Assert.False(blank.IsValid);
         Assert.Equal("Entitlement feature key is required.", blank.Errors[0].ErrorMessage);

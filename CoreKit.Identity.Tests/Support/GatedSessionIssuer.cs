@@ -23,25 +23,30 @@ internal sealed class GatedSessionIssuer : ISessionIssuer
     }
 
     public async Task<IdentityResult<LoginResponse>> IssueForLoginAsync(
-        User user, int expectedSecurityVersion, CancellationToken ct = default)
+        User user, int expectedSecurityVersion, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
     {
         await _beforeIssuance();
-        return await _inner.IssueForLoginAsync(user, expectedSecurityVersion, ct);
+        return await _inner.IssueForLoginAsync(user, expectedSecurityVersion, persistent, purpose, ct);
     }
 
     public async Task<IdentityResult<LoginResponse>> IssueForRefreshAsync(
         User user, int expectedSecurityVersion, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default)
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
     {
         await _beforeIssuance();
-        return await _inner.IssueForRefreshAsync(user, expectedSecurityVersion, familyId, familyStartedAt, ct);
+        return await _inner.IssueForRefreshAsync(
+            user, expectedSecurityVersion, familyId, familyStartedAt, persistent, purpose, ct);
     }
 
     public async Task<IdentityResult<LoginResponse>> RotateAsync(
         User user, int expectedSecurityVersion, Guid oldTokenId, Guid familyId,
-        DateTime? familyStartedAt = null, CancellationToken ct = default)
+        DateTime? familyStartedAt = null, bool persistent = true,
+        string purpose = RefreshTokenPurposes.Tenant, CancellationToken ct = default)
     {
         await _beforeIssuance();
-        return await _inner.RotateAsync(user, expectedSecurityVersion, oldTokenId, familyId, familyStartedAt, ct);
+        return await _inner.RotateAsync(
+            user, expectedSecurityVersion, oldTokenId, familyId, familyStartedAt, persistent, purpose, ct);
     }
 }

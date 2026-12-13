@@ -29,6 +29,9 @@ namespace Dastarkhwan.Integration.Endpoints;
 ///   branch scope — only own branch(es), branch roles subset of own
 ///   delegation; deactivate/update only employees solely in own
 ///   branch(es); multi-branch removal removes only own-branch access.
+/// Every lifecycle endpoint (create, update, deactivate, reactivate,
+/// remove, remove-from-branch, activation reissue) resolves tenant
+/// level as that same pair — never one permission alone (audit F-01).
 /// Seat limit (store.max_employees_per_branch) is pre-checked here and
 /// enforced atomically in Access assignment core.
 /// </summary>
@@ -780,9 +783,12 @@ public static class EmployeeEndpointExtensions
             memberships, membershipQuery, provisioner, contacts, lookup, branches, branchFacts, limits);
         if (actor.UserId is not { } actorId || actorId == Guid.Empty)
             return Denied();
-        // Tenant level only (members.manage); branch managers reissue
+        // Tenant level only — the same fresh members.manage AND
+        // assignments.manage pair as create (audit F-01: a
+        // members.manage-only custom role must not get lifecycle
+        // actions create would deny it); branch managers reissue
         // activation links but do not reactivate suspended employees.
-        if (!await guard.HasTenantPermissionAsync(TenantPermissionNames.MembersManage, fresh: true, ct))
+        if (!await TenantLevelAsync(d, ct))
             return Denied();
         var member = (await members.ListEmployeeMembersAsync(tenantId, ct))
             .FirstOrDefault(m => m.UserId == userId);
@@ -817,7 +823,9 @@ public static class EmployeeEndpointExtensions
         if (actorId == userId)
             return Problem("employee", "employee.self_remove",
                 "You cannot remove yourself.", StatusCodes.Status403Forbidden);
-        if (!await guard.HasTenantPermissionAsync(TenantPermissionNames.MembersManage, fresh: true, ct))
+        // Tenant level = the create pair (fresh members.manage AND
+        // assignments.manage, audit F-01); no branch-level removal.
+        if (!await TenantLevelAsync(d, ct))
             return Denied();
         var member = (await members.ListEmployeeMembersAsync(tenantId, ct))
             .FirstOrDefault(m => m.UserId == userId);
@@ -854,8 +862,11 @@ public static class EmployeeEndpointExtensions
             return Denied();
         if (await validator.ValidateAsync(tenantId, branchId, ct) is null)
             return NotFound("Branch");
-        var tenantLevel = await guard.HasTenantPermissionAsync(
-            "access.assignments.manage", fresh: true, ct);
+        // Tenant level = the create pair (fresh members.manage AND
+        // assignments.manage, audit F-01); an assignments.manage-only
+        // tenant role is not tenant level here. Branch managers keep
+        // the own-branch path below.
+        var tenantLevel = await TenantLevelAsync(d, ct);
         if (!tenantLevel
             && !await BranchLevelAsync(d, actorId, branchId, "access.assignments.manage", fresh: true, ct))
             return Denied();
@@ -901,8 +912,13 @@ public static class EmployeeEndpointExtensions
             .FirstOrDefault(m => m.UserId == userId);
         if (member is null || member.SuspendedAt is not null)
             return NotFound("Employee");
-        var tenantLevel = await guard.HasTenantPermissionAsync(
-            TenantPermissionNames.MembersManage, fresh: true, ct);
+        // Tenant level = the create pair (fresh members.manage AND
+        // assignments.manage, audit F-01): a members.manage-only
+        // custom role falls to the branch-level leg below and is
+        // denied unless it also manages the target's branch(es) —
+        // it can no longer reissue a pending Branch Manager's link
+        // and take over the account.
+        var tenantLevel = await TenantLevelAsync(d, ct);
         // Review M1: same target guard as deactivate — branch level
         // sole-branch + never peer/owner/tenant-peer + subset;
         // tenant level never peer/owner. A reissued link is a

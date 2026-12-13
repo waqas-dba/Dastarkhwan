@@ -27,6 +27,25 @@ public interface IPlatformAuthService
 
     Task<IdentityResult<PlatformAuthResponse>> ConfirmMfaEnrollmentAsync(PlatformAuthRequest request, CancellationToken ct = default);
     Task<IdentityResult<PlatformAuthResponse>> LoginAsync(PlatformAuthRequest request, CancellationToken ct = default);
+
+    /// <summary>
+    /// Rotates a platform-purpose refresh family (T5 remember-me) and
+    /// mints a fresh platform access token. The raw token comes only
+    /// from the HttpOnly dk_platform_refresh cookie (the endpoint
+    /// enforces the CSRF header); it is never accepted from or returned
+    /// in a JSON body. Refuses tenant-purpose tokens, inactive users,
+    /// non-members and MFA-posture violations (D-145).
+    /// </summary>
+    Task<IdentityResult<PlatformAuthResponse>> RefreshAsync(string? refreshToken, CancellationToken ct = default);
+
+    /// <summary>
+    /// Revokes the platform-purpose refresh family a cookie token
+    /// belongs to (platform logout, T5). Unknown, absent or
+    /// tenant-purpose tokens are a no-op success — a tenant family is
+    /// never revoked through the platform surface.
+    /// </summary>
+    Task<CoreKit.Identity.Common.IdentityResult> RevokePlatformRefreshFamilyAsync(string? refreshToken, CancellationToken ct = default);
+
     Task<CoreKit.Identity.Common.IdentityResult> ResetMfaAsync(Guid targetUserId, CancellationToken ct = default);
     Task<CoreKit.Identity.Common.IdentityResult> RevokePlatformTokenAsync(CancellationToken ct = default);
 }

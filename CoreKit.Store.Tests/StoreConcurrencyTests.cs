@@ -126,8 +126,9 @@ public sealed class StoreConcurrencyTests : IDisposable
     public async Task Lifecycle_transition_returns_409_concurrency_conflict_instead_of_throwing()
     {
         var tenantId = await CreateStoreAsync();
-        // The activation gate (STR-FR-001) runs before the save, so the store must
-        // carry a business type for the concurrency outcome to be what is exercised.
+        // The activation completeness gate runs before the save, so the store
+        // must carry a public contact for the concurrency outcome to be what
+        // is exercised (business type is optional since 2026-12-13).
         var profile = await Service().UpdateProfileAsync(new UpdateStoreProfileRequest(
             "Al Noor Restaurant", null, null, "+92 300 1234567", null, null, null, "PKR", "en-PK", true, StoreBusinessType.Restaurant));
         Assert.True(profile.IsSuccess);

@@ -209,7 +209,13 @@ public sealed class AuthService : IAuthService
                 // Second authoritative guard: the guarded insertion re-checks the user row under
                 // a lock held through the token insert. A credential change or lockout that lands
                 // after the login transition stops here — no session and no token row are produced.
-                var issuance = await _sessions.IssueForLoginAsync(user, user.SecurityVersion, ct);
+                // T5 remember-me: absent/null keeps the historic persistent
+                // cookie; only an explicit false makes the family
+                // session-only.
+                var issuance = await _sessions.IssueForLoginAsync(
+                    user, user.SecurityVersion,
+                    persistent: request.RememberMe ?? true,
+                    purpose: RefreshTokenPurposes.Tenant, ct: ct);
 
                 if (issuance.IsFailure)
                 {
@@ -304,6 +310,13 @@ public sealed class AuthService : IAuthService
         if (token is null)
             return IdentityErrors.InvalidRefreshToken;
 
+        // T5 cross-purpose guard: a platform-purpose family never
+        // refreshes on the tenant surface (and is not revoked for being
+        // presented here — refusal only, so neither surface can kill the
+        // other's session by presenting its token).
+        if (!string.Equals(token.Purpose, RefreshTokenPurposes.Tenant, StringComparison.Ordinal))
+            return IdentityErrors.InvalidRefreshToken;
+
         var now = Now();
 
         // A revoked token is NOT adjudicated here. Rotation (TryRotateAsync) is the single place
@@ -347,6 +360,9 @@ public sealed class AuthService : IAuthService
             token.Id,
             token.FamilyId,
             familyStartedAt: token.FamilyStartedAt ?? token.CreatedAt,
+            // T5: rotation preserves the family's remember-me mode.
+            persistent: token.Persistent,
+            purpose: RefreshTokenPurposes.Tenant,
             ct: ct);
 
         if (issuance.IsFailure)
@@ -368,7 +384,11 @@ public sealed class AuthService : IAuthService
         // Find the token so we can revoke its entire family. Signing out twice, or with an
         // unknown token, is not an error.
         var token = await _refreshTokenRepository.FindByHashWithUserAsync(tokenHash, ct);
-        if (token is not null)
+        // T5: tenant logout revokes tenant families only — a
+        // platform-purpose token presented here is a no-op, never a way
+        // to end the platform session from the tenant surface.
+        if (token is not null
+            && string.Equals(token.Purpose, RefreshTokenPurposes.Tenant, StringComparison.Ordinal))
         {
             await _refreshTokenRepository.RevokeAllInFamilyAsync(
                 token.FamilyId, RefreshTokenRevokedReasons.Logout, Now(), ct);

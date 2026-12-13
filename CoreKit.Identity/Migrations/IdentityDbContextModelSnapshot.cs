@@ -286,6 +286,14 @@ namespace CoreKit.Identity.Migrations
                     b.Property<DateTime?>("FamilyStartedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<bool>("Persistent")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Purpose")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
                     b.Property<DateTime?>("RevokedAt")
                         .HasColumnType("timestamp with time zone");
 

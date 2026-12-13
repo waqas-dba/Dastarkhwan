@@ -12,6 +12,10 @@ namespace CoreKit.Subscription.Validation;
 /// value fits the feature's type are database/business checks — they stay in the
 /// services under their existing subscription.invalid_entitlement /
 /// subscription.invalid_override results, and this validator must never grow them.
+/// The four-decimal cap below is only a shape bound; the real value rule
+/// (registry key, kind match, whole-number counts — T6-02/T6-05) is
+/// ValidateEntitlementValue in the service, which also covers overrides
+/// and publish, paths this validator never sees.
 /// </summary>
 public sealed class EntitlementInputValidator : AbstractValidator<EntitlementInput>
 {

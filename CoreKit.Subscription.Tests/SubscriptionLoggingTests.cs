@@ -126,10 +126,10 @@ public sealed class SubscriptionLoggingTests : IDisposable
     private async Task<Guid> StartPaidSubscriptionAsync(string planCode)
     {
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(planCode, $"Plan {planCode}", null, "Standard",
+            new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(planCode, $"Plan {planCode}", null,
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true) }));
+            new[] { new EntitlementInput("store.digital_menu", true) }));
         Assert.True(created.IsSuccess);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);

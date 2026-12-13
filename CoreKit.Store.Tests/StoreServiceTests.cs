@@ -322,7 +322,8 @@ public sealed class StoreServiceTests : IDisposable
         var service = Service(AllowAll);
         var request = new ChangeStoreStatusRequest("operator note");
 
-        // The activation gate (STR-FR-001): the store declares its business type first.
+        // The activation completeness gate: the store needs a public contact
+        // (business type is optional since the owner ruling of 2026-12-13).
         Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
 
         // Draft cannot be suspended — it never traded.
@@ -349,32 +350,38 @@ public sealed class StoreServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Activation_is_blocked_until_the_business_type_is_set()
+    public async Task Activation_without_business_type_succeeds_once_a_contact_is_present()
     {
         var tenantId = Guid.NewGuid();
         await CreateStoreAsync(tenantId);
         _tenant.Id = tenantId;
         var service = Service(AllowAll);
 
-        // STR-FR-001: a Draft may exist without a business type; an Active store may not.
+        // Owner ruling 2026-12-13 (supersedes STR-FR-001): business type is
+        // optional and never gates activation. The unrelated completeness
+        // gate still holds — with no public contact the store cannot open,
+        // and the refusal must not name the business type as missing.
         var blocked = await service.ActivateAsync(new ChangeStoreStatusRequest("go live"));
         Assert.False(blocked.IsSuccess);
         Assert.Equal("store.incomplete", blocked.Failure!.Code);
         Assert.Equal(409, blocked.Failure.HttpStatus);
-        Assert.Contains("kind of business", blocked.Failure.Message);
+        Assert.Contains("phone or WhatsApp", blocked.Failure.Message);
+        Assert.DoesNotContain("kind of business", blocked.Failure.Message);
 
-        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
+        // Contact only, business type still unstated: activation succeeds.
+        Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: null))).IsSuccess);
         var activated = await service.ActivateAsync(new ChangeStoreStatusRequest("go live"));
-        Assert.True(activated.IsSuccess);
-        Assert.Equal(StoreBusinessType.Restaurant, activated.Value!.BusinessType);
+        Assert.True(activated.IsSuccess, activated.Failure?.Message);
+        Assert.Equal(StoreStatus.Active, activated.Value!.Status);
+        Assert.Null(activated.Value.BusinessType);
     }
 
     [Fact]
-    public async Task Business_type_cannot_be_cleared_while_active_or_suspended_but_reactivation_stays_gated()
+    public async Task Business_type_can_be_cleared_while_active_or_suspended_and_reactivation_succeeds()
     {
-        // BL-2 (D-066): the pre-fix bypass — set a type, activate, suspend, clear
-        // the type through the profile update, reactivate ungated — must fail at
-        // BOTH doors, so "Active ⇒ BusinessType set" holds however it is reached.
+        // Owner ruling 2026-12-13: clearing the business type is allowed in
+        // every lifecycle state (the BL-2/D-066 Active/Suspended invariant is
+        // retired), and reactivation without a type succeeds.
         var tenantId = Guid.NewGuid();
         await CreateStoreAsync(tenantId);
         _tenant.Id = tenantId;
@@ -384,36 +391,33 @@ public sealed class StoreServiceTests : IDisposable
         Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Restaurant))).IsSuccess);
         Assert.True((await service.ActivateAsync(request)).IsSuccess);
 
-        // Door 1 (profile): clearing the type while Active is refused, type intact.
+        // Clearing while Active succeeds; the store stays Active.
         var clearWhileActive = await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: null));
-        Assert.False(clearWhileActive.IsSuccess);
-        Assert.Equal("store.validation", clearWhileActive.Failure!.Code);
-        Assert.Equal(StoreBusinessType.Restaurant, (await service.GetCurrentStoreAsync()).Value!.BusinessType);
+        Assert.True(clearWhileActive.IsSuccess, clearWhileActive.Failure?.Message);
+        Assert.Null(clearWhileActive.Value!.BusinessType);
+        Assert.Equal(StoreStatus.Active, clearWhileActive.Value.Status);
 
         Assert.True((await service.SuspendAsync(request)).IsSuccess);
 
-        // Door 1 again, now Suspended: still refused.
-        var clearWhileSuspended = await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: null));
-        Assert.False(clearWhileSuspended.IsSuccess);
-        Assert.Equal("store.validation", clearWhileSuspended.Failure!.Code);
-        Assert.Equal(StoreBusinessType.Restaurant, (await service.GetCurrentStoreAsync()).Value!.BusinessType);
-
-        // Changing (not clearing) the type while Suspended is fine, and the
-        // reactivation gate passes with a type present.
+        // Set then clear while Suspended: both succeed.
         Assert.True((await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: StoreBusinessType.Cafe))).IsSuccess);
+        var clearWhileSuspended = await service.UpdateProfileAsync(Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: null));
+        Assert.True(clearWhileSuspended.IsSuccess, clearWhileSuspended.Failure?.Message);
+        Assert.Null(clearWhileSuspended.Value!.BusinessType);
+
         var reactivated = await service.ReactivateAsync(request);
-        Assert.True(reactivated.IsSuccess);
+        Assert.True(reactivated.IsSuccess, reactivated.Failure?.Message);
         Assert.Equal(StoreStatus.Active, reactivated.Value!.Status);
-        Assert.Equal(StoreBusinessType.Cafe, reactivated.Value.BusinessType);
+        Assert.Null(reactivated.Value.BusinessType);
     }
 
     [Fact]
-    public async Task Reactivation_is_blocked_when_a_suspended_store_has_no_business_type()
+    public async Task Reactivation_without_business_type_succeeds_for_a_legacy_suspended_row()
     {
-        // BL-2 (D-066), door 2 in isolation: a Suspended row whose type is missing
-        // (the state legacy data or a pre-fix clear could leave behind, staged
-        // here directly on the row) must not reactivate into Active-with-no-type;
-        // it gets the activation gate's own error.
+        // A Suspended row with no business type (legacy data, staged here
+        // directly on the row) reactivates freely: business type is optional
+        // (owner ruling 2026-12-13). The contact completeness gate is the
+        // only store-level requirement and it is satisfied here.
         var tenantId = Guid.NewGuid();
         await CreateStoreAsync(tenantId);
         _tenant.Id = tenantId;
@@ -429,19 +433,34 @@ public sealed class StoreServiceTests : IDisposable
         await _db.SaveChangesAsync();
         _db.ChangeTracker.Clear();
 
-        var blocked = await service.ReactivateAsync(request);
-        Assert.False(blocked.IsSuccess);
-        Assert.Equal("store.incomplete", blocked.Failure!.Code);
-        Assert.Equal(409, blocked.Failure.HttpStatus);
-        Assert.Equal(StoreStatus.Suspended, (await service.GetCurrentStoreAsync()).Value!.Status);
+        var reactivated = await service.ReactivateAsync(request);
+        Assert.True(reactivated.IsSuccess, reactivated.Failure?.Message);
+        Assert.Equal(StoreStatus.Active, reactivated.Value!.Status);
+        Assert.Null(reactivated.Value.BusinessType);
+    }
+
+    [Fact]
+    public async Task Undefined_business_type_value_is_still_refused_when_supplied()
+    {
+        // Optional does not mean unvalidated: a supplied value outside the
+        // controlled vocabulary is refused and nothing is persisted.
+        var tenantId = Guid.NewGuid();
+        await CreateStoreAsync(tenantId);
+        _tenant.Id = tenantId;
+        var service = Service(AllowAll);
+
+        var result = await service.UpdateProfileAsync(
+            Profile("Karachi Kitchen", phone: "+92 300 1234567", businessType: (StoreBusinessType)99));
+        Assert.False(result.IsSuccess);
+        Assert.Equal("store.validation", result.Failure!.Code);
+        Assert.Null((await service.GetCurrentStoreAsync()).Value!.BusinessType);
     }
 
     [Fact]
     public async Task Business_type_can_still_be_cleared_on_a_draft_store()
     {
-        // BL-2 (D-066): the profile-side invariant is scoped to Active/Suspended —
-        // a Draft may sit without a type (STR-FR-001), so clearing one there is
-        // not collateral damage of the fix.
+        // Clearing on a Draft also succeeds (business type is optional in
+        // every state since the owner ruling of 2026-12-13).
         var tenantId = Guid.NewGuid();
         await CreateStoreAsync(tenantId);
         _tenant.Id = tenantId;

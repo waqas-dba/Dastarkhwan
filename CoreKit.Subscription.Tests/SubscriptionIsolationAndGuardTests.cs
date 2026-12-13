@@ -56,10 +56,10 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     private async Task<PlanDto> CreatePublishedPlanAsync(SubscriptionService service, string code, decimal monthlyPrice = 1000m)
     {
         Assert.True((await service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
-        var created = await service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard",
+            new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        var created = await service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true) }));
+            new[] { new EntitlementInput("store.digital_menu", true) }));
         Assert.True(created.IsSuccess);
         var published = await service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);
@@ -165,7 +165,7 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         var tenantId = Guid.NewGuid();
 
         var denying = Service(DenyAll);
-        var createDenied = await denying.CreatePlanAsync(new CreatePlanRequest("DENIED", "Denied", null, "Standard",
+        var createDenied = await denying.CreatePlanAsync(new CreatePlanRequest("DENIED", "Denied", null,
             PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
         Assert.False(createDenied.IsSuccess);
         Assert.Equal("subscription.forbidden", createDenied.Failure!.Code);
@@ -187,14 +187,14 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
 
         // Actor present but no checker wired: fail closed, never proceed.
         var unwired = Service(null);
-        var unwiredDenied = await unwired.CreatePlanAsync(new CreatePlanRequest("UNWIRED", "Unwired", null, "Standard",
+        var unwiredDenied = await unwired.CreatePlanAsync(new CreatePlanRequest("UNWIRED", "Unwired", null,
             PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
         Assert.False(unwiredDenied.IsSuccess);
         Assert.Equal("subscription.forbidden", unwiredDenied.Failure!.Code);
 
         // The same operations succeed with an allowing checker.
         var allowing = Service(AllowAll);
-        var created = await allowing.CreatePlanAsync(new CreatePlanRequest("ALLOWED", "Allowed", null, "Standard",
+        var created = await allowing.CreatePlanAsync(new CreatePlanRequest("ALLOWED", "Allowed", null,
             PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
         Assert.True(created.IsSuccess);
         var assigned = await allowing.AssignAsync(new AssignSubscriptionRequest(tenantId, versionId, BillingCycle.Monthly));
@@ -305,7 +305,7 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         // SubscriptionSystemCall.Begin() scope must fail closed across platform, tenant, and list paths.
         var actorless = Service(AllowAll, withActor: false);
 
-        var createDenied = await actorless.CreatePlanAsync(new CreatePlanRequest("NOACTOR2", "No Actor", null, "Standard",
+        var createDenied = await actorless.CreatePlanAsync(new CreatePlanRequest("NOACTOR2", "No Actor", null,
             PlanVisibility.Public, 1, false, 500m, 5000m, "PKR", 0, 3, Array.Empty<EntitlementInput>()));
         Assert.False(createDenied.IsSuccess);
         Assert.Equal("subscription.forbidden", createDenied.Failure!.Code);

@@ -18,7 +18,8 @@ internal sealed record OrdersScenario(
     Guid TenantId, Guid StoreId, Guid BranchId, string BranchCode,
     Guid BurgerItemId, Guid FriesItemId, Guid LargeVariantId, Guid CheeseId, Guid ColaId,
     OrderService Service, FakeDeliveryService Delivery,
-    OrdersDbContext Db = null!, Guid Actor = default);
+    OrdersDbContext Db = null!, Guid Actor = default,
+    FakeOrderCodLifecyclePort? Cod = null);
 
 internal static class OrdersSeed
 {
@@ -43,9 +44,13 @@ internal static class OrdersSeed
         FakeCatalogPublicOrderResolver? publicResolver = null,
         CoreKit.Identity.Contracts.IUserContactReader? contacts = null,
         FakeBranchTableResolver? tableNames = null,
-        FakeDeliveryService? delivery = null)
+        FakeDeliveryService? delivery = null,
+        FakeOrderCodLifecyclePort? cod = null,
+        CoreKit.Access.Contracts.IBranchAccessGuard? branchGuard = null,
+        bool actorless = false)
     {
-        return new OrderService(db, tenant, new TestHttpContextAccessor(actor), time,
+        return new OrderService(db, tenant,
+            actorless ? new TestHttpContextAccessor() : new TestHttpContextAccessor(actor), time,
             permissions: permissions, tenantStatus: tenantStatus,
             stores: stores, branches: stores, availability: availability,
             publicLookup: lookup, validator: validator, menuReader: menuReader,
@@ -57,7 +62,9 @@ internal static class OrdersSeed
             tableNames: tableNames ?? new FakeBranchTableResolver(),
             delivery: delivery ?? new FakeDeliveryService(
                 orderingSettings ?? new FakeBranchOrderingSettingsReader(),
-                membership ?? new FakeOrdersStaffMembershipChecker(), time, actor));
+                membership ?? new FakeOrdersStaffMembershipChecker(), time, actor),
+            cod: cod,
+            branchGuard: branchGuard);
     }
 
     /// <summary>Registers a tenant, its store and its main branch in every fake,
@@ -74,7 +81,8 @@ internal static class OrdersSeed
         FakeOrdersStaffMembershipChecker? membership = null,
         FakeTableContextResolver? tableContexts = null,
         FakeCatalogPublicOrderResolver? publicResolver = null,
-        FakeBranchTableResolver? tableNames = null)
+        FakeBranchTableResolver? tableNames = null,
+        FakeOrderCodLifecyclePort? cod = null)
     {
         var tenantId = Guid.NewGuid();
         tenant.Id = tenantId;
@@ -88,7 +96,7 @@ internal static class OrdersSeed
         var delivery = new FakeDeliveryService(orderingSettings, membership, time, actor);
         var service = Service(db, tenant, time, actor, stores, lookup, validator,
             availability, menuReader, permissions, tenantStatus, orderingSettings, membership, tableContexts,
-            publicResolver, tableNames: tableNames, delivery: delivery);
+            publicResolver, tableNames: tableNames, delivery: delivery, cod: cod);
 
         var burgerItemId = Guid.NewGuid();
         var friesItemId = Guid.NewGuid();
@@ -105,7 +113,7 @@ internal static class OrdersSeed
         menuReader.AddItem(friesItemId, "Fries");
 
         return new OrdersScenario(tenantId, store.StoreId, branch.BranchId, BranchCode,
-            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery, db, actor);
+            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery, db, actor, cod);
     }
 
     /// <summary>A valid staff-plane order: two burgers on the Takeaway type

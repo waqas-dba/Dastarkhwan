@@ -661,7 +661,13 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             if (!current.TryGetValue(key, out var cur)) return false;
             if (!target.TryGetValue(key, out var next)) return true;
             if (cur.BooleanValue == true && next.BooleanValue != true) return true;
-            if (cur.Unlimited && !next.Unlimited) return true;
+            // Unlimited is the top of the scale: moving TO it is never a
+            // reduction (its NumericValue is null, which the numeric
+            // comparison below would otherwise misread as a cut to zero —
+            // exposed when fixtures moved from a custom branch_limit key
+            // to the real store.max_branches, T6-01).
+            if (next.Unlimited) return false;
+            if (cur.Unlimited) return true;
             return cur.NumericValue is { } c && (next.NumericValue is null || next.NumericValue < c);
         }
         var keys = new[] { KnownEntitlementKeys.StoreMaxBranches, KnownEntitlementKeys.OrderingDineIn,

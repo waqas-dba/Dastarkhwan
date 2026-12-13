@@ -15,6 +15,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
     private readonly TimeProvider _time;
     private readonly IReadOnlyList<IScopeMembershipProvider> _scopeProviders;
     private readonly AccessOptions _accessOptions;
+    private readonly IAccessUserDirectory? _users;
 
     public AccessMaintenance(
         AccessDbContext db,
@@ -26,7 +27,8 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         AccessCatalog catalog,
         TimeProvider time,
         IEnumerable<IScopeMembershipProvider> scopeProviders,
-        IOptions<AccessOptions> options)
+        IOptions<AccessOptions> options,
+        IAccessUserDirectory? users = null)
     {
         _db = db;
         _roles = roles;
@@ -38,6 +40,9 @@ internal sealed class AccessMaintenance : IAccessMaintenance
         _time = time;
         _scopeProviders = scopeProviders.ToList();
         _accessOptions = options.Value;
+        // T4-02: same sign-in-capable filter (fail-closed unwired) as
+        // the interactive revoke/role-strip legs.
+        _users = users;
     }
 
     public async Task RemoveUserAsync(AccessScope scope, Guid userId, CancellationToken ct = default)
@@ -250,7 +255,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                     return;
                 if (!grant && scope.Type == AccessScope.PlatformType
                     && normalizedName == AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName)
-                    && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                    && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, _users, innerCt))
                     return;
 
                 if (grant)
@@ -359,7 +364,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                 var existing = await LoadPlatformMemberAsync(userId, innerCt);
                 if (existing is null || existing.RevokedAt is not null)
                     return;
-                if (await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                if (await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, _users, innerCt))
                 {
                     refusal = "The last platform administrator cannot be removed.";
                     return;
@@ -401,7 +406,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                     return;
                 }
                 if (!keepsAdministratorRole
-                    && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                    && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, _users, innerCt))
                 {
                     refusal = "The last platform administrator cannot lose the Administrator role.";
                     return;
@@ -462,7 +467,7 @@ internal sealed class AccessMaintenance : IAccessMaintenance
                 var platformMember = await LoadPlatformMemberAsync(userId, innerCt);
                 var revokePlatform = platformMember is not null && platformMember.RevokedAt is null;
                 if (revokePlatform
-                    && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, innerCt))
+                    && await AccessPlatformInvariants.IsSoleAdministratorAsync(_assignments, userId, _users, innerCt))
                 {
                     refusal = "The last platform administrator cannot be removed.";
                     return;

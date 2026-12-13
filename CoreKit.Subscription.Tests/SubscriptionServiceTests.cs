@@ -152,13 +152,13 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         Assert.True(result.IsSuccess);
         Assert.Equal(SubscriptionStatus.Trialing, result.Value!.Status);
-        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
-        Assert.Equal(10m, await _entitlements.GetNumericLimitAsync(_tenant.Id.Value, "staff_limit"));
+        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
+        Assert.Equal(10m, await _entitlements.GetNumericLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch"));
         _time.Now = _time.Now.AddDays(2);
         Assert.Equal(SubscriptionStatus.PastDue, await _entitlements.GetStatusAsync(_tenant.Id.Value));
-        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
         _time.Now = _time.Now.AddDays(3);
-        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
     }
 
     [Fact]
@@ -175,11 +175,11 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.True(requested.IsSuccess);
         Assert.True(submitted.IsSuccess);
         Assert.Equal(ManualPaymentStatus.PendingReview, submitted.Value!.Status);
-        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
 
         var verified = await _service.VerifyPaymentAsync(submitted.Value.Id, approve: true, new VerifyManualPaymentRequest("checked"));
         Assert.True(verified.IsSuccess);
-        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
         var paidInvoice = await _service.ListTenantInvoicesAsync(1, 10);
         Assert.Equal(InvoiceStatus.Paid, paidInvoice.Items.Single().Status);
         Assert.Equal(0m, paidInvoice.Items.Single().Outstanding);
@@ -437,12 +437,12 @@ public sealed class SubscriptionServiceTests : IDisposable
             plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
 
         var changed = await _service.SetOverridesAsync(_tenant.Id.Value,
-            new[] { new EntitlementInput("staff_limit", NumericValue: 25) }, new ChangeSubscriptionRequest("contract"));
+            new[] { new EntitlementInput("store.max_employees_per_branch", NumericValue: 25) }, new ChangeSubscriptionRequest("contract"));
 
         Assert.True(assigned.IsSuccess);
         Assert.True(changed.IsSuccess);
-        Assert.Equal(10m, await _db.PlanEntitlements.Where(x => x.FeatureKey == "staff_limit").Select(x => x.NumericValue).SingleAsync());
-        Assert.Equal(25m, await _entitlements.GetNumericLimitAsync(_tenant.Id.Value, "staff_limit"));
+        Assert.Equal(10m, await _db.PlanEntitlements.Where(x => x.FeatureKey == "store.max_employees_per_branch").Select(x => x.NumericValue).SingleAsync());
+        Assert.Equal(25m, await _entitlements.GetNumericLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch"));
     }
 
     [Fact]
@@ -454,25 +454,25 @@ public sealed class SubscriptionServiceTests : IDisposable
         // a configured numeric entitlement fails closed.
         await AddFeaturesAsync();
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("extra_seats", "Extra seats", null, EntitlementType.Numeric, "seats"), AcknowledgeUnknownKey: true))).IsSuccess);
+            new FeatureInput("store.max_branches", "Extra seats", null, EntitlementType.Numeric, "seats")))).IsSuccess);
         var plan = await CreatePublishedPlanAsync("LIMITS", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(_tenant.Id.Value, plan.Value!.PublishedVersionId!.Value, "limits");
 
         // Plan-configured staff_limit is 10: 9 is within, at-limit and above are not.
-        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", 9));
-        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", 10));
-        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", 11));
-        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "staff_limit", -1));
+        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch", 9));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch", 10));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch", 11));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch", -1));
 
         // A real feature the plan does not configure is unconfigured, not zero-with-room.
-        var unconfigured = await _entitlements.GetEntitlementAsync(_tenant.Id.Value, "extra_seats");
+        var unconfigured = await _entitlements.GetEntitlementAsync(_tenant.Id.Value, "store.max_branches");
         Assert.False(unconfigured.Configured);
-        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "extra_seats", 0));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_branches", 0));
 
         // An unknown key and a boolean feature are not numeric limits either.
         Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "no_such_feature", 0));
-        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "digital_menu", 0));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.digital_menu", 0));
     }
 
     [Fact]
@@ -484,13 +484,13 @@ public sealed class SubscriptionServiceTests : IDisposable
         // short-circuits to true at any usage.
         await AddFeaturesAsync();
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("branch_limit", "Branch limit", null, EntitlementType.Numeric, "branches", UnlimitedAllowed: true), AcknowledgeUnknownKey: true))).IsSuccess);
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest("BRANCHES", "Plan BRANCHES", null, "Standard",
+            new FeatureInput("store.max_branches", "Branch limit", null, EntitlementType.Numeric, "branches", UnlimitedAllowed: true)))).IsSuccess);
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest("BRANCHES", "Plan BRANCHES", null,
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
             new[]
             {
-                new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10),
-                new EntitlementInput("branch_limit", NumericValue: 2)
+                new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10),
+                new EntitlementInput("store.max_branches", NumericValue: 2)
             }));
         Assert.True(created.IsSuccess);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
@@ -499,19 +499,19 @@ public sealed class SubscriptionServiceTests : IDisposable
         await ActivatePaidSubscriptionAsync(_tenant.Id.Value, published.Value!.PublishedVersionId!.Value, "branches");
 
         // Configured at 2: the second branch is the last one allowed.
-        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "branch_limit", 1));
-        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "branch_limit", 2));
+        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_branches", 1));
+        Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_branches", 2));
 
         var changed = await _service.SetOverridesAsync(_tenant.Id.Value,
-            new[] { new EntitlementInput("branch_limit", Unlimited: true) }, new ChangeSubscriptionRequest("contract"));
+            new[] { new EntitlementInput("store.max_branches", Unlimited: true) }, new ChangeSubscriptionRequest("contract"));
         Assert.True(changed.IsSuccess);
 
-        var entitlement = await _entitlements.GetEntitlementAsync(_tenant.Id.Value, "branch_limit");
+        var entitlement = await _entitlements.GetEntitlementAsync(_tenant.Id.Value, "store.max_branches");
         Assert.True(entitlement.Configured);
         Assert.True(entitlement.Unlimited);
         Assert.Null(entitlement.NumericValue);
-        Assert.Null(await _entitlements.GetNumericLimitAsync(_tenant.Id.Value, "branch_limit"));
-        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "branch_limit", 1_000_000));
+        Assert.Null(await _entitlements.GetNumericLimitAsync(_tenant.Id.Value, "store.max_branches"));
+        Assert.True(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_branches", 1_000_000));
     }
 
     [Fact]
@@ -791,12 +791,12 @@ public sealed class SubscriptionServiceTests : IDisposable
         // Period end + 4 days: past the plan's 3 grace days, inside the
         // extension — still entitled, and the derived status is PastDue.
         _time.Now = _time.Now.AddDays(34);
-        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
         Assert.Equal(SubscriptionStatus.PastDue, await _entitlements.GetStatusAsync(tenantId));
 
         // Period end + 9 days: past grace + extension (3 + 5) — entitlement gone.
         _time.Now = _time.Now.AddDays(5);
-        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
         Assert.Equal(SubscriptionStatus.Expired, await _entitlements.GetStatusAsync(tenantId));
     }
 
@@ -832,10 +832,10 @@ public sealed class SubscriptionServiceTests : IDisposable
         _time.Now = _time.Now.AddMonths(1);
 
         Assert.Equal(SubscriptionStatus.PastDue, await _entitlements.GetStatusAsync(_tenant.Id.Value));
-        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
         _time.Now = _time.Now.AddDays(3);
         Assert.Equal(SubscriptionStatus.Expired, await _entitlements.GetStatusAsync(_tenant.Id.Value));
-        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
     }
 
     [Fact]
@@ -850,10 +850,10 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         Assert.True(assigned.IsSuccess);
         Assert.Equal(SubscriptionStatus.Pending, await _entitlements.GetStatusAsync(_tenant.Id.Value));
-        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
         _time.Now = _time.Now.AddDays(1);
         Assert.Equal(SubscriptionStatus.Active, await _entitlements.GetStatusAsync(_tenant.Id.Value));
-        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(_tenant.Id.Value, "store.digital_menu"));
     }
 
     [Fact]
@@ -865,9 +865,9 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invalidCycle = await _service.RequestPlanAsync(new TenantPlanRequest(
             plan.Value!.PublishedVersionId!.Value, (BillingCycle)77, StartTrial: false));
         var invalidFeatureType = await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("invalid_type", "Invalid type", null, (EntitlementType)77), AcknowledgeUnknownKey: true));
+            new FeatureInput("invalid_type", "Invalid type", null, (EntitlementType)77)));
         var nullEntitlementKey = await _service.CreatePlanAsync(new CreatePlanRequest("NULLKEY", "Null key",
-            null, "Standard", PlanVisibility.Public, 1, false, 1, 10, "PKR", 0, 0,
+            null, PlanVisibility.Public, 1, false, 1, 10, "PKR", 0, 0,
             new[] { new EntitlementInput(null!) }));
 
         Assert.False(invalidCycle.IsSuccess);
@@ -885,24 +885,24 @@ public sealed class SubscriptionServiceTests : IDisposable
         // Several valid entitlements, keys deliberately un-normalized (case/whitespace):
         // the batched lookup (D-031) must resolve them exactly as the per-key queries did.
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("BATCHED", "Batched",
-            null, "Standard", PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
+            null, PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
             new[]
             {
-                new EntitlementInput(" Digital_Menu ", true),
-                new EntitlementInput("STAFF_LIMIT", NumericValue: 25)
+                new EntitlementInput(" Store.Digital_Menu ", true),
+                new EntitlementInput("STORE.MAX_EMPLOYEES_PER_BRANCH", NumericValue: 25)
             }));
         Assert.True(created.IsSuccess);
         var entitlements = created.Value!.DraftVersion!.Entitlements;
         Assert.Equal(2, entitlements.Count);
-        Assert.Contains(entitlements, x => x.FeatureKey == "digital_menu" && x.BooleanValue == true);
-        Assert.Contains(entitlements, x => x.FeatureKey == "staff_limit" && x.NumericValue == 25m);
+        Assert.Contains(entitlements, x => x.FeatureKey == "store.digital_menu" && x.BooleanValue == true);
+        Assert.Contains(entitlements, x => x.FeatureKey == "store.max_employees_per_branch" && x.NumericValue == 25m);
 
         // An unknown feature returns the same error as before the batching.
         var unknown = await _service.CreatePlanAsync(new CreatePlanRequest("BATCHBAD", "Batched bad",
-            null, "Standard", PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
+            null, PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
             new[]
             {
-                new EntitlementInput("digital_menu", true),
+                new EntitlementInput("store.digital_menu", true),
                 new EntitlementInput("no_such_feature", true)
             }));
         Assert.False(unknown.IsSuccess);
@@ -912,7 +912,7 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         // The new per-version cap (D-031) rejects more than 100 entitlements up front.
         var overCap = await _service.CreatePlanAsync(new CreatePlanRequest("OVERCAP", "Over cap",
-            null, "Standard", PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
+            null, PlanVisibility.Public, 1, false, 1000, 10000, "PKR", 0, 3,
             Enumerable.Range(0, 101).Select(i => new EntitlementInput($"feature_{i}", true)).ToArray()));
         Assert.False(overCap.IsSuccess);
         Assert.Equal("A plan version cannot have more than 100 entitlements.", overCap.Failure!.Message);
@@ -1178,7 +1178,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(v1, row.PlanVersionId);
         Assert.Equal(1000m, row.AgreedPrice);
         Assert.Equal(3, row.GracePeriodDays);
-        Assert.Equal(10m, await _entitlements.GetNumericLimitAsync(tenantId, "staff_limit"));
+        Assert.Equal(10m, await _entitlements.GetNumericLimitAsync(tenantId, "store.max_employees_per_branch"));
     }
 
     [Fact]
@@ -1471,7 +1471,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
-        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
 
         // One operator action: record the cash received in person (D-029).
         var recorded = await _service.RecordCashPaymentAsync(tenantId,
@@ -1495,7 +1495,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(InvoiceStatus.Paid, paidInvoice.Status);
         Assert.Equal(0m, paidInvoice.Outstanding);
         Assert.Equal(SubscriptionStatus.Active, await _entitlements.GetStatusAsync(tenantId));
-        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
         var current = await _service.GetCurrentAsync();
         Assert.Equal(invoice.PeriodEndUtc, current.Value!.CurrentPeriodEndsAtUtc);
     }
@@ -1786,11 +1786,11 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         _time.Now = new DateTimeOffset(2027, 1, 8, 10, 0, 0, TimeSpan.Zero);
         Assert.Equal(SubscriptionStatus.PastDue, await _entitlements.GetStatusAsync(tenantId));
-        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
 
         _time.Now = new DateTimeOffset(2027, 1, 12, 10, 0, 0, TimeSpan.Zero);
         Assert.Equal(SubscriptionStatus.Expired, await _entitlements.GetStatusAsync(tenantId));
-        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
     }
 
     [Fact]
@@ -1831,7 +1831,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.True(await _service.ProcessDueAsync(50) > 0);
         var expired = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(SubscriptionStatus.Expired, expired.Status);
-        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.False(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
 
         var revived = await _service.ExtendGracePeriodAsync(tenantId,
             new ExtendGracePeriodRequest(6, "Owner returned; reopen the store's grace."));
@@ -1842,7 +1842,7 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         // The reader treats the revived subscription as in-grace, and the lifecycle
         // sweep leaves it alone while the fresh window is running.
-        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "digital_menu"));
+        Assert.True(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
         Assert.Equal(0, await _service.ProcessDueAsync(50));
         var still = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(SubscriptionStatus.PastDue, still.Status);
@@ -2036,8 +2036,8 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
 
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("SCALEPRICE", "Scale price", null,
-            "Standard", PlanVisibility.Public, 1, false, 1000.001m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            PlanVisibility.Public, 1, false, 1000.001m, 10000m, "PKR", 0, 3,
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
 
         Assert.False(created.IsSuccess);
         Assert.Equal("subscription.validation", created.Failure!.Code);
@@ -2069,8 +2069,8 @@ public sealed class SubscriptionServiceTests : IDisposable
         // draft keeps the prices it had — the rejection persists nothing.
         await AddFeaturesAsync();
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("DRAFTSCALE", "Draft scale", null,
-            "Standard", PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
         Assert.True(created.IsSuccess);
         var planId = created.Value!.Id;
 
@@ -2093,8 +2093,8 @@ public sealed class SubscriptionServiceTests : IDisposable
         var draft = await _service.CreateNextDraftAsync(planId);
         Assert.True(draft.IsSuccess);
         var updated = await _service.UpdateDraftAsync(planId, new UpdateDraftPlanRequest(
-            "Updated plan", null, "Standard", PlanVisibility.Public, 1, false, price, price * 10,
-            "PKR", 0, graceDays, new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: staffLimit) }));
+            "Updated plan", null, PlanVisibility.Public, 1, false, price, price * 10,
+            "PKR", 0, graceDays, new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: staffLimit) }));
         Assert.True(updated.IsSuccess);
         var published = await _service.PublishAsync(planId, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);
@@ -2103,22 +2103,22 @@ public sealed class SubscriptionServiceTests : IDisposable
 
     private async Task AddFeaturesAsync()
     {
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.max_employees_per_branch", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
     }
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, int trialDays, decimal monthlyPrice = 1000m)
     {
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard", PlanVisibility.Public,
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, PlanVisibility.Public,
             1, false, monthlyPrice, monthlyPrice * 10, "PKR", trialDays, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
         if (!created.IsSuccess) return created;
         return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
     }
 
     private static UpdateDraftPlanRequest DraftRequest(decimal price)
-        => new("Updated plan", null, "Standard", PlanVisibility.Public, 1, false, price, price * 10,
-            "PKR", 5, 3, new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) });
+        => new("Updated plan", null, PlanVisibility.Public, 1, false, price, price * 10,
+            "PKR", 5, 3, new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) });
 
     private sealed class TestTenant : ICurrentTenant
     {

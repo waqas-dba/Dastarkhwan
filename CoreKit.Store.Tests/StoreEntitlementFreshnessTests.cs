@@ -64,7 +64,7 @@ public sealed class StoreEntitlementFreshnessTests : IDisposable
         Assert.True((await _subscriptions.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput(StoreFeatureKeys.MaxBranches, "Max branches", null, EntitlementType.Numeric, "branches")))).IsSuccess);
         var created = await _subscriptions.CreatePlanAsync(new CreatePlanRequest("FRESH", "Freshness plan", null,
-            "Standard", PlanVisibility.Public, 1, false, 0m, 0m, "PKR", 0, 3,
+            PlanVisibility.Public, 1, false, 0m, 0m, "PKR", 0, 3,
             new[] { new EntitlementInput(StoreFeatureKeys.MaxBranches, NumericValue: 2) }));
         Assert.True(created.IsSuccess);
         var published = await _subscriptions.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));

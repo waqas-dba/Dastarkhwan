@@ -1,10 +1,14 @@
 namespace CoreKit.Access.Contracts;
 
-/// <summary>What a person may do in a scope, resolved from membership and roles.</summary>
+/// <summary>What a person may do in a scope, resolved from membership and roles.
+/// <paramref name="MfaEnrolled"/> (T4-06) is populated only on the
+/// platform-scope self read (GET /platform/access/me) so the portal can
+/// offer in-portal authenticator enrolment; it stays false elsewhere.</summary>
 public sealed record EffectiveAccess(
     bool IsMember, bool IsOwner, IReadOnlySet<string> Permissions, IReadOnlyList<string> Roles,
     IReadOnlySet<string>? OwnerPermissions = null,
-    IReadOnlyList<BranchAccessDto>? Branches = null)
+    IReadOnlyList<BranchAccessDto>? Branches = null,
+    bool MfaEnrolled = false)
 {
     public static EffectiveAccess None { get; } =
         new(false, false, new HashSet<string>(StringComparer.Ordinal), Array.Empty<string>(),

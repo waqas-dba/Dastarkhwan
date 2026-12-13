@@ -83,7 +83,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         _notifier.Clear();
 
         var updated = await _service.SetOverridesAsync(tenantId,
-            new[] { new EntitlementInput("staff_limit", NumericValue: 25) },
+            new[] { new EntitlementInput("store.max_employees_per_branch", NumericValue: 25) },
             new ChangeSubscriptionRequest("operator"));
 
         Assert.True(updated.IsSuccess);
@@ -256,8 +256,8 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
     {
         await AddFeaturesAsync();
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("NOTIFYPUBLISH", "Publish silence", null,
-            "Standard", PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
         Assert.True(created.IsSuccess);
         _notifier.Clear();
 
@@ -277,10 +277,10 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         _notifier.Clear();
 
         var created = await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("online_ordering", "Online ordering", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true));
+            new FeatureInput("ordering.takeaway", "Online ordering", null, EntitlementType.Boolean)));
 
         Assert.True(created.IsSuccess);
-        Assert.Equal(new[] { "online_ordering" }, _notifier.FeatureNotifications);
+        Assert.Equal(new[] { "ordering.takeaway" }, _notifier.FeatureNotifications);
         Assert.Empty(_notifier.TenantNotifications);
     }
 
@@ -290,10 +290,10 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         await AddFeaturesAsync();
         _notifier.Clear();
 
-        var deactivated = await _service.SetFeatureActiveAsync("staff_limit", false);
+        var deactivated = await _service.SetFeatureActiveAsync("store.max_employees_per_branch", false);
 
         Assert.True(deactivated.IsSuccess);
-        Assert.Equal(new[] { "staff_limit" }, _notifier.FeatureNotifications);
+        Assert.Equal(new[] { "store.max_employees_per_branch" }, _notifier.FeatureNotifications);
         Assert.Empty(_notifier.TenantNotifications);
     }
 
@@ -314,15 +314,15 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
 
     private async Task AddFeaturesAsync()
     {
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("digital_menu", "Digital menu", null, EntitlementType.Boolean), AcknowledgeUnknownKey: true))).IsSuccess);
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("staff_limit", "Staff limit", null, EntitlementType.Numeric, "users"), AcknowledgeUnknownKey: true))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(new FeatureInput("store.max_employees_per_branch", "Staff limit", null, EntitlementType.Numeric, "users")))).IsSuccess);
     }
 
     private async Task<PlanDto> CreatePublishedPlanAsync(string code, int trialDays = 0, decimal monthlyPrice = 1000m)
     {
-        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, "Standard", PlanVisibility.Public,
+        var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, PlanVisibility.Public,
             1, false, monthlyPrice, monthlyPrice * 10, "PKR", trialDays, 3,
-            new[] { new EntitlementInput("digital_menu", true), new EntitlementInput("staff_limit", NumericValue: 10) }));
+            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
         Assert.True(created.IsSuccess);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);

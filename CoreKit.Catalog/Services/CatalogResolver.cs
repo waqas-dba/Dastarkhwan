@@ -234,31 +234,48 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         CatalogChannel? channel)
     {
         // The projected sections (D-123): the unsectioned items lead (when any
-        // are orderable), then the named sections in display order — sections
-        // with no orderable items do not appear.
+        // are displayable), then the named sections in display order — sections
+        // with no displayable items do not appear. Displayable = orderable
+        // plus sold-out (item-level leg off, flagged IsAvailable=false so the
+        // storefront greys the card instead of the dish vanishing — GloriaFood
+        // mission 2026-12-13). Channel-off, branch-off (not sold here) and
+        // no-price items stay absent exactly as before.
         //
-        // Order codes are minted from the CHANNEL-AGNOSTIC projection
-        // (D-143), never from this read's channel-filtered one: a
+        // Order codes are minted from the CHANNEL-AGNOSTIC ORDERABLE
+        // projection (D-143), never from this read's channel-filtered one: a
         // ?channel=Delivery menu excludes items not offered for delivery,
         // which shifts every later position, while placement resolves codes
         // against the agnostic projection (ResolveAsync) — minting from the
         // filtered list silently re-pointed a code at a different dish.
-        // The agnostic projection is therefore the one address space for
-        // every read of this branch context; a channel menu is a filtered
-        // VIEW of it, carrying the same codes the agnostic menu issued.
-        // (Branch context still applies to both projections identically:
-        // an item not sold at this branch is in neither, so no code for it
-        // is ever minted here.)
+        // The agnostic orderable projection is therefore the one address
+        // space for every read of this branch context; a channel menu is a
+        // filtered VIEW of it, carrying the same codes the agnostic menu
+        // issued. Sold-out items are NOT in that address space and must not
+        // shift it (codes are stable within a published version, and a cart
+        // minted before this projection existed must keep naming the same
+        // dish): they carry an "x"-marked display code taken from the
+        // channel-agnostic DISPLAY projection, which placement refuses as
+        // an invalid code — a sold-out dish can be shown, never ordered by
+        // echoing its code. (Branch context applies to both projections
+        // identically: an item not sold at this branch is in neither, so no
+        // code for it is ever minted here.)
         var codeByItem = new Dictionary<CatalogPublishedItem, string>(
             ReferenceEqualityComparer.Instance);
-        var agnostic = ProjectSections(content, branchId, channel: null);
-        for (var s = 0; s < agnostic.Count; s++)
-            for (var i = 0; i < agnostic[s].Items.Count; i++)
-                codeByItem[agnostic[s].Items[i]] =
+        var agnosticOrderable = ProjectSections(content, branchId, channel: null);
+        for (var s = 0; s < agnosticOrderable.Count; s++)
+            for (var i = 0; i < agnosticOrderable[s].Items.Count; i++)
+                codeByItem[agnosticOrderable[s].Items[i]] =
                     ItemOrderCode(menu.PublishedVersion, s, i);
+        var agnosticDisplay = ProjectSections(
+            content, branchId, channel: null, includeSoldOut: true);
+        for (var s = 0; s < agnosticDisplay.Count; s++)
+            for (var i = 0; i < agnosticDisplay[s].Items.Count; i++)
+                if (!agnosticDisplay[s].Items[i].IsAvailable)
+                    codeByItem[agnosticDisplay[s].Items[i]] =
+                        SoldOutDisplayCode(menu.PublishedVersion, s, i);
         var projected = channel is null
-            ? agnostic
-            : ProjectSections(content, branchId, channel);
+            ? agnosticDisplay
+            : ProjectSections(content, branchId, channel, includeSoldOut: true);
         var sections = new List<CatalogPublicMenuSectionDto>();
         foreach (var (name, items) in projected)
         {
@@ -281,9 +298,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                         g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta)))));
                 // ProjectSections already applied the price leg: an item is
                 // present only when a display price resolved. The code is
-                // the item's agnostic-projection address (D-143 above); the
+                // the item's agnostic-projection address (D-143 above), or
+                // its x-marked display code when sold out; the
                 // channel-filtered projection is a subset of the agnostic
-                // one, so the lookup cannot miss.
+                // display one, so the lookup cannot miss.
                 var itemCode = codeByItem[item];
                 dtos.Add(new CatalogPublicMenuItemDto(
                     item.Name, item.Description, item.ImageUrl,
@@ -295,7 +313,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                         g.Modifiers.Select((m, modifierIdx) => new CatalogPublicModifierDto(
                             m.Name, m.PriceDelta,
                             ModifierOrderCode(itemCode, groupIdx, modifierIdx))).ToArray())).ToArray(),
-                    itemCode));
+                    itemCode,
+                    // The branch leg already filtered (branch-off items are
+                    // absent), so the effective availability in this context
+                    // IS the published item leg.
+                    IsAvailable: item.IsAvailable));
             }
             sections.Add(new CatalogPublicMenuSectionDto(name, dtos));
         }
@@ -306,68 +328,71 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// <summary>
     /// The availability + price composition for a public read (decision 4),
     /// as the ordered section list both the public menu and the public-order
-    /// resolver consume: an item is projected only when its item-level leg
-    /// is available, the branch leg (when a branch context and an override
-    /// exist) is available, and the item has at least one price leg for this
-    /// context — the resolved base price OR an active priced variant
-    /// (CatalogPricing.ResolveDisplayPrice, D-078/F-1). A variant-only-priced
-    /// item therefore APPEARS, carrying its variant prices and the lowest of
-    /// them as its display ("from") price — exactly the set publish
-    /// validation accepts and the order validator can sell; an item with no
-    /// price leg at all stays excluded. Channel applicability is NOT filtered
-    /// here — the store-wide public menu is channel-agnostic display; channel
-    /// composition happens in order validation, where a channel exists.
+    /// resolver consume. With <paramref name="includeSoldOut"/> false (the
+    /// ORDERABLE projection — the order-code address space ResolveAsync
+    /// resolves against) an item is projected only when its item-level leg
+    /// is available. With it true (the DISPLAY projection the public menu
+    /// renders) a sold-out item is projected too, flagged on the DTO, while
+    /// every other leg composes identically in both: the branch leg (when a
+    /// branch context and an override exist) must be available — a
+    /// not-sold-here item is absent, never greyed — the channel leg (when a
+    /// channel was supplied) must offer the item, and the item must have at
+    /// least one price leg for this context — the resolved base price OR an
+    /// active priced variant (CatalogPricing.ResolveDisplayPrice,
+    /// D-078/F-1). A variant-only-priced item therefore APPEARS, carrying
+    /// its variant prices and the lowest of them as its display ("from")
+    /// price — exactly the set publish validation accepts and the order
+    /// validator can sell; an item with no price leg at all stays excluded,
+    /// sold out or not.
     /// </summary>
     private static List<(string? Name, List<CatalogPublishedItem> Items)> ProjectSections(
-        CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null)
+        CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null,
+        bool includeSoldOut = false)
     {
         var sections = new List<(string? Name, List<CatalogPublishedItem> Items)>();
-        var unsectioned = ProjectOrderableItems(content.UnsectionedItems, branchId, channel);
+        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, channel, includeSoldOut);
         if (unsectioned.Count > 0)
             sections.Add((null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
         {
-            var items = ProjectOrderableItems(section.Items, branchId, channel);
+            var items = ProjectItems(section.Items, branchId, channel, includeSoldOut);
             if (items.Count > 0)
                 sections.Add((section.Name, items));
         }
         return sections;
     }
 
-    private static List<CatalogPublishedItem> ProjectOrderableItems(
-        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId, CatalogChannel? channel = null)
+    private static List<CatalogPublishedItem> ProjectItems(
+        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId,
+        CatalogChannel? channel = null, bool includeSoldOut = false)
     {
         var result = new List<CatalogPublishedItem>();
         foreach (var item in items)
         {
-            if (!item.IsAvailable) continue;
+            // The item-level (sold-out) leg: the ONE leg the display
+            // projection relaxes. The orderable projection keeps it, so a
+            // sold-out item has no orderable address (see ProjectPublicMenu).
+            if (!item.IsAvailable && !includeSoldOut) continue;
             // Channel leg (D-125, B-09): only when the caller supplied a
             // channel — the same per-channel applicability the order
             // validator composes, so a channel-filtered menu never displays
-            // an item placement would refuse for that channel.
+            // an item placement would refuse for that channel, sold out or
+            // not. An undefined channel value offers nothing, exactly as in
+            // validation (the validator's identical switch defaults closed).
             if (channel is { } ch && !(ch switch
             {
                 CatalogChannel.DineIn => item.DineIn,
                 CatalogChannel.Takeaway => item.Takeaway,
                 CatalogChannel.WhatsAppOrdering => item.WhatsAppOrdering,
                 CatalogChannel.Delivery => item.Delivery,
-                _ => true
+                _ => false
             })) continue;
-            // The channel leg (B-09): the identical switch the validator
-            // runs — an undefined channel value offers nothing, exactly as
-            // in validation.
-            if (channel is { } requested && requested switch
-                {
-                    CatalogChannel.DineIn => !item.DineIn,
-                    CatalogChannel.Takeaway => !item.Takeaway,
-                    CatalogChannel.WhatsAppOrdering => !item.WhatsAppOrdering,
-                    CatalogChannel.Delivery => !item.Delivery,
-                    _ => true
-                })
-                continue;
             CatalogPublishedBranchOverride? branchOverride = branchId is { } id
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                 : null;
+            // Branch leg: not sold at this branch = absent in BOTH
+            // projections (branch-off is a menu-composition fact, not a
+            // sold-out state to grey out).
             if (branchOverride is { IsAvailable: false }) continue;
             var price = CatalogPricing.ResolveDisplayPrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
@@ -384,14 +409,21 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
 
     // The order-code grammar: an item code is "{version}-{section}.{item}"
     // (the published version the code was minted from, then the item's
-    // position in the projected public menu); a variant code appends
-    // "/v{variant}"; a modifier code appends "/m{group}.{modifier}". Codes
-    // are positional and version-scoped BY DESIGN (the recorded B-01
-    // default): they are stable for exactly one published version, and
-    // resolution against any other version is a stale refusal — never a
-    // silent re-interpretation against a menu the customer did not see.
+    // position in the ORDERABLE projection of the public menu); a variant
+    // code appends "/v{variant}"; a modifier code appends
+    // "/m{group}.{modifier}". Codes are positional and version-scoped BY
+    // DESIGN (the recorded B-01 default): they are stable for exactly one
+    // published version, and resolution against any other version is a
+    // stale refusal — never a silent re-interpretation against a menu the
+    // customer did not see. A sold-out item's display code inserts an "x"
+    // ("{version}-x{section}.{item}", position in the DISPLAY projection):
+    // TryParseItemCode rejects it, so it can never resolve to an orderable
+    // line, and minting it never shifts an orderable item's code.
     private static string ItemOrderCode(int version, int sectionIdx, int itemIdx)
         => FormattableString.Invariant($"{version}-{sectionIdx}.{itemIdx}");
+
+    private static string SoldOutDisplayCode(int version, int sectionIdx, int itemIdx)
+        => FormattableString.Invariant($"{version}-x{sectionIdx}.{itemIdx}");
 
     private static string VariantOrderCode(string itemCode, int variantIdx)
         => FormattableString.Invariant($"{itemCode}/v{variantIdx}");

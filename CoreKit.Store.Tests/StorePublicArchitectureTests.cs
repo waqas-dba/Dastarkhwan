@@ -84,8 +84,21 @@ public sealed class StorePublicArchitectureTests
             "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPolygon", "DeliveryRadiusKm", "IsMain",
             "Latitude", "Longitude", "Name",
             // D-146B: accepted payment methods (booleans only) join the allow-list.
-            "PaymentMethods", "Phone", "WhatsAppNumber"
+            "PaymentMethods", "Phone",
+            // GloriaFood mission 2026-12-13: the regular weekly hours
+            // table joins the allow-list.
+            "WeeklyHours", "WhatsAppNumber"
         }, PropertyNames(typeof(StorePublicBranchDto)));
+
+        Assert.Equal(new[]
+        {
+            "Days", "Timezone"
+        }, PropertyNames(typeof(StorePublicWeeklyHoursDto)));
+
+        Assert.Equal(new[]
+        {
+            "Day", "Intervals", "IsClosed"
+        }, PropertyNames(typeof(StorePublicDayHoursDto)));
 
         Assert.Equal(new[]
         {
@@ -156,7 +169,17 @@ public sealed class StorePublicArchitectureTests
                     new StorePublicAvailabilityDto(true,
                         new[] { new BranchHoursIntervalDto(new TimeOnly(9, 0), new TimeOnly(17, 0)) },
                         null, new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc)),
-                    new StorePublicChannelsDto(true, false, false, false))
+                    new StorePublicChannelsDto(true, false, false, false),
+                    // GloriaFood mission 2026-12-13: weekly hours populated
+                    // so its nested keys are pinned by this allow-list too.
+                    WeeklyHours: new StorePublicWeeklyHoursDto("Asia/Karachi",
+                        new[]
+                        {
+                            new StorePublicDayHoursDto(DayOfWeek.Monday, false,
+                                new[] { new BranchHoursIntervalDto(new TimeOnly(9, 0), new TimeOnly(17, 0)) }),
+                            new StorePublicDayHoursDto(DayOfWeek.Sunday, true,
+                                Array.Empty<BranchHoursIntervalDto>())
+                        }))
             });
 
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(profile));
@@ -206,7 +229,9 @@ public sealed class StorePublicArchitectureTests
             // channels
             "dineIn", "takeaway", "whatsAppOrdering", "delivery",
             // D-146B payment methods
-            "paymentMethods", "cashAtCounter", "cashOnDelivery", "manualTransfer"
+            "paymentMethods", "cashAtCounter", "cashOnDelivery", "manualTransfer",
+            // GloriaFood mission 2026-12-13 weekly hours table
+            "weeklyHours", "timezone", "days", "day", "isClosed", "intervals"
         };
         var unexpected = keys.Where(k => !allowed.Contains(k)).ToArray();
         Assert.True(unexpected.Length == 0,

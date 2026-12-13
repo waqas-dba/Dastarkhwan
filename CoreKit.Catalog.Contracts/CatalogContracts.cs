@@ -949,9 +949,20 @@ public sealed record CatalogPublicModifierGroupDto(string Name, bool IsRequired,
 /// carries null here, NO variant minimum and NO mandatory extras folded
 /// in). DisplayPrice is the composed "from" price: (lowest variant price
 /// when sized, else the base leg) plus the mandatory-modifier minimum,
-/// with every variant's exact price carried in Variants. An item appears only when it is
-/// orderable in this context: every availability leg composed server-side
-/// passed and at least one price leg exists (decision 4, D-078/F-1). No
+/// with every variant's exact price carried in Variants. AVAILABILITY
+/// (GloriaFood mission 2026-12-13, superseding the D-076(4) absence rule
+/// for this leg only): an item whose published item-level leg is
+/// unavailable (sold out) IS projected, with IsAvailable=false, so the
+/// storefront can show it greyed instead of the dish vanishing; every
+/// other non-orderable state stays absent exactly as before — channel-off
+/// (in a channel-filtered read), branch-off (a branch override marking
+/// the item not sold at that branch), and no price leg. IsAvailable is
+/// therefore the published item leg in this read context (the branch leg
+/// has already filtered), reflects the PUBLISHED snapshot only (a draft
+/// sold-out toggle reaches customers at the next publish, like every
+/// menu edit), and is display truth, never an ordering grant: placement
+/// re-validates and refuses a sold-out item fail-closed
+/// (catalog.item_unavailable). No
 /// product/menu/item Guids — the snapshot's own ordering is the address,
 /// made explicit by OrderCode (D-123, B-01): an opaque token encoding the
 /// item's position (section, item) within the PUBLISHED VERSION it was read
@@ -961,25 +972,39 @@ public sealed record CatalogPublicModifierGroupDto(string Name, bool IsRequired,
 /// dish on every channel view and placement resolves it against that one
 /// address space. Codes are not stable across republishes — placement
 /// re-resolves them against the current published version and a version
-/// mismatch is a refusal, never a wrong-item order.
+/// mismatch is a refusal, never a wrong-item order. A SOLD-OUT item's
+/// OrderCode is deliberately NOT an address in that orderable space: it
+/// carries an "x" marker ("{version}-x{section}.{item}", position in the
+/// channel-agnostic DISPLAY projection) so including sold-out dishes can
+/// never shift the codes of orderable items within a published version,
+/// and presenting one at placement refuses as an invalid code. It is a
+/// stable display identity (list key) for that version, nothing more;
+/// its variant/modifier codes derive from it on the same terms.
 /// </summary>
 public sealed record CatalogPublicMenuItemDto(string Name, string? Description,
     string? ImageUrl, decimal? Price, decimal? DisplayPrice, string Currency,
     IReadOnlyList<CatalogPublicVariantDto> Variants, IReadOnlyList<CatalogPublicModifierGroupDto> ModifierGroups,
-    string OrderCode);
+    string OrderCode,
+    // GloriaFood mission 2026-12-13: appended at the end (the house
+    // additive pattern). The resolver always populates it; the default
+    // keeps pre-projection constructions reading as orderable, which is
+    // what every item those constructions described was.
+    bool IsAvailable = true);
 
-/// <summary>One section of the public menu with its orderable items. A section
-/// with no orderable items in this context does not appear. The leading section
+/// <summary>One section of the public menu with its displayable items
+/// (orderable items plus sold-out ones flagged IsAvailable=false). A section
+/// with no displayable items in this context does not appear. The leading section
 /// carrying the menu's UNSECTIONED items has a null name.</summary>
 public sealed record CatalogPublicMenuSectionDto(string? Name, IReadOnlyList<CatalogPublicMenuItemDto> Items);
 
 /// <summary>
 /// The published menu a customer sees (CAT-09): the store's display name, the
 /// branch context the prices were resolved for (null = store-wide read), the
-/// publication time and version, and the sections with their orderable items.
+/// publication time and version, and the sections with their displayable items.
 /// Served ONLY from the immutable published snapshot — never from draft rows —
 /// and only while the store is publicly visible and entitled to the digital
-/// menu (store.digital_menu). Items not orderable in this context are absent;
+/// menu (store.digital_menu). Sold-out items appear flagged
+/// IsAvailable=false; channel-off, branch-off and no-price items are absent;
 /// unsectioned items appear in a leading section with a null name.
 /// </summary>
 public sealed record CatalogPublicMenuDto(string StoreName, string? BranchCode, string? BranchName,

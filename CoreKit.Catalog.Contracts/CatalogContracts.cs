@@ -1023,11 +1023,24 @@ public sealed record CatalogOrderLineRequest(Guid MenuItemId, Guid? VariantId,
 public sealed record CatalogOrderValidationRequest(Guid TenantId, Guid StoreId, Guid? BranchId,
     CatalogChannel Channel, IReadOnlyList<CatalogOrderLineRequest> Lines);
 
+/// <summary>One chosen modifier on a validated line, snapshotted from the
+/// SAME published content the validator priced (name + delta as sold).</summary>
+public sealed record CatalogValidatedModifier(Guid ModifierId, string ModifierName, decimal PriceDelta);
+
 /// <summary>One validated line: the server-computed unit price and line total.
 /// The server's price is the only price an order may carry — a client-supplied
-/// price is never an input to this contract.</summary>
+/// price is never an input to this contract. The snapshot payload (product /
+/// variant names, prep notes, modifier names+deltas) rides the SAME single
+/// published-snapshot read that priced the line (Phase 2 single-read rule):
+/// consumers snapshot names from here and must never re-read the published
+/// menu to name what was charged — a republish between two reads could name
+/// a different version than the one priced. The payload fields are appended
+/// optional so test fakes constructing bare lines keep compiling; the real
+/// validator always populates them.</summary>
 public sealed record CatalogValidatedLine(Guid MenuItemId, Guid? VariantId, decimal UnitPrice,
-    int Quantity, decimal LineTotal, string Currency);
+    int Quantity, decimal LineTotal, string Currency,
+    string? ProductName = null, string? VariantName = null, string? PrepNotes = null,
+    IReadOnlyList<CatalogValidatedModifier>? Modifiers = null);
 
 /// <summary>
 /// The outcome of order validation: either every line validated with
@@ -1039,10 +1052,14 @@ public sealed record CatalogValidatedLine(Guid MenuItemId, Guid? VariantId, deci
 /// PUBLISHED snapshot — the same content customers see — never the draft.
 /// </summary>
 public sealed record CatalogOrderValidationResult(bool IsValid, string? FailureCode,
-    IReadOnlyList<CatalogValidatedLine> Lines, decimal Total, string? Currency)
+    IReadOnlyList<CatalogValidatedLine> Lines, decimal Total, string? Currency,
+    // The published version the lines were priced from (provenance for the
+    // order snapshot); null on failure / from fakes that do not set it.
+    int? PublishedVersion = null)
 {
-    public static CatalogOrderValidationResult Valid(IReadOnlyList<CatalogValidatedLine> lines, string? currency)
-        => new(true, null, lines, lines.Sum(x => x.LineTotal), currency);
+    public static CatalogOrderValidationResult Valid(IReadOnlyList<CatalogValidatedLine> lines, string? currency,
+        int? publishedVersion = null)
+        => new(true, null, lines, lines.Sum(x => x.LineTotal), currency, publishedVersion);
 
     public static CatalogOrderValidationResult Invalid(string failureCode)
         => new(false, failureCode, Array.Empty<CatalogValidatedLine>(), 0m, null);

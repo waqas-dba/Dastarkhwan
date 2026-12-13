@@ -75,9 +75,13 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         // Audit A-04: password alone must not enroll an attacker-controlled
         // authenticator. Beginning enrollment requires EITHER an existing
         // authenticated platform session for the same user (this endpoint)
-        // OR an admin-issued enrollment token (setup-with-token). A sole
-        // administrator enrolls while MFA is still optional (session path)
-        // before RequireMfa is switched on — see D-149/deployment notes.
+        // OR a single-use enrollment token (setup-with-token). The FIRST
+        // administrator — who can have neither a session (RequireMfa
+        // refuses sign-in before enrollment) nor another admin to issue a
+        // token — receives that token from the seed ceremony instead: the
+        // operator supplies Identity__Seed__MfaEnrollmentToken for the
+        // one-time bootstrap and the seeder stores only its hash
+        // (IdentitySeeder). No RequireMfa-off window is needed or offered.
         if (!(await _authValidator.ValidateAsync(request, ct)).IsValid)
             return IdentityErrors.InvalidCredentials;
         var (user, authError) = await AuthenticateAndRevokeAsync(request, ct);

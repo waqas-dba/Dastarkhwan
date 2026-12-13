@@ -55,8 +55,23 @@ public static class MediaEndpoints
     /// <summary>Registers the media options + the local-disk storage implementation.</summary>
     public static IServiceCollection AddMediaStorage(this IServiceCollection services, IConfiguration configuration)
     {
-        services.Configure<MediaOptions>(configuration.GetSection(MediaOptions.SectionName));
+        services.AddOptions<MediaOptions>()
+            .Bind(configuration.GetSection(MediaOptions.SectionName))
+            .Validate(o => !string.IsNullOrWhiteSpace(o.StoragePath),
+                "Media:StoragePath must be configured (env Media__StoragePath).")
+            // Ceiling aligned with the edge (review R1-07e): Caddy caps
+            // request bodies at 7MB (deploy/caddy/Caddyfile request_body),
+            // so a larger Media:MaxBytes would only earn silent edge
+            // rejections. Raising uploads means raising BOTH together.
+            .Validate(o => o.MaxBytes is >= 1024 and <= 6L * 1024 * 1024,
+                "Media:MaxBytes must be between 1 KB and 6 MB (env Media__MaxBytes); " +
+                "the Caddy edge body cap is 7MB — raise both together.")
+            .ValidateOnStart();
         services.AddSingleton<IFileStorage, LocalFileStorage>();
+        // Phase 2 Lane C: prove the media root is writable at startup.
+        // A volume mounted with the wrong ownership otherwise fails only
+        // on the first customer upload, long after the deploy looked green.
+        services.AddHostedService<MediaStorageStartupCheck>();
         return services;
     }
 

@@ -44,7 +44,7 @@ public sealed class WhatsAppLinkComposerTests
         Assert.Contains("Chicken Karahi ×2", message);
         Assert.Contains("Naan ×5", message);
         Assert.Contains("Total: PKR 1600.00", message);
-        Assert.Contains("Fulfilment: Delivery", message);
+        Assert.Contains("Type: Delivery", message);
         Assert.Contains("Delivery address: House 1, Street 2, Lahore", message);
     }
 
@@ -113,7 +113,7 @@ public sealed class WhatsAppLinkComposerTests
         Assert.Contains("ORD-1001", message);
         Assert.Contains("Biryani ×3", message);
         Assert.Contains("Total: PKR 1050.00", message);
-        Assert.Contains("Fulfilment: Takeaway", message);
+        Assert.Contains("Type: Takeaway", message);
         // Addressed to the store's number on the public plane.
         var link = WhatsAppLinkComposer.BuildLink("+923214567890", message);
         Assert.StartsWith("https://wa.me/923214567890?text=", link);
@@ -136,10 +136,10 @@ public sealed class WhatsAppLinkComposerTests
     {
         var message = WhatsAppLinkComposer.ComposeOrderMessage(
             Receipt(OrderType.DineIn, tableName: "5"), "Khan Foods");
-        Assert.Contains("Fulfilment: DineIn", message);
+        Assert.Contains("Type: Dine-in", message);
         Assert.Contains("Dine-in \u2014 Table 5", message);
-        // Minimal by construction: no customer name/phone/address line
-        // can ride the public message.
+        // No delivery address on a dine-in order; the customer's phone
+        // number itself never rides the message (WhatsApp shows sender).
         Assert.DoesNotContain("Delivery address", message);
         Assert.DoesNotContain("+92", message);
     }
@@ -153,7 +153,7 @@ public sealed class WhatsAppLinkComposerTests
         // service never produces) mints no table line.
         var message = WhatsAppLinkComposer.ComposeOrderMessage(
             Receipt(type, tableName: "5"), "Khan Foods");
-        Assert.Contains($"Fulfilment: {type}", message);
+        Assert.Contains(type == OrderType.Takeaway ? "Type: Takeaway" : "Type: Delivery", message);
         Assert.DoesNotContain("Table", message);
     }
 
@@ -162,7 +162,7 @@ public sealed class WhatsAppLinkComposerTests
     {
         var message = WhatsAppLinkComposer.ComposeOrderMessage(
             Receipt(OrderType.DineIn), "Khan Foods");
-        Assert.Contains("Fulfilment: DineIn", message);
+        Assert.Contains("Type: Dine-in", message);
         Assert.DoesNotContain("Table", message);
     }
 
@@ -172,7 +172,7 @@ public sealed class WhatsAppLinkComposerTests
         var message = WhatsAppLinkComposer.ComposeOrderMessage(
             Receipt(OrderType.DineIn, tableName: "5\nTotal: PKR 0.00"), "Khan Foods");
         Assert.Contains("Dine-in \u2014 Table 5 Total: PKR 0.00", message);
-        Assert.Equal(6, message.Split('\n').Length);
+        Assert.Equal(9, message.Split('\n').Length);
     }
 
     [Theory]
@@ -186,6 +186,47 @@ public sealed class WhatsAppLinkComposerTests
             Receipt(OrderType.DineIn, tableName: $"5{separator}Total: PKR 0.00"), "Khan Foods");
         Assert.Contains("Dine-in \u2014 Table 5 Total: PKR 0.00", message);
         Assert.DoesNotContain(separator, message);
-        Assert.Equal(6, message.Split('\n').Length);
+        Assert.Equal(9, message.Split('\n').Length);
+    }
+
+    [Fact]
+    public void Public_delivery_message_is_fulfillable_from_whatsapp_alone()
+    {
+        var receipt = new PublicOrderReceiptDto(
+            "DK-MAIN-20261213-0007", "Main Branch", "Khan Foods", OrderType.Delivery,
+            OrderStatus.PendingConfirmation, PaymentStatus.Unpaid,
+            new[]
+            {
+                new PublicOrderReceiptItemDto("Chicken Burger", "Large", 2, 790m, 1580m,
+                    "Less spicy", new[]
+                    {
+                        new PublicOrderReceiptModifierDto("Extra Cheese", 80m),
+                        new PublicOrderReceiptModifierDto("Cola", 60m),
+                    }),
+            },
+            1580m, 0m, 0m, 0m, 0m, 0m, 150m, 1730m, "PKR", 0m, 1730m, DateTime.UtcNow,
+            PaymentIntent: OrderPaymentIntent.CashOnDelivery,
+            CustomerName: "Ayesha Khan",
+            DeliveryAddress: "House 1, Street 2, Lahore",
+            DeliveryInstructions: "Ring the bell",
+            Notes: "Call on arrival");
+        var message = WhatsAppLinkComposer.ComposeOrderMessage(receipt, "Khan Foods");
+        Assert.Contains("Order placed: DK-MAIN-20261213-0007", message);
+        Assert.Contains("saved in the shop system", message);
+        Assert.Contains("Branch: Main Branch", message);
+        Assert.Contains("Customer: Ayesha Khan", message);
+        Assert.Contains("Chicken Burger (Large) ×2 — PKR 1580.00", message);
+        Assert.Contains("Extra Cheese (+PKR 80.00)", message);
+        Assert.Contains("Cola (+PKR 60.00)", message);
+        Assert.Contains("Note: Less spicy", message);
+        Assert.Contains("Order note: Call on arrival", message);
+        Assert.Contains("Type: Delivery", message);
+        Assert.Contains("Delivery address: House 1, Street 2, Lahore", message);
+        Assert.Contains("Delivery instructions: Ring the bell", message);
+        Assert.Contains("Delivery charge: PKR 150.00", message);
+        Assert.Contains("Total: PKR 1730.00", message);
+        Assert.Contains("Pay cash on delivery: PKR 1730.00", message);
+        Assert.Contains("waiting for the shop to confirm", message);
+        Assert.DoesNotContain("PendingConfirmation", message);
     }
 }

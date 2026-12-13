@@ -1,17 +1,21 @@
-# Dastarkhwan — single-host deployment stack (see docs/deployment/DEPLOYMENT.md).
+# Dastarkhwan — single-host production stack (see docs/deployment/DEPLOYMENT.md
+# and deploy/README.md).
 #
-# Secrets are NEVER written in this file. Provide them through the shell environment
-# or an uncommitted .env file next to this file (docker compose reads .env automatically;
-# a ready-to-copy template ships as docker-compose.env.example beside this file):
+#   caddy  TLS termination (automatic HTTPS + on-demand certificates for
+#          tenant custom domains), SPA static hosting, reverse proxy.
+#          The ONLY service with published ports (80/443).
+#   web    Dastarkhwan.Web API. No published port: reachable only through
+#          Caddy on the compose network, so forwarded-header trust and
+#          the platform-host guard cannot be bypassed.
+#   db     PostgreSQL 18. No published port.
 #
-#   POSTGRES_PASSWORD       password for the PostgreSQL owner role (migrations)
-#   POSTGRES_APP_PASSWORD   password for the runtime role dastarkhwan_app (post-activation)
-#   JWT_SIGNING_KEY         Identity JWT signing key (32+ random bytes)
-#   TOTP_ENCRYPTION_KEY     dedicated base64 32-byte key for platform TOTP seed encryption
-#   PLATFORM_HOST           host name on which /platform/* answers (e.g. admin.example.com)
-#
-# The ${VAR:?…} syntax makes `docker compose up` fail fast with a clear message
-# when a required secret has not been supplied.
+# Secrets are NEVER written in this file. Provide them through an
+# uncommitted .env next to this file (chmod 600; template:
+# docker-compose.env.example). ${VAR:?…} fails fast when a required value
+# is missing. Every configuration value the application binds or
+# validates at startup is forwarded explicitly below — an unforwarded
+# variable is indistinguishable from an unset one inside the container
+# (the Phase 2 Lane C fix for the stack that could not start).
 
 services:
   db:
@@ -25,7 +29,7 @@ services:
     environment:
       POSTGRES_DB: dastarkhwan_db
       POSTGRES_USER: dastarkhwan
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/deployment/DEPLOYMENT.md}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docker-compose.env.example}
     volumes:
       - db-data:/var/lib/postgresql
     healthcheck:
@@ -33,6 +37,15 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
 
   web:
     build:
@@ -42,39 +55,183 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      # Host port is overridable (WEB_PORT) so the stack can sit behind a reverse proxy.
-      - "${WEB_PORT:-8080}:8080"
+    # No ports: — Caddy is the only ingress (see header). The healthcheck
+    # and Caddy reach the API on the compose network at web:8080.
+    expose:
+      - "8080"
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_HTTP_PORTS: "8080"
-      # One database, nine module schemas (identity, tenant, access, subscription,
-      # delivery, store, catalog, orders, payments).
-      # Pre-activation: connects as owner role 'dastarkhwan' (migrations).
-      # Post-activation (RLS gate D-033): connects as runtime role 'dastarkhwan_app'.
-      # The compose file uses POSTGRES_PASSWORD (owner) by default; at activation,
-      # the operator switches ConnectionStrings__Default to use POSTGRES_APP_PASSWORD.
-      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD - see docs/deployment/DEPLOYMENT.md}"
-      Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docs/deployment/DEPLOYMENT.md}
-      # Required outside Development (Program.cs refuses to start without it, IDN-01):
-      # platform MFA secrets must not fall back to a key derived from the JWT key.
-      Identity__PlatformTotp__EncryptionKey: ${TOTP_ENCRYPTION_KEY:?Set TOTP_ENCRYPTION_KEY - see docs/deployment/DEPLOYMENT.md}
-      # Platform administration answers only on this host; empty means disabled (fail-closed, D-024).
-      Platform__Host: ${PLATFORM_HOST:?Set PLATFORM_HOST - see docs/deployment/DEPLOYMENT.md}
-      # First browser origin allowed by CORS; add more as Cors__AllowedOrigins__1, __2, …
-      Cors__AllowedOrigins__0: ${CORS_ORIGIN:-https://app.example.com}
+      # --- Database (one database, nine module schemas) ---
+      # Pre-activation (RLS gate D-033 not yet executed): DB_RUNTIME_USER
+      # stays "dastarkhwan" and DB_RUNTIME_PASSWORD is the owner password
+      # (same value as POSTGRES_PASSWORD). At activation both switch
+      # together to dastarkhwan_app / POSTGRES_APP_PASSWORD and
+      # RLS_ENABLED=true — the owner's §9 act, never a flag flip alone.
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=${DB_RUNTIME_USER:-dastarkhwan};Password=${DB_RUNTIME_PASSWORD:?Set DB_RUNTIME_PASSWORD - see docker-compose.env.example}"
+      # --- Identity: JWT + cookies + platform MFA ---
+      Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docker-compose.env.example}
+      # Required outside Development (startup refuses without it, IDN-01):
+      # platform MFA secrets must not fall back to a JWT-derived key.
+      Identity__PlatformTotp__EncryptionKey: ${TOTP_ENCRYPTION_KEY:?Set TOTP_ENCRYPTION_KEY - see docker-compose.env.example}
+      # D-145 production posture. Leave true; the first admin enrolls via
+      # the one-time seed token below — no MFA-off window is needed.
+      Identity__PlatformTotp__RequireMfa: ${PLATFORM_REQUIRE_MFA:-true}
+      # Refresh cookie must stay Secure behind the TLS proxy.
+      Identity__CookieSession__RequireSecure: "true"
+      # --- First-admin seed ceremony (one-time; remove after) ---
+      # All five stay empty/false in steady state. For the ceremony set
+      # SEED_ENABLED=true plus email/mobile/password and a generated
+      # SEED_MFA_ENROLLMENT_TOKEN (openssl rand -base64 32), start once,
+      # complete MFA enrollment, then blank them and restart.
+      Identity__Seed__Enabled: ${SEED_ENABLED:-false}
+      Identity__Seed__AdminEmail: ${SEED_ADMIN_EMAIL:-}
+      Identity__Seed__AdminMobile: ${SEED_ADMIN_MOBILE:-}
+      Identity__Seed__AdminPassword: ${SEED_ADMIN_PASSWORD:-}
+      Identity__Seed__MfaEnrollmentToken: ${SEED_MFA_ENROLLMENT_TOKEN:-}
+      # --- Platform host + trusted proxy ---
+      # Platform administration answers only on this host (fail-closed, D-024).
+      Platform__Host: ${PLATFORM_HOST:?Set PLATFORM_HOST - see docker-compose.env.example}
+      # Caddy's fixed address on the compose network (see networks below).
+      # Startup outside Development refuses to run without a trusted
+      # proxy; only this peer may supply X-Forwarded-*.
+      ForwardedHeaders__KnownProxies__0: "172.28.0.10"
+      # --- CORS (same-origin SPA; origins listed for completeness) ---
+      Cors__AllowedOrigins__0: "https://${APP_HOST:?Set APP_HOST - see docker-compose.env.example}"
+      Cors__AllowedOrigins__1: "https://${PLATFORM_HOST:?Set PLATFORM_HOST - see docker-compose.env.example}"
+      # --- Public URLs ---
+      # Canonical base minted into printed QR payloads; never derived
+      # from the request Host. Typically https://<APP_HOST>.
+      PublicStorefront__BaseUrl: ${PUBLIC_STOREFRONT_BASE_URL:?Set PUBLIC_STOREFRONT_BASE_URL - see docker-compose.env.example}
+      # --- Email (verification / password-reset links) ---
+      # Production provider is Smtp unless EMAIL_PROVIDER says otherwise.
+      # Placeholder values are rejected at startup, so every value here
+      # must be real. For SendGrid/Mailgun set EMAIL_PROVIDER and the
+      # matching key/from/domain; the SMTP values may then be left as
+      # the provider's unused placeholders ONLY if EMAIL_PROVIDER is not
+      # Smtp — the compose guards below still require them, so prefer
+      # SMTP unless there is a reason not to.
+      Email__Provider: ${EMAIL_PROVIDER:-Smtp}
+      Email__BaseUrl: ${EMAIL_BASE_URL:?Set EMAIL_BASE_URL - see docker-compose.env.example}
+      Email__Smtp__Host: ${SMTP_HOST:?Set SMTP_HOST - see docker-compose.env.example}
+      Email__Smtp__Port: ${SMTP_PORT:-587}
+      Email__Smtp__Username: ${SMTP_USERNAME:?Set SMTP_USERNAME - see docker-compose.env.example}
+      Email__Smtp__Password: ${SMTP_PASSWORD:?Set SMTP_PASSWORD - see docker-compose.env.example}
+      Email__Smtp__EnableSsl: ${SMTP_ENABLE_SSL:-true}
+      Email__Smtp__FromEmail: ${SMTP_FROM_EMAIL:?Set SMTP_FROM_EMAIL - see docker-compose.env.example}
+      Email__Smtp__FromName: ${SMTP_FROM_NAME:-Dastarkhwan}
+      Email__SendGrid__ApiKey: ${SENDGRID_API_KEY:-}
+      Email__SendGrid__FromEmail: ${SENDGRID_FROM_EMAIL:-}
+      Email__Mailgun__Domain: ${MAILGUN_DOMAIN:-}
+      Email__Mailgun__ApiKey: ${MAILGUN_API_KEY:-}
+      Email__Mailgun__FromEmail: ${MAILGUN_FROM_EMAIL:-}
+      # --- Media (persistent volume; URLs unchanged) ---
+      Media__StoragePath: /app/media
+      # Max 6 MiB: Caddy caps bodies at 7MB — raise both together or
+      # uploads fail silently at the edge (startup validation enforces).
+      Media__MaxBytes: ${MEDIA_MAX_BYTES:-5242880}
+      # --- Captcha (optional anti-spam; off unless fully configured) ---
+      Identity__Captcha__Mode: ${CAPTCHA_MODE:-Off}
+      Identity__Captcha__Provider: ${CAPTCHA_PROVIDER:-turnstile}
+      Identity__Captcha__SiteKey: ${CAPTCHA_SITE_KEY:-}
+      Identity__Captcha__SecretKey: ${CAPTCHA_SECRET_KEY:-}
+      Identity__Captcha__ClientWidgetConfigured: ${CAPTCHA_CLIENT_WIDGET_CONFIGURED:-false}
+      # --- RLS gate (owner activation act; see DEPLOYMENT.md) ---
+      # RequireInProduction defaults TRUE in code: with RLS_ENABLED=false
+      # the app refuses to start outside Development. A pre-activation
+      # staging deployment must say so explicitly
+      # (RLS_REQUIRE_IN_PRODUCTION=false); production go-live executes
+      # the activation checklist and sets RLS_ENABLED=true instead.
+      Access__Rls__Enabled: ${RLS_ENABLED:-false}
+      Access__Rls__RequireInProduction: ${RLS_REQUIRE_IN_PRODUCTION:-true}
+      # --- Logging: keep security/audit Information in Production ---
+      Logging__LogLevel__Default: ${LOG_LEVEL:-Information}
+      Logging__LogLevel__Microsoft.AspNetCore: Warning
+      Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command: Warning
+    volumes:
+      # Uploaded media (logos, menu photos, payment proofs) must survive
+      # container recreation — a named volume, included in backups.
+      - web-media:/app/media
+      # The built SPA, read-only, beside the API: Caddy serves it as
+      # static files and the API reads wwwroot/index.html as the
+      # share-preview shell (D-144). Point FE_DIST_PATH at the frontend
+      # repo's dist/ output; the placeholder keeps the stack bootable
+      # (with an honest "not deployed yet" page) before the first build.
+      - ${FE_DIST_PATH:-./deploy/spa-placeholder}:/app/wwwroot:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/health/live || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  caddy:
+    # Caddy: single static binary, automatic HTTPS (Let's Encrypt),
+    # on-demand certificates for tenant custom domains gated by the
+    # API's /internal/tls-ask, HTTP/2+3, tiny footprint — the
+    # open-source, low-resource fit for a single small host. See
+    # deploy/README.md for the nginx comparison.
+    # Pinned minor like postgres:18.1 (review R1-09); bump deliberately.
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    depends_on:
+      - web
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_HOST: ${APP_HOST:?Set APP_HOST - see docker-compose.env.example}
+      PLATFORM_HOST: ${PLATFORM_HOST:?Set PLATFORM_HOST - see docker-compose.env.example}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL - see docker-compose.env.example}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${FE_DIST_PATH:-./deploy/spa-placeholder}:/srv/spa:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      default:
+        # Fixed address: the API trusts X-Forwarded-* from exactly this
+        # peer (ForwardedHeaders__KnownProxies__0 above).
+        ipv4_address: 172.28.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
 
 volumes:
   db-data:
+  web-media:
+  caddy-data:
+  caddy-config:
 
 networks:
-  # A fixed network name lets the one-off migration container in docs/deployment/DEPLOYMENT.md
-  # join the stack deterministically (docker run --network dastarkhwan-net …).
+  # A fixed network name lets the one-off migration container in
+  # docs/deployment/DEPLOYMENT.md join the stack deterministically
+  # (docker run --network dastarkhwan-net …). The fixed subnet makes
+  # Caddy's trusted-proxy address stable across recreations.
   default:
     name: dastarkhwan-net
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

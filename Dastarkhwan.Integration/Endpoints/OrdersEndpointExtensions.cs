@@ -85,6 +85,10 @@ public static class OrdersEndpointExtensions
         // POST /subscription/alerts/{id}/read. The literal /notifications
         // routes are mapped before /{orderId:guid} for readability (the
         // :guid constraint already prevents any collision).
+        // PERF-04: one grouped counts query for dashboard badges.
+        group.MapGet("/counts", async (Guid? branchId, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetOrderCountsAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
         group.MapGet("/notifications", async (int? page, int? pageSize, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             Results.Ok(await service.ListOrderNotificationsAsync(page ?? 1, pageSize ?? 20, branchId, ct)))

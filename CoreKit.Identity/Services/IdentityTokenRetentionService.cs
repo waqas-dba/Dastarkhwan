@@ -72,11 +72,20 @@ public sealed class IdentityTokenRetentionService : BackgroundService
 
         // Audit A-07: expired platform revocations. H-2: system scope —
         // the table's FORCE RLS hides rows from a context-less worker.
+        // Phase 2 Lane B: activation tokens are tenant-policied too.
+        // Used/revoked rows past the grace are purged here; OPEN rows
+        // (even expired) are kept, because the stale-account sweep
+        // below treats an open token as the pending-employee exemption
+        // and a manager can still reissue the link.
         using (scope.ServiceProvider
                    .GetService<CoreKit.Identity.Contracts.IIdentitySystemScope>()?.EnterSystem())
         {
             await db.PlatformRevokedTokens
                 .Where(t => t.ExpiresAtUtc < cutoff).ExecuteDeleteAsync(ct);
+            await db.AccountActivationTokens
+                .Where(t => (t.UsedAt != null || t.RevokedAt != null)
+                    && t.ExpiresAt < cutoff)
+                .ExecuteDeleteAsync(ct);
         }
 
         // Audit A-13: unconfirmed registrations expire after 30 days,
@@ -118,12 +127,23 @@ public sealed class IdentityTokenRetentionService : BackgroundService
         var membershipUnknown = false;
         for (var page = 0; stale.Count < batchSize; page++)
         {
-            var candidates = await db.Users
-                .Where(u => !u.EmailConfirmed && u.CreatedAt < staleCutoff
-                    && !db.AccountActivationTokens.Any(t => t.UserId == u.Id
-                        && t.UsedAt == null && t.RevokedAt == null))
-                .OrderBy(u => u.CreatedAt).ThenBy(u => u.Id)
-                .Skip(page * batchSize).Take(batchSize).ToListAsync(ct);
+            // Phase 2 Lane B: the pending-employee exemption subquery
+            // reads tenant-policied activation tokens from a
+            // context-less worker; without system scope RLS hides every
+            // token, the exemption silently vanishes, and pending
+            // employees become deletable stale registrations
+            // post-activation.
+            List<CoreKit.Identity.Entities.User> candidates;
+            using (scope.ServiceProvider
+                       .GetService<CoreKit.Identity.Contracts.IIdentitySystemScope>()?.EnterSystem())
+            {
+                candidates = await db.Users
+                    .Where(u => !u.EmailConfirmed && u.CreatedAt < staleCutoff
+                        && !db.AccountActivationTokens.Any(t => t.UserId == u.Id
+                            && t.UsedAt == null && t.RevokedAt == null))
+                    .OrderBy(u => u.CreatedAt).ThenBy(u => u.Id)
+                    .Skip(page * batchSize).Take(batchSize).ToListAsync(ct);
+            }
             if (candidates.Count == 0)
                 break;
             IReadOnlySet<Guid> platformMemberIds = new HashSet<Guid>();

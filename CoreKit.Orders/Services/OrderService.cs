@@ -821,57 +821,36 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         }
 
         // -- Pricing: the validator is the ONLY price source --------------------
-        // L3 F-1 / L4 F-5 (snapshot consistency): the validator prices from
-        // the published snapshot but returns no names/deltas, so the
-        // snapshot payload comes from the Guid-bearing published-menu read
-        // (§11 (a)). Two independent reads let a republish between them
-        // snapshot names/deltas from a different menu version than the one
-        // charged (deltas not summing to the unit price, a charged modifier
-        // silently dropped). Until Catalog's validator returns the snapshot
-        // payload from its own single read, placement BRACKETS validation
-        // with menu reads: the ordered items' payload (names, prep notes,
-        // variants, modifier names/deltas) must be identical before and
-        // after validation, proving the snapshot and the charged prices
-        // describe the same menu version. A change mid-placement retries
-        // the bracket ONCE against the new menu (the ExpectedTotal guard
-        // below still refuses a public order whose price moved); a menu
-        // still changing, or absent on both reads, fails placement —
-        // never a mixed snapshot.
-        CatalogOrderValidationResult validation;
-        CatalogPublishedMenuReadDto menu;
-        for (var bracketAttempt = 0; ; bracketAttempt++)
+        // Phase 2 single-read rule (L3 F-1 / L4 F-5 root fix): the validator
+        // returns the snapshot payload (names, variant, prep notes, modifier
+        // names/deltas) from the SAME published-snapshot read that priced
+        // each line, so placement never re-reads the published menu to name
+        // what was charged. The Phase 1 bracket (menu read → validate →
+        // menu read, retry on change) is gone: a republish mid-placement
+        // now either prices+names wholly from the old version or wholly
+        // from the new one (the ExpectedTotal guard below still refuses a
+        // public order whose price moved) — never a mixed snapshot, and a
+        // charged modifier can no longer be silently dropped.
+        var validation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
+            input.TenantId, input.StoreId, input.BranchId, CatalogChannelFor(branchChannel),
+            input.Lines.Select(l => new CatalogOrderLineRequest(
+                l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
+        if (!validation.IsValid)
+            return Fail<Guid?>(validation.FailureCode ?? "catalog.not_found",
+                "The order could not be validated against the published menu.", 400);
+        // D-115 (N-03, Catalog leg): every item must ALSO be offered for
+        // Delivery when the order type is Delivery and the source channel
+        // was not already validated as Delivery. (Second validation reads
+        // the same cached snapshot content in Catalog; it prices nothing
+        // new — only the channel leg differs.)
+        if (input.OrderType == OrderType.Delivery && branchChannel != BranchChannel.Delivery)
         {
-            var menuBefore = await _menuReader.GetPublishedMenuAsync(
-                input.TenantId, input.StoreId, input.BranchId, ct);
-            validation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
-                input.TenantId, input.StoreId, input.BranchId, CatalogChannelFor(branchChannel),
+            var deliveryValidation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
+                input.TenantId, input.StoreId, input.BranchId, CatalogChannel.Delivery,
                 input.Lines.Select(l => new CatalogOrderLineRequest(
                     l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
-            if (!validation.IsValid)
-                return Fail<Guid?>(validation.FailureCode ?? "catalog.not_found",
-                    "The order could not be validated against the published menu.", 400);
-            // D-115 (N-03, Catalog leg): every item must ALSO be offered for
-            // Delivery when the order type is Delivery and the source channel
-            // was not already validated as Delivery.
-            if (input.OrderType == OrderType.Delivery && branchChannel != BranchChannel.Delivery)
-            {
-                var deliveryValidation = await _validator.ValidateAsync(new CatalogOrderValidationRequest(
-                    input.TenantId, input.StoreId, input.BranchId, CatalogChannel.Delivery,
-                    input.Lines.Select(l => new CatalogOrderLineRequest(
-                        l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
-                if (!deliveryValidation.IsValid)
-                    return Fail<Guid?>(deliveryValidation.FailureCode ?? "catalog.not_found",
-                        "The order could not be validated against the published menu.", 400);
-            }
-            var menuAfter = await _menuReader.GetPublishedMenuAsync(
-                input.TenantId, input.StoreId, input.BranchId, ct);
-            if (menuAfter is not null && SnapshotPayloadUnchanged(menuBefore, menuAfter, input.Lines))
-            {
-                menu = menuAfter;
-                break;
-            }
-            if (bracketAttempt == 1)
-                return Fail<Guid?>("catalog.menu_not_published",
+            if (!deliveryValidation.IsValid)
+                return Fail<Guid?>(deliveryValidation.FailureCode ?? "catalog.not_found",
                     "The order could not be validated against the published menu.", 400);
         }
 
@@ -951,8 +930,21 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<Guid?>("orders.price_changed",
                 $"The menu prices have changed; the current total is {total:0.00}.", 409);
 
-        // -- Name snapshots from the bracket-proven published read (§11 (a)) --
-        var menuById = menu.Items.ToDictionary(i => i.MenuItemId);
+        // -- Name snapshots from the validator's own read (single-read rule).
+        // The published-menu reader is consulted ONLY if a validator failed
+        // to carry the payload (test fakes); the real Catalog validator
+        // always populates it, so production placement makes no second
+        // catalog read here.
+        Dictionary<Guid, CatalogPublishedMenuItemReadDto>? menuById = null;
+        if (validation.Lines.Any(l => l.ProductName is null))
+        {
+            var menu = await _menuReader.GetPublishedMenuAsync(
+                input.TenantId, input.StoreId, input.BranchId, ct);
+            if (menu is null)
+                return Fail<Guid?>("catalog.menu_not_published",
+                    "The order could not be validated against the published menu.", 400);
+            menuById = menu.Items.ToDictionary(i => i.MenuItemId);
+        }
 
         // -- Duplicate detection (D-126, B-15, detection-lite) ----------------
         // Soft flag only, NEVER a refusal (PRD §6: "flag for review, not
@@ -1040,16 +1032,18 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // matching request line's modifiers/notes onto every duplicate line.
         foreach (var (line, requestLine) in validation.Lines.Zip(input.Lines))
         {
-            if (!menuById.TryGetValue(line.MenuItemId, out var menuItem))
+            // Payload-first: names/deltas as priced. The menuById fallback
+            // (payload-less validator) hard-fails a missing charged
+            // item/variant/modifier exactly as before — never a silent drop.
+            CatalogPublishedMenuItemReadDto? menuItem = null;
+            if (line.ProductName is null
+                && (menuById is null || !menuById.TryGetValue(line.MenuItemId, out menuItem)))
                 return Fail<Guid?>("catalog.item_not_found",
                     "The order could not be validated against the published menu.", 400);
-            // L4 F-5: a charged variant/modifier missing from the snapshot
-            // payload is a HARD failure, never a silent drop — the kitchen
-            // and receipt must show everything the customer was charged for.
-            string? variantName = null;
-            if (line.VariantId is { } vid)
+            string? variantName = line.VariantName;
+            if (line.VariantId is { } vid && variantName is null)
             {
-                variantName = menuItem.Variants.FirstOrDefault(v => v.VariantId == vid)?.Name;
+                variantName = menuItem?.Variants.FirstOrDefault(v => v.VariantId == vid)?.Name;
                 if (variantName is null)
                     return Fail<Guid?>("catalog.variant_invalid",
                         "The order could not be validated against the published menu.", 400);
@@ -1060,31 +1054,46 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 OrderId = order.Id,
                 MenuItemId = line.MenuItemId,
                 VariantId = line.VariantId,
-                ProductName = menuItem.Name,
+                ProductName = line.ProductName ?? menuItem!.Name,
                 VariantName = variantName,
                 Quantity = line.Quantity,
                 UnitPrice = line.UnitPrice,
                 LineTotal = line.LineTotal,
                 Notes = string.IsNullOrWhiteSpace(requestLine.Notes) ? null : requestLine.Notes.Trim(),
-                // B-24: the product-level prep-notes default, merged onto the
-                // line at snapshot time from the same frozen published read
-                // the names came from — later product edits never rewrite it.
-                PrepNotes = menuItem.PrepNotes,
+                // B-24: prep notes frozen in the same snapshot read.
+                PrepNotes = line.PrepNotes ?? menuItem?.PrepNotes,
             };
-            foreach (var modifierId in (requestLine.ModifierIds ?? Array.Empty<Guid>()).Distinct())
+            if (line.Modifiers is not null)
             {
-                var modifier = menuItem.Modifiers.FirstOrDefault(m => m.ModifierId == modifierId);
-                if (modifier is null)
-                    return Fail<Guid?>("catalog.modifier_invalid",
-                        "The order could not be validated against the published menu.", 400);
-                item.Modifiers.Add(new OrderItemModifier
+                foreach (var modifier in line.Modifiers)
                 {
-                    Id = Guid.NewGuid(),
-                    OrderItemId = item.Id,
-                    ModifierId = modifier.ModifierId,
-                    ModifierName = modifier.Name,
-                    PriceDelta = modifier.PriceDelta,
-                });
+                    item.Modifiers.Add(new OrderItemModifier
+                    {
+                        Id = Guid.NewGuid(),
+                        OrderItemId = item.Id,
+                        ModifierId = modifier.ModifierId,
+                        ModifierName = modifier.ModifierName,
+                        PriceDelta = modifier.PriceDelta,
+                    });
+                }
+            }
+            else
+            {
+                foreach (var modifierId in (requestLine.ModifierIds ?? Array.Empty<Guid>()).Distinct())
+                {
+                    var modifier = menuItem?.Modifiers.FirstOrDefault(m => m.ModifierId == modifierId);
+                    if (modifier is null)
+                        return Fail<Guid?>("catalog.modifier_invalid",
+                            "The order could not be validated against the published menu.", 400);
+                    item.Modifiers.Add(new OrderItemModifier
+                    {
+                        Id = Guid.NewGuid(),
+                        OrderItemId = item.Id,
+                        ModifierId = modifier.ModifierId,
+                        ModifierName = modifier.Name,
+                        PriceDelta = modifier.PriceDelta,
+                    });
+                }
             }
             order.Items.Add(item);
         }
@@ -1251,40 +1260,6 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         => await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
 
-    /// <summary>L3 F-1 bracket check: the ordered items' snapshot payload
-    /// (product name, prep notes, variant names, modifier names/deltas)
-    /// and the menu currency are identical on both menu reads bracketing
-    /// validation. Unrelated items may change freely — only what this
-    /// order snapshots must prove it came from the version that was
-    /// priced. A missing item on either read is a change (the retry
-    /// re-validates, and the snapshot loop hard-fails a still-missing
-    /// charged item/variant/modifier).</summary>
-    private static bool SnapshotPayloadUnchanged(
-        CatalogPublishedMenuReadDto? before, CatalogPublishedMenuReadDto after,
-        IReadOnlyList<OrderLineRequest> lines)
-    {
-        if (before is null) return false;
-        if (!string.Equals(before.Currency, after.Currency, StringComparison.Ordinal))
-            return false;
-        var beforeById = before.Items.ToDictionary(i => i.MenuItemId);
-        var afterById = after.Items.ToDictionary(i => i.MenuItemId);
-        foreach (var itemId in lines.Select(l => l.MenuItemId).Distinct())
-        {
-            var inBefore = beforeById.TryGetValue(itemId, out var a);
-            var inAfter = afterById.TryGetValue(itemId, out var b);
-            // Absent on BOTH reads is unchanged — the snapshot loop then
-            // hard-fails the charged item as catalog.item_not_found.
-            if (!inBefore && !inAfter) continue;
-            if (!inBefore || !inAfter) return false;
-            if (!string.Equals(a!.Name, b!.Name, StringComparison.Ordinal)
-                || !string.Equals(a.PrepNotes, b.PrepNotes, StringComparison.Ordinal)
-                || !a.Variants.SequenceEqual(b.Variants)
-                || !a.Modifiers.SequenceEqual(b.Modifiers))
-                return false;
-        }
-        return true;
-    }
-
     /// <summary>The detail fingerprint an idempotent replay must match (§14
     /// "same details"): a SHA-256 hex digest (64 lowercase chars) of the
     /// canonical detail string — branch, channel, type, customer, delivery
@@ -1410,6 +1385,26 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return new OrdersPage<OrderSummaryDto>(await EnrichSummariesAsync(CurrentTenantId.Value, rows, ct), page, pageSize, totalCount);
     }
 
+    public async Task<OrdersResult<OrderStatusCountsDto>> GetOrderCountsAsync(
+        Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<OrderStatusCountsDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        var q = _db.Orders.AsNoTracking().AsQueryable();
+        if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            q = q.Where(x => authorized.Contains(x.BranchId));
+        var grouped = await q.GroupBy(x => x.OrderStatus)
+            .Select(g => new { Status = g.Key, Count = g.Count() })
+            .ToListAsync(ct);
+        int Of(OrderStatus status) => grouped.FirstOrDefault(g => g.Status == status)?.Count ?? 0;
+        return OrdersResult<OrderStatusCountsDto>.Success(new OrderStatusCountsDto(
+            Of(OrderStatus.PendingConfirmation), Of(OrderStatus.Confirmed),
+            Of(OrderStatus.Preparing), Of(OrderStatus.Ready),
+            Of(OrderStatus.Completed), Of(OrderStatus.Rejected),
+            Of(OrderStatus.Cancelled)));
+    }
+
     public async Task<OrdersResult<OrderDetailDto>> GetOrderAsync(Guid orderId, CancellationToken ct = default)
     {
         if (await GuardAsync<OrderDetailDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
@@ -1504,6 +1499,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Take(KitchenQueueCap)
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            // PERF-14: split query — one join would multiply order columns
+            // by items x modifiers on this 30s-polled queue (cap 100).
+            .AsSplitQuery()
             .ToListAsync(ct);
         // The kitchen projection is need-to-know: item snapshots and the
         // customer name only — no payment data, no phone, no address.
@@ -2055,7 +2053,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.AmountRefunded,
             // B9: stable public branch identity for code matching.
             BranchCode: branch?.Code,
-            TableName: tableName));
+            TableName: tableName,
+            CustomerName: order.CustomerName,
+            DeliveryAddress: order.DeliveryAddress,
+            DeliveryInstructions: order.DeliveryInstructions,
+            Notes: order.Notes));
     }
 
     /// <summary>

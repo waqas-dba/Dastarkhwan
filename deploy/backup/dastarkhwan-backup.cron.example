@@ -1,0 +1,6 @@
+# Dastarkhwan nightly backup — install ONE scheduler (cron OR systemd).
+# Cron: adjust paths/user, then:  sudo cp this file /etc/cron.d/dastarkhwan-backup
+# The user must be able to run docker compose against the stack.
+# 02:30 host time nightly; output appends to the backup log as well as
+# the script's own BACKUP_DIR/backup.log.
+30 2 * * * dastarkhwan . /etc/dastarkhwan/backup.env && /srv/dastarkhwan/deploy/backup/backup.sh >> /var/log/dastarkhwan-backup.log 2>&1

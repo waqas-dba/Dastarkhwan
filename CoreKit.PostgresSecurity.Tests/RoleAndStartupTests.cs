@@ -60,7 +60,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // R2 Payments: COD 1 + history split 4 + audit split 3 = 8.
             // Identity: revoked-token system-only policy (R2/R3 H-2).
             Assert.Equal(8, bySchema["payments"]);
-            Assert.Equal(1, bySchema["identity"]);
+            // Phase 2 Lane B: + activation-token tenant_isolation = 2.
+            Assert.Equal(2, bySchema["identity"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -71,8 +72,10 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
               AND n.nspname IN ('identity','tenant','access','subscription','delivery','store','catalog','orders','payments')
             """, owner);
         // 58 + R2 assignment history + R2 Payments three tables +
-        // identity revoked tokens = 63 (all nine schemas).
-        Assert.Equal(63L, (long)(await forced.ExecuteScalarAsync())!);
+        // identity revoked tokens = 63, + Phase 2 Lane B activation
+        // tokens = 64 (all nine schemas; 76 tables, 12 unpolicied by
+        // design — see StartupComposition probe inventory).
+        Assert.Equal(64L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

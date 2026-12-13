@@ -115,6 +115,10 @@ public static class PipelineComposition
         // from authentication, rate limiting, tenant resolution or the RLS interceptors escape
         // the canonical Problem Details envelope (verified defect: it sat after HttpsRedirection).
         app.UsePlatformExceptionHandler();
+        // PERF-01: compress as early as possible so every downstream
+        // response (public menu, staff lists) benefits; registration in
+        // ServiceComposition.AddWebPlatformServices.
+        app.UseResponseCompression();
         // Audit E-05: bare framework errors (401/403/404/405/429 with no
         // body) get the canonical envelope; bodied responses pass through.
         app.UseFrameworkErrorEnvelope();

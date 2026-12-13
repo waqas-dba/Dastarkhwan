@@ -1,0 +1,155 @@
+# Dastarkhwan reverse proxy + TLS + SPA hosting (Phase 2 Lane C).
+# Full rationale: deploy/README.md. Operator values arrive as environment
+# variables from docker-compose.yml (APP_HOST, PLATFORM_HOST, ACME_EMAIL).
+#
+# Topology: Caddy is the only public ingress (80/443). The API container
+# publishes no port and trusts X-Forwarded-* only from Caddy's fixed
+# compose-network address, so this file IS the forwarded-header contract:
+# client-supplied X-Forwarded-* / X-Tenant-Id are replaced or stripped
+# below, never passed through.
+
+{
+	# Let's Encrypt account contact (expiry/problem notices).
+	email {$ACME_EMAIL}
+
+	# Tenant custom domains (D-150): certificates are issued on demand
+	# ONLY for hosts the API approves — an Active, primary, entitled
+	# custom domain. Anyone else pointing DNS at this server gets a
+	# TLS failure, not a certificate. The ask call stays on the compose
+	# network; /internal/* is never proxied from the internet (see the
+	# API matcher below — it is deliberately absent there).
+	on_demand_tls {
+		ask http://web:8080/internal/tls-ask
+	}
+
+	servers {
+		timeouts {
+			read_body 30s
+			idle 2m
+		}
+	}
+}
+
+# Shared site body: API prefixes proxied same-origin, everything else is
+# the SPA. The API has no /api prefix (root-level routes), so the matcher
+# lists every API root the host maps (PipelineComposition +
+# MapApplicationEndpoints). /s/* and /t/* are proxied on purpose: the
+# API's share-preview middleware answers browser/crawler navigations
+# with the SPA shell (wwwroot/index.html, mounted beside the API) plus
+# per-store preview tags, while the SPA's own JSON fetches pass through
+# to the storefront endpoints (D-144). Two SPA page roots DO reuse an API
+# root segment — /platform/* (portal pages vs platform API) and
+# /onboarding (wizard page vs onboarding API) — so @spaPage below mirrors
+# the Vite dev-proxy bypass: a browser navigation (GET + Accept:
+# text/html) gets the SPA shell, while API calls (JSON / */* Accept)
+# still proxy. Without it, refresh/bookmark/direct navigation to
+# /platform/login or /onboarding hit the API and never load the portal
+# (review R3-01). /s/* + /t/* need no such leg: the share-preview
+# middleware already answers navigations with the shell.
+(dastarkhwan) {
+	encode zstd gzip
+
+	# Largest legitimate body: media upload (5 MB file + multipart
+	# framing; the API raises its own per-route ceiling to match).
+	# JSON endpoints keep the API's 1 MB Kestrel ceiling.
+	request_body {
+		max_size 7MB
+	}
+
+	header {
+		# HSTS also on static responses; the API sends the same policy
+		# on proxied responses (90 days, includeSubDomains, no preload —
+		# preload would be wrong while tenant domains come and go).
+		Strict-Transport-Security "max-age=7776000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Platform administration answers only on the platform host; refuse
+	# it at the edge on the app host and custom domains as well as in
+	# the API (defense in depth).
+	@platformWrongHost {
+		path /platform/*
+		not host {$PLATFORM_HOST}
+	}
+	handle @platformWrongHost {
+		respond 404
+	}
+
+	# SPA page navigations on the two colliding roots (see header).
+	# Ordered after @platformWrongHost, so /platform pages still 404 on
+	# non-platform hosts; on the platform host they serve the shell.
+	@spaPage {
+		method GET
+		path /platform /platform/* /onboarding /onboarding/*
+		header Accept *text/html*
+	}
+	handle @spaPage {
+		root * /srv/spa
+		header Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+
+	@api path /identity/* /tenants/* /subscription/* /store/* /catalog/* /delivery/* /payments/* /orders/* /onboarding/* /access/* /media/* /platform/* /health/* /domains/* /qr/* /s/* /t/* /og-default.png
+	handle @api {
+		reverse_proxy web:8080 {
+			# Replace, never append: the API's rate-limit partitions,
+			# platform-host guard and custom-domain resolution all read
+			# these values, so a client-supplied chain must not survive.
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Host {host}
+			header_up X-Forwarded-Proto https
+			# Tenant resolution is claim-based; a client header must
+			# never reach the API (Tenant:Resolution:TrustHeader=false).
+			header_up -X-Tenant-Id
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 60s
+			}
+		}
+	}
+
+	# SPA static hosting with history fallback. Hashed build assets are
+	# immutable; index.html must revalidate so deploys take effect.
+	handle {
+		root * /srv/spa
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		@shell path /index.html /
+		header @shell Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+# Application host (tenant admin + public storefront).
+{$APP_HOST} {
+	import dastarkhwan
+}
+
+# Platform host (platform portal + /platform/* API). The API additionally
+# requires the trusted-proxy peer + forwarded host and a platform token.
+{$PLATFORM_HOST} {
+	import dastarkhwan
+}
+
+# Tenant custom domains: any other host, certificate on demand (gated by
+# the ask endpoint above). Same body as the app host, platform refused.
+# DNS for a custom domain points here (A/AAAA to this server, or CNAME
+# to the app host); verification/activation happens in the platform
+# portal before the domain can resolve or obtain a certificate.
+https:// {
+	tls {
+		on_demand
+	}
+	import dastarkhwan
+}
+
+# Plain HTTP: redirect everything to HTTPS. (Caddy also does this
+# automatically for the named hosts; the catch-all covers custom
+# domains. ACME HTTP challenges are handled by Caddy before routing.)
+http:// {
+	redir https://{host}{uri} permanent
+}

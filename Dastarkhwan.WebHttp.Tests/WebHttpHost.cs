@@ -10,6 +10,7 @@ using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration;
 using Dastarkhwan.Web.Composition;
 using Dastarkhwan.Web.Configuration;
+using Dastarkhwan.Web.Deployment;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using System.Data.Common;
@@ -135,6 +136,7 @@ public sealed class WebHttpHost : IAsyncDisposable
         app.UseCoreKitPipeline();
         app.MapPlatformRoutes();
         app.MapApplicationEndpoints();
+        app.MapTlsAsk();
         app.MapDevelopmentEndpoints();
 
         await app.StartAsync();

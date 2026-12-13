@@ -5,7 +5,7 @@ Two logs exist: root `decisions.md` (D-001…~D-114, historical, append-only) an
 is a duplicate historical copy — do not add to it; root `decisions.md` + this folder control.
 D-103–D-114: no one-file records were minted; those numbers live only in root `decisions.md`
 (gap accounted, not missing files). D-146 has lettered parts A/B/C/F (D/E were never minted).
-Latest: D-149 Payments/COD, D-150 custom-domain serving, D-151 Urdu removal.
+Latest in this folder: D-149 Payments/COD, D-150 custom-domain serving, D-151 Urdu removal. D-152 (review fixes), D-153 (branch-scoped RBAC) and D-154 (employee management) currently live only in root `decisions.md` — read them there until one-file records are minted; do not treat this folder as complete past D-151.
 
 - [D-115-orders-verification-and-money-path](D-115-orders-verification-and-money-path.md)
 - [D-116-cross-cutting-fixes](D-116-cross-cutting-fixes.md)

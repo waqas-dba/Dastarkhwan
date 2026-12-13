@@ -14,11 +14,15 @@ internal sealed class UserStatusReader : IUserStatusReader
 {
     private readonly IUserRepository _users;
     private readonly IdentityDbContext _db;
+    private readonly IIdentitySystemScope? _systemScope;
 
-    public UserStatusReader(IUserRepository users, IdentityDbContext db)
+    public UserStatusReader(
+        IUserRepository users, IdentityDbContext db,
+        IIdentitySystemScope? systemScope = null)
     {
         _users = users;
         _db = db;
+        _systemScope = systemScope;
     }
 
     public async Task<bool> IsActiveUserAsync(Guid userId, CancellationToken ct = default)
@@ -51,6 +55,14 @@ internal sealed class UserStatusReader : IUserStatusReader
     {
         if (userId == Guid.Empty)
             return false;
+        // RLS (Phase 2 Lane B): activation tokens are tenant-policied;
+        // this existence check runs from platform-grant paths whose
+        // session context is platform or none, never the token's
+        // tenant. System scope keeps a pending employee's open token
+        // visible so the platform-grant refusal cannot silently turn
+        // into an allow post-activation. Boolean only — no row data
+        // leaves this method.
+        using var systemScope = _systemScope?.EnterSystem();
         return await _db.AccountActivationTokens.AsNoTracking()
             .AnyAsync(t => t.UserId == userId
                 && t.UsedAt == null && t.RevokedAt == null, ct);

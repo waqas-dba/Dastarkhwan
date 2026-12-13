@@ -53,7 +53,18 @@ public interface IFileStorage
     Task DeleteAsync(string key, CancellationToken ct = default);
 }
 
-/// <summary>Local-disk <see cref="IFileStorage"/>: one directory per tenant scope under the configured root.</summary>
+/// <summary>Local-disk <see cref="IFileStorage"/>: one directory per tenant scope under the configured root.
+///
+/// Durability discipline (Phase 2 Lane C): in production the root is a
+/// persistent volume (compose: <c>web-media</c> at <c>/app/media</c>), so
+/// uploads survive container recreation and ride the backup scripts.
+/// Writes are atomic — content lands in a temp file in the same directory
+/// and is renamed over the target — so a crash or power loss mid-upload
+/// can never leave a truncated file at a URL the database already
+/// references. On Unix, directories are 0750 and files 0640: payment
+/// proofs share this root with public images, so nothing here is
+/// world-readable; the app user owns the volume. Keys and URLs are
+/// unchanged ("{tenantScope}/{guid}.{ext}" at /media/files/…).</summary>
 public sealed class LocalFileStorage : IFileStorage
 {
     private readonly string _root;
@@ -61,24 +72,95 @@ public sealed class LocalFileStorage : IFileStorage
     public LocalFileStorage(IOptions<MediaOptions> options, IHostEnvironment environment)
     {
         var path = options.Value.StoragePath;
+        if (string.IsNullOrWhiteSpace(path))
+            throw new InvalidOperationException(
+                "Media:StoragePath must be configured (env Media__StoragePath). " +
+                "In production point it at the persistent media volume, e.g. /app/media.");
         _root = Path.IsPathFullyQualified(path)
-            ? path
+            ? Path.GetFullPath(path)
             : Path.GetFullPath(Path.Combine(environment.ContentRootPath, path));
-        Directory.CreateDirectory(_root);
+        CreateDirectoryRestricted(_root);
     }
+
+    /// <summary>The resolved absolute storage root (startup diagnostics).</summary>
+    public string RootPath => _root;
 
     public async Task SaveAsync(string key, byte[] content, CancellationToken ct = default)
     {
         var full = ResolveFullPath(key);
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-        await File.WriteAllBytesAsync(full, content, ct);
+        CreateDirectoryRestricted(Path.GetDirectoryName(full)!);
+        await WriteAtomicallyAsync(full, content, ct);
     }
 
     public async Task SaveAsync(string key, byte[] content, string purpose, CancellationToken ct = default)
     {
         await SaveAsync(key, content, ct);
         var full = ResolveFullPath(key);
-        await File.WriteAllTextAsync(full + ".purpose", purpose, ct);
+        // Sidecar second, also atomically: a crash between the two writes
+        // leaves a file with no purpose, which serving treats as PRIVATE
+        // (review R3 H-1) — the safe direction, never a public proof.
+        await WriteAtomicallyAsync(full + ".purpose",
+            System.Text.Encoding.UTF8.GetBytes(purpose), ct);
+    }
+
+    private static async Task WriteAtomicallyAsync(string fullPath, byte[] content, CancellationToken ct)
+    {
+        var directory = Path.GetDirectoryName(fullPath)!;
+        var temp = Path.Combine(directory, $".tmp-{Guid.NewGuid():N}");
+        try
+        {
+            // 0640 from CREATION (review R1-07a): the temp file holds the
+            // same bytes as the target (payment proofs included), so it
+            // must never exist world-readable under the default umask
+            // while it is being written. RestrictFile after the write
+            // stays as belt-and-braces.
+            var streamOptions = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = 81920,
+                Options = FileOptions.Asynchronous | FileOptions.WriteThrough,
+            };
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+                streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    | UnixFileMode.GroupRead;
+            await using (var stream = new FileStream(temp, streamOptions))
+            {
+                await stream.WriteAsync(content, ct);
+                await stream.FlushAsync(ct);
+            }
+            RestrictFile(temp);
+            File.Move(temp, fullPath, overwrite: true);
+        }
+        finally
+        {
+            // No temp litter on failure/cancellation; after a successful
+            // move the temp path no longer exists.
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    private static void CreateDirectoryRestricted(string path)
+    {
+        Directory.CreateDirectory(path);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute); }
+            catch (UnauthorizedAccessException) { /* pre-existing shared root: leave its mode alone */ }
+            catch (IOException) { /* best-effort hardening, never fail an upload over it */ }
+        }
+    }
+
+    private static void RestrictFile(string path)
+    {
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead); }
+            catch (UnauthorizedAccessException) { /* best-effort hardening */ }
+            catch (IOException) { /* best-effort hardening */ }
+        }
     }
 
     public async Task<string?> ReadPurposeAsync(string key, CancellationToken ct = default)

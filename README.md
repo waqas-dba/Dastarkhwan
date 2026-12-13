@@ -4,7 +4,7 @@ A modular monolith SaaS platform built with .NET 10, PostgreSQL 18, and EF Core 
 
 ## Architecture
 
-Dastarkhwan follows a **modular monolith** architecture (decision D-001) with six modules sharing a single PostgreSQL database:
+Dastarkhwan follows a **modular monolith** architecture (decision D-001) with nine modules sharing a single PostgreSQL database:
 
 | Module | Schema | DbContext | Responsibility |
 |--------|--------|-----------|----------------|
@@ -14,12 +14,18 @@ Dastarkhwan follows a **modular monolith** architecture (decision D-001) with si
 | CoreKit.Subscription | `subscription` | `SubscriptionDbContext` | Plans, subscriptions, billing, entitlements, invoices |
 | CoreKit.Store | `store` | `StoreDbContext` | Store profile, branches, hours, channels, sections/tables/QR |
 | CoreKit.Catalog | `catalog` | `CatalogDbContext` | Products, variants, modifiers, menus, snapshots, import/export |
+| CoreKit.Orders | `orders` | `OrdersDbContext` | Order lifecycle, lines, price snapshots, customers, notifications, reports |
+| CoreKit.Delivery | `delivery` | `DeliveryDbContext` | Branch delivery settings, quotes, rider assignment, delivery fulfilment (D-148) |
+| CoreKit.Payments | `payments` | `PaymentsDbContext` | Cash-on-delivery lifecycle for delivery orders only; no online payment (D-149) |
 
 **Key architectural decisions:**
 - Identity/Access separation (D-002) — no cross-module foreign keys at the database level
 - No SharedKernel (D-018) — modules communicate via contracts, not shared code
 - Tenant→Access via `IScopeMembershipProvider` (D-020)
-- Row-Level Security as a go-live gate (D-033) — not yet activated
+- Row-Level Security as a go-live gate (D-033) — policies written, activation is the owner's §9 act, not yet activated
+- Login by email or mobile; refresh token in an HttpOnly cookie with "remember me" persistence (no browser-stored tokens)
+- One tenant → one store → one or more branches; branch-scoped staff roles (D-153/D-154)
+- Custom-domain storefront serving, plan-gated (D-150); English only (D-151)
 - PostgreSQL 18 target (D-079 gate package complete)
 
 ## Quick Start
@@ -42,14 +48,19 @@ cd Dastarkhwan
 # Configure connection string and JWT key
 # Create Dastarkhwan.Web/appsettings.Development.json (gitignored) or use dotnet user-secrets
 
-# Apply migrations (each module has its own DbContext)
+# Apply migrations (each module has its own DbContext). Order matters:
+# Delivery before Store/Orders (backfill-then-drop), Payments last (COD backfill).
+# Production: use scripts/migrate.sh, which enforces this order (DEPLOYMENT.md §3).
 cd Dastarkhwan.Web
 dotnet ef database update --project ../CoreKit.Identity --context IdentityDbContext
 dotnet ef database update --project ../CoreKit.Tenant --context TenantDbContext
 dotnet ef database update --project ../CoreKit.Access --context AccessDbContext
 dotnet ef database update --project ../CoreKit.Subscription --context SubscriptionDbContext
+dotnet ef database update --project ../CoreKit.Delivery --context DeliveryDbContext
 dotnet ef database update --project ../CoreKit.Store --context StoreDbContext
 dotnet ef database update --project ../CoreKit.Catalog --context CatalogDbContext
+dotnet ef database update --project ../CoreKit.Orders --context OrdersDbContext
+dotnet ef database update --project ../CoreKit.Payments --context PaymentsDbContext
 
 # Build and run
 dotnet build Dastarkhwan.slnx

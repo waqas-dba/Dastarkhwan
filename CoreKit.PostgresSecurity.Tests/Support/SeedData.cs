@@ -67,6 +67,14 @@ public static class SeedData
 
     public static readonly Guid RoleTenantA = Guid.Parse("60000000-0000-0000-0000-00000000000a");
     public static readonly Guid RolePlatform = Guid.Parse("60000000-0000-0000-0000-0000000000ff");
+    // Phase 2 Lane B: branch-scoped Access rows (D-153) + activation
+    // tokens (D-154), one set per tenant/branch.
+    public static readonly Guid RoleBranchA = Guid.Parse("61000000-0000-0000-0000-00000000000a");
+    public static readonly Guid RoleBranchB = Guid.Parse("61000000-0000-0000-0000-00000000000b");
+    public static readonly Guid EmployeeUserA = Guid.Parse("21000000-0000-0000-0000-00000000000a");
+    public static readonly Guid EmployeeUserB = Guid.Parse("21000000-0000-0000-0000-00000000000b");
+    public static readonly Guid ActivationTokenA = Guid.Parse("22000000-0000-0000-0000-00000000000a");
+    public static readonly Guid ActivationTokenB = Guid.Parse("22000000-0000-0000-0000-00000000000b");
 
     private const string Now = "TIMESTAMPTZ '2026-12-01 00:00:00+00'";
     private const string Stamp = "00000000-0000-0000-0000-0000000000aa";
@@ -187,6 +195,27 @@ public static class SeedData
         INSERT INTO access."CacheInvalidations" ("Id","ScopeType","ScopeId","OccurredAt") VALUES
           (gen_random_uuid(),'tenant','{TenantA}',{Now}),
           (gen_random_uuid(),'platform','{PlatformScopeId}',{Now});
+        INSERT INTO access."ACCESS_Roles" ("Id","ScopeType","ScopeId","Name","NormalizedName","CreatedAt","ConcurrencyStamp") VALUES
+          ('{RoleBranchA}','branch','{BranchA}','Cashier','CASHIER',{Now},'{Stamp}'),
+          ('{RoleBranchB}','branch','{BranchB}','Cashier','CASHIER',{Now},'{Stamp}');
+        INSERT INTO access."ACCESS_RolePermissions" ("RoleId","Permission") VALUES
+          ('{RoleBranchA}','orders.create'),
+          ('{RoleBranchB}','orders.create');
+        INSERT INTO access."ACCESS_Assignments" ("RoleId","UserId","ScopeType","ScopeId","MembershipGeneration","AssignedAt") VALUES
+          ('{RoleBranchA}','{UserA}','branch','{BranchA}',1,{Now}),
+          ('{RoleBranchB}','{UserA}','branch','{BranchB}',1,{Now});
+        INSERT INTO access."ACCESS_AuditEntries" ("Id","ScopeType","ScopeId","Action","ActorType","ActorUserId","OccurredAt") VALUES
+          (gen_random_uuid(),'branch','{BranchA}','seed.branch.a','User','{UserA}',{Now}),
+          (gen_random_uuid(),'branch','{BranchB}','seed.branch.b','User','{UserA}',{Now});
+        INSERT INTO access."CacheInvalidations" ("Id","ScopeType","ScopeId","OccurredAt") VALUES
+          (gen_random_uuid(),'branch','{BranchA}',{Now}),
+          (gen_random_uuid(),'branch','{BranchB}',{Now});
+        INSERT INTO identity."Identity_Users" ("Id","Email","NormalizedEmail","PasswordHash","DisplayName","IsActive","EmailConfirmed","CreatedAt") VALUES
+          ('{EmployeeUserA}','employee-a@example.com','EMPLOYEE-A@EXAMPLE.COM','seed-hash','Employee A',true,false,{Now}),
+          ('{EmployeeUserB}','employee-b@example.com','EMPLOYEE-B@EXAMPLE.COM','seed-hash','Employee B',true,false,{Now});
+        INSERT INTO identity."Identity_AccountActivationTokens" ("Id","UserId","TenantId","CreatedByUserId","TokenHash","CreatedAt","ExpiresAt") VALUES
+          ('{ActivationTokenA}','{EmployeeUserA}','{TenantA}','{UserA}','seed-activation-hash-a',{Now},{Now} + interval '72 hours'),
+          ('{ActivationTokenB}','{EmployeeUserB}','{TenantB}','{UserA}','seed-activation-hash-b',{Now},{Now} + interval '72 hours');
         """;
 
         await using var connection = await db.OpenOwnerAsync();

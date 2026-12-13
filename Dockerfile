@@ -27,8 +27,16 @@ RUN apt-get update \
 
 COPY --from=build /app/publish .
 
+# Persistent media root + SPA shell mount point, owned by the non-root
+# app user. The compose web-media volume mounts over /app/media and
+# inherits this ownership on first use; the SPA dist mounts read-only
+# over /app/wwwroot (share-preview shell, D-144).
+RUN mkdir -p /app/media /app/wwwroot \
+ && chown -R app:app /app/media /app/wwwroot
+
 ENV ASPNETCORE_ENVIRONMENT=Production \
-    ASPNETCORE_HTTP_PORTS=8080
+    ASPNETCORE_HTTP_PORTS=8080 \
+    Media__StoragePath=/app/media
 
 EXPOSE 8080
 

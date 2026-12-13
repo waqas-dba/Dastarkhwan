@@ -291,6 +291,13 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     // Delivered moves), null while the move has not happened.
     DateTime? DispatchedAtUtc = null, DateTime? DeliveredAtUtc = null);
 
+/// <summary>Live order counts by status (PERF-04): one grouped query,
+/// explicit fields so the wire shape never depends on enum-key
+/// serialization. All statuses present, zero when none.</summary>
+public sealed record OrderStatusCountsDto(
+    int PendingConfirmation, int Confirmed, int Preparing, int Ready,
+    int Completed, int Rejected, int Cancelled);
+
 /// <summary>The list projection: header fields only — items are never loaded for a list.</summary>
 public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
     OrderChannel Channel, OrderType OrderType, OrderStatus Status,
@@ -556,7 +563,17 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     // every non-dine-in order, and when the table cannot be resolved;
     // the name is already shown to the QR holder on the table page,
     // so it is not a new disclosure on this phone-gated surface.
-    string? TableName = null);
+    string? TableName = null,
+    // Phase 2 WhatsApp completeness (L4 F-3): the customer's own delivery
+    // facts, appended so the server-composed WhatsApp message can be
+    // fulfilled from the message alone. This DTO is only ever returned
+    // after the order-number + phone proof, to the customer who supplied
+    // these values at placement; no Guids join it. Null on non-delivery
+    // orders (address/instructions) exactly as stored.
+    string? CustomerName = null,
+    string? DeliveryAddress = null,
+    string? DeliveryInstructions = null,
+    string? Notes = null);
 
 /// <summary>The public receipt-lookup request body: the customer's phone,
 /// in a POST body exactly like the status lookup (D-115, N-20) — never in
@@ -859,6 +876,15 @@ public interface IOrderService
     /// <summary>Lists the tenant's orders (orders.view) with bounded paging and
     /// a stable CreatedAtUtc + Id ordering.</summary>
     Task<OrdersPage<OrderSummaryDto>> ListOrdersAsync(OrderListQuery query, CancellationToken ct = default);
+
+    /// <summary>Order counts by status in ONE grouped query (orders.view,
+    /// Phase 2 PERF-04): dashboards poll this instead of fetching a page
+    /// per status only to read totalCount. Branch-filtered and
+    /// authorized-branch intersected exactly like the list. Default body
+    /// keeps test fakes compiling; OrderService implements it.</summary>
+    Task<OrdersResult<OrderStatusCountsDto>> GetOrderCountsAsync(Guid? branchId = null, CancellationToken ct = default)
+        => Task.FromResult(OrdersResult<OrderStatusCountsDto>.Success(
+            new OrderStatusCountsDto(0, 0, 0, 0, 0, 0, 0)));
 
     /// <summary>The full order read (orders.view): items, snapshots, totals,
     /// history and payments. A foreign tenant's order is orders.not_found.</summary>

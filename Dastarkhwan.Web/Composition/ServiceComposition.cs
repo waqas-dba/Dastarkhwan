@@ -28,9 +28,12 @@ using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration;
 using Dastarkhwan.Integration.Endpoints;
 using Dastarkhwan.Web.Configuration;
+using Dastarkhwan.Web.Deployment;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.Media;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.ResponseCompression;
+using System.IO.Compression;
 using System.Threading.RateLimiting;
 
 namespace Dastarkhwan.Web.Composition;
@@ -62,6 +65,25 @@ public static class ServiceComposition
                 throw new InvalidOperationException(
                     $"Cors:AllowedOrigins entry '{origin}' is not a valid origin (scheme://host[:port], no wildcard, no path).");
         }
+        // PERF-01 (Phase 2): response compression for the whole API. The
+        // public menu JSON is the largest customer payload and ships on
+        // slow mobile links; no reverse proxy in the shipped compose
+        // compresses, so the host does. Brotli first, gzip fallback,
+        // fastest levels (small single host; menu JSON compresses well
+        // even at Fastest). EnableForHttps is required or HTTPS responses
+        // — every production response — stay uncompressed. Default MIME
+        // types already cover application/json; already-compressed media
+        // (images) is not in the default set and passes through.
+        builder.Services.AddResponseCompression(options =>
+        {
+            options.EnableForHttps = true;
+            options.Providers.Add<BrotliCompressionProvider>();
+            options.Providers.Add<GzipCompressionProvider>();
+        });
+        builder.Services.Configure<BrotliCompressionProviderOptions>(
+            options => options.Level = CompressionLevel.Fastest);
+        builder.Services.Configure<GzipCompressionProviderOptions>(
+            options => options.Level = CompressionLevel.Fastest);
         builder.Services.AddCors(options =>
         {
             options.AddPolicy("Default", policy =>
@@ -209,6 +231,9 @@ public static class ServiceComposition
     {
         builder.Services.AddTenantRateLimiting(builder.Configuration);
         builder.Services.AddStorePublicRateLimiting(builder.Configuration);
+        // R1-04/R3-13: tls-ask gets its own per-domain partition, never
+        // the shared store.public IP bucket (all asks share Caddy's IP).
+        builder.Services.AddTlsAskRateLimiting();
         // A-02 (D-134): the PublicStorefront:BaseUrl singleton the QR
         // endpoint layer composes minted payloads from.
         builder.Services.AddPublicStorefrontOptions(builder.Configuration);
@@ -252,6 +277,18 @@ public static class ServiceComposition
             // platform-write partition at 20/min.
             options.AddPolicy("platform.write", context =>
             {
+                // AUTH-BE-04: platform refresh is governed by its own
+                // higher identity-refresh limit (cookie possession, not
+                // guessing); the platform.write ceiling must not stack
+                // on top of it and re-impose the strict limit.
+                // REV-A-05: trailing-slash normalization — routing treats
+                // /platform/auth/refresh/ as the same endpoint, so the
+                // exemption must too, or the slash form stacks the 20/min
+                // platform.write ceiling back on top of refresh.
+                if (string.Equals(
+                        (context.Request.Path.Value ?? string.Empty).TrimEnd('/'),
+                        "/platform/auth/refresh", StringComparison.OrdinalIgnoreCase))
+                    return RateLimitPartition.GetNoLimiter("platform-refresh-exempt");
                 var actor = context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
                 return HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)
                     ? RateLimitPartition.GetFixedWindowLimiter(

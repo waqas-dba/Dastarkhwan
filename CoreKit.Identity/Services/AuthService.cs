@@ -367,8 +367,12 @@ public sealed class AuthService : IAuthService
 
         if (issuance.IsFailure)
         {
-            // RotateAsync returns InvalidRefreshToken for replay or guard failure
-            return IdentityErrors.InvalidRefreshToken;
+            // AUTH-BE-01: a benign concurrent rotation inside the grace
+            // window is a retryable 409, never the session-ending 401.
+            // Replay and guard failures stay InvalidRefreshToken.
+            return issuance.Error!.Code == IdentityErrors.RefreshConcurrent.Code
+                ? IdentityErrors.RefreshConcurrent
+                : IdentityErrors.InvalidRefreshToken;
         }
 
         return issuance;

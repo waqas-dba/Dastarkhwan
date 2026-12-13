@@ -16,7 +16,9 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// renewal of a paused plan, platform assign/overrides/suspend/reactivate/
 /// trial+grace extension, cash recording, dues, instructions, alerts,
 /// history and audit. Assertions state the behaviour the UI words promise;
-/// a failure here is a UI/backend mismatch, not a test bug.
+/// a failure here is a UI/backend mismatch, not a test bug. Feature keys
+/// are real registry keys (T6-01 refuses custom keys) and plan codes are
+/// system-generated from the name (T7; the code sent is ignored).
 /// </summary>
 public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
 {
@@ -37,19 +39,19 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         var tenantA = _fx.TenantAToken;
 
         // ---- Feature catalogue -------------------------------------------
-        await CreateFeature("lane.d_delivery", "Delivery by rider", type: 0, publiclyDisplayed: true);
-        await CreateFeature("lane.d_branches", "Branch limit", type: 1, unit: "branches",
+        await CreateFeature("ordering.delivery", "Delivery by rider", type: 0, publiclyDisplayed: true);
+        await CreateFeature("store.max_branches", "Branch limit", type: 1, unit: "branches",
             publiclyDisplayed: true, unlimitedAllowed: true);
-        await CreateFeature("lane.d_internal", "Internal only", type: 0, publiclyDisplayed: false);
-        await CreateFeature("lane.d_staff", "Staff seats", type: 1, unit: "people");
+        await CreateFeature("ordering.whatsapp", "Internal only", type: 0, publiclyDisplayed: false);
+        await CreateFeature("store.max_employees_per_branch", "Staff seats", type: 1, unit: "people");
 
         var (status, body) = await Post("/platform/subscriptions/features", _platform,
-            FeatureBody("lane.d_delivery", "Duplicate", 0));
+            FeatureBody("ordering.delivery", "Duplicate", 0));
         Assert.Equal(HttpStatusCode.Conflict, status);
 
         // A feature can be edited after creation (name, description, unit,
         // pricing visibility, unlimited) — key and kind stay fixed.
-        (status, body) = await Send(HttpMethod.Put, "/platform/subscriptions/features/lane.d_delivery", _platform,
+        (status, body) = await Send(HttpMethod.Put, "/platform/subscriptions/features/ordering.delivery", _platform,
             new
             {
                 name = "Rider delivery",
@@ -64,10 +66,10 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         // Oversized unit/description are refused cleanly, never a 500 from
         // the database column limits (unit 40, description 1000).
         (status, body) = await Post("/platform/subscriptions/features", _platform,
-            FeatureBody("lane.d_longunit", "Long unit", 1, unit: new string('x', 60)));
+            FeatureBody("ordering.longunit", "Long unit", 1, unit: new string('x', 60)));
         Assert.True(status == HttpStatusCode.BadRequest, $"long unit: {(int)status} {body}");
         (status, body) = await Post("/platform/subscriptions/features", _platform,
-            FeatureBody("lane.d_longdesc", "Long description", 0, description: new string('x', 1500)));
+            FeatureBody("ordering.longdesc", "Long description", 0, description: new string('x', 1500)));
         Assert.True(status == HttpStatusCode.BadRequest, $"long description: {(int)status} {body}");
 
         // Keys with spaces/symbols cannot work as entitlement keys or in
@@ -80,14 +82,14 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         var growthId = await CreatePlan("GROWTH_D", "Growth D", visibility: 0, monthly: 3000m,
             annual: 30000m, trialDays: 14, graceDays: 7, entitlements: new object[]
             {
-                new { featureKey = "lane.d_delivery", booleanValue = true, unlimited = false },
-                new { featureKey = "lane.d_branches", numericValue = 3m, unlimited = false },
-                new { featureKey = "lane.d_internal", booleanValue = true, unlimited = false },
+                new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
+                new { featureKey = "store.max_branches", numericValue = 3m, unlimited = false },
+                new { featureKey = "ordering.whatsapp", booleanValue = true, unlimited = false },
             });
 
         (status, body) = await Get("/subscription/plans", null);
         Assert.True(status == HttpStatusCode.OK, $"public plans: {(int)status} {body}");
-        Assert.DoesNotContain("GROWTH_D", body); // draft is not public
+        Assert.DoesNotContain("GROWTH-D", body); // draft is not public (code auto-generated from name, T7)
 
         // Publish effective in 3 days: the plan is Published but not yet
         // buyable — public pricing must not offer it at a price, and
@@ -110,7 +112,7 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         using (var doc = JsonDocument.Parse(body))
         {
             var growth = doc.RootElement.GetProperty("items").EnumerateArray()
-                .FirstOrDefault(p => p.GetProperty("code").GetString() == "GROWTH_D");
+                .FirstOrDefault(p => p.GetProperty("code").GetString() == "GROWTH-D");
             if (growth.ValueKind != JsonValueKind.Undefined)
                 Assert.Equal(JsonValueKind.Null, growth.GetProperty("monthlyPrice").ValueKind);
         }
@@ -123,9 +125,9 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         var basicId = await CreatePlan("BASIC_D", "Basic D", visibility: 0, monthly: 1000m,
             annual: 10000m, trialDays: 0, graceDays: 5, entitlements: new object[]
             {
-                new { featureKey = "lane.d_delivery", booleanValue = true, unlimited = false },
-                new { featureKey = "lane.d_branches", numericValue = 1m, unlimited = false },
-                new { featureKey = "lane.d_internal", booleanValue = true, unlimited = false },
+                new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
+                new { featureKey = "store.max_branches", numericValue = 1m, unlimited = false },
+                new { featureKey = "ordering.whatsapp", booleanValue = true, unlimited = false },
             });
         (status, body) = await Post($"/platform/subscriptions/plans/{basicId}/publish", _platform,
             new { effectiveAtUtc = DateTime.UtcNow.ToString("o") });
@@ -135,9 +137,9 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             basicVersionId = doc.RootElement.GetProperty("publishedVersionId").GetString()!;
 
         (status, body) = await Get("/subscription/plans", null);
-        Assert.Contains("BASIC_D", body);
+        Assert.Contains("BASIC-D", body);
         // Internal (not publicly displayed) features never reach pricing…
-        Assert.DoesNotContain("lane.d_internal", body);
+        Assert.DoesNotContain("ordering.whatsapp", body);
         // …and the feature's own name travels with the entitlement, so the
         // pricing page can show the words the owner typed, not the key.
         Assert.Contains("Rider delivery", body);
@@ -246,7 +248,7 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             $"/platform/subscriptions/plans/{basicId}/status/Inactive", _platform, new { });
         Assert.True(status == HttpStatusCode.OK, $"pause basic: {(int)status} {body}");
         (status, body) = await Get("/subscription/plans", null);
-        Assert.DoesNotContain("BASIC_D", body); // new shops cannot choose it
+        Assert.DoesNotContain("BASIC-D", body); // new shops cannot choose it
         (status, body) = await Post("/subscription/renewals", tenantA, null);
         Assert.True(status == HttpStatusCode.OK,
             $"renewal of paused plan still bills existing subscriber: {(int)status} {body}");
@@ -255,7 +257,7 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         var privateId = await CreatePlan("PRIVATE_D", "Private D", visibility: 1, monthly: 2000m,
             annual: 20000m, trialDays: 7, graceDays: 3, entitlements: new object[]
             {
-                new { featureKey = "lane.d_delivery", booleanValue = false, unlimited = false },
+                new { featureKey = "ordering.delivery", booleanValue = false, unlimited = false },
             });
         (status, body) = await Post($"/platform/subscriptions/plans/{privateId}/publish", _platform,
             new { effectiveAtUtc = DateTime.UtcNow.ToString("o") });
@@ -284,7 +286,7 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             reason = "Negotiated",
             overrides = new object[]
             {
-                new { featureKey = "lane.d_branches", numericValue = 9m, unlimited = false },
+                new { featureKey = "store.max_branches", numericValue = 9m, unlimited = false },
             },
         });
         Assert.True(status == HttpStatusCode.OK, $"assign: {(int)status} {body}");
@@ -300,7 +302,7 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             {
                 overrides = new object[]
                 {
-                    new { featureKey = "lane.d_delivery", booleanValue = true, numericValue = (decimal?)null, unlimited = false },
+                    new { featureKey = "ordering.delivery", booleanValue = true, numericValue = (decimal?)null, unlimited = false },
                 },
                 reason = "Support grant",
             });
@@ -332,16 +334,16 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
 
         // ---- Feature deactivation rules -----------------------------------
         (status, _) = await Send(HttpMethod.Put,
-            "/platform/subscriptions/features/lane.d_delivery/active?active=false", _platform, new { });
+            "/platform/subscriptions/features/ordering.delivery/active?active=false", _platform, new { });
         Assert.Equal(HttpStatusCode.Conflict, status); // used by published plans
 
         var draftOnlyId = await CreatePlan("DRAFTONLY_D", "Draft only D", visibility: 0, monthly: 100m,
             annual: 1000m, trialDays: 0, graceDays: 0, entitlements: new object[]
             {
-                new { featureKey = "lane.d_staff", numericValue = 2m, unlimited = false },
+                new { featureKey = "store.max_employees_per_branch", numericValue = 2m, unlimited = false },
             });
         (status, body) = await Send(HttpMethod.Put,
-            "/platform/subscriptions/features/lane.d_staff/active?active=false", _platform, new { });
+            "/platform/subscriptions/features/store.max_employees_per_branch/active?active=false", _platform, new { });
         Assert.True(status == HttpStatusCode.OK, $"deactivate draft-only feature: {(int)status} {body}");
         (status, _) = await Post($"/platform/subscriptions/plans/{draftOnlyId}/publish", _platform,
             new { effectiveAtUtc = DateTime.UtcNow.ToString("o") });
@@ -377,17 +379,17 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             Assert.True(status == HttpStatusCode.BadRequest, $"bad plan: {(int)status} {body}");
         }
 
-        await CreateFeature("lane.d_bool2", "Bool two", type: 0);
-        await CreateFeature("lane.d_num2", "Num two", type: 1); // unlimited not allowed
+        await CreateFeature("ordering.delivery", "Bool two", type: 0);
+        await CreateFeature("store.max_branches", "Num two", type: 1); // unlimited not allowed
         foreach (var entitlements in new[]
         {
-            new object[] { new { featureKey = "lane.d_bool2", numericValue = 1m, unlimited = false } },
-            new object[] { new { featureKey = "lane.d_num2", unlimited = true } },
-            new object[] { new { featureKey = "lane.d_num2", numericValue = -1m, unlimited = false } },
+            new object[] { new { featureKey = "ordering.delivery", numericValue = 1m, unlimited = false } },
+            new object[] { new { featureKey = "store.max_branches", unlimited = true } },
+            new object[] { new { featureKey = "store.max_branches", numericValue = -1m, unlimited = false } },
             new object[]
             {
-                new { featureKey = "lane.d_bool2", booleanValue = true, unlimited = false },
-                new { featureKey = "lane.d_bool2", booleanValue = true, unlimited = false },
+                new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
+                new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
             },
         })
         {
@@ -403,9 +405,9 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         bool publiclyDisplayed = true, bool unlimitedAllowed = false, string? description = null) => new
     {
         feature = new { key, name, description, type, unit, publiclyDisplayed, unlimitedAllowed },
-        // lane.d_* are custom keys no module reads: creation requires the
-        // operator acknowledgement (feature/plan gap program).
-        acknowledgeUnknownKey = true,
+        // T6-01: only registry keys application code reads can be created;
+        // unknown/custom keys are refused unconditionally (no
+        // acknowledgement path), so this scenario uses real keys only.
     };
 
     private async Task CreateFeature(string key, string name, int type, string? unit = null,

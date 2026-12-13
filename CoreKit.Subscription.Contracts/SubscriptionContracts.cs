@@ -485,6 +485,18 @@ public interface ITenantSubscriptionService
     Task<SubscriptionPage<TenantAlertDto>> ListTenantAlertsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<int>> GetUnreadAlertCountAsync(CancellationToken ct = default);
     Task<SubscriptionResult<TenantAlertDto>> MarkAlertReadAsync(Guid alertId, CancellationToken ct = default);
+    /// <summary>Mark every currently-unread tenant alert read in ONE call,
+    /// returning how many were newly marked (Phase 2; mirrors the Orders
+    /// inbox read-all so no client ever fans out per-alert POSTs against
+    /// the tenant.write rate limit). Idempotent: a repeat call returns 0.
+    /// This preserves the CURRENT shared tenant-wide read semantics and
+    /// deliberately does not decide shared-vs-per-user (owner decision
+    /// pending — see lane-d notes); if per-user reads are chosen, this
+    /// operation's contract (count, idempotence) survives unchanged and
+    /// only its storage leg changes. Default body keeps test fakes
+    /// compiling; SubscriptionService implements it for real.</summary>
+    Task<SubscriptionResult<int>> MarkAllAlertsReadAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<int>.Success(0));
     /// <summary>The caller's OWN subscription audit history (D-127, B-18),
     /// paged, newest first, projected without platform-internal fields
     /// (<see cref="TenantSubscriptionAuditDto"/>). Guard failure answers an

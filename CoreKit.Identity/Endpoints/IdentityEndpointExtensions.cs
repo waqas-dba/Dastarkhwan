@@ -43,8 +43,25 @@ public static class IdentityEndpointExtensions
             (await service.BeginMfaEnrollmentAsync(request, ct)).ToHttpResult());
         limited.MapPost("/mfa/setup-with-token", async (PlatformMfaSetupWithTokenRequest request, IPlatformAuthService service, CancellationToken ct) =>
             (await service.BeginMfaEnrollmentWithTokenAsync(request.Auth, request.EnrollmentToken, ct)).ToHttpResult());
-        limited.MapPost("/mfa/confirm", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
-            (await service.ConfirmMfaEnrollmentAsync(request, ct)).ToHttpResult());
+        // AUTH-BE-02: confirm honours rememberMe like login — when it
+        // issues a platform refresh family, the cookie is set here.
+        limited.MapPost("/mfa/confirm", async (PlatformAuthRequest request, IPlatformAuthService service,
+                HttpContext http, IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                var result = await service.ConfirmMfaEnrollmentAsync(request, ct);
+                if (result.IsSuccess)
+                {
+                    // REV-A-04: confirm revokes every pre-enrollment
+                    // platform family; with no new family issued
+                    // (absent rememberMe) the stale cookie is cleared
+                    // instead of left presenting a dead session.
+                    if (string.IsNullOrWhiteSpace(result.Value.RefreshToken))
+                        RefreshCookieSession.ClearPlatform(http, cookieOptions.Value);
+                    else
+                        RefreshCookieSession.AppendPlatform(http, result.Value, cookieOptions.Value);
+                }
+                return result.ToHttpResult();
+            });
         // Login sets the dk_platform_refresh cookie ONLY when the
         // request carried an explicit rememberMe (T5); absent keeps the
         // historic access-token-only response, cookie included.
@@ -58,10 +75,13 @@ public static class IdentityEndpointExtensions
             });
 
         // T5 remembered-session refresh: cookie-only (a body token is
-        // never accepted on the platform surface), CSRF header required,
-        // same platform.auth rate limit as the rest of the group. The
-        // rotated cookie preserves the family's remember-me mode.
-        limited.MapPost("/refresh", async (IPlatformAuthService service,
+        // never accepted on the platform surface), CSRF header required.
+        // AUTH-BE-04: its own higher rate limit (identity-refresh), not the
+        // strict platform.auth credential limit. The rotated cookie
+        // preserves the family's remember-me mode. AUTH-BE-05: a definitive
+        // refusal (invalid/replay/expired) clears the cookie; a concurrent
+        // rotation (409) or CSRF refusal does not.
+        auth.MapPost("/refresh", async (IPlatformAuthService service,
                 HttpContext http, IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
             {
                 if (!RefreshCookieSession.TryReadPlatform(http, cookieOptions.Value, out var cookieToken))
@@ -72,14 +92,19 @@ public static class IdentityEndpointExtensions
                 var result = await service.RefreshAsync(cookieToken, ct);
                 if (result.IsSuccess)
                     RefreshCookieSession.AppendPlatform(http, result.Value, cookieOptions.Value);
+                else if (result.Error!.Code == IdentityErrors.InvalidRefreshToken.Code)
+                    RefreshCookieSession.ClearPlatform(http, cookieOptions.Value);
                 return result.ToHttpResult();
-            });
+            })
+            .RequireRateLimiting(IdentityRateLimiting.RefreshPolicy)
+            .AllowAnonymous();
 
         // Logout: JTI revocation as before, PLUS (T5) revocation of the
         // platform refresh family when its cookie is presented — under
         // the CSRF header rule, since the cookie is what authorizes
-        // that leg — and the cookie is cleared either way so the
-        // browser drops it. REV-T58-02: the access token lives 10
+        // that leg — and the cookie is cleared on a processed logout so
+        // the browser drops it (never on CSRF failure, REV-D-01).
+        // REV-T58-02: the access token lives 10
         // minutes, so requiring it here would strand a remembered
         // family when an idle admin clicks log out. The cookie leg
         // therefore works without a bearer token (possession of the
@@ -93,7 +118,15 @@ public static class IdentityEndpointExtensions
                 var hasCookie = RefreshCookieSession.TryReadPlatform(
                     http, cookieOptions.Value, out var cookieToken);
                 if (hasCookie && !RefreshCookieSession.HasCsrfHeader(http))
+                {
+                    // REV-D-01: do NOT clear the cookie on CSRF failure.
+                    // Clearing here was a forced-logout vector: any
+                    // cross-site POST (cookie sent under Lax top-level /
+                    // same-site subdomain) could wipe the victim's
+                    // remembered session cookie. Neither revocation nor
+                    // clearing happens without the header.
                     return Common.IdentityResult.Failure(IdentityErrors.CsrfCheckFailed).ToHttpResult();
+                }
 
                 var result = await service.RevokePlatformTokenAsync(ct);
                 if (hasCookie)
@@ -102,6 +135,7 @@ public static class IdentityEndpointExtensions
                     RefreshCookieSession.ClearPlatform(http, cookieOptions.Value);
                     return Common.IdentityResult.Success().ToHttpResult();
                 }
+                RefreshCookieSession.ClearPlatform(http, cookieOptions.Value);
                 return result.ToHttpResult();
             })
             .AllowAnonymous();
@@ -165,54 +199,99 @@ public static class IdentityEndpointExtensions
         // CSRF header is required (see RefreshCookieSession). On success the
         // service has already rotated the token; the new one is set as the
         // cookie, replacing the presented (now revoked) one.
-        limited.MapPost("/refresh", async (
+        // AUTH-BE-04: refresh carries its own higher limit
+        // (identity-refresh), not the strict credential limit.
+        auth.MapPost("/refresh", async (
                 [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] RefreshTokenRequest? r,
                 IAuthService s, HttpContext http,
                 IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
             {
                 var request = r ?? new RefreshTokenRequest();
+                var fromCookie = false;
                 if (string.IsNullOrWhiteSpace(request.RefreshToken)
                     && RefreshCookieSession.TryRead(http, cookieOptions.Value, out var cookieToken))
                 {
                     if (!RefreshCookieSession.HasCsrfHeader(http))
                         return Common.IdentityResult.Failure(IdentityErrors.CsrfCheckFailed).ToHttpResult();
                     request = new RefreshTokenRequest { RefreshToken = cookieToken };
+                    fromCookie = true;
                 }
 
                 var result = await s.RefreshAsync(request, ct);
                 if (result.IsSuccess)
                     RefreshCookieSession.Append(http, result.Value, cookieOptions.Value);
+                else if (fromCookie
+                    && result.Error!.Code is var refusalCode
+                    && (refusalCode == IdentityErrors.InvalidRefreshToken.Code
+                        || refusalCode == IdentityEmailErrors.EmailNotConfirmed.Code))
+                {
+                    // AUTH-BE-05: definitive refusal of the cookie's token
+                    // (invalid/replay/expired) clears the cookie so the
+                    // browser stops presenting a dead session. REV-A-04:
+                    // email_not_confirmed is equally definitive (the
+                    // service revoked every family). Concurrent
+                    // rotation (409) and transient failures keep it.
+                    RefreshCookieSession.Clear(http, cookieOptions.Value);
+                }
                 return result.ToHttpResult();
             })
+            .RequireRateLimiting(IdentityRateLimiting.RefreshPolicy)
             .AllowAnonymous();
 
-        // Logout: revokes the token's family (body token, or the cookie's
-        // token under the same CSRF rule as refresh) and always clears the
-        // cookie on a processed request, so the browser drops it even when
-        // the presented token was already unknown/revoked.
+        // Logout: revokes the token's family (body token wins; with no
+        // body token, the cookie's token) and clears the cookie on a
+        // processed request, so the browser drops it even when the
+        // presented token was already unknown/revoked. Whenever the
+        // cookie is present the CSRF header is required — the same rule
+        // as platform logout — regardless of any body token.
         limited.MapPost("/logout", async (
                 [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] RefreshTokenRequest? r,
                 IAuthService s, HttpContext http,
                 IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
             {
                 var request = r ?? new RefreshTokenRequest();
-                if (string.IsNullOrWhiteSpace(request.RefreshToken)
-                    && RefreshCookieSession.TryRead(http, cookieOptions.Value, out var cookieToken))
+                var hasCookie = RefreshCookieSession.TryRead(
+                    http, cookieOptions.Value, out var cookieToken);
+                if (hasCookie && !RefreshCookieSession.HasCsrfHeader(http))
                 {
-                    if (!RefreshCookieSession.HasCsrfHeader(http))
-                        return Common.IdentityResult.Failure(IdentityErrors.CsrfCheckFailed).ToHttpResult();
-                    request = new RefreshTokenRequest { RefreshToken = cookieToken };
+                    // REV-D-01: neither revocation nor cookie clearing
+                    // without the header — clearing on CSRF failure was
+                    // a forced-logout vector. A body token must not
+                    // bypass this: a garbage body token plus the
+                    // victim's cookie (same-site POST) previously
+                    // skipped the CSRF check and still cleared the
+                    // cookie, ending the remembered session in the
+                    // browser while its family stayed alive server-side.
+                    // Body-token clients without the cookie are
+                    // unaffected (possession of the token authorizes
+                    // revoking its own family).
+                    return Common.IdentityResult.Failure(IdentityErrors.CsrfCheckFailed).ToHttpResult();
                 }
+                if (string.IsNullOrWhiteSpace(request.RefreshToken) && hasCookie)
+                    request = new RefreshTokenRequest { RefreshToken = cookieToken };
 
                 var result = await s.LogoutAsync(request, ct);
-                if (result.IsSuccess)
-                    RefreshCookieSession.Clear(http, cookieOptions.Value);
+                RefreshCookieSession.Clear(http, cookieOptions.Value);
                 return result.ToHttpResult();
             })
             .AllowAnonymous();
 
-        limited.MapPost("/change-password", async (ChangePasswordRequest r, IAuthService s, CancellationToken ct) =>
-                (await s.ChangePasswordAsync(r, ct)).ToHttpResult())
+        limited.MapPost("/change-password", async (ChangePasswordRequest r, IAuthService s,
+                HttpContext http, IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                var result = await s.ChangePasswordAsync(r, ct);
+                // AUTH-BE-05: a successful change revokes every session
+                // server-side; clear the cookie so the browser agrees.
+                // REV-A-04: the platform cookie too — its family was
+                // revoked with the rest (Set-Cookie path scopes the
+                // clearing to the platform cookie wherever it is stored).
+                if (result.IsSuccess)
+                {
+                    RefreshCookieSession.Clear(http, cookieOptions.Value);
+                    RefreshCookieSession.ClearPlatform(http, cookieOptions.Value);
+                }
+                return result.ToHttpResult();
+            })
             .RequireAuthorization();
 
         // Email verification
@@ -234,8 +313,20 @@ public static class IdentityEndpointExtensions
                 (await s.RequestAsync(r, ct)).ToHttpResult())
             .AllowAnonymous();
 
-        limited.MapPost("/reset-password", async (ResetPasswordRequest r, IPasswordResetService s, CancellationToken ct) =>
-                (await s.ResetAsync(r, ct)).ToHttpResult())
+        limited.MapPost("/reset-password", async (ResetPasswordRequest r, IPasswordResetService s,
+                HttpContext http, IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
+            {
+                var result = await s.ResetAsync(r, ct);
+                // AUTH-BE-05: same as change-password — sessions are
+                // revoked server-side, so the cookie goes too.
+                // REV-A-04: platform cookie included, as above.
+                if (result.IsSuccess)
+                {
+                    RefreshCookieSession.Clear(http, cookieOptions.Value);
+                    RefreshCookieSession.ClearPlatform(http, cookieOptions.Value);
+                }
+                return result.ToHttpResult();
+            })
             .AllowAnonymous();
 
         // D-154 employee activation: anonymous + auth rate limit, sets

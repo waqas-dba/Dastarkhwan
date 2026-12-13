@@ -600,6 +600,36 @@ public sealed record StorePublicAvailabilityDto(bool IsOpen,
     IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc);
 
 /// <summary>
+/// One weekday of a branch's REGULAR weekly schedule on the public surface
+/// (GloriaFood mission 2026-12-13): the weekday, whether the branch is
+/// closed that day, and the day's open intervals in branch-local wall time
+/// (same interval semantics as <see cref="BranchHoursIntervalDto"/>:
+/// open-inclusive / close-exclusive, closesAt earlier than opensAt =
+/// overnight past midnight). Day serializes as the DayOfWeek number
+/// (Sunday=0 … Saturday=6), exactly as the owner hours DTO carries it.
+/// IsClosed is explicit — a closed day is present with IsClosed=true and
+/// no intervals, never omitted — so a weekly table renders from the list
+/// alone with no absence-means-closed inference.
+/// </summary>
+public sealed record StorePublicDayHoursDto(DayOfWeek Day, bool IsClosed,
+    IReadOnlyList<BranchHoursIntervalDto> Intervals);
+
+/// <summary>
+/// A branch's regular weekly opening hours on the public surface
+/// (GloriaFood mission 2026-12-13): the branch's stored IANA timezone —
+/// the zone every wall time in Days (and in Availability.TodayIntervals)
+/// is read in, projected as stored, never converted — and exactly seven
+/// day entries, Monday first. This is the REGULAR week only: special-date
+/// overrides (holidays, Ramadan hours) are deliberately not projected;
+/// whether the branch is open right now, today's effective intervals and
+/// the next opening/closing remain the Availability verdict's alone, and
+/// a special date can make today differ from this table. Display only —
+/// ordering eligibility is re-composed server-side at placement.
+/// </summary>
+public sealed record StorePublicWeeklyHoursDto(string Timezone,
+    IReadOnlyList<StorePublicDayHoursDto> Days);
+
+/// <summary>
 /// A branch's public channel picture (ST-09): ELIGIBILITY booleans only — for
 /// each channel, the composed verdict entitled ∧ configured ∧ open, projected
 /// as the single boolean a customer surface may act on (D-051(g)). The legs
@@ -647,7 +677,12 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // validate-first instead of discovering out-of-area only at placement.
     // The ring is the branch's published delivery area (no private data);
     // projected only in polygon mode, null in radius mode.
-    string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null);
+    string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null,
+    // GloriaFood mission 2026-12-13: the regular weekly opening-hours
+    // table, appended at the end (the delivery-economics precedent). Null
+    // only on constructions that predate the projection; the resolver
+    // always populates it (seven days, closed days explicit).
+    StorePublicWeeklyHoursDto? WeeklyHours = null);
 
 /// <summary>
 /// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by

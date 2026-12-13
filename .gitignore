@@ -62,3 +62,9 @@ PublishProfiles/
 *.pubxml
 *.publishsettings
 *.pfx
+
+## Operator data (review R1-02): backup sets hold the full DB dump
+## (password hashes, customer PII) + media; media/ is the local upload
+## root. Neither may ever be committed.
+backups/
+media/

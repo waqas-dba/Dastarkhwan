@@ -1,4 +1,4 @@
-using CoreKit.Identity.Common;
+﻿using CoreKit.Identity.Common;
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Repositories;
@@ -683,10 +683,12 @@ public sealed class CredentialVersionTests : IDisposable
             new RefreshTokenRequest { RefreshToken = "raw-token-1" }));
 
         // Same token again, immediately: a benign double-submit / retry within
-        // RefreshReuseGraceSeconds. This call fails, but the rotated successor must stay alive.
+        // RefreshReuseGraceSeconds. AUTH-BE-01: this is a 409
+        // auth.refresh_concurrent (retry with the rotated cookie), NOT a
+        // definitive 401 — and the rotated successor must stay alive.
         ResultAssert.Fails(
             await CreateLoginServiceWithRealSessions().RefreshAsync(new RefreshTokenRequest { RefreshToken = "raw-token-1" }),
-            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+            IdentityErrorKind.Conflict, "auth.refresh_concurrent");
 
         var tokens = await ReadTokensAsync();
         Assert.Equal(2, tokens.Count);

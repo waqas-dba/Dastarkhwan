@@ -51,6 +51,22 @@ public sealed partial class SubscriptionService
         return SubscriptionResult<TenantAlertDto>.Success(ToTenantAlertDto(row));
     }
 
+    public async Task<SubscriptionResult<int>> MarkAllAlertsReadAsync(CancellationToken ct = default)
+    {
+        if (await GuardTenantAsync<int>(SubscriptionPermissionNames.View, fresh: false, ct) is { } denied) return denied;
+        if (CurrentTenantId is not { } tenantId) return Fail<int>("tenant.required", "A resolved tenant is required.", 400);
+        // One set-based update over exactly this tenant's unread alerts;
+        // already-read rows are untouched so first-read times stand, and a
+        // repeat call updates nothing and returns 0 (idempotent). Same
+        // shared tenant-wide semantics as MarkAlertReadAsync — the
+        // shared-vs-per-user choice is the owner's, not made here.
+        var now = UtcNow;
+        var marked = await _db.TenantAlerts
+            .Where(x => x.TenantId == tenantId && x.ReadAtUtc == null)
+            .ExecuteUpdateAsync(set => set.SetProperty(x => x.ReadAtUtc, now), ct);
+        return SubscriptionResult<int>.Success(marked);
+    }
+
     private static TenantAlertDto ToTenantAlertDto(TenantAlert row)
         => new(row.Id, row.Kind, row.PlanName, row.InvoiceNumber, row.AmountDue, row.Currency,
             row.PeriodStartUtc, row.PeriodEndUtc, row.GraceEndsAtUtc, row.DaysRemaining,

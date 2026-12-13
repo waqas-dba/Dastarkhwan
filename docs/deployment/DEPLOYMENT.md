@@ -1,134 +1,223 @@
 # Dastarkhwan — Deployment & Backup/Restore Runbook
 
-**Scope:** single-host deployment of `Dastarkhwan.Web` + PostgreSQL 18 using the
-`Dockerfile` and `docker-compose.yml` at the repository root. This runbook closes
-audit items OPS-04 (no deployment assets) and OPS-06 (no backup/restore procedure).
-It assumes the operator works from a clean checkout of this repository.
+**Scope:** single-host production deployment: Caddy (TLS + SPA hosting +
+reverse proxy) + `Dastarkhwan.Web` API + PostgreSQL 18, via the
+`Dockerfile` and `docker-compose.yml` at the repository root.
+Architecture and rationale: `deploy/README.md`. This runbook is the
+operator procedure.
 
-**Architecture in one paragraph:** one container runs the web host; one container runs
-PostgreSQL 18. All nine modules (Identity, Tenant, Access, Subscription,
-Delivery, Store, Catalog, Orders, Payments) share that
-single database (`dastarkhwan_db`), each in its own schema (`identity`, `tenant`,
-`access`, `subscription`, `delivery`, `store`, `catalog`, `orders`, `payments`) with its own EF Core migrations history table. There is no
-separate database per module and nothing else to deploy.
+**Architecture in one paragraph:** Caddy is the only public ingress
+(80/443, automatic HTTPS, on-demand certificates for tenant custom
+domains gated by the API). The web container publishes no port and
+trusts forwarded headers only from Caddy's fixed compose-network
+address. All nine modules (Identity, Tenant, Access, Subscription,
+Delivery, Store, Catalog, Orders, Payments) share one database
+(`dastarkhwan_db`), each in its own schema with its own EF Core
+migrations history table. Uploaded media lives in the `web-media`
+volume. The built frontend (`dist/`) is mounted read-only into both
+Caddy (static hosting) and the API (`wwwroot/`, share-preview shell).
 
 ---
 
 ## 1. Required environment variables
 
-`docker compose` reads these from the shell environment or from an uncommitted `.env`
-file in the repository root. **Never commit a filled-in `.env`, and never put a real
-secret in `docker-compose.yml` or any appsettings file.** The compose file fails fast
-(`${VAR:?…}`) when a required value is missing.
+`docker compose` reads these from an uncommitted `.env` in the
+repository root (`chmod 600 .env`; ready-to-copy template:
+`docker-compose.env.example`). **Never commit a filled-in `.env`, and
+never put a real secret in `docker-compose.yml` or any appsettings
+file.** Compose fails fast (`${VAR:?…}`) when a required value is
+missing, and the application itself validates its configuration at
+startup (placeholder email values, weak JWT key, missing TOTP key,
+missing trusted proxy and pending migrations all refuse to start).
 
-| Variable | Required | Purpose | How to generate / choose |
+Every variable below is derived from the actual configuration binding /
+startup-validation code; the right column names the application setting
+it feeds.
+
+### Hosts, TLS, public URLs
+
+| Variable | Required | Feeds | Notes |
 |---|---|---|---|
-| `POSTGRES_PASSWORD` | Yes | Password of the `dastarkhwan` PostgreSQL owner role (migrations); also embedded in the web app's connection string by compose pre-activation | `openssl rand -base64 24` |
-| `POSTGRES_APP_PASSWORD` | Yes (at activation) | Password of the `dastarkhwan_app` PostgreSQL runtime role; used by the web app post-activation (RLS gate D-033) | `openssl rand -base64 24` |
-| `JWT_SIGNING_KEY` | Yes | `Identity:Jwt:SigningKey` — signs all access/refresh tokens. Startup fails outside Development if it is missing or still a placeholder | `openssl rand -base64 48` (32+ bytes) |
-| `TOTP_ENCRYPTION_KEY` | Yes | `Identity:PlatformTotp:EncryptionKey` — encrypts platform-admin TOTP seeds. Must be a **dedicated** key, never the JWT key (IDN-01); startup refuses to run outside Development without it | `openssl rand -base64 32` (exactly 32 bytes, base64) |
-| `PLATFORM_HOST` | Yes | `Platform:Host` — the only host name on which `/platform/*` answers (D-024, fail-closed). A value without a port matches any port | The admin host name for this deployment, e.g. `admin.example.com`; for a local smoke test, `localhost` |
-| `CORS_ORIGIN` | No (default `https://app.example.com`) | `Cors:AllowedOrigins[0]` — first browser origin allowed to call the API. An empty list blocks all browsers in Production (the app logs a warning) | The real storefront/app origin |
-| `WEB_PORT` | No (default `8080`) | Host port mapped to the web container | Change only to avoid a clash or to sit behind a proxy |
-| `SMTP_USERNAME` / `SMTP_PASSWORD` | For email | Expand the `${SMTP_USERNAME}` / `${SMTP_PASSWORD}` placeholders in `appsettings.Production.json` (Email provider is `Smtp` in Production) | From the mail provider; also override `Email__Smtp__Host` / `Email__Smtp__Port` via environment if the provider is not the placeholder host |
+| `APP_HOST` | Yes | Caddy site + `Cors:AllowedOrigins[0]` | e.g. `app.dastarkhwan.pk`; DNS A/AAAA → this server |
+| `PLATFORM_HOST` | Yes | `Platform:Host` + Caddy site + `Cors:AllowedOrigins[1]` | e.g. `admin.dastarkhwan.pk`; `/platform/*` answers only here (D-024) |
+| `ACME_EMAIL` | Yes | Caddy `email` | Let's Encrypt account contact |
+| `PUBLIC_STOREFRONT_BASE_URL` | Yes | `PublicStorefront:BaseUrl` | Canonical QR payload base, usually `https://<APP_HOST>`, no trailing slash; never derived from the request Host |
+| `FE_DIST_PATH` | No | bind mount (Caddy `/srv/spa`, API `/app/wwwroot`) | Built frontend `dist/`; unset = honest placeholder page |
 
-Example `.env` (values are placeholders — replace before use). The same six
-variables ship as a ready-to-copy template in `docker-compose.env.example`
-beside `docker-compose.yml` (audit F-13; the repository-root `.env.example` is
-the separate development/user-secrets template and is not the compose file):
+### Database
 
-```dotenv
-POSTGRES_PASSWORD=<generated>
-POSTGRES_APP_PASSWORD=<generated>
-JWT_SIGNING_KEY=<generated>
-TOTP_ENCRYPTION_KEY=<generated>
-PLATFORM_HOST=admin.example.com
-CORS_ORIGIN=https://app.example.com
-```
+| Variable | Required | Feeds | Notes |
+|---|---|---|---|
+| `POSTGRES_PASSWORD` | Yes | db owner role `dastarkhwan` | `openssl rand -base64 24`; migrations run as this role |
+| `POSTGRES_APP_PASSWORD` | At activation | runtime role `dastarkhwan_app` | Generate now, keep in the secrets manager |
+| `DB_RUNTIME_USER` | No (default `dastarkhwan`) | `ConnectionStrings:Default` username | Switches to `dastarkhwan_app` at RLS activation |
+| `DB_RUNTIME_PASSWORD` | Yes | `ConnectionStrings:Default` password | Pre-activation: same value as `POSTGRES_PASSWORD`; at activation: `POSTGRES_APP_PASSWORD` |
 
-Losing `TOTP_ENCRYPTION_KEY` or `JWT_SIGNING_KEY` after go-live is destructive:
-existing platform TOTP seeds become undecryptable (every platform admin must re-enrol
-MFA) and all issued tokens are invalidated. Store both in the same secrets manager as
-the database password, and back them up with it.
+### Identity: JWT, cookies, platform MFA
+
+| Variable | Required | Feeds | Notes |
+|---|---|---|---|
+| `JWT_SIGNING_KEY` | Yes | `Identity:Jwt:SigningKey` | `openssl rand -base64 48` (32+ bytes); placeholder/weak keys refuse startup |
+| `TOTP_ENCRYPTION_KEY` | Yes | `Identity:PlatformTotp:EncryptionKey` | `openssl rand -base64 32` (exactly 32 bytes, base64); dedicated key, never the JWT key (IDN-01); startup refuses outside Development without it |
+| `PLATFORM_REQUIRE_MFA` | No (default `true`) | `Identity:PlatformTotp:RequireMfa` | D-145 production posture; leave `true` — first-admin enrollment works with it on (§2) |
+
+Fixed by compose (not operator variables): the refresh cookie is
+Secure (`Identity:CookieSession:RequireSecure=true`),
+`ForwardedHeaders:KnownProxies[0]` is Caddy's fixed address
+`172.28.0.10`, media path is `/app/media`, CORS origins are the two
+hosts above.
+
+### Email (verification / password-reset)
+
+Production provider is SMTP unless changed; placeholder/example values
+are rejected at startup, so every value must be real.
+
+| Variable | Required | Feeds |
+|---|---|---|
+| `EMAIL_PROVIDER` | No (default `Smtp`) | `Email:Provider` (`Smtp`/`SendGrid`/`Mailgun`) |
+| `EMAIL_BASE_URL` | Yes | `Email:BaseUrl` (link base, usually `https://<APP_HOST>`) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_ENABLE_SSL` | Yes / 587 / true | `Email:Smtp:Host/Port/EnableSsl` |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | Yes | `Email:Smtp:Username/Password` |
+| `SMTP_FROM_EMAIL` / `SMTP_FROM_NAME` | Yes / `Dastarkhwan` | `Email:Smtp:FromEmail/FromName` |
+| `SENDGRID_API_KEY` / `SENDGRID_FROM_EMAIL` | If SendGrid | `Email:SendGrid:*` |
+| `MAILGUN_DOMAIN` / `MAILGUN_API_KEY` / `MAILGUN_FROM_EMAIL` | If Mailgun | `Email:Mailgun:*` |
+
+### First-admin seed ceremony (one-time, then blank all five)
+
+| Variable | Feeds | Notes |
+|---|---|---|
+| `SEED_ENABLED` | `Identity:Seed:Enabled` | `true` for the first start only |
+| `SEED_ADMIN_EMAIL` / `SEED_ADMIN_MOBILE` | `Identity:Seed:AdminEmail/AdminMobile` | Both mandatory; mobile is a login identifier |
+| `SEED_ADMIN_PASSWORD` | `Identity:Seed:AdminPassword` | Operator-chosen, policy-checked; no default exists |
+| `SEED_MFA_ENROLLMENT_TOKEN` | `Identity:Seed:MfaEnrollmentToken` | `openssl rand -base64 32`; one-time, hash-only at rest, 24 h expiry (§2) |
+
+### RLS gate, captcha, misc
+
+| Variable | Required | Feeds | Notes |
+|---|---|---|---|
+| `RLS_ENABLED` | No (default `false`) | `Access:Rls:Enabled` | `true` only as part of the activation act (§4) |
+| `RLS_REQUIRE_IN_PRODUCTION` | No (default `true`) | `Access:Rls:RequireInProduction` | With RLS off and this `true` the app **refuses to start** outside Development — by design. Pre-activation staging sets it `false` explicitly; production executes activation instead |
+| `MEDIA_MAX_BYTES` | No (default 5242880) | `Media:MaxBytes` | Per-file upload ceiling |
+| `CAPTCHA_MODE` | No (default `Off`) | `Identity:Captcha:Mode` | `Off`/`OnSuspicious`/`Always`; enabling also needs `CAPTCHA_PROVIDER`, `CAPTCHA_SITE_KEY`, `CAPTCHA_SECRET_KEY`, `CAPTCHA_CLIENT_WIDGET_CONFIGURED=true` — startup refuses half-configured captcha |
+| `LOG_LEVEL` | No (default `Information`) | `Logging:LogLevel:Default` | Security/audit Information is kept in Production; EF SQL stays Warning |
+
+Losing `TOTP_ENCRYPTION_KEY` or `JWT_SIGNING_KEY` after go-live is
+destructive: platform TOTP seeds become undecryptable (every platform
+admin re-enrols) and all tokens are invalidated. Store both, the
+database passwords and the backup passphrase in the secrets manager.
 
 ---
 
 ## 2. Deploy (first time)
 
+Prerequisites: DNS for `APP_HOST` and `PLATFORM_HOST` pointing at the
+server, ports 80/443 reachable, Docker with Compose v2, the frontend
+built (`npm run build` in Dastarkhwan-Web; set `FE_DIST_PATH` to its
+`dist/`).
+
 ```bash
 git clone <repo> && cd Dastarkhwan
-# create .env as in §1 (chmod 600 .env)
+cp docker-compose.env.example .env   # fill in §1 values; chmod 600 .env
 docker compose build
-docker compose up -d db        # database first; wait until it reports healthy
-```
-
-Then apply migrations (§3) — **the web app will not start until this is done** — and:
-
-```bash
+docker compose up -d db              # wait until healthy
+# apply migrations (§3) — the web app will not start until this is done
 docker compose up -d
-curl -f http://localhost:8080/health/live    # {"status":"live"}
-curl -f http://localhost:8080/health/ready   # {"status":"ready"} = all nine schemas reachable
+curl -fsS https://$APP_HOST/health/live    # {"status":"live"}
+curl -fsS https://$APP_HOST/health/ready   # {"status":"ready"} = all nine schemas reachable
 ```
 
-`/health/ready` returning 503 means at least one module database is unreachable; check
-`docker compose logs web` and `docker compose logs db`.
+`/health/ready` 503 = a module database is unreachable; check
+`docker compose logs web db caddy`. Certificates for the two named
+hosts are obtained automatically on first start (allow a minute);
+tenant custom domains get certificates on first visit after
+verification + activation (§4).
 
 ### Updating an existing deployment
 
 ```bash
-git pull
-docker compose build
+deploy/backup/backup.sh              # always, before migrating
+git pull && docker compose build
 # apply any new migrations (§3) BEFORE starting the new web container
 docker compose up -d
 ```
 
-Rolling back the application is `git checkout <previous-commit>` + the same steps, but
-**rolling back a migration (downgrade) is a separate, destructive operation that
-requires explicit Project Owner approval** — prefer rolling the app back only, after
-confirming the older build tolerates the newer schema.
+Rolling back the application is `git checkout <previous-commit>` + the
+same steps, but **rolling back a migration (downgrade) is a separate,
+destructive operation requiring explicit Project Owner approval** —
+prefer rolling the app back only, after confirming the older build
+tolerates the newer schema.
 
-### First platform administrator
+### First platform administrator (one-time ceremony)
 
-Seeding is disabled by default and must stay disabled in Production appsettings. For
-the one-time bootstrap ceremony only, set `Identity__Seed__Enabled=true` plus
-`Identity__Seed__AdminEmail` / `Identity__Seed__AdminPassword` in the environment,
-start the web container once, confirm the admin can sign in on the platform host, then
-**remove those variables and restart**. Never leave seed variables set.
+MFA is required before platform sign-in in Production, and enrollment
+needs either a platform session or a single-use enrollment token. The
+first admin has neither — so the ceremony provisions the token:
+
+1. Generate the one-time token: `openssl rand -base64 32`. Keep the raw
+   value; it is shown to nobody by the system and stored hash-only.
+2. In `.env` set `SEED_ENABLED=true`, `SEED_ADMIN_EMAIL`,
+   `SEED_ADMIN_MOBILE`, `SEED_ADMIN_PASSWORD` (operator-chosen) and
+   `SEED_MFA_ENROLLMENT_TOKEN=<the token>`. Start the stack once
+   (`docker compose up -d`). The seeder creates the admin, stores only
+   the token's hash (24 h expiry, audited), and Access grants platform
+   Administrator. If the token is missing while MFA is required, the
+   seeder refuses and creates nobody — there is no MFA-off window and
+   no password-only enrollment.
+3. **Rotate the seed password first (AUTH-PL-04).** The seeded admin is
+   created with must-change-password: every platform path (including
+   setup-with-token, which preserves the token) refuses with
+   `auth.must_change_password` until rotated. Sign in on the tenant/app
+   surface with the seed email (or mobile) + seed password and change
+   the password. (`Identity__Seed__MustChangePassword` must stay `true`
+   — the default — outside Development; the startup posture guard
+   refuses otherwise unless the owner acknowledgement in §4 is set.)
+4. On `https://<PLATFORM_HOST>` complete enrollment:
+   `POST /platform/auth/mfa/setup-with-token` with email + password +
+   the token with the NEW password (the portal's authenticator-setup flow), scan the QR /
+   enter the setup key in an authenticator app, then confirm with the
+   6-digit code (`POST /platform/auth/mfa/setup/confirm`). The token
+   is consumed atomically on first use; confirmation enables MFA and
+   issues the first platform session.
+5. **Blank all five `SEED_*` values in `.env` and restart**
+   (`docker compose up -d`). Left set, they are inert (seeding
+   self-disables once a platform member exists, and startup logs a
+   warning) but they carry a password and must not linger.
+6. Verify: sign in on the platform host with password + TOTP code, and
+   confirm `/platform/*` does not answer on the app host.
+
+If the token expires unused (24 h) before enrollment, there is no
+self-service reissue — that is deliberate. Recovery is an operator act
+against the database (clear the expired enrollment token and repeat
+the ceremony only if no platform member was created; otherwise another
+platform admin issues a fresh token from the portal).
 
 ---
 
 ## 3. The migrate gate, and how to apply migrations
 
-Outside Development the host **never migrates on startup**. On boot it checks every
-module database and refuses to start when:
+Outside Development the host **never migrates on startup**. On boot it
+checks every module database and refuses to start when the database is
+unreachable or any module has pending migrations. (In Development
+only, the host auto-migrates all nine contexts — never rely on that in
+a deployed environment.)
 
-- the database is unreachable, or
-- any module has pending migrations ("Apply migrations as a deployment step before
-  starting the application").
+**Run migrations as the owner role `dastarkhwan`.** The runtime role's
+default-privilege grants attach to the role that creates each table
+(RLS plan §4, audit F-17), so a table created by any other role
+silently receives no `dastarkhwan_app` grants. After creating the app
+role at activation, verify grants with the Activation Checklist §9
+step 2 query.
 
-(In Development only, the host auto-migrates all nine contexts on startup — never rely
-on that in a deployed environment.)
-
-**Run migrations as the owner role `dastarkhwan`** (as the commands below do).
-This matters beyond tidiness: the runtime role's default-privilege grants
-attach to the role that creates each table (RLS plan §4, audit F-17), so a
-table created by any other role silently receives no `dastarkhwan_app` grants.
-After creating the app role at activation, verify the grants with the query in
-the plan's Activation Checklist §9 step 2.
-
-Apply migrations as an explicit deployment step, before `docker compose up -d web`,
-using the shipped script — **the context order is load-bearing** (audit F-03):
-Delivery's Initial migration backfills delivery settings/jobs/history from the
-legacy Store/Orders columns, and the later Store/Orders migrations drop those
-columns. Running Store/Orders before Delivery succeeds silently and **loses
-that data**. The enforced order, matching
-`StartupComposition.ValidateDatabaseAsync`, is:
+The context order is load-bearing (audit F-03): Delivery's Initial
+migration backfills from legacy Store/Orders columns that the later
+Store/Orders migrations drop; running Store/Orders first succeeds
+silently and **loses that data**:
 
 **Identity → Tenant → Access → Subscription → Delivery → Store → Catalog → Orders → Payments**
 (Payments last: its initial migration backfills COD rows from delivery orders, D-149)
 
-Run it in a one-off SDK container joined to the stack's network (the database
-is not published on a host port, by design), from the repository root:
+Run the shipped script in a one-off SDK container on the stack network
+(the database has no host port, by design), from the repository root:
 
 ```bash
 export ConnectionStrings__Default="Host=db;Port=5432;Database=dastarkhwan_db;Username=dastarkhwan;Password=${POSTGRES_PASSWORD}"
@@ -142,169 +231,171 @@ docker run --rm --network dastarkhwan-net -v "$PWD":/src -w /src \
     bash scripts/migrate.sh'
 ```
 
-`scripts/migrate.sh` runs the nine `dotnet ef database update` commands in
-the enforced order and stops at the first failure. Each module project is its
-own startup project because each ships an `IDesignTimeDbContextFactory` (see
-`commands.txt` §1). All nine must succeed before the web container will pass
-its gate. On a legacy database (pre-Delivery-extraction data present), take a
-backup first (§5) and rehearse this exact script against a restored copy
-before running it on production.
+All nine must succeed before the web container passes its gate. On a
+legacy database, take a backup first (§5) and rehearse against a
+restored copy. **Irreversible migrations (F-12):** several drop columns
+(Urdu values, manual-transfer toggle, legacy delivery columns); Down
+migrations are not a production restore path — restore the backup.
+Case-insensitive unique indexes fail loudly on legacy case-variant
+duplicates; resolve and re-run, nothing is silently merged.
 
-**Irreversible migrations (F-12):** several migrations drop columns
-(Urdu values — D-151, the only data loss of that decision — manual-transfer
-toggle, legacy delivery columns). Down migrations are **not** a production
-restore path. Before migrating any database that matters: take a backup,
-verify it restores (§5 drill), then migrate. Case-insensitive unique
-indexes (C-A14) fail loudly if legacy case-variant duplicates exist —
-resolve the duplicates and re-run; nothing is silently merged.
+---
 
-## 4. Production checklist (OPS-07 / WEB-03 / SEC-07)
+**Identity migration preflight (REV-D-02)** — before applying
+`20261213110000_RefreshTokenPurposeConstraintAndEnrollmentTokenIndex`
+(purpose CHECK constraint, unique enrollment-token index,
+`RevokedReason` → `varchar(64)`), run these read-only queries as the
+owner role. Every query must return zero rows; resolve any rows
+deliberately first (do not truncate/merge silently):
 
-The shipped `appsettings.Production.json` still contains `example.com` placeholders by
-design — they are replaced by the environment variables in §1, not by editing the file.
-Before calling a deployment live, confirm:
+```sql
+-- 1. RevokedReason values that would not fit varchar(64).
+--    Code writes only short constants (RefreshTokenRevokedReasons,
+--    "platform_login", "EmployeeActivated"), so rows here mean
+--    out-of-band data.
+SELECT "Id", length("RevokedReason") AS len
+FROM identity."Identity_RefreshTokens"
+WHERE length("RevokedReason") > 64;
 
-- [ ] `.env` exists, is `chmod 600`, is not committed, and every §1 "Yes" row is set to a
-      real generated value (no `example.com`, no placeholder passwords anywhere).
-- [ ] `PLATFORM_HOST` is the real admin host, and platform traffic reaches the app
-      **only** through the reverse proxy that owns that host.
+-- 2. Purpose values outside the closed vocabulary.
+SELECT "Purpose", count(*) AS rows
+FROM identity."Identity_RefreshTokens"
+WHERE "Purpose" NOT IN ('tenant', 'platform')
+GROUP BY "Purpose";
+
+-- 3. Duplicate live enrollment-token hashes (unique index would fail).
+SELECT "EnrollmentToken", count(*) AS rows
+FROM identity."Identity_Users"
+WHERE "EnrollmentToken" IS NOT NULL
+GROUP BY "EnrollmentToken"
+HAVING count(*) > 1;
+```
+
+## 4. Production checklist
+
+- [ ] `.env` is `chmod 600`, uncommitted, every §1 required value real
+      (no `example.com`, no placeholders anywhere).
+- [ ] DNS for `APP_HOST`/`PLATFORM_HOST` points here; HTTPS works on
+      both; HTTP redirects to HTTPS; `/platform/*` 404s on the app host.
+- [ ] `FE_DIST_PATH` points at a real frontend build (not the
+      placeholder) and the SPA loads same-origin; a shared
+      `/s/<slug>` link shows the store preview.
+- [ ] Email: a password-reset mail is received; SPF/DKIM/DMARC records
+      for the sender domain are published (deliverability is DNS, not
+      code).
+- [ ] First admin enrolled MFA (§2) and all `SEED_*` values are blank.
+- [ ] Backup scheduled (§5) with encryption + off-host destination,
+      and a restore drill (§7) has passed on this stack.
+- [ ] External uptime monitor on `https://<APP_HOST>/health/ready`
+      and a host disk-usage alert (DB + media + logs share one disk).
+- [ ] Custom domains (when tenants use them): tenant DNS points here
+      (A/AAAA or CNAME to `APP_HOST`); each host (apex and `www`
+      separately) is verified + activated in the portal before it can
+      resolve or obtain a certificate.
+
 - [ ] **Proxy contract (WEB-03):** platform-host security relies on the proxy. The proxy
       in front of the platform host must *strip/replace* any client-supplied
       `X-Forwarded-Host` and set it itself, and its address must be listed in
       `ForwardedHeaders:KnownProxies` (env: `ForwardedHeaders__KnownProxies__0=<proxy-ip-or-cidr>`).
       Without this, `/platform/*` must be considered unexposed — do not publish the web
       port directly for platform use.
-- [ ] TLS is terminated at the reverse proxy (the compose stack itself serves plain
-      HTTP on `WEB_PORT`); HSTS is enabled by the app.
-- [ ] `CORS_ORIGIN` (and any `Cors__AllowedOrigins__N`) match the real browser origins.
-- [ ] SMTP variables are set and a test email (password reset) has been received.
-- [ ] A backup (§5) has been taken and a restore drill (§7) has been performed at least
-      once on this stack.
+- [ ] Startup log shows a strong platform security posture and **no**
+      `OwnerAcknowledgedInsecurePosture` WARNING. That acknowledgement
+      (`Identity:PlatformSecurity:OwnerAcknowledgedInsecurePosture=true`) is a single
+      temporary flag covering every posture shortfall at once (RequireMfa off, cookie
+      RequireSecure off, seed MustChangePassword off while seeding) — it always logs a
+      loud WARNING at startup, even when the posture is currently strong, and must be
+      removed as soon as the posture is restored (REV-C-04).
 
-### Go-live gates — hard blockers for the first production deployment with real tenant data
+### Go-live gates — hard blockers for real tenant data
 
-The checklist above makes a deployment *work*. The gates below make it *allowed*.
-Each is a hard gate: the first production deployment that carries real tenant data
-must not proceed until every gate is passed and its verification has been observed.
-Development and staging with non-production data are never gated.
+Development/staging with non-production data are never gated. The
+first production deployment carrying real tenant data must pass all:
 
-- [ ] **RLS implemented and verified (D-033).** The PostgreSQL row-level-security
-      policies in `docs/RLS-IMPLEMENTATION-PLAN.md` are applied, the web app connects
-      as the non-owner runtime role (not the `dastarkhwan` owner), and
-      `Access:Rls:Enabled` is `true`. *Verify:* the plan's PostgreSQL verification
-      suite is green in CI, and a spot check as the runtime role with no session
-      variables set returns zero rows from a tenant table.
-- [ ] **Secrets rotated.** The live `JWT_SIGNING_KEY`, `TOTP_ENCRYPTION_KEY`,
-      `POSTGRES_PASSWORD`, `POSTGRES_APP_PASSWORD`, and the bootstrap seed-admin password are fresh values
-      generated for production (§1) — not any value that has ever appeared in the
-      Git history, which must be treated as compromised. *Verify:* each value was
-      generated at go-live time per §1, the seed variables were removed after the
-      bootstrap ceremony (§2), and the first platform admin has changed/signed in
-      with the production credentials.
-- [ ] **Platform host and first-admin MFA live.** `PLATFORM_HOST` is the real admin
-      host, the proxy contract above is in place, and the first platform
-      administrator has signed in on the platform host and enrolled TOTP.
-      *Verify:* a sign-in on the platform host completes the TOTP challenge, and
-      `/platform/*` does not answer on the application host.
+- [ ] **RLS implemented and verified (D-033).** Policies applied, web
+      connects as `dastarkhwan_app` (`DB_RUNTIME_USER`/`DB_RUNTIME_PASSWORD`
+      switched, `RLS_ENABLED=true`), executed as the activation
+      checklist §9 in order — not a flag flip. *Verify:* the PostgreSQL
+      verification suite is green and a spot check as the runtime role
+      with no session variables returns zero rows from a tenant table.
+- [ ] **Secrets rotated.** Live `JWT_SIGNING_KEY`,
+      `TOTP_ENCRYPTION_KEY`, `POSTGRES_PASSWORD`,
+      `POSTGRES_APP_PASSWORD`, seed-admin password and backup
+      passphrase are fresh production values, never anything that has
+      appeared in Git history. *Verify:* generated at go-live per §1,
+      seed variables blank, first admin signs in with production
+      credentials + TOTP.
+- [ ] **Platform host and first-admin MFA live** (§2 step 5 verified).
 
 ---
 
 ## 5. Backup
 
-One database holds everything, so one logical dump is a complete backup. Take dumps
-with `pg_dump` in **custom format** (`-Fc`: compressed, supports selective and
-parallel restore) from inside the running stack — no host port or local PostgreSQL
-install needed:
+`deploy/backup/backup.sh` captures **database + media as one set**
+(custom-format dump, media archive, manifest, SHA-256 checksums,
+optional AES-256 encryption, optional off-host copy, retention
+7 daily / 4 weekly). A database-only dump is **not** a complete
+backup: media URLs would 404 after restore.
 
 ```bash
-mkdir -p backups
-docker compose exec -T db pg_dump -U dastarkhwan -d dastarkhwan_db -Fc \
-  > backups/dastarkhwan-$(date +%F-%H%M).dump
+deploy/backup/backup.sh        # manual set (also before every deploy/migration)
 ```
 
-Policy:
-
-- **Schedule:** nightly, plus a manual dump immediately before every deployment and
-  every migration run.
-- **Retention:** keep the last 7 nightly dumps on the host and copy each dump off the
-  host (object storage or a second machine) the same night — a backup that only exists
-  on the deployment host is not a backup. Keep the last 4 weekly dumps off-site.
-- **RPO:** up to 24 hours of data (nightly cadence). **RTO:** restore of a dump of
-  this size is minutes; the full procedure in §6 is under an hour including checks.
-- Also back up the `.env` secrets (§1) in the secrets manager — a database restore
-  without the matching `TOTP_ENCRYPTION_KEY` loses platform MFA.
-
-Verify every dump is non-empty and readable before relying on it (`pg_restore`
-without a file argument reads the archive from stdin, which the host redirect feeds
-through `docker compose exec`):
-
-```bash
-docker compose exec -T db pg_restore --list < backups/<file>.dump | head
-```
-
----
+Schedule it nightly (cron or systemd examples in `deploy/backup/`),
+configure encryption + an off-host destination in the backup env file
+(outside git — `deploy/backup/backup.env.example`), and watch
+`backups/last-success.txt` / the failure webhook. Policy: **RPO** up
+to 24 h (nightly cadence, accepted trade-off), **RTO** under an hour
+including checks. Also keep `.env` in the secrets manager — a restore
+without the matching `TOTP_ENCRYPTION_KEY` loses platform MFA.
+Detail: `deploy/backup/README.md`.
 
 ## 6. Restore
 
-> ⚠️ Restoring **overwrites** the current database. Per the repository's house rules
-> this is a destructive operation: it requires explicit Project Owner approval, a
-> positively identified target (host, database name, environment), and a fresh backup
-> of the current state first (§5) so the restore itself can be undone.
+> ⚠️ Restoring **overwrites** the current database and media root.
+> Production restores require explicit Project Owner approval and a
+> positively identified target. The script enforces a typed
+> confirmation, verifies checksums first, and takes a safety backup
+> of the current state before overwriting anything.
 
 ```bash
-# 1. Stop the writers
-docker compose stop web
-
-# 2. Safety backup of the current state
-docker compose exec -T db pg_dump -U dastarkhwan -d dastarkhwan_db -Fc \
-  > backups/pre-restore-$(date +%F-%H%M).dump
-
-# 3. Restore (--clean drops existing objects first; --if-exists keeps it idempotent)
-docker compose exec -T db pg_restore -U dastarkhwan -d dastarkhwan_db \
-  --clean --if-exists --no-owner < backups/<chosen>.dump
-
-# 4. Bring the app back and verify
-docker compose up -d web
-curl -f http://localhost:8080/health/ready
+RESTORE_CONFIRM=dastarkhwan_db \
+  deploy/backup/restore.sh backups/daily/dastarkhwan-<stamp>.tar[.enc]
 ```
 
-`--no-owner` keeps the restore working when it runs as the `dastarkhwan` role that owns
-the compose database. After step 4, sign in as a tenant user and as a platform admin
-and confirm recent records (an order of the day, the newest subscription invoice) look
-as expected for the dump's timestamp — data is only as fresh as the dump.
+It stops web, restores DB (`--clean --if-exists --no-owner`) and media
+(replace — deleted files do not resurrect), checks the nine module
+schemas, restarts web, and reports whether the `dastarkhwan_app` role
+exists. **Post-activation restores** must then re-verify the app
+role's grants and RLS policies (activation checklist §9) before
+serving tenant traffic; the script reports, it never changes roles.
+Afterwards sign in as a tenant user and a platform admin and confirm
+recent records match the set's timestamp — data is only as fresh as
+the backup. **Full-host loss:** fresh clone, recreate `.env` from the
+secrets manager, `docker compose up -d db`, restore the newest
+off-host set, then `docker compose up -d` (migrations are already in
+the dump; do not re-run §3 unless the dump predates the code).
 
-**Full-host loss:** on a fresh host, `git clone`, recreate `.env` from the secrets
-manager, `docker compose up -d db`, then run step 3 against the new (empty) database —
-omit `--clean --if-exists` on an empty target — then §3 migrations are **not** needed
-(the dump already contains the migrated schema and history tables), and start the web
-container.
+## 7. Restore drill (before go-live, then quarterly)
 
----
-
-## 7. Restore drill (do this before go-live, then quarterly)
-
-A backup that has never been restored is a hope, not a backup. Drill, on the staging
-stack or a throwaway compose project (`docker compose -p drill up -d db`):
-
-1. Take a production dump per §5 and copy it to the drill host.
-2. Restore it per §6 into the empty drill database.
-3. Start the web container against the drill database with the **same** `.env` secrets.
-4. Verify: `/health/ready` is green, a known tenant can sign in, plan/invoice counts
-   match the source (`SELECT count(*) FROM subscription."SUB_Invoices";` on both sides).
-5. Record the drill: date, dump file, who ran it, result — one line in the operations
-   log. A failed drill is a P1 incident against the backup policy, not a footnote.
-
----
+Restore the newest set into a throwaway target (direct mode, see
+`deploy/backup/README.md`), verify `/health/ready`, a known tenant
+sign-in, plan/invoice counts against the source, and a known media
+file (logo + a payment proof). Record date, set, who, result in the
+operations log. A failed drill is a P1 against the backup policy.
 
 ## 8. Known limits of this minimum stack
 
-- Single host, single PostgreSQL 18 container: no failover, no point-in-time recovery
-  (PITR/WAL archiving is future work — the RPO above is the accepted trade-off).
-- TLS, proxying, and log shipping are the operator's reverse-proxy concern (§4);
-  application logs are the containers' stdout (`docker compose logs`).
-- Row-level security stays off in this stack (`Access:Rls:Enabled`, default off)
-  until the D-033 go-live gate is executed — see the go-live gates in §4 and
-  `docs/RLS-IMPLEMENTATION-PLAN.md`. The policy migrations now exist (D-079);
-  turning the flag on before they are **applied**, the app role is created, and
-  the connection string points at it is not a supported state — activation is
-  the plan's §9 checklist, in order, not a flag flip.
+- Single host, single PostgreSQL container: no failover, no
+  point-in-time recovery (24 h RPO is the accepted trade-off).
+- Exactly one proxy hop (Caddy). A CDN or second proxy in front
+  changes client-IP attribution and platform ingress — re-review
+  forwarded-header trust before adding one.
+- No wildcard certificates: each custom-domain host (apex, `www`)
+  is verified, activated and certificated individually.
+- Logs are container stdout with compose rotation (10 MB × 3 per
+  service); no log shipping or metrics export yet — the external
+  health/disk alerts in §4 are the minimum operating signal.
+- RLS stays off (`RLS_ENABLED=false`) until the D-033 activation act;
+  the app refuses Production startup in that state unless staging
+  explicitly sets `RLS_REQUIRE_IN_PRODUCTION=false`.

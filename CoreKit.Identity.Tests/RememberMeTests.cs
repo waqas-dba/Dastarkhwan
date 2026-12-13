@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Reflection;
+using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text.Json;
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Repositories;
@@ -184,6 +187,294 @@ public sealed class RememberMeTests : IDisposable
             IdentityErrorKind.Forbidden, "auth.mfa_enrollment_required");
     }
 
+    // ---- AUTH-BE-01: concurrent rotation is a retryable 409 ----
+
+    [Fact]
+    public async Task TenantRefresh_ConcurrentRotationWithinGrace_Is409_FamilyAlive_RetryWithRotatedTokenSucceeds()
+    {
+        var login = ResultAssert.Ok(await CreateAuthService().LoginAsync(
+            new LoginRequest { Email = StaffEmail, Password = StaffPassword }));
+        var rotated = ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = login.RefreshToken }));
+
+        // The losing tab re-presents the just-rotated token inside grace.
+        ResultAssert.Fails(await CreateAuthService().RefreshAsync(
+                new RefreshTokenRequest { RefreshToken = login.RefreshToken }),
+            IdentityErrorKind.Conflict, "auth.refresh_concurrent");
+
+        // Family alive: retrying with the rotated token succeeds.
+        ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = rotated.RefreshToken }));
+    }
+
+    [Fact]
+    public async Task TenantRefresh_ReplayAfterGrace_Is401_AndFamilyRevoked()
+    {
+        var login = ResultAssert.Ok(await CreateAuthService().LoginAsync(
+            new LoginRequest { Email = StaffEmail, Password = StaffPassword }));
+        var rotated = ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = login.RefreshToken }));
+
+        _env.Time.Advance(TimeSpan.FromSeconds(11)); // beyond the 10s grace
+        ResultAssert.Fails(await CreateAuthService().RefreshAsync(
+                new RefreshTokenRequest { RefreshToken = login.RefreshToken }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+
+        // Replay revoked the whole family, successor included.
+        ResultAssert.Fails(await CreateAuthService().RefreshAsync(
+                new RefreshTokenRequest { RefreshToken = rotated.RefreshToken }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+    }
+
+    [Fact]
+    public async Task PlatformRefresh_ConcurrentRotationWithinGrace_Is409_FamilyAlive()
+    {
+        var login = ResultAssert.Ok(await CreatePlatformAuthService().LoginAsync(
+            new PlatformAuthRequest(StaffEmail, StaffPassword, RememberMe: true)));
+        var rotated = ResultAssert.Ok(await CreatePlatformAuthService().RefreshAsync(login.RefreshToken));
+
+        ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(login.RefreshToken),
+            IdentityErrorKind.Conflict, "auth.refresh_concurrent");
+
+        ResultAssert.Ok(await CreatePlatformAuthService().RefreshAsync(rotated.RefreshToken));
+    }
+
+    [Fact]
+    public async Task PlatformRefresh_ReplayAfterGrace_Is401_AndFamilyRevoked()
+    {
+        var login = ResultAssert.Ok(await CreatePlatformAuthService().LoginAsync(
+            new PlatformAuthRequest(StaffEmail, StaffPassword, RememberMe: true)));
+        var rotated = ResultAssert.Ok(await CreatePlatformAuthService().RefreshAsync(login.RefreshToken));
+
+        _env.Time.Advance(TimeSpan.FromSeconds(11));
+        ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(login.RefreshToken),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+        ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(rotated.RefreshToken),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+    }
+
+    // ---- MFA confirm: AUTH-BE-02 rememberMe + AUTH-PL-10 revocation ----
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlatformConfirm_RememberMeMode_IssuesLikeLogin_AndRevokesPreEnrollmentFamily(bool? rememberMe)
+    {
+        // A remembered platform family minted under password-only trust.
+        var preEnrollment = ResultAssert.Ok(await CreatePlatformAuthService().LoginAsync(
+            new PlatformAuthRequest(StaffEmail, StaffPassword, RememberMe: true)));
+        var secret = await StageEnrollmentSecretAsync();
+
+        var confirmed = ResultAssert.Ok(await CreatePlatformAuthService().ConfirmMfaEnrollmentAsync(
+            new PlatformAuthRequest(StaffEmail, StaffPassword, CurrentCode(secret), RememberMe: rememberMe)));
+
+        Assert.False(string.IsNullOrWhiteSpace(confirmed.AccessToken));
+        if (rememberMe is null)
+        {
+            Assert.Null(confirmed.RefreshToken);
+        }
+        else
+        {
+            Assert.False(string.IsNullOrWhiteSpace(confirmed.RefreshToken));
+            Assert.Equal(rememberMe.Value, confirmed.RefreshPersistent);
+            var row = await SingleTokenRowAsync(confirmed.RefreshToken!);
+            Assert.Equal(RefreshTokenPurposes.Platform, row.Purpose);
+            Assert.Equal(rememberMe.Value, row.Persistent);
+            Assert.Null(row.RevokedAt);
+            // The post-enrollment family refreshes.
+            ResultAssert.Ok(await CreatePlatformAuthService().RefreshAsync(confirmed.RefreshToken));
+        }
+
+        // AUTH-PL-10: the pre-enrollment cookie is dead after confirm.
+        var preRow = await SingleTokenRowAsync(preEnrollment.RefreshToken!);
+        Assert.NotNull(preRow.RevokedAt);
+        Assert.Equal(RefreshTokenRevokedReasons.MfaEnrolled, preRow.RevokedReason);
+        ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(preEnrollment.RefreshToken),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+    }
+
+    [Fact]
+    public async Task PlatformConfirm_WithTenantAudienceSessionPresented_IsRefused()
+    {
+        // AUTH-PL-01 defense-in-depth: anonymous confirm is the
+        // setup-with-token flow, but a presented tenant-audience session
+        // (even carrying platform_admin) must not confirm enrollment.
+        var secret = await StageEnrollmentSecretAsync();
+
+        ResultAssert.Fails(
+            await CreatePlatformAuthService(sessionAudience: "remember-me-tests")
+                .ConfirmMfaEnrollmentAsync(new PlatformAuthRequest(
+                    StaffEmail, StaffPassword, CurrentCode(secret))),
+            IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+
+        using var db = _env.NewContext();
+        var staff = await db.Users.AsNoTracking().SingleAsync(u => u.Id == _env.StaffUserId);
+        Assert.False(staff.PlatformTotpEnabled);
+    }
+
+    // ---- REV-C-02: confirm bumps SecurityVersion atomically ----
+
+    [Fact]
+    public async Task PlatformConfirm_BumpsSecurityVersion_PreEnrollmentAccessTokenStale_TenantFamilySurvives()
+    {
+        var preEnrollment = ResultAssert.Ok(await CreatePlatformAuthService().LoginAsync(
+            new PlatformAuthRequest(StaffEmail, StaffPassword, RememberMe: true)));
+        var tenant = ResultAssert.Ok(await CreateAuthService().LoginAsync(
+            new LoginRequest { Email = StaffEmail, Password = StaffPassword, RememberMe = true }));
+        var preSecVer = SecVerClaim(preEnrollment.AccessToken!);
+
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        cache.Set(SecurityVersionCacheKeys.For(_env.StaffUserId),
+            (preSecVer, true, false), TimeSpan.FromMinutes(5));
+
+        var secret = await StageEnrollmentSecretAsync();
+        var confirmed = ResultAssert.Ok(await CreatePlatformAuthService(cache: cache)
+            .ConfirmMfaEnrollmentAsync(new PlatformAuthRequest(
+                StaffEmail, StaffPassword, CurrentCode(secret), RememberMe: true)));
+
+        // The enable update bumped the version: the pre-enrollment access
+        // token's secver no longer matches the account (validation fails
+        // closed), the confirmed session carries the new version, and the
+        // cached triple was dropped.
+        using (var db = _env.NewContext())
+        {
+            var staff = await db.Users.AsNoTracking().SingleAsync(u => u.Id == _env.StaffUserId);
+            Assert.Equal(preSecVer + 1, staff.SecurityVersion);
+            Assert.True(staff.PlatformTotpEnabled);
+        }
+        Assert.Equal(preSecVer + 1, SecVerClaim(confirmed.AccessToken!));
+        Assert.False(cache.TryGetValue(SecurityVersionCacheKeys.For(_env.StaffUserId), out _));
+
+        // Pre-enrollment platform family is dead; the TENANT family
+        // survives (refresh re-reads the current version and rotates).
+        ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(preEnrollment.RefreshToken),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+        ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = tenant.RefreshToken }));
+        ResultAssert.Ok(await CreatePlatformAuthService().RefreshAsync(confirmed.RefreshToken));
+    }
+
+    // ---- REV-C-06: must-change refusals, distinct, no session ----
+
+    [Fact]
+    public async Task PlatformLogin_MustChangePassword_IsDistinctRefusal_NoFamilyIssued()
+    {
+        await SetMustChangePasswordAsync(true);
+        ResultAssert.Fails(await CreatePlatformAuthService(requireMfa: true).LoginAsync(
+                new PlatformAuthRequest(StaffEmail, StaffPassword, RememberMe: true)),
+            IdentityErrorKind.Forbidden, "auth.must_change_password");
+        Assert.DoesNotContain(await AllTokenRowsAsync(),
+            r => r.Purpose == RefreshTokenPurposes.Platform && r.RevokedAt is null);
+    }
+
+    [Fact]
+    public async Task PlatformRefresh_MustChangePassword_IsDistinctRefusal()
+    {
+        var login = ResultAssert.Ok(await CreatePlatformAuthService().LoginAsync(
+            new PlatformAuthRequest(StaffEmail, StaffPassword, RememberMe: true)));
+        await SetMustChangePasswordAsync(true);
+        ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(login.RefreshToken),
+            IdentityErrorKind.Forbidden, "auth.must_change_password");
+    }
+
+    [Fact]
+    public async Task PlatformConfirm_MustChangePassword_RefusesBeforeConsumingCode()
+    {
+        var secret = await StageEnrollmentSecretAsync();
+        await SetMustChangePasswordAsync(true);
+        ResultAssert.Fails(await CreatePlatformAuthService().ConfirmMfaEnrollmentAsync(
+                new PlatformAuthRequest(StaffEmail, StaffPassword, CurrentCode(secret))),
+            IdentityErrorKind.Forbidden, "auth.must_change_password");
+        using (var db = _env.NewContext())
+            Assert.False((await db.Users.AsNoTracking()
+                .SingleAsync(u => u.Id == _env.StaffUserId)).PlatformTotpEnabled);
+
+        // The TOTP step was not consumed: after rotation the same code confirms.
+        await SetMustChangePasswordAsync(false);
+        ResultAssert.Ok(await CreatePlatformAuthService().ConfirmMfaEnrollmentAsync(
+            new PlatformAuthRequest(StaffEmail, StaffPassword, CurrentCode(secret))));
+    }
+
+    private async Task SetMustChangePasswordAsync(bool value)
+    {
+        using var db = _env.NewContext();
+        var staff = await db.Users.SingleAsync(u => u.Id == _env.StaffUserId);
+        staff.MustChangePassword = value;
+        await db.SaveChangesAsync();
+    }
+
+    private static int SecVerClaim(string jwt)
+    {
+        var payload = jwt.Split('.')[1].Replace('-', '+').Replace('_', '/');
+        payload = payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=');
+        using var doc = JsonDocument.Parse(Convert.FromBase64String(payload));
+        var claim = doc.RootElement.GetProperty("secver");
+        return claim.ValueKind == JsonValueKind.Number
+            ? claim.GetInt32()
+            : int.Parse(claim.GetString()!);
+    }
+
+    // ---- REV-A-03: 409 only while the family is alive; skew clamp ----
+
+    [Fact]
+    public async Task TenantRefresh_ConcurrentToken_ButFamilyDead_Is401Not409()
+    {
+        var login = ResultAssert.Ok(await CreateAuthService().LoginAsync(
+            new LoginRequest { Email = StaffEmail, Password = StaffPassword }));
+        var rotated = ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = login.RefreshToken }));
+        // Family ends (logout with the successor) inside the grace window.
+        ResultAssert.Ok(await CreateAuthService().LogoutAsync(
+            new RefreshTokenRequest { RefreshToken = rotated.RefreshToken }));
+
+        ResultAssert.Fails(await CreateAuthService().RefreshAsync(
+                new RefreshTokenRequest { RefreshToken = login.RefreshToken }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+    }
+
+    [Fact]
+    public async Task TenantRefresh_FutureRevokedAtWithinGrace_IsStill409()
+    {
+        var login = ResultAssert.Ok(await CreateAuthService().LoginAsync(
+            new LoginRequest { Email = StaffEmail, Password = StaffPassword }));
+        var rotated = ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = login.RefreshToken }));
+        await ShiftRevokedAtAsync(login.RefreshToken, TimeSpan.FromSeconds(5));
+
+        ResultAssert.Fails(await CreateAuthService().RefreshAsync(
+                new RefreshTokenRequest { RefreshToken = login.RefreshToken }),
+            IdentityErrorKind.Conflict, "auth.refresh_concurrent");
+        ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = rotated.RefreshToken }));
+    }
+
+    [Fact]
+    public async Task TenantRefresh_FutureRevokedAtBeyondGrace_IsReplay401()
+    {
+        var login = ResultAssert.Ok(await CreateAuthService().LoginAsync(
+            new LoginRequest { Email = StaffEmail, Password = StaffPassword }));
+        var rotated = ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = login.RefreshToken }));
+        await ShiftRevokedAtAsync(login.RefreshToken, TimeSpan.FromSeconds(60));
+
+        ResultAssert.Fails(await CreateAuthService().RefreshAsync(
+                new RefreshTokenRequest { RefreshToken = login.RefreshToken }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+        ResultAssert.Fails(await CreateAuthService().RefreshAsync(
+                new RefreshTokenRequest { RefreshToken = rotated.RefreshToken }),
+            IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
+    }
+
+    private async Task ShiftRevokedAtAsync(string rawToken, TimeSpan shift)
+    {
+        var hash = CreateTokens().HashRefreshToken(rawToken);
+        using var db = _env.NewContext();
+        var row = await db.RefreshTokens.SingleAsync(t => t.TokenHash == hash);
+        row.RevokedAt = _env.Time.GetUtcNow().UtcDateTime + shift;
+        await db.SaveChangesAsync();
+    }
+
     // ---- cross-purpose ----
 
     [Fact]
@@ -274,7 +565,7 @@ public sealed class RememberMeTests : IDisposable
             NullLogger<AuthService>.Instance);
     }
 
-    private IPlatformAuthService CreatePlatformAuthService(bool requireMfa = false)
+    private IPlatformAuthService CreatePlatformAuthService(bool requireMfa = false, string? sessionAudience = null, IMemoryCache? cache = null)
     {
         var db = _env.NewContext();
         var userRepository = new UserRepository(db);
@@ -317,9 +608,81 @@ public sealed class RememberMeTests : IDisposable
             _env.Time, new FakeIdentityAdminAuthorizer(), new FakeCurrentUserService(),
             nullLogger, new StubAuditRecorder(),
             new PlatformTokenRevocation(new MemoryCache(new MemoryCacheOptions())),
-            new TestHttpContextAccessor(), null, new PlatformAuthRequestValidator()
+            SessionAccessor(sessionAudience), cache, new PlatformAuthRequestValidator()
         ]);
         return (IPlatformAuthService)service;
+    }
+
+    private TestHttpContextAccessor SessionAccessor(string? audience)
+    {
+        if (audience is null)
+            return new TestHttpContextAccessor();
+        return new TestHttpContextAccessor
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(new ClaimsIdentity(
+                    new[]
+                    {
+                        new Claim("sub", _env.StaffUserId.ToString()),
+                        new Claim("aud", audience),
+                        new Claim("platform_admin", "true"),
+                    }, "test"))
+            }
+        };
+    }
+
+    /// <summary>Stages a not-yet-enabled TOTP secret exactly as
+    /// BeginEnrollmentCoreAsync leaves it, returning the raw secret.</summary>
+    private async Task<string> StageEnrollmentSecretAsync()
+    {
+        var totpCtor = TotpType.GetConstructor(
+            [typeof(IOptions<JwtOptions>), typeof(TimeProvider), typeof(IOptions<PlatformTotpOptions>)])!;
+        var totp = totpCtor.Invoke(
+        [
+            Options.Create(Jwt()), _env.Time,
+            Options.Create(new PlatformTotpOptions())
+        ]);
+        var secret = (string)TotpType.GetMethod("CreateSecret")!.Invoke(totp, null)!;
+        var protectedSecret = (string)TotpType.GetMethod("ProtectSecret")!.Invoke(totp, [secret])!;
+        using var db = _env.NewContext();
+        var staff = await db.Users.SingleAsync(u => u.Id == _env.StaffUserId);
+        staff.PlatformTotpSecret = protectedSecret;
+        staff.PlatformTotpEnabled = false;
+        staff.PlatformTotpLastUsedStep = null;
+        await db.SaveChangesAsync();
+        return secret;
+    }
+
+    private string CurrentCode(string secret)
+        => CodeForStep(secret, _env.Time.GetUtcNow().ToUnixTimeSeconds() / 30);
+
+    private static string CodeForStep(string secret, long step)
+    {
+        var key = Base32Decode(secret);
+        var counter = new byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64BigEndian(counter, step);
+        var hash = HMACSHA1.HashData(key, counter);
+        var index = hash[^1] & 0x0f;
+        var value = (BinaryPrimitives.ReadUInt32BigEndian(hash.AsSpan(index, 4)) & 0x7fffffff) % 1_000_000;
+        return value.ToString("D6");
+    }
+
+    private static byte[] Base32Decode(string text)
+    {
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        var bytes = new List<byte>();
+        uint buffer = 0;
+        var bits = 0;
+        foreach (var raw in text.TrimEnd('='))
+        {
+            buffer = (buffer << 5) | (uint)alphabet.IndexOf(char.ToUpperInvariant(raw));
+            bits += 5;
+            if (bits < 8) continue;
+            bytes.Add((byte)(buffer >> (bits - 8)));
+            bits -= 8;
+        }
+        return bytes.ToArray();
     }
 
     private async Task<RefreshToken> SingleTokenRowAsync(string rawToken)

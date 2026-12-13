@@ -48,54 +48,150 @@ public static class WhatsAppLinkComposer
     }
 
     /// <summary>
-    /// The staff-plane message from the full order detail: order number,
-    /// each line as "name ×qty", the total, the fulfilment (order type) and
-    /// the delivery address when the order carries one.
+    /// The staff-plane message from the full order detail (Phase 2, L4 F-3
+    /// completeness): order reference, customer, every line with variant,
+    /// modifiers, quantity, line note and line total, order note, type,
+    /// delivery address + instructions, total and the cash still to pay.
+    /// A reader must be able to fulfil/verify the order from this message
+    /// alone; the portal remains the system of record.
     /// </summary>
     public static string ComposeOrderMessage(OrderDetailDto order)
     {
-        var lines = new List<string> { $"Order {order.OrderNumber}" };
+        var lines = new List<string>
+        {
+            $"Order {order.OrderNumber}",
+            $"Customer: {Clean(order.CustomerName)} ({Clean(order.CustomerPhone)})",
+        };
         foreach (var item in order.Items)
-            lines.Add($"{item.ProductName} ×{item.Quantity}");
-        lines.Add($"Total: {order.Currency} {order.Total.ToString("0.00", CultureInfo.InvariantCulture)}");
-        lines.Add($"Fulfilment: {order.OrderType}");
+        {
+            lines.Add(LineText(item.ProductName, item.VariantName, item.Quantity,
+                item.Modifiers.Select(m => (m.ModifierName, m.PriceDelta)),
+                item.Notes, order.Currency, item.LineTotal));
+        }
+        if (!string.IsNullOrWhiteSpace(order.Notes))
+            lines.Add($"Order note: {Clean(order.Notes)}");
+        lines.Add($"Type: {TypeText(order.OrderType)}");
         if (!string.IsNullOrWhiteSpace(order.DeliveryAddress))
-            lines.Add($"Delivery address: {order.DeliveryAddress}");
-        lines.Add($"Status: {order.Status}");
+            lines.Add($"Delivery address: {Clean(order.DeliveryAddress)}");
+        if (!string.IsNullOrWhiteSpace(order.DeliveryInstructions))
+            lines.Add($"Delivery instructions: {Clean(order.DeliveryInstructions)}");
+        lines.Add($"Total: {Money(order.Currency, order.Total)}");
+        lines.Add(PaymentText(order.OrderType, order.PaymentIntent, order.Currency,
+            order.Total - (order.AmountPaid - order.AmountRefunded)));
+        lines.Add($"Status: {StatusText(order.Status)}");
         return string.Join("\n", lines);
     }
 
     /// <summary>
-    /// The public-plane message from the customer's own receipt projection
-    /// (the id-free public DTO): the same readable shape. The public
-    /// projection deliberately carries no delivery address, so that line is
-    /// absent here — the customer composing this message knows their own
-    /// address, and the store sees it on the order itself. A dine-in
-    /// order additionally names its table (public-ordering program):
-    /// the receipt's TableName is resolved server-side from the order's
-    /// own table association, never supplied by the customer, so the
-    /// shop can match the message to the table at a glance. The
-    /// message stays minimal — no customer name, phone, address or
-    /// coordinates ever join it.
+    /// The public-plane message from the customer's own phone-gated receipt
+    /// (Phase 2, L4 F-3): the same completeness as the staff message —
+    /// variant, modifiers, quantities, line notes/totals, branch, type,
+    /// delivery address + instructions, order note, customer name, total
+    /// and the cash-on-delivery / cash-at-counter amount still to pay — so
+    /// the shop can fulfil from WhatsApp alone if it works that way. The
+    /// header states the order is already placed/saved in the shop system:
+    /// this message is the customer pressing Send in WhatsApp, never a
+    /// claim that WhatsApp placed or sent anything by itself, and the
+    /// order exists in the portal whether or not the message is sent.
+    /// Every customer/staff-entered text is line-break-collapsed so it
+    /// cannot forge extra message lines.
     /// </summary>
     public static string ComposeOrderMessage(PublicOrderReceiptDto receipt, string storeName)
     {
-        var lines = new List<string> { $"Order {receipt.OrderNumber} — {storeName}" };
+        var lines = new List<string>
+        {
+            $"Order placed: {receipt.OrderNumber} — {Clean(storeName)}",
+            "This order is saved in the shop system. I am sending it on WhatsApp also.",
+        };
+        if (!string.IsNullOrWhiteSpace(receipt.BranchName))
+            lines.Add($"Branch: {Clean(receipt.BranchName)}");
+        if (!string.IsNullOrWhiteSpace(receipt.CustomerName))
+            lines.Add($"Customer: {Clean(receipt.CustomerName)}");
         foreach (var item in receipt.Items)
-            lines.Add($"{item.ProductName} ×{item.Quantity}");
-        lines.Add($"Total: {receipt.Currency} {receipt.Total.ToString("0.00", CultureInfo.InvariantCulture)}");
-        lines.Add($"Fulfilment: {receipt.OrderType}");
+        {
+            lines.Add(LineText(item.ProductName, item.VariantName, item.Quantity,
+                item.Modifiers.Select(m => (m.ModifierName, m.PriceDelta)),
+                item.Notes, receipt.Currency, item.LineTotal));
+        }
+        if (!string.IsNullOrWhiteSpace(receipt.Notes))
+            lines.Add($"Order note: {Clean(receipt.Notes)}");
+        lines.Add($"Type: {TypeText(receipt.OrderType)}");
         if (receipt.OrderType == OrderType.DineIn
             && !string.IsNullOrWhiteSpace(receipt.TableName))
-            // The table name is staff-entered display text: collapse
-            // any line breaks — CR/LF plus the Unicode line/paragraph
-            // separators (U+2028/U+2029) and NEL (U+0085), which some
-            // renderers also break lines on — so it can never forge
-            // extra message lines in the composed text.
-            lines.Add($"Dine-in — Table {CollapseLineBreaks(receipt.TableName)}");
-        lines.Add($"Status: {receipt.Status}");
+            lines.Add($"Dine-in — Table {Clean(receipt.TableName)}");
+        if (!string.IsNullOrWhiteSpace(receipt.DeliveryAddress))
+            lines.Add($"Delivery address: {Clean(receipt.DeliveryAddress)}");
+        if (!string.IsNullOrWhiteSpace(receipt.DeliveryInstructions))
+            lines.Add($"Delivery instructions: {Clean(receipt.DeliveryInstructions)}");
+        if (receipt.DeliveryCharge > 0)
+            lines.Add($"Delivery charge: {Money(receipt.Currency, receipt.DeliveryCharge)}");
+        lines.Add($"Total: {Money(receipt.Currency, receipt.Total)}");
+        lines.Add(PaymentText(receipt.OrderType, receipt.PaymentIntent,
+            receipt.Currency, receipt.OutstandingAmount));
+        lines.Add($"Status: {StatusText(receipt.Status)}");
         return string.Join("\n", lines);
     }
+
+    private static string LineText(string productName, string? variantName, int quantity,
+        IEnumerable<(string Name, decimal PriceDelta)> modifiers, string? notes,
+        string currency, decimal lineTotal)
+    {
+        var text = $"{Clean(productName)}";
+        if (!string.IsNullOrWhiteSpace(variantName))
+            text += $" ({Clean(variantName)})";
+        text += $" ×{quantity} — {Money(currency, lineTotal)}";
+        var mods = modifiers
+            .Select(m => m.PriceDelta > 0
+                ? $"{Clean(m.Name)} (+{Money(currency, m.PriceDelta)})"
+                : Clean(m.Name))
+            .ToArray();
+        if (mods.Length > 0)
+            text += $"\n  + {string.Join(", ", mods)}";
+        if (!string.IsNullOrWhiteSpace(notes))
+            text += $"\n  Note: {Clean(notes)}";
+        return text;
+    }
+
+    private static string Money(string currency, decimal amount)
+        => $"{currency} {amount.ToString("0.00", CultureInfo.InvariantCulture)}";
+
+    /// <summary>Cash truth (COD-only product): what is still to pay and how.
+    /// Never claims paid when money is outstanding; a zero/settled balance
+    /// says so plainly.</summary>
+    private static string PaymentText(OrderType type, OrderPaymentIntent? intent,
+        string currency, decimal outstanding)
+    {
+        if (outstanding <= 0)
+            return "Payment: Paid";
+        return type == OrderType.Delivery || intent == OrderPaymentIntent.CashOnDelivery
+            ? $"Pay cash on delivery: {Money(currency, outstanding)}"
+            : $"Pay cash at counter: {Money(currency, outstanding)}";
+    }
+
+    private static string TypeText(OrderType type) => type switch
+    {
+        OrderType.Delivery => "Delivery",
+        OrderType.Takeaway => "Takeaway",
+        OrderType.DineIn => "Dine-in",
+        OrderType.WalkIn => "Walk-in",
+        _ => type.ToString(),
+    };
+
+    /// <summary>Plain words, never the raw enum (low-literacy readers).</summary>
+    private static string StatusText(OrderStatus status) => status switch
+    {
+        OrderStatus.PendingConfirmation => "Placed — waiting for the shop to confirm",
+        OrderStatus.Confirmed => "Confirmed by the shop",
+        OrderStatus.Preparing => "Being prepared",
+        OrderStatus.Ready => "Ready",
+        OrderStatus.Completed => "Completed",
+        OrderStatus.Cancelled => "Cancelled",
+        OrderStatus.Rejected => "Rejected by the shop",
+        _ => status.ToString(),
+    };
+
+    private static string Clean(string? text)
+        => string.IsNullOrWhiteSpace(text) ? string.Empty : CollapseLineBreaks(text);
 
     private static string CollapseLineBreaks(string text)
     {

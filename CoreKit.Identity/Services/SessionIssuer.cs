@@ -154,7 +154,7 @@ public sealed class SessionIssuer : ISessionIssuer
                 return IdentityErrors.InvalidRefreshToken;
             }
             if (rotation is RotationResult.ConcurrentRotation)
-                return IdentityErrors.InvalidRefreshToken;
+                return IdentityErrors.RefreshConcurrent;
             return failure;
         }
 

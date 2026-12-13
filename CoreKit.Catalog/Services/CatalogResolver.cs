@@ -5,6 +5,8 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CoreKit.Catalog.Services;
 
@@ -31,6 +33,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     private readonly ISubscriptionEntitlementReader _entitlements;
     private readonly IBranchResolver _branches;
     private readonly IRlsSystemScope? _rls;
+    private readonly IMemoryCache? _cache;
 
     // The cross-module ports are REQUIRED (N-26): as optional parameters an
     // unwired composition compiled, started, and then answered every public
@@ -44,7 +47,9 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     // makes the system-scope wrap a no-op while RLS is off.
     public CatalogResolver(CatalogDbContext db, IStorePublicLookup lookup,
         ISubscriptionEntitlementReader entitlements, IBranchResolver branches,
-        IRlsSystemScope? rls = null)
+        IRlsSystemScope? rls = null,
+        [FromKeyedServices(CatalogServiceCollectionExtensions.PublishedMenuCacheKey)]
+        IMemoryCache? cache = null)
     {
         _db = db;
         ArgumentNullException.ThrowIfNull(lookup);
@@ -54,6 +59,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         _entitlements = entitlements;
         _branches = branches;
         _rls = rls;
+        // Phase 2 (PERF-02): in-memory cache of IMMUTABLE published-snapshot
+        // content, keyed by snapshot id (see LoadSnapshotContentAsync).
+        // Optional so existing test constructions keep compiling; DI always
+        // supplies Catalog's DEDICATED bounded cache (keyed registration in
+        // AddCatalog — never the shared security-cache singleton, review
+        // R1-03/R3-02). Null = the pre-cache behaviour, never a
+        // correctness change.
+        _cache = cache;
     }
 
     // ---------------------------------------------------------------------------
@@ -103,86 +116,166 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             && entitlement.BooleanValue == true ? store : null;
     }
 
+    /// <summary>The winning menu's identity facts a read needs beside the
+    /// frozen content: version (order-code scope + provenance) and publish
+    /// time. Projected from the menu row — never the snapshot blob.</summary>
+    private sealed record PublishedMenuMeta(
+        Guid MenuId, Guid SnapshotId, int PublishedVersion, DateTime? PublishedAtUtc);
+
     /// <summary>
     /// Finds the store's servable published menu for this read: among the
     /// store's menus that HAVE a published snapshot, the default menu wins,
     /// then display order (the MVP serves one menu publicly — the store's
     /// primary published menu). A branch read additionally requires the menu
-    /// to be assigned to that branch (empty assignment = all branches). The
-    /// menu's snapshot row is loaded by its pointer — one query for the menu,
-    /// one batch query for all candidate snapshots (§4.4); nothing is cached
-    /// (a cached answer could keep serving a menu the merchant just unpublished
-    /// by re-publishing).
+    /// to be assigned to that branch (empty assignment = all branches).
+    ///
+    /// Phase 2 (PERF-02) shape: ONE projected candidate query (menu id /
+    /// snapshot pointer / version — no Content blob), then candidates are
+    /// tried IN ORDER and only the winning snapshot's content is loaded
+    /// (from the in-memory cache when warm). The previous shape batch-loaded
+    /// EVERY candidate's full snapshot blob on every anonymous read. The
+    /// branch-assignment leg lives inside the frozen content, so a
+    /// branch read may load a higher-ranked menu's content only to skip it —
+    /// still never more than the old shape, and cached after first touch.
+    /// AnyUsable distinguishes "published but not assigned to this branch"
+    /// from "nothing published" for the validator's failure codes.
     /// </summary>
-    private async Task<(CatalogMenu Menu, CatalogPublishedContent Content)?> LoadPublishedAsync(
-        StorePublicIdentity store, StorePublicBranchIdentity? branch, CancellationToken ct)
+    private async Task<(PublishedMenuMeta? Menu, CatalogPublishedContent? Content, bool AnyUsable)>
+        LoadPublishedCoreAsync(Guid tenantId, Guid storeId, Guid? branchId, CancellationToken ct)
     {
-        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == store.TenantId && x.StoreId == store.StoreId && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
+        var candidates = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.StoreId == storeId
+                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
             .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
             .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Select(x => new PublishedMenuMeta(
+                x.Id, x.PublishedSnapshotId!.Value, x.PublishedVersion, x.PublishedAtUtc))
             .ToListAsync(ct);
-        if (menus.Count == 0) return null;
-
-        // Batch-load all snapshots in ONE query instead of N+1 (one per menu).
-        // §4.4: previously each menu triggered its own snapshot lookup; now all
-        // snapshots for the candidate menus are fetched together and resolved
-        // from an in-memory dictionary. Any menu whose snapshot is missing is
-        // skipped (fail-closed: same as before).
-        var snapshotIds = menus
-            .Select(m => m.PublishedSnapshotId!.Value)
-            .Distinct()
-            .ToArray();
-        var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => snapshotIds.Contains(x.Id)
-                && x.TenantId == store.TenantId && x.StoreId == store.StoreId)
-            .ToDictionaryAsync(x => x.Id, ct);
-
-        foreach (var menu in menus)
+        var anyUsable = false;
+        foreach (var candidate in candidates)
         {
-            if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
-            if (snapshot.MenuId != menu.Id) continue;
-            var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+            var content = await LoadSnapshotContentAsync(tenantId, storeId, candidate, ct);
             if (content is null) continue;
-            if (branch is not null && content.BranchIds.Count > 0
-                && !content.BranchIds.Contains(branch.BranchId))
+            anyUsable = true;
+            if (branchId is { } bid && content.BranchIds.Count > 0
+                && !content.BranchIds.Contains(bid))
                 continue;
-            return (menu, content);
+            return (candidate, content, true);
         }
-        return null;
+        return (null, null, anyUsable);
+    }
+
+    /// <summary>
+    /// One snapshot's frozen content, cached in memory (PERF-02). The cache
+    /// is safe by construction, not by invalidation discipline:
+    ///  • the key names tenant + store + SNAPSHOT ID, and a snapshot row is
+    ///    immutable — republish writes a NEW row and flips the menu pointer,
+    ///    so the next read computes a different key and can never serve the
+    ///    superseded menu; unpublish/archive removes the candidate entirely;
+    ///  • only published snapshot content is cached — never draft rows, never
+    ///    store/branch profile, never entitlement/visibility answers, which
+    ///    are re-resolved fresh on every request before this is reached, so
+    ///    a suspended store or revoked entitlement stops serving at once
+    ///    even with a warm cache;
+    ///  • branch separation is preserved because the cached value is the
+    ///    branch-agnostic frozen document; branch assignment, overrides and
+    ///    channel projection are applied per request from it;
+    ///  • a miss re-verifies tenant/store/menu ownership in the query, so a
+    ///    pointer at another tenant's snapshot can never populate the cache.
+    /// Entries expire (30 min absolute / 10 min sliding) so menus of stores
+    /// that stop being read leave memory; oversized snapshots (&gt;4 MB of
+    /// JSON) are served uncached rather than pinning memory on a small host.
+    /// Concurrent cold misses may duplicate one load (no stampede lock) —
+    /// bounded, idempotent, and cheaper than the lock bookkeeping.
+    /// </summary>
+    private async Task<CatalogPublishedContent?> LoadSnapshotContentAsync(
+        Guid tenantId, Guid storeId, PublishedMenuMeta candidate, CancellationToken ct)
+    {
+        var key = $"catalog:published:v1:{tenantId:N}:{storeId:N}:{candidate.SnapshotId:N}";
+        if (_cache is not null
+            && _cache.TryGetValue(key, out CatalogPublishedContent? cached)
+            && cached is not null)
+            return cached;
+        var json = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.Id == candidate.SnapshotId && x.MenuId == candidate.MenuId
+                && x.TenantId == tenantId && x.StoreId == storeId)
+            .Select(x => x.Content)
+            .FirstOrDefaultAsync(ct);
+        if (json is null) return null;
+        var content = CatalogPublishedContentSerializer.Deserialize(json);
+        if (content is not null && _cache is not null && json.Length <= 4_000_000)
+        {
+            _cache.Set(key, content, new MemoryCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(30),
+                SlidingExpiration = TimeSpan.FromMinutes(10),
+                // Bounded cache (R1-03/R3-02): estimated bytes of the
+                // deserialized document (JSON chars are UTF-16 in memory
+                // and the object graph is larger than the text), Low
+                // priority so menu content yields first under pressure.
+                Size = json.Length * 4L,
+                Priority = CacheItemPriority.Low,
+            });
+        }
+        return content;
+    }
+
+    private async Task<(PublishedMenuMeta Menu, CatalogPublishedContent Content)?> LoadPublishedAsync(
+        StorePublicIdentity store, StorePublicBranchIdentity? branch, CancellationToken ct)
+    {
+        var (menu, content, _) = await LoadPublishedCoreAsync(
+            store.TenantId, store.StoreId, branch?.BranchId, ct);
+        return menu is null || content is null ? null : (menu, content);
     }
 
     private static CatalogPublicMenuDto ProjectPublicMenu(
         string storeName, string? branchCode, string? branchName,
-        CatalogMenu menu, CatalogPublishedContent content, Guid? branchId,
+        PublishedMenuMeta menu, CatalogPublishedContent content, Guid? branchId,
         CatalogChannel? channel)
     {
         // The projected sections (D-123): the unsectioned items lead (when any
-        // are orderable), then the named sections in display order — sections
-        // with no orderable items do not appear.
+        // are displayable), then the named sections in display order — sections
+        // with no displayable items do not appear. Displayable = orderable
+        // plus sold-out (item-level leg off, flagged IsAvailable=false so the
+        // storefront greys the card instead of the dish vanishing — GloriaFood
+        // mission 2026-12-13). Channel-off, branch-off (not sold here) and
+        // no-price items stay absent exactly as before.
         //
-        // Order codes are minted from the CHANNEL-AGNOSTIC projection
-        // (D-143), never from this read's channel-filtered one: a
+        // Order codes are minted from the CHANNEL-AGNOSTIC ORDERABLE
+        // projection (D-143), never from this read's channel-filtered one: a
         // ?channel=Delivery menu excludes items not offered for delivery,
         // which shifts every later position, while placement resolves codes
         // against the agnostic projection (ResolveAsync) — minting from the
         // filtered list silently re-pointed a code at a different dish.
-        // The agnostic projection is therefore the one address space for
-        // every read of this branch context; a channel menu is a filtered
-        // VIEW of it, carrying the same codes the agnostic menu issued.
-        // (Branch context still applies to both projections identically:
-        // an item not sold at this branch is in neither, so no code for it
-        // is ever minted here.)
+        // The agnostic orderable projection is therefore the one address
+        // space for every read of this branch context; a channel menu is a
+        // filtered VIEW of it, carrying the same codes the agnostic menu
+        // issued. Sold-out items are NOT in that address space and must not
+        // shift it (codes are stable within a published version, and a cart
+        // minted before this projection existed must keep naming the same
+        // dish): they carry an "x"-marked display code taken from the
+        // channel-agnostic DISPLAY projection, which placement refuses as
+        // an invalid code — a sold-out dish can be shown, never ordered by
+        // echoing its code. (Branch context applies to both projections
+        // identically: an item not sold at this branch is in neither, so no
+        // code for it is ever minted here.)
         var codeByItem = new Dictionary<CatalogPublishedItem, string>(
             ReferenceEqualityComparer.Instance);
-        var agnostic = ProjectSections(content, branchId, channel: null);
-        for (var s = 0; s < agnostic.Count; s++)
-            for (var i = 0; i < agnostic[s].Items.Count; i++)
-                codeByItem[agnostic[s].Items[i]] =
+        var agnosticOrderable = ProjectSections(content, branchId, channel: null);
+        for (var s = 0; s < agnosticOrderable.Count; s++)
+            for (var i = 0; i < agnosticOrderable[s].Items.Count; i++)
+                codeByItem[agnosticOrderable[s].Items[i]] =
                     ItemOrderCode(menu.PublishedVersion, s, i);
+        var agnosticDisplay = ProjectSections(
+            content, branchId, channel: null, includeSoldOut: true);
+        for (var s = 0; s < agnosticDisplay.Count; s++)
+            for (var i = 0; i < agnosticDisplay[s].Items.Count; i++)
+                if (!agnosticDisplay[s].Items[i].IsAvailable)
+                    codeByItem[agnosticDisplay[s].Items[i]] =
+                        SoldOutDisplayCode(menu.PublishedVersion, s, i);
         var projected = channel is null
-            ? agnostic
-            : ProjectSections(content, branchId, channel);
+            ? agnosticDisplay
+            : ProjectSections(content, branchId, channel, includeSoldOut: true);
         var sections = new List<CatalogPublicMenuSectionDto>();
         foreach (var (name, items) in projected)
         {
@@ -205,9 +298,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                         g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta)))));
                 // ProjectSections already applied the price leg: an item is
                 // present only when a display price resolved. The code is
-                // the item's agnostic-projection address (D-143 above); the
+                // the item's agnostic-projection address (D-143 above), or
+                // its x-marked display code when sold out; the
                 // channel-filtered projection is a subset of the agnostic
-                // one, so the lookup cannot miss.
+                // display one, so the lookup cannot miss.
                 var itemCode = codeByItem[item];
                 dtos.Add(new CatalogPublicMenuItemDto(
                     item.Name, item.Description, item.ImageUrl,
@@ -219,7 +313,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                         g.Modifiers.Select((m, modifierIdx) => new CatalogPublicModifierDto(
                             m.Name, m.PriceDelta,
                             ModifierOrderCode(itemCode, groupIdx, modifierIdx))).ToArray())).ToArray(),
-                    itemCode));
+                    itemCode,
+                    // The branch leg already filtered (branch-off items are
+                    // absent), so the effective availability in this context
+                    // IS the published item leg.
+                    IsAvailable: item.IsAvailable));
             }
             sections.Add(new CatalogPublicMenuSectionDto(name, dtos));
         }
@@ -230,68 +328,71 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// <summary>
     /// The availability + price composition for a public read (decision 4),
     /// as the ordered section list both the public menu and the public-order
-    /// resolver consume: an item is projected only when its item-level leg
-    /// is available, the branch leg (when a branch context and an override
-    /// exist) is available, and the item has at least one price leg for this
-    /// context — the resolved base price OR an active priced variant
-    /// (CatalogPricing.ResolveDisplayPrice, D-078/F-1). A variant-only-priced
-    /// item therefore APPEARS, carrying its variant prices and the lowest of
-    /// them as its display ("from") price — exactly the set publish
-    /// validation accepts and the order validator can sell; an item with no
-    /// price leg at all stays excluded. Channel applicability is NOT filtered
-    /// here — the store-wide public menu is channel-agnostic display; channel
-    /// composition happens in order validation, where a channel exists.
+    /// resolver consume. With <paramref name="includeSoldOut"/> false (the
+    /// ORDERABLE projection — the order-code address space ResolveAsync
+    /// resolves against) an item is projected only when its item-level leg
+    /// is available. With it true (the DISPLAY projection the public menu
+    /// renders) a sold-out item is projected too, flagged on the DTO, while
+    /// every other leg composes identically in both: the branch leg (when a
+    /// branch context and an override exist) must be available — a
+    /// not-sold-here item is absent, never greyed — the channel leg (when a
+    /// channel was supplied) must offer the item, and the item must have at
+    /// least one price leg for this context — the resolved base price OR an
+    /// active priced variant (CatalogPricing.ResolveDisplayPrice,
+    /// D-078/F-1). A variant-only-priced item therefore APPEARS, carrying
+    /// its variant prices and the lowest of them as its display ("from")
+    /// price — exactly the set publish validation accepts and the order
+    /// validator can sell; an item with no price leg at all stays excluded,
+    /// sold out or not.
     /// </summary>
     private static List<(string? Name, List<CatalogPublishedItem> Items)> ProjectSections(
-        CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null)
+        CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null,
+        bool includeSoldOut = false)
     {
         var sections = new List<(string? Name, List<CatalogPublishedItem> Items)>();
-        var unsectioned = ProjectOrderableItems(content.UnsectionedItems, branchId, channel);
+        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, channel, includeSoldOut);
         if (unsectioned.Count > 0)
             sections.Add((null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
         {
-            var items = ProjectOrderableItems(section.Items, branchId, channel);
+            var items = ProjectItems(section.Items, branchId, channel, includeSoldOut);
             if (items.Count > 0)
                 sections.Add((section.Name, items));
         }
         return sections;
     }
 
-    private static List<CatalogPublishedItem> ProjectOrderableItems(
-        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId, CatalogChannel? channel = null)
+    private static List<CatalogPublishedItem> ProjectItems(
+        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId,
+        CatalogChannel? channel = null, bool includeSoldOut = false)
     {
         var result = new List<CatalogPublishedItem>();
         foreach (var item in items)
         {
-            if (!item.IsAvailable) continue;
+            // The item-level (sold-out) leg: the ONE leg the display
+            // projection relaxes. The orderable projection keeps it, so a
+            // sold-out item has no orderable address (see ProjectPublicMenu).
+            if (!item.IsAvailable && !includeSoldOut) continue;
             // Channel leg (D-125, B-09): only when the caller supplied a
             // channel — the same per-channel applicability the order
             // validator composes, so a channel-filtered menu never displays
-            // an item placement would refuse for that channel.
+            // an item placement would refuse for that channel, sold out or
+            // not. An undefined channel value offers nothing, exactly as in
+            // validation (the validator's identical switch defaults closed).
             if (channel is { } ch && !(ch switch
             {
                 CatalogChannel.DineIn => item.DineIn,
                 CatalogChannel.Takeaway => item.Takeaway,
                 CatalogChannel.WhatsAppOrdering => item.WhatsAppOrdering,
                 CatalogChannel.Delivery => item.Delivery,
-                _ => true
+                _ => false
             })) continue;
-            // The channel leg (B-09): the identical switch the validator
-            // runs — an undefined channel value offers nothing, exactly as
-            // in validation.
-            if (channel is { } requested && requested switch
-                {
-                    CatalogChannel.DineIn => !item.DineIn,
-                    CatalogChannel.Takeaway => !item.Takeaway,
-                    CatalogChannel.WhatsAppOrdering => !item.WhatsAppOrdering,
-                    CatalogChannel.Delivery => !item.Delivery,
-                    _ => true
-                })
-                continue;
             CatalogPublishedBranchOverride? branchOverride = branchId is { } id
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                 : null;
+            // Branch leg: not sold at this branch = absent in BOTH
+            // projections (branch-off is a menu-composition fact, not a
+            // sold-out state to grey out).
             if (branchOverride is { IsAvailable: false }) continue;
             var price = CatalogPricing.ResolveDisplayPrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
@@ -308,14 +409,21 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
 
     // The order-code grammar: an item code is "{version}-{section}.{item}"
     // (the published version the code was minted from, then the item's
-    // position in the projected public menu); a variant code appends
-    // "/v{variant}"; a modifier code appends "/m{group}.{modifier}". Codes
-    // are positional and version-scoped BY DESIGN (the recorded B-01
-    // default): they are stable for exactly one published version, and
-    // resolution against any other version is a stale refusal — never a
-    // silent re-interpretation against a menu the customer did not see.
+    // position in the ORDERABLE projection of the public menu); a variant
+    // code appends "/v{variant}"; a modifier code appends
+    // "/m{group}.{modifier}". Codes are positional and version-scoped BY
+    // DESIGN (the recorded B-01 default): they are stable for exactly one
+    // published version, and resolution against any other version is a
+    // stale refusal — never a silent re-interpretation against a menu the
+    // customer did not see. A sold-out item's display code inserts an "x"
+    // ("{version}-x{section}.{item}", position in the DISPLAY projection):
+    // TryParseItemCode rejects it, so it can never resolve to an orderable
+    // line, and minting it never shifts an orderable item's code.
     private static string ItemOrderCode(int version, int sectionIdx, int itemIdx)
         => FormattableString.Invariant($"{version}-{sectionIdx}.{itemIdx}");
+
+    private static string SoldOutDisplayCode(int version, int sectionIdx, int itemIdx)
+        => FormattableString.Invariant($"{version}-x{sectionIdx}.{itemIdx}");
 
     private static string VariantOrderCode(string itemCode, int variantIdx)
         => FormattableString.Invariant($"{itemCode}/v{variantIdx}");
@@ -372,42 +480,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         }
 
         // The store's primary published menu — the same selection
-        // ValidateAsync makes, keeping the menu row so its PublishedVersion
-        // can be checked against the codes' version.
-        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == request.TenantId && x.StoreId == request.StoreId
-                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
-            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
-            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            .ToListAsync(ct);
-        CatalogMenu? menu = null;
-        CatalogPublishedContent? content = null;
-        if (menus.Count > 0)
-        {
-            var snapshotIds = menus
-                .Select(m => m.PublishedSnapshotId!.Value)
-                .Distinct()
-                .ToArray();
-            var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-                .Where(x => snapshotIds.Contains(x.Id)
-                    && x.TenantId == request.TenantId && x.StoreId == request.StoreId)
-                .ToDictionaryAsync(x => x.Id, ct);
-
-            foreach (var candidate in menus)
-            {
-                var snapshot = snapshots.TryGetValue(candidate.PublishedSnapshotId!.Value, out var s)
-                    && s.MenuId == candidate.Id ? s : null;
-                var parsed = snapshot is null ? null
-                    : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
-                if (parsed is null) continue;
-                if (request.BranchId is { } branchId && parsed.BranchIds.Count > 0
-                    && !parsed.BranchIds.Contains(branchId))
-                    continue;
-                menu = candidate;
-                content = parsed;
-                break;
-            }
-        }
+        // ValidateAsync makes (LoadPublishedCoreAsync), keeping the menu
+        // meta so its PublishedVersion can be checked against the codes'.
+        var (menu, content, _) = await LoadPublishedCoreAsync(
+            request.TenantId, request.StoreId, request.BranchId, ct);
         if (menu is null || content is null)
             return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
 
@@ -481,48 +557,23 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         Guid tenantId, Guid storeId, Guid? branchId, CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();
-        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.StoreId == storeId
-                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
-            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
-            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            .ToListAsync(ct);
-        if (menus.Count == 0) return null;
-
-        var snapshotIds = menus
-            .Select(m => m.PublishedSnapshotId!.Value)
-            .Distinct()
+        var (menu, content, _) = await LoadPublishedCoreAsync(tenantId, storeId, branchId, ct);
+        if (menu is null || content is null) return null;
+        var rawItems = content.Sections.SelectMany(s => s.Items)
+            .Concat(content.UnsectionedItems)
+            .GroupBy(i => i.MenuItemId)
+            .Select(g => g.First())
             .ToArray();
-        var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => snapshotIds.Contains(x.Id)
-                && x.TenantId == tenantId && x.StoreId == storeId)
-            .ToDictionaryAsync(x => x.Id, ct);
-
-        foreach (var menu in menus)
-        {
-            if (!snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var snapshot)) continue;
-            if (snapshot.MenuId != menu.Id) continue;
-            var content = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
-            if (content is null) continue;
-            if (branchId is { } bid && content.BranchIds.Count > 0 && !content.BranchIds.Contains(bid))
-                continue;
-            var rawItems = content.Sections.SelectMany(s => s.Items)
-                .Concat(content.UnsectionedItems)
-                .GroupBy(i => i.MenuItemId)
-                .Select(g => g.First())
-                .ToArray();
-            var items = rawItems
-                .Select(item => new CatalogPublishedMenuItemReadDto(
-                    item.MenuItemId, item.Name, item.Variants.Select(v => new CatalogPublishedVariantReadDto(v.VariantId, v.Name)).ToArray(),
-                    item.ModifierGroups.SelectMany(g => g.Modifiers)
-                        .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.PriceDelta)).ToArray(),
-                    // B-24: the frozen prep notes ride the trusted read so
-                    // Orders snapshots them onto the line at placement.
-                    item.PrepNotes))
-                .ToArray();
-            return new CatalogPublishedMenuReadDto(items, rawItems.FirstOrDefault()?.Currency);
-        }
-        return null;
+        var items = rawItems
+            .Select(item => new CatalogPublishedMenuItemReadDto(
+                item.MenuItemId, item.Name, item.Variants.Select(v => new CatalogPublishedVariantReadDto(v.VariantId, v.Name)).ToArray(),
+                item.ModifierGroups.SelectMany(g => g.Modifiers)
+                    .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.PriceDelta)).ToArray(),
+                // B-24: the frozen prep notes ride the trusted read so
+                // Orders snapshots them onto the line at placement.
+                item.PrepNotes))
+            .ToArray();
+        return new CatalogPublishedMenuReadDto(items, rawItems.FirstOrDefault()?.Currency);
     }
 
     // ---------------------------------------------------------------------------
@@ -566,44 +617,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // selection the public surface makes, minus the public-visibility legs —
         // an order is a trusted server-side call, so storefront publicity and
         // the digital-menu entitlement do not gate it; ownership, publication
-        // and assignment do.
-        var menus = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == request.TenantId && x.StoreId == request.StoreId
-                && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
-            .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
-            .ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            .ToListAsync(ct);
-        CatalogPublishedContent? content = null;
-        var anyUsableSnapshot = false;
-        if (menus.Count > 0)
-        {
-            // Batch-load all snapshots in ONE query instead of N+1 (one per menu).
-            // Same batch-load discipline as LoadPublishedAsync.
-            var snapshotIds = menus
-                .Select(m => m.PublishedSnapshotId!.Value)
-                .Distinct()
-                .ToArray();
-            var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
-                .Where(x => snapshotIds.Contains(x.Id)
-                    && x.TenantId == request.TenantId && x.StoreId == request.StoreId)
-                .ToDictionaryAsync(x => x.Id, ct);
-
-            foreach (var menu in menus)
-            {
-                var snapshot = snapshots.TryGetValue(menu.PublishedSnapshotId!.Value, out var s)
-                    && s.MenuId == menu.Id ? s : null;
-                var parsed = snapshot is null ? null
-                    : CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
-                if (parsed is null) continue;
-                anyUsableSnapshot = true;
-                if (request.BranchId is { } branchId && parsed.BranchIds.Count > 0
-                    && !parsed.BranchIds.Contains(branchId))
-                    continue;
-                content = parsed;
-                break;
-            }
-        }
-        if (content is null)
+        // and assignment do. ONE snapshot read prices AND names the lines
+        // (Phase 2 single-read rule — see CatalogValidatedLine).
+        var (menu, content, anyUsableSnapshot) = await LoadPublishedCoreAsync(
+            request.TenantId, request.StoreId, request.BranchId, ct);
+        if (menu is null || content is null)
             return CatalogOrderValidationResult.Invalid(
                 anyUsableSnapshot ? "catalog.menu_not_assigned" : "catalog.menu_not_published");
 
@@ -664,6 +682,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             if (chosenIds.Length != chosenIds.Distinct().Count())
                 return CatalogOrderValidationResult.Invalid("catalog.modifier_invalid");
             var deltas = new List<decimal>();
+            var chosenModifiers = new List<CatalogPublishedModifier>();
             foreach (var group in item.ModifierGroups)
             {
                 var inGroup = group.Modifiers
@@ -671,6 +690,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 if (inGroup.Length < group.MinSelections || inGroup.Length > group.MaxSelections)
                     return CatalogOrderValidationResult.Invalid("catalog.selection_rules");
                 deltas.AddRange(inGroup.Select(m => m.PriceDelta));
+                chosenModifiers.AddRange(inGroup);
             }
             var knownModifierIds = item.ModifierGroups
                 .SelectMany(g => g.Modifiers).Select(m => m.ModifierId).ToHashSet();
@@ -684,9 +704,17 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             var unit = CatalogPricing.ComposeUnitPrice(basePrice, variant?.Price, deltas);
             if (unit is null)
                 return CatalogOrderValidationResult.Invalid("catalog.price_missing");
+            // Snapshot payload from THIS read, modifiers in the caller's
+            // chosen order: names/deltas can never describe a different
+            // published version than the unit price above.
+            var modifierById = chosenModifiers.ToDictionary(m => m.ModifierId);
             lines.Add(new CatalogValidatedLine(item.MenuItemId, variant?.VariantId,
-                unit.Value, line.Quantity, unit.Value * line.Quantity, item.Currency));
+                unit.Value, line.Quantity, unit.Value * line.Quantity, item.Currency,
+                ProductName: item.Name, VariantName: variant?.Name, PrepNotes: item.PrepNotes,
+                Modifiers: chosenIds.Select(id => modifierById[id])
+                    .Select(m => new CatalogValidatedModifier(m.ModifierId, m.Name, m.PriceDelta))
+                    .ToArray()));
         }
-        return CatalogOrderValidationResult.Valid(lines, currency);
+        return CatalogOrderValidationResult.Valid(lines, currency, menu.PublishedVersion);
     }
 }

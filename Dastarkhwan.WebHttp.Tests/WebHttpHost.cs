@@ -10,6 +10,7 @@ using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration;
 using Dastarkhwan.Web.Composition;
 using Dastarkhwan.Web.Configuration;
+using Dastarkhwan.Web.Deployment;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using System.Data.Common;
@@ -135,6 +136,7 @@ public sealed class WebHttpHost : IAsyncDisposable
         app.UseCoreKitPipeline();
         app.MapPlatformRoutes();
         app.MapApplicationEndpoints();
+        app.MapTlsAsk();
         app.MapDevelopmentEndpoints();
 
         await app.StartAsync();
@@ -172,6 +174,9 @@ public sealed class WebHttpHost : IAsyncDisposable
         ["Identity:Seed:AdminEmail"] = WebHttpSeed.PlatformAdminEmail,
         ["Identity:Seed:AdminPassword"] = WebHttpSeed.PlatformAdminPassword,
         ["Identity:Seed:AdminMobile"] = "03009998887",
+        // AUTH-PL-04: production seeding forces a password change; the
+        // harness admin is a throwaway fixture, so it opts out explicitly.
+        ["Identity:Seed:MustChangePassword"] = "false",
         ["Identity:RateLimit:PermitLimit"] = "100",
         ["Logging:LogLevel:Default"] = "Warning",
         ["Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command"] = "Warning",

@@ -50,5 +50,13 @@ public sealed class UserConfiguration : IEntityTypeConfiguration<User>
             .IsUnique()
             .HasDatabaseName("UX_Identity_Users_NormalizedMobile")
             .HasFilter("\"NormalizedMobile\" IS NOT NULL");
+
+        // AUTH-PL-07: one live enrollment token per hash, enforced by the
+        // database — revocation/expiry lookups by hash stay unambiguous
+        // even if two issuances race. NULLs (no token) are exempt.
+        builder.HasIndex(x => x.EnrollmentToken)
+            .IsUnique()
+            .HasDatabaseName("UX_Identity_Users_EnrollmentToken")
+            .HasFilter("\"EnrollmentToken\" IS NOT NULL");
     }
 }

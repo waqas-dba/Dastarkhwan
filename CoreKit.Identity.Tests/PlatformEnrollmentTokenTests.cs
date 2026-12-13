@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Security.Claims;
 using CoreKit.Identity.Repositories;
 using CoreKit.Identity.Tests.Support;
 using Microsoft.AspNetCore.Http;
@@ -161,7 +162,15 @@ public sealed class PlatformEnrollmentTokenTests : IDisposable
         ResultAssert.Fails(result, IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
         var staff = await ReadUserAsync(_env.StaffUserId);
         Assert.Null(staff.PlatformTotpSecret); // enrollment never began
-        Assert.Null(staff.EnrollmentToken);    // the single-use token was consumed by the attempt
+        // AUTH-PL-08: password is verified BEFORE consumption, so the
+        // single-use token survives the wrong-password attempt and the
+        // member can retry with the correct password.
+        Assert.NotNull(staff.EnrollmentToken);
+
+        var retry = ResultAssert.Ok(await CreateService()
+            .BeginMfaEnrollmentWithTokenAsync(StaffRequest(), raw));
+        Assert.False(string.IsNullOrWhiteSpace(retry.EnrollmentUri));
+        Assert.Null((await ReadUserAsync(_env.StaffUserId)).EnrollmentToken);
     }
 
     [Fact]
@@ -174,6 +183,108 @@ public sealed class PlatformEnrollmentTokenTests : IDisposable
 
         ResultAssert.Fails(result, IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
         Assert.Null((await ReadUserAsync(_env.StaffUserId)).PlatformTotpSecret);
+        // AUTH-PL-08: membership is also proven before consumption.
+        Assert.NotNull((await ReadUserAsync(_env.StaffUserId)).EnrollmentToken);
+    }
+
+    // ---- AUTH-PL-01: session leg requires a platform-audience principal ----
+
+    [Fact]
+    public async Task Password_path_begin_with_a_tenant_audience_session_is_refused()
+    {
+        // The tenant token even carries platform_admin (claims contributor);
+        // aud is the discriminator. Correct credentials do not save it.
+        var result = await CreateService(actorId: _env.StaffUserId, sessionAudience: "tenant-audience")
+            .BeginMfaEnrollmentAsync(StaffRequest());
+
+        ResultAssert.Fails(result, IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        Assert.Null((await ReadUserAsync(_env.StaffUserId)).PlatformTotpSecret);
+    }
+
+    [Fact]
+    public async Task Password_path_begin_with_a_platform_audience_session_succeeds()
+    {
+        var response = ResultAssert.Ok(await CreateService(actorId: _env.StaffUserId)
+            .BeginMfaEnrollmentAsync(StaffRequest()));
+
+        Assert.False(string.IsNullOrWhiteSpace(response.EnrollmentUri));
+    }
+
+    [Fact]
+    public async Task Password_path_begin_without_any_session_is_refused()
+    {
+        var result = await CreateService().BeginMfaEnrollmentAsync(StaffRequest());
+
+        ResultAssert.Fails(result, IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        Assert.Null((await ReadUserAsync(_env.StaffUserId)).PlatformTotpSecret);
+    }
+
+    // ---- REV-C-03/C-05/C-06: refusals before consumption ----
+
+    [Theory]
+    [InlineData("tenant-audience")] // tenant session for the same user
+    [InlineData("platform")]        // platform session, but another user (owner)
+    public async Task BeginWithToken_presented_wrong_session_is_refused_and_token_preserved(string audience)
+    {
+        var raw = await IssueForStaffAsync();
+        var actorId = audience == "platform" ? _env.OwnerUserId : _env.StaffUserId;
+
+        var result = await CreateService(actorId: actorId, sessionAudience: audience)
+            .BeginMfaEnrollmentWithTokenAsync(StaffRequest(), raw);
+
+        ResultAssert.Fails(result, IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
+        // Not consumed: the legitimate no-session retry still works.
+        Assert.NotNull((await ReadUserAsync(_env.StaffUserId)).EnrollmentToken);
+        ResultAssert.Ok(await CreateService().BeginMfaEnrollmentWithTokenAsync(StaffRequest(), raw));
+    }
+
+    [Fact]
+    public async Task BeginWithToken_already_enrolled_is_conflict_and_token_preserved()
+    {
+        var raw = await IssueForStaffAsync();
+        await UpdateStaffAsync(u => { u.PlatformTotpEnabled = true; u.PlatformTotpSecret = "staged"; });
+
+        var result = await CreateService().BeginMfaEnrollmentWithTokenAsync(StaffRequest(), raw);
+
+        ResultAssert.Fails(result, IdentityErrorKind.Conflict, "conflict");
+        Assert.NotNull((await ReadUserAsync(_env.StaffUserId)).EnrollmentToken);
+    }
+
+    [Fact]
+    public async Task BeginWithToken_must_change_password_is_distinct_and_token_preserved()
+    {
+        var raw = await IssueForStaffAsync();
+        await UpdateStaffAsync(u => u.MustChangePassword = true);
+
+        var result = await CreateService().BeginMfaEnrollmentWithTokenAsync(StaffRequest(), raw);
+
+        ResultAssert.Fails(result, IdentityErrorKind.Forbidden, "auth.must_change_password");
+        Assert.NotNull((await ReadUserAsync(_env.StaffUserId)).EnrollmentToken);
+
+        // After rotation (flag cleared) the same token completes setup.
+        await UpdateStaffAsync(u => u.MustChangePassword = false);
+        ResultAssert.Ok(await CreateService().BeginMfaEnrollmentWithTokenAsync(StaffRequest(), raw));
+    }
+
+    [Fact]
+    public async Task RevokePlatformToken_requires_a_platform_session_for_the_same_user()
+    {
+        // REV-C-03: tenant-audience principal cannot blocklist a JTI.
+        ResultAssert.Fails(
+            await CreateService(actorId: _env.StaffUserId, sessionAudience: "tenant-audience")
+                .RevokePlatformTokenAsync(),
+            IdentityErrorKind.Unauthorized, "auth.not_authenticated");
+        // Platform-audience session for the same user can.
+        ResultAssert.Ok(
+            await CreateService(actorId: _env.StaffUserId).RevokePlatformTokenAsync());
+    }
+
+    private async Task UpdateStaffAsync(Action<User> update)
+    {
+        using var db = _env.NewContext();
+        var staff = await db.Users.SingleAsync(u => u.Id == _env.StaffUserId);
+        update(staff);
+        await db.SaveChangesAsync();
     }
 
     // ---- revocation & the password path ----
@@ -221,7 +332,7 @@ public sealed class PlatformEnrollmentTokenTests : IDisposable
         return await db.Users.AsNoTracking().SingleAsync(u => u.Id == id);
     }
 
-    private IPlatformAuthService CreateService(Guid? actorId = null, bool adminAllowed = true)
+    private IPlatformAuthService CreateService(Guid? actorId = null, bool adminAllowed = true, string sessionAudience = "platform")
     {
         var db = _env.NewContext();
         var userRepository = new UserRepository(db);
@@ -246,9 +357,33 @@ public sealed class PlatformEnrollmentTokenTests : IDisposable
             _env.Time, authorizer, currentUser,
             NullLoggerFor(PlatformAuthType), _audit,
             new PlatformTokenRevocation(new MemoryCache(new MemoryCacheOptions())),
-            new TestHttpContextAccessor(), null, new PlatformAuthRequestValidator()
+            SessionAccessor(actorId, sessionAudience), null, new PlatformAuthRequestValidator()
         ]);
         return (IPlatformAuthService)service;
+    }
+
+    /// <summary>The presented session principal: sub + aud + platform_admin,
+    /// exactly the claims a real platform (or, with a tenant audience, a
+    /// tenant) access token carries. No actor = no presented session.</summary>
+    private static TestHttpContextAccessor SessionAccessor(Guid? actorId, string audience)
+    {
+        if (actorId is not { } id)
+            return new TestHttpContextAccessor();
+        return new TestHttpContextAccessor
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(new ClaimsIdentity(
+                    new[]
+                    {
+                        new Claim("sub", id.ToString()),
+                        new Claim("aud", audience),
+                        new Claim("platform_admin", "true"),
+                        new Claim("jti", "enrollment-test-jti"),
+                        new Claim("exp", "1798761600"),
+                    }, "test"))
+            }
+        };
     }
 
     private object CreateTotp()

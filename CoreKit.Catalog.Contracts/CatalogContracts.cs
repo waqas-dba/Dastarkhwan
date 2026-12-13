@@ -949,9 +949,20 @@ public sealed record CatalogPublicModifierGroupDto(string Name, bool IsRequired,
 /// carries null here, NO variant minimum and NO mandatory extras folded
 /// in). DisplayPrice is the composed "from" price: (lowest variant price
 /// when sized, else the base leg) plus the mandatory-modifier minimum,
-/// with every variant's exact price carried in Variants. An item appears only when it is
-/// orderable in this context: every availability leg composed server-side
-/// passed and at least one price leg exists (decision 4, D-078/F-1). No
+/// with every variant's exact price carried in Variants. AVAILABILITY
+/// (GloriaFood mission 2026-12-13, superseding the D-076(4) absence rule
+/// for this leg only): an item whose published item-level leg is
+/// unavailable (sold out) IS projected, with IsAvailable=false, so the
+/// storefront can show it greyed instead of the dish vanishing; every
+/// other non-orderable state stays absent exactly as before — channel-off
+/// (in a channel-filtered read), branch-off (a branch override marking
+/// the item not sold at that branch), and no price leg. IsAvailable is
+/// therefore the published item leg in this read context (the branch leg
+/// has already filtered), reflects the PUBLISHED snapshot only (a draft
+/// sold-out toggle reaches customers at the next publish, like every
+/// menu edit), and is display truth, never an ordering grant: placement
+/// re-validates and refuses a sold-out item fail-closed
+/// (catalog.item_unavailable). No
 /// product/menu/item Guids — the snapshot's own ordering is the address,
 /// made explicit by OrderCode (D-123, B-01): an opaque token encoding the
 /// item's position (section, item) within the PUBLISHED VERSION it was read
@@ -961,25 +972,39 @@ public sealed record CatalogPublicModifierGroupDto(string Name, bool IsRequired,
 /// dish on every channel view and placement resolves it against that one
 /// address space. Codes are not stable across republishes — placement
 /// re-resolves them against the current published version and a version
-/// mismatch is a refusal, never a wrong-item order.
+/// mismatch is a refusal, never a wrong-item order. A SOLD-OUT item's
+/// OrderCode is deliberately NOT an address in that orderable space: it
+/// carries an "x" marker ("{version}-x{section}.{item}", position in the
+/// channel-agnostic DISPLAY projection) so including sold-out dishes can
+/// never shift the codes of orderable items within a published version,
+/// and presenting one at placement refuses as an invalid code. It is a
+/// stable display identity (list key) for that version, nothing more;
+/// its variant/modifier codes derive from it on the same terms.
 /// </summary>
 public sealed record CatalogPublicMenuItemDto(string Name, string? Description,
     string? ImageUrl, decimal? Price, decimal? DisplayPrice, string Currency,
     IReadOnlyList<CatalogPublicVariantDto> Variants, IReadOnlyList<CatalogPublicModifierGroupDto> ModifierGroups,
-    string OrderCode);
+    string OrderCode,
+    // GloriaFood mission 2026-12-13: appended at the end (the house
+    // additive pattern). The resolver always populates it; the default
+    // keeps pre-projection constructions reading as orderable, which is
+    // what every item those constructions described was.
+    bool IsAvailable = true);
 
-/// <summary>One section of the public menu with its orderable items. A section
-/// with no orderable items in this context does not appear. The leading section
+/// <summary>One section of the public menu with its displayable items
+/// (orderable items plus sold-out ones flagged IsAvailable=false). A section
+/// with no displayable items in this context does not appear. The leading section
 /// carrying the menu's UNSECTIONED items has a null name.</summary>
 public sealed record CatalogPublicMenuSectionDto(string? Name, IReadOnlyList<CatalogPublicMenuItemDto> Items);
 
 /// <summary>
 /// The published menu a customer sees (CAT-09): the store's display name, the
 /// branch context the prices were resolved for (null = store-wide read), the
-/// publication time and version, and the sections with their orderable items.
+/// publication time and version, and the sections with their displayable items.
 /// Served ONLY from the immutable published snapshot — never from draft rows —
 /// and only while the store is publicly visible and entitled to the digital
-/// menu (store.digital_menu). Items not orderable in this context are absent;
+/// menu (store.digital_menu). Sold-out items appear flagged
+/// IsAvailable=false; channel-off, branch-off and no-price items are absent;
 /// unsectioned items appear in a leading section with a null name.
 /// </summary>
 public sealed record CatalogPublicMenuDto(string StoreName, string? BranchCode, string? BranchName,
@@ -1023,11 +1048,24 @@ public sealed record CatalogOrderLineRequest(Guid MenuItemId, Guid? VariantId,
 public sealed record CatalogOrderValidationRequest(Guid TenantId, Guid StoreId, Guid? BranchId,
     CatalogChannel Channel, IReadOnlyList<CatalogOrderLineRequest> Lines);
 
+/// <summary>One chosen modifier on a validated line, snapshotted from the
+/// SAME published content the validator priced (name + delta as sold).</summary>
+public sealed record CatalogValidatedModifier(Guid ModifierId, string ModifierName, decimal PriceDelta);
+
 /// <summary>One validated line: the server-computed unit price and line total.
 /// The server's price is the only price an order may carry — a client-supplied
-/// price is never an input to this contract.</summary>
+/// price is never an input to this contract. The snapshot payload (product /
+/// variant names, prep notes, modifier names+deltas) rides the SAME single
+/// published-snapshot read that priced the line (Phase 2 single-read rule):
+/// consumers snapshot names from here and must never re-read the published
+/// menu to name what was charged — a republish between two reads could name
+/// a different version than the one priced. The payload fields are appended
+/// optional so test fakes constructing bare lines keep compiling; the real
+/// validator always populates them.</summary>
 public sealed record CatalogValidatedLine(Guid MenuItemId, Guid? VariantId, decimal UnitPrice,
-    int Quantity, decimal LineTotal, string Currency);
+    int Quantity, decimal LineTotal, string Currency,
+    string? ProductName = null, string? VariantName = null, string? PrepNotes = null,
+    IReadOnlyList<CatalogValidatedModifier>? Modifiers = null);
 
 /// <summary>
 /// The outcome of order validation: either every line validated with
@@ -1039,10 +1077,14 @@ public sealed record CatalogValidatedLine(Guid MenuItemId, Guid? VariantId, deci
 /// PUBLISHED snapshot — the same content customers see — never the draft.
 /// </summary>
 public sealed record CatalogOrderValidationResult(bool IsValid, string? FailureCode,
-    IReadOnlyList<CatalogValidatedLine> Lines, decimal Total, string? Currency)
+    IReadOnlyList<CatalogValidatedLine> Lines, decimal Total, string? Currency,
+    // The published version the lines were priced from (provenance for the
+    // order snapshot); null on failure / from fakes that do not set it.
+    int? PublishedVersion = null)
 {
-    public static CatalogOrderValidationResult Valid(IReadOnlyList<CatalogValidatedLine> lines, string? currency)
-        => new(true, null, lines, lines.Sum(x => x.LineTotal), currency);
+    public static CatalogOrderValidationResult Valid(IReadOnlyList<CatalogValidatedLine> lines, string? currency,
+        int? publishedVersion = null)
+        => new(true, null, lines, lines.Sum(x => x.LineTotal), currency, publishedVersion);
 
     public static CatalogOrderValidationResult Invalid(string failureCode)
         => new(false, failureCode, Array.Empty<CatalogValidatedLine>(), 0m, null);

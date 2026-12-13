@@ -14,3 +14,12 @@
 Dockerfile
 docker-compose.yml
 .dockerignore
+# Phase 2 Lane C: local runtime state must never be baked into the image
+# (a dev machine's uploads/backups/SPA build are not deployment inputs;
+# media lives in the web-media volume, the SPA is mounted read-only).
+media
+backups
+deploy
+# Development-only configuration (local URLs, relaxed cookie/RLS flags)
+# has no place in a production image.
+**/appsettings.Development.json

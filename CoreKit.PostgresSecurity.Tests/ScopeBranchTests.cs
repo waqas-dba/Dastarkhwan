@@ -73,31 +73,33 @@ public sealed class ScopeBranchTests : PgSecurityTestBase
     {
         if (!Available) return;
 
-        // Tenant A sees its own tenant-scope role only — not the platform role, and no
+        // Tenant A sees its own tenant-scope role AND its branch-scope
+        // role (Phase 2 Lane B branch leg: BranchA belongs to tenant A)
+        // — not the platform role, not tenant B's branch role, and no
         // cache invalidations outside its scope.
         var rolesAsA = await AsAppAsync((c, t) => GuidsAsync(c, t,
             """SELECT "Id" FROM access."ACCESS_Roles" """), tenant: SeedData.TenantA);
-        Assert.Equal(new[] { SeedData.RoleTenantA }, rolesAsA);
+        Assert.Equal(new[] { SeedData.RoleTenantA, SeedData.RoleBranchA }.OrderBy(x => x), rolesAsA.OrderBy(x => x));
 
         var invalidationsAsA = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM access."CacheInvalidations" """), tenant: SeedData.TenantA);
-        Assert.Equal(1, invalidationsAsA);
+        Assert.Equal(2, invalidationsAsA); // tenant A + branch A
 
         // The platform branch sees across scopes (roles of every scope, all invalidations).
         var rolesAsPlatform = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM access."ACCESS_Roles" """), platform: true);
         var invalidationsAsPlatform = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM access."CacheInvalidations" """), platform: true);
-        Assert.Equal(2, rolesAsPlatform);
-        Assert.Equal(2, invalidationsAsPlatform);
+        Assert.Equal(4, rolesAsPlatform); // tenant A + platform + branch A + branch B
+        Assert.Equal(4, invalidationsAsPlatform);
 
         // Role permissions follow their parent role's scope (EXISTS over ACCESS_Roles).
         var permissionsAsA = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM access."ACCESS_RolePermissions" """), tenant: SeedData.TenantA);
         var permissionsAsPlatform = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM access."ACCESS_RolePermissions" """), platform: true);
-        Assert.Equal(1, permissionsAsA);
-        Assert.Equal(2, permissionsAsPlatform);
+        Assert.Equal(2, permissionsAsA); // tenant role + branch A role
+        Assert.Equal(4, permissionsAsPlatform);
     }
 
     [Fact]

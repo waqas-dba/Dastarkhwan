@@ -155,6 +155,30 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
     }
 
     [Fact]
+    public async Task Mark_all_read_marks_only_own_unread_and_is_idempotent()
+    {
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("INBOXALL", trialDays: 0);
+        var tenantA = Guid.NewGuid();
+        var tenantB = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantA, plan.Value!.PublishedVersionId!.Value, "inbox-all-a");
+        await ActivatePaidSubscriptionAsync(tenantB, plan.Value!.PublishedVersionId!.Value, "inbox-all-b");
+        _time.Now = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero);
+        Assert.True(await _service.ProcessDueAsync(50) > 0);
+
+        _tenant.Id = tenantA;
+        var marked = await _service.MarkAllAlertsReadAsync();
+        Assert.True(marked.IsSuccess);
+        Assert.Equal(1, marked.Value);
+        Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
+        // Idempotent repeat: nothing newly marked.
+        Assert.Equal(0, (await _service.MarkAllAlertsReadAsync()).Value);
+        // The other tenant's alert is untouched.
+        _tenant.Id = tenantB;
+        Assert.Equal(1, (await _service.GetUnreadAlertCountAsync()).Value);
+    }
+
+    [Fact]
     public async Task Mark_read_for_another_tenants_alert_is_not_found()
     {
         await AddFeaturesAsync();

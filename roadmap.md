@@ -2,7 +2,9 @@
 
 ## Objective and scope
 
-Build a secure, reusable modular SaaS platform for food-item delivery and parcel pickup/delivery. Pakistan is the first market. Future markets, including the UK, should use market configuration and replaceable integrations rather than duplicated core logic. Current priority is backend development; frontend work comes later.
+Build a secure, reusable modular SaaS platform for restaurant/food businesses in Pakistan/AJK. Future markets should use market configuration and replaceable integrations rather than duplicated core logic.
+
+> **Status note (2026-12-13):** milestones M7–M12 below (custom domains, checkout, Orders, Delivery, COD-only Payments, storefront, tenant/platform frontends) are built and pushed; their sections are retained as the acceptance record, not a forward plan. Binding corrections since they were written: NO online payment or provider adapters anywhere (D-149 — any "provider adapter / signature / callback" text below is superseded), Delivery is its own module (D-148), English only (D-151), branch-scoped RBAC + manager-created employees (D-153/D-154). Marketplace (M13) is not part of the product. Current forward work is the Phase 2 gap-closure / go-live gate list, not this milestone queue.
 
 ## Delivery rules
 

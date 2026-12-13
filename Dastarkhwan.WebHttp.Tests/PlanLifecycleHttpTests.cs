@@ -77,10 +77,21 @@ public sealed class PlanLifecycleHttpTests : IAsyncLifetime
             Assert.Equal(1, doc.RootElement.GetProperty("draftVersion").GetProperty("versionNumber").GetInt32());
         }
 
-        // Duplicate code is refused.
-        (status, _) = await _fx.SendAsync(HttpMethod.Post, "/platform/subscriptions/plans", _platformToken,
+        // T7 (owner 2026-12-13): the plan code is system-generated from the
+        // name and the client-sent code is ignored, so repeating the same
+        // create is NOT a duplicate-code conflict — it creates a second
+        // draft whose generated code takes the next suffix (GROWTH-2),
+        // with a distinct id. (This assertion previously expected Conflict
+        // from the retired operator-typed-code contract.)
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/subscriptions/plans", _platformToken,
             PlanBody(monthlyPrice: 2999m));
-        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.True(status == HttpStatusCode.OK, $"same-name plan create: {(int)status} {body}");
+        using (var doc = JsonDocument.Parse(body))
+        {
+            Assert.Equal("GROWTH-2", doc.RootElement.GetProperty("code").GetString());
+            Assert.NotEqual(planId, doc.RootElement.GetProperty("id").GetString());
+            Assert.Equal(0, doc.RootElement.GetProperty("status").GetInt32()); // still a draft
+        }
 
         // Publish with an effective date (an empty body can never publish).
         (status, body) = await _fx.SendAsync(HttpMethod.Post,

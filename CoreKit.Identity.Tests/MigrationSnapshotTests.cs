@@ -71,6 +71,34 @@ public sealed class MigrationSnapshotTests
         AssertAuditLogIndexes(BuildLiveModel());
     }
 
+    /// <summary>
+    /// AUTH-PL-07: purpose check constraint, RevokedReason max length and
+    /// the unique filtered enrollment-token index exist in BOTH the
+    /// committed snapshot and the live model.
+    /// </summary>
+    [Fact]
+    public void AuthPl07_ConstraintsAndIndex_ExistInSnapshotAndLiveModel()
+    {
+        foreach (var model in new[] { BuildSnapshotModel(), BuildLiveFacetModel() })
+        {
+            var token = model.FindEntityType(RefreshTokenEntityName)!;
+            var check = token.GetCheckConstraints()
+                .SingleOrDefault(c => c.Name == "CK_Identity_RefreshTokens_Purpose");
+            Assert.NotNull(check);
+            Assert.Equal("\"Purpose\" IN ('tenant', 'platform')", check!.Sql);
+            Assert.Equal(64, token.FindProperty("RevokedReason")!.GetMaxLength());
+
+            var user = model.FindEntityType("CoreKit.Identity.Entities.User")!;
+            var index = user.GetIndexes()
+                .SingleOrDefault(i => i.Properties.Select(p => p.Name)
+                    .SequenceEqual(new[] { "EnrollmentToken" }));
+            Assert.NotNull(index);
+            Assert.True(index!.IsUnique);
+            Assert.Equal("UX_Identity_Users_EnrollmentToken", index.GetDatabaseName());
+            Assert.Equal("\"EnrollmentToken\" IS NOT NULL", index.GetFilter());
+        }
+    }
+
     private static void AssertAuditLogIndexes(IModel model)
     {
         var audit = model.FindEntityType(AuditLogEntityName);

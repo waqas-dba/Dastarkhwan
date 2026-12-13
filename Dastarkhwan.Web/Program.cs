@@ -1,6 +1,7 @@
 using Dastarkhwan.Integration;
 using Dastarkhwan.Web.Composition;
 using Dastarkhwan.Web.Configuration;
+using Dastarkhwan.Web.Deployment;
 
 // Composition root (D-032): Program.cs is the readable sequence; the blocks live in
 // Dastarkhwan.Web/Composition (ServiceComposition, StartupComposition, PipelineComposition).
@@ -31,6 +32,10 @@ app.MapHealthEndpoints();
 app.UseCoreKitPipeline();
 app.MapPlatformRoutes();
 app.MapApplicationEndpoints();
+// Deployment (Phase 2 Lane C): on-demand TLS ask for tenant custom
+// domains — called by the reverse proxy container-to-container, never
+// proxied from the public internet by the shipped Caddyfile.
+app.MapTlsAsk();
 app.MapDevelopmentEndpoints();
 
 app.Run();

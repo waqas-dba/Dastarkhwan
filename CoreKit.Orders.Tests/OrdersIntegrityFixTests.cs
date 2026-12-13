@@ -134,10 +134,12 @@ public sealed class OrdersIntegrityFixTests : IDisposable
     {
         var s = Build();
         // The menu "republishes" mid-placement: during validation the
-        // burger is renamed and the cheese delta moves 80 -> 100. The
-        // bracket must detect the change, re-validate, and snapshot the
-        // NEW version whole — never the old name with the new delta or
-        // vice versa.
+        // burger is renamed and the cheese delta moves 80 -> 100. Phase 2
+        // single-read (Lane D, L3 F-1 / L4 F-5 root fix): the validator
+        // returns the snapshot payload from the SAME published-snapshot
+        // read that priced the line, so placement snapshots that one
+        // version whole — never the old name with the new delta or vice
+        // versa — with no second menu read and no re-validation bracket.
         _validator.OnValidate = () =>
         {
             var item = _menuReader.Items[s.BurgerItemId];
@@ -157,8 +159,9 @@ public sealed class OrdersIntegrityFixTests : IDisposable
         Assert.Equal("Chicken Burger Deluxe", line.ProductName);
         var cheese = Assert.Single(line.Modifiers, m => m.ModifierId == s.CheeseId);
         Assert.Equal(100m, cheese.PriceDelta);
-        // The bracket really re-validated after the change.
-        Assert.Equal(2, _validator.Requests.Count);
+        // Exactly one validation: pricing and naming came from the same
+        // snapshot read, so there is nothing to re-validate.
+        Assert.Equal(1, _validator.Requests.Count);
     }
 
     [Fact]

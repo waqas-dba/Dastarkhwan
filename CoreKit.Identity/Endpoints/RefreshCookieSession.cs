@@ -23,11 +23,14 @@ namespace CoreKit.Identity.Endpoints;
 ///
 /// CSRF posture: a cookie is read ONLY by its surface's refresh and
 /// logout endpoints (tenant refresh/logout also keep the body-token
-/// back-compat leg, which wins when present; platform refresh is
-/// cookie-only). SameSite=Lax already stops cross-site POSTs from
-/// sending the cookie in modern browsers; on top of that, a
-/// cookie-sourced token is accepted only with the
-/// <c>X-Requested-With: XMLHttpRequest</c> header. A cross-site HTML
+/// back-compat leg, which wins as the revocation/rotation source when
+/// present; platform refresh is cookie-only). SameSite=Lax already
+/// stops cross-site POSTs from sending the cookie in modern browsers;
+/// on top of that, a cookie-sourced token is accepted only with the
+/// <c>X-Requested-With: XMLHttpRequest</c> header — and on logout the
+/// header is required whenever the cookie is present at all, body
+/// token or not, so a garbage body token cannot bypass the check and
+/// still get the cookie cleared (REV-D-01). A cross-site HTML
 /// form cannot set custom headers, and a fetch that sets one triggers
 /// a CORS preflight the API does not grant — so a forged cross-site
 /// request cannot use the cookie even where SameSite is not enforced.

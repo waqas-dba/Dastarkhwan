@@ -4,11 +4,11 @@ namespace CoreKit.Identity.Models;
 
 /// <summary>
 /// Platform sign-in / MFA request. RememberMe (T5, 2026-12-13) is
-/// honoured on POST /platform/auth/login only: absent/null keeps the
-/// historic behaviour exactly (access token only, no refresh cookie);
-/// true issues a persistent dk_platform_refresh cookie and false a
-/// session-only one. The MFA setup/confirm flows ignore it and never
-/// issue a cookie — the login after enrolment carries the flag.
+/// honoured on POST /platform/auth/login and POST /platform/auth/mfa/confirm
+/// (AUTH-BE-02): absent/null keeps the historic behaviour exactly (access
+/// token only, no refresh cookie); true issues a persistent
+/// dk_platform_refresh cookie and false a session-only one. MFA setup
+/// ignores it and never issues a cookie.
 /// </summary>
 public sealed record PlatformAuthRequest(
     string Email, string Password, string? Code = null, string? CaptchaToken = null,

@@ -56,6 +56,16 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         services.AddTenant(config, options => options.UseSqlite(_tenantConnection));
         services.AddAccess(config, options => options.UseSqlite(_accessConnection));
         services.AddAccessPermissions(p => p.Add("sales.create", "Test sale permission", AccessPermissionScope.TenantOnly));
+        // Root cause of the 2026-12-13 reds: AddDastarkhwanIntegration
+        // registers IdentityAccessUserDirectory / IdentityOwnerUserValidator,
+        // which require Identity's IUserStatusReader contract. Production
+        // composition satisfies it via AddIdentity (ServiceComposition,
+        // before Integration); this Tenant+Access-only composition has no
+        // Identity module, so it must register the contract itself — the
+        // same ActiveUserStatusReader seam TenantMemberRemovedAccessCacheTests
+        // uses. Seeded member ids are active users by construction here;
+        // Identity's own reader behaviour is covered in Identity tests.
+        services.AddScoped<CoreKit.Identity.Contracts.IUserStatusReader>(_ => new ActiveUserStatusReader());
         services.AddDastarkhwanIntegration();
 
         _provider = services.BuildServiceProvider(validateScopes: true);
@@ -63,6 +73,12 @@ public sealed class Pr2VerificationIntegrationTests : IDisposable
         using var scope = _provider.CreateScope();
         scope.ServiceProvider.GetRequiredService<TenantDbContext>().Database.EnsureCreated();
         scope.ServiceProvider.GetRequiredService<AccessDbContext>().Database.EnsureCreated();
+    }
+
+    private sealed class ActiveUserStatusReader : CoreKit.Identity.Contracts.IUserStatusReader
+    {
+        public Task<bool> IsActiveUserAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult(true);
     }
 
     public void Dispose()

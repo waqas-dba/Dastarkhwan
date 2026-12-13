@@ -63,6 +63,12 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/alerts/{alertId:guid}/read", async (Guid alertId, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.MarkAlertReadAsync(alertId, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view").RequireRateLimiting("tenant.write");
+        // Read-all (Phase 2): one call, one tenant.write permit, bare-int
+        // count — the Orders notifications read-all shape. Literal segment
+        // beside {alertId:guid}/read; no route ambiguity (guid constraint).
+        group.MapPost("/alerts/read-all", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.MarkAllAlertsReadAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view").RequireRateLimiting("tenant.write");
         group.MapPost("/plans", async (TenantPlanRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RequestPlanAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");

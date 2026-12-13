@@ -758,7 +758,14 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 delivery?.DeliveryAreaType ?? DeliveryAreaTypes.Radius,
                 delivery?.DeliveryAreaType == DeliveryAreaTypes.Polygon
                     ? delivery.DeliveryPolygon
-                    : null));
+                    : null,
+                // GloriaFood mission 2026-12-13: the regular weekly hours
+                // table, composed from the SAME weekly rows the verdict
+                // above evaluated (already loaded for the whole branch set
+                // — no extra query). Special-date overrides stay
+                // unprojected; the Availability verdict remains the
+                // authority for today.
+                ProjectWeeklyHours(hours)));
         }
         return result;
     }
@@ -789,6 +796,31 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         {
             _db.ChangeTracker.Clear();
         }
+    }
+
+    /// <summary>The public weekly-hours table for one branch: exactly seven
+    /// entries, Monday first, closed days explicit (IsClosed, no intervals)
+    /// rather than absent — the stored weekly rows carry only open days
+    /// (BranchHoursComposition groups what exists), so the closed days are
+    /// materialized here. Intervals keep the composition's opening-time
+    /// order; wall times and the timezone travel exactly as stored.</summary>
+    private static StorePublicWeeklyHoursDto ProjectWeeklyHours(BranchHoursDto hours)
+    {
+        var byDay = hours.Weekly.ToDictionary(x => x.Day, x => x.Intervals);
+        var days = new[]
+            {
+                DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday,
+                DayOfWeek.Thursday, DayOfWeek.Friday, DayOfWeek.Saturday,
+                DayOfWeek.Sunday
+            }
+            .Select(day =>
+            {
+                var intervals = byDay.GetValueOrDefault(day)
+                    ?? Array.Empty<BranchHoursIntervalDto>();
+                return new StorePublicDayHoursDto(day, intervals.Count == 0, intervals);
+            })
+            .ToArray();
+        return new StorePublicWeeklyHoursDto(hours.Timezone, days);
     }
 
     private static DateOnly LocalDate(string timezone, DateTime utcInstant)

@@ -23,12 +23,14 @@ public sealed class EmployeeAccountProvisioner : IEmployeeAccountProvisioner
     private readonly TimeProvider _time;
     private readonly IMemoryCache? _cache;
     private readonly IEmployeeActivationMembershipGuard? _membershipGuard;
+    private readonly IIdentitySystemScope? _systemScope;
 
     public EmployeeAccountProvisioner(
         IdentityDbContext db, IPasswordHasher hasher,
         IIdentityAuditRecorder audit, TimeProvider time,
         IMemoryCache? cache = null,
-        IEmployeeActivationMembershipGuard? membershipGuard = null)
+        IEmployeeActivationMembershipGuard? membershipGuard = null,
+        IIdentitySystemScope? systemScope = null)
     {
         _db = db;
         _hasher = hasher;
@@ -36,6 +38,7 @@ public sealed class EmployeeAccountProvisioner : IEmployeeAccountProvisioner
         _time = time;
         _cache = cache;
         _membershipGuard = membershipGuard;
+        _systemScope = systemScope;
     }
 
     private DateTime Now() => _time.GetUtcNow().UtcDateTime;
@@ -151,9 +154,16 @@ public sealed class EmployeeAccountProvisioner : IEmployeeAccountProvisioner
         var expires = now.Add(ActivationLifetime);
         await IdentityDbExecution.RunInTransactionAsync(_db, async (tx, innerCt) =>
         {
-            // Newest-only: every earlier open link for this user dies.
+            // Newest-only per (user, tenant): every earlier open link
+            // for this user IN THIS TENANT dies. Scoping by TenantId is
+            // load-bearing twice over — a manager in tenant B must not
+            // kill tenant A's pending link (lane-5 F-06), and under the
+            // activation-token RLS policy the tenant leg can only see
+            // this tenant's rows anyway, so an unscoped revoke would
+            // silently half-apply post-activation.
             await _db.AccountActivationTokens
-                .Where(t => t.UserId == userId && t.UsedAt == null && t.RevokedAt == null)
+                .Where(t => t.UserId == userId && t.TenantId == tenantId
+                    && t.UsedAt == null && t.RevokedAt == null)
                 .ExecuteUpdateAsync(s => s.SetProperty(t => t.RevokedAt, (DateTime?)now), innerCt);
             _db.AccountActivationTokens.Add(new AccountActivationToken
             {
@@ -188,6 +198,15 @@ public sealed class EmployeeAccountProvisioner : IEmployeeAccountProvisioner
         var policyError = PasswordPolicy.Validate(newPassword);
         if (policyError is not null)
             return IdentityErrors.Validation(policyError);
+
+        // RLS (Phase 2 Lane B): redemption is anonymous/pre-auth — no
+        // tenant GUC exists yet, and the token row itself carries the
+        // tenant binding, so the lookup/claim must run in system scope
+        // or the tenant_isolation policy hides every row
+        // post-activation. The token hash is the credential; the
+        // membership re-check below still binds redemption to the
+        // token's tenant. Null scope (RLS off) is a no-op.
+        using var systemScope = _systemScope?.EnterSystem();
 
         var hash = OpaqueToken.Hash(token.Trim());
         var row = await _db.AccountActivationTokens.AsNoTracking()

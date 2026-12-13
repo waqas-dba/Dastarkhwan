@@ -37,6 +37,9 @@ namespace Dastarkhwan.Web.Composition;
 /// </summary>
 public static class PipelineComposition
 {
+    // AUTH-BE-03: warn once per process, not per request.
+    private static int _insecureCookieTransportWarned;
+
     public static WebApplication MapHealthEndpoints(this WebApplication app)
     {
         // Health probes are intentionally anonymous (N-13 audit): load
@@ -115,12 +118,41 @@ public static class PipelineComposition
         // from authentication, rate limiting, tenant resolution or the RLS interceptors escape
         // the canonical Problem Details envelope (verified defect: it sat after HttpsRedirection).
         app.UsePlatformExceptionHandler();
+        // PERF-01: compress as early as possible so every downstream
+        // response (public menu, staff lists) benefits; registration in
+        // ServiceComposition.AddWebPlatformServices.
+        app.UseResponseCompression();
         // Audit E-05: bare framework errors (401/403/404/405/429 with no
         // body) get the canonical envelope; bodied responses pass through.
         app.UseFrameworkErrorEnvelope();
         // Preserve the network peer before trusted forwarded headers replace it with the client address.
         app.UseMiddleware<PlatformIngressCaptureMiddleware>();
         app.UseForwardedHeaders();
+        // AUTH-BE-03: with RequireSecure on, a plain-http request to a
+        // non-localhost host means refresh cookies will silently never
+        // persist (browser drops Secure cookies over http) — almost
+        // always a proxy/TLS misconfiguration. Warn once per process.
+        var cookieRequireSecure =
+            app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? true;
+        if (cookieRequireSecure)
+        {
+            app.Use(async (context, next) =>
+            {
+                if (!context.Request.IsHttps
+                    && context.Request.Host.Host is not ("localhost" or "127.0.0.1" or "::1")
+                    && Interlocked.Exchange(ref _insecureCookieTransportWarned, 1) == 0)
+                {
+                    var logger = context.RequestServices.GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("Dastarkhwan.Startup");
+                    logger.LogWarning(
+                        "Plain-http request to non-localhost host {Host} while "
+                        + "Identity:CookieSession:RequireSecure is true: browsers will not "
+                        + "persist the Secure refresh cookie. Check TLS termination / forwarded headers.",
+                        context.Request.Host.Host);
+                }
+                await next();
+            });
+        }
         app.UseHsts();
         // Security headers on every response — applied before CORS to avoid header ordering issues.
         app.UseSecurityHeaders();

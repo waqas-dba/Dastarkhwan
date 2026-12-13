@@ -29,6 +29,25 @@ public static class StartupComposition
     /// </summary>
     public static async Task ValidateDatabaseAsync(this WebApplication app)
     {
+        // AUTH-PL-03: platform security posture guard + posture log line,
+        // before any database work so a weakened production config fails
+        // fast with the exact shortfall named.
+        var postureLogger = app.Services.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("Dastarkhwan.Startup");
+        foreach (var line in PlatformSecurityPosture.Validate(
+            app.Environment.IsDevelopment(),
+            app.Configuration.GetValue<bool>("Identity:PlatformTotp:RequireMfa"),
+            app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? true,
+            app.Configuration.GetValue<bool>(PlatformSecurityPosture.AcknowledgementKey),
+            app.Configuration.GetValue<bool>("Identity:Seed:Enabled"),
+            app.Configuration.GetValue<bool?>("Identity:Seed:MustChangePassword") ?? true))
+        {
+            if (line.StartsWith("WARNING", StringComparison.Ordinal))
+                postureLogger.LogWarning("{Posture}", line);
+            else
+                postureLogger.LogInformation("{Posture}", line);
+        }
+
         if (app.Environment.IsDevelopment())
         {
             using var scope = app.Services.CreateScope();
@@ -89,6 +108,21 @@ public static class StartupComposition
                     "Identity:PlatformTotp:EncryptionKey is required outside Development. Set Identity__PlatformTotp__EncryptionKey to a dedicated base64 32-byte key.");
             }
 
+            // D-145 production posture (review R1-09): platform MFA is
+            // required in Production. appsettings.Production sets
+            // RequireMfa=true, but an operator env override
+            // (PLATFORM_REQUIRE_MFA=false in compose) would silently
+            // defeat it — refuse startup instead of running platform
+            // auth without MFA. Development/Staging keep the knob.
+            if (app.Environment.IsProduction()
+                && bool.TryParse(app.Configuration["Identity:PlatformTotp:RequireMfa"], out var requireMfa)
+                && !requireMfa)
+            {
+                throw new InvalidOperationException(
+                    "Identity:PlatformTotp:RequireMfa must be true in Production (D-145). " +
+                    "Remove the PLATFORM_REQUIRE_MFA=false override; the first admin enrolls via the one-time seed token.");
+            }
+
             // RLS startup gate (D-033, A-01/A-02): fail-closed when RequireInProduction is set,
             // warn clearly while pre-activation Enabled=false, and whenever RLS IS active on
             // PostgreSQL verify the runtime connection is NOT a superuser or BYPASSRLS role.
@@ -122,44 +156,118 @@ public static class StartupComposition
                             "Access:Rls:Enabled is true, but the PostgreSQL runtime role has superuser or BYPASSRLS privileges, which bypasses row-level security. Connect as the restricted runtime role (e.g. dastarkhwan_app).");
                     }
                     await reader.CloseAsync();
-                    // F-09: enabled-but-unpolicied is the dangerous middle
-                    // state — verify tenant policies exist and FORCE is on
-                    // for the core tenant tables, and that the runtime role
-                    // does not own them (owners bypass unless FORCE, and
-                    // ownership also allows disabling RLS). Fail startup
-                    // listing exactly what is short; never auto-activate.
+                    // F-09 + Phase 2 Lane B (audit MEDIUM-2): enabled-but-
+                    // unpolicied is the dangerous middle state. The probe
+                    // inventories EVERY table in the nine module schemas
+                    // (not only relrowsecurity ones — a tenant table whose
+                    // policy migration was never written is invisible to a
+                    // relrowsecurity-only probe, which is how the D-154
+                    // activation-token table shipped unpolicied). Every
+                    // table must be ENABLE+FORCE+policy, or be one of the
+                    // named intentional exclusions below; anything else —
+                    // including a future table nobody classified — fails
+                    // startup. Update this inventory in the same change
+                    // that adds a table (D-033(d)).
+                    var unpoliciedByDesign = new HashSet<string>(StringComparer.Ordinal)
+                    {
+                        // Global identity (pre-auth lookup has no tenant GUC).
+                        "identity.Identity_Users",
+                        "identity.Identity_RefreshTokens",
+                        "identity.Identity_EmailVerificationTokens",
+                        "identity.Identity_OutboxMessages",
+                        "identity.Identity_AuditLogs",
+                        "identity.Identity_AccountDeletionRequests",
+                        // Tenant registry: Id IS the tenant; resolved pre-context.
+                        "tenant.TENANT_Tenants",
+                        // Platform reference data (public plan catalogue).
+                        "subscription.SUB_Plans",
+                        "subscription.SUB_PlanVersions",
+                        "subscription.SUB_Features",
+                        "subscription.SUB_PlanEntitlements",
+                        "subscription.SUB_PaymentInstructions",
+                    };
+                    const int expectedPolicedTables = 64;
+                    // Review R1-01: existence is not content. The five
+                    // Access scope policies must carry the BRANCH leg
+                    // (ScopeType='branch' AND EXISTS store.STO_Branches
+                    // of the session tenant) in both USING and WITH
+                    // CHECK — reverting only one of the paired branch-leg
+                    // migrations removes it while history still claims it
+                    // applied, and branch rows would silently vanish.
+                    var branchLegTables = new HashSet<string>(StringComparer.Ordinal)
+                    {
+                        "access.ACCESS_Roles",
+                        "access.ACCESS_Assignments",
+                        "access.ACCESS_AuditEntries",
+                        "access.ACCESS_RolePermissions",
+                        "access.CacheInvalidations",
+                    };
                     await using var probe = conn.CreateCommand();
                     probe.CommandText = """
-                        SELECT c.relname,
-                               c.relforcerowsecurity,
+                        SELECT n.nspname, c.relname,
+                               c.relrowsecurity, c.relforcerowsecurity,
                                EXISTS (SELECT 1 FROM pg_policies p
                                        WHERE p.schemaname = n.nspname AND p.tablename = c.relname) AS has_policy,
-                               pg_get_userbyid(c.relowner) = current_user AS owned_by_runtime
+                               pg_get_userbyid(c.relowner) = current_user AS owned_by_runtime,
+                               EXISTS (SELECT 1 FROM pg_policies p
+                                       WHERE p.schemaname = n.nspname AND p.tablename = c.relname
+                                         AND p.policyname = 'scope_isolation'
+                                         AND p.qual LIKE '%STO_Branches%'
+                                         AND p.qual LIKE '%''branch''%'
+                                         AND p.with_check LIKE '%STO_Branches%'
+                                         AND p.with_check LIKE '%''branch''%') AS branch_leg
                         FROM pg_class c
                         JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE c.relkind = 'r' AND c.relrowsecurity
+                        -- 'p' = partitioned parent: inventory it too, or a
+                        -- future partitioned table escapes classification
+                        -- entirely (review R1-01). Its partitions are 'r'
+                        -- rows and must be classified on their own.
+                        WHERE c.relkind IN ('r', 'p')
+                          AND n.nspname IN ('identity','tenant','access','subscription',
+                                            'delivery','store','catalog','orders','payments')
+                          AND c.relname NOT LIKE '\_\_%MigrationsHistory'
                         ORDER BY n.nspname, c.relname
                         """;
                     var shortfalls = new List<string>();
                     var policied = 0;
+                    var seenUnpolicied = new HashSet<string>(StringComparer.Ordinal);
                     await using (var probeReader = await probe.ExecuteReaderAsync())
                     {
                         while (await probeReader.ReadAsync())
                         {
+                            var qualified = $"{probeReader.GetString(0)}.{probeReader.GetString(1)}";
+                            var enabled = probeReader.GetBoolean(2);
+                            var forced = probeReader.GetBoolean(3);
+                            var hasPolicy = probeReader.GetBoolean(4);
+                            var owned = probeReader.GetBoolean(5);
+                            var branchLeg = probeReader.GetBoolean(6);
+                            if (unpoliciedByDesign.Contains(qualified))
+                            {
+                                seenUnpolicied.Add(qualified);
+                                if (enabled || hasPolicy)
+                                    shortfalls.Add($"{qualified}: classified unpolicied-by-design but RLS/policy present (inventory stale)");
+                                continue;
+                            }
                             policied++;
-                            var table = probeReader.GetString(0);
-                            if (!probeReader.GetBoolean(1)) shortfalls.Add($"{table}: FORCE ROW LEVEL SECURITY is off");
-                            if (!probeReader.GetBoolean(2)) shortfalls.Add($"{table}: RLS enabled but no policy exists");
-                            if (probeReader.GetBoolean(3)) shortfalls.Add($"{table}: owned by the runtime role");
+                            if (!enabled) shortfalls.Add($"{qualified}: ROW LEVEL SECURITY is not enabled");
+                            if (!forced) shortfalls.Add($"{qualified}: FORCE ROW LEVEL SECURITY is off");
+                            if (!hasPolicy) shortfalls.Add($"{qualified}: RLS enabled but no policy exists");
+                            if (owned) shortfalls.Add($"{qualified}: owned by the runtime role");
+                            if (branchLegTables.Contains(qualified) && !branchLeg)
+                                shortfalls.Add($"{qualified}: scope_isolation policy is missing the branch leg " +
+                                    "(STO_Branches EXISTS in USING and WITH CHECK) — apply BOTH paired " +
+                                    "branch-leg migrations (Access + Store); a partial rollback hides branch rows");
                         }
                     }
-                    if (policied == 0)
-                        shortfalls.Add("no table has ROW LEVEL SECURITY enabled (policy migrations not applied?)");
+                    foreach (var missing in unpoliciedByDesign.Except(seenUnpolicied).OrderBy(x => x, StringComparer.Ordinal))
+                        shortfalls.Add($"{missing}: expected table not found (inventory stale)");
+                    if (policied < expectedPolicedTables)
+                        shortfalls.Add($"only {policied} policied tables found, expected at least {expectedPolicedTables} (policy migrations not applied?)");
                     if (shortfalls.Count > 0)
                         throw new InvalidOperationException(
                             "Access:Rls:Enabled is true but the database is short of the RLS activation checklist: "
                             + string.Join("; ", shortfalls)
-                            + ". Complete docs/deployment/DEPLOYMENT.md §9 as one act; do not run half-activated.");
+                            + ". Complete docs/database/RLS-IMPLEMENTATION-PLAN.md §9 as one act; do not run half-activated.");
                 }
             }
         }
@@ -186,6 +294,14 @@ public static class StartupComposition
     public static async Task SeedInitialAdminAsync(this WebApplication app)
     {
         var seedOptions = app.Configuration.GetSection("Identity:Seed").Get<IdentitySeedOptions>();
+        if (seedOptions is { Enabled: true } && string.IsNullOrWhiteSpace(seedOptions.AdminEmail))
+        {
+            // Phase 2 Lane C: an enabled-but-incomplete ceremony must be
+            // loud, not a silent no-op the operator mistakes for success.
+            app.Logger.LogWarning(
+                "Identity:Seed:Enabled is true but Identity:Seed:AdminEmail is empty; " +
+                "no administrator was seeded. Complete the seed variables or disable seeding.");
+        }
         if (seedOptions is { Enabled: true } && !string.IsNullOrWhiteSpace(seedOptions.AdminEmail))
         {
             // RLS system scope (RLS plan §5): bootstrap writes platform-scope
@@ -210,6 +326,16 @@ public static class StartupComposition
                         "Refusing to grant platform Administrator to a pre-existing account. " +
                         "Resolve the existing account deliberately, then re-run the seed ceremony.");
                 await bootstrap.BootstrapInitialPlatformAdminAsync(adminUserId);
+            }
+            else
+            {
+                // Self-disabling bootstrap, made visible: seed variables
+                // left set after provisioning do nothing, and the operator
+                // is told to remove them (they carry a password + token).
+                app.Logger.LogWarning(
+                    "Identity seed variables are set but a platform member already exists; " +
+                    "seeding is disabled and nothing was created. Remove all Identity__Seed__* " +
+                    "variables from the environment and restart.");
             }
         }
     }

@@ -95,6 +95,20 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.Equal(expected.WhatsAppNumber, actual.WhatsAppNumber);
         AssertAvailabilityEqual(expected.Availability, actual.Availability);
         Assert.Equal(expected.Channels, actual.Channels);
+        // Weekly hours (GloriaFood mission): same structural comparison —
+        // timezone plus day-by-day flags and intervals.
+        Assert.Equal(expected.WeeklyHours is null, actual.WeeklyHours is null);
+        if (expected.WeeklyHours is not null && actual.WeeklyHours is not null)
+        {
+            Assert.Equal(expected.WeeklyHours.Timezone, actual.WeeklyHours.Timezone);
+            Assert.Equal(expected.WeeklyHours.Days.Count, actual.WeeklyHours.Days.Count);
+            for (var i = 0; i < expected.WeeklyHours.Days.Count; i++)
+            {
+                Assert.Equal(expected.WeeklyHours.Days[i].Day, actual.WeeklyHours.Days[i].Day);
+                Assert.Equal(expected.WeeklyHours.Days[i].IsClosed, actual.WeeklyHours.Days[i].IsClosed);
+                Assert.Equal(expected.WeeklyHours.Days[i].Intervals, actual.WeeklyHours.Days[i].Intervals);
+            }
+        }
     }
 
     private static void AssertProfileEqual(StorePublicProfileDto expected, StorePublicProfileDto actual)
@@ -447,6 +461,99 @@ public sealed class StorePublicProfileTests : IDisposable
         // 17:00 Asia/Karachi = 12:00 UTC; while open there is no next opening.
         Assert.Equal(new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc), main.Availability.NextClosingUtc);
         Assert.Null(main.Availability.NextOpeningUtc);
+    }
+
+    [Fact]
+    public async Task Weekly_hours_project_the_regular_week_with_closed_days_explicit()
+    {
+        // GloriaFood mission 2026-12-13: the public branch carries the
+        // regular weekly table beside the today verdict — seven days,
+        // Monday first, closed days present and flagged, intervals in
+        // branch-local wall time with the stored timezone, overnight
+        // closes preserved as stored.
+        var (_, slug) = await SetupStoreAsync();
+        var branch = await AddBranchAsync("Main Branch");
+        var hours = await Service().UpdateBranchHoursAsync(branch.Id, new UpdateBranchHoursRequest(
+            new[]
+            {
+                new BranchDayHoursDto(DayOfWeek.Monday,
+                    new[] { new BranchHoursIntervalDto(new TimeOnly(9, 0), new TimeOnly(17, 0)) }),
+                new BranchDayHoursDto(DayOfWeek.Friday,
+                    new[]
+                    {
+                        new BranchHoursIntervalDto(new TimeOnly(11, 0), new TimeOnly(15, 0)),
+                        new BranchHoursIntervalDto(new TimeOnly(18, 0), new TimeOnly(2, 0))
+                    }),
+                new BranchDayHoursDto(DayOfWeek.Saturday,
+                    new[] { new BranchHoursIntervalDto(new TimeOnly(9, 0), new TimeOnly(17, 0)) })
+            }));
+        Assert.True(hours.IsSuccess, hours.Failure?.Message);
+
+        var profile = await Public().GetPublicProfileAsync(slug, Instant);
+
+        var main = Assert.Single(profile!.Branches);
+        Assert.NotNull(main.WeeklyHours);
+        Assert.Equal(branch.Timezone, main.WeeklyHours!.Timezone);
+        Assert.Equal(
+            new[]
+            {
+                DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday,
+                DayOfWeek.Thursday, DayOfWeek.Friday, DayOfWeek.Saturday,
+                DayOfWeek.Sunday
+            },
+            main.WeeklyHours.Days.Select(d => d.Day).ToArray());
+        Assert.Equal(
+            new[] { false, true, true, true, false, false, true },
+            main.WeeklyHours.Days.Select(d => d.IsClosed).ToArray());
+        foreach (var closed in main.WeeklyHours.Days.Where(d => d.IsClosed))
+            Assert.Empty(closed.Intervals);
+        Assert.Equal(
+            new[] { new BranchHoursIntervalDto(new TimeOnly(9, 0), new TimeOnly(17, 0)) },
+            main.WeeklyHours.Days[0].Intervals);
+        // Both Friday intervals, opening order, overnight close as stored.
+        Assert.Equal(
+            new[]
+            {
+                new BranchHoursIntervalDto(new TimeOnly(11, 0), new TimeOnly(15, 0)),
+                new BranchHoursIntervalDto(new TimeOnly(18, 0), new TimeOnly(2, 0))
+            },
+            main.WeeklyHours.Days[4].Intervals);
+        // The today verdict is unchanged by the projection (Saturday open).
+        Assert.True(main.Availability.IsOpen);
+        Assert.Equal(main.WeeklyHours.Days[5].Intervals, main.Availability.TodayIntervals);
+
+        // The single-branch read projects the same table.
+        var single = await Public().GetPublicBranchAsync(slug, main.Code, Instant);
+        Assert.NotNull(single!.WeeklyHours);
+        Assert.Equal(7, single.WeeklyHours!.Days.Count);
+    }
+
+    [Fact]
+    public async Task Weekly_hours_project_all_closed_when_no_hours_are_stored()
+    {
+        var (_, slug) = await SetupStoreAsync();
+        var branch = await AddBranchAsync("Main Branch");
+        // The service refuses to strip hours from an OPEN branch, so this
+        // state is legacy data only (a branch opened before the
+        // completeness gate) — seeded by removing the rows directly. The
+        // projection must still answer a total seven-closed-days table,
+        // never null/absent days.
+        _db.BranchHours.RemoveRange(
+            _db.BranchHours.Where(x => x.BranchId == branch.Id));
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        var profile = await Public().GetPublicProfileAsync(slug, Instant);
+
+        var main = Assert.Single(profile!.Branches);
+        Assert.NotNull(main.WeeklyHours);
+        Assert.Equal(7, main.WeeklyHours!.Days.Count);
+        Assert.All(main.WeeklyHours.Days, day =>
+        {
+            Assert.True(day.IsClosed);
+            Assert.Empty(day.Intervals);
+        });
+        Assert.False(main.Availability.IsOpen);
     }
 
     [Fact]

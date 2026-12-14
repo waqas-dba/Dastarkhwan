@@ -388,6 +388,79 @@ public sealed class PhoneIdentityTests : IDisposable
             IdentityErrorKind.Unauthorized, "auth.invalid_credentials");
     }
 
+    [Fact]
+    public async Task Register_UnconfirmedExistingEmail_QueuesVerificationResendInsteadOfAttemptNotice()
+    {
+        var work = new CapturingBackgroundWork();
+        var registration = new RegistrationService(
+            _env.UserRepository, _env.Hasher, work,
+            Options.Create(new IdentityRegistrationOptions()), _env.Time,
+            NullLogger<RegistrationService>.Instance, new RegisterRequestValidator());
+
+        var email = $"unconfirmed-{Guid.NewGuid():N}@example.com";
+        ResultAssert.Ok(await registration.RegisterAsync(Signup(email, "03001234567")));
+        ResultAssert.Ok(await registration.RegisterAsync(Signup(email, "03001234567")));
+
+        Assert.Equal(2, work.Items.Count);
+
+        var sender = new RecordingVerificationSender();
+        using var verifyDb = _env.NewContext();
+        var verifier = new EmailVerificationService(
+            new CoreKit.Identity.Repositories.UserRepository(verifyDb),
+            new CoreKit.Identity.Repositories.EmailVerificationTokenRepository(verifyDb),
+            new FakeCurrentUserService(),
+            sender,
+            new FakeIdentityBackgroundWork(),
+            Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = false }),
+            _env.Time,
+            NullLogger<EmailVerificationService>.Instance,
+            verifyValidator: new VerifyEmailRequestValidator(),
+            resendValidator: new ResendVerificationRequestValidator());
+
+        await work.Items[1](new SingleVerificationProvider(verifier), CancellationToken.None);
+
+        Assert.Equal(1, sender.VerificationEmailsSent);
+        Assert.Equal(0, sender.AttemptNoticesSent);
+    }
+
+    private sealed class CapturingBackgroundWork : IIdentityBackgroundWork
+    {
+        public List<Func<IServiceProvider, CancellationToken, Task>> Items { get; } = new();
+        public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work)
+        {
+            Items.Add(work);
+            return true;
+        }
+    }
+
+    private sealed class RecordingVerificationSender : IIdentityEmailSender
+    {
+        public int VerificationEmailsSent { get; private set; }
+        public int AttemptNoticesSent { get; private set; }
+
+        public Task SendEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
+        {
+            VerificationEmailsSent++;
+            return Task.CompletedTask;
+        }
+
+        public Task SendPasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
+            => Task.CompletedTask;
+
+        public Task SendRegistrationAttemptNoticeAsync(Guid userId, string email, string? displayName,
+            CancellationToken ct = default)
+        {
+            AttemptNoticesSent++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SingleVerificationProvider(IEmailVerificationService verifier) : IServiceProvider
+    {
+        public object? GetService(Type serviceType)
+            => serviceType == typeof(IEmailVerificationService) ? verifier : null;
+    }
+
     private sealed class FakeIdentityBackgroundWork : IIdentityBackgroundWork
     {
         public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work) => true;

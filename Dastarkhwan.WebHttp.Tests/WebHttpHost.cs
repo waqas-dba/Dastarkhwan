@@ -87,7 +87,7 @@ public sealed class WebHttpHost : IAsyncDisposable
             ApplicationName = "Dastarkhwan.Web",
         });
         builder.Configuration.AddEnvironmentVariableExpansion();
-        var configuration = TestConfiguration();
+        var configuration = TestConfiguration(directory);
         if (configurationOverrides is not null)
             foreach (var (key, value) in configurationOverrides)
                 configuration[key] = value;
@@ -166,7 +166,7 @@ public sealed class WebHttpHost : IAsyncDisposable
     /// is NOT touched. The platform admin seed uses Program.cs's own opt-in
     /// seeding path (Identity:Seed) with test-only credentials.
     /// </summary>
-    private static Dictionary<string, string?> TestConfiguration() => new()
+    private static Dictionary<string, string?> TestConfiguration(string directory) => new()
     {
         ["Identity:Jwt:SigningKey"] = "webhttp-harness-jwt-key-9f2c7a41e5b83d06a1f4c7e902b5d8a3f6c1e4",
         ["Identity:PlatformTotp:EncryptionKey"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
@@ -178,6 +178,7 @@ public sealed class WebHttpHost : IAsyncDisposable
         // harness admin is a throwaway fixture, so it opts out explicitly.
         ["Identity:Seed:MustChangePassword"] = "false",
         ["Identity:RateLimit:PermitLimit"] = "100",
+        ["Media:StoragePath"] = Path.Combine(directory, "media"),
         ["Logging:LogLevel:Default"] = "Warning",
         ["Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command"] = "Warning",
     };

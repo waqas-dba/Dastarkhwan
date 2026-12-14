@@ -20,7 +20,7 @@ public sealed class SweepOneSourcePinTests
     {
         var path = Path.Combine(new[] { SolutionInventory.SolutionDir }.Concat(segments).ToArray());
         Assert.True(File.Exists(path), $"Expected production file is missing: {path}");
-        return File.ReadAllText(path);
+        return File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal);
     }
 
     private static int Count(string source, string needle)

@@ -275,7 +275,10 @@ public static class PipelineComposition
         Add(configuration["Platform:Host"]);
 
         if (hosts.Count == 0 && environment.IsDevelopment())
+        {
             hosts.Add("localhost");
+            hosts.Add("127.0.0.1");
+        }
         return hosts;
     }
 

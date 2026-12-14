@@ -76,9 +76,28 @@ public sealed class RegistrationService : IRegistrationService
         if (await _users.EmailExistsAsync(normalizedEmail, ct: ct))
         {
             // Never reveal that an e-mail address is registered (A-03/A-13:
-            // silent success + holder notified out of band).
+            // silent success + holder notified out of band). If the existing
+            // active account is still unconfirmed, resend a verification link
+            // (subject to EmailVerification resend cooldown) instead of telling
+            // the holder to sign in with an unconfirmed account.
             _logger.LogInformation("Registration ignored: email already in use.");
-            NotifyHolder(await _users.FindByNormalizedEmailAsync(normalizedEmail, ct));
+            var existing = await _users.FindByNormalizedEmailAsync(normalizedEmail, ct);
+            if (existing is { IsActive: true, EmailConfirmed: false })
+            {
+                var existingId = existing.Id;
+                _work.TryEnqueue(async (sp, token) =>
+                {
+                    var verifier = sp.GetRequiredService<IEmailVerificationService>();
+                    if (verifier is EmailVerificationService svc)
+                        await svc.SendForResendAsync(existingId, token);
+                    else
+                        await verifier.SendAsync(existingId, token);
+                });
+            }
+            else
+            {
+                NotifyHolder(existing);
+            }
             return Common.IdentityResult.Success();
         }
 

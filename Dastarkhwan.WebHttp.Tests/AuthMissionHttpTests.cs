@@ -115,6 +115,27 @@ public sealed class AuthMissionPlatformHttpTests : IAsyncLifetime
         Assert.NotEqual(HttpStatusCode.Unauthorized, newTokenResponse.StatusCode);
     }
 
+    [Fact]
+    public async Task Platform_login_on_127_0_0_1_host_routes_in_development()
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/platform/auth/login")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    email = WebHttpSeed.PlatformAdminEmail,
+                    password = WebHttpSeed.PlatformAdminPassword,
+                    rememberMe = false,
+                }),
+                Encoding.UTF8,
+                "application/json"),
+        };
+        request.Headers.Host = "127.0.0.1";
+
+        using var response = await _raw.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
     private async Task<HttpResponseMessage> PostJsonAsync(
         string url, object body, string? cookie = null, bool csrf = false,
         string? bearer = null, string cookieName = "dk_refresh")

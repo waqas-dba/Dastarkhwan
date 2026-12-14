@@ -160,6 +160,9 @@ public static class CatalogEndpointExtensions
         group.MapPost("/products/{productId:guid}/variants/{variantId:guid}/activate", async (Guid productId, Guid variantId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.ActivateVariantAsync(productId, variantId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/products/{productId:guid}/variants/{variantId:guid}", async (Guid productId, Guid variantId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteVariantAsync(productId, variantId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
         // Modifier groups and their modifiers (Phase 3).
         group.MapPost("/products/{productId:guid}/modifier-groups", async (Guid productId, CreateCatalogModifierGroupRequest request, ICatalogService service, CancellationToken ct) =>
@@ -174,6 +177,9 @@ public static class CatalogEndpointExtensions
         group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/activate", async (Guid productId, Guid groupId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.ActivateModifierGroupAsync(productId, groupId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/products/{productId:guid}/modifier-groups/{groupId:guid}", async (Guid productId, Guid groupId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteModifierGroupAsync(productId, groupId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/modifiers", async (Guid productId, Guid groupId, CreateCatalogModifierRequest request, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.CreateModifierAsync(productId, groupId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
@@ -185,6 +191,9 @@ public static class CatalogEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/products/{productId:guid}/modifier-groups/{groupId:guid}/modifiers/{modifierId:guid}/activate", async (Guid productId, Guid groupId, Guid modifierId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.ActivateModifierAsync(productId, groupId, modifierId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/products/{productId:guid}/modifier-groups/{groupId:guid}/modifiers/{modifierId:guid}", async (Guid productId, Guid groupId, Guid modifierId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteModifierAsync(productId, groupId, modifierId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
         // Menu branch assignment: replace-set; empty = all branches (Phase 4).

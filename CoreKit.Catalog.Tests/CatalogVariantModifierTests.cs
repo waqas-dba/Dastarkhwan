@@ -226,4 +226,42 @@ public sealed class CatalogVariantModifierTests : IDisposable
             .SingleAsync(x => x.Id == menu.Id)).Version;
         Assert.Equal(before + 1, after);
     }
+    [Fact]
+    public async Task Delete_variant_group_and_modifier_removes_configuration_and_list_shows_counts()
+    {
+        var tenantId = Guid.NewGuid();
+        var product = await CreateProductAsync(tenantId, basePrice: null);
+        var service = Service(AllowAll);
+        var small = (await service.CreateVariantAsync(product.Id,
+            new CreateCatalogVariantRequest("Small", 350m))).Value!;
+        var large = (await service.CreateVariantAsync(product.Id,
+            new CreateCatalogVariantRequest("Large", 550m))).Value!;
+        var group = (await service.CreateModifierGroupAsync(product.Id,
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 2))).Value!;
+        var cheese = (await service.CreateModifierAsync(product.Id, group.Id,
+            new CreateCatalogModifierRequest("Extra Cheese", 50m))).Value!;
+
+        // Owner list summary: sizes/add-ons visible without a detail fetch.
+        var listed = (await service.ListProductsAsync(1, 50, null)).Value!.Items
+            .Single(x => x.Id == product.Id);
+        Assert.Equal(2, listed.VariantCount);
+        Assert.Equal(350m, listed.VariantFromPrice);
+        Assert.Equal(1, listed.ModifierGroupCount);
+
+        Assert.True((await service.DeleteModifierAsync(product.Id, group.Id, cheese.Id)).IsSuccess);
+        Assert.True((await service.DeleteVariantAsync(product.Id, large.Id)).IsSuccess);
+        Assert.True((await service.DeleteModifierGroupAsync(product.Id, group.Id)).IsSuccess);
+
+        var detail = (await service.GetProductDetailAsync(product.Id)).Value!;
+        Assert.Single(detail.Variants);
+        Assert.Equal(small.Id, detail.Variants[0].Id);
+        Assert.Empty(detail.ModifierGroups);
+        Assert.Equal(1, detail.Product.VariantCount);
+        Assert.Equal(0, detail.Product.ModifierGroupCount);
+
+        // Deleting again / foreign ids answer not_found, never throw.
+        var again = await service.DeleteVariantAsync(product.Id, large.Id);
+        Assert.False(again.IsSuccess);
+        Assert.Equal("catalog.not_found", again.Failure!.Code);
+    }
 }

@@ -43,8 +43,14 @@ public sealed partial class CatalogService
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
             .Include(x => x.Modifiers)
             .ToListAsync(ct);
+        var activeVariants = variants.Where(x => x.IsActive).ToArray();
         return new CatalogProductDetailDto(
-            ToDto(product),
+            ToDto(product) with
+            {
+                VariantCount = activeVariants.Length,
+                VariantFromPrice = activeVariants.Length == 0 ? null : activeVariants.Min(x => x.Price),
+                ModifierGroupCount = groups.Count(x => x.IsActive),
+            },
             variants.Select(ToVariantDto).ToArray(),
             groups.Select(ToGroupDto).ToArray());
     }
@@ -455,6 +461,78 @@ public sealed partial class CatalogService
         StageAudit(scope!.Store.StoreId, operation, "modifier", row.Id, null);
         if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
+    }
+
+
+    // ---------------------------------------------------------------------------
+    // Deletes (owner request 2026-12-14): hard delete of configuration.
+    // Order lines snapshot variant/modifier names and prices as sold and
+    // hold no FK into catalog, so history is never rewritten. Every delete
+    // bumps menus placing the product, like every other variant mutation,
+    // so the next publish (auto-republish of live menus from the editor)
+    // drops the deleted choice from the customer snapshot.
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<bool>> DeleteVariantAsync(
+        Guid productId, Guid variantId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<bool>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<bool>("catalog.not_found", "Product was not found.", 404);
+        var row = await VariantRowAsync(productId, variantId, ct);
+        if (row is null)
+            return Fail<bool>("catalog.not_found", "Variant was not found.", 404);
+        _db.ProductVariants.Remove(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.variant_deleted", "variant", row.Id, row.Name);
+        if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
+        return CatalogResult<bool>.Success(true);
+    }
+
+    public async Task<CatalogResult<bool>> DeleteModifierGroupAsync(
+        Guid productId, Guid groupId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<bool>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<bool>("catalog.not_found", "Product was not found.", 404);
+        var row = await GroupRowAsync(productId, groupId, ct);
+        if (row is null)
+            return Fail<bool>("catalog.not_found", "Modifier group was not found.", 404);
+        var modifiers = await _db.Modifiers.Where(x => x.GroupId == groupId).ToListAsync(ct);
+        _db.Modifiers.RemoveRange(modifiers);
+        _db.ModifierGroups.Remove(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.modifier_group_deleted", "modifier_group", row.Id, row.Name);
+        if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
+        return CatalogResult<bool>.Success(true);
+    }
+
+    public async Task<CatalogResult<bool>> DeleteModifierAsync(
+        Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<bool>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var product = await ProductRowAsync(scope!, productId, ct);
+        if (product is null)
+            return Fail<bool>("catalog.not_found", "Product was not found.", 404);
+        var group = await GroupRowAsync(productId, groupId, ct);
+        if (group is null)
+            return Fail<bool>("catalog.not_found", "Modifier group was not found.", 404);
+        var row = await ModifierRowAsync(groupId, modifierId, ct);
+        if (row is null)
+            return Fail<bool>("catalog.not_found", "Modifier was not found.", 404);
+        _db.Modifiers.Remove(row);
+        await BumpMenusContainingProductAsync(productId, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.modifier_deleted", "modifier", row.Id, row.Name);
+        if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
+        return CatalogResult<bool>.Success(true);
     }
 
     // ---------------------------------------------------------------------------

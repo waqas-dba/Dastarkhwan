@@ -572,8 +572,29 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         };
         var rows = await ordered.ThenBy(x => x.Id)
             .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
+        // Owner list summary: active size/add-on counts + cheapest size,
+        // two grouped queries for the page (never a fetch per food).
+        var pageIds = rows.Select(x => x.Id).ToArray();
+        var variantSummary = await _db.ProductVariants.AsNoTracking()
+            .Where(x => pageIds.Contains(x.ProductId) && x.IsActive)
+            .GroupBy(x => x.ProductId)
+            .Select(g => new { ProductId = g.Key, Count = g.Count(), From = g.Min(x => x.Price) })
+            .ToListAsync(ct);
+        var groupCounts = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => pageIds.Contains(x.ProductId) && x.IsActive)
+            .GroupBy(x => x.ProductId)
+            .Select(g => new { ProductId = g.Key, Count = g.Count() })
+            .ToListAsync(ct);
+        var variantByProduct = variantSummary.ToDictionary(x => x.ProductId);
+        var groupsByProduct = groupCounts.ToDictionary(x => x.ProductId, x => x.Count);
+        var dtos = rows.Select(row => ToDto(row) with
+        {
+            VariantCount = variantByProduct.TryGetValue(row.Id, out var v) ? v.Count : 0,
+            VariantFromPrice = variantByProduct.TryGetValue(row.Id, out var v2) ? v2.From : null,
+            ModifierGroupCount = groupsByProduct.GetValueOrDefault(row.Id),
+        }).ToArray();
         return CatalogResult<CatalogPage<CatalogProductDto>>.Success(
-            new CatalogPage<CatalogProductDto>(rows.Select(ToDto).ToArray(), normalizedPage, normalizedSize, total));
+            new CatalogPage<CatalogProductDto>(dtos, normalizedPage, normalizedSize, total));
     }
 
     public async Task<CatalogResult<CatalogProductDto>> GetProductAsync(Guid productId, CancellationToken ct = default)

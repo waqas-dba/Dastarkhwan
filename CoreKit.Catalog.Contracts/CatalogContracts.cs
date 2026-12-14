@@ -41,7 +41,11 @@ public sealed record CatalogProductDto(Guid Id, Guid TenantId, Guid StoreId, str
     // B-24 (D-128): the product's kitchen preparation notes — a staff/kitchen
     // fact, appended so existing constructions are untouched. It is projected
     // to staff surfaces only, never to the public menu or a customer receipt.
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // Owner list summary (2026-12-14): active sizes/add-on groups so store
+    // management can show "3 sizes from Rs X · 2 add-on groups" without a
+    // detail fetch per food. Appended optional; 0/null when none/unloaded.
+    int VariantCount = 0, decimal? VariantFromPrice = null, int ModifierGroupCount = 0);
 
 /// <summary>Creates a product in the tenant's store. Currency defaults to PKR (the
 /// platform's one supported currency today, the Store STR-FR-032 set).</summary>
@@ -357,6 +361,9 @@ public interface ICatalogService
     Task<CatalogResult<CatalogProductVariantDto>> UpdateVariantAsync(Guid productId, Guid variantId, UpdateCatalogVariantRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductVariantDto>> DeactivateVariantAsync(Guid productId, Guid variantId, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductVariantDto>> ActivateVariantAsync(Guid productId, Guid variantId, CancellationToken ct = default);
+    /// <summary>Hard-deletes a variant. Order history is unaffected: order
+    /// lines snapshot the variant name/price as sold and hold no FK here.</summary>
+    Task<CatalogResult<bool>> DeleteVariantAsync(Guid productId, Guid variantId, CancellationToken ct = default);
 
     // Modifier groups and modifiers (Phase 3) --------------------------------
 
@@ -364,10 +371,14 @@ public interface ICatalogService
     Task<CatalogResult<CatalogModifierGroupDto>> UpdateModifierGroupAsync(Guid productId, Guid groupId, UpdateCatalogModifierGroupRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierGroupDto>> DeactivateModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierGroupDto>> ActivateModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
+    /// <summary>Hard-deletes a modifier group with its modifiers (order
+    /// history snapshots names/deltas as sold; no FK from Orders).</summary>
+    Task<CatalogResult<bool>> DeleteModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> CreateModifierAsync(Guid productId, Guid groupId, CreateCatalogModifierRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> UpdateModifierAsync(Guid productId, Guid groupId, Guid modifierId, UpdateCatalogModifierRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> DeactivateModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> ActivateModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
+    Task<CatalogResult<bool>> DeleteModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
 
     // Branch assignment (Phase 4) ----------------------------------------------
 

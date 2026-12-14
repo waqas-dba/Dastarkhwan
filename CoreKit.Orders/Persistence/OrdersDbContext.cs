@@ -144,6 +144,8 @@ public sealed class OrdersDbContext : DbContext
             e.HasIndex(x => new { x.TenantId, x.OrderNumber }).IsUnique();
             e.HasIndex(x => new { x.TenantId, x.BranchId, x.CreatedAtUtc });
             e.HasIndex(x => new { x.TenantId, x.OrderStatus, x.CreatedAtUtc });
+            // Incremental polling feed: changes since cursor, per tenant.
+            e.HasIndex(x => new { x.TenantId, x.UpdatedAtUtc, x.Id });
             // Dine-in (D-121): a session's orders are read through the
             // session link (the running bill), never by scanning the table.
             e.HasIndex(x => new { x.TenantId, x.TableSessionId });

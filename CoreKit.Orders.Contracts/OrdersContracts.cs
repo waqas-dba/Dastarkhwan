@@ -306,7 +306,18 @@ public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
     DateTime CreatedAtUtc,
     // D-120 (F4): the assigned rider, appended — a list reader can show
     // which deliveries are still unassigned without opening every order.
-    Guid? AssignedRiderUserId = null);
+    Guid? AssignedRiderUserId = null,
+    // Incremental polling cursor legs, appended: when the order last
+    // changed and its concurrency stamp, so list consumers can detect
+    // changes without opening every order.
+    DateTime? UpdatedAtUtc = null, Guid? ConcurrencyStamp = null);
+
+/// <summary>Incremental order-changes feed for ~5s polling: summaries whose
+/// (UpdatedAtUtc ?? CreatedAtUtc, Id) is after the caller's cursor, oldest
+/// change first, bounded. NextCursor is opaque to clients; ServerTimeUtc
+/// lets a fresh client seed its cursor without a clock-skew guess.</summary>
+public sealed record OrderChangesDto(IReadOnlyList<OrderSummaryDto> Items,
+    string? NextCursor, DateTime ServerTimeUtc, bool HasMore);
 
 /// <summary>List filters (design §10): status, channel, type, date range and a
 /// search over order number / customer phone. Paging is bounded by the service.</summary>
@@ -876,6 +887,15 @@ public interface IOrderService
     /// <summary>Lists the tenant's orders (orders.view) with bounded paging and
     /// a stable CreatedAtUtc + Id ordering.</summary>
     Task<OrdersPage<OrderSummaryDto>> ListOrdersAsync(OrderListQuery query, CancellationToken ct = default);
+
+    /// <summary>Incremental changes since an opaque cursor (orders.view,
+    /// branch-scoped exactly like the list). Null cursor = seed: returns
+    /// no items and a cursor at server-now, so polling never replays
+    /// history. Default body keeps test fakes compiling.</summary>
+    Task<OrdersResult<OrderChangesDto>> GetOrderChangesAsync(
+        string? cursor = null, Guid? branchId = null, CancellationToken ct = default)
+        => Task.FromResult(OrdersResult<OrderChangesDto>.Success(
+            new OrderChangesDto(Array.Empty<OrderSummaryDto>(), cursor, DateTime.UtcNow, false)));
 
     /// <summary>Order counts by status in ONE grouped query (orders.view,
     /// Phase 2 PERF-04): dashboards poll this instead of fetching a page

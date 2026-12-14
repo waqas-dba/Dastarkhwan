@@ -767,9 +767,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // customer "pick another way to pay" instead of a generic failure.
         // On the public plane the code passes through (see
         // PlacePublicOrderAsync): the branch's accepted methods are
-        // customer-facing configuration, not an existence signal. An ABSENT
-        // intent is never refused — it is the pre-B-07 behaviour.
-        if (input.PaymentIntent is { } intent)
+        // customer-facing configuration, not an existence signal. An absent
+        // intent on a DELIVERY order still means cash on delivery (the COD
+        // row is always created and gates completion), so the branch COD
+        // toggle is enforced for it too — otherwise a COD-disabled branch
+        // silently receives COD orders from any client that omits intent.
+        // Absent intent on non-delivery (staff counter) keeps pre-B-07
+        // behaviour: no stated method, nothing to refuse.
+        var effectiveIntent = input.PaymentIntent
+            ?? (input.OrderType == OrderType.Delivery ? OrderPaymentIntent.CashOnDelivery : null);
+        if (effectiveIntent is { } intent)
         {
             // D-149: COD only on delivery orders, counter cash only
             // otherwise, manual transfer never for a new placement. The
@@ -1024,6 +1031,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             IdempotencyFingerprint = fingerprint,
             ConcurrencyStamp = Guid.NewGuid(),
             CreatedAtUtc = now,
+            UpdatedAtUtc = now,
         };
         // The validator returns its lines in REQUEST order (CatalogResolver
         // .ValidateAsync iterates request.Lines and appends in that order), so
@@ -1380,9 +1388,74 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
-                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null))
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null,
+                x.UpdatedAtUtc, x.ConcurrencyStamp))
             .ToListAsync(ct);
         return new OrdersPage<OrderSummaryDto>(await EnrichSummariesAsync(CurrentTenantId.Value, rows, ct), page, pageSize, totalCount);
+    }
+
+    /// <summary>Incremental polling feed: bounded (100), branch-scoped
+    /// exactly like the list, ordered by (changed-at, Id) so the cursor
+    /// is stable. A null/invalid cursor seeds at server-now with no
+    /// items — a fresh screen never replays history or toasts old orders.
+    /// Clients dedupe by Id+status; the 60s list reconciler covers any
+    /// same-microsecond seed edge.</summary>
+    public async Task<OrdersResult<OrderChangesDto>> GetOrderChangesAsync(
+        string? cursor = null, Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<OrderChangesDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        var now = UtcNow;
+        if (!TryParseCursor(cursor, out var sinceUtc, out var afterId))
+            return OrdersResult<OrderChangesDto>.Success(new OrderChangesDto(
+                Array.Empty<OrderSummaryDto>(), EncodeCursor(now, new Guid("ffffffff-ffff-ffff-ffff-ffffffffffff")), now, false));
+        var q = _db.Orders.AsNoTracking().AsQueryable();
+        if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
+            q = q.Where(x => authorized.Contains(x.BranchId));
+        var rows = await q
+            .Where(x => (x.UpdatedAtUtc ?? x.CreatedAtUtc) > sinceUtc
+                || ((x.UpdatedAtUtc ?? x.CreatedAtUtc) == sinceUtc && x.Id.CompareTo(afterId) > 0))
+            .OrderBy(x => x.UpdatedAtUtc ?? x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Take(101)
+            .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
+                x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null,
+                x.UpdatedAtUtc, x.ConcurrencyStamp))
+            .ToListAsync(ct);
+        var hasMore = rows.Count > 100;
+        if (hasMore) rows.RemoveAt(rows.Count - 1);
+        var enriched = await EnrichSummariesAsync(CurrentTenantId!.Value, rows, ct);
+        var next = rows.Count > 0
+            ? EncodeCursor(rows[^1].UpdatedAtUtc ?? rows[^1].CreatedAtUtc, rows[^1].Id)
+            : cursor;
+        return OrdersResult<OrderChangesDto>.Success(
+            new OrderChangesDto(enriched, next, now, hasMore));
+    }
+
+    private static string EncodeCursor(DateTime utc, Guid id)
+        => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{utc.Ticks}:{id:N}"));
+
+    private static bool TryParseCursor(string? cursor, out DateTime sinceUtc, out Guid afterId)
+    {
+        sinceUtc = default;
+        afterId = Guid.Empty;
+        if (string.IsNullOrWhiteSpace(cursor)) return false;
+        try
+        {
+            var raw = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
+            var parts = raw.Split(':');
+            if (parts.Length != 2 || !long.TryParse(parts[0], out var ticks)
+                || ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks
+                || !Guid.TryParseExact(parts[1], "N", out afterId))
+                return false;
+            sinceUtc = new DateTime(ticks, DateTimeKind.Utc);
+            return true;
+        }
+        catch (Exception ex) when (ex is FormatException or ArgumentOutOfRangeException)
+        {
+            return false;
+        }
     }
 
     public async Task<OrdersResult<OrderStatusCountsDto>> GetOrderCountsAsync(

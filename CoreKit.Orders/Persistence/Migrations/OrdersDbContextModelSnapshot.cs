@@ -328,6 +328,8 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.HasIndex("TenantId", "OrderStatus", "CreatedAtUtc");
 
+                    b.HasIndex("TenantId", "UpdatedAtUtc", "Id");
+
                     b.HasIndex("TenantId", "BranchId", "DuplicateLineHash", "CreatedAtUtc");
 
                     b.ToTable("ORD_Orders", "orders", t =>

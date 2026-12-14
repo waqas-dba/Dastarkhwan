@@ -216,8 +216,8 @@ public sealed class WhatsAppLinkComposerTests
         Assert.Contains("Branch: Main Branch", message);
         Assert.Contains("Customer: Ayesha Khan", message);
         Assert.Contains("Chicken Burger (Large) ×2 — PKR 1580.00", message);
-        Assert.Contains("Extra Cheese (+PKR 80.00)", message);
-        Assert.Contains("Cola (+PKR 60.00)", message);
+        Assert.Contains("Extra Cheese (+PKR 80.00 \u00d72 = PKR 160.00)", message);
+        Assert.Contains("Cola (+PKR 60.00 \u00d72 = PKR 120.00)", message);
         Assert.Contains("Note: Less spicy", message);
         Assert.Contains("Order note: Call on arrival", message);
         Assert.Contains("Type: Delivery", message);

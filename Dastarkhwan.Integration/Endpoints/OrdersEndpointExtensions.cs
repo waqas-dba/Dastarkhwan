@@ -86,6 +86,12 @@ public static class OrdersEndpointExtensions
         // routes are mapped before /{orderId:guid} for readability (the
         // :guid constraint already prevents any collision).
         // PERF-04: one grouped counts query for dashboard badges.
+        // Incremental polling feed (~5s): changes since an opaque cursor,
+        // branch-scoped like the list. Literal route, orders.view.
+        group.MapGet("/changes", async (string? cursor, Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetOrderChangesAsync(cursor, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view");
         group.MapGet("/counts", async (Guid? branchId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderCountsAsync(branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");

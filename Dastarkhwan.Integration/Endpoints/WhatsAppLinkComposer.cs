@@ -140,9 +140,13 @@ public static class WhatsAppLinkComposer
         if (!string.IsNullOrWhiteSpace(variantName))
             text += $" ({Clean(variantName)})";
         text += $" ×{quantity} — {Money(currency, lineTotal)}";
+        // Modifier deltas are per unit; with quantity > 1 say so, or the
+        // message implies a smaller extra charge than the line total has.
         var mods = modifiers
             .Select(m => m.PriceDelta > 0
-                ? $"{Clean(m.Name)} (+{Money(currency, m.PriceDelta)})"
+                ? quantity > 1
+                    ? $"{Clean(m.Name)} (+{Money(currency, m.PriceDelta)} ×{quantity} = {Money(currency, m.PriceDelta * quantity)})"
+                    : $"{Clean(m.Name)} (+{Money(currency, m.PriceDelta)})"
                 : Clean(m.Name))
             .ToArray();
         if (mods.Length > 0)

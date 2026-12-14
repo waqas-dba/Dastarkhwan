@@ -547,7 +547,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     // Audit C-A04: paged lists carry a failure channel — denied/suspended/
     // no-store answers the same honest 403/404 as single reads, never an
     // empty 200 indistinguishable from "no data".
-    public async Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search, CancellationToken ct = default)
+    public async Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search, bool? isActive = null, string? sort = null, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
         var (failure, scope) = await ResolveScopeAsync<CatalogPage<CatalogProductDto>>(CatalogPermissionNames.View, fresh: false, ct);
@@ -562,8 +562,15 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             var lowered = term.ToLowerInvariant();
             query = query.Where(x => x.Name.ToLower().Contains(lowered));
         }
+        if (isActive is { } active) query = query.Where(x => x.IsActive == active);
         var total = await query.CountAsync(ct);
-        var rows = await query.OrderBy(x => x.Name).ThenBy(x => x.Id)
+        var ordered = sort switch
+        {
+            "priceAsc" => query.OrderBy(x => x.BasePrice == null).ThenBy(x => x.BasePrice).ThenBy(x => x.Name),
+            "priceDesc" => query.OrderBy(x => x.BasePrice == null).ThenByDescending(x => x.BasePrice).ThenBy(x => x.Name),
+            _ => query.OrderBy(x => x.Name),
+        };
+        var rows = await ordered.ThenBy(x => x.Id)
             .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
         return CatalogResult<CatalogPage<CatalogProductDto>>.Success(
             new CatalogPage<CatalogProductDto>(rows.Select(ToDto).ToArray(), normalizedPage, normalizedSize, total));

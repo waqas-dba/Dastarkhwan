@@ -264,7 +264,10 @@ public interface ICatalogService
     // Products -------------------------------------------------------------
 
     Task<CatalogResult<CatalogProductDto>> CreateProductAsync(CreateCatalogProductRequest request, CancellationToken ct = default);
-    Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search, CancellationToken ct = default);
+    /// <summary>Paged products; optional selling filter (isActive) and sort
+    /// (name | priceAsc | priceDesc; unknown values fall back to name).</summary>
+    Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search,
+        bool? isActive = null, string? sort = null, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> GetProductAsync(Guid productId, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> UpdateProductAsync(Guid productId, UpdateCatalogProductRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> DeactivateProductAsync(Guid productId, CancellationToken ct = default);

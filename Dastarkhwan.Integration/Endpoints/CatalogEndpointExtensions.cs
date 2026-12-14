@@ -22,8 +22,8 @@ public static class CatalogEndpointExtensions
         group.MapPost("/products", async (CreateCatalogProductRequest request, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.CreateProductAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
-        group.MapGet("/products", async (int? page, int? pageSize, string? search, ICatalogService service, CancellationToken ct) =>
-            ToHttp(await service.ListProductsAsync(page ?? 1, pageSize ?? 20, search, ct)))
+        group.MapGet("/products", async (int? page, int? pageSize, string? search, bool? isActive, string? sort, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ListProductsAsync(page ?? 1, pageSize ?? 20, search, isActive, sort, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
         group.MapGet("/products/{productId:guid}", async (Guid productId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.GetProductAsync(productId, ct)))

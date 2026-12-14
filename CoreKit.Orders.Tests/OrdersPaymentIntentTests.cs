@@ -14,7 +14,7 @@ namespace CoreKit.Orders.Tests;
 ///    answers orders.payment_method_not_eligible and creates NOTHING, on
 ///    both the staff and public planes; an enabled intent is snapshotted
 ///    onto the order and projected on the detail and both receipts; an
-///    absent intent is exactly the pre-B-07 behaviour. Intent never moves
+///    absent intent is pre-B-07 behaviour except delivery, where it means COD and the branch COD toggle still applies. Intent never moves
 ///    PaymentStatus — the order still starts Unpaid.
 ///  - POST-the-main-branch placement (the service leg behind
 ///    POST /s/{slug}/orders) delegates to the identical funnel; a store
@@ -109,6 +109,28 @@ public sealed class OrdersPaymentIntentTests : IDisposable
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
         Assert.Null(result.Value!.PaymentIntent); // today's behaviour, exactly
+    }
+
+    [Fact]
+    public async Task A_delivery_order_with_absent_intent_is_refused_when_cod_is_off()
+    {
+        // Delivery always creates a COD row and gates completion on
+        // collection, so absent intent cannot bypass the branch COD toggle.
+        var s = Build();
+        _settings.CashOnDeliveryEnabled = false;
+
+        var result = await s.Service.PlacePublicOrderAsync(
+            OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "intent-4b") with
+            {
+                OrderType = OrderType.Delivery,
+                DeliveryAddress = "House 1, Street 2",
+                PaymentIntent = null,
+            });
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.payment_method_not_eligible", result.Failure!.Code);
+        Assert.Equal(0, (await s.Service.ListOrdersAsync(new OrderListQuery())).TotalCount);
     }
 
     [Fact]

@@ -534,6 +534,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
             Name = CleanText(request.Name)!, Description = CleanText(request.Description), ImageUrl = CleanText(request.ImageUrl), PrepNotes = CleanText(request.PrepNotes),
             BasePrice = request.BasePrice,
+            DiscountEnabled = request.DiscountEnabled, DiscountType = request.DiscountType,
+            DiscountValue = request.DiscountValue,
             Currency = NormalizeCurrency(request.Currency), IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
@@ -638,24 +640,41 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             && row.ImageUrl == CleanText(request.ImageUrl)
             && row.PrepNotes == CleanText(request.PrepNotes)
             && row.BasePrice == request.BasePrice
-            && row.Currency == NormalizeCurrency(request.Currency))
+            && row.Currency == NormalizeCurrency(request.Currency)
+            && row.DiscountEnabled == request.DiscountEnabled
+            && row.DiscountType == request.DiscountType
+            && row.DiscountValue == request.DiscountValue)
             return CatalogResult<CatalogProductDto>.Success(ToDto(row));
 
         // A price-bearing change is audited distinctly (spec §16): the audit trail
         // must show WHEN a product's base price moved, not merely that it was edited.
-        var priceChanged = row.BasePrice != request.BasePrice || row.Currency != NormalizeCurrency(request.Currency);
+        // A discount change is price-bearing for the same reason.
+        var discountChanged = row.DiscountEnabled != request.DiscountEnabled
+            || row.DiscountType != request.DiscountType
+            || row.DiscountValue != request.DiscountValue;
+        var priceChanged = row.BasePrice != request.BasePrice || row.Currency != NormalizeCurrency(request.Currency)
+            || discountChanged;
         var oldBasePrice = row.BasePrice;
+        var oldDiscount = FormatDiscount(row.DiscountEnabled, row.DiscountType, row.DiscountValue);
         row.Name = CleanText(request.Name)!;
         row.Description = CleanText(request.Description);
         row.ImageUrl = CleanText(request.ImageUrl);
         row.PrepNotes = CleanText(request.PrepNotes);
         row.BasePrice = request.BasePrice;
         row.Currency = NormalizeCurrency(request.Currency);
+        row.DiscountEnabled = request.DiscountEnabled;
+        row.DiscountType = request.DiscountType;
+        row.DiscountValue = request.DiscountValue;
         Touch(row);
         await BumpMenusContainingProductAsync(row.Id, ct);
         StageAudit(scope.Store.StoreId, priceChanged ? "catalog.product_price_changed" : "catalog.product_updated",
             "product", row.Id,
-            priceChanged ? $"base price {FormatNullableMoney(oldBasePrice)} -> {FormatNullableMoney(request.BasePrice)}" : null);
+            priceChanged
+                ? $"base price {FormatNullableMoney(oldBasePrice)} -> {FormatNullableMoney(request.BasePrice)}"
+                    + (discountChanged
+                        ? $"; discount {oldDiscount} -> {FormatDiscount(request.DiscountEnabled, request.DiscountType, request.DiscountValue)}"
+                        : string.Empty)
+                : null);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogProductDto>.Success(ToDto(row));
     }
@@ -1038,9 +1057,21 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private static string FormatNullableMoney(decimal? value)
         => value is { } amount ? FormatMoney(amount) : "none";
 
+    /// <summary>The discount triple as one audit-reason token: "off", or the
+    /// type and value ("Percentage 20.00" / "FixedAmount 150.00"); a
+    /// remembered-but-disabled discount reads "off (Percentage 20.00)".</summary>
+    private static string FormatDiscount(bool enabled, CatalogDiscountType? type, decimal? value)
+    {
+        if (type is null || value is null) return enabled ? "on" : "off";
+        var described = $"{type.Value} {FormatMoney(value.Value)}";
+        return enabled ? described : $"off ({described})";
+    }
+
     private static CatalogProductDto ToDto(CatalogProduct row) => new(row.Id, row.TenantId, row.StoreId,
         row.Name, row.Description, row.ImageUrl, row.BasePrice, row.Currency,
-        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.PrepNotes);
+        row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.PrepNotes,
+        DiscountEnabled: row.DiscountEnabled, DiscountType: row.DiscountType,
+        DiscountValue: row.DiscountValue);
 
     private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
         row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc,
@@ -1073,14 +1104,18 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     // delegate to this lifted helper verbatim.
     internal static string? ValidateProduct(string? name, string? description,
         string? imageUrl, decimal? basePrice, string? currency,
-        string? prepNotes = null)
+        string? prepNotes = null,
+        bool discountEnabled = false, CatalogDiscountType? discountType = null,
+        decimal? discountValue = null)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A product name of at most 160 characters is required.";
-        if (CleanText(description) is { Length: > 2000 }) return "The description must be at most 2000 characters.";
+        if (CleanText(description) is { Length: > 50 }) return "The description must be at most 50 characters.";
         if (CleanText(prepNotes) is { Length: > 1000 }) return "The prep notes must be at most 1000 characters.";
         if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
         if (ValidateMoney(basePrice, "base price") is { } moneyError) return moneyError;
+        if (ValidateDiscount(discountEnabled, discountType, discountValue) is { } discountError)
+            return discountError;
         var normalized = NormalizeCurrency(currency);
         if (normalized.Length != 3 || normalized.Any(c => c is < 'A' or > 'Z'))
             return "The currency must be a three-letter currency code.";
@@ -1090,13 +1125,47 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return null;
     }
 
+    /// <summary>
+    /// The product-discount shape rules (2026-12-15), checked wherever a
+    /// product profile is written (the validators delegate here through
+    /// ValidateProduct): an ENABLED discount needs a type and a value
+    /// above zero; a percentage is at most 100; a fixed amount may exceed
+    /// any given price (pricing clamps at zero). A DISABLED discount may
+    /// carry no type/value, or a remembered pair — but a supplied pair is
+    /// still bound-checked, so re-enabling can never surface a stored
+    /// value the enabled rules would refuse. The value also passes the
+    /// D-100 money standard (range + at most two decimal places): it is
+    /// stored numeric(18,2), where a third decimal would silently round.
+    /// An undefined enum value (a numeric JSON payload) is refused, never
+    /// stored.
+    /// </summary>
+    internal static string? ValidateDiscount(bool discountEnabled,
+        CatalogDiscountType? discountType, decimal? discountValue)
+    {
+        if (discountType is { } type && type is not (CatalogDiscountType.Percentage or CatalogDiscountType.FixedAmount))
+            return "The discount type must be Percentage or FixedAmount.";
+        if (discountEnabled && discountType is null)
+            return "Choose a discount type: Percentage or FixedAmount.";
+        if (discountEnabled && discountValue is null)
+            return "Enter a discount value above zero.";
+        if (ValidateMoney(discountValue, "discount value") is { } moneyError) return moneyError;
+        if (discountValue is { } value)
+        {
+            if (discountEnabled && value <= 0)
+                return "Enter a discount value above zero.";
+            if (discountType == CatalogDiscountType.Percentage && value > 100m)
+                return "A percentage discount cannot be more than 100.";
+        }
+        return null;
+    }
+
     // Internal since FluentValidation Stage 4: the menu request validators
     // delegate to this lifted helper verbatim.
     internal static string? ValidateMenu(string? name, string? description)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A menu name of at most 160 characters is required.";
-        if (CleanText(description) is { Length: > 1000 }) return "The description must be at most 1000 characters.";
+        if (CleanText(description) is { Length: > 50 }) return "The description must be at most 50 characters.";
         return null;
     }
 

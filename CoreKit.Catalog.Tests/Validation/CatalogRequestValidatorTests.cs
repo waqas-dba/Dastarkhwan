@@ -8,8 +8,8 @@ namespace CoreKit.Catalog.Tests.Validation;
 // request shapes (FluentValidation Stage 4). The limits asserted here are
 // the ones lifted verbatim from CatalogService and its partials (product
 // name 160, menu name 160, section name 120, named-price name 120, Urdu
-// names 160, descriptions 2000/1000/1000, prep notes 1000, the D-100 money
-// standard) — never invented. Most validators delegate to the service's own
+// names 160, descriptions 50/50/50 (owner ruling 2026-12-15), prep notes
+// 1000, the D-100 money standard) — never invented. Most validators delegate to the service's own
 // lifted Validate* helpers, so these tests pin the helper behaviour through
 // the validator surface.
 public sealed class CatalogRequestValidatorTests
@@ -58,9 +58,12 @@ public sealed class CatalogRequestValidatorTests
     [Fact]
     public void CreateProduct_OptionalFieldLengths_Enforced()
     {
-        Assert.Equal("The description must be at most 2000 characters.",
+        // Description bound is 50 (owner ruling 2026-12-15): 50 passes, 51 fails.
+        Assert.True(_createProduct.Validate(new CreateCatalogProductRequest("Burger",
+            Description: new string('D', 50))).IsValid);
+        Assert.Equal("The description must be at most 50 characters.",
             _createProduct.Validate(new CreateCatalogProductRequest("Burger",
-                Description: new string('D', 2001))).Errors[0].ErrorMessage);
+                Description: new string('D', 51))).Errors[0].ErrorMessage);
         Assert.Equal("The prep notes must be at most 1000 characters.",
             _createProduct.Validate(new CreateCatalogProductRequest("Burger",
                 PrepNotes: new string('P', 1001))).Errors[0].ErrorMessage);
@@ -118,9 +121,11 @@ public sealed class CatalogRequestValidatorTests
         var result = _createMenu.Validate(new CreateCatalogMenuRequest(new string('M', 161)));
         Assert.False(result.IsValid);
         Assert.Equal("A menu name of at most 160 characters is required.", result.Errors[0].ErrorMessage);
-        Assert.Equal("The description must be at most 1000 characters.",
+        Assert.True(_createMenu.Validate(new CreateCatalogMenuRequest("Main",
+            Description: new string('D', 50))).IsValid);
+        Assert.Equal("The description must be at most 50 characters.",
             _createMenu.Validate(new CreateCatalogMenuRequest("Main",
-                Description: new string('D', 1001))).Errors[0].ErrorMessage);
+                Description: new string('D', 51))).Errors[0].ErrorMessage);
     }
 
     [Fact]
@@ -161,9 +166,11 @@ public sealed class CatalogRequestValidatorTests
         Assert.True(_createItem.Validate(new CreateCatalogMenuItemRequest(Guid.NewGuid(), Price: null)).IsValid);
         Assert.Equal("The price must be between zero and the supported maximum.",
             _createItem.Validate(new CreateCatalogMenuItemRequest(Guid.NewGuid(), Price: -5m)).Errors[0].ErrorMessage);
-        Assert.Equal("The description must be at most 1000 characters.",
+        Assert.True(_createItem.Validate(new CreateCatalogMenuItemRequest(Guid.NewGuid(),
+            Description: new string('D', 50))).IsValid);
+        Assert.Equal("The description must be at most 50 characters.",
             _createItem.Validate(new CreateCatalogMenuItemRequest(Guid.NewGuid(),
-                Description: new string('D', 1001))).Errors[0].ErrorMessage);
+                Description: new string('D', 51))).Errors[0].ErrorMessage);
     }
 
     [Fact]

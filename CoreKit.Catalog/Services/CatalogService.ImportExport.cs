@@ -588,7 +588,12 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             row.Description ?? current.Description,
             row.ImageUrl ?? current.ImageUrl,
             row.Price ?? current.BasePrice, current.Currency,
-            row.PrepNotes ?? current.PrepNotes), ct);
+            row.PrepNotes ?? current.PrepNotes,
+            // Import carries no discount columns: the product's own
+            // discount rides the full replace unchanged, never wiped.
+            DiscountEnabled: current.DiscountEnabled,
+            DiscountType: current.DiscountType,
+            DiscountValue: current.DiscountValue), ct);
         if (!updated.IsSuccess) return false;
         await ApplyVariantsAsync(scope, productId, row, details, ct);
         await ApplyModifierGroupsAsync(productId, row, details, ct);
@@ -1079,7 +1084,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     /// row edit. A negative-but-storable price keeps its value (it stages
     /// with its "negative" error, as before). Strings clamp to their column
     /// caps (SectionName 120, ProductName 160, Description
-    /// 2000) — the same treatment the staging tail gives SheetName; the
+    /// 50) — the same treatment the staging tail gives SheetName; the
     /// length error is already staged, so clamping never hides it. Variant
     /// candidates need no such treatment: they persist as JSON (no numeric
     /// column) and are validated by the variant core at confirm.</summary>
@@ -1091,7 +1096,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         => new(
             ClampToColumn(sectionName, 120),
             ClampToColumn(productName, 160)!,
-            ClampToColumn(description, 2000),
+            ClampToColumn(description, 50),
             price is { } value && (value > MaxMoney || value < -MaxMoney
                     || decimal.Round(value, 2) != value)
                 ? null
@@ -1133,13 +1138,13 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (string.IsNullOrWhiteSpace(productName)) return "The product name is missing.";
         if (productName.Trim().Length > 160) return "The product name is longer than 160 characters.";
         // The staged-row column caps (CatalogDbContext: SectionName 120,
-        // Description 2000): an over-length value stages as a
+        // Description 50): an over-length value stages as a
         // row error the merchant fixes or skips in review — it must never
         // reach the session save as an uncaught database failure.
         if (sectionName is not null && sectionName.Trim().Length > 120)
             return "The section name is longer than 120 characters.";
-        if (description is not null && description.Trim().Length > 2000)
-            return "The description is longer than 2000 characters.";
+        if (description is not null && description.Trim().Length > 50)
+            return "The description is longer than 50 characters.";
         if (price is < 0) return "The price is negative.";
         // The money standard (D-100) at the import boundary: the staged price
         // is saved into a numeric(18,2) column with the session, so an

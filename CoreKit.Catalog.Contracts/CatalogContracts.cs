@@ -1,4 +1,22 @@
+using System.Text.Json.Serialization;
+
 namespace CoreKit.Catalog.Contracts;
+
+/// <summary>
+/// How a product-wise discount (owner directive 2026-12-15) reduces the
+/// variant-or-base price leg: Percentage takes that percent off the leg;
+/// FixedAmount subtracts that amount from the leg (clamped at zero when
+/// priced, so it may exceed a given leg). Modifier deltas are never
+/// discounted. Serialized as its name ("Percentage" / "FixedAmount") on
+/// every surface — the enum-level converter, so request, product, public
+/// and staff DTOs and the published snapshot all carry the same spelling.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CatalogDiscountType
+{
+    Percentage = 1,
+    FixedAmount = 2
+}
 
 /// <summary>
 /// The working-copy lifecycle of a menu (D-076 decision 5): a menu is edited as a
@@ -45,14 +63,24 @@ public sealed record CatalogProductDto(Guid Id, Guid TenantId, Guid StoreId, str
     // Owner list summary (2026-12-14): active sizes/add-on groups so store
     // management can show "3 sizes from Rs X · 2 add-on groups" without a
     // detail fetch per food. Appended optional; 0/null when none/unloaded.
-    int VariantCount = 0, decimal? VariantFromPrice = null, int ModifierGroupCount = 0);
+    int VariantCount = 0, decimal? VariantFromPrice = null, int ModifierGroupCount = 0,
+    // Product-wise discount (2026-12-15): appended optional. Enabled means
+    // Type/Value are both set (validated at write); disabled may still
+    // carry a remembered type/value the editor can re-enable.
+    bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null);
 
-/// <summary>Creates a product in the tenant's store. Currency defaults to PKR (the
+/// <summary>Creates a product in the tenant's store. The description is at most
+/// 50 characters (owner ruling 2026-12-15). Currency defaults to PKR (the
 /// platform's one supported currency today, the Store STR-FR-032 set).</summary>
 public sealed record CreateCatalogProductRequest(string Name, string? Description = null,
     string? ImageUrl = null, decimal? BasePrice = null, string? Currency = null,
     // B-24 (D-128): optional kitchen preparation notes (staff/kitchen only).
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // Product-wise discount (2026-12-15), appended optional: omitted =
+    // no discount, exactly the pre-discount create.
+    bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null);
 
 /// <summary>Full profile replace (PUT semantics). The active flag is NOT in this
 /// record: it flips only through the dedicated activate/deactivate operations
@@ -66,7 +94,12 @@ public sealed record UpdateCatalogProductRequest(string Name, string? Descriptio
     // answers catalog.concurrency_conflict (409) instead of silently
     // reverting another editor's change. Null = legacy caller, no check
     // (the row's EF concurrency token still arbitrates true races).
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Product-wise discount (2026-12-15): full replace carries it like
+    // every other profile field — an update that omits it turns the
+    // discount off and clears type/value.
+    bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null);
 
 /// <summary>
 /// A menu: a collection of items offered to customers (spec §7.3). IsPublished /
@@ -92,9 +125,10 @@ public sealed record CatalogMenuDto(Guid Id, Guid TenantId, Guid StoreId, string
     // change. Null when unpublished and when it serves everywhere it applies.
     string? ServingWarning = null);
 
-/// <summary>Creates an additional menu. The merchant never needs this during
-/// onboarding — the default menu already exists by the time any Catalog call
-/// returns (lazy initialization, D-076 decision 6).</summary>
+/// <summary>Creates an additional menu. The description is at most 50
+/// characters, like every Catalog description. The merchant never needs this
+/// during onboarding — the default menu already exists by the time any Catalog
+/// call returns (lazy initialization, D-076 decision 6).</summary>
 public sealed record CreateCatalogMenuRequest(string Name, string? Description = null,
     int DisplayOrder = 0);
 
@@ -154,10 +188,12 @@ public sealed record CatalogMenuItemDto(Guid Id, Guid MenuId, Guid? SectionId, G
     DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     Guid? ConcurrencyStamp = null);
 
-/// <summary>Places a product on a menu. The product must belong to the caller's
-/// store; the section, when supplied, must belong to the same menu — a foreign id
-/// answers exactly like a missing one (catalog.not_found). The same product may
-/// appear in several sections of one menu, but never twice in the same section.</summary>
+/// <summary>Places a product on a menu. The placement description override is at
+/// most 50 characters, like the product description it overrides. The product
+/// must belong to the caller's store; the section, when supplied, must belong to
+/// the same menu — a foreign id answers exactly like a missing one
+/// (catalog.not_found). The same product may appear in several sections of one
+/// menu, but never twice in the same section.</summary>
 public sealed record CreateCatalogMenuItemRequest(Guid ProductId, Guid? SectionId = null, decimal? Price = null,
     string? Description = null, int DisplayOrder = 0, bool IsAvailable = true,
     bool DineIn = true, bool Takeaway = true, bool WhatsAppOrdering = true, bool Delivery = true);
@@ -428,8 +464,12 @@ public sealed record CatalogStaffModifierDto(Guid ModifierId, string Name, decim
 public sealed record CatalogStaffModifierGroupDto(Guid GroupId, string Name, bool IsRequired, int MinSelections, int MaxSelections,
     IReadOnlyList<CatalogStaffModifierDto> Modifiers);
 
-/// <summary>One size/variant on the staff published menu (B7): absolute price as frozen.</summary>
-public sealed record CatalogStaffVariantDto(Guid VariantId, string Name, decimal Price);
+/// <summary>One size/variant on the staff published menu (B7): absolute price as frozen.
+/// Price is the DISCOUNTED variant price when the product discount is on
+/// (2026-12-15); OriginalPrice is the frozen undiscounted price (equal to
+/// Price when no discount applies).</summary>
+public sealed record CatalogStaffVariantDto(Guid VariantId, string Name, decimal Price,
+    decimal? OriginalPrice = null);
 
 /// <summary>One item on the staff published menu (B7). PRICE-LEG
 /// SEPARATION (review C-2/H-1/H-2): Price is the BASE LEG for the requested
@@ -445,7 +485,14 @@ public sealed record CatalogStaffMenuItemDto(Guid MenuItemId, Guid ProductId, st
     decimal? Price, decimal? DisplayPrice, string Currency, bool IsAvailable,
     bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
     IReadOnlyList<CatalogStaffVariantDto> Variants,
-    IReadOnlyList<CatalogStaffModifierGroupDto> ModifierGroups);
+    IReadOnlyList<CatalogStaffModifierGroupDto> ModifierGroups,
+    // Product-wise discount (2026-12-15), appended optional, same
+    // semantics as the public menu: Price/DisplayPrice above are the
+    // DISCOUNTED legs (modifier minimum never discounted);
+    // OriginalPrice/OriginalDisplayPrice are the undiscounted twins.
+    decimal? OriginalPrice = null, decimal? OriginalDisplayPrice = null,
+    bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null);
 
 /// <summary>One section of the staff published menu (B7); the leading
 /// unsectioned group has a null name.</summary>
@@ -723,6 +770,44 @@ public static class CatalogPricing
     }
 
     /// <summary>
+    /// The product-wise discount (2026-12-15) applied to ONE price leg (the
+    /// variant price when sized, else the resolved base leg): disabled, a
+    /// missing type/value, a non-positive value or an undefined type all
+    /// answer the leg unchanged — a malformed frozen discount can never
+    /// RAISE a price. Percentage takes that percent off; FixedAmount
+    /// subtracts that amount. The result clamps at zero (a fixed discount
+    /// may exceed the leg; a 100% discount is free) and rounds to 2 dp
+    /// AwayFromZero, the money standard's scale.
+    /// </summary>
+    public static decimal ApplyDiscount(decimal price, bool discountEnabled,
+        CatalogDiscountType? discountType, decimal? discountValue)
+    {
+        if (!discountEnabled || discountType is null || discountValue is not { } value || value <= 0)
+            return price;
+        var discounted = discountType.Value switch
+        {
+            CatalogDiscountType.Percentage => price * (1m - value / 100m),
+            CatalogDiscountType.FixedAmount => price - value,
+            _ => price
+        };
+        return decimal.Round(Math.Max(0m, discounted), 2, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>Unit price with the product discount: the discount applies
+    /// to the variant-or-base leg BEFORE modifier deltas add — modifiers
+    /// are never discounted. Null leg stays null (not orderable).</summary>
+    public static decimal? ComposeUnitPrice(decimal? resolvedBasePrice, decimal? variantPrice,
+        IEnumerable<decimal> modifierDeltas,
+        bool discountEnabled, CatalogDiscountType? discountType, decimal? discountValue)
+    {
+        var leg = variantPrice ?? resolvedBasePrice;
+        if (leg is null) return null;
+        var unit = ApplyDiscount(leg.Value, discountEnabled, discountType, discountValue);
+        foreach (var delta in modifierDeltas) unit += delta;
+        return unit;
+    }
+
+    /// <summary>
     /// The DISPLAY price for a public read — and, by its null-ness, the item's
     /// public visibility (D-078, closing review finding F-1). One rule, shared
     /// by every surface: an item is publicly visible iff it has at least one
@@ -941,7 +1026,11 @@ public interface ICatalogExcelService
 /// server-side. It is positional data from a public menu, not a security token.
 /// </summary>
 public sealed record CatalogPublicVariantDto(string Name, decimal Price,
-    string OrderCode);
+    string OrderCode,
+    // Product-wise discount (2026-12-15): Price above is the DISCOUNTED
+    // variant price; OriginalPrice is the frozen undiscounted price
+    // (equal to Price when no discount applies).
+    decimal? OriginalPrice = null);
 
 /// <summary>One modifier on the public menu: name and the delta it ADDS when selected.
 /// OrderCode is its opaque public address (D-123, B-01) — see
@@ -1003,7 +1092,16 @@ public sealed record CatalogPublicMenuItemDto(string Name, string? Description,
     // additive pattern). The resolver always populates it; the default
     // keeps pre-projection constructions reading as orderable, which is
     // what every item those constructions described was.
-    bool IsAvailable = true);
+    bool IsAvailable = true,
+    // Product-wise discount (2026-12-15), appended optional: Price and
+    // DisplayPrice above are the DISCOUNTED legs (the mandatory-modifier
+    // minimum inside DisplayPrice is never discounted);
+    // OriginalPrice/OriginalDisplayPrice are their undiscounted twins
+    // (equal when no discount applies), and the discount triple says
+    // what produced the difference so the storefront can label it.
+    decimal? OriginalPrice = null, decimal? OriginalDisplayPrice = null,
+    bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null);
 
 /// <summary>One section of the public menu with its displayable items
 /// (orderable items plus sold-out ones flagged IsAvailable=false). A section

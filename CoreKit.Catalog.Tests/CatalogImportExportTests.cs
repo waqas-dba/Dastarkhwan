@@ -1010,6 +1010,38 @@ public sealed class CatalogImportExportTests : IDisposable
     }
 
     [Fact]
+    public async Task Stage_flags_a_description_over_50_characters_and_clamps_it_for_storage()
+    {
+        // Description bound is 50 (owner ruling 2026-12-15), product and
+        // staging row alike: exactly 50 stages clean; 51 stages with the
+        // plain row error and is clamped to the 50-character column cap
+        // for storage, so the session save itself never fails.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var atBound = new string('D', 50);
+        var overBound = new string('E', 51);
+
+        var staged = await StageAsync(service,
+            $"name,price,description\nFries,100,{atBound}\nBurger,200,{overBound}\n");
+
+        Assert.True(staged.IsSuccess);
+        Assert.Equal(2, staged.Value!.Rows.Count);
+        var clean = staged.Value.Rows[0];
+        Assert.Null(clean.Error);
+        Assert.Equal(atBound, clean.Description);
+        var flagged = staged.Value.Rows[1];
+        Assert.Equal("The description is longer than 50 characters.", flagged.Error);
+        Assert.Equal(overBound[..50], flagged.Description);
+
+        var reread = await service.GetImportSessionAsync(staged.Value.Session.Id);
+        Assert.True(reread.IsSuccess);
+        var persisted = reread.Value!.Rows[1];
+        Assert.Equal("The description is longer than 50 characters.", persisted.Error);
+        Assert.Equal(50, persisted.Description!.Length);
+    }
+
+    [Fact]
     public async Task Edit_stores_an_over_range_price_as_null_under_its_error_and_recovers_on_correction()
     {
         // The edit path persists through the same storage-faithfulness rule

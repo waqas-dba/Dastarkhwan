@@ -527,7 +527,11 @@ public sealed partial class CatalogService
                 // B-24: the product's prep notes freeze with the snapshot so
                 // the kitchen projection of a placed order never reads live
                 // draft state.
-                product.PrepNotes);
+                product.PrepNotes,
+                // Product-wise discount (2026-12-15): frozen from the
+                // product — public/staff projections and order validation
+                // price from this triple, never the draft row.
+                product.DiscountEnabled, product.DiscountType, product.DiscountValue);
         }
 
         var frozenSections = new List<CatalogPublishedSection>();

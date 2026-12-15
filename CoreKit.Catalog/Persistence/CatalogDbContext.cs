@@ -57,7 +57,10 @@ public sealed class CatalogDbContext : DbContext
             e.HasKey(x => x.Id);
             e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
-            e.Property(x => x.Description).HasMaxLength(2000);
+            // Owner ruling 2026-12-15: descriptions are short — max 50
+            // characters (was 2000), aligned across product, menu,
+            // placement override and the import staging row.
+            e.Property(x => x.Description).HasMaxLength(50);
             e.Property(x => x.ImageUrl).HasMaxLength(500);
             e.Property(x => x.PrepNotes).HasMaxLength(1000);
             // Money (D-076): decimal(18,2). NO range check constraint on a decimal
@@ -66,6 +69,12 @@ public sealed class CatalogDbContext : DbContext
             // by the service and pinned by tests instead.
             e.Property(x => x.BasePrice).HasPrecision(18, 2);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            // Product-wise discount (2026-12-15): enabled defaults false
+            // (existing rows carry no discount); type is the enum's
+            // integer value; value shares the money precision (18,2) —
+            // a percentage and a fixed amount are both 2 dp quantities.
+            e.Property(x => x.DiscountEnabled).HasDefaultValue(false);
+            e.Property(x => x.DiscountValue).HasPrecision(18, 2);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.StoreId });
             e.HasIndex(x => new { x.StoreId, x.IsActive });
@@ -79,7 +88,7 @@ public sealed class CatalogDbContext : DbContext
             e.HasKey(x => x.Id);
             e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
-            e.Property(x => x.Description).HasMaxLength(1000);
+            e.Property(x => x.Description).HasMaxLength(50);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.StoreId });
@@ -114,7 +123,7 @@ public sealed class CatalogDbContext : DbContext
                     "\"Price\" IS NULL OR CAST(\"Price\" AS NUMERIC) >= 0"));
             e.HasKey(x => x.Id);
             e.Property(x => x.Price).HasPrecision(18, 2);
-            e.Property(x => x.Description).HasMaxLength(1000);
+            e.Property(x => x.Description).HasMaxLength(50);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.MenuId, x.SectionId, x.DisplayOrder });
             // The duplicate-placement rule's database backstop (the service's
@@ -240,7 +249,7 @@ public sealed class CatalogDbContext : DbContext
             e.Property(x => x.SheetName).HasMaxLength(120).IsRequired();
             e.Property(x => x.SectionName).HasMaxLength(120);
             e.Property(x => x.ProductName).HasMaxLength(160).IsRequired();
-            e.Property(x => x.Description).HasMaxLength(2000);
+            e.Property(x => x.Description).HasMaxLength(50);
             e.Property(x => x.Price).HasPrecision(18, 2);
             e.Property(x => x.ImageUrl).HasMaxLength(500);
             e.Property(x => x.PrepNotes).HasMaxLength(1000);

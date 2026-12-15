@@ -34,6 +34,15 @@ public sealed class CatalogProduct
     /// Validated against the platform's supported set (today: PKR only, the Store
     /// STR-FR-032 set); the set is the extension point.</summary>
     public string Currency { get; set; } = "PKR";
+    /// <summary>Product-wise discount (owner directive 2026-12-15): when
+    /// enabled, DiscountType/DiscountValue reduce the variant-or-base
+    /// price leg at publish-frozen pricing time (CatalogPricing.
+    /// ApplyDiscount); modifier deltas are never discounted. Type/value
+    /// may stay set while disabled (a remembered discount the editor can
+    /// re-enable); enabled requires both, validated at write.</summary>
+    public bool DiscountEnabled { get; set; }
+    public CatalogDiscountType? DiscountType { get; set; }
+    public decimal? DiscountValue { get; set; }
     public bool IsActive { get; set; } = true;
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }

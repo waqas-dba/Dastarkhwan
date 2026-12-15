@@ -125,8 +125,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("boolean");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(2000)
-                        .HasColumnType("character varying(2000)");
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)");
 
                     b.Property<string>("Error")
                         .HasMaxLength(500)
@@ -255,8 +255,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("uuid");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(1000)
-                        .HasColumnType("character varying(1000)");
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)");
 
                     b.Property<int>("DisplayOrder")
                         .HasColumnType("integer");
@@ -364,8 +364,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("boolean");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(1000)
-                        .HasColumnType("character varying(1000)");
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)");
 
                     b.Property<bool>("DineIn")
                         .HasColumnType("boolean");
@@ -603,8 +603,20 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("character varying(3)");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(2000)
-                        .HasColumnType("character varying(2000)");
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)");
+
+                    b.Property<bool>("DiscountEnabled")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
+                    b.Property<int?>("DiscountType")
+                        .HasColumnType("integer");
+
+                    b.Property<decimal?>("DiscountValue")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
 
                     b.Property<string>("ImageUrl")
                         .HasMaxLength(500)

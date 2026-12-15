@@ -9,9 +9,11 @@ namespace CoreKit.Catalog.Validation;
 /// from CatalogService.ValidateProduct (CatalogService.cs), which this
 /// validator delegates to so the checks, their order and their messages can
 /// never diverge: cleaned name required, at most 160;
-/// description at most 2000; prep notes at most 1000;
+/// description at most 50; prep notes at most 1000;
 /// image an absolute http/https URL of at most 500; base price under the
-/// D-100 money standard (ValidateMoney); currency a three-letter code in the
+/// D-100 money standard (ValidateMoney); the product discount's shape
+/// (ValidateDiscount: enabled needs type + value above zero, percentage
+/// at most 100); currency a three-letter code in the
 /// platform's supported set. Name uniqueness is NOT a rule here — products
 /// carry no name-uniqueness rule in the service either.
 /// </summary>
@@ -21,8 +23,10 @@ public sealed class CreateCatalogProductRequestValidator : AbstractValidator<Cre
     {
         RuleFor(request => request)
             .Must(request => CatalogService.ValidateProduct(request.Name, request.Description, request.ImageUrl,
-                request.BasePrice, request.Currency, request.PrepNotes) is null)
+                request.BasePrice, request.Currency, request.PrepNotes,
+                request.DiscountEnabled, request.DiscountType, request.DiscountValue) is null)
             .WithMessage((request, _) => CatalogService.ValidateProduct(request.Name, request.Description, request.ImageUrl,
-                request.BasePrice, request.Currency, request.PrepNotes) ?? string.Empty);
+                request.BasePrice, request.Currency, request.PrepNotes,
+                request.DiscountEnabled, request.DiscountType, request.DiscountValue) ?? string.Empty);
     }
 }

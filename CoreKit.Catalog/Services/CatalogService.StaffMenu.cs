@@ -86,26 +86,49 @@ public sealed partial class CatalogService
             var branchOverride = branchId is { } id
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == id)
                 : null;
+            // PRICE-LEG SEPARATION: base leg, then composed display.
+            // Product discount (2026-12-15), the public projection's
+            // semantics verbatim: Price/DisplayPrice discounted (mandatory
+            // minimum never discounted), Original* the undiscounted twins
+            // — what staff see is what the validator charges.
+            var originalPrice = CatalogPricing.ResolveBasePrice(
+                branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
+            var mandatoryMinimum = CatalogPricing.MandatoryModifierMinimum(
+                item.ModifierGroups.Select(
+                    g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta))));
+            var originalDisplayPrice = CatalogPricing.ResolveDisplayPrice(
+                branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
+                item.Variants.Select(v => v.Price), mandatoryMinimum);
+            var price = originalPrice is { } leg
+                ? CatalogPricing.ApplyDiscount(leg, item.DiscountEnabled,
+                    item.DiscountType, item.DiscountValue)
+                : (decimal?)null;
+            var displayPrice = CatalogPricing.ResolveDisplayPrice(
+                null, price, null,
+                item.Variants.Select(v => CatalogPricing.ApplyDiscount(v.Price,
+                    item.DiscountEnabled, item.DiscountType, item.DiscountValue)),
+                mandatoryMinimum);
             return new CatalogStaffMenuItemDto(
                 item.MenuItemId, item.ProductId, item.Name, item.Description, item.ImageUrl,
-                // PRICE-LEG SEPARATION: base leg, then composed display.
-                CatalogPricing.ResolveBasePrice(
-                    branchOverride?.Price, item.ItemPrice, item.ProductBasePrice),
-                CatalogPricing.ResolveDisplayPrice(
-                    branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
-                    item.Variants.Select(v => v.Price),
-                    CatalogPricing.MandatoryModifierMinimum(item.ModifierGroups.Select(
-                        g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta))))),
+                price, displayPrice,
                 item.Currency,
                 item.IsAvailable && branchOverride?.IsAvailable != false,
                 item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
                 item.Variants.Select(v => new CatalogStaffVariantDto(
-                    v.VariantId, v.Name, v.Price)).ToArray(),
+                    v.VariantId, v.Name,
+                    CatalogPricing.ApplyDiscount(v.Price, item.DiscountEnabled,
+                        item.DiscountType, item.DiscountValue),
+                    OriginalPrice: v.Price)).ToArray(),
                 item.ModifierGroups.Select(g => new CatalogStaffModifierGroupDto(
                     g.GroupId, g.Name, g.IsRequired,
                     g.MinSelections, g.MaxSelections,
                     g.Modifiers.Select(m => new CatalogStaffModifierDto(
-                        m.ModifierId, m.Name, m.PriceDelta)).ToArray())).ToArray());
+                        m.ModifierId, m.Name, m.PriceDelta)).ToArray())).ToArray(),
+                OriginalPrice: originalPrice,
+                OriginalDisplayPrice: originalDisplayPrice,
+                DiscountEnabled: item.DiscountEnabled,
+                DiscountType: item.DiscountType,
+                DiscountValue: item.DiscountValue);
         }
 
         var sections = new List<CatalogStaffMenuSectionDto>();

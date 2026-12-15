@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CoreKit.Catalog.Contracts;
 
 namespace CoreKit.Catalog.Domain;
 
@@ -41,7 +42,13 @@ public sealed record CatalogPublishedItem(
     // B-24 (D-128): the product's prep notes, frozen at publish like every
     // other product fact. Appended optional so snapshots written before the
     // field existed still deserialize (missing = null).
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // Product-wise discount (2026-12-15), frozen from the product at
+    // publish like every other price fact — a draft discount edit reaches
+    // customers only at the next publish. Appended optional so snapshots
+    // written before the fields existed deserialize as no discount.
+    bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null);
 
 /// <summary>One frozen variant: id (order lines reference it), display identity, absolute price.</summary>
 public sealed record CatalogPublishedVariant(Guid VariantId, string Name, decimal Price);

@@ -6,7 +6,7 @@ namespace CoreKit.Catalog.Validation;
 
 /// <summary>
 /// Validates the shape of a menu creation. Delegates verbatim to
-/// CatalogService.ValidateMenu: cleaned name required, at most 160; description at most 1000. DisplayOrder carries no
+/// CatalogService.ValidateMenu: cleaned name required, at most 160; description at most 50. DisplayOrder carries no
 /// service-side range rule and none is invented here.
 /// </summary>
 public sealed class CreateCatalogMenuRequestValidator : AbstractValidator<CreateCatalogMenuRequest>

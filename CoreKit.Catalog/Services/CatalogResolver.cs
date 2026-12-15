@@ -289,13 +289,28 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 // only (branch override ?? item ?? product base, nullable);
                 // DisplayPrice is the cheapest chargeable unit — lowest
                 // variant/base plus the mandatory-modifier minimum.
-                var price = CatalogPricing.ResolveBasePrice(
+                // Product discount (2026-12-15): Price/DisplayPrice are the
+                // DISCOUNTED legs (discount on the variant-or-base leg,
+                // mandatory minimum added after, never discounted);
+                // OriginalPrice/OriginalDisplayPrice are the undiscounted
+                // twins the storefront strikes through.
+                var originalPrice = CatalogPricing.ResolveBasePrice(
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
-                var displayPrice = CatalogPricing.ResolveDisplayPrice(
+                var mandatoryMinimum = CatalogPricing.MandatoryModifierMinimum(
+                    item.ModifierGroups.Select(
+                        g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta))));
+                var originalDisplayPrice = CatalogPricing.ResolveDisplayPrice(
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
-                    item.Variants.Select(v => v.Price),
-                    CatalogPricing.MandatoryModifierMinimum(item.ModifierGroups.Select(
-                        g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta)))));
+                    item.Variants.Select(v => v.Price), mandatoryMinimum);
+                var price = originalPrice is { } leg
+                    ? CatalogPricing.ApplyDiscount(leg, item.DiscountEnabled,
+                        item.DiscountType, item.DiscountValue)
+                    : (decimal?)null;
+                var displayPrice = CatalogPricing.ResolveDisplayPrice(
+                    null, price, null,
+                    item.Variants.Select(v => CatalogPricing.ApplyDiscount(v.Price,
+                        item.DiscountEnabled, item.DiscountType, item.DiscountValue)),
+                    mandatoryMinimum);
                 // ProjectSections already applied the price leg: an item is
                 // present only when a display price resolved. The code is
                 // the item's agnostic-projection address (D-143 above), or
@@ -307,7 +322,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     item.Name, item.Description, item.ImageUrl,
                     price, displayPrice, item.Currency,
                     item.Variants.Select((v, variantIdx) => new CatalogPublicVariantDto(
-                        v.Name, v.Price, VariantOrderCode(itemCode, variantIdx))).ToArray(),
+                        v.Name,
+                        CatalogPricing.ApplyDiscount(v.Price, item.DiscountEnabled,
+                            item.DiscountType, item.DiscountValue),
+                        VariantOrderCode(itemCode, variantIdx),
+                        OriginalPrice: v.Price)).ToArray(),
                     item.ModifierGroups.Select((g, groupIdx) => new CatalogPublicModifierGroupDto(
                         g.Name, g.IsRequired, g.MinSelections, g.MaxSelections,
                         g.Modifiers.Select((m, modifierIdx) => new CatalogPublicModifierDto(
@@ -317,7 +336,12 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     // The branch leg already filtered (branch-off items are
                     // absent), so the effective availability in this context
                     // IS the published item leg.
-                    IsAvailable: item.IsAvailable));
+                    IsAvailable: item.IsAvailable,
+                    OriginalPrice: originalPrice,
+                    OriginalDisplayPrice: originalDisplayPrice,
+                    DiscountEnabled: item.DiscountEnabled,
+                    DiscountType: item.DiscountType,
+                    DiscountValue: item.DiscountValue));
             }
             sections.Add(new CatalogPublicMenuSectionDto(name, dtos));
         }
@@ -698,10 +722,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 return CatalogOrderValidationResult.Invalid("catalog.modifier_invalid");
 
             // THE price (decision 3): resolved from the frozen legs, variant
-            // replaces, deltas add — the server's number, never the client's.
+            // replaces, the frozen product discount reduces that leg, then
+            // deltas add undiscounted — the server's number, never the
+            // client's, and the same number the public/staff projections
+            // displayed for this snapshot.
             var basePrice = CatalogPricing.ResolveBasePrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
-            var unit = CatalogPricing.ComposeUnitPrice(basePrice, variant?.Price, deltas);
+            var unit = CatalogPricing.ComposeUnitPrice(basePrice, variant?.Price, deltas,
+                item.DiscountEnabled, item.DiscountType, item.DiscountValue);
             if (unit is null)
                 return CatalogOrderValidationResult.Invalid("catalog.price_missing");
             // Snapshot payload from THIS read, modifiers in the caller's

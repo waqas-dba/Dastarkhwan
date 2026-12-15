@@ -69,6 +69,11 @@ public sealed partial class CatalogService
             Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
             Name = CopyName(source.Name), Description = source.Description, ImageUrl = source.ImageUrl, PrepNotes = source.PrepNotes,
             BasePrice = source.BasePrice, Currency = source.Currency,
+            // The discount is part of the product profile and copies with
+            // it; the copy still starts inactive, so it cannot go live
+            // discounted without the merchant's activation.
+            DiscountEnabled = source.DiscountEnabled, DiscountType = source.DiscountType,
+            DiscountValue = source.DiscountValue,
             // The copy starts INACTIVE (B-23 design default) even when the
             // source is live: activation is the merchant's explicit step.
             IsActive = false,

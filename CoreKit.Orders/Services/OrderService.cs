@@ -387,6 +387,44 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
+    /// <summary>Customers/Reports gate (02 §4.8): orders.view alone —
+    /// held by every stock role — must not expose the customer book or
+    /// sales reports to waiter/kitchen. The caller must ALSO hold
+    /// billing.view (Owner/Cashier/Manager templates) or
+    /// tenants.members.read (Owner/Manager; Branch Manager in branch
+    /// scope). Customers are a tenant-wide surface, so
+    /// <paramref name="tenantOnly"/> requires the members.read leg in
+    /// tenant scope (billing.view is never branch-allowable, so its
+    /// ambient check is already tenant-only); reports accept a
+    /// branch-scope members.read. Fail closed on every leg.</summary>
+    private async Task<bool> HasCustomersReportsAccessAsync(
+        bool fresh, bool tenantOnly, CancellationToken ct)
+    {
+        if (IsSystemCall) return true;
+        if (ActorId is null) return false;
+        var billing = fresh
+            ? await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.BillingView, ct)
+            : await _permissions.HasPermissionAsync(OrdersPermissionNames.BillingView, ct);
+        if (billing) return true;
+        if (tenantOnly)
+        {
+            return _branchGuard is null
+                ? fresh
+                    ? await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.MembersRead, ct)
+                    : await _permissions.HasPermissionAsync(OrdersPermissionNames.MembersRead, ct)
+                : await _branchGuard.HasTenantPermissionAsync(
+                    OrdersPermissionNames.MembersRead, fresh, ct);
+        }
+        var members = fresh
+            ? await _permissions.HasFreshPermissionAsync(OrdersPermissionNames.MembersRead, ct)
+            : await _permissions.HasPermissionAsync(OrdersPermissionNames.MembersRead, ct);
+        if (members) return true;
+        if (_branchGuard is null) return false;
+        var branches = await _branchGuard.AuthorizedBranchIdsAsync(
+            OrdersPermissionNames.MembersRead, ct);
+        return branches is null || branches.Count > 0;
+    }
+
     private async Task<bool> GuardListAsync(string permission, CancellationToken ct)
     {
         if (IsSystemCall) return true;
@@ -1590,6 +1628,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     {
         if (await GuardAsync<OrderSummaryReportDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<OrderSummaryReportDto>(ForbiddenCode, ForbiddenMessage, 403);
         // B7: the summary takes the reports' range guard — it was the one
         // unguarded range read (inverted / unbounded spans aggregated the
         // tenant's whole history). Same bounds, same failure.

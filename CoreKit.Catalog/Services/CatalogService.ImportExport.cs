@@ -867,8 +867,14 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     public async Task<CatalogResult<CatalogFileDto>> ExportMenuCsvAsync(
         Guid? menuId, CancellationToken ct = default)
     {
+        // catalog.view, not manage (01 §4.4): the export projection
+        // carries only view-readable legs (see BuildExportAsync's loss
+        // register — prep notes/image/inactive rows are excluded), the
+        // same data the menu/product reads already serve a viewer.
+        // Fresh-checked because this is data egress with an audit row:
+        // a just-revoked viewer must not take the menu out.
         var (failure, scope) = await ResolveScopeAsync<CatalogFileDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct, requireMenuEntitlement: false);
+            CatalogPermissionNames.View, fresh: true, ct, requireMenuEntitlement: false);
         if (failure is not null) return failure;
         var data = await BuildExportAsync(scope!, menuId, branchId: null, ct);
         if (!data.IsSuccess)

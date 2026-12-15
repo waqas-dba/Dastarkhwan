@@ -55,12 +55,20 @@ public sealed class AccessRoleDto
     public bool IsProtected { get; set; }
 }
 
-/// <summary>Permission DTO.</summary>
+/// <summary>Permission DTO (the role-editor catalogue row).</summary>
 public sealed class AccessPermissionDto
 {
     public string Name { get; set; } = null!;
 
     public string Description { get; set; } = null!;
+
+    /// <summary>False for legacy/intent permissions no endpoint or
+    /// service enforces (sales.*, products.*): they remain assignable so
+    /// existing roles keep resolving, but a role editor must hide or
+    /// clearly label them — granting one changes nothing. The enforced
+    /// equivalent is named in <see cref="Description"/>. Additive field;
+    /// older clients ignore it.</summary>
+    public bool IsEnforced { get; set; } = true;
 }
 
 public interface IAccessService

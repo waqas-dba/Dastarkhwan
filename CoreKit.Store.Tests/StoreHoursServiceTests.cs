@@ -293,6 +293,40 @@ public sealed class StoreHoursServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Delete_special_hours_removes_the_override_idempotently()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        var eid = new DateOnly(2026, 12, 25);
+        Assert.True((await service.UpdateBranchSpecialHoursAsync(branch.Id,
+            new UpdateBranchSpecialHoursRequest(eid, true, Array.Empty<BranchHoursIntervalDto>(), "Eid"))).IsSuccess);
+
+        // DELETE removes the marker and answers the full hours picture.
+        var deleted = await service.DeleteBranchSpecialHoursAsync(branch.Id, eid);
+        Assert.True(deleted.IsSuccess, deleted.Failure?.Message);
+        Assert.DoesNotContain(deleted.Value!.SpecialDates, d => d.Date == eid);
+        // One audit row for the set, one for the removal.
+        Assert.Equal(2, await AuditCountAsync(branch.Id, "branch.special_hours_updated"));
+
+        // Idempotent: deleting again (or a date that never had an
+        // override) succeeds unchanged, with no further audit row.
+        Assert.True((await service.DeleteBranchSpecialHoursAsync(branch.Id, eid)).IsSuccess);
+        Assert.True((await service.DeleteBranchSpecialHoursAsync(
+            branch.Id, new DateOnly(2026, 12, 31))).IsSuccess);
+        Assert.Equal(2, await AuditCountAsync(branch.Id, "branch.special_hours_updated"));
+
+        // Same write window as the PUT: a deep-past date is refused.
+        var past = await service.DeleteBranchSpecialHoursAsync(branch.Id, new DateOnly(2026, 11, 1));
+        Assert.False(past.IsSuccess);
+        Assert.Equal("store.validation", past.Failure!.Code);
+
+        // Same fresh store.manage gate as the PUT: a viewer cannot delete.
+        var viewOnly = new FakeStorePermissionChecker(allowed: new[] { StorePermissionNames.View });
+        var denied = await Service(viewOnly).DeleteBranchSpecialHoursAsync(branch.Id, eid);
+        Assert.False(denied.IsSuccess);
+    }
+
+    [Fact]
     public async Task Special_hours_reject_contradictory_and_invalid_sets()
     {
         var (_, branch) = await SetupAsync();

@@ -39,6 +39,14 @@ public static class IdentityEndpointExtensions
     {
         var auth = app.MapGroup(NormalizePrefix(prefix)).WithTags("Platform.Authentication");
         var limited = auth.MapGroup("").RequireRateLimiting("platform.auth").AllowAnonymous();
+        // Platform-plane captcha config (01 §4.9): platform login/MFA
+        // accept captchaToken, so the platform sign-in page gets the
+        // same public-safe config on its own plane instead of fetching
+        // cross-plane or hardcoding the provider. Identical payload and
+        // shaping as the tenant plane (CaptchaConfig below); anonymous
+        // within the host-restricted platform group, platform.auth rate.
+        limited.MapGet("/captcha-config",
+            (IOptions<IdentityCaptchaOptions> captcha) => CaptchaConfig(captcha.Value));
         limited.MapPost("/mfa/setup", async (PlatformAuthRequest request, IPlatformAuthService service, CancellationToken ct) =>
             (await service.BeginMfaEnrollmentAsync(request, ct)).ToHttpResult());
         limited.MapPost("/mfa/setup-with-token", async (PlatformMfaSetupWithTokenRequest request, IPlatformAuthService service, CancellationToken ct) =>
@@ -142,6 +150,24 @@ public static class IdentityEndpointExtensions
         return app;
     }
 
+    /// <summary>The one captcha-config shaping both planes answer with:
+    /// public-safe fields only; provider/site key are advertised only
+    /// while captcha is enabled.</summary>
+    private static IResult CaptchaConfig(IdentityCaptchaOptions o)
+    {
+        var enabled = o.Mode != CaptchaMode.Off;
+        return Results.Ok(new CaptchaConfigDto(
+            enabled,
+            o.Mode switch
+            {
+                CaptchaMode.Always => "always",
+                CaptchaMode.OnSuspicious => "onSuspicious",
+                _ => "off"
+            },
+            enabled ? o.Provider.Trim().ToLowerInvariant() : null,
+            enabled ? o.SiteKey.Trim() : null));
+    }
+
     private static void MapAuth(RouteGroupBuilder auth)
     {
         auth.MapGet("/me", async (IAuthService s, CancellationToken ct) =>
@@ -161,24 +187,11 @@ public static class IdentityEndpointExtensions
         // Public captcha configuration (B4): everything the sign-in widget
         // needs to render — enabled/mode/provider/public site key — and
         // nothing secret. Anonymous + rate-limited like the rest of the
-        // auth surface; the platform sign-in page reads the same endpoint.
-        // While captcha is off the answer advertises no provider/key, so
-        // the client renders no widget and login is unchanged.
-        limited.MapGet("/captcha-config", (IOptions<IdentityCaptchaOptions> captcha) =>
-            {
-                var o = captcha.Value;
-                var enabled = o.Mode != CaptchaMode.Off;
-                return Results.Ok(new CaptchaConfigDto(
-                    enabled,
-                    o.Mode switch
-                    {
-                        CaptchaMode.Always => "always",
-                        CaptchaMode.OnSuspicious => "onSuspicious",
-                        _ => "off"
-                    },
-                    enabled ? o.Provider.Trim().ToLowerInvariant() : null,
-                    enabled ? o.SiteKey.Trim() : null));
-            })
+        // auth surface. While captcha is off the answer advertises no
+        // provider/key, so the client renders no widget and login is
+        // unchanged. The platform plane mirrors this route.
+        limited.MapGet("/captcha-config",
+                (IOptions<IdentityCaptchaOptions> captcha) => CaptchaConfig(captcha.Value))
             .AllowAnonymous();
 
         // Login ALSO sets the dk_refresh cookie when the cookie session is

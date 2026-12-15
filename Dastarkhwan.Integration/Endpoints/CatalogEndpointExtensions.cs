@@ -257,9 +257,14 @@ public static class CatalogEndpointExtensions
         group.MapDelete("/import/{sessionId:guid}", async (Guid sessionId, ICatalogExcelService service, CancellationToken ct) =>
             ToHttp(await service.DiscardImportAsync(sessionId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // Export is a read of view-readable data (section/product/
+        // description/price/modifiers/variant prices — no prep notes or
+        // other manage-only fields), so it aligns with catalog.view like
+        // the import-session read and orders export (01 §4.4). The
+        // service still fresh-checks and audits the egress.
         group.MapGet("/export.csv", async (Guid? menuId, ICatalogExcelService service, CancellationToken ct) =>
             ToFile(await service.ExportMenuCsvAsync(menuId, ct)))
-            .RequireAuthorization().RequireAccessPermission("catalog.manage");
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
 
         // Staff published menu (B7): the branch-resolved PUBLISHED menu for
         // order-taking — any of catalog.view / orders.create / orders.update,

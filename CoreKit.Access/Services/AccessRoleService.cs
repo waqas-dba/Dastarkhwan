@@ -55,7 +55,8 @@ internal sealed class AccessRoleService : IAccessRoleService
             return call.Error!;
 
         var permissions = _catalog.ForScope(call.Value.Scope)
-            .Select(p => new AccessPermissionDto { Name = p.Name, Description = p.Description })
+            .Select(p => new AccessPermissionDto
+                { Name = p.Name, Description = p.Description, IsEnforced = p.IsEnforced })
             .ToList();
 
         return AccessResult.Success<IReadOnlyList<AccessPermissionDto>>(permissions);

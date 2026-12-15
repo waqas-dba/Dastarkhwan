@@ -446,6 +446,59 @@ public sealed class OrdersCustomerTests : IDisposable
     }
 
     [Fact]
+    public async Task Customers_and_reports_require_billing_or_members_read_beside_orders_view()
+    {
+        // 02 §4.8 gate, enforced server-side: orders.view alone (every
+        // stock role) is not enough. Waiter/Kitchen shapes are denied
+        // the customer book, its writes and the sales reports; Cashier
+        // passes via billing.view, Manager via tenants.members.read.
+        var s = Build();
+        await PlaceAsync(s, Staff(s, "cust-gate"));
+        var customer = await OnlyCustomerAsync(s);
+        var from = _time.Now.UtcDateTime.AddDays(-1);
+        var to = _time.Now.UtcDateTime.AddDays(1);
+
+        OrderService As(params string[] permissions) => OrdersSeed.Service(
+            _db, _tenant, _time, _actor, _stores, _lookup,
+            _validator, _availability, _menuReader,
+            new FakeOrdersPermissionChecker(allowAll: false, permissions), _tenantStatus);
+
+        var waiter = As("orders.view", "orders.create", "orders.update", "payments.confirm");
+        var kitchen = As("orders.view", "kitchen.view", "kitchen.update");
+        foreach (var denied in new[] { waiter, kitchen })
+        {
+            Assert.Empty((await denied.ListCustomersAsync(new CustomerListQuery())).Items);
+            var detail = await denied.GetCustomerAsync(customer.Id);
+            Assert.False(detail.IsSuccess);
+            Assert.Equal("orders.forbidden", detail.Failure!.Code);
+            Assert.Empty((await denied.ListCustomerOrdersAsync(customer.Id, 1, 20)).Items);
+            Assert.False((await denied.GetOrderSummaryAsync(from, to)).IsSuccess);
+            Assert.False((await denied.GetDailySalesAsync(from, to)).IsSuccess);
+            Assert.False((await denied.GetBranchComparisonAsync(from, to)).IsSuccess);
+            Assert.False((await denied.GetPaymentMethodTotalsAsync(from, to)).IsSuccess);
+            Assert.False((await denied.GetTopProductsAsync(from, to)).IsSuccess);
+            Assert.False((await denied.GetStaffActivityAsync(from, to)).IsSuccess);
+        }
+        // Waiter holds orders.update but still cannot edit the book.
+        var waiterEdit = await waiter.UpdateCustomerAsync(
+            customer.Id, new UpdateCustomerRequest("Nope", null));
+        Assert.False(waiterEdit.IsSuccess);
+        Assert.Equal("orders.forbidden", waiterEdit.Failure!.Code);
+
+        var cashier = As("orders.view", "orders.create", "payments.confirm", "billing.view");
+        Assert.Single((await cashier.ListCustomersAsync(new CustomerListQuery())).Items);
+        Assert.True((await cashier.GetCustomerAsync(customer.Id)).IsSuccess);
+        Assert.True((await cashier.GetOrderSummaryAsync(from, to)).IsSuccess);
+        Assert.True((await cashier.GetDailySalesAsync(from, to)).IsSuccess);
+
+        var manager = As("orders.view", "orders.update", "tenants.members.read");
+        Assert.Single((await manager.ListCustomersAsync(new CustomerListQuery())).Items);
+        Assert.True((await manager.GetOrderSummaryAsync(from, to)).IsSuccess);
+        Assert.True((await manager.UpdateCustomerAsync(
+            customer.Id, new UpdateCustomerRequest("Renamed Customer", null))).IsSuccess);
+    }
+
+    [Fact]
     public async Task A_suspended_tenants_customer_writes_fail_closed()
     {
         var s = Build();

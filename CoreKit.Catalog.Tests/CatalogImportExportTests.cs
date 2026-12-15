@@ -714,16 +714,24 @@ public sealed class CatalogImportExportTests : IDisposable
     }
 
     [Fact]
-    public async Task Export_requires_the_manage_permission()
+    public async Task Export_requires_only_the_view_permission()
     {
+        // 01 §4.4: the export carries only view-readable legs (no prep
+        // notes), so a view-only role exports; no permission at all is
+        // still refused.
         var tenantId = Guid.NewGuid();
         await BuildExportMenuAsync(tenantId, "Plain Fries", null, 200m);
         var viewOnly = new FakeCatalogPermissionChecker(allowed: new[] { CatalogPermissionNames.View });
 
         var exported = await Service(viewOnly).ExportMenuCsvAsync(null);
 
-        Assert.False(exported.IsSuccess);
-        Assert.Equal("catalog.forbidden", exported.Failure!.Code);
+        Assert.True(exported.IsSuccess, exported.Failure?.Message);
+        Assert.Contains("Plain Fries", Encoding.UTF8.GetString(exported.Value!.Content));
+
+        var none = new FakeCatalogPermissionChecker(allowed: Array.Empty<string>());
+        var denied = await Service(none).ExportMenuCsvAsync(null);
+        Assert.False(denied.IsSuccess);
+        Assert.Equal("catalog.forbidden", denied.Failure!.Code);
     }
 
     [Fact]

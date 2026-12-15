@@ -170,6 +170,19 @@ public sealed partial class StoreService
         return StoreResult<BranchHoursDto>.Success(await LoadBranchHoursAsync(row, ct));
     }
 
+    /// <summary>DELETE one special date: exactly the clear leg of
+    /// UpdateBranchSpecialHoursAsync (IsClosed=false, no intervals), so
+    /// the fresh store.manage preamble, Closed-branch freeze, write
+    /// window, neighbour-spill check, audit row and idempotent no-op
+    /// (date never had an override) can never diverge between the PUT
+    /// clear and this verb. The date therefore obeys the same window as
+    /// a PUT: yesterday through 366 days ahead, branch-local.</summary>
+    public Task<StoreResult<BranchHoursDto>> DeleteBranchSpecialHoursAsync(
+        Guid branchId, DateOnly date, CancellationToken ct = default)
+        => UpdateBranchSpecialHoursAsync(branchId,
+            new UpdateBranchSpecialHoursRequest(date, false,
+                Array.Empty<BranchHoursIntervalDto>()), ct);
+
     /// <summary>
     /// The hours save: TrySaveAsync's concurrency mapping PLUS the unique-
     /// violation mapping (STR-DB-002: a 23505 surfaces as its 409, never a 500).

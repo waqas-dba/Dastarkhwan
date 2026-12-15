@@ -333,19 +333,27 @@ public static class ServiceComposition
             // up a sale) and payments.confirm (record payment / refund).
             // They stay in the catalogue so existing custom roles that hold
             // them keep resolving, but no stock template grants them.
-            p.Add("sales.create", "Ring up a sale (legacy - use orders.create)", AccessPermissionScope.TenantOnly);
-            p.Add("sales.refund", "Refund a sale (legacy - use payments.confirm)", AccessPermissionScope.TenantOnly);
-            p.Add("products.view", "See products", AccessPermissionScope.Both, platformAdministratorGrant: true);
-            p.Add("products.manage", "Create and edit products", AccessPermissionScope.TenantOnly);
+            // isEnforced: false — the catalogue DTO carries the flag so
+            // role editors hide/label these instead of offering toggles
+            // that change nothing (01 §4.1). Declarations and existing
+            // assignments are untouched.
+            p.Add("sales.create", "Ring up a sale (legacy, not used - use orders.create)", AccessPermissionScope.TenantOnly, isEnforced: false);
+            p.Add("sales.refund", "Refund a sale (legacy, not used - use payments.confirm)", AccessPermissionScope.TenantOnly, isEnforced: false);
+            p.Add("products.view", "See products (not used - use catalog.view)", AccessPermissionScope.Both, platformAdministratorGrant: true, isEnforced: false);
+            p.Add("products.manage", "Create and edit products (not used - use catalog.manage)", AccessPermissionScope.TenantOnly, isEnforced: false);
             // E-16 disposition (2026-12-12): orders.*/kitchen.*/tables.*/
             // discounts.approve/payments.confirm ARE enforced (Orders,
-            // Store tables, discount threshold). products.view/manage and
-            // billing.view remain declared-but-unenforced intent (catalog.*
-            // and subscription.view are the enforced equivalents); they stay
-            // in the catalogue so existing custom roles keep resolving and
-            // stock templates keep granting them, but FE must not gate on
-            // them — gate on catalog.*/subscription.view. Retiring them is
-            // an owner-visible migration, not a silent removal.
+            // Store tables, discount threshold). products.view/manage
+            // remain declared-but-unenforced intent (catalog.* is the
+            // enforced equivalent, flagged isEnforced:false above); they
+            // stay in the catalogue so existing custom roles keep
+            // resolving and stock templates keep granting them, but FE
+            // must not gate on them. Retiring them is an owner-visible
+            // migration, not a silent removal. billing.view WAS in that
+            // set; it is now enforced as one leg of the Customers/Reports
+            // gate (orders.view AND (billing.view OR
+            // tenants.members.read) — the FE narrowing, enforced
+            // server-side so contract and UI agree).
             p.Add("orders.view", "See orders", AccessPermissionScope.TenantOnly);
             p.Add("orders.create", "Create orders", AccessPermissionScope.TenantOnly);
             p.Add("orders.update", "Change orders", AccessPermissionScope.TenantOnly);
@@ -357,7 +365,7 @@ public static class ServiceComposition
             p.Add("kitchen.update", "Update kitchen item status", AccessPermissionScope.TenantOnly);
             p.Add("tables.view", "See tables", AccessPermissionScope.TenantOnly);
             p.Add("tables.manage", "Create and edit tables", AccessPermissionScope.TenantOnly);
-            p.Add("billing.view", "See bills and invoices", AccessPermissionScope.TenantOnly);
+            p.Add("billing.view", "See customers and sales reports", AccessPermissionScope.TenantOnly);
             p.Add("discounts.approve", "Approve discounts above the standard limit", AccessPermissionScope.TenantOnly);
             p.Add("payments.confirm", "Confirm a payment was received", AccessPermissionScope.TenantOnly);
             p.AddRoleTemplate(
@@ -405,6 +413,13 @@ public static class ServiceComposition
                 // docs/database/sql/role-template-refresh-d154.sql
                 // (owner-applied, idempotent) for their Manager role.
                 "tenants.members.read", "tenants.members.manage", "tenants.settings.read",
+                // Customers/Reports gate: billing.view is one leg (the
+                // Manager also holds tenants.members.read). It must be
+                // here for the subset rule too — the Cashier template
+                // grants billing.view, so a Manager without it could not
+                // assign the Cashier job (the B-05 staffing block that
+                // originally removed billing.view from Cashier).
+                "billing.view",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead, AccessPermissionNames.AssignmentsManage);
             p.AddRoleTemplate("Cashier", "Rings up sales",
                 // D-123 (B-02): orders.view joins the set — a cashier must be
@@ -421,7 +436,12 @@ public static class ServiceComposition
                 // for table bills, so the table floor must be visible
                 // (read only; tables.manage stays with Manager/Owner).
                 "tables.view",
-                "products.view", "payments.confirm"); // D-153: billing.view removed (unenforced; blocked Manager staffing, B-05)
+                "products.view", "payments.confirm",
+                // billing.view returns now that it is enforced (the
+                // Customers/Reports gate leg a cashier passes); Manager
+                // holds it too, so subset-rule staffing is not blocked
+                // (the B-05 reason for its D-153 removal).
+                "billing.view");
             p.AddRoleTemplate(
                 "Waiter", "Serves tables and takes orders",
                 // D-123 (B-02): payments.confirm joins the set — PRD §5/§8's
@@ -441,8 +461,13 @@ public static class ServiceComposition
                 // and the only branch list is GET /store/branches under
                 // store.view, so a kitchen-only login got a permanently
                 // empty queue screen.
+                // catalog.view joins for parity with branch Kitchen
+                // (01 §4.15): without it a tenant-Kitchen-only login
+                // cannot read the published menu its queue items come
+                // from. Read-only; Owner already holds it (superset
+                // invariant preserved).
                 "kitchen.view", "kitchen.update", "orders.view", "products.view",
-                "store.view");
+                "store.view", "catalog.view");
             // The ONE canonical "Owner" template (D-045): the full owner set — business
             // permissions, Access role/assignment management, tenant management and the
             // subscription permissions — is defined here and nowhere else. Integration

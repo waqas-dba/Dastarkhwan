@@ -184,6 +184,59 @@ public sealed class RoleTemplateCompositionTests
     }
 
     [Fact]
+    public void Kitchen_can_read_the_published_menu_like_branch_kitchen()
+    {
+        // 01 §4.15: tenant Kitchen lacked catalog.view while branch
+        // Kitchen held it — a tenant-Kitchen-only login could not read
+        // the published menu. Parity now, read-only.
+        AssertCanPerform(Template("Kitchen"),
+            ("read the published menu", "catalog.view"));
+        Assert.False(Template("Kitchen").Permissions.Contains("catalog.manage"));
+    }
+
+    [Fact]
+    public void Customers_and_reports_gate_legs_match_the_stock_templates()
+    {
+        // Customers/Reports require orders.view AND (billing.view OR
+        // tenants.members.read) server-side. Cashier passes via
+        // billing.view, Manager via both legs, Owner via both;
+        // Waiter/Kitchen hold neither leg and are denied. Manager must
+        // hold billing.view for the subset rule too, or it could not
+        // assign the Cashier job (B-05).
+        AssertCanPerform(Template("Cashier"),
+            ("see customers and reports", "billing.view"));
+        AssertCanPerform(Template("Manager"),
+            ("see customers and reports", "billing.view"),
+            ("see customers and reports", "tenants.members.read"));
+        foreach (var name in new[] { "Waiter", "Kitchen" })
+        {
+            Assert.False(Template(name).Permissions.Contains("billing.view"),
+                $"{name} must not pass the customers/reports gate.");
+            Assert.False(Template(name).Permissions.Contains("tenants.members.read"),
+                $"{name} must not pass the customers/reports gate.");
+        }
+        // Branch Manager passes reports via branch tenants.members.read;
+        // billing.view is not branch-allowable and stays out.
+        AssertCanPerform(Template("Branch Manager", "branch"),
+            ("see branch reports", "tenants.members.read"));
+        Assert.False(Template("Branch Manager", "branch").Permissions.Contains("billing.view"));
+    }
+
+    [Fact]
+    public void Catalogue_marks_only_the_unenforced_permissions_as_not_enforced()
+    {
+        // 01 §4.1: sales.*/products.* enforce nothing and must say so in
+        // the catalogue (isEnforced:false) so role editors hide them.
+        // billing.view is enforced now (customers/reports gate leg).
+        var catalog = _fx.Host.Services.GetRequiredService<AccessCatalog>();
+        foreach (var name in new[] { "sales.create", "sales.refund", "products.view", "products.manage" })
+            Assert.False(catalog.Permissions.Single(p => p.Name == name).IsEnforced,
+                $"{name} enforces nothing and must be marked not enforced.");
+        Assert.True(catalog.Permissions.Single(p => p.Name == "billing.view").IsEnforced);
+        Assert.True(catalog.Permissions.Single(p => p.Name == "orders.view").IsEnforced);
+    }
+
+    [Fact]
     public void Owner_is_a_superset_of_every_stock_template_so_the_owner_can_assign_any_job()
     {
         // Assignment is subset-checked against the assigner's effective

@@ -2,9 +2,15 @@ using System.Text.RegularExpressions;
 
 namespace CoreKit.Access.Catalog;
 
+/// <summary>One declared permission. <paramref name="IsEnforced"/> is
+/// false only for legacy/intent names that no product endpoint or service
+/// checks (they stay declared so existing role assignments keep
+/// resolving); clients must hide them in role editors and never gate
+/// navigation on them — the enforced equivalent is named in the
+/// description.</summary>
 public sealed record AccessPermissionDefinition(
     string Name, string Description, AccessPermissionScope Scope = AccessPermissionScope.Both,
-    bool PlatformAdministratorGrant = false);
+    bool PlatformAdministratorGrant = false, bool IsEnforced = true);
 
 public sealed record AccessRoleTemplate(string Name, string? Description, IReadOnlyList<string> Permissions, string ScopeType = AccessScope.TenantType);
 
@@ -21,7 +27,8 @@ public sealed class AccessCatalogBuilder
     internal IReadOnlyList<AccessRoleTemplate> Templates => _templates;
 
     public AccessCatalogBuilder Add(string name, string description,
-        AccessPermissionScope scope = AccessPermissionScope.Both, bool platformAdministratorGrant = false)
+        AccessPermissionScope scope = AccessPermissionScope.Both, bool platformAdministratorGrant = false,
+        bool isEnforced = true)
     {
         var normalized = (name ?? string.Empty).Trim().ToLowerInvariant();
         if (normalized.Length == 0 || normalized.Length > 100 || !PermissionPattern.IsMatch(normalized))
@@ -34,15 +41,16 @@ public sealed class AccessCatalogBuilder
         // CONFLICTING one (different scope or platform-admin grant) must
         // fail composition loudly instead of first-wins silently.
         var definition = new AccessPermissionDefinition(
-            normalized, description ?? string.Empty, scope, platformAdministratorGrant);
+            normalized, description ?? string.Empty, scope, platformAdministratorGrant, isEnforced);
         if (_permissions.TryGetValue(normalized, out var existing))
         {
             if (existing.Scope != definition.Scope
-                || existing.PlatformAdministratorGrant != definition.PlatformAdministratorGrant)
+                || existing.PlatformAdministratorGrant != definition.PlatformAdministratorGrant
+                || existing.IsEnforced != definition.IsEnforced)
                 throw new InvalidOperationException(
                     $"Permission '{normalized}' is declared twice with conflicting scope/grant " +
-                    $"({existing.Scope}/{existing.PlatformAdministratorGrant} vs " +
-                    $"{definition.Scope}/{definition.PlatformAdministratorGrant}).");
+                    $"({existing.Scope}/{existing.PlatformAdministratorGrant}/{existing.IsEnforced} vs " +
+                    $"{definition.Scope}/{definition.PlatformAdministratorGrant}/{definition.IsEnforced}).");
             return this;
         }
         _permissions.Add(normalized, definition);

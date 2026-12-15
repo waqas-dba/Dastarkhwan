@@ -1344,8 +1344,18 @@ public static class OrdersPermissionNames
     public const string PlatformDataErasure = "platform.orders.data_erasure";
     /// <summary>Tenant scope: record customer payments.</summary>
     public const string PaymentsConfirm = "payments.confirm";
-    /// <summary>Tenant scope: view payment details / billing summaries.</summary>
+    /// <summary>Tenant scope: view the customer book and sales reports.
+    /// One leg of the Customers/Reports gate — those surfaces require
+    /// orders.view AND (billing.view OR tenants.members.read), enforced
+    /// in-layer and at the endpoint filters so contract and UI agree
+    /// (waiter/kitchen hold orders.view alone and are denied; cashier
+    /// holds billing.view, manager tenants.members.read).</summary>
     public const string BillingView = "billing.view";
+    /// <summary>Tenant/branch scope: view tenant members. The other leg
+    /// of the Customers/Reports gate (see BillingView). For customers
+    /// the grant must be tenant-scope; for reports a branch-scope grant
+    /// (Branch Manager) also passes, matching the FE narrowing.</summary>
+    public const string MembersRead = "tenants.members.read";
     /// <summary>Platform scope (D-127, B-17): read a tenant's orders for
     /// platform support. PlatformOnly, granted to the platform-admin
     /// template only; the platform order reads re-check it in-layer through

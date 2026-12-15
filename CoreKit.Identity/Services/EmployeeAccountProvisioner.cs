@@ -48,9 +48,12 @@ public sealed class EmployeeAccountProvisioner : IEmployeeAccountProvisioner
         Guid actorUserId, Guid tenantId, CancellationToken ct = default)
     {
         var name = displayName?.Trim() ?? string.Empty;
-        if (name.Length == 0 || name.Length > DisplayNameValidator.MaxLength)
+        if (name.Length == 0)
             return Fail(EmployeeProvisionStatus.ValidationFailed,
                 "The employee name is required.");
+        if (name.Length > DisplayNameValidator.MaxLength)
+            return Fail(EmployeeProvisionStatus.ValidationFailed,
+                $"The employee name is too long (max {DisplayNameValidator.MaxLength} characters).");
         var cleanEmail = email?.Trim() ?? string.Empty;
         if (!EmailValidator.IsValid(cleanEmail))
             return Fail(EmployeeProvisionStatus.ValidationFailed,
@@ -287,8 +290,11 @@ public sealed class EmployeeAccountProvisioner : IEmployeeAccountProvisioner
         if (displayName is not null)
         {
             name = displayName.Trim();
-            if (name.Length == 0 || name.Length > DisplayNameValidator.MaxLength)
+            if (name.Length == 0)
                 return IdentityErrors.Validation("The employee name is required.");
+            if (name.Length > DisplayNameValidator.MaxLength)
+                return IdentityErrors.Validation(
+                    $"The employee name is too long (max {DisplayNameValidator.MaxLength} characters).");
         }
         string? normalizedMobile = null;
         if (mobile is not null)

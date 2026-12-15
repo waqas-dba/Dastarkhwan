@@ -8,6 +8,8 @@ using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Endpoints;
+using Dastarkhwan.Integration.Validation;
+using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -448,14 +450,21 @@ public static class EmployeeEndpointExtensions
         IEmployeeAccountProvisioner provisioner, IUserContactReader contacts,
         IUserLookupReader lookup, IStoreBranchScopeReader branches,
         IStoreBranchFactsReader branchFacts, IBranchEmployeeLimitPort limits,
+        IValidator<CreateEmployeeRequest> createValidator,
         CancellationToken ct)
     {
         var d = new Deps(actor, guard, access, assignments, maintenance, validator, members,
             memberships, membershipQuery, provisioner, contacts, lookup, branches, branchFacts, limits);
         if (actor.UserId is not { } actorId || actorId == Guid.Empty)
             return Denied();
-        if (request is null || request.BranchId == Guid.Empty || request.RoleId == Guid.Empty)
-            return Validation("A branch and a role are required.");
+        if (request is null)
+            return Validation("Send the employee's details.");
+        // Early coded format validation (01 §4.12): identity rules for
+        // name/email/PK mobile before branch/role/seat work; the
+        // provisioner re-checks authoritatively.
+        var shape = await createValidator.ValidateAsync(request, ct);
+        if (!shape.IsValid)
+            return Validation(shape.Errors[0].ErrorMessage);
         var branchInfo = await validator.ValidateAsync(tenantId, request.BranchId, ct);
         if (branchInfo is null)
             return NotFound("Branch");
@@ -686,6 +695,7 @@ public static class EmployeeEndpointExtensions
         IEmployeeAccountProvisioner provisioner, IUserContactReader contacts,
         IUserLookupReader lookup, IStoreBranchScopeReader branches,
         IStoreBranchFactsReader branchFacts, IBranchEmployeeLimitPort limits,
+        IValidator<UpdateEmployeeRequest> updateValidator,
         CancellationToken ct)
     {
         var d = new Deps(actor, guard, access, assignments, maintenance, validator, members,
@@ -694,6 +704,9 @@ public static class EmployeeEndpointExtensions
             return Denied();
         if (request is null || (request.DisplayName is null && request.Mobile is null))
             return Validation("Send a name or a mobile number to update.");
+        var shape = await updateValidator.ValidateAsync(request, ct);
+        if (!shape.IsValid)
+            return Validation(shape.Errors[0].ErrorMessage);
         var member = (await members.ListEmployeeMembersAsync(tenantId, ct))
             .FirstOrDefault(m => m.UserId == userId);
         if (member is null)

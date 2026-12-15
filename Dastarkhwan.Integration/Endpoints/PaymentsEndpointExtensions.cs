@@ -6,9 +6,10 @@ using Microsoft.AspNetCore.Routing;
 
 namespace Dastarkhwan.Integration.Endpoints;
 
-/// <summary>D-149 COD surface. Read/ensure: orders.view. Collect/fail:
-/// payments.confirm (fresh re-check in the service). No online payment
-/// route exists anywhere.</summary>
+/// <summary>D-149 COD surface. Reads: orders.view. Ensure/collect/fail:
+/// payments.confirm (fresh re-check in the service) — ensure WRITES
+/// (materialises/heals the COD row), so a read-only viewer must not
+/// trigger it (01 §4.5). No online payment route exists anywhere.</summary>
 public static class PaymentsEndpointExtensions
 {
     public static IEndpointRouteBuilder MapPayments(this IEndpointRouteBuilder app, string prefix = "/payments")
@@ -36,7 +37,7 @@ public static class PaymentsEndpointExtensions
         group.MapPost("/cod/orders/{orderId:guid}/ensure",
                 async (Guid orderId, IPaymentsService service, CancellationToken ct) =>
                     ToHttp(await service.EnsureCodAsync(orderId, ct)))
-            .RequireAuthorization().RequireAccessPermission(PaymentsPermissionNames.View)
+            .RequireAuthorization().RequireAccessPermission(PaymentsPermissionNames.Collect)
             .RequireRateLimiting("tenant.write");
         group.MapPost("/cod/orders/{orderId:guid}/collect",
                 async (Guid orderId, CollectCodRequest request, IPaymentsService service, CancellationToken ct) =>

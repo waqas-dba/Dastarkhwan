@@ -152,6 +152,22 @@ public sealed class PaymentsCodTests : IDisposable
         var r = await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k"));
         Assert.False(r.IsSuccess); Assert.Equal(403, r.Failure!.HttpStatus);
     }
+    [Fact] public async Task Ensure_ViewerOnly_Forbidden_CollectorAllowed()
+    {
+        // Ensure writes, so orders.view alone (Kitchen) is refused and
+        // creates nothing; payments.confirm (Cashier/Manager/Waiter)
+        // materialises the row. Reads stay orders.view.
+        var id = AddOrder();
+        _perms.AllowAll = false; _perms.Allowed.Add("orders.view");
+        var denied = await _svc.EnsureCodAsync(id);
+        Assert.False(denied.IsSuccess); Assert.Equal(403, denied.Failure!.HttpStatus);
+        var read = await _svc.GetCodAsync(id);
+        Assert.True(read.IsSuccess); Assert.True(read.Value!.IsSynthetic);
+
+        _perms.Allowed.Add("payments.confirm");
+        var ensured = await _svc.EnsureCodAsync(id);
+        Assert.True(ensured.IsSuccess); Assert.False(ensured.Value!.IsSynthetic);
+    }
     [Fact] public async Task TenantIsolation_OtherTenantOrderNotFound()
     {
         var id = AddOrder();

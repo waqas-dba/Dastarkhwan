@@ -153,7 +153,8 @@ public sealed partial class OrderService : IOrderCustomerService
     {
         ArgumentNullException.ThrowIfNull(query);
         if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null
-            || !await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct))
+            || !await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct)
+            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: true, ct))
             return new OrdersPage<CustomerListItemDto>(Array.Empty<CustomerListItemDto>(), 1, 0, 0);
         var page = Math.Max(1, query.Page);
         var pageSize = Math.Clamp(query.PageSize, 1, 100);
@@ -204,7 +205,8 @@ public sealed partial class OrderService : IOrderCustomerService
     {
         if (await GuardAsync<CustomerDetailDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
-        if (!await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct))
+        if (!await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct)
+            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: true, ct))
             return Fail<CustomerDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
         var detail = await LoadCustomerDetailAsync(customerId, ct);
         return detail is null
@@ -216,7 +218,8 @@ public sealed partial class OrderService : IOrderCustomerService
         Guid customerId, int page, int pageSize, CancellationToken ct = default)
     {
         if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null
-            || !await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct))
+            || !await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct)
+            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: true, ct))
             return new OrdersPage<OrderSummaryDto>(Array.Empty<OrderSummaryDto>(), 1, 0, 0);
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
@@ -255,7 +258,8 @@ public sealed partial class OrderService : IOrderCustomerService
         ArgumentNullException.ThrowIfNull(request);
         if (await GuardAsync<CustomerDetailDto>(OrdersPermissionNames.Update, fresh: true, ct) is { } guard)
             return guard;
-        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct))
+        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct)
+            || !await HasCustomersReportsAccessAsync(fresh: true, tenantOnly: true, ct))
             return Fail<CustomerDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
         var customer = await LoadCustomerTrackedAsync(customerId, ct);
         if (customer is null)
@@ -282,7 +286,8 @@ public sealed partial class OrderService : IOrderCustomerService
         ArgumentNullException.ThrowIfNull(request);
         if (await GuardAsync<CustomerDetailDto>(OrdersPermissionNames.Update, fresh: true, ct) is { } guard)
             return guard;
-        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct))
+        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct)
+            || !await HasCustomersReportsAccessAsync(fresh: true, tenantOnly: true, ct))
             return Fail<CustomerDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
         var customer = await LoadCustomerTrackedAsync(customerId, ct);
         if (customer is null)
@@ -328,7 +333,8 @@ public sealed partial class OrderService : IOrderCustomerService
         ArgumentNullException.ThrowIfNull(request);
         if (await GuardAsync<CustomerDetailDto>(OrdersPermissionNames.Update, fresh: true, ct) is { } guard)
             return guard;
-        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct))
+        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct)
+            || !await HasCustomersReportsAccessAsync(fresh: true, tenantOnly: true, ct))
             return Fail<CustomerDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
         var customer = await LoadCustomerTrackedAsync(customerId, ct);
         if (customer is null)
@@ -364,7 +370,8 @@ public sealed partial class OrderService : IOrderCustomerService
     {
         if (await GuardAsync<CustomerDetailDto>(OrdersPermissionNames.Update, fresh: true, ct) is { } guard)
             return guard;
-        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct))
+        if (!await TenantOnlyAsync(OrdersPermissionNames.Update, fresh: true, ct)
+            || !await HasCustomersReportsAccessAsync(fresh: true, tenantOnly: true, ct))
             return Fail<CustomerDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
         var customer = await LoadCustomerTrackedAsync(customerId, ct);
         if (customer is null)

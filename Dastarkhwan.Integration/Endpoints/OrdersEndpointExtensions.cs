@@ -37,32 +37,41 @@ public static class OrdersEndpointExtensions
         group.MapGet("/summary", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderSummaryAsync(fromUtc, toUtc, branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         // Reporting (A-04, D-130): the five grouped reads beside the
-        // summary — same orders.view permission (endpoint filter; the
-        // service re-checks in-layer), same range parameters. Literal
+        // summary — orders.view AND (billing.view OR
+        // tenants.members.read), the Customers/Reports gate (02 §4.8):
+        // waiter/kitchen hold orders.view alone and must not read sales
+        // reports. Two chained filters = AND of orders.view with the
+        // any-of leg; the service re-checks both in-layer. Literal
         // /reports/* routes, mapped with the other literals above
         // /{orderId:guid}.
         group.MapGet("/reports/daily", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetDailySalesAsync(fromUtc, toUtc, branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/reports/branches", async (DateTime fromUtc, DateTime toUtc,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetBranchComparisonAsync(fromUtc, toUtc, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/reports/payment-methods", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetPaymentMethodTotalsAsync(fromUtc, toUtc, branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/reports/top-products", async (DateTime fromUtc, DateTime toUtc, Guid? branchId, int? limit,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetTopProductsAsync(fromUtc, toUtc, branchId, limit ?? 10, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/reports/staff-activity", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetStaffActivityAsync(fromUtc, toUtc, branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         // Orders CSV export (D-127, B-19): the list query's own filters,
         // exported under the same orders.view read permission; the service
         // enforces the 10,000-row cap (orders.export_limit_exceeded) and
@@ -146,8 +155,12 @@ public static class OrdersEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         // Customer management (A-01, D-131; PRD §7): the staff-side
         // customer book — reads under orders.view, staff edits under
-        // orders.update plus the tenant.write rate limit; the service
-        // re-checks every permission in-layer (fresh on writes). The
+        // orders.update plus the tenant.write rate limit, BOTH also
+        // requiring billing.view OR tenants.members.read (the
+        // Customers/Reports gate: waiter/kitchen denied, cashier via
+        // billing.view, manager via members.read); the service
+        // re-checks every permission in-layer (fresh on writes) and
+        // keeps the surface tenant-scope only. The
         // literal /customers routes are mapped before /{orderId:guid}
         // for readability (the segment cannot collide with the :guid
         // constraint anyway). There is NO public-plane customer surface:
@@ -156,26 +169,33 @@ public static class OrdersEndpointExtensions
                 IOrderCustomerService service, CancellationToken ct) =>
             Results.Ok(await service.ListCustomersAsync(
                 new CustomerListQuery(Search: search, Page: page ?? 1, PageSize: pageSize ?? 20), ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/customers/{customerId:guid}", async (Guid customerId, IOrderCustomerService service, CancellationToken ct) =>
             ToHttp(await service.GetCustomerAsync(customerId, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/customers/{customerId:guid}/orders", async (Guid customerId, int? page, int? pageSize,
                 IOrderCustomerService service, CancellationToken ct) =>
             Results.Ok(await service.ListCustomerOrdersAsync(customerId, page ?? 1, pageSize ?? 20, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapPut("/customers/{customerId:guid}", async (Guid customerId, UpdateCustomerRequest request, IOrderCustomerService service, CancellationToken ct) =>
             ToHttp(await service.UpdateCustomerAsync(customerId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
         group.MapPost("/customers/{customerId:guid}/addresses", async (Guid customerId, SaveCustomerAddressRequest request, IOrderCustomerService service, CancellationToken ct) =>
             ToHttp(await service.AddCustomerAddressAsync(customerId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
         group.MapPut("/customers/{customerId:guid}/addresses/{addressId:guid}", async (Guid customerId, Guid addressId, SaveCustomerAddressRequest request, IOrderCustomerService service, CancellationToken ct) =>
             ToHttp(await service.UpdateCustomerAddressAsync(customerId, addressId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
         group.MapDelete("/customers/{customerId:guid}/addresses/{addressId:guid}", async (Guid customerId, Guid addressId, IOrderCustomerService service, CancellationToken ct) =>
             ToHttp(await service.DeleteCustomerAddressAsync(customerId, addressId, ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
         group.MapGet("/{orderId:guid}", async (Guid orderId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderAsync(orderId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");

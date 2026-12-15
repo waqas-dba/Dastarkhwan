@@ -61,7 +61,7 @@ internal sealed class TestEnv : IDisposable
 
     public static void DefaultCatalog(AccessCatalogBuilder b)
     {
-        b.Add("sales.create", "Ring up a sale")
+        b.Add("sales.create", "Ring up a sale", isEnforced: false)
          .Add("sales.refund", "Refund a sale")
          .Add("products.view", "See products")
          .Add("products.manage", "Create and edit products")

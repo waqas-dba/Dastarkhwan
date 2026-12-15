@@ -188,6 +188,13 @@ public static class StoreEndpointExtensions
         group.MapPut("/branches/{branchId:guid}/special-hours", async (Guid branchId, UpdateBranchSpecialHoursRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchSpecialHoursAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Remove one special date (01 §4.7): the DELETE verb for the PUT
+        // clear leg — same store.manage + tenant.write discipline, same
+        // BranchHoursDto answer, idempotent when the date has no override.
+        // The date rides the route (yyyy-MM-dd) so the call needs no body.
+        group.MapDelete("/branches/{branchId:guid}/special-hours/{date}", async (Guid branchId, DateOnly date, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteBranchSpecialHoursAsync(branchId, date, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch channels (ST-07, STR-API-002): the dedicated capability
         // operation. Enables are entitlement-checked inside the service; the
         // endpoint adds nothing but the write discipline every branch write
@@ -267,10 +274,14 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapPost("/qr", async (HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
         {
+            // M4: validate the payload base BEFORE issuing/rotating — a
+            // missing production BaseUrl must fail without killing the
+            // printed code already in use.
+            var qrBaseUrl = ResolveQrBaseUrl(http, options);
             var result = await service.IssueStoreQrAsync(ct);
             return result.IsSuccess
                 ? Results.Ok(new StoreQrIssueResponse(result.Value!.Qr, result.Value.RawToken,
-                    ComposePayloadUrl(http, options, result.Value.RawToken)))
+                    $"{qrBaseUrl}/qr/{result.Value.RawToken}"))
                 : ToHttp(result);
         }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/qr/revoke", async (RevokeStoreQrRequest? request, IStoreService service, CancellationToken ct) =>
@@ -281,10 +292,11 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapPost("/branches/{branchId:guid}/qr", async (Guid branchId, HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
         {
+            var qrBaseUrl = ResolveQrBaseUrl(http, options); // M4: before rotate
             var result = await service.IssueBranchQrAsync(branchId, ct);
             return result.IsSuccess
                 ? Results.Ok(new StoreQrIssueResponse(result.Value!.Qr, result.Value.RawToken,
-                    ComposePayloadUrl(http, options, result.Value.RawToken)))
+                    $"{qrBaseUrl}/qr/{result.Value.RawToken}"))
                 : ToHttp(result);
         }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/qr/revoke", async (Guid branchId, RevokeStoreQrRequest? request, IStoreService service, CancellationToken ct) =>
@@ -301,16 +313,18 @@ public static class StoreEndpointExtensions
         // half-rendered success exists.
         group.MapPost("/qr/image", async (HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
         {
+            var qrBaseUrl = ResolveQrBaseUrl(http, options); // M4: before rotate
             var result = await service.IssueStoreQrAsync(ct);
             if (!result.IsSuccess) return ToHttp(result);
             var store = await service.GetCurrentStoreAsync(ct);
             var slug = store.IsSuccess ? store.Value!.Slug : result.Value!.Qr.StoreId.ToString("N");
             NoStore(http);
-            return Results.File(RenderQrPng(ComposePayloadUrl(http, options, result.Value!.RawToken)),
+            return Results.File(RenderQrPng($"{qrBaseUrl}/qr/{result.Value!.RawToken}"),
                 "image/png", $"dastarkhwan-qr-store-{slug}.png");
         }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/qr/image", async (Guid branchId, HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
         {
+            var qrBaseUrl = ResolveQrBaseUrl(http, options); // M4: before rotate
             var result = await service.IssueBranchQrAsync(branchId, ct);
             if (!result.IsSuccess) return ToHttp(result);
             var store = await service.GetCurrentStoreAsync(ct);
@@ -318,32 +332,74 @@ public static class StoreEndpointExtensions
             var branch = await service.GetBranchAsync(branchId, ct);
             var code = branch.IsSuccess ? branch.Value!.Code : branchId.ToString("N");
             NoStore(http);
-            return Results.File(RenderQrPng(ComposePayloadUrl(http, options, result.Value!.RawToken)),
+            return Results.File(RenderQrPng($"{qrBaseUrl}/qr/{result.Value!.RawToken}"),
                 "image/png", $"dastarkhwan-qr-branch-{slug}-{code}.png");
         }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Table QR image (01 §4.8): the store/branch image discipline for
+        // table tents — issue-or-rotate through IssueTableQrAsync, then
+        // render. Same any-of write gate as table QR issue
+        // (tables.manage OR store.manage, fresh in the service). The
+        // payload is the guest table page {base}/t/{rawToken} (the URL
+        // the client builds today), composed on the same
+        // PublicStorefront base as store/branch payloads — never the
+        // request Host outside Development. Reprint = rotate: the old
+        // tent cards stop working, exactly like store/branch prints.
+        group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/image", async (Guid branchId, Guid tableId, HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
+        {
+            var qrBaseUrl = ResolveQrBaseUrl(http, options); // M4: before rotate
+            var result = await service.IssueTableQrAsync(branchId, tableId, ct);
+            if (!result.IsSuccess) return ToHttp(result);
+            var store = await service.GetCurrentStoreAsync(ct);
+            var slug = store.IsSuccess ? store.Value!.Slug : branchId.ToString("N");
+            var branch = await service.GetBranchAsync(branchId, ct);
+            var code = branch.IsSuccess ? branch.Value!.Code : branchId.ToString("N");
+            var tables = await service.ListTablesAsync(branchId, ct);
+            var tableName = tables.IsSuccess
+                ? tables.Value!.FirstOrDefault(t => t.Id == tableId)?.Name
+                : null;
+            NoStore(http);
+            return Results.File(RenderQrPng($"{qrBaseUrl}/t/{result.Value!.RawToken}"),
+                "image/png", $"dastarkhwan-qr-table-{slug}-{code}-{FileNamePart(tableName, tableId)}.png");
+        }).RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         return app;
     }
 
-    /// <summary>Composes the absolute payload URL minted into print:
-    /// {PublicBaseUrl}/qr/{rawToken}. The base is the Web-composition
-    /// config value PublicStorefront:BaseUrl (absolute, no trailing slash)
-    /// — NEVER the request Host, so a request arriving via a merchant
-    /// custom domain still mints payloads on the Dastarkhwan-controlled
-    /// host (§11). Fallback when unset: the request scheme + host
-    /// (development only; production launch data sets it explicitly).</summary>
-    private static string ComposePayloadUrl(HttpContext http, PublicStorefrontOptions options, string rawToken)
+    /// <summary>Resolves (and thereby validates) the absolute base URL
+    /// minted into print: PublicStorefront:BaseUrl (absolute, no trailing
+    /// slash) — NEVER the request Host, so a request arriving via a
+    /// merchant custom domain still mints payloads on the
+    /// Dastarkhwan-controlled host (§11). Fallback when unset: the request
+    /// scheme + host (development only; production without the config
+    /// fails loudly). Callers MUST resolve this BEFORE issuing/rotating a
+    /// QR code (M4): issue-or-rotate kills the printed code already in
+    /// use, so a missing production base must throw before that, not
+    /// after. Payloads are {base}/qr/{rawToken} for store/branch and
+    /// {base}/t/{rawToken} for table tents.</summary>
+    private static string ResolveQrBaseUrl(HttpContext http, PublicStorefrontOptions options)
     {
         // E-04: a printed QR payload must never mint on a spoofed Host.
         // Configured base wins; the request-host fallback is Development
         // only — production without PublicStorefront:BaseUrl fails loudly
         // at issue time instead of printing attacker-host codes.
         if (!string.IsNullOrWhiteSpace(options.BaseUrl))
-            return $"{options.BaseUrl.TrimEnd('/')}/qr/{rawToken}";
+            return options.BaseUrl.TrimEnd('/');
         var env = http.RequestServices.GetService<Microsoft.Extensions.Hosting.IHostEnvironment>();
         if (env is not null && !env.IsDevelopment())
             throw new InvalidOperationException(
                 "PublicStorefront:BaseUrl must be configured in production before issuing QR codes.");
-        return $"{http.Request.Scheme}://{http.Request.Host.Value}/qr/{rawToken}";
+        return $"{http.Request.Scheme}://{http.Request.Host.Value}";
+    }
+
+    /// <summary>A download-filename-safe table label: letters/digits/-/_ kept,
+    /// everything else folded to '-', trimmed; falls back to the table id
+    /// when the name carries nothing usable.</summary>
+    private static string FileNamePart(string? name, Guid fallbackId)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return fallbackId.ToString("N");
+        var chars = name.Trim().Select(c =>
+            char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '-').ToArray();
+        var part = new string(chars).Trim('-');
+        return part.Length == 0 ? fallbackId.ToString("N") : part;
     }
 
     /// <summary>Renders a payload to PNG bytes with QRCoder's

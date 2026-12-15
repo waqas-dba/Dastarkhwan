@@ -305,16 +305,18 @@ public sealed partial class PaymentsService : IPaymentsService
 
     public async Task<PaymentsResult<CodPaymentDto>> EnsureCodAsync(Guid orderId, CancellationToken ct = default)
     {
-        // Review R3 (M-2): ensure WRITES a row, so the permission is
-        // fresh-checked (a just-revoked orders.view must not create rows).
-        // It stays orders.view, not orders.update: ensure is an idempotent
-        // materialisation of a fact the board already shows, not an order
-        // mutation, and board viewers are the heal path.
-        var (tenantId, failure) = await PreambleAsync<CodPaymentDto>(PaymentsPermissionNames.View, fresh: true, ct);
+        // Ensure WRITES (creates/heals/reopens the COD row, stages
+        // audit/history), so it requires the collection permission,
+        // fresh-checked — a read-only viewer (e.g. Kitchen) must not
+        // mutate by rendering (01 §4.5). Every stock template that
+        // collects cash holds payments.confirm, and CollectAsync
+        // materialises the row itself, so no legitimate flow needs a
+        // viewer-triggered ensure; the FE never calls this route.
+        var (tenantId, failure) = await PreambleAsync<CodPaymentDto>(PaymentsPermissionNames.Collect, fresh: true, ct);
         if (failure is not null) return failure;
         var order = await OrderAsync(tenantId, orderId, ct);
         if (OrderGate(order) is { } gate) return gate;
-        if (await GuardBranchAsync<CodPaymentDto>(order!.BranchId, PaymentsPermissionNames.View, fresh: true, ct) is { } branchGuard) return branchGuard;
+        if (await GuardBranchAsync<CodPaymentDto>(order!.BranchId, PaymentsPermissionNames.Collect, fresh: true, ct) is { } branchGuard) return branchGuard;
         var row = await RowAsync(tenantId, orderId, tracking: true, ct);
         var created = row is null;
         row ??= NewRow(tenantId, order!);

@@ -1151,6 +1151,14 @@ public interface IStoreService
     Task<StoreResult<BranchHoursDto>> UpdateBranchHoursAsync(Guid branchId, UpdateBranchHoursRequest request, CancellationToken ct = default);
     Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursAsync(Guid branchId, UpdateBranchSpecialHoursRequest request, CancellationToken ct = default);
 
+    /// <summary>Removes ONE special date's override, reverting it to the
+    /// weekly schedule — the DELETE verb for the clear leg of
+    /// UpdateBranchSpecialHoursAsync (IsClosed=false, no intervals), with
+    /// the same fresh store.manage guard, write window and neighbour-spill
+    /// checks. Idempotent: a date with no override succeeds unchanged.
+    /// Answers the complete BranchHoursDto like both PUTs.</summary>
+    Task<StoreResult<BranchHoursDto>> DeleteBranchSpecialHoursAsync(Guid branchId, DateOnly date, CancellationToken ct = default);
+
     // Store tax (D-118, F1): the dedicated operation for the store-wide tax
     // rate. Fresh store.manage guard; a no-change request succeeds without a
     // save or an audit row (the standing dedicated-operation discipline).

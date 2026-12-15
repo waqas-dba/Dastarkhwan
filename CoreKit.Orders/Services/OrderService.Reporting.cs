@@ -20,8 +20,11 @@ public sealed partial class OrderService
     // staff-activity merge (bounded by the tenant's staff count) —
     // neither aggregates an order range.
     //
-    // Authorization: orders.view at the endpoint filter AND re-checked
-    // in-layer (GuardAsync, fresh: false — the summary's own pattern).
+    // Authorization: orders.view AND (billing.view OR
+    // tenants.members.read) at the endpoint filters AND re-checked
+    // in-layer (GuardAsync + HasCustomersReportsAccessAsync, fresh:
+    // false — the summary's own pattern). Waiter/kitchen hold
+    // orders.view alone and are denied sales reports.
     // Branch scoping is the tenant query filter plus the optional
     // branchId argument, identical to the summary (no branch-scoped
     // role assignment exists yet — that is A-07's seam, not invented
@@ -86,6 +89,8 @@ public sealed partial class OrderService
     {
         if (await GuardAsync<IReadOnlyList<DailySalesDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<IReadOnlyList<DailySalesDto>>(ForbiddenCode, ForbiddenMessage, 403);
         if (GuardReportRange<IReadOnlyList<DailySalesDto>>(fromUtc, toUtc) is { } range)
             return range;
         var q = await ReportOrdersAsync(fromUtc, toUtc, branchId, ct);
@@ -128,6 +133,8 @@ public sealed partial class OrderService
     {
         if (await GuardAsync<IReadOnlyList<BranchSalesDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<IReadOnlyList<BranchSalesDto>>(ForbiddenCode, ForbiddenMessage, 403);
         if (GuardReportRange<IReadOnlyList<BranchSalesDto>>(fromUtc, toUtc) is { } range)
             return range;
         var q = await ReportOrdersAsync(fromUtc, toUtc, branchId: null, ct);
@@ -175,6 +182,8 @@ public sealed partial class OrderService
     {
         if (await GuardAsync<IReadOnlyList<PaymentMethodTotalDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<IReadOnlyList<PaymentMethodTotalDto>>(ForbiddenCode, ForbiddenMessage, 403);
         if (GuardReportRange<IReadOnlyList<PaymentMethodTotalDto>>(fromUtc, toUtc) is { } range)
             return range;
         var authorized = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
@@ -215,6 +224,8 @@ public sealed partial class OrderService
     {
         if (await GuardAsync<IReadOnlyList<TopProductDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<IReadOnlyList<TopProductDto>>(ForbiddenCode, ForbiddenMessage, 403);
         if (GuardReportRange<IReadOnlyList<TopProductDto>>(fromUtc, toUtc) is { } range)
             return range;
         var take = Math.Clamp(limit, 1, 50);
@@ -249,6 +260,8 @@ public sealed partial class OrderService
     {
         if (await GuardAsync<IReadOnlyList<StaffActivityDto>>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<IReadOnlyList<StaffActivityDto>>(ForbiddenCode, ForbiddenMessage, 403);
         if (GuardReportRange<IReadOnlyList<StaffActivityDto>>(fromUtc, toUtc) is { } range)
             return range;
         var byUser = new Dictionary<Guid, StaffActivityAccumulator>();

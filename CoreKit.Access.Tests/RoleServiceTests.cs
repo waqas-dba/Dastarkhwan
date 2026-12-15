@@ -19,6 +19,11 @@ public sealed class AccessRoleServiceReadTests : IDisposable
 
         Assert.Contains(permissions, p => p.Name == "sales.create" && p.Description == "Ring up a sale");
         Assert.Contains(permissions, p => p.Name == AccessPermissionNames.RolesManage);
+        // The catalogue is truthful about enforcement: a legacy name
+        // declared isEnforced:false rides the DTO so role editors can
+        // hide it; enforced permissions default true.
+        Assert.False(permissions.Single(p => p.Name == "sales.create").IsEnforced);
+        Assert.True(permissions.Single(p => p.Name == AccessPermissionNames.RolesManage).IsEnforced);
     }
 
     [Fact]

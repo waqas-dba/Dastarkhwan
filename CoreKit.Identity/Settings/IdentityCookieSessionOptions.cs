@@ -25,4 +25,18 @@ public sealed class IdentityCookieSessionOptions
     /// would silently never persist locally.
     /// </summary>
     public bool RequireSecure { get; set; } = true;
+
+    /// <summary>
+    /// Cross-site cookie mode for split-origin development (owner live
+    /// failure 2026-12-15): the SPA on http://localhost:5173 calling
+    /// https://localhost:5000 directly (VITE_API_BASE_URL set) is
+    /// cross-site, so a SameSite=Lax refresh cookie is withheld on the
+    /// refresh POST and remember-me dies with 401. When true the cookie
+    /// is SameSite=None + Secure (browsers require Secure with None;
+    /// localhost is a trustworthy origin so it persists locally).
+    /// Default false; only appsettings.Development.json enables it.
+    /// Production stays Lax — the CSRF custom-header rule and the CORS
+    /// origin allowlist guard the cookie in both modes.
+    /// </summary>
+    public bool CrossSite { get; set; }
 }

@@ -108,8 +108,8 @@ internal static class RefreshCookieSession
         http.Response.Cookies.Append(name, string.Empty, new CookieOptions
         {
             HttpOnly = true,
-            Secure = options.RequireSecure,
-            SameSite = SameSiteMode.Lax,
+            Secure = options.CrossSite || options.RequireSecure,
+            SameSite = options.CrossSite ? SameSiteMode.None : SameSiteMode.Lax,
             Path = path,
             IsEssential = true,
             Expires = DateTimeOffset.UnixEpoch,
@@ -135,8 +135,10 @@ internal static class RefreshCookieSession
         var cookie = new CookieOptions
         {
             HttpOnly = true,
-            Secure = options.RequireSecure,
-            SameSite = SameSiteMode.Lax,
+            // CrossSite (split-origin dev) requires Secure with
+            // SameSite=None or browsers drop the cookie entirely.
+            Secure = options.CrossSite || options.RequireSecure,
+            SameSite = options.CrossSite ? SameSiteMode.None : SameSiteMode.Lax,
             Path = path,
             IsEssential = true,
         };

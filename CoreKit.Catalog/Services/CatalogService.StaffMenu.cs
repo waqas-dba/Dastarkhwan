@@ -70,8 +70,32 @@ public sealed partial class CatalogService
                 if (branchId is { } bid && content.BranchIds.Count > 0
                     && !content.BranchIds.Contains(bid))
                     continue;
+                // Deal (2026-12-15): live component availability — a
+                // deal with a deactivated component reads Finished
+                // (IsAvailable=false) for staff exactly as for
+                // customers. One query for every component id.
+                var dealItems = content.Sections.SelectMany(x => x.Items)
+                    .Concat(content.UnsectionedItems).Where(x => x.IsDeal).ToArray();
+                var finishedDeals = new HashSet<Guid>();
+                if (dealItems.Length > 0)
+                {
+                    var componentIds = dealItems
+                        .SelectMany(x => x.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                        .Select(c => c.ProductId).Distinct().ToArray();
+                    var activeIds = componentIds.Length == 0
+                        ? new HashSet<Guid>()
+                        : (await _db.Products.AsNoTracking()
+                            .Where(x => x.TenantId == scope!.TenantId
+                                && x.StoreId == scope.Store.StoreId
+                                && componentIds.Contains(x.Id) && x.IsActive)
+                            .Select(x => x.Id).ToListAsync(ct)).ToHashSet();
+                    finishedDeals = dealItems
+                        .Where(x => x.Components is null
+                            || x.Components.Any(c => !activeIds.Contains(c.ProductId)))
+                        .Select(x => x.MenuItemId).ToHashSet();
+                }
                 return CatalogResult<CatalogStaffMenuDto>.Success(
-                    ProjectStaffMenu(menu, content, branchId));
+                    ProjectStaffMenu(menu, content, branchId, finishedDeals));
             }
         }
         return Fail<CatalogStaffMenuDto>("catalog.menu_not_published",
@@ -79,7 +103,8 @@ public sealed partial class CatalogService
     }
 
     private static CatalogStaffMenuDto ProjectStaffMenu(
-        CatalogMenu menu, CatalogPublishedContent content, Guid? branchId)
+        CatalogMenu menu, CatalogPublishedContent content, Guid? branchId,
+        IReadOnlySet<Guid> finishedDealMenuItemIds)
     {
         CatalogStaffMenuItemDto Project(CatalogPublishedItem item)
         {
@@ -112,7 +137,8 @@ public sealed partial class CatalogService
                 item.MenuItemId, item.ProductId, item.Name, item.Description, item.ImageUrl,
                 price, displayPrice,
                 item.Currency,
-                item.IsAvailable && branchOverride?.IsAvailable != false,
+                item.IsAvailable && branchOverride?.IsAvailable != false
+                    && !finishedDealMenuItemIds.Contains(item.MenuItemId),
                 item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
                 item.Variants.Select(v => new CatalogStaffVariantDto(
                     v.VariantId, v.Name,
@@ -128,7 +154,18 @@ public sealed partial class CatalogService
                 OriginalDisplayPrice: originalDisplayPrice,
                 DiscountEnabled: item.DiscountEnabled,
                 DiscountType: item.DiscountType,
-                DiscountValue: item.DiscountValue);
+                DiscountValue: item.DiscountValue,
+                IsDeal: item.IsDeal,
+                Components: item.IsDeal
+                    ? (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                        .Select(c => new CatalogDealComponentSnapshotDto(c.Name, c.Quantity))
+                        .ToArray()
+                    : null,
+                SavingsAmount: item.IsDeal
+                    ? CatalogPricing.DealSavings(
+                        (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                            .Select(c => (c.Quantity, c.UnitPrice)), price)
+                    : null);
         }
 
         var sections = new List<CatalogStaffMenuSectionDto>();

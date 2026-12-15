@@ -169,6 +169,23 @@ public sealed class OrderItem
     public string? PrepNotes { get; set; }
     public Order Order { get; set; } = null!;
     public ICollection<OrderItemModifier> Modifiers { get; set; } = new List<OrderItemModifier>();
+    /// <summary>Deal composition AS SOLD (2026-12-15): empty for a
+    /// standard line; a deal line carries its frozen components so the
+    /// kitchen knows what to make. Presence of rows IS the deal marker
+    /// on the line (a validated deal always carries at least 2 items).</summary>
+    public ICollection<OrderItemDealComponent> DealComponents { get; set; } = new List<OrderItemDealComponent>();
+}
+
+/// <summary>One component of a deal line, snapshotted as sold (name +
+/// quantity per deal; the line quantity multiplies it in the kitchen).</summary>
+public sealed class OrderItemDealComponent
+{
+    public Guid Id { get; set; }
+    public Guid OrderItemId { get; set; }
+    public string ComponentName { get; set; } = null!;
+    public int Quantity { get; set; }
+    public int DisplayOrder { get; set; }
+    public OrderItem OrderItem { get; set; } = null!;
 }
 
 /// <summary>One chosen modifier on a line, snapshotted as sold.</summary>

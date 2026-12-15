@@ -74,12 +74,29 @@ public sealed partial class CatalogService
             // discounted without the merchant's activation.
             DiscountEnabled = source.DiscountEnabled, DiscountType = source.DiscountType,
             DiscountValue = source.DiscountValue,
+            // Deal (2026-12-15): the copy is a deal with the same
+            // composition (same component products) when the source is.
+            IsDeal = source.IsDeal,
             // The copy starts INACTIVE (B-23 design default) even when the
             // source is live: activation is the merchant's explicit step.
             IsActive = false,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.Products.Add(copy);
+        if (source.IsDeal)
+        {
+            var components = await _db.DealComponents.AsNoTracking()
+                .Where(x => x.DealProductId == productId)
+                .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id).ToListAsync(ct);
+            foreach (var component in components)
+                _db.DealComponents.Add(new CatalogDealComponent
+                {
+                    Id = Guid.NewGuid(), DealProductId = copy.Id,
+                    ComponentProductId = component.ComponentProductId,
+                    Quantity = component.Quantity, DisplayOrder = component.DisplayOrder,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                });
+        }
         foreach (var variant in variants)
             _db.ProductVariants.Add(new CatalogProductVariant
             {
@@ -234,6 +251,13 @@ public sealed partial class CatalogService
         var row = await ProductRowAsync(scope!, productId, ct);
         if (row is null) return Fail<bool>("catalog.not_found", "Product was not found.", 404);
 
+        // Deal (2026-12-15): a product inside a deal cannot be deleted
+        // under it — delete the deal first (or remove this food from the
+        // deal). Deactivation stays allowed and makes the deal Finished.
+        if (await _db.DealComponents.AnyAsync(x => x.ComponentProductId == productId, ct))
+            return Fail<bool>("catalog.product_in_deal",
+                "This food is inside a deal and cannot be deleted. Delete the deal first, or remove this food from the deal.", 409);
+
         // The guard: a product that has been ordered is NEVER hard-deleted —
         // order history snapshots name it, and deactivation is its path. The
         // question is asked over the product's placements (order lines name
@@ -268,6 +292,11 @@ public sealed partial class CatalogService
         // next publish no longer contains the placements.
         var menuIds = placements.Select(x => x.MenuId).Distinct().ToArray();
         _db.MenuItems.RemoveRange(placements);
+        // A deleted deal's composition goes with it (the FK cascades;
+        // removing the rows explicitly keeps every provider identical).
+        var ownComponents = await _db.DealComponents
+            .Where(x => x.DealProductId == productId).ToListAsync(ct);
+        _db.DealComponents.RemoveRange(ownComponents);
         _db.Products.Remove(row);
         if (menuIds.Length > 0)
         {

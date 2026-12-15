@@ -1141,6 +1141,24 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     });
                 }
             }
+            // Deal (2026-12-15): the frozen composition from the SAME
+            // validated line (fallback: the trusted published read)
+            // snapshots onto the order line for the kitchen — the deal
+            // price above is the only price; components carry no price.
+            var dealComponents = line.DealComponents ?? menuItem?.DealComponents;
+            if (dealComponents is not null)
+            {
+                var displayOrder = 0;
+                foreach (var component in dealComponents)
+                    item.DealComponents.Add(new OrderItemDealComponent
+                    {
+                        Id = Guid.NewGuid(),
+                        OrderItemId = item.Id,
+                        ComponentName = component.Name,
+                        Quantity = component.Quantity,
+                        DisplayOrder = displayOrder++,
+                    });
+            }
             order.Items.Add(item);
         }
         order.History.Add(new OrderStatusHistory
@@ -1610,6 +1628,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Take(KitchenQueueCap)
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .Include(x => x.Items).ThenInclude(i => i.DealComponents)
             // PERF-14: split query — one join would multiply order columns
             // by items x modifiers on this 30s-polled queue (cap 100).
             .AsSplitQuery()
@@ -2339,6 +2358,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (!tracking) q = q.AsNoTracking();
         return await q
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .Include(x => x.Items).ThenInclude(i => i.DealComponents)
             .Include(x => x.History)
             .Include(x => x.Payments)
             .FirstOrDefaultAsync(x => x.Id == orderId, ct);
@@ -2348,6 +2368,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     {
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .Include(x => x.Items).ThenInclude(i => i.DealComponents)
             .Include(x => x.History)
             .Include(x => x.Payments)
             .FirstAsync(x => x.Id == orderId, ct);
@@ -2370,7 +2391,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // through this one method, so the prep-notes snapshot reaches exactly
         // the staff/kitchen surfaces — the public receipt's ProjectPublicItem
         // above is a separate projection and never carries it.
-        i.PrepNotes);
+        i.PrepNotes,
+        // Deal (2026-12-15): composition rows present = deal line.
+        IsDeal: i.DealComponents.Count > 0,
+        DealComponents: i.DealComponents
+            .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id)
+            .Select(c => new OrderItemDealComponentDto(c.ComponentName, c.Quantity))
+            .ToArray());
 
     /// <summary>Composed fulfilment for DTOs: pickup orders report their
     /// stored pickup value; delivery orders report the Delivery job

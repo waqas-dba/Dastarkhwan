@@ -35,6 +35,7 @@ public sealed class OrdersDbContext : DbContext
     public DbSet<Order> Orders => Set<Order>();
     public DbSet<OrderItem> OrderItems => Set<OrderItem>();
     public DbSet<OrderItemModifier> OrderItemModifiers => Set<OrderItemModifier>();
+    public DbSet<OrderItemDealComponent> OrderItemDealComponents => Set<OrderItemDealComponent>();
     public DbSet<OrderStatusHistory> OrderStatusHistory => Set<OrderStatusHistory>();
     public DbSet<OrderPayment> OrderPayments => Set<OrderPayment>();
     public DbSet<OrderCounter> OrderCounters => Set<OrderCounter>();
@@ -172,6 +173,18 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.PrepNotes).HasMaxLength(1000);
             e.HasIndex(x => x.OrderId);
             e.HasMany(x => x.Modifiers).WithOne(x => x.OrderItem).HasForeignKey(x => x.OrderItemId).OnDelete(DeleteBehavior.Cascade);
+            e.HasMany(x => x.DealComponents).WithOne(x => x.OrderItem).HasForeignKey(x => x.OrderItemId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<OrderItemDealComponent>(e =>
+        {
+            // No tenant filter — child via parent (template (c), two hops,
+            // the OrderItemModifier discipline; RLS chains the same way).
+            e.ToTable("ORD_OrderItemDealComponents", t =>
+                t.HasCheckConstraint("CK_ORD_OrderItemDealComponents_Quantity",
+                    "\"Quantity\" >= 1 AND \"Quantity\" <= 20"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.ComponentName).HasMaxLength(160).IsRequired();
+            e.HasIndex(x => x.OrderItemId);
         });
         b.Entity<OrderItemModifier>(e =>
         {

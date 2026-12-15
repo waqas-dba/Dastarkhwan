@@ -44,6 +44,23 @@ public enum CatalogChannel
     Delivery = 3
 }
 
+/// <summary>One component of a deal (bundle) product (owner directive
+/// 2026-12-15, superseding the no-deals ruling): the component product and
+/// how many of it the deal contains. ComponentName is the component's
+/// CURRENT name on merchant reads. Components are distinct standard
+/// products of the same store — never deals themselves (no nesting).</summary>
+public sealed record CatalogDealComponentDto(Guid ComponentProductId, string ComponentName, int Quantity);
+
+/// <summary>One component as written on a deal create/full-replace: the
+/// component product and its quantity (1..20 per component, at least 2
+/// items in total across the deal). List order is the display order.</summary>
+public sealed record CatalogDealComponentRequest(Guid ComponentProductId, int Quantity);
+
+/// <summary>One deal component as shown to customers/staff and frozen onto
+/// a validated order line: name + quantity only, no ids, no price — the
+/// deal's own price is the only price a deal carries.</summary>
+public sealed record CatalogDealComponentSnapshotDto(string Name, int Quantity);
+
 /// <summary>
 /// A reusable food or drink definition (spec §7.1): identity is independent of any
 /// menu placement — the same product appears on many menus and in many sections
@@ -68,10 +85,16 @@ public sealed record CatalogProductDto(Guid Id, Guid TenantId, Guid StoreId, str
     // Type/Value are both set (validated at write); disabled may still
     // carry a remembered type/value the editor can re-enable.
     bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
-    decimal? DiscountValue = null);
+    decimal? DiscountValue = null,
+    // Deal/bundle product (2026-12-15), appended optional: IsDeal marks a
+    // bundle whose price is this product's own price legs (discount may
+    // apply); DealComponents lists what is inside (empty for a standard
+    // product; null only on constructions that did not load them).
+    bool IsDeal = false,
+    IReadOnlyList<CatalogDealComponentDto>? DealComponents = null);
 
 /// <summary>Creates a product in the tenant's store. The description is at most
-/// 50 characters (owner ruling 2026-12-15). Currency defaults to PKR (the
+/// 100 characters (owner ruling 2026-12-15). Currency defaults to PKR (the
 /// platform's one supported currency today, the Store STR-FR-032 set).</summary>
 public sealed record CreateCatalogProductRequest(string Name, string? Description = null,
     string? ImageUrl = null, decimal? BasePrice = null, string? Currency = null,
@@ -80,7 +103,13 @@ public sealed record CreateCatalogProductRequest(string Name, string? Descriptio
     // Product-wise discount (2026-12-15), appended optional: omitted =
     // no discount, exactly the pre-discount create.
     bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
-    decimal? DiscountValue = null);
+    decimal? DiscountValue = null,
+    // Deal (2026-12-15), appended optional: IsDeal true requires
+    // DealComponents in the same request (distinct standard products of
+    // this store, 1..20 each, at least 2 items total); a standard product
+    // must not carry components. A deal has no sizes/add-on groups.
+    bool IsDeal = false,
+    IReadOnlyList<CatalogDealComponentRequest>? DealComponents = null);
 
 /// <summary>Full profile replace (PUT semantics). The active flag is NOT in this
 /// record: it flips only through the dedicated activate/deactivate operations
@@ -99,7 +128,14 @@ public sealed record UpdateCatalogProductRequest(string Name, string? Descriptio
     // every other profile field — an update that omits it turns the
     // discount off and clears type/value.
     bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
-    decimal? DiscountValue = null);
+    decimal? DiscountValue = null,
+    // Deal (2026-12-15): full replace carries it like the discount — an
+    // update that omits it turns a deal back into a standard product and
+    // clears its components; turning a standard product into a deal
+    // requires the components in this same request and is refused while
+    // the product has sizes/add-on groups.
+    bool IsDeal = false,
+    IReadOnlyList<CatalogDealComponentRequest>? DealComponents = null);
 
 /// <summary>
 /// A menu: a collection of items offered to customers (spec §7.3). IsPublished /
@@ -125,7 +161,7 @@ public sealed record CatalogMenuDto(Guid Id, Guid TenantId, Guid StoreId, string
     // change. Null when unpublished and when it serves everywhere it applies.
     string? ServingWarning = null);
 
-/// <summary>Creates an additional menu. The description is at most 50
+/// <summary>Creates an additional menu. The description is at most 100
 /// characters, like every Catalog description. The merchant never needs this
 /// during onboarding — the default menu already exists by the time any Catalog
 /// call returns (lazy initialization, D-076 decision 6).</summary>
@@ -189,7 +225,7 @@ public sealed record CatalogMenuItemDto(Guid Id, Guid MenuId, Guid? SectionId, G
     Guid? ConcurrencyStamp = null);
 
 /// <summary>Places a product on a menu. The placement description override is at
-/// most 50 characters, like the product description it overrides. The product
+/// most 100 characters, like the product description it overrides. The product
 /// must belong to the caller's store; the section, when supplied, must belong to
 /// the same menu — a foreign id answers exactly like a missing one
 /// (catalog.not_found). The same product may appear in several sections of one
@@ -492,7 +528,16 @@ public sealed record CatalogStaffMenuItemDto(Guid MenuItemId, Guid ProductId, st
     // OriginalPrice/OriginalDisplayPrice are the undiscounted twins.
     decimal? OriginalPrice = null, decimal? OriginalDisplayPrice = null,
     bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
-    decimal? DiscountValue = null);
+    decimal? DiscountValue = null,
+    // Deal (2026-12-15), appended optional, same semantics as the public
+    // menu: Components is what is inside; SavingsAmount is what the
+    // customer saves vs buying the components separately at their
+    // publish-frozen from-prices, or null when that cannot be proven.
+    // A deal whose component was deactivated after publish reads
+    // IsAvailable=false (Finished) here, exactly as customers see it.
+    bool IsDeal = false,
+    IReadOnlyList<CatalogDealComponentSnapshotDto>? Components = null,
+    decimal? SavingsAmount = null);
 
 /// <summary>One section of the staff published menu (B7); the leading
 /// unsectioned group has a null name.</summary>
@@ -832,6 +877,27 @@ public static class CatalogPricing
         return lowest ?? ResolveBasePrice(branchOverridePrice, menuItemPrice, productBasePrice);
     }
 
+    /// <summary>
+    /// A deal's honest saving (2026-12-15): sum(quantity x component
+    /// from-price) minus the final discounted deal price leg. Null —
+    /// never an invented number — when the deal leg is unpriced, any
+    /// component's frozen from-price is unknown, or the result is not
+    /// positive (a deal that saves nothing claims nothing).
+    /// </summary>
+    public static decimal? DealSavings(
+        IEnumerable<(int Quantity, decimal? UnitPrice)> components, decimal? dealPriceLeg)
+    {
+        if (dealPriceLeg is not { } leg) return null;
+        var separate = 0m;
+        foreach (var (quantity, unitPrice) in components)
+        {
+            if (unitPrice is not { } price || quantity < 1) return null;
+            separate += quantity * price;
+        }
+        var savings = separate - leg;
+        return savings > 0 ? savings : null;
+    }
+
     /// <summary>The cheapest mandatory-modifier addition a customer cannot
     /// avoid (P5/BE-03): per group, the sum of the MinSelections cheapest
     /// deltas (clamped to the choices offered — an unsatisfiable group is a
@@ -1101,7 +1167,18 @@ public sealed record CatalogPublicMenuItemDto(string Name, string? Description,
     // what produced the difference so the storefront can label it.
     decimal? OriginalPrice = null, decimal? OriginalDisplayPrice = null,
     bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
-    decimal? DiscountValue = null);
+    decimal? DiscountValue = null,
+    // Deal (2026-12-15), appended optional: IsDeal + Components say what
+    // is inside the bundle; SavingsAmount = sum(quantity x the
+    // component's publish-frozen from-price) minus the final discounted
+    // deal price leg, carried only when every component price is known
+    // and the saving is positive — otherwise null, never invented. A
+    // deal with a component deactivated after publish is Finished:
+    // projected with IsAvailable=false (greyed, x-marked display code),
+    // never orderable.
+    bool IsDeal = false,
+    IReadOnlyList<CatalogDealComponentSnapshotDto>? Components = null,
+    decimal? SavingsAmount = null);
 
 /// <summary>One section of the public menu with its displayable items
 /// (orderable items plus sold-out ones flagged IsAvailable=false). A section
@@ -1177,7 +1254,13 @@ public sealed record CatalogValidatedModifier(Guid ModifierId, string ModifierNa
 public sealed record CatalogValidatedLine(Guid MenuItemId, Guid? VariantId, decimal UnitPrice,
     int Quantity, decimal LineTotal, string Currency,
     string? ProductName = null, string? VariantName = null, string? PrepNotes = null,
-    IReadOnlyList<CatalogValidatedModifier>? Modifiers = null);
+    IReadOnlyList<CatalogValidatedModifier>? Modifiers = null,
+    // Deal (2026-12-15), appended optional: a deal line charges the deal
+    // price (discount applied, no modifiers) and carries its frozen
+    // components so Orders can snapshot them onto the order line for the
+    // kitchen — the same single-read rule as the names above.
+    bool IsDeal = false,
+    IReadOnlyList<CatalogDealComponentSnapshotDto>? DealComponents = null);
 
 /// <summary>
 /// The outcome of order validation: either every line validated with
@@ -1304,7 +1387,12 @@ public sealed record CatalogPublishedMenuItemReadDto(Guid MenuItemId, string Nam
     // B-24 (D-128): the product's prep notes, frozen in the published snapshot
     // like the names — carried so Orders can snapshot them onto the order line
     // for the kitchen. Trusted-plane only: the public menu DTOs never carry it.
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // Deal (2026-12-15), appended optional: the frozen bundle composition,
+    // carried for the same kitchen snapshot when a validator payload is
+    // absent (the validated line is the primary source).
+    bool IsDeal = false,
+    IReadOnlyList<CatalogDealComponentSnapshotDto>? DealComponents = null);
 
 /// <summary>The trusted-plane published menu for one store (and branch, when
 /// named): every item of the store's primary published menu, flattened across

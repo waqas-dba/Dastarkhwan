@@ -44,12 +44,15 @@ public sealed partial class CatalogService
             .Include(x => x.Modifiers)
             .ToListAsync(ct);
         var activeVariants = variants.Where(x => x.IsActive).ToArray();
+        var dealComponents = await DealComponentDtosAsync(new[] { product.Id }, ct);
         return new CatalogProductDetailDto(
             ToDto(product) with
             {
                 VariantCount = activeVariants.Length,
                 VariantFromPrice = activeVariants.Length == 0 ? null : activeVariants.Min(x => x.Price),
                 ModifierGroupCount = groups.Count(x => x.IsActive),
+                DealComponents = dealComponents.GetValueOrDefault(product.Id)
+                    ?? Array.Empty<CatalogDealComponentDto>(),
             },
             variants.Select(ToVariantDto).ToArray(),
             groups.Select(ToGroupDto).ToArray());
@@ -80,6 +83,8 @@ public sealed partial class CatalogService
         var product = await ProductRowAsync(scope, productId, ct);
         if (product is null)
             return Fail<CatalogProductVariantDto>("catalog.not_found", "Product was not found.", 404);
+        // Deal (2026-12-15): a deal has no sizes.
+        if (RefuseIfDeal<CatalogProductVariantDto>(product) is { } dealRefusal) return dealRefusal;
 
         var name = CleanText(request.Name)!;
         if (await NameTakenAsync(_db.ProductVariants.Where(x => x.ProductId == productId)
@@ -210,6 +215,8 @@ public sealed partial class CatalogService
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<CatalogModifierGroupDto>("catalog.not_found", "Product was not found.", 404);
+        // Deal (2026-12-15): a deal has no add-on groups.
+        if (RefuseIfDeal<CatalogModifierGroupDto>(product) is { } dealRefusal) return dealRefusal;
 
         var name = CleanText(request.Name)!;
         if (await NameTakenAsync(_db.ModifierGroups.Where(x => x.ProductId == productId)

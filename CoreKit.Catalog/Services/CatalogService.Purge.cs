@@ -17,6 +17,13 @@ public sealed partial class CatalogService : ITenantDataPurge
         await _db.MenuBranches.IgnoreQueryFilters().Where(x => menuIds.Contains(x.MenuId)).ExecuteDeleteAsync(ct);
         await _db.PublishedMenus.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.Menus.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        // Deal compositions first: the component leg RESTRICTS, so a bulk
+        // product delete could otherwise be refused by a deal row whose
+        // own product is in the same delete set.
+        var productIds = _db.Products.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).Select(x => x.Id);
+        await _db.DealComponents.IgnoreQueryFilters()
+            .Where(x => productIds.Contains(x.DealProductId)).ExecuteDeleteAsync(ct);
         await _db.Products.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.ImportSessions.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
     }

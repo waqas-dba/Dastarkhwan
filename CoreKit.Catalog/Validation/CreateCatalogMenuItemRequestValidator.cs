@@ -8,7 +8,7 @@ namespace CoreKit.Catalog.Validation;
 /// Validates the shape of a menu-item placement creation. Delegates
 /// verbatim to CatalogService.ValidateItem (Items partial): the price under
 /// the D-100 money standard (ValidateMoney); description
-/// at most 50. ProductId and SectionId carry no shape rule in the service
+/// at most 100. ProductId and SectionId carry no shape rule in the service
 /// — they resolve against the caller's own store/menu there and answer
 /// catalog.not_found, so none is invented here.
 /// </summary>

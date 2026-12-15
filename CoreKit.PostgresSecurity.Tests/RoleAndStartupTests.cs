@@ -44,14 +44,18 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // Completion program (A5a/A5b): STO_StorefrontConfigs and
             // STO_StoreDomains (both tenant-direct) take store 10 → 12.
             Assert.Equal(12, bySchema["store"]);
-            Assert.Equal(13, bySchema["catalog"]);
+            // Deals (2026-12-15): CAT_DealComponents (child-via-parent)
+            // takes catalog 13 -> 14.
+            Assert.Equal(14, bySchema["catalog"]);
             // D-119: ORD_OrderNotifications (tenant-direct) takes orders 6 → 7.
             // D-121: ORD_TableSessions (tenant-direct) takes orders 7 → 8.
             // D-124 (B-06): ORD_OrderNotificationReads (child-via-parent) takes orders 8 → 9.
             // D-128 (B-21): ORD_DataErasureLogs (tenant-direct) takes orders 9 → 10.
             // D-131 (A-01): ORD_Customers (tenant-direct) + ORD_CustomerAddresses
             // (child-via-parent) take orders 10 → 12.
-            Assert.Equal(12, bySchema["orders"]);
+            // Deals (2026-12-15): ORD_OrderItemDealComponents (two-hop
+            // child) takes orders 12 -> 13.
+            Assert.Equal(13, bySchema["orders"]);
             // D-148: Delivery tables; R2 added assignment history and R3
             // (M-5) split both history tables into SELECT/INSERT/UPDATE/
             // DELETE policies: settings 1 + jobs 1 + history 4 +
@@ -73,9 +77,11 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             """, owner);
         // 58 + R2 assignment history + R2 Payments three tables +
         // identity revoked tokens = 63, + Phase 2 Lane B activation
-        // tokens = 64 (all nine schemas; 76 tables, 12 unpolicied by
-        // design — see StartupComposition probe inventory).
-        Assert.Equal(64L, (long)(await forced.ExecuteScalarAsync())!);
+        // tokens = 64, + Deals CAT_DealComponents and
+        // ORD_OrderItemDealComponents = 66 (all nine schemas; 78 tables,
+        // 12 unpolicied by design — see StartupComposition probe
+        // inventory).
+        Assert.Equal(66L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

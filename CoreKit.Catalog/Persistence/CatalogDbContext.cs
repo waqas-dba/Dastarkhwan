@@ -36,6 +36,7 @@ public sealed class CatalogDbContext : DbContext
     public DbSet<CatalogMenuSection> MenuSections => Set<CatalogMenuSection>();
     public DbSet<CatalogMenuItem> MenuItems => Set<CatalogMenuItem>();
     public DbSet<CatalogProductVariant> ProductVariants => Set<CatalogProductVariant>();
+    public DbSet<CatalogDealComponent> DealComponents => Set<CatalogDealComponent>();
     public DbSet<CatalogModifierGroup> ModifierGroups => Set<CatalogModifierGroup>();
     public DbSet<CatalogModifier> Modifiers => Set<CatalogModifier>();
     public DbSet<CatalogBranchItemOverride> BranchItemOverrides => Set<CatalogBranchItemOverride>();
@@ -57,10 +58,10 @@ public sealed class CatalogDbContext : DbContext
             e.HasKey(x => x.Id);
             e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
-            // Owner ruling 2026-12-15: descriptions are short — max 50
-            // characters (was 2000), aligned across product, menu,
-            // placement override and the import staging row.
-            e.Property(x => x.Description).HasMaxLength(50);
+            // Owner ruling 2026-12-15 (corrected same day: 100, not 50):
+            // descriptions are short — max 100 characters, aligned across
+            // product, menu, placement override and the import staging row.
+            e.Property(x => x.Description).HasMaxLength(100);
             e.Property(x => x.ImageUrl).HasMaxLength(500);
             e.Property(x => x.PrepNotes).HasMaxLength(1000);
             // Money (D-076): decimal(18,2). NO range check constraint on a decimal
@@ -75,6 +76,9 @@ public sealed class CatalogDbContext : DbContext
             // a percentage and a fixed amount are both 2 dp quantities.
             e.Property(x => x.DiscountEnabled).HasDefaultValue(false);
             e.Property(x => x.DiscountValue).HasPrecision(18, 2);
+            // Deal/bundle product (2026-12-15): existing rows are standard
+            // products; the composition lives in CAT_DealComponents.
+            e.Property(x => x.IsDeal).HasDefaultValue(false);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.StoreId });
             e.HasIndex(x => new { x.StoreId, x.IsActive });
@@ -88,7 +92,7 @@ public sealed class CatalogDbContext : DbContext
             e.HasKey(x => x.Id);
             e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
-            e.Property(x => x.Description).HasMaxLength(50);
+            e.Property(x => x.Description).HasMaxLength(100);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.StoreId });
@@ -123,7 +127,7 @@ public sealed class CatalogDbContext : DbContext
                     "\"Price\" IS NULL OR CAST(\"Price\" AS NUMERIC) >= 0"));
             e.HasKey(x => x.Id);
             e.Property(x => x.Price).HasPrecision(18, 2);
-            e.Property(x => x.Description).HasMaxLength(50);
+            e.Property(x => x.Description).HasMaxLength(100);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.MenuId, x.SectionId, x.DisplayOrder });
             // The duplicate-placement rule's database backstop (the service's
@@ -165,6 +169,30 @@ public sealed class CatalogDbContext : DbContext
             e.HasIndex(x => new { x.ProductId, x.Name }).IsUnique();
             e.HasIndex(x => new { x.ProductId, x.DisplayOrder });
             e.HasOne(x => x.Product).WithMany(x => x.Variants).HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogDealComponent>(e =>
+        {
+            // No tenant filter — grandchild discipline: components are
+            // reached through the tenant-filtered deal product. The RLS
+            // policy chains the same way (DealProductId -> CAT_Products).
+            e.ToTable("CAT_DealComponents", t =>
+                t.HasCheckConstraint("CK_CAT_DealComponents_Quantity",
+                    "\"Quantity\" >= 1 AND \"Quantity\" <= 20"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // One row per (deal, component): components are distinct, the
+            // quantity carries the count. The component index serves the
+            // delete guard and the menus-affected-by-component bump.
+            e.HasIndex(x => new { x.DealProductId, x.ComponentProductId }).IsUnique();
+            e.HasIndex(x => new { x.DealProductId, x.DisplayOrder });
+            e.HasIndex(x => x.ComponentProductId);
+            // Deleting the deal deletes its composition (cascade);
+            // deleting a component product under a live deal is refused
+            // (restrict backstop behind catalog.product_in_deal).
+            e.HasOne(x => x.DealProduct).WithMany(x => x.DealComponents)
+                .HasForeignKey(x => x.DealProductId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.ComponentProduct).WithMany()
+                .HasForeignKey(x => x.ComponentProductId).OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<CatalogModifierGroup>(e =>
         {
@@ -249,7 +277,7 @@ public sealed class CatalogDbContext : DbContext
             e.Property(x => x.SheetName).HasMaxLength(120).IsRequired();
             e.Property(x => x.SectionName).HasMaxLength(120);
             e.Property(x => x.ProductName).HasMaxLength(160).IsRequired();
-            e.Property(x => x.Description).HasMaxLength(50);
+            e.Property(x => x.Description).HasMaxLength(100);
             e.Property(x => x.Price).HasPrecision(18, 2);
             e.Property(x => x.ImageUrl).HasMaxLength(500);
             e.Property(x => x.PrepNotes).HasMaxLength(1000);

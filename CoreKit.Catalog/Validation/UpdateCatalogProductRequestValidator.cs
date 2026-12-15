@@ -18,9 +18,11 @@ public sealed class UpdateCatalogProductRequestValidator : AbstractValidator<Upd
         RuleFor(request => request)
             .Must(request => CatalogService.ValidateProduct(request.Name, request.Description, request.ImageUrl,
                 request.BasePrice, request.Currency, request.PrepNotes,
-                request.DiscountEnabled, request.DiscountType, request.DiscountValue) is null)
+                request.DiscountEnabled, request.DiscountType, request.DiscountValue,
+                request.IsDeal, request.DealComponents) is null)
             .WithMessage((request, _) => CatalogService.ValidateProduct(request.Name, request.Description, request.ImageUrl,
                 request.BasePrice, request.Currency, request.PrepNotes,
-                request.DiscountEnabled, request.DiscountType, request.DiscountValue) ?? string.Empty);
+                request.DiscountEnabled, request.DiscountType, request.DiscountValue,
+                request.IsDeal, request.DealComponents) ?? string.Empty);
     }
 }

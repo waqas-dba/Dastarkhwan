@@ -186,7 +186,10 @@ public static class StartupComposition
                         "subscription.SUB_PlanEntitlements",
                         "subscription.SUB_PaymentInstructions",
                     };
-                    const int expectedPolicedTables = 64;
+                    // 64 + Deals (2026-12-15): CAT_DealComponents +
+                    // ORD_OrderItemDealComponents, both policied in their
+                    // creating migrations.
+                    const int expectedPolicedTables = 66;
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches

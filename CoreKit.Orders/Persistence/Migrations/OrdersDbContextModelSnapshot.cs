@@ -450,6 +450,36 @@ namespace CoreKit.Orders.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Orders.Domain.OrderItemDealComponent", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ComponentName")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<int>("DisplayOrder")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("OrderItemId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Quantity")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OrderItemId");
+
+                    b.ToTable("ORD_OrderItemDealComponents", "orders", t =>
+                        {
+                            t.HasCheckConstraint("CK_ORD_OrderItemDealComponents_Quantity", "\"Quantity\" >= 1 AND \"Quantity\" <= 20");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderItemModifier", b =>
                 {
                     b.Property<Guid>("Id")
@@ -767,6 +797,17 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.Navigation("Order");
                 });
 
+            modelBuilder.Entity("CoreKit.Orders.Domain.OrderItemDealComponent", b =>
+                {
+                    b.HasOne("CoreKit.Orders.Domain.OrderItem", "OrderItem")
+                        .WithMany("DealComponents")
+                        .HasForeignKey("OrderItemId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("OrderItem");
+                });
+
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderItemModifier", b =>
                 {
                     b.HasOne("CoreKit.Orders.Domain.OrderItem", "OrderItem")
@@ -827,6 +868,8 @@ namespace CoreKit.Orders.Persistence.Migrations
 
             modelBuilder.Entity("CoreKit.Orders.Domain.OrderItem", b =>
                 {
+                    b.Navigation("DealComponents");
+
                     b.Navigation("Modifiers");
                 });
 #pragma warning restore 612, 618

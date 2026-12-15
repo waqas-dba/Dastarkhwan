@@ -325,7 +325,7 @@ public sealed partial class CatalogService
     internal static string? ValidateItem(decimal? price, string? description)
     {
         if (ValidateMoney(price, "price") is { } moneyError) return moneyError;
-        if (CleanText(description) is { Length: > 50 }) return "The description must be at most 50 characters.";
+        if (CleanText(description) is { Length: > 100 }) return "The description must be at most 100 characters.";
         return null;
     }
 

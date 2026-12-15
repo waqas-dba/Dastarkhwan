@@ -33,7 +33,9 @@ public sealed class OrdersMigrationSnapshotTests
         // D-128 (B-21(a)): the data-erasure audit log.
         "ORD_DataErasureLogs",
         // D-131 (A-01): the customer record and its address book.
-        "ORD_Customers", "ORD_CustomerAddresses"
+        "ORD_Customers", "ORD_CustomerAddresses",
+        // Deals (2026-12-15): the deal composition snapshot on order lines.
+        "ORD_OrderItemDealComponents"
     };
 
     [Fact]
@@ -56,7 +58,7 @@ public sealed class OrdersMigrationSnapshotTests
     }
 
     [Fact]
-    public void TheOrdersSchemaCarriesExactlyTheTwelveOrdTables()
+    public void TheOrdersSchemaCarriesExactlyTheThirteenOrdTables()
     {
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {

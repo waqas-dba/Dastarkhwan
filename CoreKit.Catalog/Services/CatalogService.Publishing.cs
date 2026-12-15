@@ -408,6 +408,32 @@ public sealed partial class CatalogService
                 .Where(b => b.Status == CoreKit.Store.Contracts.StoreBranchStatus.Active)
                 .Select(b => b.BranchId).ToArray();
 
+        // Deal (2026-12-15): compositions of the menu's deal products,
+        // the component products themselves (they need not be placed on
+        // this menu), and their active variants for the publish-frozen
+        // from-price. Three batched queries, only when a deal is placed.
+        var dealProductIds = products.Values.Where(x => x.IsDeal).Select(x => x.Id).ToArray();
+        var dealComponentRows = dealProductIds.Length == 0
+            ? new List<CatalogDealComponent>()
+            : await _db.DealComponents.AsNoTracking()
+                .Where(x => dealProductIds.Contains(x.DealProductId))
+                .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id).ToListAsync(ct);
+        var componentIds = dealComponentRows.Select(x => x.ComponentProductId).Distinct().ToArray();
+        var componentProducts = componentIds.Length == 0
+            ? new Dictionary<Guid, CatalogProduct>()
+            : await _db.Products.AsNoTracking()
+                .Where(x => componentIds.Contains(x.Id) && x.StoreId == scope.Store.StoreId)
+                .ToDictionaryAsync(x => x.Id, ct);
+        var componentVariantPrices = componentIds.Length == 0
+            ? new Dictionary<Guid, decimal>()
+            : (await _db.ProductVariants.AsNoTracking()
+                .Where(x => componentIds.Contains(x.ProductId) && x.IsActive)
+                .Select(x => new { x.ProductId, x.Price }).ToListAsync(ct))
+                .GroupBy(x => x.ProductId)
+                .ToDictionary(g => g.Key, g => g.Min(x => x.Price));
+        var componentsByDeal = dealComponentRows.GroupBy(x => x.DealProductId)
+            .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogDealComponent>)g.ToArray());
+
         var variantsByProduct = variants.GroupBy(v => v.ProductId)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogProductVariant>)g.ToArray());
         var groupsByProduct = groups.GroupBy(g => g.ProductId)
@@ -442,6 +468,64 @@ public sealed partial class CatalogService
                 && (item.DineIn || item.Takeaway || item.WhatsAppOrdering || item.Delivery)
                 && !branchUnavailableEverywhere;
             if (sellable) sellableCount++;
+
+            // Deal (2026-12-15): freeze the composition with each
+            // component's from-price (lowest active variant, else base
+            // price; null = unknown, savings then read unknown). A deal
+            // never freezes sizes/add-on groups. Structural problems
+            // (composition missing/short, a component gone or itself a
+            // deal) block publish outright — the snapshot must never
+            // carry a bundle that does not add up. An INACTIVE component
+            // blocks only a sellable deal (the BE-05 definition above: a
+            // sold-out deal must not block every republish; it freezes
+            // flagged unavailable and the live check keeps it Finished).
+            IReadOnlyList<CatalogPublishedDealComponent>? frozenComponents = null;
+            if (product.IsDeal)
+            {
+                var rows = componentsByDeal.GetValueOrDefault(item.ProductId)
+                    ?? Array.Empty<CatalogDealComponent>();
+                var frozen = new List<CatalogPublishedDealComponent>();
+                foreach (var row in rows)
+                {
+                    if (!componentProducts.TryGetValue(row.ComponentProductId, out var component))
+                    {
+                        problems.Add(new CatalogPublishProblemDto(
+                            "catalog.publish_deal_component_missing",
+                            $"'{product.Name}' is a deal containing a food that no longer exists in this store — fix the deal before publishing.",
+                            product.Name));
+                        continue;
+                    }
+                    if (component.IsDeal)
+                    {
+                        problems.Add(new CatalogPublishProblemDto(
+                            "catalog.publish_deal_component_is_deal",
+                            $"'{product.Name}' contains '{component.Name}', which is itself a deal — a deal can only contain regular foods.",
+                            product.Name));
+                        continue;
+                    }
+                    if (sellable && !component.IsActive)
+                        problems.Add(new CatalogPublishProblemDto(
+                            "catalog.publish_deal_component_unavailable",
+                            $"'{product.Name}' contains '{component.Name}', which is turned off — turn it back on, take it out of the deal, or mark the deal sold out before publishing.",
+                            product.Name));
+                    frozen.Add(new CatalogPublishedDealComponent(
+                        component.Id, component.Name, row.Quantity,
+                        componentVariantPrices.TryGetValue(component.Id, out var fromPrice)
+                            ? fromPrice
+                            : component.BasePrice));
+                }
+                if (frozen.Sum(c => c.Quantity) < MinDealTotalQuantity)
+                    problems.Add(new CatalogPublishProblemDto(
+                        "catalog.publish_deal_too_small",
+                        $"'{product.Name}' is a deal with fewer than 2 items inside — add foods to the deal before publishing.",
+                        product.Name));
+                if (sellable && (productVariants.Count > 0 || productGroups.Count > 0))
+                    problems.Add(new CatalogPublishProblemDto(
+                        "catalog.publish_deal_has_sizes_or_extras",
+                        $"'{product.Name}' is a deal but has sizes or add-on groups — deals have none. Remove them before publishing.",
+                        product.Name));
+                frozenComponents = frozen;
+            }
 
             // Priceability: some leg prices the item — a branch override counts
             // only for its branch, so the store-level legs or a variant must
@@ -519,9 +603,15 @@ public sealed partial class CatalogService
                 item.Id, product.Id, product.Name, item.Description ?? product.Description, product.ImageUrl,
                 item.Price, product.BasePrice, product.Currency,
                 item.IsAvailable, item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
-                productVariants.Select(v => new CatalogPublishedVariant(
-                    v.Id, v.Name, v.Price)).ToArray(),
-                frozenGroups,
+                // A deal freezes no sizes/add-on groups, whatever draft
+                // rows exist (publish refuses a sellable one above).
+                product.IsDeal
+                    ? Array.Empty<CatalogPublishedVariant>()
+                    : productVariants.Select(v => new CatalogPublishedVariant(
+                        v.Id, v.Name, v.Price)).ToArray(),
+                product.IsDeal
+                    ? Array.Empty<CatalogPublishedModifierGroup>()
+                    : frozenGroups,
                 (overridesByItem.GetValueOrDefault(item.Id) ?? Array.Empty<CatalogBranchItemOverride>())
                     .Select(o => new CatalogPublishedBranchOverride(o.BranchId, o.Price, o.IsAvailable)).ToArray(),
                 // B-24: the product's prep notes freeze with the snapshot so
@@ -531,7 +621,9 @@ public sealed partial class CatalogService
                 // Product-wise discount (2026-12-15): frozen from the
                 // product — public/staff projections and order validation
                 // price from this triple, never the draft row.
-                product.DiscountEnabled, product.DiscountType, product.DiscountValue);
+                product.DiscountEnabled, product.DiscountType, product.DiscountValue,
+                // Deal (2026-12-15): composition frozen as composed above.
+                product.IsDeal, frozenComponents);
         }
 
         var frozenSections = new List<CatalogPublishedSection>();

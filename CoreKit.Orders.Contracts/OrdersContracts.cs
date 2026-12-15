@@ -196,6 +196,11 @@ public sealed record PublicOrderStatusDto(string OrderNumber, OrderStatus Status
 /// SOLD (design §9 snapshot rule) — later catalog renames/reprices never rewrite it.</summary>
 public sealed record OrderItemModifierDto(Guid ModifierId, string ModifierName, decimal PriceDelta);
 
+/// <summary>One deal component snapshot on an order line (2026-12-15):
+/// the component name and quantity per deal AS SOLD — the kitchen makes
+/// Quantity x the line quantity of it.</summary>
+public sealed record OrderItemDealComponentDto(string ComponentName, int Quantity);
+
 /// <summary>One order line with its full snapshot: product/variant/modifier names
 /// and prices as returned by the Catalog validator at placement time.</summary>
 public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
@@ -206,7 +211,12 @@ public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
     // staff/kitchen surfaces only (this DTO backs the staff detail, staff
     // receipt and kitchen queue; the PUBLIC receipt uses the separate
     // id-free PublicOrderReceiptItemDto, which deliberately omits it).
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // Deal (2026-12-15), appended optional: IsDeal + the frozen
+    // composition, so the kitchen queue and staff detail show what is
+    // inside the bundle. Null/empty on a standard line.
+    bool IsDeal = false,
+    IReadOnlyList<OrderItemDealComponentDto>? DealComponents = null);
 
 /// <summary>Which stream an <see cref="OrderStatusHistoryDto"/> entry belongs
 /// to (D-124, B-05): Status entries record lifecycle transitions (the

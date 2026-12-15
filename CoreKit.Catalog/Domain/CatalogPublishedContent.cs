@@ -48,7 +48,21 @@ public sealed record CatalogPublishedItem(
     // customers only at the next publish. Appended optional so snapshots
     // written before the fields existed deserialize as no discount.
     bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
-    decimal? DiscountValue = null);
+    decimal? DiscountValue = null,
+    // Deal (2026-12-15), frozen at publish like every other product fact:
+    // the bundle composition with each component's from-price at publish
+    // (lowest active variant, else base price; null when the component
+    // has no price leg — savings then read unknown, never invented).
+    // Appended optional so older snapshots deserialize as standard items.
+    bool IsDeal = false,
+    IReadOnlyList<CatalogPublishedDealComponent>? Components = null);
+
+/// <summary>One frozen deal component: the component product's id (the
+/// live availability check names it — a component deactivated after
+/// publish makes the deal Finished), its name and quantity as published,
+/// and its publish-time from-price for the savings figure.</summary>
+public sealed record CatalogPublishedDealComponent(
+    Guid ProductId, string Name, int Quantity, decimal? UnitPrice);
 
 /// <summary>One frozen variant: id (order lines reference it), display identity, absolute price.</summary>
 public sealed record CatalogPublishedVariant(Guid VariantId, string Name, decimal Price);
@@ -118,6 +132,17 @@ public static class CatalogPublishedContentSerializer
                 && item.BranchOverrides.All(o => o is not null)
                 && item.ModifierGroups.All(g => g is not null && g.Name is not null
                     && g.Modifiers is not null
-                    && g.Modifiers.All(m => m is not null && m.Name is not null));
+                    && g.Modifiers.All(m => m is not null && m.Name is not null))
+                // Deal (2026-12-15): a deal item must carry a structurally
+                // sound composition (present, named, quantities in the
+                // write bounds, at least 2 items total) — anything else
+                // is a corrupt snapshot, not a sellable bundle. A
+                // standard item carries no components.
+                && (item.IsDeal
+                    ? item.Components is not null
+                        && item.Components.All(c => c is not null && c.Name is not null
+                            && c.Quantity is >= 1 and <= 20)
+                        && item.Components.Sum(c => c.Quantity) >= 2
+                    : item.Components is null || item.Components.Count == 0);
     }
 }

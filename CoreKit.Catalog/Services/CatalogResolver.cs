@@ -84,7 +84,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var published = await LoadPublishedAsync(store, branch: null, ct);
         if (published is null) return null;
         var (menu, content) = published.Value;
-        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel);
+        var finishedDeals = await FinishedDealMenuItemIdsAsync(store.TenantId, store.StoreId, content, ct);
+        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel, finishedDeals);
     }
 
     public async Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(
@@ -99,7 +100,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var published = await LoadPublishedAsync(store, branch, ct);
         if (published is null) return null;
         var (menu, content) = published.Value;
-        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel);
+        var finishedDeals = await FinishedDealMenuItemIdsAsync(store.TenantId, store.StoreId, content, ct);
+        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, finishedDeals);
     }
 
     /// <summary>Store visibility + the digital-menu entitlement: both legs must
@@ -228,10 +230,44 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         return menu is null || content is null ? null : (menu, content);
     }
 
+    /// <summary>
+    /// Deal availability is LIVE, not frozen (2026-12-15): the composition
+    /// is frozen in the snapshot, but a component product deactivated
+    /// after publish makes the deal Finished — shown greyed, never
+    /// orderable — until the component is reactivated or the menu is
+    /// republished. ONE query for every component id in the snapshot
+    /// (empty when the menu has no deals: the common read pays nothing).
+    /// Answers the MenuItemIds of finished deals. Fail-closed: a
+    /// component that no longer resolves as an active product of this
+    /// store counts as inactive.
+    /// </summary>
+    private async Task<HashSet<Guid>> FinishedDealMenuItemIdsAsync(
+        Guid tenantId, Guid storeId, CatalogPublishedContent content, CancellationToken ct)
+    {
+        var dealItems = content.Sections.SelectMany(x => x.Items)
+            .Concat(content.UnsectionedItems)
+            .Where(x => x.IsDeal)
+            .ToArray();
+        if (dealItems.Length == 0) return new HashSet<Guid>();
+        var componentIds = dealItems
+            .SelectMany(x => x.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+            .Select(c => c.ProductId).Distinct().ToArray();
+        var activeIds = componentIds.Length == 0
+            ? new HashSet<Guid>()
+            : (await _db.Products.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.TenantId == tenantId && x.StoreId == storeId
+                    && componentIds.Contains(x.Id) && x.IsActive)
+                .Select(x => x.Id).ToListAsync(ct)).ToHashSet();
+        return dealItems
+            .Where(x => x.Components is null
+                || x.Components.Any(c => !activeIds.Contains(c.ProductId)))
+            .Select(x => x.MenuItemId).ToHashSet();
+    }
+
     private static CatalogPublicMenuDto ProjectPublicMenu(
         string storeName, string? branchCode, string? branchName,
         PublishedMenuMeta menu, CatalogPublishedContent content, Guid? branchId,
-        CatalogChannel? channel)
+        CatalogChannel? channel, IReadOnlySet<Guid> finishedDealMenuItemIds)
     {
         // The projected sections (D-123): the unsectioned items lead (when any
         // are displayable), then the named sections in display order — sections
@@ -270,7 +306,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             content, branchId, channel: null, includeSoldOut: true);
         for (var s = 0; s < agnosticDisplay.Count; s++)
             for (var i = 0; i < agnosticDisplay[s].Items.Count; i++)
-                if (!agnosticDisplay[s].Items[i].IsAvailable)
+                if (!agnosticDisplay[s].Items[i].IsAvailable
+                    || finishedDealMenuItemIds.Contains(agnosticDisplay[s].Items[i].MenuItemId))
                     codeByItem[agnosticDisplay[s].Items[i]] =
                         SoldOutDisplayCode(menu.PublishedVersion, s, i);
         var projected = channel is null
@@ -335,13 +372,29 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     itemCode,
                     // The branch leg already filtered (branch-off items are
                     // absent), so the effective availability in this context
-                    // IS the published item leg.
-                    IsAvailable: item.IsAvailable,
+                    // IS the published item leg — plus the live deal leg: a
+                    // deal with a deactivated component is Finished.
+                    IsAvailable: item.IsAvailable
+                        && !finishedDealMenuItemIds.Contains(item.MenuItemId),
                     OriginalPrice: originalPrice,
                     OriginalDisplayPrice: originalDisplayPrice,
                     DiscountEnabled: item.DiscountEnabled,
                     DiscountType: item.DiscountType,
-                    DiscountValue: item.DiscountValue));
+                    DiscountValue: item.DiscountValue,
+                    IsDeal: item.IsDeal,
+                    Components: item.IsDeal
+                        ? (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                            .Select(c => new CatalogDealComponentSnapshotDto(c.Name, c.Quantity))
+                            .ToArray()
+                        : null,
+                    // Savings vs the final discounted deal leg (deals have
+                    // no add-ons, so the leg IS the display price); null
+                    // when any component price is unknown or not positive.
+                    SavingsAmount: item.IsDeal
+                        ? CatalogPricing.DealSavings(
+                            (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                                .Select(c => (c.Quantity, c.UnitPrice)), price)
+                        : null));
             }
             sections.Add(new CatalogPublicMenuSectionDto(name, dtos));
         }
@@ -396,6 +449,15 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // The item-level (sold-out) leg: the ONE leg the display
             // projection relaxes. The orderable projection keeps it, so a
             // sold-out item has no orderable address (see ProjectPublicMenu).
+            // A Finished deal (component deactivated after publish) is
+            // greyed in display with an x-marked code, but KEEPS its
+            // position in the orderable projection: its availability is
+            // a LIVE leg that can flip inside one published version, and
+            // removing it would shift every later item's order code —
+            // a cart minted before the deactivation would silently name
+            // a different dish. With the position reserved, that cart's
+            // deal code still resolves to the deal and validation
+            // refuses it item_unavailable; no code ever re-points.
             if (!item.IsAvailable && !includeSoldOut) continue;
             // Channel leg (D-125, B-09): only when the caller supplied a
             // channel — the same per-channel applicability the order
@@ -511,6 +573,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         if (menu is null || content is null)
             return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
 
+        // The SAME orderable projection the public menu minted codes
+        // from. A Finished deal keeps its position there (see
+        // ProjectItems), so a code minted before its component was
+        // deactivated still resolves to the deal — and validation then
+        // refuses it item_unavailable — never to a different dish.
         var sections = ProjectSections(content, request.BranchId);
         var resolved = new List<CatalogOrderLineRequest>(request.Lines.Count);
         foreach (var line in request.Lines)
@@ -595,7 +662,13 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.PriceDelta)).ToArray(),
                 // B-24: the frozen prep notes ride the trusted read so
                 // Orders snapshots them onto the line at placement.
-                item.PrepNotes))
+                item.PrepNotes,
+                item.IsDeal,
+                item.IsDeal
+                    ? (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                        .Select(c => new CatalogDealComponentSnapshotDto(c.Name, c.Quantity))
+                        .ToArray()
+                    : null))
             .ToArray();
         return new CatalogPublishedMenuReadDto(items, rawItems.FirstOrDefault()?.Currency);
     }
@@ -653,6 +726,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             .Concat(content.UnsectionedItems)
             .GroupBy(i => i.MenuItemId)
             .ToDictionary(g => g.Key, g => g.First());
+        // Deal (2026-12-15): live component availability, one query —
+        // a deal whose component was deactivated after publish refuses
+        // as item_unavailable, exactly as the public menu greys it.
+        var finishedDeals = await FinishedDealMenuItemIdsAsync(
+            request.TenantId, request.StoreId, content, ct);
 
         var lines = new List<CatalogValidatedLine>();
         string? currency = null;
@@ -669,7 +747,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // Availability composition (decision 4): item leg, branch leg,
             // channel leg — each is a distinct failure so the Order module can
             // tell the customer precisely what cannot be sold and why.
-            if (!item.IsAvailable)
+            if (!item.IsAvailable || finishedDeals.Contains(item.MenuItemId))
                 return CatalogOrderValidationResult.Invalid("catalog.item_unavailable");
             CatalogPublishedBranchOverride? branchOverride = request.BranchId is { } bid
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == bid)
@@ -741,7 +819,15 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 ProductName: item.Name, VariantName: variant?.Name, PrepNotes: item.PrepNotes,
                 Modifiers: chosenIds.Select(id => modifierById[id])
                     .Select(m => new CatalogValidatedModifier(m.ModifierId, m.Name, m.PriceDelta))
-                    .ToArray()));
+                    .ToArray(),
+                // Deal: the frozen composition rides the validated line
+                // so Orders snapshots it for the kitchen (single-read).
+                IsDeal: item.IsDeal,
+                DealComponents: item.IsDeal
+                    ? (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                        .Select(c => new CatalogDealComponentSnapshotDto(c.Name, c.Quantity))
+                        .ToArray()
+                    : null));
         }
         return CatalogOrderValidationResult.Valid(lines, currency, menu.PublishedVersion);
     }

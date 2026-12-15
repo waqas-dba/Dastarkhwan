@@ -525,6 +525,11 @@ public sealed class FakeCatalogOrderValidator : ICatalogOrderValidator
     /// Catalog validator composes from the published snapshot.</summary>
     public HashSet<CatalogChannel> FailChannels { get; } = new();
     public Dictionary<Guid, decimal> UnitPrices { get; } = new();
+
+    /// <summary>Deal compositions by menu item id (2026-12-15): a line
+    /// naming one validates as a deal line carrying these frozen
+    /// components, exactly the real validator's payload.</summary>
+    public Dictionary<Guid, IReadOnlyList<CatalogDealComponentSnapshotDto>> DealComponents { get; } = new();
     public decimal DefaultUnitPrice { get; set; } = 500m;
     public string Currency { get; set; } = "PKR";
 
@@ -550,7 +555,9 @@ public sealed class FakeCatalogOrderValidator : ICatalogOrderValidator
         var lines = request.Lines.Select(line =>
         {
             var unit = UnitPrices.TryGetValue(line.MenuItemId, out var price) ? price : DefaultUnitPrice;
-            return new CatalogValidatedLine(line.MenuItemId, line.VariantId, unit, line.Quantity, unit * line.Quantity, Currency);
+            var dealComponents = DealComponents.GetValueOrDefault(line.MenuItemId);
+            return new CatalogValidatedLine(line.MenuItemId, line.VariantId, unit, line.Quantity, unit * line.Quantity, Currency,
+                IsDeal: dealComponents is not null, DealComponents: dealComponents);
         }).ToArray();
         return Task.FromResult(CatalogOrderValidationResult.Valid(lines, Currency));
     }

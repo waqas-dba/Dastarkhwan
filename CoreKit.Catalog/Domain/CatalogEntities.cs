@@ -43,6 +43,15 @@ public sealed class CatalogProduct
     public bool DiscountEnabled { get; set; }
     public CatalogDiscountType? DiscountType { get; set; }
     public decimal? DiscountValue { get; set; }
+    /// <summary>Deal/bundle product (owner directive 2026-12-15,
+    /// superseding the no-deals ruling): the deal IS a product — its price
+    /// is this row's BasePrice / placement / branch-override legs as usual
+    /// (the product discount may apply to it), and name/description/image/
+    /// active reuse the product fields. What is inside lives in
+    /// <see cref="CatalogDealComponent"/> rows. A deal has NO variants and
+    /// NO modifier groups (refused at write); its components are distinct
+    /// standard products of the same store (no nesting).</summary>
+    public bool IsDeal { get; set; }
     public bool IsActive { get; set; } = true;
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
@@ -51,6 +60,39 @@ public sealed class CatalogProduct
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<CatalogProductVariant> Variants { get; set; } = new List<CatalogProductVariant>();
     public ICollection<CatalogModifierGroup> ModifierGroups { get; set; } = new List<CatalogModifierGroup>();
+    /// <summary>The bundle composition when <see cref="IsDeal"/>; empty for
+    /// a standard product.</summary>
+    public ICollection<CatalogDealComponent> DealComponents { get; set; } = new List<CatalogDealComponent>();
+}
+
+/// <summary>
+/// One component of a deal product (2026-12-15): Quantity copies of a
+/// standard product of the same store. Grandchild row, reached through the
+/// tenant-filtered deal product (the variant discipline) — no TenantId of
+/// its own; the RLS policy chains through DealProductId to CAT_Products.
+/// The deal leg cascades (deleting the deal deletes its composition); the
+/// component leg RESTRICTS (a product inside a deal cannot be hard-deleted
+/// under it — the service answers catalog.product_in_deal first, this FK
+/// is the backstop). Deactivating a component is allowed and makes the
+/// published deal Finished until it is reactivated or the menu is
+/// republished without it.
+/// </summary>
+public sealed class CatalogDealComponent
+{
+    public Guid Id { get; set; }
+    public Guid DealProductId { get; set; }
+    public CatalogProduct DealProduct { get; set; } = null!;
+    public Guid ComponentProductId { get; set; }
+    public CatalogProduct ComponentProduct { get; set; } = null!;
+    /// <summary>How many of the component the deal contains (1..20,
+    /// validated at write and check-constrained).</summary>
+    public int Quantity { get; set; }
+    public int DisplayOrder { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
 }
 
 /// <summary>

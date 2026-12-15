@@ -115,6 +115,55 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogDealComponent", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ComponentProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("DealProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("DisplayOrder")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Quantity")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ComponentProductId");
+
+                    b.HasIndex("DealProductId", "ComponentProductId")
+                        .IsUnique();
+
+                    b.HasIndex("DealProductId", "DisplayOrder");
+
+                    b.ToTable("CAT_DealComponents", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_DealComponents_Quantity", "\"Quantity\" >= 1 AND \"Quantity\" <= 20");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogImportRow", b =>
                 {
                     b.Property<Guid>("Id")
@@ -125,7 +174,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("boolean");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(50)
+                        .HasMaxLength(100)
                         .HasColumnType("character varying(50)");
 
                     b.Property<string>("Error")
@@ -255,7 +304,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("uuid");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(50)
+                        .HasMaxLength(100)
                         .HasColumnType("character varying(50)");
 
                     b.Property<int>("DisplayOrder")
@@ -364,7 +413,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("boolean");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(50)
+                        .HasMaxLength(100)
                         .HasColumnType("character varying(50)");
 
                     b.Property<bool>("DineIn")
@@ -603,7 +652,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("character varying(3)");
 
                     b.Property<string>("Description")
-                        .HasMaxLength(50)
+                        .HasMaxLength(100)
                         .HasColumnType("character varying(50)");
 
                     b.Property<bool>("DiscountEnabled")
@@ -624,6 +673,11 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<bool>("IsActive")
                         .HasColumnType("boolean");
+
+                    b.Property<bool>("IsDeal")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
 
                     b.Property<string>("Name")
                         .IsRequired()
@@ -765,6 +819,25 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.Navigation("MenuItem");
                 });
 
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogDealComponent", b =>
+                {
+                    b.HasOne("CoreKit.Catalog.Domain.CatalogProduct", "ComponentProduct")
+                        .WithMany()
+                        .HasForeignKey("ComponentProductId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("CoreKit.Catalog.Domain.CatalogProduct", "DealProduct")
+                        .WithMany("DealComponents")
+                        .HasForeignKey("DealProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("ComponentProduct");
+
+                    b.Navigation("DealProduct");
+                });
+
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogImportRow", b =>
                 {
                     b.HasOne("CoreKit.Catalog.Domain.CatalogImportSession", "Session")
@@ -887,6 +960,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogProduct", b =>
                 {
+                    b.Navigation("DealComponents");
+
                     b.Navigation("ModifierGroups");
 
                     b.Navigation("Variants");

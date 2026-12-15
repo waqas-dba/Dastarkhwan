@@ -1010,17 +1010,17 @@ public sealed class CatalogImportExportTests : IDisposable
     }
 
     [Fact]
-    public async Task Stage_flags_a_description_over_50_characters_and_clamps_it_for_storage()
+    public async Task Stage_flags_a_description_over_100_characters_and_clamps_it_for_storage()
     {
-        // Description bound is 50 (owner ruling 2026-12-15), product and
-        // staging row alike: exactly 50 stages clean; 51 stages with the
-        // plain row error and is clamped to the 50-character column cap
+        // Description bound is 100 (owner ruling 2026-12-15), product and
+        // staging row alike: exactly 100 stages clean; 101 stages with the
+        // plain row error and is clamped to the 100-character column cap
         // for storage, so the session save itself never fails.
         var tenantId = Guid.NewGuid();
         SetupTenant(tenantId);
         var service = Service(AllowAll);
-        var atBound = new string('D', 50);
-        var overBound = new string('E', 51);
+        var atBound = new string('D', 100);
+        var overBound = new string('E', 101);
 
         var staged = await StageAsync(service,
             $"name,price,description\nFries,100,{atBound}\nBurger,200,{overBound}\n");
@@ -1031,14 +1031,14 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.Null(clean.Error);
         Assert.Equal(atBound, clean.Description);
         var flagged = staged.Value.Rows[1];
-        Assert.Equal("The description is longer than 50 characters.", flagged.Error);
-        Assert.Equal(overBound[..50], flagged.Description);
+        Assert.Equal("The description is longer than 100 characters.", flagged.Error);
+        Assert.Equal(overBound[..100], flagged.Description);
 
         var reread = await service.GetImportSessionAsync(staged.Value.Session.Id);
         Assert.True(reread.IsSuccess);
         var persisted = reread.Value!.Rows[1];
-        Assert.Equal("The description is longer than 50 characters.", persisted.Error);
-        Assert.Equal(50, persisted.Description!.Length);
+        Assert.Equal("The description is longer than 100 characters.", persisted.Error);
+        Assert.Equal(100, persisted.Description!.Length);
     }
 
     [Fact]

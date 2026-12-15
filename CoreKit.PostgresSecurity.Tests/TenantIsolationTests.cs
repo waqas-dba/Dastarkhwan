@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 64 — not a curated subset.
+        // fact covers every policy the migrations created — all 66 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();

@@ -528,6 +528,11 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<CatalogProductDto>("catalog.validation", error);
         if (!IsAcceptableImageUrl(request.ImageUrl, scope.TenantId))
             return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
+        // Deal (2026-12-15): components resolve against this store before
+        // anything is written — same-store standard products only.
+        var (dealFailure, dealComponents) = await ResolveDealComponentsAsync<CatalogProductDto>(
+            scope, dealProductId: null, request.IsDeal ? request.DealComponents : null, ct);
+        if (dealFailure is not null) return dealFailure;
 
         var row = new CatalogProduct
         {
@@ -536,14 +541,22 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             BasePrice = request.BasePrice,
             DiscountEnabled = request.DiscountEnabled, DiscountType = request.DiscountType,
             DiscountValue = request.DiscountValue,
+            IsDeal = request.IsDeal,
             Currency = NormalizeCurrency(request.Currency), IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.Products.Add(row);
-        StageAudit(scope.Store.StoreId, "catalog.product_created", "product", row.Id, null);
+        StageDealComponents(row.Id, dealComponents);
+        StageAudit(scope.Store.StoreId, "catalog.product_created", "product", row.Id,
+            row.IsDeal ? $"deal with {dealComponents.Sum(c => c.Quantity)} items" : null);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Catalog product {ProductId} created in store {StoreId}.", row.Id, scope.Store.StoreId);
-        return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+        return CatalogResult<CatalogProductDto>.Success(ToDto(row) with
+        {
+            DealComponents = dealComponents
+                .Select(c => new CatalogDealComponentDto(c.Product.Id, c.Product.Name, c.Quantity))
+                .ToArray()
+        });
     }
 
     // Audit C-A04: paged lists carry a failure channel — denied/suspended/
@@ -589,11 +602,16 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             .ToListAsync(ct);
         var variantByProduct = variantSummary.ToDictionary(x => x.ProductId);
         var groupsByProduct = groupCounts.ToDictionary(x => x.ProductId, x => x.Count);
+        // Deal compositions for the page's deals, one batched query.
+        var dealComponentsByProduct = await DealComponentDtosAsync(
+            rows.Where(x => x.IsDeal).Select(x => x.Id).ToArray(), ct);
         var dtos = rows.Select(row => ToDto(row) with
         {
             VariantCount = variantByProduct.TryGetValue(row.Id, out var v) ? v.Count : 0,
             VariantFromPrice = variantByProduct.TryGetValue(row.Id, out var v2) ? v2.From : null,
             ModifierGroupCount = groupsByProduct.GetValueOrDefault(row.Id),
+            DealComponents = dealComponentsByProduct.GetValueOrDefault(row.Id)
+                ?? Array.Empty<CatalogDealComponentDto>(),
         }).ToArray();
         return CatalogResult<CatalogPage<CatalogProductDto>>.Success(
             new CatalogPage<CatalogProductDto>(dtos, normalizedPage, normalizedSize, total));
@@ -606,7 +624,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         var row = await ProductRowAsync(scope!, productId, ct);
         return row is null
             ? Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404)
-            : CatalogResult<CatalogProductDto>.Success(ToDto(row));
+            : CatalogResult<CatalogProductDto>.Success(await ToDtoWithDealAsync(row, ct));
     }
 
     public async Task<CatalogResult<CatalogProductDto>> UpdateProductAsync(Guid productId, UpdateCatalogProductRequest request, CancellationToken ct = default)
@@ -631,6 +649,23 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
         if (CheckStamp<CatalogProductDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
             return stale;
+        // Deal (2026-12-15): resolve the requested composition and the
+        // conversion guards BEFORE the identical-replace check, so a
+        // refused conversion never reads as a no-op success. Converting a
+        // sized/grouped product into a deal is refused (nothing silently
+        // destroyed); deal -> standard clears the composition below.
+        var (dealFailure, dealComponents) = await ResolveDealComponentsAsync<CatalogProductDto>(
+            scope, row.Id, request.IsDeal ? request.DealComponents : null, ct);
+        if (dealFailure is not null) return dealFailure;
+        if (request.IsDeal && !row.IsDeal && await HasVariantsOrGroupsAsync(row.Id, ct))
+            return DealHasSizesOrExtras<CatalogProductDto>();
+        var existingComponents = row.IsDeal
+            ? await _db.DealComponents.Where(x => x.DealProductId == row.Id)
+                .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id).ToListAsync(ct)
+            : new List<CatalogDealComponent>();
+        var dealUnchanged = row.IsDeal == request.IsDeal
+            && existingComponents.Select(c => (c.ComponentProductId, c.Quantity))
+                .SequenceEqual(dealComponents.Select(c => (c.Product.Id, c.Quantity)));
 
         // BE-15: an identical full replace is a no-op — no touch, no menu
         // revision bump, no audit row (a false HasUnpublishedChanges is a lie
@@ -643,8 +678,9 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             && row.Currency == NormalizeCurrency(request.Currency)
             && row.DiscountEnabled == request.DiscountEnabled
             && row.DiscountType == request.DiscountType
-            && row.DiscountValue == request.DiscountValue)
-            return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+            && row.DiscountValue == request.DiscountValue
+            && dealUnchanged)
+            return CatalogResult<CatalogProductDto>.Success(await ToDtoWithDealAsync(row, ct));
 
         // A price-bearing change is audited distinctly (spec §16): the audit trail
         // must show WHEN a product's base price moved, not merely that it was edited.
@@ -665,6 +701,15 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.DiscountEnabled = request.DiscountEnabled;
         row.DiscountType = request.DiscountType;
         row.DiscountValue = request.DiscountValue;
+        // Deal full replace: composition rows are replaced whole (removed
+        // when the product stops being a deal).
+        var dealChanged = !dealUnchanged;
+        row.IsDeal = request.IsDeal;
+        if (dealChanged)
+        {
+            _db.DealComponents.RemoveRange(existingComponents);
+            StageDealComponents(row.Id, dealComponents);
+        }
         Touch(row);
         await BumpMenusContainingProductAsync(row.Id, ct);
         StageAudit(scope.Store.StoreId, priceChanged ? "catalog.product_price_changed" : "catalog.product_updated",
@@ -674,9 +719,18 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
                     + (discountChanged
                         ? $"; discount {oldDiscount} -> {FormatDiscount(request.DiscountEnabled, request.DiscountType, request.DiscountValue)}"
                         : string.Empty)
-                : null);
+                : dealChanged
+                    ? request.IsDeal
+                        ? $"deal with {dealComponents.Sum(c => c.Quantity)} items"
+                        : "deal removed; now a regular food"
+                    : null);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
-        return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+        return CatalogResult<CatalogProductDto>.Success(ToDto(row) with
+        {
+            DealComponents = dealComponents
+                .Select(c => new CatalogDealComponentDto(c.Product.Id, c.Product.Name, c.Quantity))
+                .ToArray()
+        });
     }
 
     public Task<CatalogResult<CatalogProductDto>> DeactivateProductAsync(Guid productId, CancellationToken ct = default)
@@ -694,13 +748,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (row is null) return Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404);
         // The active flag is idempotent (a boolean, not a lifecycle): setting the
         // state the product already holds is a no-op success, not a conflict.
-        if (row.IsActive == active) return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+        if (row.IsActive == active)
+            return CatalogResult<CatalogProductDto>.Success(await ToDtoWithDealAsync(row, ct));
         row.IsActive = active;
         Touch(row);
         await BumpMenusContainingProductAsync(row.Id, ct);
         StageAudit(scope!.Store.StoreId, operation, "product", row.Id, null);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
-        return CatalogResult<CatalogProductDto>.Success(ToDto(row));
+        return CatalogResult<CatalogProductDto>.Success(await ToDtoWithDealAsync(row, ct));
     }
 
     // ---------------------------------------------------------------------------
@@ -1071,7 +1126,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         row.Name, row.Description, row.ImageUrl, row.BasePrice, row.Currency,
         row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.PrepNotes,
         DiscountEnabled: row.DiscountEnabled, DiscountType: row.DiscountType,
-        DiscountValue: row.DiscountValue);
+        DiscountValue: row.DiscountValue, IsDeal: row.IsDeal);
 
     private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
         row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc,
@@ -1106,16 +1161,20 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         string? imageUrl, decimal? basePrice, string? currency,
         string? prepNotes = null,
         bool discountEnabled = false, CatalogDiscountType? discountType = null,
-        decimal? discountValue = null)
+        decimal? discountValue = null,
+        bool isDeal = false,
+        IReadOnlyList<CatalogDealComponentRequest>? dealComponents = null)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A product name of at most 160 characters is required.";
-        if (CleanText(description) is { Length: > 50 }) return "The description must be at most 50 characters.";
+        if (CleanText(description) is { Length: > 100 }) return "The description must be at most 100 characters.";
         if (CleanText(prepNotes) is { Length: > 1000 }) return "The prep notes must be at most 1000 characters.";
         if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
         if (ValidateMoney(basePrice, "base price") is { } moneyError) return moneyError;
         if (ValidateDiscount(discountEnabled, discountType, discountValue) is { } discountError)
             return discountError;
+        if (ValidateDealShape(isDeal, dealComponents) is { } dealError)
+            return dealError;
         var normalized = NormalizeCurrency(currency);
         if (normalized.Length != 3 || normalized.Any(c => c is < 'A' or > 'Z'))
             return "The currency must be a three-letter currency code.";
@@ -1165,7 +1224,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 160) return "A menu name of at most 160 characters is required.";
-        if (CleanText(description) is { Length: > 50 }) return "The description must be at most 50 characters.";
+        if (CleanText(description) is { Length: > 100 }) return "The description must be at most 100 characters.";
         return null;
     }
 
@@ -1217,7 +1276,15 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// </summary>
     private async Task BumpMenusContainingProductAsync(Guid productId, CancellationToken ct)
     {
-        var menuIds = await _db.MenuItems.Where(x => x.ProductId == productId)
+        // Deal (2026-12-15): a component's change (rename, price,
+        // deactivation) changes what the next publish of every menu
+        // placing a DEAL containing it would produce — those menus bump
+        // too, so HasUnpublishedChanges stays truthful.
+        var dealIds = await _db.DealComponents.AsNoTracking()
+            .Where(x => x.ComponentProductId == productId)
+            .Select(x => x.DealProductId).Distinct().ToListAsync(ct);
+        var menuIds = await _db.MenuItems
+            .Where(x => x.ProductId == productId || dealIds.Contains(x.ProductId))
             .Select(x => x.MenuId).Distinct().ToListAsync(ct);
         if (menuIds.Count == 0) return;
         var menus = await _db.Menus.Where(x => menuIds.Contains(x.Id)).ToListAsync(ct);

@@ -125,6 +125,18 @@ public static class TenantEndpointExtensions
 
     public static IServiceCollection AddTenantRateLimiting(this IServiceCollection services, IConfiguration configuration)
     {
+        // Production ceiling: 20 tenant writes/minute per actor. The value
+        // is configuration-overridable (RateLimiting:TenantWritePermitLimit)
+        // for the same reason Identity's auth limit is: the WebHttp test
+        // harness raises it so the shared-fixture tenant's legitimate
+        // cross-class write volume cannot 429 whichever class runs late in
+        // the window (CI #521/#527 webhttp red). Unset or non-positive
+        // keeps the production default — never unlimited, never zero.
+        var permitLimit = int.TryParse(
+            configuration["RateLimiting:TenantWritePermitLimit"], out var configuredLimit)
+            && configuredLimit > 0
+                ? configuredLimit
+                : 20;
         services.AddRateLimiter(limiter =>
         {
             limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -144,7 +156,7 @@ public static class TenantEndpointExtensions
                     partitionKey,
                     _ => new FixedWindowRateLimiterOptions
                     {
-                        PermitLimit = 20,
+                        PermitLimit = permitLimit,
                         Window = TimeSpan.FromMinutes(1),
                         QueueLimit = 0
                     });

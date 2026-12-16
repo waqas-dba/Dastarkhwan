@@ -20,11 +20,14 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// control of Cookie headers, so every request goes through a raw
 /// HttpClient with UseCookies = false — the shared fixture's client would
 /// otherwise merge its own cookie container into the requests and the
-/// presented cookie would no longer be the one under test. The host runs
-/// in Development, so appsettings.Development.json relaxes
-/// Identity:CookieSession:RequireSecure to false (a Secure cookie would
-/// never persist over the harness's plain-http loopback); the production
-/// default (RequireSecure = true) is the options class default and the
+/// presented cookie would no longer be the one under test. The harness
+/// pins Identity:CookieSession CrossSite/RequireSecure OFF (WebHttpHost
+/// TestConfiguration): the shipped appsettings.Development.json enables
+/// CrossSite (SameSite=None + Secure) for split-origin local dev, and
+/// inheriting it made these production-contract (SameSite=Lax) assertions
+/// fail in CI #521/#527. CrossSite mode is pinned separately by
+/// CrossSiteCookieSessionHttpTests below; the production default
+/// (RequireSecure = true, Lax) is the options class default and the
 /// value in appsettings.json.
 ///
 /// Seeding registers + verifies one tenant user through the real HTTP
@@ -82,7 +85,8 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
         var maxAge = Regex.Match(setCookie, @"max-age=(\d+)", RegexOptions.IgnoreCase);
         Assert.True(maxAge.Success && long.Parse(maxAge.Groups[1].Value) > 0,
             $"Set-Cookie carried no positive max-age: {setCookie}");
-        // Development relaxes RequireSecure for local http; production keeps it on.
+        // The harness pins RequireSecure off for plain-http loopback;
+        // production keeps it on (appsettings.json).
         Assert.DoesNotContain("secure", setCookie, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -490,5 +494,91 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
         Assert.Contains($"path={path}", setCookie, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("expires=", setCookie, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("max-age=", setCookie, StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+/// <summary>
+/// CrossSite cookie mode (e2b65d8, owner live failure 2026-12-15):
+/// split-origin development (SPA http://localhost:5173 calling the API
+/// cross-site) needs SameSite=None + Secure or the browser withholds the
+/// refresh cookie on the refresh POST and remember-me dies with 401.
+/// The shipped appsettings.Development.json enables it; the harness pins
+/// it OFF by default (see WebHttpHost.TestConfiguration), so this suite
+/// restores the shipped Development values on its OWN host and pins the
+/// resulting cookie shape — the exact posture whose silent inheritance
+/// broke the Lax contract tests in CI #521/#527.
+/// </summary>
+public sealed class CrossSiteCookieSessionHttpTests : IAsyncLifetime
+{
+    private const string Email = "webhttp.cookie.crosssite@example.com";
+    private const string Password = "WebHttp!CookieCross-2026";
+    private const string Mobile = "03002220002";
+
+    private WebHttpHost _host = null!;
+    private HttpClient _raw = null!;
+
+    public async Task InitializeAsync()
+    {
+        _host = await WebHttpHost.StartAsync(new Dictionary<string, string?>
+        {
+            ["Identity:CookieSession:CrossSite"] = "true",
+            ["Identity:CookieSession:RequireSecure"] = "true",
+        });
+        _raw = new HttpClient(new HttpClientHandler { UseCookies = false })
+        {
+            BaseAddress = _host.Client.BaseAddress,
+        };
+
+        using var register = await PostJsonAsync("/identity/auth/register",
+            new { email = Email, password = Password, displayName = "CrossSite Owner", mobile = Mobile });
+        Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
+
+        var inbox = _host.Services.GetRequiredService<DevEmailInbox>();
+        string? token = null;
+        for (var attempt = 0; attempt < 300 && token is null; attempt++)
+        {
+            token = inbox.Get(Email);
+            if (token is null)
+                await Task.Delay(100);
+        }
+        Assert.False(token is null, "No verification token reached the DevEmailInbox.");
+
+        using var verify = await PostJsonAsync("/identity/auth/verify-email", new { token });
+        Assert.Equal(HttpStatusCode.NoContent, verify.StatusCode);
+    }
+
+    public async Task DisposeAsync()
+    {
+        _raw.Dispose();
+        await _host.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Login_cookie_is_samesite_none_and_secure_in_crosssite_mode()
+    {
+        using var login = await PostJsonAsync("/identity/auth/login",
+            new { email = Email, password = Password });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+
+        Assert.True(login.Headers.TryGetValues("Set-Cookie", out var values),
+            "Login carried no Set-Cookie header.");
+        var setCookie = values!.SingleOrDefault(
+            v => v.StartsWith("dk_refresh=", StringComparison.Ordinal));
+        Assert.False(setCookie is null,
+            $"No dk_refresh Set-Cookie among: {string.Join(" | ", values!)}");
+        Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=none", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("secure", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("path=/identity/auth", setCookie, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<HttpResponseMessage> PostJsonAsync(string url, object body)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
+        };
+        return await _raw.SendAsync(request);
     }
 }

@@ -357,7 +357,12 @@ public sealed class JourneyHttpTests
     }
 
     /// <summary>The published snapshot exactly as the publisher writes it:
-    /// one delivery-applicable item at 500, assigned to the branch.</summary>
+    /// one delivery-applicable item at 500, assigned to the branch. The
+    /// product row the snapshot names is seeded too: since permanent
+    /// product deletion landed (2026-12-16, a002468) order validation
+    /// treats a snapshot item whose product row is missing as deleted
+    /// after publish and refuses it catalog.item_unavailable — a
+    /// snapshot-only seed with a phantom ProductId no longer sells.</summary>
     private static async Task<Guid> SeedPublishedMenuAsync(
         WebHttpHost host, Guid tenantId, Guid storeId, Guid branchId)
     {
@@ -365,13 +370,20 @@ public sealed class JourneyHttpTests
         var db = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
         var now = DateTime.UtcNow;
         var menuItemId = Guid.NewGuid();
+        var productId = Guid.NewGuid();
+        db.Products.Add(new CatalogProduct
+        {
+            Id = productId, TenantId = tenantId, StoreId = storeId,
+            Name = "Journey Burger", BasePrice = 500m, Currency = "PKR",
+            IsActive = true, CreatedAtUtc = now
+        });
         var content = new CatalogPublishedContent(
             SourceDraftVersion: 1,
             Sections: Array.Empty<CatalogPublishedSection>(),
             UnsectionedItems: new[]
             {
                 new CatalogPublishedItem(
-                    MenuItemId: menuItemId, ProductId: Guid.NewGuid(),
+                    MenuItemId: menuItemId, ProductId: productId,
                     Name: "Journey Burger", Description: null, ImageUrl: null,
                     ItemPrice: 500m, ProductBasePrice: null, Currency: "PKR",
                     IsAvailable: true, DineIn: true, Takeaway: true,

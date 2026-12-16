@@ -165,6 +165,25 @@ public sealed class WebHttpHost : IAsyncDisposable
     /// construction; the store.public policy under test in the rate-limit suite
     /// is NOT touched. The platform admin seed uses Program.cs's own opt-in
     /// seeding path (Identity:Seed) with test-only credentials.
+    ///
+    /// Two further pins keep the suite independent of shipped Development
+    /// posture (CI #521/#527 webhttp red, root-caused 2026-12-16):
+    ///  • CookieSession CrossSite/RequireSecure are pinned OFF. The shipped
+    ///    appsettings.Development.json enables CrossSite (SameSite=None +
+    ///    Secure) for split-origin local dev (e2b65d8, owner live failure
+    ///    2026-12-15); this harness boots Development from the Web content
+    ///    root, so it silently inherited that posture and the cookie-contract
+    ///    tests asserting the production SameSite=Lax shape failed. The
+    ///    harness asserts the production contract over plain-http loopback;
+    ///    CrossSite mode itself is pinned by CrossSiteCookieSessionHttpTests
+    ///    on its own host with explicit overrides.
+    ///  • The tenant.write permit limit is raised (never disabled): the
+    ///    shared-fixture tenant legitimately makes more than the production
+    ///    20 writes/minute across the collection's classes, so whichever
+    ///    class ran late in the window failed with 429 instead of exercising
+    ///    the route under test. No test asserts the tenant.write ceiling;
+    ///    the dedicated rate-limit suites restore production values on
+    ///    their own hosts.
     /// </summary>
     private static Dictionary<string, string?> TestConfiguration(string directory) => new()
     {
@@ -178,6 +197,9 @@ public sealed class WebHttpHost : IAsyncDisposable
         // harness admin is a throwaway fixture, so it opts out explicitly.
         ["Identity:Seed:MustChangePassword"] = "false",
         ["Identity:RateLimit:PermitLimit"] = "100",
+        ["Identity:CookieSession:CrossSite"] = "false",
+        ["Identity:CookieSession:RequireSecure"] = "false",
+        ["RateLimiting:TenantWritePermitLimit"] = "1000",
         ["Media:StoragePath"] = Path.Combine(directory, "media"),
         ["Logging:LogLevel:Default"] = "Warning",
         ["Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command"] = "Warning",

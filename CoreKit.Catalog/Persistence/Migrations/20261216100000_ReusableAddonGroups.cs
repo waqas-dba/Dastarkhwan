@@ -33,6 +33,13 @@ namespace CoreKit.Catalog.Persistence.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
+            // FORCE RLS on CAT_ModifierGroups/CAT_Products hides existing
+            // rows from the backfill UPDATE and assignment INSERT below
+            // when the migration connection carries no tenant/system
+            // setting — TenantId then stays NULL and SET NOT NULL aborts
+            // (verified on the dev DB: 1 group, 0 rows updated).
+            migrationBuilder.Sql("SET app.is_system = 'true';");
+
             migrationBuilder.DropForeignKey(
                 name: "FK_CAT_ModifierGroups_CAT_Products_ProductId",
                 schema: "catalog",

@@ -663,7 +663,7 @@ public sealed partial class StoreService
     /// their ranges, and never the (0,0) placeholder a client sends when it has no
     /// real fix. The database check constraints are the backstop, not the rule.</summary>
     // Internal since FluentValidation Stage 4: the location validators delegate to it verbatim.
-    internal static string? ValidateLocation(decimal? latitude, decimal? longitude)
+    internal static string? ValidateLocation(decimal? latitude, decimal? longitude, string subject = "branch")
     {
         if (latitude is null && longitude is null) return null;
         if (latitude is null || longitude is null)
@@ -671,7 +671,7 @@ public sealed partial class StoreService
         if (latitude is < -90m or > 90m) return "Latitude must be between -90 and 90.";
         if (longitude is < -180m or > 180m) return "Longitude must be between -180 and 180.";
         if (latitude == 0m && longitude == 0m)
-            return "The location marker cannot be (0, 0); supply the branch's real coordinates or none.";
+            return $"The location marker cannot be (0, 0); supply the {subject}'s real coordinates or none.";
         return null;
     }
 

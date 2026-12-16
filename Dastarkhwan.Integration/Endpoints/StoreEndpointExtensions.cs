@@ -37,6 +37,12 @@ public static class StoreEndpointExtensions
         group.MapPut("/profile", async (UpdateStoreProfileRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateProfileAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Store primary location (map editor): the main store's ONE pin,
+        // separate from branch pins and the boundary — same write
+        // discipline as the profile (fresh store.manage in the service).
+        group.MapPut("/location", async (UpdateStoreLocationRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateStoreLocationAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPut("/branding", async (UpdateStoreBrandingRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBrandingAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");

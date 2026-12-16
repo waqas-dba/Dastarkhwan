@@ -361,13 +361,19 @@ public sealed partial class DeliveryService : IDeliveryService
             && polygonIsEcho;
         // An echoed ring is already stored: never re-validate it here (a
         // grandfathered ring must not block a fee save). A changed ring
-        // grandfathers against the legacy zone it edits, not the frozen
-        // row columns.
+        // grandfathers against the CURRENT legacy zone it edits — never
+        // the frozen settings-row columns, which keep the pre-shrink
+        // size and would let a shrunk ring regrow past the cap. Only
+        // when no zone exists yet is the row itself the current
+        // geometry (an unmigrated branch echoing its stored ring).
+        var grandfatheredDistinct = legacyZone is not null
+            ? ParsePolygon(legacyZone.PolygonJson)?.Distinct().Count() ?? 0
+            : zones.Count == 0
+                ? ParsePolygon(row?.PolygonJson)?.Distinct().Count() ?? 0
+                : 0;
         if (!geometryIsEcho
             && areaType == DeliveryAreaTypes.Polygon && effectivePolygon is not null
-            && ValidatePolygon(effectivePolygon, MaxPolygonPoints,
-                Math.Max(ParsePolygon(row?.PolygonJson)?.Distinct().Count() ?? 0,
-                    ParsePolygon(legacyZone?.PolygonJson)?.Distinct().Count() ?? 0))
+            && ValidatePolygon(effectivePolygon, MaxPolygonPoints, grandfatheredDistinct)
                 is { } polygonProblem)
             return Fail<BranchDeliverySettingsDto>("delivery.validation", polygonProblem);
 
@@ -406,6 +412,26 @@ public sealed partial class DeliveryService : IDeliveryService
                            && !geometryIsEcho;
         var geometryConfigured = areaType == DeliveryAreaTypes.Polygon
             || request.DeliveryRadiusKm is not null;
+        // Radius cap (Delivery:MaxZoneRadiusMeters): the legacy settings
+        // geometry writes the legacy-origin circle zone, so it obeys the
+        // same cap as the zone endpoints — with the same grandfathering
+        // against the CURRENT legacy zone, not the frozen settings row
+        // (the row keeps the pre-shrink radius; grandfathering against
+        // it would let a shrunk circle regrow past the cap). Only when
+        // no zone exists yet is the row the current geometry. Echoing a
+        // stored over-cap radius on a fee/enabled save stays allowed;
+        // only a new/grown radius past max(cap, current stored) fails.
+        if (syncGeometry && areaType == DeliveryAreaTypes.Radius
+            && request.DeliveryRadiusKm is { } requestedRadius)
+        {
+            var storedRadiusKm = legacyZone is not null
+                ? legacyZone.RadiusKm ?? 0m
+                : zones.Count == 0 ? row?.RadiusKm ?? 0m : 0m;
+            var radiusCapKm = Math.Max(_options.EffectiveMaxZoneRadiusKm, storedRadiusKm);
+            if (requestedRadius > radiusCapKm)
+                return Fail<BranchDeliverySettingsDto>("delivery.validation",
+                    $"The delivery radius must be a positive number of kilometres up to {radiusCapKm.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} with at most two decimal places.");
+        }
         // Creating the first area through this legacy path counts against
         // delivery.max_zones_per_branch exactly like the zone endpoint
         // (absent = 0 = no new areas). Echoing geometry already stored on

@@ -51,7 +51,19 @@ public sealed class StoreDbContext : DbContext
         b.Entity<Domain.Store>(e =>
         {
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("STO_Stores"); e.HasKey(x => x.Id);
+            e.ToTable("STO_Stores", t =>
+            {
+                // The primary-location marker rules the service validates,
+                // restated as database backstops — the branch marker's
+                // exact shape (paired + CAST range checks, provider-safe).
+                t.HasCheckConstraint("CK_STO_Stores_CoordinatesPaired",
+                    "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" IS NOT NULL AND \"Longitude\" IS NOT NULL)");
+                t.HasCheckConstraint("CK_STO_Stores_LatitudeRange",
+                    "\"Latitude\" IS NULL OR (CAST(\"Latitude\" AS NUMERIC) >= -90 AND CAST(\"Latitude\" AS NUMERIC) <= 90)");
+                t.HasCheckConstraint("CK_STO_Stores_LongitudeRange",
+                    "\"Longitude\" IS NULL OR (CAST(\"Longitude\" AS NUMERIC) >= -180 AND CAST(\"Longitude\" AS NUMERIC) <= 180)");
+            });
+            e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
             e.Property(x => x.BusinessType).HasConversion<string>().HasMaxLength(24);
             e.Property(x => x.Slug).HasMaxLength(80).IsRequired();
@@ -63,6 +75,8 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.WhatsAppNumber).HasMaxLength(32);
             e.Property(x => x.Email).HasMaxLength(256);
             e.Property(x => x.WebsiteUrl).HasMaxLength(500);
+            e.Property(x => x.Latitude).HasPrecision(8, 6);
+            e.Property(x => x.Longitude).HasPrecision(9, 6);
             e.Property(x => x.DefaultCurrency).HasMaxLength(3).IsRequired();
             e.Property(x => x.DefaultLocale).HasMaxLength(16).IsRequired();
             // Tax rate (D-118): a percentage with two decimal places

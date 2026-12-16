@@ -69,7 +69,7 @@ public sealed class DeliverySettingsTests
     [Theory]
     [InlineData(0)]
     [InlineData(-5)]
-    [InlineData(20000.01)]
+    [InlineData(100.01)] // over the default Delivery:MaxZoneRadiusMeters cap (100 km)
     [InlineData(5.555)]
     public async Task Invalid_radius_is_a_validation_failure(decimal radius)
     {
@@ -84,8 +84,8 @@ public sealed class DeliverySettingsTests
     public async Task Radius_at_the_cap_is_accepted()
     {
         using var h = new DeliveryHarness();
-        var saved = await h.EnableAsync(0m, 20000m);
-        Assert.Equal(20000m, saved.DeliveryRadiusKm);
+        var saved = await h.EnableAsync(0m, 100m);
+        Assert.Equal(100m, saved.DeliveryRadiusKm);
     }
 
     [Fact]

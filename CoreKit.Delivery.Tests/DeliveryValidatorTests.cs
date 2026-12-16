@@ -17,6 +17,8 @@ public sealed class DeliveryValidatorTests
     public void Settings_valid_passes()
     {
         Assert.True(_settings.Validate(new UpdateDeliverySettingsRequest(false, 0m, null)).IsValid);
+        // Shape only: the radius cap is config (service-side), so a
+        // large-but-well-formed radius passes the validator.
         Assert.True(_settings.Validate(new UpdateDeliverySettingsRequest(true, 250m, 20000m)).IsValid);
     }
 
@@ -32,13 +34,12 @@ public sealed class DeliveryValidatorTests
     [Theory]
     [InlineData(0)]
     [InlineData(-5)]
-    [InlineData(20000.01)]
     [InlineData(5.555)]
     public void Settings_radius_invalid_fails(decimal radius)
     {
         var result = _settings.Validate(new UpdateDeliverySettingsRequest(true, 100m, radius));
         Assert.False(result.IsValid);
-        Assert.Equal("The delivery radius must be a positive number of kilometres up to 20,000 with at most two decimal places.",
+        Assert.Equal("The delivery radius must be a positive number of kilometres with at most two decimal places.",
             result.Errors[0].ErrorMessage);
     }
 

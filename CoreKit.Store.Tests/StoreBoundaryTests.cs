@@ -6,6 +6,7 @@ using CoreKit.Store.Tests.Support;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Xunit;
 
 namespace CoreKit.Store.Tests;
@@ -34,11 +35,13 @@ public sealed class StoreBoundaryTests : IDisposable
 
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
-    private StoreService Service(IStorePermissionChecker? checker = null) => new(
+    private StoreService Service(IStorePermissionChecker? checker = null,
+        IConfiguration? configuration = null) => new(
         _db, _tenant, _accessor ??= new TestHttpContextAccessor(_actor), _time,
         new FakeTenantIdLookup(_knownTenants),
         checker ?? new FakeStorePermissionChecker(allowAll: true),
-        new StoreEntitlementGate(new FakeSubscriptionEntitlementReader()), _tenantStatus);
+        new StoreEntitlementGate(new FakeSubscriptionEntitlementReader()), _tenantStatus,
+        configuration: configuration);
 
     private async Task SetupAsync()
     {
@@ -95,6 +98,30 @@ public sealed class StoreBoundaryTests : IDisposable
         Assert.False((await Service().SaveStoreBoundaryAsync(new SaveStoreBoundaryRequest(
             StoreBoundaryShapeTypes.Circle, 31.5m, 74.3m, 1m, Square))).IsSuccess);
         Assert.Null((await Service().GetStoreBoundaryAsync()).Value);
+    }
+
+    [Fact]
+    public async Task Boundary_polygon_cap_reads_delivery_max_zone_polygon_points()
+    {
+        await SetupAsync();
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Delivery:MaxZonePolygonPoints"] = "3"
+            })
+            .Build();
+        var tight = Service(configuration: configuration);
+        // 4 corners over the configured cap of 3: refused.
+        var over = await tight.SaveStoreBoundaryAsync(new SaveStoreBoundaryRequest(
+            StoreBoundaryShapeTypes.Polygon, Polygon: Square));
+        Assert.False(over.IsSuccess);
+        Assert.Contains("3 corners", over.Failure!.Message);
+        // A triangle at the cap saves; the default (100) service also
+        // still accepts the square.
+        Assert.True((await tight.SaveStoreBoundaryAsync(new SaveStoreBoundaryRequest(
+            StoreBoundaryShapeTypes.Polygon, Polygon: Square.Take(3).ToArray()))).IsSuccess);
+        Assert.True((await Service().SaveStoreBoundaryAsync(new SaveStoreBoundaryRequest(
+            StoreBoundaryShapeTypes.Polygon, Polygon: Square))).IsSuccess);
     }
 
     [Fact]

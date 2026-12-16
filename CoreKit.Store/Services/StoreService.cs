@@ -10,6 +10,7 @@ using CoreKit.Tenant.Abstractions;
 using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
@@ -55,9 +56,11 @@ public sealed partial class StoreService : IStoreService
     private readonly IValidator<SaveStorefrontConfigDraftRequest> _saveStorefrontDraftValidator;
     private readonly IValidator<CreateStoreDomainRequest> _createDomainValidator;
     private readonly IValidator<SaveStoreBoundaryRequest> _saveBoundaryValidator;
+    private readonly IValidator<UpdateStoreLocationRequest> _updateStoreLocationValidator;
     private readonly IDomainTxtResolver? _txtResolver;
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
+    private readonly int _maxBoundaryPolygonPoints;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
@@ -92,7 +95,9 @@ public sealed partial class StoreService : IStoreService
         IDomainTxtResolver? txtResolver = null,
         IDeliveryService? delivery = null, IRlsSystemScope? rls = null,
         IBranchAccessGuard? branchGuard = null,
-        IValidator<SaveStoreBoundaryRequest>? saveBoundaryValidator = null)
+        IValidator<SaveStoreBoundaryRequest>? saveBoundaryValidator = null,
+        IValidator<UpdateStoreLocationRequest>? updateStoreLocationValidator = null,
+        IConfiguration? configuration = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
@@ -130,10 +135,21 @@ public sealed partial class StoreService : IStoreService
         _saveStorefrontDraftValidator = saveStorefrontDraftValidator ?? new SaveStorefrontConfigDraftRequestValidator();
         _createDomainValidator = createDomainValidator ?? new CreateStoreDomainRequestValidator();
         _saveBoundaryValidator = saveBoundaryValidator ?? new SaveStoreBoundaryRequestValidator();
+        _updateStoreLocationValidator = updateStoreLocationValidator ?? new UpdateStoreLocationRequestValidator();
         // A5b: the DNS TXT port — optional so hand-built instances keep
         // working; an unwired resolver makes Verify answer the retryable
         // dns_unreachable failure, never a false "not verified".
         _txtResolver = txtResolver; _rls = rls; _branchGuard = branchGuard;
+        // The shop-boundary polygon obeys the SAME platform corner cap
+        // as delivery areas (Delivery:MaxZonePolygonPoints, default
+        // 100, clamped 3..500 exactly like DeliveryOptions). Read from
+        // configuration directly: DeliveryOptions lives in the Delivery
+        // implementation, which Store must not reference. DI supplies
+        // IConfiguration in the host; hand-built instances get 100.
+        _maxBoundaryPolygonPoints =
+            int.TryParse(configuration?["Delivery:MaxZonePolygonPoints"], out var boundaryCap)
+                ? Math.Clamp(boundaryCap, 3, 500)
+                : 100;
         // Optional logger (D-060, Theme G / QA-8): the SubscriptionService precedent —
         // null in direct test construction, supplied by DI in the host. Logging sits at
         // lifecycle/mutation decision points only and complements the audit rows; it
@@ -692,7 +708,8 @@ public sealed partial class StoreService : IStoreService
         row.DescriptionShort, row.DescriptionFull, row.LogoUrl, row.CoverUrl, row.Phone, row.WhatsAppNumber,
         row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
         row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType, row.TaxRatePercent,
-        row.DiscountApprovalThresholdPercent, row.ServiceChargeRatePercent);
+        row.DiscountApprovalThresholdPercent, row.ServiceChargeRatePercent,
+        row.Latitude, row.Longitude);
 
     /// <summary>
     /// The D-100 money rule (reject, never round) for Store's own money

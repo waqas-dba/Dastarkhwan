@@ -312,9 +312,17 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<bool>("IsPublic")
                         .HasColumnType("boolean");
 
+                    b.Property<decimal?>("Latitude")
+                        .HasPrecision(8, 6)
+                        .HasColumnType("numeric(8,6)");
+
                     b.Property<string>("LogoUrl")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
+
+                    b.Property<decimal?>("Longitude")
+                        .HasPrecision(9, 6)
+                        .HasColumnType("numeric(9,6)");
 
                     b.Property<string>("Name")
                         .IsRequired()
@@ -370,7 +378,14 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.HasIndex("TenantId")
                         .IsUnique();
 
-                    b.ToTable("STO_Stores", "store");
+                    b.ToTable("STO_Stores", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_Stores_CoordinatesPaired", "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" IS NOT NULL AND \"Longitude\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_STO_Stores_LatitudeRange", "\"Latitude\" IS NULL OR (CAST(\"Latitude\" AS NUMERIC) >= -90 AND CAST(\"Latitude\" AS NUMERIC) <= 90)");
+
+                            t.HasCheckConstraint("CK_STO_Stores_LongitudeRange", "\"Longitude\" IS NULL OR (CAST(\"Longitude\" AS NUMERIC) >= -180 AND CAST(\"Longitude\" AS NUMERIC) <= 180)");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Store.Domain.StoreAuditLog", b =>

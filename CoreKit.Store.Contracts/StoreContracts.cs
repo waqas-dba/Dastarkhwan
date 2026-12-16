@@ -54,7 +54,11 @@ public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
     // end. One business = one service-charge policy, so the rate lives
     // on the store, never per branch. Changed only through the dedicated
     // service-charge operation.
-    decimal ServiceChargeRatePercent = 0m);
+    decimal ServiceChargeRatePercent = 0m,
+    // Map editor (2026-12-16): the store's ONE primary location marker,
+    // appended at the end. Both null = not placed yet; both set = the
+    // main store pin. Written only through PUT /store/location.
+    decimal? Latitude = null, decimal? Longitude = null);
 
 /// <summary>Creates the tenant's one store (D-048). Slug is optional: when omitted it is
 /// derived from the name; when supplied it is normalized the same way. The store starts
@@ -157,6 +161,13 @@ public sealed record UpdateBranchAddressRequest(StoreBranchAddressDto? Address);
 /// both null to clear. A lone coordinate and the (0,0) placeholder are rejected
 /// (STR-FR-011).</summary>
 public sealed record UpdateBranchLocationRequest(decimal? Latitude, decimal? Longitude);
+
+/// <summary>Sets or clears the store's ONE primary location marker:
+/// both coordinates set, or both null to clear. A lone coordinate and
+/// the (0,0) placeholder are rejected (the branch-marker rules,
+/// STR-FR-011). Separate from every branch pin and from the
+/// store/building boundary.</summary>
+public sealed record UpdateStoreLocationRequest(decimal? Latitude, decimal? Longitude);
 
 /// <summary>
 /// The branch's channel configuration (ST-07, STR-FR-017): the full desired set of
@@ -1195,6 +1206,13 @@ public interface IStoreService
     // save or an audit row (the standing dedicated-operation discipline).
 
     Task<StoreResult<StoreDto>> UpdateStoreTaxAsync(UpdateStoreTaxRequest request, CancellationToken ct = default);
+
+    // Store primary location: the main store's ONE pin on the store
+    // row, separate from branch pins and the boundary. Fresh
+    // store.manage; answers the full StoreDto (latitude/longitude).
+    Task<StoreResult<StoreDto>> UpdateStoreLocationAsync(UpdateStoreLocationRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreDto>.Fail(
+            "store.not_found", "This tenant has no store yet.", 404));
 
     // Store/building boundary: ONE per store, circle or polygon,
     // Store-owned, separate from delivery zones. Read store.view,

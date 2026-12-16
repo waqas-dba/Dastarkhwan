@@ -1,3 +1,4 @@
+using System.Globalization;
 using CoreKit.Delivery.Contracts;
 using CoreKit.Delivery.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -5,13 +6,32 @@ using Microsoft.EntityFrameworkCore;
 namespace CoreKit.Delivery.Services;
 
 /// <summary>Platform-configurable delivery limits (appsettings "Delivery"
-/// section). MaxZonePolygonPoints is the ONE vertex rule both sides use:
-/// the zones API returns it and the editor mirrors it.</summary>
+/// section, env Delivery__MaxZonePolygonPoints /
+/// Delivery__MaxZoneRadiusMeters). MaxZonePolygonPoints is the ONE
+/// vertex rule both sides use: the zones API returns it and the editor
+/// mirrors it. MaxZoneRadiusMeters caps a NEW or GROWN circle zone's
+/// radius (default 100,000 m = 100 km — a generous city-and-surrounds
+/// delivery reach for the Pakistan/AJK launch market; the former
+/// in-code 20,000 km ceiling was not a real limit). A stored radius
+/// over today's cap is grandfathered exactly like an over-cap polygon
+/// ring: it may be saved unchanged, shrunk, or switched back on, never
+/// grown past its stored size — lowering the cap never traps a shop's
+/// existing area. There is no other hard radius maximum in code; the
+/// column itself is numeric(8,2) km.</summary>
 public sealed class DeliveryOptions
 {
     public int MaxZonePolygonPoints { get; set; } = 100;
+    public int MaxZoneRadiusMeters { get; set; } = 100_000;
     internal int EffectiveMaxPolygonPoints =>
         Math.Clamp(MaxZonePolygonPoints, 3, 500);
+    // A non-positive configured cap is a misconfiguration, not a
+    // deliberate "no circles" switch (the plan allowance owns that):
+    // fall back to the documented default instead of blocking every
+    // circle zone.
+    internal int EffectiveMaxZoneRadiusMeters =>
+        MaxZoneRadiusMeters > 0 ? MaxZoneRadiusMeters : 100_000;
+    internal decimal EffectiveMaxZoneRadiusKm =>
+        EffectiveMaxZoneRadiusMeters / 1000m;
 }
 
 /// <summary>
@@ -71,7 +91,8 @@ public sealed partial class DeliveryService
     /// pre-cap areas stay editable instead of becoming read-only traps.</summary>
     private string? ValidateZoneShape(string shape,
         IReadOnlyList<GeoPointDto>? polygon, decimal? radiusKm,
-        DeliveryBranchFactsDto branch, int grandfatheredDistinct = 0)
+        DeliveryBranchFactsDto branch, int grandfatheredDistinct = 0,
+        decimal grandfatheredRadiusKm = 0m)
     {
         if (shape == DeliveryZoneShapeTypes.Polygon)
         {
@@ -81,9 +102,10 @@ public sealed partial class DeliveryService
         }
         if (polygon is { Count: > 0 })
             return "A circle delivery area does not take a drawn shape. Clear the shape or choose a drawn area.";
-        if (radiusKm is not { } radius || radius <= 0m || radius > 20000m
+        var radiusCapKm = Math.Max(_options.EffectiveMaxZoneRadiusKm, grandfatheredRadiusKm);
+        if (radiusKm is not { } radius || radius <= 0m || radius > radiusCapKm
             || decimal.Round(radius, 2) != radius)
-            return "The delivery distance must be a positive number of kilometres up to 20,000 with at most two decimal places.";
+            return $"The delivery distance must be a positive number of kilometres up to {radiusCapKm.ToString("0.##", CultureInfo.InvariantCulture)} with at most two decimal places.";
         if (branch.Latitude is null || branch.Longitude is null)
             return "Put the pin on your branch on the map first — a circle delivery area is measured from the branch place.";
         return null;
@@ -124,7 +146,8 @@ public sealed partial class DeliveryService
         var limit = await ZoneLimitAsync(tenantId, ct);
         return DeliveryResult<DeliveryZonesDto>.Success(new DeliveryZonesDto(
             branchId, zones.Select(ToZoneDto).ToArray(),
-            Allowance(limit, zones.Count), MaxPolygonPoints));
+            Allowance(limit, zones.Count), MaxPolygonPoints,
+            _options.EffectiveMaxZoneRadiusMeters));
     }
 
     public async Task<DeliveryResult<DeliveryZoneDto>> CreateZoneAsync(
@@ -215,7 +238,8 @@ public sealed partial class DeliveryService
         var shape = NormalizeZoneShape(request.ShapeType)!;
         var storedDistinct = ParsePolygon(zone.PolygonJson)?.Distinct().Count() ?? 0;
         if (ValidateZoneShape(shape, request.Polygon, request.RadiusKm, branch!,
-                grandfatheredDistinct: storedDistinct) is { } shapeProblem)
+                grandfatheredDistinct: storedDistinct,
+                grandfatheredRadiusKm: zone.RadiusKm ?? 0m) is { } shapeProblem)
             return Fail<DeliveryZoneDto>("delivery.validation", shapeProblem);
         zone.Name = request.Name.Trim();
         zone.ShapeType = shape;
@@ -252,7 +276,8 @@ public sealed partial class DeliveryService
             var problem = shape is null
                 ? "This delivery area is not valid. Edit it before turning it on."
                 : ValidateZoneShape(shape, ParsePolygon(zone.PolygonJson), zone.RadiusKm,
-                    branch!, ParsePolygon(zone.PolygonJson)?.Distinct().Count() ?? 0);
+                    branch!, ParsePolygon(zone.PolygonJson)?.Distinct().Count() ?? 0,
+                    grandfatheredRadiusKm: zone.RadiusKm ?? 0m);
             if (problem is not null)
                 return Fail<DeliveryZoneDto>("delivery.validation", problem);
         }
@@ -310,9 +335,17 @@ public sealed partial class DeliveryService
         return DeliveryResult<bool>.Success(true);
     }
 
-    /// <summary>First active zone containing the pin (deterministic order:
-    /// oldest first), or null. Circle zones measure from the branch pin;
-    /// a missing branch pin fails that zone closed, never open.</summary>
+    /// <summary>First active zone containing the pin, or null. OVERLAP
+    /// RULE (deterministic): zones are evaluated in the ZoneRowsAsync
+    /// order — CreatedAtUtc ascending, then Id — and the FIRST active
+    /// zone containing the pin is the match reported/snapshotted;
+    /// overlapping zones never stack (the delivery fee is the branch's
+    /// one flat fee, charged once, no per-zone pricing). Circle zones
+    /// measure haversine distance from the branch pin and the edge
+    /// counts inside (distance &lt;= radius); polygon edges/vertices
+    /// count inside (GeoPolygon). A missing branch pin fails a circle
+    /// zone closed, never open; an unrecognized stored shape matches
+    /// nothing.</summary>
     internal static DeliveryZone? MatchZone(IReadOnlyList<DeliveryZone> zones,
         DeliveryBranchFactsDto branch, decimal latitude, decimal longitude)
     {
@@ -323,7 +356,8 @@ public sealed partial class DeliveryService
                 if (GeoPolygon.Contains(ParsePolygon(zone.PolygonJson), latitude, longitude))
                     return zone;
             }
-            else if (zone.RadiusKm is { } radius
+            else if (zone.ShapeType == DeliveryZoneShapeTypes.Circle
+                     && zone.RadiusKm is { } radius
                      && branch.Latitude is { } branchLat && branch.Longitude is { } branchLon
                      && GeoDistance.DistanceKm(branchLat, branchLon, latitude, longitude)
                         <= (double)radius)

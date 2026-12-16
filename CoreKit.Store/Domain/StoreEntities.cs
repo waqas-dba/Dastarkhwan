@@ -34,6 +34,16 @@ public sealed class Store
     public string? WhatsAppNumber { get; set; }
     public string? Email { get; set; }
     public string? WebsiteUrl { get; set; }
+    /// <summary>The store's ONE primary location marker (map editor,
+    /// 2026-12-16): both coordinates null (not placed yet) or both set,
+    /// range-validated in the service and by check constraints, exactly
+    /// like a branch marker (STR-FR-011). This is the main store's own
+    /// pin — separate from every branch pin and from the store/building
+    /// boundary shape; it never decides delivery eligibility (branch
+    /// zones do). Plain columns, no PostGIS (DEC-06).</summary>
+    public decimal? Latitude { get; set; }
+    /// <summary>See <see cref="Latitude"/>.</summary>
+    public decimal? Longitude { get; set; }
     public string DefaultCurrency { get; set; } = "PKR";
     public string DefaultLocale { get; set; } = "en-PK";
     /// <summary>The store-wide sales-tax rate as a percentage (D-118, F1):

@@ -349,3 +349,157 @@ public sealed class DeliveryZonesReviewFixTests
         Assert.True(feeOnly.IsSuccess, feeOnly.Failure?.Message);
     }
 }
+
+/// <summary>Map-editor audit round: configurable circle radius cap
+/// (Delivery:MaxZoneRadiusMeters, default 100 km) with grandfathering,
+/// shape-consistency refusals, and the deterministic overlap rule.</summary>
+public sealed class DeliveryZoneRadiusCapTests
+{
+    private static readonly GeoPointDto[] Square =
+    {
+        new(31.50m, 74.34m), new(31.50m, 74.38m), new(31.54m, 74.38m), new(31.54m, 74.34m)
+    };
+
+    private static CreateDeliveryZoneRequest Circle(string name, decimal? radiusKm)
+        => new(name, DeliveryZoneShapeTypes.Circle, null, radiusKm);
+
+    [Fact]
+    public async Task Default_radius_cap_is_100_km_and_configurable()
+    {
+        using var h = new DeliveryHarness();
+        h.Entitlement.ZoneLimit = new DeliveryZoneLimitDto(true, true, 0);
+        Assert.Equal(100_000, (await h.Service.ListZonesAsync(h.BranchId)).Value!.MaxZoneRadiusMeters);
+        Assert.True((await h.Service.CreateZoneAsync(h.BranchId, Circle("At cap", 100m))).IsSuccess);
+        var over = await h.Service.CreateZoneAsync(h.BranchId, Circle("Over cap", 100.01m));
+        Assert.False(over.IsSuccess);
+        Assert.Equal("delivery.validation", over.Failure!.Code);
+        Assert.Contains("100", over.Failure.Message);
+
+        // A tighter configured cap binds new circles (5,000 m = 5 km).
+        using var tight = new DeliveryHarness(
+            new CoreKit.Delivery.Services.DeliveryOptions { MaxZoneRadiusMeters = 5_000 });
+        tight.Entitlement.ZoneLimit = new DeliveryZoneLimitDto(true, true, 0);
+        Assert.True((await tight.Service.CreateZoneAsync(tight.BranchId, Circle("Near", 5m))).IsSuccess);
+        Assert.False((await tight.Service.CreateZoneAsync(tight.BranchId, Circle("Far", 5.01m))).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Stored_over_cap_radius_is_grandfathered_not_grown()
+    {
+        using var h = new DeliveryHarness();
+        h.Entitlement.ZoneLimit = new DeliveryZoneLimitDto(true, true, 0);
+        // Pre-cap stored circle (seeded as a legacy row would sit).
+        var legacy = new CoreKit.Delivery.Domain.DeliveryZone
+        {
+            Id = Guid.NewGuid(), TenantId = h.TenantId, BranchId = h.BranchId,
+            Name = "Old wide area", ShapeType = DeliveryZoneShapeTypes.Circle,
+            RadiusKm = 500m, IsActive = false, CreatedAtUtc = DateTime.UtcNow
+        };
+        h.Db.Zones.Add(legacy);
+        await h.Db.SaveChangesAsync();
+
+        // Switch back on and rename at the same radius: allowed.
+        Assert.True((await h.Service.SetZoneActiveAsync(h.BranchId, legacy.Id, true)).IsSuccess);
+        var renamed = await h.Service.UpdateZoneAsync(h.BranchId, legacy.Id,
+            new UpdateDeliveryZoneRequest("Old wide area renamed",
+                DeliveryZoneShapeTypes.Circle, null, 500m));
+        Assert.True(renamed.IsSuccess, renamed.Failure?.Message);
+        // Grow past the stored size: refused. Shrink: allowed.
+        Assert.False((await h.Service.UpdateZoneAsync(h.BranchId, legacy.Id,
+            new UpdateDeliveryZoneRequest("Grown",
+                DeliveryZoneShapeTypes.Circle, null, 500.01m))).IsSuccess);
+        Assert.True((await h.Service.UpdateZoneAsync(h.BranchId, legacy.Id,
+            new UpdateDeliveryZoneRequest("Shrunk",
+                DeliveryZoneShapeTypes.Circle, null, 250m))).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Legacy_settings_radius_obeys_the_same_cap()
+    {
+        using var h = new DeliveryHarness();
+        h.Entitlement.ZoneLimit = new DeliveryZoneLimitDto(true, true, 0);
+        var over = await h.Service.UpdateSettingsAsync(h.BranchId,
+            new UpdateDeliverySettingsRequest(true, 150m, 101m, DeliveryAreaTypes.Radius, null));
+        Assert.False(over.IsSuccess);
+        Assert.Equal("delivery.validation", over.Failure!.Code);
+        var atCap = await h.Service.UpdateSettingsAsync(h.BranchId,
+            new UpdateDeliverySettingsRequest(true, 150m, 100m, DeliveryAreaTypes.Radius, null));
+        Assert.True(atCap.IsSuccess, atCap.Failure?.Message);
+    }
+
+    [Fact]
+    public async Task Legacy_grandfathering_uses_current_zone_not_frozen_settings_row()
+    {
+        using var h = new DeliveryHarness();
+        h.Entitlement.ZoneLimit = new DeliveryZoneLimitDto(true, true, 0);
+        // Frozen settings row still carries the old 500 km radius; the
+        // current legacy zone was already shrunk to 12 km. Growing via
+        // the legacy settings path must grandfather against 12 km (and
+        // the 100 km cap), never the frozen 500 km.
+        h.Db.BranchSettings.Add(new CoreKit.Delivery.Domain.BranchDeliverySettings
+        {
+            Id = Guid.NewGuid(), TenantId = h.TenantId, BranchId = h.BranchId,
+            Enabled = true, FeeAmount = 150m, RadiusKm = 500m,
+            AreaType = DeliveryAreaTypes.Radius, CreatedAtUtc = DateTime.UtcNow
+        });
+        h.Db.Zones.Add(new CoreKit.Delivery.Domain.DeliveryZone
+        {
+            Id = Guid.NewGuid(), TenantId = h.TenantId, BranchId = h.BranchId,
+            Name = "Old wide area", ShapeType = DeliveryZoneShapeTypes.Circle,
+            RadiusKm = 12m, IsActive = true, IsLegacyOrigin = true,
+            CreatedAtUtc = DateTime.UtcNow
+        });
+        await h.Db.SaveChangesAsync();
+
+        var regrown = await h.Service.UpdateSettingsAsync(h.BranchId,
+            new UpdateDeliverySettingsRequest(true, 150m, 200m, DeliveryAreaTypes.Radius, null));
+        Assert.False(regrown.IsSuccess);
+        Assert.Equal("delivery.validation", regrown.Failure!.Code);
+        // Keeping the current size (echo) and shrinking stay allowed.
+        Assert.True((await h.Service.UpdateSettingsAsync(h.BranchId,
+            new UpdateDeliverySettingsRequest(true, 150m, 12m, DeliveryAreaTypes.Radius, null))).IsSuccess);
+        Assert.True((await h.Service.UpdateSettingsAsync(h.BranchId,
+            new UpdateDeliverySettingsRequest(true, 150m, 10m, DeliveryAreaTypes.Radius, null))).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Shape_consistency_is_enforced()
+    {
+        using var h = new DeliveryHarness();
+        h.Entitlement.ZoneLimit = new DeliveryZoneLimitDto(true, true, 0);
+        // Polygon carrying a radius, circle carrying a ring, circle
+        // with no radius, non-positive radius: all refused.
+        Assert.False((await h.Service.CreateZoneAsync(h.BranchId,
+            new CreateDeliveryZoneRequest("Mixed", DeliveryZoneShapeTypes.Polygon, Square, 5m))).IsSuccess);
+        Assert.False((await h.Service.CreateZoneAsync(h.BranchId,
+            new CreateDeliveryZoneRequest("Mixed", DeliveryZoneShapeTypes.Circle, Square, 5m))).IsSuccess);
+        Assert.False((await h.Service.CreateZoneAsync(h.BranchId, Circle("No radius", null))).IsSuccess);
+        Assert.False((await h.Service.CreateZoneAsync(h.BranchId, Circle("Zero", 0m))).IsSuccess);
+        Assert.False((await h.Service.CreateZoneAsync(h.BranchId, Circle("Negative", -1m))).IsSuccess);
+        // Circle on a branch with no pin: the centre is the branch pin,
+        // so there is nothing to measure from — refused, never guessed.
+        var pinless = Guid.NewGuid();
+        h.Branches.Add(h.TenantId, pinless, lat: null, lng: null);
+        Assert.False((await h.Service.CreateZoneAsync(pinless, Circle("Pinless", 5m))).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Overlapping_zones_match_oldest_first_and_fee_is_flat_once()
+    {
+        using var h = new DeliveryHarness();
+        h.Entitlement.ZoneLimit = new DeliveryZoneLimitDto(true, true, 0);
+        await h.EnableAsync(150m);
+        var first = (await h.Service.CreateZoneAsync(h.BranchId,
+            new CreateDeliveryZoneRequest("First", DeliveryZoneShapeTypes.Polygon, Square))).Value!;
+        h.Time.Now = h.Time.Now.AddMinutes(1);
+        var second = (await h.Service.CreateZoneAsync(h.BranchId,
+            new CreateDeliveryZoneRequest("Second", DeliveryZoneShapeTypes.Polygon, Square))).Value!;
+        Assert.NotEqual(first.Id, second.Id);
+
+        // Pin inside BOTH zones: oldest zone is the match, fee once.
+        var quote = await h.Service.QuoteAsync(h.TenantId, h.BranchId, 31.52m, 74.36m);
+        Assert.True(quote.IsAvailable);
+        Assert.Equal(first.Id, quote.MatchedZoneId);
+        Assert.Equal(150m, quote.DeliveryFeeAmount);
+    }
+}

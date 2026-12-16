@@ -77,10 +77,12 @@ public sealed record DeliveryZoneAllowanceDto(bool Configured, bool Unlimited,
     int Limit, int Used, bool OverLimit);
 
 /// <summary>Zone list for a branch plus its plan allowance and the
-/// platform polygon point cap the editor must mirror.</summary>
+/// platform caps the editor must mirror (polygon points + circle
+/// radius metres, Delivery:MaxZonePolygonPoints /
+/// Delivery:MaxZoneRadiusMeters).</summary>
 public sealed record DeliveryZonesDto(Guid BranchId,
     IReadOnlyList<DeliveryZoneDto> Zones, DeliveryZoneAllowanceDto Allowance,
-    int MaxPolygonPoints);
+    int MaxPolygonPoints, int MaxZoneRadiusMeters = 100_000);
 
 /// <summary>Resolved delivery.max_zones_per_branch (port answer).</summary>
 public sealed record DeliveryZoneLimitDto(bool Configured, bool Unlimited, int Limit)

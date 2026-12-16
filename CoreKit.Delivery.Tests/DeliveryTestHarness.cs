@@ -6,6 +6,7 @@ using CoreKit.Tenant.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Delivery.Tests;
 
@@ -161,7 +162,7 @@ internal sealed class DeliveryHarness : IDisposable
     public FakeCod Cod { get; } = new();
     public DeliveryService Service { get; }
 
-    public DeliveryHarness()
+    public DeliveryHarness(DeliveryOptions? deliveryOptions = null)
     {
         _connection.Open();
         Tenant.Id = TenantId;
@@ -172,7 +173,8 @@ internal sealed class DeliveryHarness : IDisposable
         Branches.Add(TenantId, BranchId);
         Service = new DeliveryService(Db, Tenant, new TestHttpContextAccessor(Actor), Time,
             permissions: Permissions, tenantStatus: TenantStatus, branches: Branches,
-            membership: Membership, entitlements: Entitlement, orders: Orders, cod: Cod);
+            membership: Membership, entitlements: Entitlement, orders: Orders, cod: Cod,
+            options: deliveryOptions is null ? null : Options.Create(deliveryOptions));
     }
 
     public async Task<BranchDeliverySettingsDto> EnableAsync(

@@ -79,9 +79,12 @@ public sealed partial class StoreService
                 "The shop boundary was changed by someone else; reload and retry.", 409);
         if (shape == StoreBoundaryShapeTypes.Polygon)
         {
-            // Vertex cap with grandfathering for a stored over-cap ring.
+            // Vertex cap (Delivery:MaxZonePolygonPoints, same platform
+            // cap as delivery areas) with grandfathering for a stored
+            // over-cap ring.
             var storedDistinct = ParseBoundaryPolygon(row?.PolygonJson)?.Distinct().Count() ?? 0;
-            if (GeoPolygon.Validate(request.Polygon, grandfatheredDistinct: storedDistinct)
+            if (GeoPolygon.Validate(request.Polygon, _maxBoundaryPolygonPoints,
+                    grandfatheredDistinct: storedDistinct)
                 is { } problem)
                 return Fail<StoreBoundaryDto>("store.validation", problem);
         }

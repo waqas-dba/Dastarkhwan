@@ -17,9 +17,13 @@ public sealed class UpdateDeliverySettingsRequestValidator : AbstractValidator<U
         When(request => request.DeliveryRadiusKm is not null, () =>
         {
             RuleFor(request => request.DeliveryRadiusKm)
+                // Positive + 2dp shape only: the radius CAP is the
+                // platform-configurable Delivery:MaxZoneRadiusMeters,
+                // enforced in the service (with grandfathering for a
+                // stored over-cap radius) where options are known.
                 .Must(radius => radius is { } value
-                    && value > 0m && value <= 20000m && decimal.Round(value, 2) == value)
-                .WithMessage("The delivery radius must be a positive number of kilometres up to 20,000 with at most two decimal places.");
+                    && value > 0m && decimal.Round(value, 2) == value)
+                .WithMessage("The delivery radius must be a positive number of kilometres with at most two decimal places.");
         });
         RuleFor(request => request.DeliveryAreaType)
             .Must(areaType => DeliveryService.NormalizeAreaType(areaType) is not null)

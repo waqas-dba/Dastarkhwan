@@ -669,7 +669,7 @@ public sealed partial class CatalogService
             .ThenBy(x => x.ModifierId)
             .ToListAsync(ct);
         return CatalogResult<IReadOnlyList<CatalogBranchModifierOverrideDto>>.Success(
-            rows.Select(ToBranchModifierOverrideDto).ToArray());
+            rows.Select(row => ToBranchModifierOverrideDto(row)).ToArray());
     }
 
     public async Task<CatalogResult<CatalogBranchModifierOverrideDto>> SetBranchModifierPriceAsync(

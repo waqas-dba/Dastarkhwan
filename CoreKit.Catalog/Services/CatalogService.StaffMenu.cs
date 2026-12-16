@@ -70,32 +70,46 @@ public sealed partial class CatalogService
                 if (branchId is { } bid && content.BranchIds.Count > 0
                     && !content.BranchIds.Contains(bid))
                     continue;
-                // Deal (2026-12-15): live component availability — a
-                // deal with a deactivated component reads Finished
-                // (IsAvailable=false) for staff exactly as for
-                // customers. One query for every component id.
-                var dealItems = content.Sections.SelectMany(x => x.Items)
-                    .Concat(content.UnsectionedItems).Where(x => x.IsDeal).ToArray();
+                // Live legs over the frozen snapshot, ONE query for
+                // every product id it names (items + deal components):
+                //  • a permanently DELETED product (2026-12-16) is
+                //    absent from the staff menu at once, no republish
+                //    needed — staff cannot ring up a deleted food;
+                //    a merely deactivated product keeps publish
+                //    semantics and stays exactly as published;
+                //  • a deal whose component was deactivated after
+                //    publish (2026-12-15) reads Finished
+                //    (IsAvailable=false), as for customers.
+                // Fail-closed: an id that does not resolve as a
+                // product of this store counts as deleted/inactive.
+                var snapshotItems = content.Sections.SelectMany(x => x.Items)
+                    .Concat(content.UnsectionedItems).ToArray();
+                var dealItems = snapshotItems.Where(x => x.IsDeal).ToArray();
+                var deletedItems = new HashSet<Guid>();
                 var finishedDeals = new HashSet<Guid>();
-                if (dealItems.Length > 0)
+                if (snapshotItems.Length > 0)
                 {
-                    var componentIds = dealItems
-                        .SelectMany(x => x.Components ?? Array.Empty<CatalogPublishedDealComponent>())
-                        .Select(c => c.ProductId).Distinct().ToArray();
-                    var activeIds = componentIds.Length == 0
-                        ? new HashSet<Guid>()
-                        : (await _db.Products.AsNoTracking()
-                            .Where(x => x.TenantId == scope!.TenantId
-                                && x.StoreId == scope.Store.StoreId
-                                && componentIds.Contains(x.Id) && x.IsActive)
-                            .Select(x => x.Id).ToListAsync(ct)).ToHashSet();
+                    var productIds = snapshotItems.Select(x => x.ProductId)
+                        .Concat(dealItems.SelectMany(
+                            x => x.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                            .Select(c => c.ProductId))
+                        .Distinct().ToArray();
+                    var liveProducts = (await _db.Products.AsNoTracking()
+                        .Where(x => x.TenantId == scope!.TenantId
+                            && x.StoreId == scope.Store.StoreId
+                            && productIds.Contains(x.Id))
+                        .Select(x => new { x.Id, x.IsActive }).ToListAsync(ct))
+                        .ToDictionary(x => x.Id, x => x.IsActive);
+                    deletedItems = snapshotItems
+                        .Where(x => !liveProducts.ContainsKey(x.ProductId))
+                        .Select(x => x.MenuItemId).ToHashSet();
                     finishedDeals = dealItems
                         .Where(x => x.Components is null
-                            || x.Components.Any(c => !activeIds.Contains(c.ProductId)))
+                            || x.Components.Any(c => !liveProducts.TryGetValue(c.ProductId, out var active) || !active))
                         .Select(x => x.MenuItemId).ToHashSet();
                 }
                 return CatalogResult<CatalogStaffMenuDto>.Success(
-                    ProjectStaffMenu(menu, content, branchId, finishedDeals));
+                    ProjectStaffMenu(menu, content, branchId, finishedDeals, deletedItems));
             }
         }
         return Fail<CatalogStaffMenuDto>("catalog.menu_not_published",
@@ -104,7 +118,8 @@ public sealed partial class CatalogService
 
     private static CatalogStaffMenuDto ProjectStaffMenu(
         CatalogMenu menu, CatalogPublishedContent content, Guid? branchId,
-        IReadOnlySet<Guid> finishedDealMenuItemIds)
+        IReadOnlySet<Guid> finishedDealMenuItemIds,
+        IReadOnlySet<Guid> deletedMenuItemIds)
     {
         CatalogStaffMenuItemDto Project(CatalogPublishedItem item)
         {
@@ -170,12 +185,25 @@ public sealed partial class CatalogService
                     : null);
         }
 
+        // Permanently deleted products are absent (2026-12-16). A
+        // section left empty by deletions drops too (review fix: an
+        // empty heading on the staff menu is noise, matching the
+        // public projection) — sections with surviving items keep
+        // the published structure and order.
         var sections = new List<CatalogStaffMenuSectionDto>();
-        if (content.UnsectionedItems.Count > 0)
-            sections.Add(new CatalogStaffMenuSectionDto(null,
-                content.UnsectionedItems.Select(Project).ToArray()));
+        var unsectioned = content.UnsectionedItems
+            .Where(i => !deletedMenuItemIds.Contains(i.MenuItemId))
+            .Select(Project).ToArray();
+        if (unsectioned.Length > 0)
+            sections.Add(new CatalogStaffMenuSectionDto(null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
-            sections.Add(new CatalogStaffMenuSectionDto(section.Name, section.Items.Select(Project).ToArray()));
+        {
+            var items = section.Items
+                .Where(i => !deletedMenuItemIds.Contains(i.MenuItemId))
+                .Select(Project).ToArray();
+            if (items.Length > 0)
+                sections.Add(new CatalogStaffMenuSectionDto(section.Name, items));
+        }
         return new CatalogStaffMenuDto(menu.Id, menu.PublishedVersion,
             menu.PublishedAtUtc, branchId, sections);
     }

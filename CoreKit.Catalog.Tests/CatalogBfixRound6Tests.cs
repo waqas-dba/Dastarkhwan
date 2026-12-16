@@ -12,7 +12,8 @@ namespace CoreKit.Catalog.Tests;
 /// <summary>
 /// Round 6 of the B-fix program (D-128): B-22 import rows carrying images,
 /// modifier specs and prep notes; B-23 product/menu copy; B-24 product prep
-/// notes; B-25(a) hard delete guarded on order references; B-25(b) the menus
+/// notes; B-25(a) permanent delete (order-history guard reversed by the
+/// owner 2026-12-16 — see CatalogProductDeleteTests); B-25(b) the menus
 /// list search. Same harness as the rest of the suite.
 /// </summary>
 public sealed class CatalogBfixRound6Tests : IDisposable
@@ -37,9 +38,9 @@ public sealed class CatalogBfixRound6Tests : IDisposable
 
     private static FakeCatalogPermissionChecker AllowAll => new(allowAll: true);
 
-    private CatalogService Service(ICatalogOrderedProductChecker? ordered = null)
+    private CatalogService Service()
         => new(_db, _tenant, new TestHttpContextAccessor(_actor), _time, _stores,
-            AllowAll, _tenantStatus, branches: _stores, entitlements: new FakeEntitlementReader(), orderedProducts: ordered);
+            AllowAll, _tenantStatus, branches: _stores, entitlements: new FakeEntitlementReader());
 
     private void SetupTenant()
     {
@@ -55,17 +56,6 @@ public sealed class CatalogBfixRound6Tests : IDisposable
             new CreateCatalogProductRequest(name, BasePrice: price, PrepNotes: prepNotes));
         Assert.True(result.IsSuccess, result.Failure?.Message);
         return result.Value!;
-    }
-
-    private sealed class FakeOrderedProductChecker : ICatalogOrderedProductChecker
-    {
-        public bool HasOrders { get; set; }
-        public List<Guid> AskedPlacementIds { get; } = new();
-        public Task<bool> HasOrdersAsync(Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default)
-        {
-            AskedPlacementIds.AddRange(menuItemIds);
-            return Task.FromResult(HasOrders);
-        }
     }
 
     // ------------------------------------------------------------------ B-24
@@ -311,11 +301,10 @@ public sealed class CatalogBfixRound6Tests : IDisposable
     }
 
     [Fact]
-    public async Task B25a_a_placed_but_never_ordered_product_hard_deletes_with_its_placement()
+    public async Task B25a_a_placed_product_permanently_deletes_with_its_placement()
     {
         SetupTenant();
-        var checker = new FakeOrderedProductChecker { HasOrders = false };
-        var service = Service(checker);
+        var service = Service();
         var product = await CreateProductAsync(service, "Placed Once");
         var menu = await service.GetDefaultMenuAsync();
         var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
@@ -324,18 +313,21 @@ public sealed class CatalogBfixRound6Tests : IDisposable
 
         var deleted = await service.DeleteProductAsync(product.Id);
         Assert.True(deleted.IsSuccess, deleted.Failure?.Message);
-        // The guard was asked about the product's placements.
-        Assert.Equal(new[] { placed.Value!.Id }, checker.AskedPlacementIds.ToArray());
         var menuAfter = await service.GetMenuAsync(menu.Value.Id);
         Assert.DoesNotContain(menuAfter.Value!.Items, i => i.ProductId == product.Id);
     }
 
     [Fact]
-    public async Task B25a_an_ordered_product_refuses_hard_delete_and_deactivation_stays_the_path()
+    public async Task B25a_a_product_with_order_history_still_deletes_and_repeat_delete_is_404()
     {
+        // Owner reversal 2026-12-16: order history no longer blocks
+        // deletion — order lines snapshot name/variant/modifiers/prices
+        // as sold and hold no FK to Catalog (the cross-module proof
+        // with real order rows is in Dastarkhwan.Integration.Tests;
+        // live-menu immediacy is CatalogProductDeleteTests). The
+        // former catalog.product_has_orders refusal is gone.
         SetupTenant();
-        var checker = new FakeOrderedProductChecker { HasOrders = true };
-        var service = Service(checker);
+        var service = Service();
         var product = await CreateProductAsync(service, "Best Seller");
         var menu = await service.GetDefaultMenuAsync();
         var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
@@ -343,31 +335,15 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         Assert.True(placed.IsSuccess, placed.Failure?.Message);
 
         var deleted = await service.DeleteProductAsync(product.Id);
-        Assert.False(deleted.IsSuccess);
-        Assert.Equal("catalog.product_has_orders", deleted.Failure!.Code);
-        Assert.Equal(409, deleted.Failure.HttpStatus);
+        Assert.True(deleted.IsSuccess, deleted.Failure?.Message);
+        var after = await service.GetProductAsync(product.Id);
+        Assert.False(after.IsSuccess);
+        Assert.Equal("catalog.not_found", after.Failure!.Code);
 
-        var stillThere = await service.GetProductAsync(product.Id);
-        Assert.True(stillThere.IsSuccess);
-        var deactivated = await service.DeactivateProductAsync(product.Id);
-        Assert.True(deactivated.IsSuccess);
-        Assert.False(deactivated.Value!.IsActive);
-    }
-
-    [Fact]
-    public async Task B25a_the_delete_guard_fails_closed_when_no_checker_is_wired()
-    {
-        SetupTenant();
-        var service = Service(ordered: null);
-        var product = await CreateProductAsync(service, "Placed");
-        var menu = await service.GetDefaultMenuAsync();
-        var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
-            new CreateCatalogMenuItemRequest(product.Id));
-        Assert.True(placed.IsSuccess, placed.Failure?.Message);
-
-        var deleted = await service.DeleteProductAsync(product.Id);
-        Assert.False(deleted.IsSuccess);
-        Assert.Equal("catalog.product_has_orders", deleted.Failure!.Code);
+        var again = await service.DeleteProductAsync(product.Id);
+        Assert.False(again.IsSuccess);
+        Assert.Equal("catalog.not_found", again.Failure!.Code);
+        Assert.Equal(404, again.Failure.HttpStatus);
     }
 
     // ------------------------------------------------------------------ B-25(b)

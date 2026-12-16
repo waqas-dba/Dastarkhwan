@@ -44,11 +44,11 @@ public static class OrdersServiceCollectionExtensions
         // scoped OrderService (its session operations share the creation
         // path, the guards and the tenant context).
         services.AddScoped<ITableSessionService>(sp => sp.GetRequiredService<OrderService>());
-        // D-128 (B-21(a)/B-25(a)): the platform erasure surface and the
-        // placement-reference port Catalog's hard-delete guard consumes
-        // through the Integration bridge — same scoped service.
+        // D-128 (B-21(a)): the platform erasure surface — same scoped
+        // service. (The B-25(a) placement-reference port retired
+        // 2026-12-16: ordered products are permanently deletable, so
+        // Catalog no longer asks Orders about order history.)
         services.AddScoped<IOrderDataErasureService>(sp => sp.GetRequiredService<OrderService>());
-        services.AddScoped<IOrderPlacementReferenceChecker>(sp => sp.GetRequiredService<OrderService>());
         // D-127 (B-17/B-19): the platform-support reads and the CSV export
         // sit on the same scoped OrderService (shared guards, shared list
         // filters, shared projections).

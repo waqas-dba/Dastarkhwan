@@ -175,9 +175,6 @@ public static class IntegrationServiceCollectionExtensions
             new OrdersTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
         services.TryAddScoped<IOrdersStaffMembershipChecker>(sp =>
             new OrdersStaffMembershipCheckerBridge(sp.GetRequiredService<ITenantMembershipReader>()));
-        // Catalog's hard-delete guard port (B-25(a), D-128): Orders is the
-        // authority for order history; this adapter gives Catalog its own
-        // port over Orders' placement-reference contract.
         // Delivery module ports (extraction): permission/tenant-status
         // bridges in the same shape as Store/Orders, plus the branch,
         // order, membership and entitlement adapters over the owning
@@ -194,8 +191,6 @@ public static class IntegrationServiceCollectionExtensions
             new DeliveryOrderBridge(sp.GetRequiredService<IOrderDeliveryFactsReader>()));
         services.TryAddScoped<IDeliveryEntitlementPort>(sp =>
             new DeliveryEntitlementBridge(sp.GetService<ISubscriptionEntitlementReader>()));
-        services.TryAddScoped<ICatalogOrderedProductChecker>(sp =>
-            new CatalogOrderedProductCheckerBridge(sp.GetRequiredService<IOrderPlacementReferenceChecker>()));
         // D-149 Payments ports + Orders' COD lifecycle view + B-10 usage.
         services.TryAddScoped<IPaymentsPermissionChecker>(sp =>
             new PaymentsPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
@@ -399,22 +394,6 @@ public static class IntegrationServiceCollectionExtensions
             => _inner.HasPlatformPermissionAsync(permission, ct);
     }
 
-    // Orders is the authority for order history; this adapter only gives the
-    // Catalog module its own port for the hard-delete guard (B-25(a), D-128).
-    // Fail closed: an unanswerable check answers "ordered", so the product is
-    // never deleted on uncertainty (Catalog's delete path also guards, this
-    // is the bridge-level twin).
-    private sealed class CatalogOrderedProductCheckerBridge : ICatalogOrderedProductChecker
-    {
-        private readonly IOrderPlacementReferenceChecker _inner;
-        public CatalogOrderedProductCheckerBridge(IOrderPlacementReferenceChecker inner) => _inner = inner;
-
-        public async Task<bool> HasOrdersAsync(Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default)
-        {
-            try { return await _inner.AnyOrderReferencesPlacementsAsync(tenantId, menuItemIds, ct); }
-            catch (Exception) when (!ct.IsCancellationRequested) { return true; }
-        }
-    }
     private sealed class DeliveryPermissionCheckerBridge : IDeliveryPermissionChecker
     {
         private readonly IPermissionChecker _inner;

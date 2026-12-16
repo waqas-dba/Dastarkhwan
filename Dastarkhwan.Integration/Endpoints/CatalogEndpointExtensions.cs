@@ -42,10 +42,11 @@ public static class CatalogEndpointExtensions
         group.MapPost("/products/{productId:guid}/copy", async (Guid productId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.CopyProductAsync(productId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
-        // Hard delete (B-25(a), D-128): never-ordered products only — the
-        // service guards on order references and answers
-        // catalog.product_has_orders for anything with order history, where
-        // deactivate stays the path.
+        // Permanent delete (B-25(a), D-128; owner reversal 2026-12-16):
+        // ordered products delete too — order history is snapshot-based.
+        // A product inside a deal answers catalog.product_in_deal (409)
+        // naming the deal(s); the deleted food stops selling from the
+        // live menu immediately (live existence check, no republish).
         group.MapDelete("/products/{productId:guid}", async (Guid productId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.DeleteProductAsync(productId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");

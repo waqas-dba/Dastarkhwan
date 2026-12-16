@@ -28,7 +28,6 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly ILogger<CatalogService>? _logger;
     private readonly IBranchResolver? _branches;
     private readonly ISubscriptionEntitlementReader? _entitlements;
-    private readonly ICatalogOrderedProductChecker? _orderedProducts;
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
     private readonly IValidator<CreateCatalogProductRequest> _createProductValidator;
@@ -56,7 +55,6 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         IStoreResolver? stores = null, ICatalogPermissionChecker? permissions = null,
         ICatalogTenantStatusChecker? tenantStatus = null, ILogger<CatalogService>? logger = null,
         IBranchResolver? branches = null, ISubscriptionEntitlementReader? entitlements = null,
-        ICatalogOrderedProductChecker? orderedProducts = null,
         IValidator<CreateCatalogProductRequest>? createProductValidator = null,
         IValidator<UpdateCatalogProductRequest>? updateProductValidator = null,
         IValidator<CreateCatalogMenuRequest>? createMenuValidator = null,
@@ -107,10 +105,6 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         _bulkPriceValidator = bulkPriceValidator ?? new BulkPriceRequestValidator();
         _stageImportRowsValidator = stageImportRowsValidator ?? new StageCatalogImportRowsRequestValidator();
         _reorderMenuValidator = reorderMenuValidator ?? new ReorderCatalogMenuRequestValidator();
-        // B-25(a): the hard-delete guard's Orders port — appended optional like
-        // every other port; absent means the guard fails closed (no delete of
-        // a placed product), never open.
-        _orderedProducts = orderedProducts;
         // Optional logger (the Store/Subscription precedent): null in direct test
         // construction, supplied by DI in the host. Logging sits at lifecycle and
         // mutation decision points only and never carries sensitive values.

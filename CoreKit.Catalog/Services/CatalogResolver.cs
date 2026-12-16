@@ -84,8 +84,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var published = await LoadPublishedAsync(store, branch: null, ct);
         if (published is null) return null;
         var (menu, content) = published.Value;
-        var finishedDeals = await FinishedDealMenuItemIdsAsync(store.TenantId, store.StoreId, content, ct);
-        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel, finishedDeals);
+        var live = await LiveMenuStateAsync(store.TenantId, store.StoreId, content, ct);
+        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel, live);
     }
 
     public async Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(
@@ -100,8 +100,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var published = await LoadPublishedAsync(store, branch, ct);
         if (published is null) return null;
         var (menu, content) = published.Value;
-        var finishedDeals = await FinishedDealMenuItemIdsAsync(store.TenantId, store.StoreId, content, ct);
-        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, finishedDeals);
+        var live = await LiveMenuStateAsync(store.TenantId, store.StoreId, content, ct);
+        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, live);
     }
 
     /// <summary>Store visibility + the digital-menu entitlement: both legs must
@@ -230,44 +230,65 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         return menu is null || content is null ? null : (menu, content);
     }
 
+    /// <summary>The live legs over a frozen snapshot, by MenuItemId:
+    /// items whose product has been permanently DELETED (absent from
+    /// the catalog — gone from display, refused at validation) and
+    /// deals FINISHED by a deactivated/missing component (greyed,
+    /// refused at validation).</summary>
+    private sealed record LiveMenuState(
+        HashSet<Guid> DeletedMenuItemIds, HashSet<Guid> FinishedDealMenuItemIds);
+
     /// <summary>
-    /// Deal availability is LIVE, not frozen (2026-12-15): the composition
-    /// is frozen in the snapshot, but a component product deactivated
-    /// after publish makes the deal Finished — shown greyed, never
-    /// orderable — until the component is reactivated or the menu is
-    /// republished. ONE query for every component id in the snapshot
-    /// (empty when the menu has no deals: the common read pays nothing).
-    /// Answers the MenuItemIds of finished deals. Fail-closed: a
-    /// component that no longer resolves as an active product of this
-    /// store counts as inactive.
+    /// Two availability legs are LIVE, not frozen in the snapshot:
+    ///  • Permanent deletion (owner reversal 2026-12-16): a product
+    ///    deleted after publish stops selling immediately — absent
+    ///    from the public/staff display, refused by order validation
+    ///    — without forcing a republish. The snapshot row itself is
+    ///    history and is never rewritten. Scoped precisely to
+    ///    MISSING products: a merely deactivated product keeps the
+    ///    explicit-publish semantics (it sells until Put live),
+    ///    exactly as before.
+    ///  • Deal availability (2026-12-15): the composition is frozen,
+    ///    but a component product deactivated (or missing) after
+    ///    publish makes the deal Finished until the component is
+    ///    reactivated or the menu is republished.
+    /// ONE set-based query for every product id the snapshot names
+    /// (items + deal components) — no N+1, no order reads. Fail-
+    /// closed: an id that does not resolve as a product of this
+    /// tenant/store counts as deleted/inactive.
     /// </summary>
-    private async Task<HashSet<Guid>> FinishedDealMenuItemIdsAsync(
+    private async Task<LiveMenuState> LiveMenuStateAsync(
         Guid tenantId, Guid storeId, CatalogPublishedContent content, CancellationToken ct)
     {
-        var dealItems = content.Sections.SelectMany(x => x.Items)
-            .Concat(content.UnsectionedItems)
-            .Where(x => x.IsDeal)
-            .ToArray();
-        if (dealItems.Length == 0) return new HashSet<Guid>();
-        var componentIds = dealItems
-            .SelectMany(x => x.Components ?? Array.Empty<CatalogPublishedDealComponent>())
-            .Select(c => c.ProductId).Distinct().ToArray();
-        var activeIds = componentIds.Length == 0
-            ? new HashSet<Guid>()
-            : (await _db.Products.IgnoreQueryFilters().AsNoTracking()
-                .Where(x => x.TenantId == tenantId && x.StoreId == storeId
-                    && componentIds.Contains(x.Id) && x.IsActive)
-                .Select(x => x.Id).ToListAsync(ct)).ToHashSet();
-        return dealItems
-            .Where(x => x.Components is null
-                || x.Components.Any(c => !activeIds.Contains(c.ProductId)))
+        var items = content.Sections.SelectMany(x => x.Items)
+            .Concat(content.UnsectionedItems).ToArray();
+        if (items.Length == 0)
+            return new LiveMenuState(new HashSet<Guid>(), new HashSet<Guid>());
+        var dealItems = items.Where(x => x.IsDeal).ToArray();
+        var productIds = items.Select(x => x.ProductId)
+            .Concat(dealItems.SelectMany(
+                x => x.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                .Select(c => c.ProductId))
+            .Distinct().ToArray();
+        var liveProducts = (await _db.Products.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.StoreId == storeId
+                && productIds.Contains(x.Id))
+            .Select(x => new { x.Id, x.IsActive }).ToListAsync(ct))
+            .ToDictionary(x => x.Id, x => x.IsActive);
+        var deleted = items
+            .Where(x => !liveProducts.ContainsKey(x.ProductId))
             .Select(x => x.MenuItemId).ToHashSet();
+        var finishedDeals = dealItems
+            .Where(x => x.Components is null
+                || x.Components.Any(c => !liveProducts.TryGetValue(c.ProductId, out var active) || !active))
+            .Select(x => x.MenuItemId).ToHashSet();
+        return new LiveMenuState(deleted, finishedDeals);
     }
 
     private static CatalogPublicMenuDto ProjectPublicMenu(
         string storeName, string? branchCode, string? branchName,
         PublishedMenuMeta menu, CatalogPublishedContent content, Guid? branchId,
-        CatalogChannel? channel, IReadOnlySet<Guid> finishedDealMenuItemIds)
+        CatalogChannel? channel, LiveMenuState live)
     {
         // The projected sections (D-123): the unsectioned items lead (when any
         // are displayable), then the named sections in display order — sections
@@ -302,17 +323,28 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             for (var i = 0; i < agnosticOrderable[s].Items.Count; i++)
                 codeByItem[agnosticOrderable[s].Items[i]] =
                     ItemOrderCode(menu.PublishedVersion, s, i);
+        // A permanently deleted product is ABSENT from the display
+        // projection (it no longer exists to grey out), but KEEPS its
+        // position in the orderable projection above — the finished-
+        // deal discipline: removing it would shift every later item's
+        // order code inside one published version, and a cart minted
+        // before the deletion would silently name a different dish.
+        // With the position reserved, that cart's code still resolves
+        // to the deleted item and validation refuses it
+        // item_unavailable; no code ever re-points.
         var agnosticDisplay = ProjectSections(
-            content, branchId, channel: null, includeSoldOut: true);
+            content, branchId, channel: null, includeSoldOut: true,
+            excludedMenuItemIds: live.DeletedMenuItemIds);
         for (var s = 0; s < agnosticDisplay.Count; s++)
             for (var i = 0; i < agnosticDisplay[s].Items.Count; i++)
                 if (!agnosticDisplay[s].Items[i].IsAvailable
-                    || finishedDealMenuItemIds.Contains(agnosticDisplay[s].Items[i].MenuItemId))
+                    || live.FinishedDealMenuItemIds.Contains(agnosticDisplay[s].Items[i].MenuItemId))
                     codeByItem[agnosticDisplay[s].Items[i]] =
                         SoldOutDisplayCode(menu.PublishedVersion, s, i);
         var projected = channel is null
             ? agnosticDisplay
-            : ProjectSections(content, branchId, channel, includeSoldOut: true);
+            : ProjectSections(content, branchId, channel, includeSoldOut: true,
+                excludedMenuItemIds: live.DeletedMenuItemIds);
         var sections = new List<CatalogPublicMenuSectionDto>();
         foreach (var (name, items) in projected)
         {
@@ -374,10 +406,13 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     itemCode,
                     // The branch leg already filtered (branch-off items are
                     // absent), so the effective availability in this context
-                    // IS the published item leg — plus the live deal leg: a
-                    // deal with a deactivated component is Finished.
+                    // IS the published item leg — plus the live legs: a
+                    // deal with a deactivated component is Finished, and a
+                    // deleted product is already absent from this display
+                    // projection (the deleted leg is belt-and-braces).
                     IsAvailable: item.IsAvailable
-                        && !finishedDealMenuItemIds.Contains(item.MenuItemId),
+                        && !live.FinishedDealMenuItemIds.Contains(item.MenuItemId)
+                        && !live.DeletedMenuItemIds.Contains(item.MenuItemId),
                     OriginalPrice: originalPrice,
                     OriginalDisplayPrice: originalDisplayPrice,
                     DiscountEnabled: item.DiscountEnabled,
@@ -426,15 +461,15 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// </summary>
     private static List<(string? Name, List<CatalogPublishedItem> Items)> ProjectSections(
         CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null,
-        bool includeSoldOut = false)
+        bool includeSoldOut = false, IReadOnlySet<Guid>? excludedMenuItemIds = null)
     {
         var sections = new List<(string? Name, List<CatalogPublishedItem> Items)>();
-        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, channel, includeSoldOut);
+        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, channel, includeSoldOut, excludedMenuItemIds);
         if (unsectioned.Count > 0)
             sections.Add((null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
         {
-            var items = ProjectItems(section.Items, branchId, channel, includeSoldOut);
+            var items = ProjectItems(section.Items, branchId, channel, includeSoldOut, excludedMenuItemIds);
             if (items.Count > 0)
                 sections.Add((section.Name, items));
         }
@@ -443,11 +478,19 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
 
     private static List<CatalogPublishedItem> ProjectItems(
         IReadOnlyList<CatalogPublishedItem> items, Guid? branchId,
-        CatalogChannel? channel = null, bool includeSoldOut = false)
+        CatalogChannel? channel = null, bool includeSoldOut = false,
+        IReadOnlySet<Guid>? excludedMenuItemIds = null)
     {
         var result = new List<CatalogPublishedItem>();
         foreach (var item in items)
         {
+            // Permanently deleted product (2026-12-16): absent from
+            // every projection the caller marks excluded (the display
+            // projections). The ORDERABLE projection never excludes —
+            // it is the order-code address space, and positions inside
+            // one published version never shift (see ProjectPublicMenu).
+            if (excludedMenuItemIds is not null
+                && excludedMenuItemIds.Contains(item.MenuItemId)) continue;
             // The item-level (sold-out) leg: the ONE leg the display
             // projection relaxes. The orderable projection keeps it, so a
             // sold-out item has no orderable address (see ProjectPublicMenu).
@@ -576,10 +619,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
 
         // The SAME orderable projection the public menu minted codes
-        // from. A Finished deal keeps its position there (see
-        // ProjectItems), so a code minted before its component was
-        // deactivated still resolves to the deal — and validation then
-        // refuses it item_unavailable — never to a different dish.
+        // from. A Finished deal and a permanently deleted product keep
+        // their positions there (see ProjectItems), so a code minted
+        // before the deactivation/deletion still resolves to that
+        // item — and validation then refuses it item_unavailable —
+        // never to a different dish.
         var sections = ProjectSections(content, request.BranchId);
         var resolved = new List<CatalogOrderLineRequest>(request.Lines.Count);
         foreach (var line in request.Lines)
@@ -652,8 +696,15 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         using var _ = _rls?.EnterSystem();
         var (menu, content, _) = await LoadPublishedCoreAsync(tenantId, storeId, branchId, ct);
         if (menu is null || content is null) return null;
+        // Permanently deleted products are absent here too (2026-12-16):
+        // this read names NEW order lines, and a deleted food can no
+        // longer be sold. (Placed orders carry their own snapshots and
+        // never read this.) Deactivated products stay — publish
+        // semantics unchanged.
+        var live = await LiveMenuStateAsync(tenantId, storeId, content, ct);
         var rawItems = content.Sections.SelectMany(s => s.Items)
             .Concat(content.UnsectionedItems)
+            .Where(i => !live.DeletedMenuItemIds.Contains(i.MenuItemId))
             .GroupBy(i => i.MenuItemId)
             .Select(g => g.First())
             .ToArray();
@@ -729,10 +780,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             .Concat(content.UnsectionedItems)
             .GroupBy(i => i.MenuItemId)
             .ToDictionary(g => g.Key, g => g.First());
-        // Deal (2026-12-15): live component availability, one query —
-        // a deal whose component was deactivated after publish refuses
-        // as item_unavailable, exactly as the public menu greys it.
-        var finishedDeals = await FinishedDealMenuItemIdsAsync(
+        // Live legs, one query: a deal whose component was deactivated
+        // after publish (2026-12-15) and a product permanently deleted
+        // after publish (2026-12-16) both refuse as item_unavailable,
+        // exactly as the public menu greys/hides them. This is the
+        // delete-vs-order arbitrator: an order validated before the
+        // delete commits keeps its snapshot; validation after the
+        // delete commits refuses the deleted food. No lock needed.
+        var live = await LiveMenuStateAsync(
             request.TenantId, request.StoreId, content, ct);
 
         var lines = new List<CatalogValidatedLine>();
@@ -750,7 +805,9 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // Availability composition (decision 4): item leg, branch leg,
             // channel leg — each is a distinct failure so the Order module can
             // tell the customer precisely what cannot be sold and why.
-            if (!item.IsAvailable || finishedDeals.Contains(item.MenuItemId))
+            if (!item.IsAvailable
+                || live.FinishedDealMenuItemIds.Contains(item.MenuItemId)
+                || live.DeletedMenuItemIds.Contains(item.MenuItemId))
                 return CatalogOrderValidationResult.Invalid("catalog.item_unavailable");
             CatalogPublishedBranchOverride? branchOverride = request.BranchId is { } bid
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == bid)

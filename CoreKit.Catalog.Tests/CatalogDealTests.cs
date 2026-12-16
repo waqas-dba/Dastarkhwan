@@ -410,11 +410,15 @@ public sealed class CatalogDealTests : IDisposable
             "Guard Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 1), Component(drink.Id, 1) }))).Value!;
 
-        // A component inside a deal cannot be hard-deleted.
+        // A component inside a deal cannot be deleted — and the
+        // refusal names the blocking deal (2026-12-16) in plain words
+        // plus its id, so the merchant knows exactly what to fix.
         var refused = await service.DeleteProductAsync(burger.Id);
         Assert.False(refused.IsSuccess);
         Assert.Equal("catalog.product_in_deal", refused.Failure!.Code);
         Assert.Equal(409, refused.Failure.HttpStatus);
+        Assert.Contains("Guard Deal", refused.Failure.Message);
+        Assert.Contains(deal.Id, refused.Failure.OffendingIds!);
 
         // Deleting the deal cascades its composition; then the component
         // deletes cleanly.

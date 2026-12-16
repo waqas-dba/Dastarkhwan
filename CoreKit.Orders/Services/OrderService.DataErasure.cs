@@ -5,15 +5,14 @@ using Microsoft.EntityFrameworkCore;
 namespace CoreKit.Orders.Services;
 
 /// <summary>
-/// OrderService — tenant data erasure (B-21(a), D-128) and the placement
-/// reference check behind Catalog's hard-delete guard (B-25(a)). Erasure is
+/// OrderService — tenant data erasure (B-21(a), D-128). Erasure is
 /// a PLATFORM operation: it runs under an explicit tenant (a platform actor
 /// has no ambient tenant), it anonymises only customer-identifying fields,
 /// and it writes its audit row in the same transaction. Financial records —
 /// subtotals, discounts, tax, totals, payments, refunds — are never touched:
 /// the tenant's books stay reconcilable after its customers are forgotten.
 /// </summary>
-public sealed partial class OrderService : IOrderDataErasureService, IOrderPlacementReferenceChecker
+public sealed partial class OrderService : IOrderDataErasureService
 {
     /// <summary>The replacement customer name on an anonymised order: a fixed
     /// marker, so a second erasure recognises already-erased rows and the
@@ -153,21 +152,5 @@ public sealed partial class OrderService : IOrderDataErasureService, IOrderPlace
             return OrdersResult<OrderDataErasureResultDto>.Success(
                 new OrderDataErasureResultDto(request.TenantId, anonymised, sessionsAnonymised, now));
         });
-    }
-
-    /// <summary>The placement-reference check (B-25(a)): true when any order
-    /// of the named tenant carries a line naming one of the placements.
-    /// OrderItem rows are children reached through their order (the grandchild
-    /// discipline), so the tenant leg joins through ORD_Orders under an
-    /// explicit tenant.</summary>
-    public async Task<bool> AnyOrderReferencesPlacementsAsync(
-        Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default)
-    {
-        if (menuItemIds is null || menuItemIds.Count == 0) return false;
-        var ids = menuItemIds.Distinct().ToArray();
-        return await _db.OrderItems.IgnoreQueryFilters()
-            .AnyAsync(x => ids.Contains(x.MenuItemId)
-                && _db.Orders.IgnoreQueryFilters()
-                    .Any(o => o.Id == x.OrderId && o.TenantId == tenantId), ct);
     }
 }

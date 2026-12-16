@@ -6,9 +6,11 @@ namespace CoreKit.Catalog.Domain;
 /// A reusable food or drink definition (spec §7.1, D-076): the tenant-store's
 /// product identity, independent of every menu placement. TenantId and StoreId are
 /// carried on the row so the fail-closed tenant query filter applies directly (the
-/// Store discipline). Products are never hard-deleted — end-of-life is
-/// deactivation — because published snapshots and future order history refer to
-/// them by id.
+/// Store discipline). A product may be permanently deleted even after it
+/// has been ordered (owner reversal 2026-12-16): order lines snapshot the
+/// name/variant/modifiers/prices as sold and carry no FK back here, and
+/// the published-menu reads live-check product existence, so a deleted
+/// food stops selling at once while history stays intact.
 /// </summary>
 public sealed class CatalogProduct
 {

@@ -6,7 +6,8 @@ using Microsoft.Extensions.Logging;
 namespace CoreKit.Catalog.Services;
 
 /// <summary>
-/// CatalogService — copy/duplicate (B-23) and hard delete (B-25(a)), D-128.
+/// CatalogService — copy/duplicate (B-23) and permanent delete (B-25(a),
+/// D-128; order-history rule reversed by the owner 2026-12-16).
 /// Copy is a deep copy under a new identity EXCEPT add-on groups, which
 /// are SHARED since reusable groups (2026-12-16): the copy is assigned
 /// the same store-level groups, so a later group edit changes both
@@ -249,9 +250,23 @@ public sealed partial class CatalogService
     }
 
     // ---------------------------------------------------------------------------
-    // Hard delete (B-25(a))
+    // Permanent delete (B-25(a); owner reversal 2026-12-16)
     // ---------------------------------------------------------------------------
 
+    /// <summary>Permanently deletes a product, ordered or not. Order
+    /// history is snapshot-complete (name/variant/modifiers/deal
+    /// components/prices as sold) and no order table holds an FK to
+    /// Catalog, so history needs no protection from this delete — the
+    /// former catalog.product_has_orders guard and its Orders checker
+    /// port are retired. The one remaining refusal is a product inside
+    /// a deal (409 catalog.product_in_deal, naming the deal(s)): the
+    /// owner updates or deletes the deal first, so a live bundle never
+    /// silently changes contents. Everything the product owns goes in
+    /// the same single save; published snapshot rows are history and
+    /// are NOT rewritten — the public/staff/validator reads live-check
+    /// product existence, so the deleted food stops selling from the
+    /// live menu immediately, without a forced republish. A repeat
+    /// delete answers the plain store-scoped 404.</summary>
     public async Task<CatalogResult<bool>> DeleteProductAsync(Guid productId, CancellationToken ct = default)
     {
         var (failure, scope) = await ResolveScopeAsync<bool>(
@@ -261,47 +276,51 @@ public sealed partial class CatalogService
         if (row is null) return Fail<bool>("catalog.not_found", "Product was not found.", 404);
 
         // Deal (2026-12-15): a product inside a deal cannot be deleted
-        // under it — delete the deal first (or remove this food from the
-        // deal). Deactivation stays allowed and makes the deal Finished.
-        if (await _db.DealComponents.AnyAsync(x => x.ComponentProductId == productId, ct))
-            return Fail<bool>("catalog.product_in_deal",
-                "This food is inside a deal and cannot be deleted. Delete the deal first, or remove this food from the deal.", 409);
-
-        // The guard: a product that has been ordered is NEVER hard-deleted —
-        // order history snapshots name it, and deactivation is its path. The
-        // question is asked over the product's placements (order lines name
-        // placements, not products) through the Orders port, and it fails
-        // CLOSED: no checker wired, or a checker that throws, refuses the
-        // delete exactly like a positive answer.
-        var placements = await _db.MenuItems.Where(x => x.ProductId == productId).ToListAsync(ct);
-        if (placements.Count > 0)
+        // under it — delete the deal first (or remove this food from
+        // the deal). The refusal names the blocking deal(s) in plain
+        // words and carries their ids as the failure's offending ids
+        // (the A-08 shape the endpoint already maps to itemIds), so
+        // the merchant is never left guessing which deal to fix.
+        // Deactivation stays allowed and makes the deal Finished.
+        var blockingDealIds = await _db.DealComponents.AsNoTracking()
+            .Where(x => x.ComponentProductId == productId)
+            .Select(x => x.DealProductId).Distinct().ToArrayAsync(ct);
+        if (blockingDealIds.Length > 0)
         {
-            bool hasOrders;
-            if (_orderedProducts is null) hasOrders = true;
-            else
-            {
-                try
-                {
-                    hasOrders = await _orderedProducts.HasOrdersAsync(
-                        scope.TenantId, placements.Select(x => x.Id).ToArray(), ct);
-                }
-                catch (Exception) when (!ct.IsCancellationRequested)
-                {
-                    hasOrders = true;
-                }
-            }
-            if (hasOrders)
-                return Fail<bool>("catalog.product_has_orders",
-                    "This product has been ordered and cannot be deleted; deactivate it instead.", 409);
+            var dealNames = await _db.Products.AsNoTracking()
+                .Where(x => blockingDealIds.Contains(x.Id)
+                    && x.StoreId == scope!.Store.StoreId)
+                .OrderBy(x => x.Name).Select(x => x.Name).ToArrayAsync(ct);
+            var named = dealNames.Length > 0
+                ? $" It is inside: {string.Join(", ", dealNames.Select(n => $"\"{n}\""))}."
+                : string.Empty;
+            return CatalogResult<bool>.Fail("catalog.product_in_deal",
+                $"This food is inside a deal and cannot be deleted.{named} Delete the deal first, or remove this food from the deal.",
+                409, blockingDealIds);
         }
 
-        // Never ordered: the product and everything it owns go — placements
-        // (their branch overrides cascade) and variants (cascade). Add-on
-        // groups are shared (2026-12-16): a group used ONLY by this food
-        // is deleted with it; a shared group survives with only this
-        // food's assignment removed and its origin cleared.
+        // The product and everything it owns go in ONE save (atomic):
+        // placements with their branch sold-here/price overrides,
+        // variants, add-on assignments, a deleted deal's own
+        // composition, and the product row. Add-on groups are shared
+        // (2026-12-16): a group used ONLY by this food is deleted with
+        // it (modifiers + branch choice prices included); a shared
+        // group survives with only this food's assignment removed and
+        // its origin cleared. Rows are removed explicitly rather than
+        // left to FK cascades, so every provider behaves identically.
+        var placements = await _db.MenuItems.Where(x => x.ProductId == productId).ToListAsync(ct);
         var menuIds = placements.Select(x => x.MenuId).Distinct().ToArray();
-        _db.MenuItems.RemoveRange(placements);
+        if (placements.Count > 0)
+        {
+            var placementIds = placements.Select(x => x.Id).ToArray();
+            var branchOverrides = await _db.BranchItemOverrides
+                .Where(x => placementIds.Contains(x.MenuItemId)).ToListAsync(ct);
+            _db.BranchItemOverrides.RemoveRange(branchOverrides);
+            _db.MenuItems.RemoveRange(placements);
+        }
+        var variants = await _db.ProductVariants
+            .Where(x => x.ProductId == productId).ToListAsync(ct);
+        _db.ProductVariants.RemoveRange(variants);
         var groupIds = (await AssignedGroupIdsForProductAsync(productId, ct)).ToArray();
         if (groupIds.Length > 0)
         {
@@ -341,15 +360,41 @@ public sealed partial class CatalogService
         var ownComponents = await _db.DealComponents
             .Where(x => x.DealProductId == productId).ToListAsync(ct);
         _db.DealComponents.RemoveRange(ownComponents);
+        // Staged import rows matched to this food must not dangle at a
+        // deleted id: clear the match in the same save (an undecided
+        // row then confirms as a new food; an explicit update-matched
+        // row fails that row safely, exactly as a dangling match did).
+        var matchedImportRows = await _db.ImportRows
+            .Where(x => x.MatchedProductId == productId
+                && x.Session.TenantId == scope!.TenantId
+                && x.Session.StoreId == scope.Store.StoreId)
+            .ToListAsync(ct);
+        foreach (var importRow in matchedImportRows)
+            importRow.MatchedProductId = null;
         _db.Products.Remove(row);
         if (menuIds.Length > 0)
         {
             var menus = await _db.Menus.Where(x => menuIds.Contains(x.Id)).ToListAsync(ct);
             foreach (var menu in menus) TouchMenu(menu);
         }
-        StageAudit(scope.Store.StoreId, "catalog.product_deleted", "product", row.Id, null);
-        if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
-        _logger?.LogInformation("Catalog product {ProductId} hard-deleted in store {StoreId}.",
+        // The audit reason carries the product name (the deleted-row
+        // convention: section/group/variant/modifier deletes do the
+        // same) — after permanent deletion this row is the record of
+        // WHAT was removed, not only which id.
+        StageAudit(scope.Store.StoreId, "catalog.product_deleted", "product", row.Id, row.Name);
+        if (await TrySaveAsync<bool>(ct) is { } conflict)
+        {
+            // A simultaneous duplicate delete loses the concurrency
+            // race on the product/menu stamps; when the product is
+            // already gone the outcome is the same plain 404 a
+            // sequential repeat delete answers — never a 409 for a
+            // food that no longer exists. A conflict with the product
+            // still present is a genuine concurrent edit: keep the 409.
+            return await ProductRowAsync(scope, productId, ct) is null
+                ? Fail<bool>("catalog.not_found", "Product was not found.", 404)
+                : conflict;
+        }
+        _logger?.LogInformation("Catalog product {ProductId} permanently deleted in store {StoreId}.",
             row.Id, scope.Store.StoreId);
         return CatalogResult<bool>.Success(true);
     }

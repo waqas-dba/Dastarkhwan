@@ -376,14 +376,21 @@ public interface ICatalogService
     /// goes live accidentally.</summary>
     Task<CatalogResult<CatalogProductDetailDto>> CopyProductAsync(Guid productId, CancellationToken ct = default);
 
-    /// <summary>Hard-deletes a product (B-25(a), D-128): allowed only when the
-    /// product has never been ordered — the guard runs over the product's menu
-    /// placements through <see cref="ICatalogOrderedProductChecker"/>. A
-    /// product with order history answers catalog.product_has_orders (409)
-    /// and deactivation remains its end-of-life path. The product's own
-    /// placements and variants are removed with it; add-on groups used only
-    /// by this product are removed, groups shared with other foods survive
-    /// (only this product's assignment goes).</summary>
+    /// <summary>Permanently deletes a product (B-25(a), D-128; owner
+    /// reversal 2026-12-16): allowed even when the product has been
+    /// ordered — order lines snapshot name/variant/modifiers/prices as
+    /// sold and hold no FK to Catalog, so history is untouched. The one
+    /// refusal is a product inside a deal: catalog.product_in_deal
+    /// (409), naming the blocking deal(s) in the message and carrying
+    /// their ids as offending ids; delete/update the deal first. The
+    /// product's placements (with branch overrides), variants and own
+    /// deal composition are removed with it in one save; add-on groups
+    /// used only by this product are removed, groups shared with other
+    /// foods survive (only this product's assignment goes). Published
+    /// snapshot rows are kept as history, but the live reads check
+    /// product existence, so the deleted food stops selling from the
+    /// live menu immediately without a republish. A repeat delete
+    /// answers catalog.not_found (404).</summary>
     Task<CatalogResult<bool>> DeleteProductAsync(Guid productId, CancellationToken ct = default);
 
     // Menus ----------------------------------------------------------------
@@ -662,20 +669,6 @@ public static class CatalogPermissionNames
 public interface ICatalogTenantStatusChecker
 {
     Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default);
-}
-
-/// <summary>
-/// Answers whether any order references a set of menu placements, for the
-/// hard-delete guard (B-25(a), D-128). Orders is the authority for order
-/// history, so the implementation is provided by Orders through Integration —
-/// Catalog never touches Orders' tables; order lines name placements
-/// (MenuItemId), so the question is asked over the product's placement ids.
-/// Fail-closed by contract: the delete path treats "no checker wired" and a
-/// throwing checker exactly like "ordered" — the product is NOT deleted.
-/// </summary>
-public interface ICatalogOrderedProductChecker
-{
-    Task<bool> HasOrdersAsync(Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default);
 }
 
 /// <summary>

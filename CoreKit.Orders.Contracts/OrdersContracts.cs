@@ -1407,19 +1407,6 @@ public interface IOrdersTenantStatusChecker
     Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default);
 }
 
-/// <summary>
-/// Answers whether any order line references one of a set of menu placements,
-/// for Catalog's hard-delete guard (B-25(a), D-128). Order lines name
-/// placements (MenuItemId), never products, so the question is asked over
-/// placement ids under an explicit tenant. Consumed by Catalog through the
-/// Integration bridge (ICatalogOrderedProductChecker) — the modules never
-/// reference each other's contracts directly beyond this Orders-owned port.
-/// </summary>
-public interface IOrderPlacementReferenceChecker
-{
-    Task<bool> AnyOrderReferencesPlacementsAsync(Guid tenantId, IReadOnlyList<Guid> menuItemIds, CancellationToken ct = default);
-}
-
 // ---------------------------------------------------------------------------
 // Tenant data erasure (B-21(a), D-128 — PRD §7 retention/privacy controls)
 // ---------------------------------------------------------------------------

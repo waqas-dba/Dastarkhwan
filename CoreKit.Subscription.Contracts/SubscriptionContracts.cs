@@ -197,7 +197,14 @@ public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, Pla
 /// platform-granted trial is the audited exception, D-027). It is false for
 /// the episode that itself first trialled, so a Pending row with
 /// TrialAlreadyUsed on a plan with trial days reads exactly as "no trial —
-/// already used".</summary>
+/// already used". PendingPlanId (2026-12-16, additive) is the pending
+/// target version's owning plan id — the stable identity readers match a
+/// scheduled change against, where PendingPlanName is only a display
+/// snapshot (two plans can share a name, and a cycle-only change targets
+/// the current plan itself); null exactly when no change is pending.
+/// CancellationReason (2026-12-16, additive) projects the stored reason
+/// recorded with a scheduled/performed cancellation (cleaned, max 500);
+/// null when none was given or the cancellation was undone.</summary>
 public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId, Guid PlanVersionId, string PlanName,
     int PlanVersion, SubscriptionStatus Status, BillingCycle BillingCycle, decimal AgreedPrice, string Currency,
     DateTime StartsAtUtc, DateTime? CurrentPeriodEndsAtUtc, DateTime? TrialEndsAtUtc, DateTime? GraceEndsAtUtc,
@@ -210,7 +217,9 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     // Audit B-07 (additive): the entitlement reader's effective status at
     // read time, which can differ from the stored Status between period/
     // grace end and the next lifecycle sweep.
-    SubscriptionStatus? EffectiveStatus = null);
+    SubscriptionStatus? EffectiveStatus = null,
+    // Plan & Bills follow-ups (2026-12-16, additive): see the summary above.
+    Guid? PendingPlanId = null, string? CancellationReason = null);
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = true);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,

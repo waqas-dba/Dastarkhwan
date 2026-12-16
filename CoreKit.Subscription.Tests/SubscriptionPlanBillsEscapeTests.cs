@@ -691,6 +691,118 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
             .Where(x => x.TenantId == tenantId && x.Operation == "subscription.expired").ToListAsync());
     }
 
+    // -------- Plan & Bills follow-ups (2026-12-16): summary identity fields --------
+
+    [Fact]
+    public async Task Pending_change_summary_carries_the_target_plan_id_and_withdraw_clears_it()
+    {
+        var (basic, pro) = await CreatePlansAsync();
+        var tenantId = Guid.NewGuid();
+        var before = await ActivatePaidSubscriptionAsync(tenantId, basic, "summary-pending-id");
+        Assert.Null(before.PendingPlanId); // nothing scheduled yet
+        Assert.Null(before.CancellationReason);
+        var proPlanId = await PlanIdOfAsync(pro);
+        Assert.NotEqual(before.PlanId, proPlanId);
+
+        var scheduled = await _service.RequestChangeAsync(
+            new ChangePlanRequest(pro, BillingCycle.Annual, AtNextRenewal: true, Reason: "moving up"));
+        Assert.True(scheduled.IsSuccess);
+        // The mutation response identifies the target PLAN, not just its
+        // version/name, so readers never match a scheduled change by name.
+        Assert.Equal(proPlanId, scheduled.Value!.PendingPlanId);
+        Assert.Equal(pro, scheduled.Value.PendingPlanVersionId);
+        // TermsReason still records the change reason (unchanged behaviour).
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal("moving up", row.TermsReason);
+
+        // The plain read and both list projections (platform list, tenant
+        // history) carry the same identity.
+        var current = await _service.GetCurrentAsync();
+        Assert.True(current.IsSuccess);
+        Assert.Equal(proPlanId, current.Value!.PendingPlanId);
+        var listed = Assert.Single((await _service.ListSubscriptionsAsync(tenantId, null, 1, 10)).Items);
+        Assert.Equal(proPlanId, listed.PendingPlanId);
+        var history = Assert.Single((await _service.ListTenantSubscriptionHistoryAsync(1, 10)).Items);
+        Assert.Equal(proPlanId, history.PendingPlanId);
+
+        var withdrawn = await _service.CancelPendingPlanChangeAsync();
+        Assert.True(withdrawn.IsSuccess);
+        Assert.Null(withdrawn.Value!.PendingPlanId);
+        Assert.Null(withdrawn.Value.PendingPlanVersionId);
+        var after = await _service.GetCurrentAsync();
+        Assert.True(after.IsSuccess);
+        Assert.Null(after.Value!.PendingPlanId);
+    }
+
+    [Fact]
+    public async Task Cycle_only_change_to_the_same_plan_carries_that_plans_id_as_pending()
+    {
+        var (basic, _) = await CreatePlansAsync();
+        var tenantId = Guid.NewGuid();
+        var before = await ActivatePaidSubscriptionAsync(tenantId, basic, "summary-cycle-only");
+        Assert.Equal(BillingCycle.Monthly, before.BillingCycle);
+
+        // Same plan, same version, different cycle: name matching cannot
+        // distinguish this from "no change", the plan id + cycle can.
+        var scheduled = await _service.RequestChangeAsync(
+            new ChangePlanRequest(basic, BillingCycle.Annual));
+        Assert.True(scheduled.IsSuccess);
+        Assert.Equal(before.PlanId, scheduled.Value!.PendingPlanId);
+        Assert.Equal(basic, scheduled.Value.PendingPlanVersionId);
+        Assert.Equal(BillingCycle.Annual, scheduled.Value.PendingBillingCycle);
+        Assert.Equal("Pending", scheduled.Value.PendingPlanChangeStatus);
+
+        var withdrawn = await _service.CancelPendingPlanChangeAsync();
+        Assert.True(withdrawn.IsSuccess);
+        Assert.Null(withdrawn.Value!.PendingPlanId);
+    }
+
+    [Fact]
+    public async Task Cancellation_reason_is_stored_cleaned_exposed_and_cleared_by_undo()
+    {
+        var (basic, _) = await CreatePlansAsync();
+        var tenantId = Guid.NewGuid();
+        await ActivatePaidSubscriptionAsync(tenantId, basic, "summary-cancel-reason");
+
+        // Trimmed on the way in, exposed on the mutation response, the
+        // plain read and the stored row alike.
+        var scheduled = await _service.RequestCancellationAsync(
+            new CancelSubscriptionRequest(AtPeriodEnd: true, Reason: "  closing down  "));
+        Assert.True(scheduled.IsSuccess);
+        Assert.Equal("closing down", scheduled.Value!.CancellationReason);
+        var current = await _service.GetCurrentAsync();
+        Assert.True(current.IsSuccess);
+        Assert.Equal("closing down", current.Value!.CancellationReason);
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal("closing down", row.CancellationReason);
+
+        // Undo clears it everywhere — no stale reason rides the summary.
+        var undone = await _service.UndoScheduledCancellationAsync();
+        Assert.True(undone.IsSuccess);
+        Assert.Null(undone.Value!.CancellationReason);
+        Assert.Null(undone.Value.CancelAtUtc);
+
+        // Whitespace-only is no reason at all (CleanReason), never "".
+        var blank = await _service.RequestCancellationAsync(
+            new CancelSubscriptionRequest(AtPeriodEnd: true, Reason: "   "));
+        Assert.True(blank.IsSuccess);
+        Assert.Null(blank.Value!.CancellationReason);
+        Assert.True((await _service.UndoScheduledCancellationAsync()).IsSuccess);
+
+        // Over-long reasons truncate to the stored 500, never reject.
+        var longReason = new string('x', 600);
+        var truncated = await _service.RequestCancellationAsync(
+            new CancelSubscriptionRequest(AtPeriodEnd: true, Reason: longReason));
+        Assert.True(truncated.IsSuccess);
+        Assert.Equal(new string('x', 500), truncated.Value!.CancellationReason);
+        row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(new string('x', 500), row.CancellationReason);
+    }
+
+    private async Task<Guid> PlanIdOfAsync(Guid planVersionId)
+        => await _db.PlanVersions.AsNoTracking()
+            .Where(x => x.Id == planVersionId).Select(x => x.PlanId).SingleAsync();
+
     // A lifecycle service on its own context carrying the interceptor, so
     // candidate selection and the concurrent mutation are separate
     // trackers exactly as two real callers would be.

@@ -538,9 +538,14 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private async Task<SubscriptionSummaryDto> ToSummaryAsync(TenantSubscription row, CancellationToken ct)
     {
         string? pendingPlanName = null;
+        Guid? pendingPlanId = null;
         if (row.PendingPlanVersionId is { } pendingId)
-            pendingPlanName = await _db.PlanVersions.AsNoTracking().Where(x => x.Id == pendingId)
-                .Select(x => x.Name).FirstOrDefaultAsync(ct);
+        {
+            var pending = await _db.PlanVersions.AsNoTracking().Where(x => x.Id == pendingId)
+                .Select(x => new { x.Name, x.PlanId }).FirstOrDefaultAsync(ct);
+            pendingPlanName = pending?.Name;
+            pendingPlanId = pending?.PlanId;
+        }
         // B3: an earlier episode of this tenant already consumed the
         // plan-default trial (durable TrialStartedAtUtc marker, F-01).
         // Platform/system operation: cross-tenant by design — summaries are
@@ -550,7 +555,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             .AnyAsync(x => x.TenantId == row.TenantId && x.Id != row.Id
                 && x.TrialStartedAtUtc != null && x.TrialStartedAtUtc <= row.StartsAtUtc, ct);
         return Summary(row, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct), pendingPlanName,
-            trialAlreadyUsed);
+            trialAlreadyUsed, pendingPlanId);
     }
 
     // D-146C: the one summary projection — pending plan-change markers ride
@@ -558,7 +563,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // second read. TenantName stays null here: names are Tenant's fact,
     // composed by the Integration endpoint layer.
     private SubscriptionSummaryDto Summary(TenantSubscription row,
-        IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName, bool trialAlreadyUsed = false)
+        IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName, bool trialAlreadyUsed = false,
+        Guid? pendingPlanId = null)
         => new(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
             row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
             row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
@@ -568,7 +574,11 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             PendingChangeRequestedAtUtc: row.PendingChangeRequestedAtUtc,
             PendingPlanChangeStatus: row.PendingPlanVersionId is null ? null : "Pending",
             TrialAlreadyUsed: trialAlreadyUsed,
-            EffectiveStatus: EffectiveStatusOf(row, UtcNow));
+            EffectiveStatus: EffectiveStatusOf(row, UtcNow),
+            // Null exactly when no change is pending (the version lookup
+            // above only runs for a recorded pending version).
+            PendingPlanId: pendingPlanId,
+            CancellationReason: row.CancellationReason);
 
     // Audit B-07: the entitlement reader's effective-status computation
     // (SubscriptionEntitlementReader.GetStatusAsync), shared so the summary
@@ -604,10 +614,11 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             .ToListAsync(ct);
         var pendingIds = rows.Where(x => x.PendingPlanVersionId is not null)
             .Select(x => x.PendingPlanVersionId!.Value).Distinct().ToArray();
-        var pendingNames = pendingIds.Length == 0
-            ? new Dictionary<Guid, string>()
-            : await _db.PlanVersions.AsNoTracking().Where(x => pendingIds.Contains(x.Id))
-                .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        var pendingVersions = pendingIds.Length == 0
+            ? new Dictionary<Guid, (string Name, Guid PlanId)>()
+            : (await _db.PlanVersions.AsNoTracking().Where(x => pendingIds.Contains(x.Id))
+                .Select(x => new { x.Id, x.Name, x.PlanId }).ToListAsync(ct))
+                .ToDictionary(x => x.Id, x => (x.Name, x.PlanId));
         if (overrides.Count > 0)
         {
             // B5: overrides on inactive/missing features drop out, matching
@@ -640,10 +651,12 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
                 foreach (var value in tenantOverrides.Values)
                     if (values.All(x => x.FeatureKey != value.FeatureKey)) values.Add(value);
             }
-            return Summary(row, values,
-                row.PendingPlanVersionId is { } pid && pendingNames.TryGetValue(pid, out var name) ? name : null,
+            (string Name, Guid PlanId)? pending = row.PendingPlanVersionId is { } pid
+                && pendingVersions.TryGetValue(pid, out var version) ? version : null;
+            return Summary(row, values, pending?.Name,
                 trialMarkers.Any(m => m.TenantId == row.TenantId && m.Id != row.Id
-                    && m.TrialStartedAtUtc <= row.StartsAtUtc));
+                    && m.TrialStartedAtUtc <= row.StartsAtUtc),
+                pending?.PlanId);
         }).ToArray();
     }
 

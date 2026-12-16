@@ -83,6 +83,74 @@ namespace CoreKit.Delivery.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Delivery.Domain.DeliveryZone", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsLegacyOrigin")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<string>("PolygonJson")
+                        .HasColumnType("text");
+
+                    b.Property<decimal?>("RadiusKm")
+                        .HasPrecision(8, 2)
+                        .HasColumnType("numeric(8,2)");
+
+                    b.Property<string>("ShapeType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "BranchId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DEL_DeliveryZones_LegacyOrigin")
+                        .HasFilter("\"IsLegacyOrigin\"");
+
+                    b.HasIndex("TenantId", "BranchId", "IsActive");
+
+                    b.ToTable("DEL_DeliveryZones", "delivery", t =>
+                        {
+                            t.HasCheckConstraint("CK_DEL_DeliveryZones_Shape", "(\"ShapeType\" = 'polygon' AND \"PolygonJson\" IS NOT NULL AND \"RadiusKm\" IS NULL) OR (\"ShapeType\" = 'circle' AND \"RadiusKm\" IS NOT NULL AND \"RadiusKm\" > 0 AND \"PolygonJson\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_DEL_DeliveryZones_ShapeType", "\"ShapeType\" IN ('polygon','circle')");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Delivery.Domain.DeliveryAssignmentHistory", b =>
                 {
                     b.Property<Guid>("Id")

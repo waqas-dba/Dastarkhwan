@@ -573,6 +573,72 @@ namespace CoreKit.Store.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreBoundary", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal?>("CenterLatitude")
+                        .HasPrecision(9, 6)
+                        .HasColumnType("numeric(9,6)");
+
+                    b.Property<decimal?>("CenterLongitude")
+                        .HasPrecision(9, 6)
+                        .HasColumnType("numeric(9,6)");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("PolygonJson")
+                        .HasColumnType("text");
+
+                    b.Property<decimal?>("RadiusKm")
+                        .HasPrecision(8, 2)
+                        .HasColumnType("numeric(8,2)");
+
+                    b.Property<string>("ShapeType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("StoreId")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId");
+
+                    b.ToTable("STO_StoreBoundaries", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_StoreBoundaries_Shape", "(\"ShapeType\" = 'circle' AND \"CenterLatitude\" IS NOT NULL AND \"CenterLongitude\" IS NOT NULL AND \"RadiusKm\" IS NOT NULL AND CAST(\"RadiusKm\" AS NUMERIC) > 0 AND \"PolygonJson\" IS NULL) OR (\"ShapeType\" = 'polygon' AND \"PolygonJson\" IS NOT NULL AND \"RadiusKm\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_STO_StoreBoundaries_ShapeType", "\"ShapeType\" IN ('circle','polygon')");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.StoreDomain", b =>
                 {
                     b.Property<Guid>("Id")

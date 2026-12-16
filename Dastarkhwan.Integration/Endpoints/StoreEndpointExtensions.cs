@@ -42,6 +42,16 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Store tax (D-118, F1): the dedicated operation for the store-wide
         // tax rate — same write discipline as every store write.
+        // Store/building boundary: one per store, separate from delivery zones.
+        group.MapGet("/boundary", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetStoreBoundaryAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapPut("/boundary", async (SaveStoreBoundaryRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SaveStoreBoundaryAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/boundary", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteStoreBoundaryAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPut("/tax", async (UpdateStoreTaxRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateStoreTaxAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");

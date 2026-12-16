@@ -95,6 +95,15 @@ public sealed class Order
     /// placement (km), when both the customer coordinates and the branch
     /// marker were present.</summary>
     public decimal? DeliveryDistanceKm { get; set; }
+    /// <summary>Delivery zone snapshot at placement: the matched zone's id
+    /// as a plain historical value — deliberately NO foreign key to the
+    /// live zone (the CustomerId/TableSessionId precedent), so editing or
+    /// deleting the zone never changes or blocks order history. Null when
+    /// no zone matched (legacy address-only / pre-zones orders). The fee
+    /// snapshot is DeliveryCharge; coordinates are above.</summary>
+    public Guid? DeliveryZoneId { get; set; }
+    /// <summary>Matched zone name as it was at placement.</summary>
+    public string? DeliveryZoneName { get; set; }
     // Dine-in link (D-121, F5): set once at placement for DineIn orders and
     // null for every other type. Plain values — the session is Orders' own
     // row (same schema, deliberately no FK: the session row and its orders

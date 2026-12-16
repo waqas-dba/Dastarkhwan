@@ -100,8 +100,11 @@ internal sealed class FakeMembership : IDeliveryMembershipPort
 internal sealed class FakeEntitlement : IDeliveryEntitlementPort
 {
     public bool Entitled { get; set; } = true;
+    public DeliveryZoneLimitDto ZoneLimit { get; set; } = new(true, true, 0); // unlimited unless a test sets a limit
     public Task<bool> HasDeliveryEntitlementAsync(Guid tenantId, CancellationToken ct = default)
         => Task.FromResult(Entitled);
+    public Task<DeliveryZoneLimitDto> GetZoneLimitAsync(Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult(ZoneLimit);
 }
 
 internal sealed class FakeOrders : IDeliveryOrderPort

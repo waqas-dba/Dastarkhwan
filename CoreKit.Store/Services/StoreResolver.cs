@@ -759,6 +759,15 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 delivery?.DeliveryAreaType == DeliveryAreaTypes.Polygon
                     ? delivery.DeliveryPolygon
                     : null,
+                // Active delivery areas for checkout coverage (name +
+                // shape + geometry, no ids). Empty when the branch has
+                // no zones — legacy fields above then decide.
+                delivery?.Zones is { Count: > 0 } zones
+                    ? zones.Where(z => z.IsActive)
+                        .Select(z => new StorePublicDeliveryZoneDto(
+                            z.Name, z.ShapeType, z.Polygon, z.RadiusKm))
+                        .ToArray()
+                    : null,
                 // GloriaFood mission 2026-12-13: the regular weekly hours
                 // table, composed from the SAME weekly rows the verdict
                 // above evaluated (already loaded for the whole branch set

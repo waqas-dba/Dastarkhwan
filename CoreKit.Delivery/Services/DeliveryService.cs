@@ -10,6 +10,7 @@ using FluentValidation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Delivery.Services;
 
@@ -42,6 +43,9 @@ public sealed partial class DeliveryService : IDeliveryService
     private readonly IValidator<DeliveryTransitionRequest> _transitionValidator;
     private readonly IValidator<AssignDeliveryRiderRequest> _assignValidator;
     private readonly IBranchAccessGuard? _branchGuard;
+    private readonly DeliveryOptions _options;
+    private readonly IValidator<CreateDeliveryZoneRequest> _createZoneValidator;
+    private readonly IValidator<UpdateDeliveryZoneRequest> _updateZoneValidator;
 
     public DeliveryService(DeliveryDbContext db, ICurrentTenant tenant, IHttpContextAccessor http,
         TimeProvider time,
@@ -58,7 +62,10 @@ public sealed partial class DeliveryService : IDeliveryService
         IValidator<DeliveryTransitionRequest>? transitionValidator = null,
         IValidator<AssignDeliveryRiderRequest>? assignValidator = null,
         IDeliveryCodPort? cod = null,
-        IBranchAccessGuard? branchGuard = null)
+        IBranchAccessGuard? branchGuard = null,
+        IOptions<DeliveryOptions>? options = null,
+        IValidator<CreateDeliveryZoneRequest>? createZoneValidator = null,
+        IValidator<UpdateDeliveryZoneRequest>? updateZoneValidator = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _permissions = permissions; _tenantStatus = tenantStatus;
@@ -70,6 +77,9 @@ public sealed partial class DeliveryService : IDeliveryService
         _transitionValidator = transitionValidator ?? new DeliveryTransitionRequestValidator();
         _assignValidator = assignValidator ?? new AssignDeliveryRiderRequestValidator();
         _branchGuard = branchGuard;
+        _options = options?.Value ?? new DeliveryOptions();
+        _createZoneValidator = createZoneValidator ?? new CreateDeliveryZoneRequestValidator();
+        _updateZoneValidator = updateZoneValidator ?? new UpdateDeliveryZoneRequestValidator();
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -217,87 +227,19 @@ public sealed partial class DeliveryService : IDeliveryService
         return clean is DeliveryAreaTypes.Radius or DeliveryAreaTypes.Polygon ? clean : null;
     }
 
-    /// <summary>Point cap for a delivery polygon (audit D-05): the ring is
-    /// republished on the public profile and Contains is O(n) per quote, so
-    /// an unbounded ring is a payload/perf liability. 200 points is far
-    /// beyond any hand-drawn service area.</summary>
-    internal const int MaxPolygonPoints = 200;
+    /// <summary>Default distinct-vertex cap for a delivery polygon
+    /// (platform-configurable via Delivery:MaxZonePolygonPoints, returned
+    /// by the zones API so the editor mirrors the same rule): the ring is
+    /// republished on the public profile and Contains is O(n) per quote,
+    /// so an unbounded ring is a payload/perf liability. 100 corners is
+    /// far beyond any hand-drawn service area. Rings stored before the
+    /// cap (up to the former 200) are grandfathered: they may be saved
+    /// unchanged or shrunk, never grown past their stored size.</summary>
+    internal const int DefaultMaxPolygonPoints = 100;
 
-    internal static string? ValidatePolygon(IReadOnlyList<GeoPointDto>? polygon)
-    {
-        if (polygon is null) return "A delivery polygon is required.";
-        if (polygon.Count < 3) return "A delivery polygon must have at least three points.";
-        if (polygon.Count > MaxPolygonPoints)
-            return $"A delivery polygon must have at most {MaxPolygonPoints} points.";
-        foreach (var point in polygon)
-        {
-            if (point.Latitude is < -90m or > 90m)
-                return "Every delivery polygon latitude must be between -90 and 90.";
-            if (point.Longitude is < -180m or > 180m)
-                return "Every delivery polygon longitude must be between -180 and 180.";
-        }
-
-        // Normalize a closed ring (first == last) for the shape checks;
-        // the stored ring is unchanged.
-        var ring = polygon.Count > 3 && polygon[0] == polygon[^1]
-            ? polygon.Take(polygon.Count - 1).ToArray()
-            : polygon.ToArray();
-        if (ring.Distinct().Count() < 3)
-            return "A delivery polygon must have at least three different points.";
-        for (var i = 0; i < ring.Length; i++)
-            if (ring[i] == ring[(i + 1) % ring.Length])
-                return "A delivery polygon must not repeat the same point twice in a row.";
-
-        // Degenerate (zero-area / collinear) rings enclose nothing.
-        decimal twiceArea = 0;
-        for (var i = 0; i < ring.Length; i++)
-        {
-            var a = ring[i];
-            var b = ring[(i + 1) % ring.Length];
-            twiceArea += a.Longitude * b.Latitude - b.Longitude * a.Latitude;
-        }
-        if (twiceArea == 0m)
-            return "A delivery polygon must enclose an area; its points must not lie in a straight line.";
-
-        // Self-intersecting (bowtie) rings have ambiguous inside/outside.
-        for (var i = 0; i < ring.Length; i++)
-        {
-            var a1 = ring[i];
-            var a2 = ring[(i + 1) % ring.Length];
-            for (var j = i + 1; j < ring.Length; j++)
-            {
-                if (j == i + 1 || (i == 0 && j == ring.Length - 1)) continue; // adjacent edges share a vertex
-                var b1 = ring[j];
-                var b2 = ring[(j + 1) % ring.Length];
-                if (SegmentsIntersect(a1, a2, b1, b2))
-                    return "A delivery polygon must not cross over itself.";
-            }
-        }
-        return null;
-    }
-
-    private static decimal Cross(GeoPointDto o, GeoPointDto a, GeoPointDto b)
-        => (a.Longitude - o.Longitude) * (b.Latitude - o.Latitude)
-           - (a.Latitude - o.Latitude) * (b.Longitude - o.Longitude);
-
-    private static bool OnSegment(GeoPointDto p, GeoPointDto a, GeoPointDto b)
-        => Math.Min(a.Longitude, b.Longitude) <= p.Longitude && p.Longitude <= Math.Max(a.Longitude, b.Longitude)
-           && Math.Min(a.Latitude, b.Latitude) <= p.Latitude && p.Latitude <= Math.Max(a.Latitude, b.Latitude);
-
-    private static bool SegmentsIntersect(GeoPointDto p1, GeoPointDto p2, GeoPointDto p3, GeoPointDto p4)
-    {
-        var d1 = Cross(p3, p4, p1);
-        var d2 = Cross(p3, p4, p2);
-        var d3 = Cross(p1, p2, p3);
-        var d4 = Cross(p1, p2, p4);
-        if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
-            && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)))
-            return true;
-        return d1 == 0 && OnSegment(p1, p3, p4)
-            || d2 == 0 && OnSegment(p2, p3, p4)
-            || d3 == 0 && OnSegment(p3, p1, p2)
-            || d4 == 0 && OnSegment(p4, p1, p2);
-    }
+    internal static string? ValidatePolygon(IReadOnlyList<GeoPointDto>? polygon,
+        int maxDistinctPoints = DefaultMaxPolygonPoints, int grandfatheredDistinct = 0)
+        => GeoPolygon.Validate(polygon, maxDistinctPoints, grandfatheredDistinct);
 
     internal static string SerializePolygon(IReadOnlyList<GeoPointDto> polygon)
         => JsonSerializer.Serialize(polygon);
@@ -311,11 +253,34 @@ public sealed partial class DeliveryService : IDeliveryService
 
     // -- Settings -----------------------------------------------------------
 
+    /// <summary>Settings DTO: enabled/fee from the settings row, geometry
+    /// echo derived from the legacy-origin zone (else first active zone,
+    /// else the frozen legacy columns when the branch has no zones), and
+    /// the full zone list. Zones are the truth; the echo exists for
+    /// consumers built on the single-area contract.</summary>
     private static BranchDeliverySettingsDto ToSettingsDto(
-        Guid branchId, BranchDeliverySettings? row, DeliveryBranchFactsDto? branch)
-        => new(branchId, row?.Enabled ?? false, row?.FeeAmount ?? 0m, row?.RadiusKm,
-            row?.AreaType ?? DeliveryAreaTypes.Radius, ParsePolygon(row?.PolygonJson),
-            branch?.Latitude, branch?.Longitude, row?.ConcurrencyStamp ?? Guid.Empty);
+        Guid branchId, BranchDeliverySettings? row, DeliveryBranchFactsDto? branch,
+        IReadOnlyList<DeliveryZone>? zones = null)
+    {
+        // Echo only a LIVE area: an inactive legacy zone must not publish
+        // its geometry as if it still served customers.
+        var echo = zones?.FirstOrDefault(z => z.IsLegacyOrigin && z.IsActive)
+                   ?? zones?.FirstOrDefault(z => z.IsActive);
+        var (radius, areaType, polygon) = echo is not null
+            ? echo.ShapeType == DeliveryZoneShapeTypes.Polygon
+                ? ((decimal?)null, DeliveryAreaTypes.Polygon, ParsePolygon(echo.PolygonJson))
+                : (echo.RadiusKm, DeliveryAreaTypes.Radius, ParsePolygon(row?.PolygonJson))
+            : zones is { Count: > 0 }
+                // Zones exist but none active: no area is live — the echo
+                // must not resurrect the frozen legacy geometry.
+                ? ((decimal?)null, DeliveryAreaTypes.Radius, (IReadOnlyList<GeoPointDto>?)null)
+                : (row?.RadiusKm, row?.AreaType ?? DeliveryAreaTypes.Radius,
+                   ParsePolygon(row?.PolygonJson));
+        return new BranchDeliverySettingsDto(branchId, row?.Enabled ?? false,
+            row?.FeeAmount ?? 0m, radius, areaType, polygon,
+            branch?.Latitude, branch?.Longitude, row?.ConcurrencyStamp ?? Guid.Empty,
+            zones?.Select(ToZoneDto).ToArray());
+    }
 
     private Task<BranchDeliverySettings?> SettingsRowAsync(Guid tenantId, Guid branchId, bool tracking, CancellationToken ct)
     {
@@ -340,7 +305,8 @@ public sealed partial class DeliveryService : IDeliveryService
             && await GuardBranchAsync<BranchDeliverySettingsDto>(branchId, DeliveryPermissionNames.BoardView, fresh: false, ct) is { } branchGuard)
             return branchGuard;
         var row = await SettingsRowAsync(tenantId, branchId, tracking: false, ct);
-        return DeliveryResult<BranchDeliverySettingsDto>.Success(ToSettingsDto(branchId, row, branch));
+        var zones = await ZoneRowsAsync(tenantId, branchId, tracking: false, ct);
+        return DeliveryResult<BranchDeliverySettingsDto>.Success(ToSettingsDto(branchId, row, branch, zones));
     }
 
     public async Task<DeliveryResult<BranchDeliverySettingsDto>> UpdateSettingsAsync(
@@ -368,6 +334,42 @@ public sealed partial class DeliveryService : IDeliveryService
             return Fail<BranchDeliverySettingsDto>("delivery.validation",
                 "A polygon delivery area requires a polygon: draw the area or switch the area type back to radius.");
         var effectivePolygonJson = effectivePolygon is null ? null : SerializePolygon(effectivePolygon);
+        var zones = await ZoneRowsAsync(tenantId, branchId, tracking: true, ct);
+        var legacyZone = zones.FirstOrDefault(z => z.IsLegacyOrigin);
+        // The geometry echo the settings page sends back unchanged on a
+        // fee/enabled save (active legacy zone, else first active zone,
+        // else empty when zones exist but none is on).
+        var echoZone = zones.FirstOrDefault(z => z.IsLegacyOrigin && z.IsActive)
+                       ?? zones.FirstOrDefault(z => z.IsActive);
+        var echoAreaType = echoZone is null ? DeliveryAreaTypes.Radius
+            : echoZone.ShapeType == DeliveryZoneShapeTypes.Polygon
+                ? DeliveryAreaTypes.Polygon : DeliveryAreaTypes.Radius;
+        var echoRadius = echoZone?.ShapeType == DeliveryZoneShapeTypes.Circle
+            ? echoZone.RadiusKm : null;
+        var echoPolygonJson = echoZone is null ? null
+            : echoZone.ShapeType == DeliveryZoneShapeTypes.Polygon
+                ? echoZone.PolygonJson : row?.PolygonJson;
+        // Compare parsed points, not JSON text: decimal formatting
+        // (31.50 vs 31.5) must not turn an echo into a geometry edit.
+        var echoPolygon = ParsePolygon(echoPolygonJson);
+        var polygonIsEcho = effectivePolygon is null
+            ? echoPolygon is null
+            : echoPolygon is not null && effectivePolygon.SequenceEqual(echoPolygon);
+        var geometryIsEcho = zones.Count > 0
+            && areaType == echoAreaType
+            && request.DeliveryRadiusKm == echoRadius
+            && polygonIsEcho;
+        // An echoed ring is already stored: never re-validate it here (a
+        // grandfathered ring must not block a fee save). A changed ring
+        // grandfathers against the legacy zone it edits, not the frozen
+        // row columns.
+        if (!geometryIsEcho
+            && areaType == DeliveryAreaTypes.Polygon && effectivePolygon is not null
+            && ValidatePolygon(effectivePolygon, MaxPolygonPoints,
+                Math.Max(ParsePolygon(row?.PolygonJson)?.Distinct().Count() ?? 0,
+                    ParsePolygon(legacyZone?.PolygonJson)?.Distinct().Count() ?? 0))
+                is { } polygonProblem)
+            return Fail<BranchDeliverySettingsDto>("delivery.validation", polygonProblem);
 
         // Entitlement leg (former channels operation): only an enable flip
         // is checked; disabling is always allowed and an already-enabled
@@ -393,13 +395,48 @@ public sealed partial class DeliveryService : IDeliveryService
             return Fail<BranchDeliverySettingsDto>("delivery.invalid_transition",
                 "A Closed branch's delivery settings can no longer be changed.", 409);
 
+        // Geometry sync rule: the settings geometry fields edit ONLY the
+        // legacy-origin zone (created on first setup when the branch has
+        // no zones — the pre-zones editor path), and only when they
+        // actually change the geometry. An echo-identical save (the
+        // settings page's fee/enabled save) never reactivates, deletes
+        // or rewrites a saved area; with zones but no legacy zone,
+        // geometry params are ignored (zone endpoints own them).
+        var syncGeometry = (legacyZone is not null || zones.Count == 0)
+                           && !geometryIsEcho;
+        var geometryConfigured = areaType == DeliveryAreaTypes.Polygon
+            || request.DeliveryRadiusKm is not null;
+        // Creating the first area through this legacy path counts against
+        // delivery.max_zones_per_branch exactly like the zone endpoint
+        // (absent = 0 = no new areas). Echoing geometry already stored on
+        // the row (a branch the backfill had nothing to migrate) is not a
+        // new area and stays allowed.
+        var storedPolygon = ParsePolygon(row?.PolygonJson);
+        var geometryIsNew = geometryConfigured
+            && (row is null || areaType != row.AreaType
+                || request.DeliveryRadiusKm != row.RadiusKm
+                || (effectivePolygon is null) != (storedPolygon is null)
+                || (effectivePolygon is not null && storedPolygon is not null
+                    && !effectivePolygon.SequenceEqual(storedPolygon)));
+        if (zones.Count == 0 && geometryIsNew)
+        {
+            var limit = await ZoneLimitAsync(tenantId, ct);
+            if (!limit.Unlimited && limit.Limit < 1)
+                return Fail<BranchDeliverySettingsDto>("delivery.zone_limit_reached",
+                    limit.Configured
+                        ? "Your plan allows 0 delivery area(s) for each branch. Upgrade your plan to add a delivery area."
+                        : "Your plan does not include delivery areas yet. Please upgrade your plan to add a delivery area.",
+                    409);
+        }
         if (row is not null
             && request.Enabled == row.Enabled
             && request.DeliveryFeeAmount == row.FeeAmount
-            && request.DeliveryRadiusKm == row.RadiusKm
-            && areaType == row.AreaType
-            && effectivePolygonJson == row.PolygonJson)
-            return DeliveryResult<BranchDeliverySettingsDto>.Success(ToSettingsDto(branchId, row, branch));
+            && (!syncGeometry
+                || (request.DeliveryRadiusKm == row.RadiusKm
+                    && areaType == row.AreaType
+                    && effectivePolygonJson == row.PolygonJson)))
+            return DeliveryResult<BranchDeliverySettingsDto>.Success(
+                ToSettingsDto(branchId, row, branch, zones));
 
         if (row is null)
         {
@@ -412,16 +449,51 @@ public sealed partial class DeliveryService : IDeliveryService
         }
         row.Enabled = request.Enabled;
         row.FeeAmount = request.DeliveryFeeAmount;
-        row.RadiusKm = request.DeliveryRadiusKm;
-        row.AreaType = areaType;
-        row.PolygonJson = effectivePolygonJson;
+        if (syncGeometry)
+        {
+            // Legacy columns mirror the legacy zone (frozen record /
+            // rollback); eligibility reads zones once any zone exists.
+            row.RadiusKm = request.DeliveryRadiusKm;
+            row.AreaType = areaType;
+            row.PolygonJson = effectivePolygonJson;
+            if (geometryConfigured)
+            {
+                legacyZone ??= new DeliveryZone
+                {
+                    Id = Guid.NewGuid(), TenantId = tenantId, BranchId = branchId,
+                    Name = "Delivery area", IsActive = true, IsLegacyOrigin = true,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                };
+                if (legacyZone.Id != Guid.Empty && !zones.Contains(legacyZone))
+                {
+                    _db.Zones.Add(legacyZone);
+                    zones.Add(legacyZone);
+                }
+                legacyZone.ShapeType = areaType == DeliveryAreaTypes.Polygon
+                    ? DeliveryZoneShapeTypes.Polygon : DeliveryZoneShapeTypes.Circle;
+                legacyZone.PolygonJson = areaType == DeliveryAreaTypes.Polygon
+                    ? effectivePolygonJson : null;
+                legacyZone.RadiusKm = areaType == DeliveryAreaTypes.Polygon
+                    ? null : request.DeliveryRadiusKm;
+                legacyZone.IsActive = true;
+                legacyZone.UpdatedAtUtc = UtcNow;
+                legacyZone.UpdatedBy = ActorId;
+                legacyZone.ConcurrencyStamp = Guid.NewGuid();
+            }
+            else if (legacyZone is not null)
+            {
+                _db.Zones.Remove(legacyZone);
+                zones.Remove(legacyZone);
+            }
+        }
         row.UpdatedAtUtc = UtcNow;
         row.UpdatedBy = ActorId;
         row.ConcurrencyStamp = Guid.NewGuid();
         StageAudit(tenantId, branchId, "branch.delivery_settings_updated", "branch", branchId, null);
         if (await TrySaveAsync<BranchDeliverySettingsDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Delivery settings updated for branch {BranchId} of tenant {TenantId}.", branchId, tenantId);
-        return DeliveryResult<BranchDeliverySettingsDto>.Success(ToSettingsDto(branchId, row, branch));
+        return DeliveryResult<BranchDeliverySettingsDto>.Success(
+            ToSettingsDto(branchId, row, branch, zones));
     }
 
     public async Task<BranchDeliverySettingsDto?> GetSettingsForBranchSystemAsync(
@@ -431,7 +503,8 @@ public sealed partial class DeliveryService : IDeliveryService
         var branch = _branches is null ? null : await _branches.GetBranchAsync(tenantId, branchId, ct);
         if (branch is null) return null;
         var row = await SettingsRowAsync(tenantId, branchId, tracking: false, ct);
-        return ToSettingsDto(branchId, row, branch);
+        var zones = await ZoneRowsAsync(tenantId, branchId, tracking: false, ct);
+        return ToSettingsDto(branchId, row, branch, zones);
     }
 
     public async Task<IReadOnlyDictionary<Guid, BranchDeliverySettingsDto>> GetSettingsForBranchesSystemAsync(
@@ -450,11 +523,19 @@ public sealed partial class DeliveryService : IDeliveryService
             ? new Dictionary<Guid, DeliveryBranchFactsDto>()
             : (await _branches.GetBranchesAsync(tenantId, branchIds, ct))
                 .ToDictionary(b => b.BranchId);
+        var zoneRows = await _db.Zones.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && branchIds.Contains(x.BranchId))
+            .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        var zonesByBranch = zoneRows.GroupBy(x => x.BranchId)
+            .ToDictionary(g => g.Key, g => (IReadOnlyList<DeliveryZone>)g.ToArray());
         foreach (var branchId in branchIds.Distinct())
         {
             if (!branches.TryGetValue(branchId, out var branch)) continue;
             result[branchId] = ToSettingsDto(branchId,
-                byBranch.TryGetValue(branchId, out var row) ? row : null, branch);
+                byBranch.TryGetValue(branchId, out var row) ? row : null, branch,
+                zonesByBranch.TryGetValue(branchId, out var branchZones)
+                    ? branchZones : Array.Empty<DeliveryZone>());
         }
         return result;
     }
@@ -469,9 +550,14 @@ public sealed partial class DeliveryService : IDeliveryService
         if (branch is null)
             return new DeliveryQuoteDto(false, "branch_not_found", "Branch was not found.", 0m, null, false);
         var row = await SettingsRowAsync(tenantId, branchId, tracking: false, ct);
-        var settings = ToSettingsDto(branchId, row, branch);
-        var pinRequired = settings.DeliveryAreaType == DeliveryAreaTypes.Polygon
-            || settings.DeliveryRadiusKm is not null;
+        var zones = await ZoneRowsAsync(tenantId, branchId, tracking: false, ct);
+        var settings = ToSettingsDto(branchId, row, branch, zones);
+        var hasZones = zones.Count > 0;
+        var hasActiveZone = zones.Any(z => z.IsActive);
+        var pinRequired = hasZones
+            ? hasActiveZone
+            : settings.DeliveryAreaType == DeliveryAreaTypes.Polygon
+              || settings.DeliveryRadiusKm is not null;
 
         double? distance = null;
         if (latitude is { } customerLat && longitude is { } customerLon
@@ -494,10 +580,32 @@ public sealed partial class DeliveryService : IDeliveryService
             return new DeliveryQuoteDto(false, "delivery_not_entitled",
                 "The tenant's plan does not include the delivery channel.", settings.DeliveryFeeAmount, distanceKm, pinRequired);
 
-        // Exact former placement semantics: polygon mode validates the ring
-        // (boundary = inside; missing/unusable ring fails closed); radius
-        // mode compares the UNROUNDED distance (missing marker fails
-        // closed); neither configured = address-only, no geo check.
+        // Zones are the geometry truth once any zone exists: inside ANY
+        // active zone = eligible (edge = inside), matched zone reported
+        // for the order snapshot. Zones exist but none active (or the pin
+        // is outside every active zone) fails closed — the frozen legacy
+        // geometry is never resurrected. No zones at all keeps the exact
+        // former placement semantics below.
+        if (hasZones)
+        {
+            if (!hasActiveZone)
+                return new DeliveryQuoteDto(false, "out_of_area",
+                    "The delivery address is outside this branch's delivery area.",
+                    settings.DeliveryFeeAmount, distanceKm, true);
+            if (latitude is null || longitude is null)
+                return new DeliveryQuoteDto(false, "pin_required",
+                    "A delivery location is required for this branch.",
+                    settings.DeliveryFeeAmount, distanceKm, true);
+            var matched = MatchZone(zones, branch, latitude.Value, longitude.Value);
+            if (matched is null)
+                return new DeliveryQuoteDto(false, "out_of_area",
+                    "The delivery address is outside this branch's delivery area.",
+                    settings.DeliveryFeeAmount, distanceKm, true);
+            return new DeliveryQuoteDto(true, "available",
+                "Delivery is available for this location.",
+                settings.DeliveryFeeAmount, distanceKm, true,
+                matched.Id, matched.Name);
+        }
         if (settings.DeliveryAreaType == DeliveryAreaTypes.Polygon)
         {
             if (latitude is null || longitude is null)

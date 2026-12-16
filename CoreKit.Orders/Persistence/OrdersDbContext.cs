@@ -128,6 +128,7 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.DeliveryLatitude).HasPrecision(8, 6);
             e.Property(x => x.DeliveryLongitude).HasPrecision(9, 6);
             e.Property(x => x.DeliveryDistanceKm).HasPrecision(18, 2);
+            e.Property(x => x.DeliveryZoneName).HasMaxLength(80);
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.AmountPaid).HasPrecision(18, 2);
             e.Property(x => x.AmountRefunded).HasPrecision(18, 2);

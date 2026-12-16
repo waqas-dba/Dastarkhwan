@@ -299,7 +299,11 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     // D-124 (B-05): the fulfillment timestamps, appended — projected from
     // the order's fulfillment history entries (the latest Dispatched /
     // Delivered moves), null while the move has not happened.
-    DateTime? DispatchedAtUtc = null, DateTime? DeliveredAtUtc = null);
+    DateTime? DispatchedAtUtc = null, DateTime? DeliveredAtUtc = null,
+    // Delivery zone snapshot at placement, appended: matched zone id
+    // (historical value, no FK to the live zone) + name as sold. Zone
+    // edit/delete never rewrites these.
+    Guid? DeliveryZoneId = null, string? DeliveryZoneName = null);
 
 /// <summary>Live order counts by status (PERF-04): one grouped query,
 /// explicit fields so the wire shape never depends on enum-key

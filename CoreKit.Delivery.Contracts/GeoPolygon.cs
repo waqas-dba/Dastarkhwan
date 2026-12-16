@@ -100,6 +100,89 @@ public static class GeoPolygon
         return inside;
     }
 
+    /// <summary>Shared ring validation (delivery zones + store boundary):
+    /// at least 3 distinct points, at most maxDistinctPoints distinct
+    /// corners (a stored ring over the cap is grandfathered — it may be
+    /// saved unchanged or shrunk, never grown past its stored size),
+    /// in-range coordinates, no repeated neighbouring point, real area,
+    /// no self-intersection. Returns a plain-words problem or null.</summary>
+    public static string? Validate(IReadOnlyList<GeoPointDto>? polygon,
+        int maxDistinctPoints = 100, int grandfatheredDistinct = 0)
+    {
+        if (polygon is null) return "A delivery polygon is required.";
+        if (polygon.Count < 3) return "A delivery polygon must have at least three points.";
+        // Hard ceiling regardless of cap/grandfathering (config clamps at
+        // 500, the former cap was 200): bounds the O(n^2) self-intersection
+        // check even when a validator passes the ring's own size as the
+        // grandfathered count.
+        if (polygon.Count > 501)
+            return $"A delivery area can have at most {maxDistinctPoints} corners. Please draw it again with fewer corners.";
+        var distinctCap = Math.Max(maxDistinctPoints, grandfatheredDistinct);
+        if (polygon.Distinct().Count() > distinctCap || polygon.Count > distinctCap + 1)
+            return $"A delivery area can have at most {maxDistinctPoints} corners. Please draw it again with fewer corners.";
+        foreach (var point in polygon)
+        {
+            if (point.Latitude is < -90m or > 90m)
+                return "Every delivery polygon latitude must be between -90 and 90.";
+            if (point.Longitude is < -180m or > 180m)
+                return "Every delivery polygon longitude must be between -180 and 180.";
+        }
+        var ring = polygon.Count > 3 && polygon[0] == polygon[^1]
+            ? polygon.Take(polygon.Count - 1).ToArray()
+            : polygon.ToArray();
+        if (ring.Distinct().Count() < 3)
+            return "A delivery polygon must have at least three different points.";
+        for (var i = 0; i < ring.Length; i++)
+            if (ring[i] == ring[(i + 1) % ring.Length])
+                return "A delivery polygon must not repeat the same point twice in a row.";
+        decimal twiceArea = 0;
+        for (var i = 0; i < ring.Length; i++)
+        {
+            var a = ring[i];
+            var b = ring[(i + 1) % ring.Length];
+            twiceArea += a.Longitude * b.Latitude - b.Longitude * a.Latitude;
+        }
+        if (twiceArea == 0m)
+            return "A delivery polygon must enclose an area; its points must not lie in a straight line.";
+        for (var i = 0; i < ring.Length; i++)
+        {
+            var a1 = ring[i];
+            var a2 = ring[(i + 1) % ring.Length];
+            for (var j = i + 1; j < ring.Length; j++)
+            {
+                if (j == i + 1 || (i == 0 && j == ring.Length - 1)) continue;
+                var b1 = ring[j];
+                var b2 = ring[(j + 1) % ring.Length];
+                if (SegmentsIntersect(a1, a2, b1, b2))
+                    return "A delivery polygon must not cross over itself.";
+            }
+        }
+        return null;
+    }
+
+    private static decimal Cross(GeoPointDto o, GeoPointDto a, GeoPointDto b)
+        => (a.Longitude - o.Longitude) * (b.Latitude - o.Latitude)
+           - (a.Latitude - o.Latitude) * (b.Longitude - o.Longitude);
+
+    private static bool OnSegment(GeoPointDto p, GeoPointDto a, GeoPointDto b)
+        => Math.Min(a.Longitude, b.Longitude) <= p.Longitude && p.Longitude <= Math.Max(a.Longitude, b.Longitude)
+           && Math.Min(a.Latitude, b.Latitude) <= p.Latitude && p.Latitude <= Math.Max(a.Latitude, b.Latitude);
+
+    private static bool SegmentsIntersect(GeoPointDto p1, GeoPointDto p2, GeoPointDto p3, GeoPointDto p4)
+    {
+        var d1 = Cross(p3, p4, p1);
+        var d2 = Cross(p3, p4, p2);
+        var d3 = Cross(p1, p2, p3);
+        var d4 = Cross(p1, p2, p4);
+        if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+            && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)))
+            return true;
+        return d1 == 0 && OnSegment(p1, p3, p4)
+            || d2 == 0 && OnSegment(p2, p3, p4)
+            || d3 == 0 && OnSegment(p3, p1, p2)
+            || d4 == 0 && OnSegment(p4, p1, p2);
+    }
+
     private static bool IsOnSegment(double px, double py, double ax, double ay, double bx, double by)
     {
         var cross = (px - ax) * (by - ay) - (py - ay) * (bx - ax);

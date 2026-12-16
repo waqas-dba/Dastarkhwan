@@ -20,6 +20,7 @@ public static class DeliveryServiceCollectionExtensions
         if (string.IsNullOrWhiteSpace(connection))
             throw new InvalidOperationException("ConnectionStrings:Default is required for the Delivery module.");
         services.AddHttpContextAccessor();
+        services.Configure<DeliveryOptions>(configuration.GetSection("Delivery"));
         services.AddDbContext<DeliveryDbContext>(options => options.UseNpgsql(connection, npgsql =>
             npgsql.MigrationsHistoryTable(DeliveryDbContext.MigrationsHistoryTable, DeliveryDbContext.Schema)));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);

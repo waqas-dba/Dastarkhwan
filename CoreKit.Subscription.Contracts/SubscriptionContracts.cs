@@ -132,6 +132,7 @@ public static class KnownEntitlementKeys
     public const string StorefrontCustomization = "storefront.customization";
     public const string StoreCustomDomain = "store.custom_domain";
     public const string StoreMaxEmployeesPerBranch = "store.max_employees_per_branch";
+    public const string DeliveryMaxZonesPerBranch = "delivery.max_zones_per_branch";
 
     // Plain names are the lane-13 matrix words the frontend already uses
     // for pricing/pickers; the two Numeric keys are counts, so their
@@ -166,6 +167,9 @@ public static class KnownEntitlementKeys
         new KnownEntitlementKeyDto(StoreMaxEmployeesPerBranch, EntitlementType.Numeric,
             "Maximum number of employees who may be assigned to each branch.", "Store",
             "Employees per branch", "employees", UnlimitedAllowed: true),
+        new KnownEntitlementKeyDto(DeliveryMaxZonesPerBranch, EntitlementType.Numeric,
+            "Maximum number of delivery areas each branch may have. Areas already saved keep working if a plan lowers this.", "Ordering",
+            "Delivery areas per branch", "delivery areas", UnlimitedAllowed: true),
     };
 
     private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =

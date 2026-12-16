@@ -181,6 +181,27 @@ public sealed record UpdateBranchChannelsRequest(bool DineInEnabled, bool Takeaw
 /// </summary>
 public sealed record UpdateStoreTaxRequest(decimal TaxRatePercent);
 
+/// <summary>Store/building boundary shapes: one circle OR one drawn
+/// polygon for the whole store (owner ruling 2026-12-16, Store-owned —
+/// separate from branch delivery zones and from any branch pin).</summary>
+public static class StoreBoundaryShapeTypes
+{
+    public const string Circle = "circle";
+    public const string Polygon = "polygon";
+}
+
+/// <summary>The store's one boundary. Circle carries centre + radius;
+/// polygon carries the [lat,lng] ring. IsActive=false keeps the saved
+/// shape switched off without deleting it.</summary>
+public sealed record StoreBoundaryDto(Guid StoreId, string ShapeType,
+    decimal? CenterLatitude, decimal? CenterLongitude, decimal? RadiusKm,
+    IReadOnlyList<GeoPointDto>? Polygon, bool IsActive, Guid ConcurrencyStamp);
+
+public sealed record SaveStoreBoundaryRequest(string ShapeType,
+    decimal? CenterLatitude = null, decimal? CenterLongitude = null,
+    decimal? RadiusKm = null, IReadOnlyList<GeoPointDto>? Polygon = null,
+    bool IsActive = true, Guid? ExpectedConcurrencyStamp = null);
+
 /// <summary>
 /// The store's service-charge rate (D-133, A-05): a percentage, 0–100
 /// with at most two decimal places, carried by its OWN dedicated
@@ -645,6 +666,12 @@ public sealed record StorePublicChannelsDto(bool DineIn, bool Takeaway, bool Wha
 /// </summary>
 public sealed record StorePublicPaymentMethodsDto(bool CashAtCounter, bool CashOnDelivery);
 
+/// <summary>One active delivery area on the public surface: plain name,
+/// shape ("polygon" drawn ring / "circle" distance around the branch
+/// pin), and its geometry. No Guid — public allow-list discipline.</summary>
+public sealed record StorePublicDeliveryZoneDto(string Name, string ShapeType,
+    IReadOnlyList<GeoPointDto>? Polygon, decimal? RadiusKm);
+
 /// <summary>
 /// One branch on the public surface (ST-09, §D.10 allow-list): name, public
 /// code (the branch's identity under the store slug, D-049 — a code, not an
@@ -678,6 +705,10 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // The ring is the branch's published delivery area (no private data);
     // projected only in polygon mode, null in radius mode.
     string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null,
+    // Multiple delivery zones: the branch's ACTIVE areas for checkout
+    // coverage (name + shape + geometry only — no ids on the public
+    // surface). Null/empty = legacy single-area fields above decide.
+    IReadOnlyList<StorePublicDeliveryZoneDto>? DeliveryZones = null,
     // GloriaFood mission 2026-12-13: the regular weekly opening-hours
     // table, appended at the end (the delivery-economics precedent). Null
     // only on constructions that predate the projection; the resolver
@@ -1165,6 +1196,17 @@ public interface IStoreService
 
     Task<StoreResult<StoreDto>> UpdateStoreTaxAsync(UpdateStoreTaxRequest request, CancellationToken ct = default);
 
+    // Store/building boundary: ONE per store, circle or polygon,
+    // Store-owned, separate from delivery zones. Read store.view,
+    // writes fresh store.manage. Null DTO = no boundary saved yet.
+    Task<StoreResult<StoreBoundaryDto?>> GetStoreBoundaryAsync(CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreBoundaryDto?>.Success(null));
+    Task<StoreResult<StoreBoundaryDto>> SaveStoreBoundaryAsync(SaveStoreBoundaryRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreBoundaryDto>.Fail(
+            "store.not_found", "This tenant has no store yet.", 404));
+    Task<StoreResult<bool>> DeleteStoreBoundaryAsync(CancellationToken ct = default)
+        => Task.FromResult(StoreResult<bool>.Success(true));
+
     // Service charge (D-133, A-05): the dedicated operation for the
     // store-wide service-charge rate. Fresh store.manage guard; a
     // no-change request succeeds without a save or an audit row (the
@@ -1519,6 +1561,12 @@ public static class StoreFeatureKeys
     /// same consumption rule as <see cref="MaxBranches"/>: absent/
     /// unconfigured ⇒ limit 0, fail closed; unlimited is explicit.</summary>
     public const string MaxEmployeesPerBranch = "store.max_employees_per_branch";
+
+    /// <summary>Numeric limit: delivery areas (zones) per branch. Read by
+    /// the Delivery module through its entitlement port; mirrored here so
+    /// the registry pin covers every known key. Absent = no NEW areas;
+    /// saved areas keep working.</summary>
+    public const string MaxDeliveryZonesPerBranch = "delivery.max_zones_per_branch";
 }
 
 /// <summary>

@@ -656,6 +656,8 @@ public sealed class FakeDeliveryService : IDeliveryService
     public bool ThrowOnCancel { get; set; }
     public List<Guid> CancelCalls { get; } = new();
     public bool Entitled { get; set; } = true;
+    public Guid? MatchedZoneId { get; set; }
+    public string? MatchedZoneName { get; set; }
     public IReadOnlyDictionary<Guid, DeliveryJobDto> Jobs => _jobs;
 
     public Task<DeliveryQuoteDto> QuoteAsync(Guid tenantId, Guid branchId,
@@ -672,7 +674,8 @@ public sealed class FakeDeliveryService : IDeliveryService
         var polygon = _settings.DeliveryAreaType == DeliveryAreaTypes.Polygon;
         var pinRequired = polygon || _settings.DeliveryRadiusKm is not null;
         DeliveryQuoteDto Verdict(bool ok, string code, string msg) =>
-            new(ok, code, msg, _settings.DeliveryFeeAmount, distanceKm, pinRequired);
+            new(ok, code, msg, _settings.DeliveryFeeAmount, distanceKm, pinRequired,
+                ok ? MatchedZoneId : null, ok ? MatchedZoneName : null);
         if (!Entitled) return Task.FromResult(Verdict(false, "delivery_not_entitled", "Delivery is not included in the current plan."));
         if (!Enabled) return Task.FromResult(Verdict(false, "delivery_disabled", "Delivery is not available from this branch."));
         if (polygon)

@@ -841,6 +841,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // Placement error codes/messages stay the Orders ones customers
         // already see. Absent Delivery service = fail closed.
         decimal? deliveryDistanceKm = null;
+        Guid? deliveryZoneId = null;
+        string? deliveryZoneName = null;
         var deliveryFee = 0m;
         if (input.OrderType == OrderType.Delivery)
         {
@@ -850,6 +852,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             var quote = await _delivery.QuoteAsync(input.TenantId, input.BranchId,
                 input.DeliveryLatitude, input.DeliveryLongitude, ct);
             deliveryDistanceKm = quote.DistanceKm;
+            deliveryZoneId = quote.MatchedZoneId;
+            deliveryZoneName = quote.MatchedZoneName;
             deliveryFee = quote.DeliveryFeeAmount;
             if (!quote.IsAvailable)
             {
@@ -1027,6 +1031,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             DeliveryLatitude = input.OrderType == OrderType.Delivery ? input.DeliveryLatitude : null,
             DeliveryLongitude = input.OrderType == OrderType.Delivery ? input.DeliveryLongitude : null,
             DeliveryDistanceKm = input.OrderType == OrderType.Delivery ? deliveryDistanceKm : null,
+            DeliveryZoneId = input.OrderType == OrderType.Delivery ? deliveryZoneId : null,
+            DeliveryZoneName = input.OrderType == OrderType.Delivery ? deliveryZoneName : null,
             Notes = string.IsNullOrWhiteSpace(input.Notes) ? null : input.Notes.Trim(),
             Subtotal = subtotal,
             DeliveryCharge = deliveryCharge,
@@ -2488,7 +2494,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             o.TableSessionId, o.TableId,
             o.PaymentIntent, CustomerWhatsAppUrl(o), o.IsPossibleDuplicate,
             o.DiscountApprovalThresholdPercent, o.DiscountApprovalExercised,
-            job?.DispatchedAtUtc, job?.DeliveredAtUtc);
+            job?.DispatchedAtUtc, job?.DeliveredAtUtc,
+            o.DeliveryZoneId, o.DeliveryZoneName);
     }
 
     /// <summary>The staff one-tap WhatsApp contact for an order's customer

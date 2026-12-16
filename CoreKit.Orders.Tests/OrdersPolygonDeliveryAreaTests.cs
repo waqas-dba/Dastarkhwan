@@ -3,6 +3,7 @@ using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Persistence;
 using CoreKit.Store.Contracts;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Xunit;
 using CoreKit.Orders.Tests.Support;
 
@@ -195,5 +196,28 @@ public sealed class OrdersPolygonDeliveryAreaTests : IDisposable
         var outside = await s.Service.CreateStaffOrderAsync(Delivery(s, "poly-radiusmode-out", FarLat, FarLon));
         Assert.False(outside.IsSuccess);
         Assert.Equal("orders.delivery_out_of_area", outside.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Matched_zone_is_snapshotted_and_survives_zone_deletion()
+    {
+        ConfigurePolygon();
+        var s = Build();
+        var zoneId = Guid.NewGuid();
+        s.Delivery.MatchedZoneId = zoneId;
+        s.Delivery.MatchedZoneName = "City centre";
+
+        var result = await s.Service.CreateStaffOrderAsync(Delivery(s, "zone-snap-1", InsideLat, InsideLon));
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+
+        // The zone is then deleted/renamed in Delivery: the order keeps
+        // the id + name + fee + coordinates it was placed with.
+        s.Delivery.MatchedZoneId = null;
+        s.Delivery.MatchedZoneName = null;
+        var order = await _db.Orders.IgnoreQueryFilters().SingleAsync();
+        Assert.Equal(zoneId, order.DeliveryZoneId);
+        Assert.Equal("City centre", order.DeliveryZoneName);
+        Assert.Equal(InsideLat, order.DeliveryLatitude);
+        Assert.Equal(InsideLon, order.DeliveryLongitude);
     }
 }

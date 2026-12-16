@@ -488,6 +488,32 @@ public static class IntegrationServiceCollectionExtensions
             }
             catch (Exception) when (!ct.IsCancellationRequested) { return false; }
         }
+
+        // delivery.max_zones_per_branch: Configured/Unlimited/Value read
+        // explicitly (never the numeric-limit convenience). Absent,
+        // mis-typed or unavailable = not configured (no new zones; saved
+        // zones keep working in Delivery's eligibility).
+        public async Task<DeliveryZoneLimitDto> GetZoneLimitAsync(Guid tenantId, CancellationToken ct = default)
+        {
+            if (_reader is null) return DeliveryZoneLimitDto.NotConfigured;
+            try
+            {
+                var dto = await _reader.GetEntitlementAsync(
+                    tenantId, DeliveryFeatureKeys.MaxZonesPerBranch, ct);
+                if (dto is not { Configured: true, Type: EntitlementType.Numeric })
+                    return DeliveryZoneLimitDto.NotConfigured;
+                if (dto.Unlimited) return new DeliveryZoneLimitDto(true, true, 0);
+                if (dto.NumericValue is not { } value)
+                    return DeliveryZoneLimitDto.NotConfigured;
+                var floored = Math.Floor(value);
+                return new DeliveryZoneLimitDto(true, false,
+                    floored <= 0 ? 0 : floored >= int.MaxValue ? int.MaxValue : (int)floored);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                return DeliveryZoneLimitDto.NotConfigured;
+            }
+        }
     }
 
     private sealed class PaymentsPermissionCheckerBridge : IPaymentsPermissionChecker

@@ -26,9 +26,14 @@ public sealed class UpdateDeliverySettingsRequestValidator : AbstractValidator<U
             .WithMessage("The delivery area type must be 'radius' or 'polygon'.");
         When(request => request.DeliveryPolygon is not null, () =>
         {
+            // Shape rules here; the vertex cap (platform-configurable,
+            // grandfathered for stored rings) is enforced in the service
+            // where the stored ring and configuration are known.
             RuleFor(request => request.DeliveryPolygon)
-                .Must(polygon => DeliveryService.ValidatePolygon(polygon) is null)
-                .WithMessage((_, polygon) => DeliveryService.ValidatePolygon(polygon) ?? string.Empty);
+                .Must(polygon => DeliveryService.ValidatePolygon(polygon,
+                    grandfatheredDistinct: polygon!.Distinct().Count()) is null)
+                .WithMessage((_, polygon) => DeliveryService.ValidatePolygon(polygon,
+                    grandfatheredDistinct: polygon!.Distinct().Count()) ?? string.Empty);
         });
     }
 }
@@ -67,5 +72,37 @@ public sealed class DeliveryTransitionRequestValidator : AbstractValidator<Deliv
         RuleFor(request => request.TargetStatus)
             .Must(status => Enum.IsDefined(status))
             .WithMessage("The target delivery status is not valid.");
+    }
+}
+
+/// <summary>Zone name/shape rules. Geometry itself (ring validity, vertex
+/// cap with grandfathering, circle radius + branch pin) is validated in
+/// the service via the same ValidatePolygon helper, where configuration
+/// and the stored ring are known.</summary>
+public sealed class CreateDeliveryZoneRequestValidator : AbstractValidator<CreateDeliveryZoneRequest>
+{
+    public CreateDeliveryZoneRequestValidator()
+    {
+        RuleFor(request => request.Name)
+            .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 80)
+            .WithMessage("Give this delivery area a short name (up to 80 characters), like 'City centre'.");
+        RuleFor(request => request.ShapeType)
+            .Must(shape => shape?.Trim().ToLowerInvariant()
+                is DeliveryZoneShapeTypes.Polygon or DeliveryZoneShapeTypes.Circle)
+            .WithMessage("Choose how this delivery area is set: draw it on the map, or a distance around the branch.");
+    }
+}
+
+public sealed class UpdateDeliveryZoneRequestValidator : AbstractValidator<UpdateDeliveryZoneRequest>
+{
+    public UpdateDeliveryZoneRequestValidator()
+    {
+        RuleFor(request => request.Name)
+            .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 80)
+            .WithMessage("Give this delivery area a short name (up to 80 characters), like 'City centre'.");
+        RuleFor(request => request.ShapeType)
+            .Must(shape => shape?.Trim().ToLowerInvariant()
+                is DeliveryZoneShapeTypes.Polygon or DeliveryZoneShapeTypes.Circle)
+            .WithMessage("Choose how this delivery area is set: draw it on the map, or a distance around the branch.");
     }
 }

@@ -90,7 +90,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // CAT_DealComponents/ORD_OrderItemDealComponents = 66, +
         // reusable add-on groups CAT_ProductModifierGroups/
         // CAT_BranchModifierOverrides = 68 distinct policied tables.
-        Assert.Equal(68, tables.Count);
+        Assert.Equal(70, tables.Count);
 
         foreach (var (schema, table) in tables)
         {

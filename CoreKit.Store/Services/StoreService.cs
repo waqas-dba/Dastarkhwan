@@ -54,6 +54,7 @@ public sealed partial class StoreService : IStoreService
     private readonly IValidator<RevokeStoreQrRequest> _revokeStoreQrValidator;
     private readonly IValidator<SaveStorefrontConfigDraftRequest> _saveStorefrontDraftValidator;
     private readonly IValidator<CreateStoreDomainRequest> _createDomainValidator;
+    private readonly IValidator<SaveStoreBoundaryRequest> _saveBoundaryValidator;
     private readonly IDomainTxtResolver? _txtResolver;
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
@@ -90,7 +91,8 @@ public sealed partial class StoreService : IStoreService
         IValidator<CreateStoreDomainRequest>? createDomainValidator = null,
         IDomainTxtResolver? txtResolver = null,
         IDeliveryService? delivery = null, IRlsSystemScope? rls = null,
-        IBranchAccessGuard? branchGuard = null)
+        IBranchAccessGuard? branchGuard = null,
+        IValidator<SaveStoreBoundaryRequest>? saveBoundaryValidator = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
@@ -127,6 +129,7 @@ public sealed partial class StoreService : IStoreService
         _revokeStoreQrValidator = revokeStoreQrValidator ?? new RevokeStoreQrRequestValidator();
         _saveStorefrontDraftValidator = saveStorefrontDraftValidator ?? new SaveStorefrontConfigDraftRequestValidator();
         _createDomainValidator = createDomainValidator ?? new CreateStoreDomainRequestValidator();
+        _saveBoundaryValidator = saveBoundaryValidator ?? new SaveStoreBoundaryRequestValidator();
         // A5b: the DNS TXT port — optional so hand-built instances keep
         // working; an unwired resolver makes Verify answer the retryable
         // dns_unreachable failure, never a false "not verified".

@@ -23,7 +23,8 @@ public sealed class KnownEntitlementKeyRegistryPinTests
             StoreFeatureKeys.MaxBranches, StoreFeatureKeys.DineIn, StoreFeatureKeys.Takeaway,
             StoreFeatureKeys.WhatsAppOrdering, StoreFeatureKeys.Delivery,
             StoreFeatureKeys.DigitalMenu, StoreFeatureKeys.StorefrontCustomization,
-            StoreFeatureKeys.CustomDomain, StoreFeatureKeys.MaxEmployeesPerBranch
+            StoreFeatureKeys.CustomDomain, StoreFeatureKeys.MaxEmployeesPerBranch,
+            StoreFeatureKeys.MaxDeliveryZonesPerBranch
         };
         Assert.Equal(
             storeKeys.OrderBy(x => x, StringComparer.Ordinal).ToArray(),
@@ -34,5 +35,8 @@ public sealed class KnownEntitlementKeyRegistryPinTests
         Assert.Equal(KnownEntitlementKeys.StoreMaxEmployeesPerBranch, StoreFeatureKeys.MaxEmployeesPerBranch);
         Assert.Equal(EntitlementType.Numeric,
             KnownEntitlementKeys.All.Single(x => x.Key == StoreFeatureKeys.MaxEmployeesPerBranch).Type);
+        Assert.Equal(KnownEntitlementKeys.DeliveryMaxZonesPerBranch, StoreFeatureKeys.MaxDeliveryZonesPerBranch);
+        Assert.Equal(EntitlementType.Numeric,
+            KnownEntitlementKeys.All.Single(x => x.Key == StoreFeatureKeys.MaxDeliveryZonesPerBranch).Type);
     }
 }

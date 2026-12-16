@@ -81,7 +81,7 @@ public sealed class StorePublicArchitectureTests
         {
             "Address", "Availability", "Channels", "Code",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
-            "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPolygon", "DeliveryRadiusKm", "IsMain",
+            "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPolygon", "DeliveryRadiusKm", "DeliveryZones", "IsMain",
             "Latitude", "Longitude", "Name",
             // D-146B: accepted payment methods (booleans only) join the allow-list.
             "PaymentMethods", "Phone",

@@ -26,6 +26,36 @@ public static class DeliveryEndpointExtensions
                     ToHttp(await service.UpdateSettingsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
             .RequireRateLimiting("tenant.write");
+        group.MapGet("/branches/{branchId:guid}/zones",
+                async (Guid branchId, IDeliveryService service, CancellationToken ct) =>
+                    ToHttp(await service.ListZonesAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny(
+                DeliveryPermissionNames.SettingsManage, DeliveryPermissionNames.BoardView);
+        group.MapPost("/branches/{branchId:guid}/zones",
+                async (Guid branchId, CreateDeliveryZoneRequest request, IDeliveryService service, CancellationToken ct) =>
+                    ToHttp(await service.CreateZoneAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireRateLimiting("tenant.write");
+        group.MapPut("/branches/{branchId:guid}/zones/{zoneId:guid}",
+                async (Guid branchId, Guid zoneId, UpdateDeliveryZoneRequest request, IDeliveryService service, CancellationToken ct) =>
+                    ToHttp(await service.UpdateZoneAsync(branchId, zoneId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/zones/{zoneId:guid}/activate",
+                async (Guid branchId, Guid zoneId, IDeliveryService service, CancellationToken ct) =>
+                    ToHttp(await service.SetZoneActiveAsync(branchId, zoneId, true, ct)))
+            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/zones/{zoneId:guid}/deactivate",
+                async (Guid branchId, Guid zoneId, IDeliveryService service, CancellationToken ct) =>
+                    ToHttp(await service.SetZoneActiveAsync(branchId, zoneId, false, ct)))
+            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireRateLimiting("tenant.write");
+        group.MapDelete("/branches/{branchId:guid}/zones/{zoneId:guid}",
+                async (Guid branchId, Guid zoneId, IDeliveryService service, CancellationToken ct) =>
+                    ToHttp(await service.DeleteZoneAsync(branchId, zoneId, ct)))
+            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/check",
                 async (Guid branchId, DeliveryCheckRequest request, IDeliveryService service, CancellationToken ct) =>
                     ToHttp(await service.CheckAsync(branchId, request, ct)))

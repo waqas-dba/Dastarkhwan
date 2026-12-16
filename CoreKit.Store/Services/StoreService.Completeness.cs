@@ -76,7 +76,12 @@ public sealed partial class StoreService
             missing.Add("at least one way for customers to order (takeaway, delivery, dine-in or WhatsApp)");
         if (deliveryEnabled && delivery is not null)
         {
-            if (delivery.DeliveryAreaType == DeliveryAreaTypes.Polygon)
+            if (delivery.Zones is { Count: > 0 } zones)
+            {
+                if (!zones.Any(z => z.IsActive))
+                    missing.Add("at least one delivery area turned on (your saved areas are all off)");
+            }
+            else if (delivery.DeliveryAreaType == DeliveryAreaTypes.Polygon)
             {
                 if (delivery.DeliveryPolygon is null || delivery.DeliveryPolygon.Count < 3
                     || delivery.DeliveryPolygon.Any(p => p.Latitude is < -90m or > 90m

@@ -35,6 +35,57 @@ public static class DeliveryPermissionNames
 public static class DeliveryFeatureKeys
 {
     public const string Delivery = "ordering.delivery";
+    /// <summary>Numeric limit: delivery areas (zones) allowed per branch.
+    /// Absent/unconfigured = 0 for NEW zone creation (fail closed), but
+    /// zones that already exist keep working for eligibility — a plan
+    /// change never switches off a shop's saved areas.</summary>
+    public const string MaxZonesPerBranch = "delivery.max_zones_per_branch";
+}
+
+/// <summary>Zone shapes. A polygon zone is a drawn ring; a circle zone is
+/// a distance around the branch pin (the former single radius area,
+/// migrated into a circle zone so radius and drawn areas coexist as
+/// zones of one branch).</summary>
+public static class DeliveryZoneShapeTypes
+{
+    public const string Polygon = "polygon";
+    public const string Circle = "circle";
+}
+
+/// <summary>One named delivery area of a branch. Polygon zones carry the
+/// [lat,lng] ring; circle zones carry RadiusKm measured from the branch
+/// pin. IsLegacyOrigin marks the zone migrated from the former single
+/// radius/polygon setting (the settings geometry echo reads it).</summary>
+public sealed record DeliveryZoneDto(Guid Id, Guid BranchId, string Name,
+    string ShapeType, IReadOnlyList<GeoPointDto>? Polygon, decimal? RadiusKm,
+    bool IsActive, bool IsLegacyOrigin, Guid ConcurrencyStamp,
+    DateTime CreatedAtUtc, DateTime? UpdatedAtUtc);
+
+public sealed record CreateDeliveryZoneRequest(string Name, string ShapeType,
+    IReadOnlyList<GeoPointDto>? Polygon = null, decimal? RadiusKm = null,
+    bool IsActive = true);
+
+public sealed record UpdateDeliveryZoneRequest(string Name, string ShapeType,
+    IReadOnlyList<GeoPointDto>? Polygon = null, decimal? RadiusKm = null,
+    bool IsActive = true, Guid? ExpectedConcurrencyStamp = null);
+
+/// <summary>Plan allowance for zones on one branch, honest about
+/// downgrade: Used may exceed Limit (OverLimit) — existing zones stay,
+/// only creating more is refused. Configured=false means the plan does
+/// not include the key at all (limit 0 for creation).</summary>
+public sealed record DeliveryZoneAllowanceDto(bool Configured, bool Unlimited,
+    int Limit, int Used, bool OverLimit);
+
+/// <summary>Zone list for a branch plus its plan allowance and the
+/// platform polygon point cap the editor must mirror.</summary>
+public sealed record DeliveryZonesDto(Guid BranchId,
+    IReadOnlyList<DeliveryZoneDto> Zones, DeliveryZoneAllowanceDto Allowance,
+    int MaxPolygonPoints);
+
+/// <summary>Resolved delivery.max_zones_per_branch (port answer).</summary>
+public sealed record DeliveryZoneLimitDto(bool Configured, bool Unlimited, int Limit)
+{
+    public static DeliveryZoneLimitDto NotConfigured => new(false, false, 0);
 }
 
 /// <summary>One branch's delivery settings as staff read/write them.
@@ -45,7 +96,12 @@ public sealed record BranchDeliverySettingsDto(Guid BranchId, bool Enabled,
     string DeliveryAreaType, IReadOnlyList<GeoPointDto>? DeliveryPolygon,
     decimal? BranchLatitude, decimal? BranchLongitude,
     // D-03: optimistic-concurrency stamp (empty when no settings row yet).
-    Guid ConcurrencyStamp = default);
+    Guid ConcurrencyStamp = default,
+    // Multiple delivery zones: every zone of the branch (active and
+    // inactive). The geometry fields above are a derived echo of the
+    // legacy-origin/first active zone for older consumers; Zones is the
+    // truth. Null only on constructions predating zones.
+    IReadOnlyList<DeliveryZoneDto>? Zones = null);
 
 /// <summary>Full replace of a branch's delivery settings, including the
 /// enabled toggle (formerly the Store channels operation's delivery leg).
@@ -72,7 +128,11 @@ public sealed record DeliveryCheckRequest(decimal? Latitude, decimal? Longitude)
 /// the unrounded value (placement parity).
 /// </summary>
 public sealed record DeliveryQuoteDto(bool IsAvailable, string ReasonCode, string Message,
-    decimal DeliveryFeeAmount, decimal? DistanceKm, bool PinRequired);
+    decimal DeliveryFeeAmount, decimal? DistanceKm, bool PinRequired,
+    // The active zone the customer pin matched (placement snapshots id +
+    // name onto the order; no FK — zone edit/delete never rewrites
+    // history). Null when no zone matched / legacy address-only.
+    Guid? MatchedZoneId = null, string? MatchedZoneName = null);
 
 /// <summary>One delivery job: the delivery-owned fulfilment state of one order.</summary>
 public sealed record DeliveryJobDto(Guid OrderId, Guid BranchId, DeliveryStatus Status,
@@ -173,6 +233,12 @@ public interface IDeliveryMembershipPort
 public interface IDeliveryEntitlementPort
 {
     Task<bool> HasDeliveryEntitlementAsync(Guid tenantId, CancellationToken ct = default);
+    /// <summary>delivery.max_zones_per_branch via GetEntitlementAsync
+    /// Configured/Unlimited/Value (never the numeric-limit convenience
+    /// whose null conflates unconfigured with unlimited). Default keeps
+    /// older fakes compiling: not configured = no new zones.</summary>
+    Task<DeliveryZoneLimitDto> GetZoneLimitAsync(Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult(DeliveryZoneLimitDto.NotConfigured);
 }
 
 /// <summary>Order facts for board/detail/transition guards. OrderType and
@@ -255,6 +321,26 @@ public interface IDeliveryService
 
     /// <summary>Staff wrapper over QuoteAsync (orders.view).</summary>
     Task<DeliveryResult<DeliveryQuoteDto>> CheckAsync(Guid branchId, DeliveryCheckRequest request, CancellationToken ct = default);
+
+    /// <summary>Zone list + plan allowance (store.manage OR orders.view).</summary>
+    Task<DeliveryResult<DeliveryZonesDto>> ListZonesAsync(Guid branchId, CancellationToken ct = default)
+        => Task.FromResult(DeliveryResult<DeliveryZonesDto>.Fail(
+            "delivery.not_found", "Branch was not found.", 404));
+    /// <summary>Create a zone (fresh store.manage; plan allowance enforced
+    /// atomically under a per-branch advisory lock).</summary>
+    Task<DeliveryResult<DeliveryZoneDto>> CreateZoneAsync(Guid branchId, CreateDeliveryZoneRequest request, CancellationToken ct = default)
+        => Task.FromResult(DeliveryResult<DeliveryZoneDto>.Fail(
+            "delivery.not_found", "Branch was not found.", 404));
+    Task<DeliveryResult<DeliveryZoneDto>> UpdateZoneAsync(Guid branchId, Guid zoneId, UpdateDeliveryZoneRequest request, CancellationToken ct = default)
+        => Task.FromResult(DeliveryResult<DeliveryZoneDto>.Fail(
+            "delivery.not_found", "Delivery area was not found.", 404));
+    Task<DeliveryResult<DeliveryZoneDto>> SetZoneActiveAsync(Guid branchId, Guid zoneId, bool isActive, CancellationToken ct = default)
+        => Task.FromResult(DeliveryResult<DeliveryZoneDto>.Fail(
+            "delivery.not_found", "Delivery area was not found.", 404));
+    /// <summary>Safe delete: orders keep their zone snapshot (no FK).</summary>
+    Task<DeliveryResult<bool>> DeleteZoneAsync(Guid branchId, Guid zoneId, CancellationToken ct = default)
+        => Task.FromResult(DeliveryResult<bool>.Fail(
+            "delivery.not_found", "Delivery area was not found.", 404));
 
     /// <summary>Idempotently create the AwaitingDispatch job at placement.</summary>
     Task EnsureJobAsync(Guid tenantId, Guid orderId, Guid branchId, CancellationToken ct = default);

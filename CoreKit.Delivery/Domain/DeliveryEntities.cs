@@ -91,3 +91,28 @@ public sealed class DeliveryAssignmentHistory
     public DateTime CreatedAtUtc { get; set; }
     public DeliveryJob Job { get; set; } = null!;
 }
+
+/// <summary>One named delivery area (zone) of a branch — a branch may have
+/// many. Polygon zones store the [lat,lng] ring as JSON (the existing
+/// representation); circle zones store RadiusKm measured from the branch
+/// pin (the former single radius area migrated into this shape).
+/// IsLegacyOrigin marks the zone backfilled from the former single
+/// radius/polygon setting. Orders snapshot zone id+name by value — no FK
+/// from orders, so deleting a zone never touches order history.</summary>
+public sealed class DeliveryZone
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid BranchId { get; set; }
+    public string Name { get; set; } = null!;
+    public string ShapeType { get; set; } = DeliveryZoneShapeTypes.Polygon;
+    public string? PolygonJson { get; set; }
+    public decimal? RadiusKm { get; set; }
+    public bool IsActive { get; set; } = true;
+    public bool IsLegacyOrigin { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}

@@ -472,3 +472,25 @@ public sealed class StoreAuditLog
     public string? Reason { get; set; }
     public DateTime OccurredAtUtc { get; set; }
 }
+
+/// <summary>The store/building boundary: ONE row per store (unique
+/// StoreId), a circle (centre + radius) OR one drawn polygon. Store-owned
+/// and deliberately separate from branch delivery zones and branch pins —
+/// it describes the building/site, never delivery eligibility.</summary>
+public sealed class StoreBoundary
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public string ShapeType { get; set; } = StoreBoundaryShapeTypes.Circle;
+    public decimal? CenterLatitude { get; set; }
+    public decimal? CenterLongitude { get; set; }
+    public decimal? RadiusKm { get; set; }
+    public string? PolygonJson { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}

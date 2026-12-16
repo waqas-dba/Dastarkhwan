@@ -84,7 +84,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // CAT_ProductModifierGroups and CAT_BranchModifierOverrides
         // = 68 (all nine schemas; 80 tables, 12 unpolicied by design —
         // see StartupComposition probe inventory).
-        Assert.Equal(68L, (long)(await forced.ExecuteScalarAsync())!);
+        Assert.Equal(70L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

@@ -43,6 +43,7 @@ public sealed class StoreDbContext : DbContext
     public DbSet<StoreDomain> StoreDomains => Set<StoreDomain>();
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
+    public DbSet<StoreBoundary> Boundaries => Set<StoreBoundary>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -418,6 +419,28 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.EntityId).HasMaxLength(80).IsRequired();
             e.Property(x => x.Reason).HasMaxLength(500);
             e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });
+        });
+        b.Entity<StoreBoundary>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("STO_StoreBoundaries", t =>
+            {
+                t.HasCheckConstraint("CK_STO_StoreBoundaries_ShapeType",
+                    "\"ShapeType\" IN ('circle','polygon')");
+                t.HasCheckConstraint("CK_STO_StoreBoundaries_Shape",
+                    "(\"ShapeType\" = 'circle' AND \"CenterLatitude\" IS NOT NULL AND \"CenterLongitude\" IS NOT NULL AND \"RadiusKm\" IS NOT NULL AND CAST(\"RadiusKm\" AS NUMERIC) > 0 AND \"PolygonJson\" IS NULL) OR (\"ShapeType\" = 'polygon' AND \"PolygonJson\" IS NOT NULL AND \"RadiusKm\" IS NULL)");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.ShapeType).HasMaxLength(16).IsRequired();
+            e.Property(x => x.CenterLatitude).HasPrecision(9, 6);
+            e.Property(x => x.CenterLongitude).HasPrecision(9, 6);
+            e.Property(x => x.RadiusKm).HasPrecision(8, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // ONE boundary per store.
+            e.HasIndex(x => x.StoreId).IsUnique();
+            e.HasIndex(x => x.TenantId);
+            // StoreId is a plain value (no FK): the boundary is deleted
+            // explicitly on tenant purge, like Delivery's zones.
         });
     }
 }

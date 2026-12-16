@@ -24,6 +24,7 @@ public sealed class DeliveryDbContext : DbContext
     public Guid? CurrentTenantId => _currentTenant?.Id;
 
     public DbSet<BranchDeliverySettings> BranchSettings => Set<BranchDeliverySettings>();
+    public DbSet<DeliveryZone> Zones => Set<DeliveryZone>();
     public DbSet<DeliveryJob> Jobs => Set<DeliveryJob>();
     public DbSet<DeliveryHistory> History => Set<DeliveryHistory>();
     public DbSet<DeliveryAuditLog> AuditLogs => Set<DeliveryAuditLog>();
@@ -48,6 +49,27 @@ public sealed class DeliveryDbContext : DbContext
             e.Property(x => x.AreaType).HasMaxLength(16).IsRequired();
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.BranchId }).IsUnique();
+        });
+        b.Entity<DeliveryZone>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("DEL_DeliveryZones", t =>
+            {
+                t.HasCheckConstraint("CK_DEL_DeliveryZones_ShapeType",
+                    "\"ShapeType\" IN ('polygon','circle')");
+                t.HasCheckConstraint("CK_DEL_DeliveryZones_Shape",
+                    "(\"ShapeType\" = 'polygon' AND \"PolygonJson\" IS NOT NULL AND \"RadiusKm\" IS NULL) OR (\"ShapeType\" = 'circle' AND \"RadiusKm\" IS NOT NULL AND \"RadiusKm\" > 0 AND \"PolygonJson\" IS NULL)");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Name).HasMaxLength(80).IsRequired();
+            e.Property(x => x.ShapeType).HasMaxLength(16).IsRequired();
+            e.Property(x => x.RadiusKm).HasPrecision(8, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.TenantId, x.BranchId, x.IsActive });
+            // At most one migrated legacy zone per branch (backfill retry-safety).
+            e.HasIndex(x => new { x.TenantId, x.BranchId })
+                .HasFilter("\"IsLegacyOrigin\"").IsUnique()
+                .HasDatabaseName("UX_DEL_DeliveryZones_LegacyOrigin");
         });
         b.Entity<DeliveryJob>(e =>
         {

@@ -120,7 +120,8 @@ public sealed partial class CatalogService
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
             var mandatoryMinimum = CatalogPricing.MandatoryModifierMinimum(
                 item.ModifierGroups.Select(
-                    g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta))));
+                    g => (g.MinSelections, g.Modifiers.Select(m =>
+                        CatalogPublishedModifierPricing.EffectiveDelta(m, branchId)))));
             var originalDisplayPrice = CatalogPricing.ResolveDisplayPrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
                 item.Variants.Select(v => v.Price), mandatoryMinimum);
@@ -149,7 +150,8 @@ public sealed partial class CatalogService
                     g.GroupId, g.Name, g.IsRequired,
                     g.MinSelections, g.MaxSelections,
                     g.Modifiers.Select(m => new CatalogStaffModifierDto(
-                        m.ModifierId, m.Name, m.PriceDelta)).ToArray())).ToArray(),
+                        m.ModifierId, m.Name,
+                        CatalogPublishedModifierPricing.EffectiveDelta(m, branchId))).ToArray())).ToArray(),
                 OriginalPrice: originalPrice,
                 OriginalDisplayPrice: originalDisplayPrice,
                 DiscountEnabled: item.DiscountEnabled,

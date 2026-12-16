@@ -335,7 +335,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
                 var mandatoryMinimum = CatalogPricing.MandatoryModifierMinimum(
                     item.ModifierGroups.Select(
-                        g => (g.MinSelections, g.Modifiers.Select(m => m.PriceDelta))));
+                        g => (g.MinSelections, g.Modifiers.Select(m =>
+                            CatalogPublishedModifierPricing.EffectiveDelta(m, branchId)))));
                 var originalDisplayPrice = CatalogPricing.ResolveDisplayPrice(
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
                     item.Variants.Select(v => v.Price), mandatoryMinimum);
@@ -367,7 +368,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     item.ModifierGroups.Select((g, groupIdx) => new CatalogPublicModifierGroupDto(
                         g.Name, g.IsRequired, g.MinSelections, g.MaxSelections,
                         g.Modifiers.Select((m, modifierIdx) => new CatalogPublicModifierDto(
-                            m.Name, m.PriceDelta,
+                            m.Name,
+                            CatalogPublishedModifierPricing.EffectiveDelta(m, branchId),
                             ModifierOrderCode(itemCode, groupIdx, modifierIdx))).ToArray())).ToArray(),
                     itemCode,
                     // The branch leg already filtered (branch-off items are
@@ -659,7 +661,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             .Select(item => new CatalogPublishedMenuItemReadDto(
                 item.MenuItemId, item.Name, item.Variants.Select(v => new CatalogPublishedVariantReadDto(v.VariantId, v.Name)).ToArray(),
                 item.ModifierGroups.SelectMany(g => g.Modifiers)
-                    .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name, m.PriceDelta)).ToArray(),
+                    .Select(m => new CatalogPublishedModifierReadDto(m.ModifierId, m.Name,
+                        CatalogPublishedModifierPricing.EffectiveDelta(m, branchId))).ToArray(),
                 // B-24: the frozen prep notes ride the trusted read so
                 // Orders snapshots them onto the line at placement.
                 item.PrepNotes,
@@ -791,7 +794,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     .Where(m => chosenIds.Contains(m.ModifierId)).ToArray();
                 if (inGroup.Length < group.MinSelections || inGroup.Length > group.MaxSelections)
                     return CatalogOrderValidationResult.Invalid("catalog.selection_rules");
-                deltas.AddRange(inGroup.Select(m => m.PriceDelta));
+                deltas.AddRange(inGroup.Select(m =>
+                    CatalogPublishedModifierPricing.EffectiveDelta(m, request.BranchId)));
                 chosenModifiers.AddRange(inGroup);
             }
             var knownModifierIds = item.ModifierGroups
@@ -818,7 +822,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                 unit.Value, line.Quantity, unit.Value * line.Quantity, item.Currency,
                 ProductName: item.Name, VariantName: variant?.Name, PrepNotes: item.PrepNotes,
                 Modifiers: chosenIds.Select(id => modifierById[id])
-                    .Select(m => new CatalogValidatedModifier(m.ModifierId, m.Name, m.PriceDelta))
+                    .Select(m => new CatalogValidatedModifier(m.ModifierId, m.Name,
+                        CatalogPublishedModifierPricing.EffectiveDelta(m, request.BranchId)))
                     .ToArray(),
                 // Deal: the frozen composition rides the validated line
                 // so Orders snapshots it for the kitchen (single-read).

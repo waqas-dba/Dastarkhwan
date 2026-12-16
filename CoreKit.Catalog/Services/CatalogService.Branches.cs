@@ -42,6 +42,32 @@ public sealed partial class CatalogService
             rows.Select(ToOverrideDto).ToArray());
     }
 
+    /// <summary>Every branch override on the menu in one read (Branch
+    /// Pricing, 2026-12-16) — the per-item list above, menu-wide.</summary>
+    public async Task<CatalogResult<IReadOnlyList<CatalogBranchItemOverrideDto>>>
+        ListMenuBranchOverridesAsync(Guid menuId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<IReadOnlyList<CatalogBranchItemOverrideDto>>(
+            CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var menu = await MenuRowAsync(scope!, menuId, ct);
+        if (menu is null)
+            return Fail<IReadOnlyList<CatalogBranchItemOverrideDto>>(
+                "catalog.not_found", "Menu was not found.", 404);
+        var itemIds = await _db.MenuItems.AsNoTracking()
+            .Where(x => x.MenuId == menu.Id).Select(x => x.Id).ToListAsync(ct);
+        var rows = await _db.BranchItemOverrides.AsNoTracking()
+            .Where(x => itemIds.Contains(x.MenuItemId))
+            .OrderBy(x => x.MenuItemId).ThenBy(x => x.BranchId)
+            .ToListAsync(ct);
+        // D-153: branch-only viewers see only their branches' overrides.
+        if (_branchGuard is not null && !IsSystemCall
+            && await _branchGuard.AuthorizedBranchIdsAsync(CatalogPermissionNames.View, ct) is { } authorized)
+            rows = rows.Where(x => authorized.Contains(x.BranchId)).ToList();
+        return CatalogResult<IReadOnlyList<CatalogBranchItemOverrideDto>>.Success(
+            rows.Select(ToOverrideDto).ToArray());
+    }
+
     public async Task<CatalogResult<CatalogBranchItemOverrideDto>> SetBranchOverrideAsync(
         Guid menuId, Guid itemId, Guid branchId, SetCatalogBranchOverrideRequest request,
         CancellationToken ct = default)

@@ -182,7 +182,7 @@ public sealed record UpdateCatalogMenuRequest(string Name, string? Description, 
 /// Category system; a product is organized by its section placement on each menu.
 /// This is NOT Store's BranchSection (a physical seating label): the two concepts
 /// share no data. Deactivating a section excludes it (and its items) from the next
-/// published snapshot; sections are never hard-deleted.
+/// published snapshot; sections delete only through the explicit delete operation, which unsections their placements (2026-12-16).
 /// </summary>
 public sealed record CatalogMenuSectionDto(Guid Id, Guid MenuId, string Name, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     // D-146B: the row's concurrency stamp, for guarded full-replace updates.
@@ -274,7 +274,25 @@ public sealed record CatalogMenuActionRequest(Guid? ConcurrencyStamp = null);
 /// <summary>One structured publish-validation problem (P5/BE-05): a stable
 /// code, the plain-words message (the same text the failure detail carries),
 /// and the product it blames when one product is to blame.</summary>
-public sealed record CatalogPublishProblemDto(string Code, string Message, string? ProductName = null);
+public sealed record CatalogPublishProblemDto(string Code, string Message, string? ProductName = null,
+    // Menu Builder (2026-12-16): record ids so the publish-check dialog can
+    // link a problem straight to the food/placement/group to fix. Appended
+    // optional; null when no single record is to blame.
+    Guid? ProductId = null, Guid? MenuItemId = null, Guid? GroupId = null);
+
+/// <summary>The pre-publish check (Menu Builder 2026-12-16): the same
+/// problems/warnings a publish would answer, plus the plain summary counts
+/// for the confirmation dialog. The counts are DRAFT totals, not sellable
+/// totals: SectionCount includes turned-off categories, ItemCount every
+/// placement, DealCount every distinct placed deal including turned-off
+/// ones — label them as draft totals, not as what will go live. Reading
+/// it changes nothing — publish stays the explicit operation, and a
+/// failed publish keeps the previous live snapshot exactly as before.</summary>
+public sealed record CatalogPublishCheckDto(
+    IReadOnlyList<CatalogPublishProblemDto> Problems,
+    IReadOnlyList<string> Warnings,
+    int SectionCount, int ItemCount, int DealCount,
+    bool HasUnpublishedChanges, bool IsPublished);
 
 public sealed record CatalogAuditDto(Guid Id, Guid TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
@@ -343,17 +361,19 @@ public interface ICatalogService
     /// <summary>Paged products; optional selling filter (isActive) and sort
     /// (name | priceAsc | priceDesc; unknown values fall back to name).</summary>
     Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search,
-        bool? isActive = null, string? sort = null, CancellationToken ct = default);
+        bool? isActive = null, string? sort = null, bool? isDeal = null, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> GetProductAsync(Guid productId, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> UpdateProductAsync(Guid productId, UpdateCatalogProductRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> DeactivateProductAsync(Guid productId, CancellationToken ct = default);
     Task<CatalogResult<CatalogProductDto>> ActivateProductAsync(Guid productId, CancellationToken ct = default);
 
-    /// <summary>Deep-copies a product (B-23, D-128): profile, prep notes,
-    /// variants, modifier groups/modifiers and menu placements (with their
-    /// branch overrides) under a new identity, name suffixed " (Copy)". The
-    /// copy starts INACTIVE so nothing goes live accidentally; the source is
-    /// untouched and no snapshot or row is shared between the two.</summary>
+    /// <summary>Copies a product (B-23, D-128; reusable groups 2026-12-16):
+    /// profile, prep notes, variants and menu placements (with their branch
+    /// overrides) under a new identity, name suffixed " (Copy)". Add-on
+    /// groups are SHARED, not deep-copied: the copy is assigned the same
+    /// store-level groups, so editing a group later changes both foods —
+    /// exactly the reusable-group rule. The copy starts INACTIVE so nothing
+    /// goes live accidentally.</summary>
     Task<CatalogResult<CatalogProductDetailDto>> CopyProductAsync(Guid productId, CancellationToken ct = default);
 
     /// <summary>Hard-deletes a product (B-25(a), D-128): allowed only when the
@@ -361,7 +381,9 @@ public interface ICatalogService
     /// placements through <see cref="ICatalogOrderedProductChecker"/>. A
     /// product with order history answers catalog.product_has_orders (409)
     /// and deactivation remains its end-of-life path. The product's own
-    /// placements, variants and modifier configuration are removed with it.</summary>
+    /// placements and variants are removed with it; add-on groups used only
+    /// by this product are removed, groups shared with other foods survive
+    /// (only this product's assignment goes).</summary>
     Task<CatalogResult<bool>> DeleteProductAsync(Guid productId, CancellationToken ct = default);
 
     // Menus ----------------------------------------------------------------
@@ -415,6 +437,21 @@ public interface ICatalogService
     Task<CatalogResult<CatalogMenuSectionDto>> UpdateSectionAsync(Guid menuId, Guid sectionId, UpdateCatalogMenuSectionRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuSectionDto>> DeactivateSectionAsync(Guid menuId, Guid sectionId, CancellationToken ct = default);
     Task<CatalogResult<CatalogMenuSectionDto>> ActivateSectionAsync(Guid menuId, Guid sectionId, CancellationToken ct = default);
+    /// <summary>Deletes a category (Menu Builder 2026-12-16): its placements
+    /// become unsectioned and the foods themselves are kept. Refused when a
+    /// placement would duplicate an existing unsectioned placement of the
+    /// same food on this menu (move/remove that one first).</summary>
+    Task<CatalogResult<bool>> DeleteSectionAsync(Guid menuId, Guid sectionId, CancellationToken ct = default);
+    /// <summary>Duplicates a category (Menu Builder 2026-12-16): placements
+    /// and their branch overrides are copied into the new category, name
+    /// suffixed " (Copy)", active state preserved.</summary>
+    Task<CatalogResult<CatalogMenuSectionDto>> CopySectionAsync(Guid menuId, Guid sectionId, CancellationToken ct = default);
+    /// <summary>The pre-publish check: problems (linked to records),
+    /// warnings and summary counts, with no state change.</summary>
+    Task<CatalogResult<CatalogPublishCheckDto>> GetPublishCheckAsync(Guid menuId, CancellationToken ct = default);
+    /// <summary>Every branch override on the menu in one read (Branch
+    /// Pricing screen — kills the per-item N+1).</summary>
+    Task<CatalogResult<IReadOnlyList<CatalogBranchItemOverrideDto>>> ListMenuBranchOverridesAsync(Guid menuId, CancellationToken ct = default);
 
     // Menu items -----------------------------------------------------------
 
@@ -443,14 +480,65 @@ public interface ICatalogService
     Task<CatalogResult<CatalogModifierGroupDto>> UpdateModifierGroupAsync(Guid productId, Guid groupId, UpdateCatalogModifierGroupRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierGroupDto>> DeactivateModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierGroupDto>> ActivateModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
-    /// <summary>Hard-deletes a modifier group with its modifiers (order
-    /// history snapshots names/deltas as sold; no FK from Orders).</summary>
+    /// <summary>Removes a group FROM THIS PRODUCT ONLY (reusable groups
+    /// 2026-12-16): the group, its choices and its assignments to other
+    /// foods survive. Deleting the group itself is the store-level
+    /// DeleteStoreModifierGroupAsync.</summary>
     Task<CatalogResult<bool>> DeleteModifierGroupAsync(Guid productId, Guid groupId, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> CreateModifierAsync(Guid productId, Guid groupId, CreateCatalogModifierRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> UpdateModifierAsync(Guid productId, Guid groupId, Guid modifierId, UpdateCatalogModifierRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> DeactivateModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
     Task<CatalogResult<CatalogModifierDto>> ActivateModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
     Task<CatalogResult<bool>> DeleteModifierAsync(Guid productId, Guid groupId, Guid modifierId, CancellationToken ct = default);
+
+    // Store-level reusable add-on groups (Menu Builder 2026-12-16) ----------
+    // One group, assigned to many foods. Editing a group (or its choices)
+    // changes every assigned food and bumps every menu placing one.
+    // Assignment can be set from either side: group -> foods, or food ->
+    // groups. A group name must be free within the store for a NEW
+    // store-level group (legacy per-food duplicates keep working).
+
+    Task<CatalogResult<IReadOnlyList<CatalogModifierGroupDto>>> ListModifierGroupsAsync(
+        string? search = null, bool? isActive = null, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierGroupDto>> CreateStoreModifierGroupAsync(
+        CreateCatalogModifierGroupRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierGroupDto>> UpdateStoreModifierGroupAsync(
+        Guid groupId, UpdateCatalogModifierGroupRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierGroupDto>> DeactivateStoreModifierGroupAsync(Guid groupId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierGroupDto>> ActivateStoreModifierGroupAsync(Guid groupId, CancellationToken ct = default);
+    /// <summary>Deletes the group itself: assignments, choices and branch
+    /// choice prices go with it; every affected menu's draft bumps.</summary>
+    Task<CatalogResult<bool>> DeleteStoreModifierGroupAsync(Guid groupId, CancellationToken ct = default);
+    /// <summary>Duplicates a group with its choices, unassigned, name
+    /// suffixed " (Copy)". Branch choice prices are not copied.</summary>
+    Task<CatalogResult<CatalogModifierGroupDto>> CopyModifierGroupAsync(Guid groupId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> CreateGroupModifierAsync(
+        Guid groupId, CreateCatalogModifierRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> UpdateGroupModifierAsync(
+        Guid groupId, Guid modifierId, UpdateCatalogModifierRequest request, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> DeactivateGroupModifierAsync(Guid groupId, Guid modifierId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogModifierDto>> ActivateGroupModifierAsync(Guid groupId, Guid modifierId, CancellationToken ct = default);
+    Task<CatalogResult<bool>> DeleteGroupModifierAsync(Guid groupId, Guid modifierId, CancellationToken ct = default);
+    /// <summary>Sets the foods a group is assigned to (replace-set; deals
+    /// refuse add-on groups). Answers the group with its assigned foods.</summary>
+    Task<CatalogResult<CatalogModifierGroupDto>> SetModifierGroupProductsAsync(
+        Guid groupId, SetCatalogModifierGroupProductsRequest request, CancellationToken ct = default);
+    /// <summary>Sets the groups assigned to one food (replace-set, list
+    /// order is the display order). Answers the food's groups.</summary>
+    Task<CatalogResult<IReadOnlyList<CatalogModifierGroupDto>>> SetProductModifierGroupsAsync(
+        Guid productId, SetCatalogProductModifierGroupsRequest request, CancellationToken ct = default);
+
+    // Branch add-on choice prices (Menu Builder 2026-12-16) ------------------
+    // One branch may charge a different delta for one choice; clearing it
+    // returns the choice to the one store price. Branch-scoped
+    // catalog.manage on that branch suffices, like branch item overrides.
+
+    Task<CatalogResult<IReadOnlyList<CatalogBranchModifierOverrideDto>>> ListBranchModifierOverridesAsync(
+        Guid branchId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogBranchModifierOverrideDto>> SetBranchModifierPriceAsync(
+        Guid branchId, Guid modifierId, SetCatalogBranchModifierPriceRequest request, CancellationToken ct = default);
+    Task<CatalogResult<bool>> ClearBranchModifierPriceAsync(
+        Guid branchId, Guid modifierId, Guid? concurrencyStamp = null, CancellationToken ct = default);
 
     // Branch assignment (Phase 4) ----------------------------------------------
 
@@ -651,13 +739,45 @@ public sealed record UpdateCatalogModifierRequest(string Name, decimal PriceDelt
 /// against every order line by the order-validation contract: IsRequired implies
 /// MinSelections ≥ 1, and MinSelections ≤ MaxSelections always.
 /// </summary>
-public sealed record CatalogModifierGroupDto(Guid Id, Guid ProductId, string Name, bool IsRequired, int MinSelections, int MaxSelections, int DisplayOrder, bool IsActive,
+/// <summary>One food a reusable add-on group is assigned to — the
+/// shared-edit impact list ("used by N foods").</summary>
+public sealed record CatalogAssignedProductDto(Guid ProductId, string ProductName);
+
+public sealed record CatalogModifierGroupDto(Guid Id, Guid? ProductId, string Name, bool IsRequired, int MinSelections, int MaxSelections, int DisplayOrder, bool IsActive,
     IReadOnlyList<CatalogModifierDto> Modifiers, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    Guid? ConcurrencyStamp = null,
+    // Reusable groups (2026-12-16): ProductId above is now only the ORIGIN
+    // food the group was first created on (null for a store-level group);
+    // AssignedProducts is the truth about which foods use it. The service
+    // always populates it (empty = assigned nowhere); null only on
+    // constructions that did not load assignments.
+    IReadOnlyList<CatalogAssignedProductDto>? AssignedProducts = null);
+
+/// <summary>Creates a modifier group — on a product (per-product endpoint)
+/// or store-level (reusable-groups endpoint). Choices may ride the create
+/// so a group is built in one call; omitted = a group with no choices yet.</summary>
+public sealed record CreateCatalogModifierGroupRequest(string Name, bool IsRequired,
+    int MinSelections, int MaxSelections, int DisplayOrder = 0,
+    IReadOnlyList<CreateCatalogModifierRequest>? Choices = null);
+
+/// <summary>Replace-set of the foods one group is assigned to.</summary>
+public sealed record SetCatalogModifierGroupProductsRequest(IReadOnlyList<Guid> ProductIds);
+
+/// <summary>Replace-set of the groups assigned to one food; list order is
+/// the order the groups show on that food.</summary>
+public sealed record SetCatalogProductModifierGroupsRequest(IReadOnlyList<Guid> GroupIds);
+
+/// <summary>One branch's different price for one add-on choice
+/// (2026-12-16): PriceDelta replaces the choice's store delta at that
+/// branch only. GroupId rides along so the Branch Pricing screen can
+/// group choices without a second read.</summary>
+public sealed record CatalogBranchModifierOverrideDto(Guid Id, Guid ModifierId, Guid GroupId,
+    Guid BranchId, decimal PriceDelta, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     Guid? ConcurrencyStamp = null);
 
-/// <summary>Creates a modifier group on a product. The name must be free within the product.</summary>
-public sealed record CreateCatalogModifierGroupRequest(string Name, bool IsRequired,
-    int MinSelections, int MaxSelections, int DisplayOrder = 0);
+/// <summary>Sets (creates or replaces) one branch's price for one choice.</summary>
+public sealed record SetCatalogBranchModifierPriceRequest(decimal PriceDelta,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Full replace of a modifier group's editable fields (its modifiers are
 /// managed through their own operations).</summary>

@@ -39,7 +39,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     {
         if (!Available) return;
 
-        // CAT_Modifiers: GroupId -> CAT_ModifierGroups.ProductId -> CAT_Products.TenantId.
+        // CAT_Modifiers: GroupId -> CAT_ModifierGroups.TenantId (direct since reusable groups, 2026-12-16).
         // CAT_BranchItemOverrides: MenuItemId -> CAT_MenuItems.MenuId -> CAT_Menus.TenantId.
         var forA = await AsAppAsync(async (c, t) => (
             await CountAsync(c, t, """SELECT count(*) FROM catalog."CAT_Modifiers" """),

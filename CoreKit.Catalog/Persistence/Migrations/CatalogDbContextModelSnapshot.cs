@@ -115,6 +115,51 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogBranchModifierOverride", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ModifierId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("PriceDelta")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId");
+
+                    b.HasIndex("ModifierId", "BranchId")
+                        .IsUnique();
+
+                    b.ToTable("CAT_BranchModifierOverrides", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_BranchModifierOverrides_PriceDelta", "CAST(\"PriceDelta\" AS NUMERIC) >= 0");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogDealComponent", b =>
                 {
                     b.Property<Guid>("Id")
@@ -604,7 +649,13 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
 
-                    b.Property<Guid>("ProductId")
+                    b.Property<Guid?>("ProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
                     b.Property<DateTime?>("UpdatedAtUtc")
@@ -615,10 +666,13 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("ProductId", "DisplayOrder");
+                    b.HasIndex("ProductId");
 
-                    b.HasIndex("ProductId", "Name")
-                        .IsUnique();
+                    b.HasIndex("StoreId", "DisplayOrder");
+
+                    b.HasIndex("StoreId", "Name");
+
+                    b.HasIndex("TenantId", "StoreId");
 
                     b.ToTable("CAT_ModifierGroups", "catalog", t =>
                         {
@@ -712,6 +766,49 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         {
                             t.HasCheckConstraint("CK_CAT_Products_BasePrice", "\"BasePrice\" IS NULL OR CAST(\"BasePrice\" AS NUMERIC) >= 0");
                         });
+                });
+
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogProductModifierGroup", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("DisplayOrder")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("GroupId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("GroupId");
+
+                    b.HasIndex("ProductId", "DisplayOrder");
+
+                    b.HasIndex("ProductId", "GroupId")
+                        .IsUnique();
+
+                    b.ToTable("CAT_ProductModifierGroups", "catalog");
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogProductVariant", b =>
@@ -819,6 +916,17 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.Navigation("MenuItem");
                 });
 
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogBranchModifierOverride", b =>
+                {
+                    b.HasOne("CoreKit.Catalog.Domain.CatalogModifier", "Modifier")
+                        .WithMany()
+                        .HasForeignKey("ModifierId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Modifier");
+                });
+
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogDealComponent", b =>
                 {
                     b.HasOne("CoreKit.Catalog.Domain.CatalogProduct", "ComponentProduct")
@@ -912,10 +1020,28 @@ namespace CoreKit.Catalog.Persistence.Migrations
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogModifierGroup", b =>
                 {
                     b.HasOne("CoreKit.Catalog.Domain.CatalogProduct", "Product")
-                        .WithMany("ModifierGroups")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("Product");
+                });
+
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogProductModifierGroup", b =>
+                {
+                    b.HasOne("CoreKit.Catalog.Domain.CatalogModifierGroup", "Group")
+                        .WithMany("Assignments")
+                        .HasForeignKey("GroupId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("CoreKit.Catalog.Domain.CatalogProduct", "Product")
+                        .WithMany("ModifierGroupAssignments")
                         .HasForeignKey("ProductId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+
+                    b.Navigation("Group");
 
                     b.Navigation("Product");
                 });
@@ -955,6 +1081,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogModifierGroup", b =>
                 {
+                    b.Navigation("Assignments");
+
                     b.Navigation("Modifiers");
                 });
 
@@ -962,7 +1090,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
                 {
                     b.Navigation("DealComponents");
 
-                    b.Navigation("ModifierGroups");
+                    b.Navigation("ModifierGroupAssignments");
 
                     b.Navigation("Variants");
                 });

@@ -59,7 +59,10 @@ public sealed class CatalogProduct
     public Guid? UpdatedBy { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<CatalogProductVariant> Variants { get; set; } = new List<CatalogProductVariant>();
-    public ICollection<CatalogModifierGroup> ModifierGroups { get; set; } = new List<CatalogModifierGroup>();
+    /// <summary>Reusable add-on group assignments (2026-12-16): the groups
+    /// this food uses. A group is store-level and may be assigned to many
+    /// foods; this collection is the assignment leg, never ownership.</summary>
+    public ICollection<CatalogProductModifierGroup> ModifierGroupAssignments { get; set; } = new List<CatalogProductModifierGroup>();
     /// <summary>The bundle composition when <see cref="IsDeal"/>; empty for
     /// a standard product.</summary>
     public ICollection<CatalogDealComponent> DealComponents { get; set; } = new List<CatalogDealComponent>();
@@ -143,8 +146,9 @@ public sealed class CatalogMenu
 /// NOT Store's BranchSection (physical seating labels share no data with menu
 /// organization). Grandchild row: no TenantId and no tenant filter of its own —
 /// reached through the tenant-filtered menu (the Store grandchild discipline).
-/// Sections are never hard-deleted (deactivation only), so a placement's section
-/// reference can never dangle.
+/// Sections delete only through the explicit delete operation
+/// (2026-12-16), which unsections their placements first — a placement's
+/// section reference can never dangle.
 /// </summary>
 public sealed class CatalogMenuSection
 {
@@ -229,18 +233,25 @@ public sealed class CatalogProductVariant
 }
 
 /// <summary>
-/// A set of related customer choices attached to a product (spec §7.6): "Extra
-/// toppings", "Choose a drink". The selection rules (IsRequired, MinSelections,
-/// MaxSelections) are validated server-side at configuration time AND re-validated
-/// against every order line by the order-validation contract — a frontend hint is
-/// never the authority. Product-scoped: the group rides every menu placement of
-/// the product. Grandchild row, reached through the filtered product.
+/// A set of related customer choices (spec §7.6): "Extra toppings",
+/// "Choose a drink". REUSABLE (Menu Builder 2026-12-16): the group is
+/// STORE-level (TenantId/StoreId on the row, fail-closed tenant filter)
+/// and is assigned to foods through <see cref="CatalogProductModifierGroup"/>
+/// — one group, many foods, one edit changes them all. ProductId is only
+/// the ORIGIN food a legacy/per-food create started on (null for a
+/// store-level group); assignments are the truth. The selection rules
+/// (IsRequired, MinSelections, MaxSelections) are validated server-side
+/// at configuration time AND re-validated against every order line.
 /// </summary>
 public sealed class CatalogModifierGroup
 {
     public Guid Id { get; set; }
-    public Guid ProductId { get; set; }
-    public CatalogProduct Product { get; set; } = null!;
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    /// <summary>Origin food only (see class summary); null = created
+    /// store-level. Deleting the origin food clears this, never the group.</summary>
+    public Guid? ProductId { get; set; }
+    public CatalogProduct? Product { get; set; }
     public string Name { get; set; } = null!;
     /// <summary>Whether the customer must make a selection from this group.
     /// Required implies MinSelections ≥ 1 — enforced by the service and
@@ -256,6 +267,30 @@ public sealed class CatalogModifierGroup
     public Guid? UpdatedBy { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<CatalogModifier> Modifiers { get; set; } = new List<CatalogModifier>();
+    public ICollection<CatalogProductModifierGroup> Assignments { get; set; } = new List<CatalogProductModifierGroup>();
+}
+
+/// <summary>
+/// One food's use of one reusable add-on group (2026-12-16): the unique
+/// (ProductId, GroupId) pair, with the order the group shows on THAT food.
+/// Both legs cascade: deleting the food or the group removes the
+/// assignment, never the other side. Grandchild row — isolation by
+/// construction through the tenant-filtered product/group; the RLS policy
+/// chains through ProductId to CAT_Products.
+/// </summary>
+public sealed class CatalogProductModifierGroup
+{
+    public Guid Id { get; set; }
+    public Guid ProductId { get; set; }
+    public CatalogProduct Product { get; set; } = null!;
+    public Guid GroupId { get; set; }
+    public CatalogModifierGroup Group { get; set; } = null!;
+    public int DisplayOrder { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
 }
 
 /// <summary>
@@ -263,7 +298,7 @@ public sealed class CatalogModifierGroup
 /// PriceDelta is the amount ADDED to the line when this modifier is selected
 /// (≥ 0; free choices carry 0). Modifier pricing is additive by definition —
 /// unlike variants, which replace the price (D-076 decision 2). Grandchild row,
-/// reached through its group and product.
+/// reached through its group.
 /// </summary>
 public sealed class CatalogModifier
 {
@@ -274,6 +309,30 @@ public sealed class CatalogModifier
     public decimal PriceDelta { get; set; }
     public int DisplayOrder { get; set; }
     public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
+/// One branch's different price for one add-on choice (Menu Builder
+/// 2026-12-16): PriceDelta REPLACES the choice's store delta at that
+/// branch only — clearing the row returns the choice to the one store
+/// price. Frozen into the published snapshot per choice; public/staff/
+/// order pricing compose the branch delta when a branch context is
+/// present. BranchId is a plain value validated through IBranchResolver
+/// at write time (no cross-schema FK). Grandchild row, reached through
+/// its modifier and group; the RLS policy chains the same way.
+/// </summary>
+public sealed class CatalogBranchModifierOverride
+{
+    public Guid Id { get; set; }
+    public Guid ModifierId { get; set; }
+    public CatalogModifier Modifier { get; set; } = null!;
+    public Guid BranchId { get; set; }
+    public decimal PriceDelta { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }

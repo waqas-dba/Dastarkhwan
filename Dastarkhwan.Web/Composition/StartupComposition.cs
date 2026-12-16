@@ -188,8 +188,10 @@ public static class StartupComposition
                     };
                     // 64 + Deals (2026-12-15): CAT_DealComponents +
                     // ORD_OrderItemDealComponents, both policied in their
-                    // creating migrations.
-                    const int expectedPolicedTables = 66;
+                    // creating migrations; + reusable add-on groups
+                    // (2026-12-16): CAT_ProductModifierGroups +
+                    // CAT_BranchModifierOverrides, likewise.
+                    const int expectedPolicedTables = 68;
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches

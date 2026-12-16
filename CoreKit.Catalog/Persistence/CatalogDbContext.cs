@@ -38,7 +38,9 @@ public sealed class CatalogDbContext : DbContext
     public DbSet<CatalogProductVariant> ProductVariants => Set<CatalogProductVariant>();
     public DbSet<CatalogDealComponent> DealComponents => Set<CatalogDealComponent>();
     public DbSet<CatalogModifierGroup> ModifierGroups => Set<CatalogModifierGroup>();
+    public DbSet<CatalogProductModifierGroup> ProductModifierGroups => Set<CatalogProductModifierGroup>();
     public DbSet<CatalogModifier> Modifiers => Set<CatalogModifier>();
+    public DbSet<CatalogBranchModifierOverride> BranchModifierOverrides => Set<CatalogBranchModifierOverride>();
     public DbSet<CatalogBranchItemOverride> BranchItemOverrides => Set<CatalogBranchItemOverride>();
     public DbSet<CatalogMenuBranch> MenuBranches => Set<CatalogMenuBranch>();
     public DbSet<CatalogPublishedMenu> PublishedMenus => Set<CatalogPublishedMenu>();
@@ -145,9 +147,9 @@ public sealed class CatalogDbContext : DbContext
                 .HasFilter("\"SectionId\" IS NULL")
                 .HasDatabaseName("IX_CAT_MenuItems_MenuId_ProductId_Unsectioned_Unique");
             // Restrict: a product placed on a menu cannot be deleted under the
-            // placement (products are never hard-deleted at all; this is the
-            // backstop), and a section cannot be deleted under its items
-            // (sections are never hard-deleted either — deactivation only).
+            // placement, and a section cannot be deleted under its items —
+            // the section-delete operation unsections placements first
+            // (2026-12-16), this FK is the backstop.
             e.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
             // F-06: an item's section must belong to the SAME menu.
             e.HasOne(x => x.Section).WithMany(x => x.Items)
@@ -196,7 +198,11 @@ public sealed class CatalogDbContext : DbContext
         });
         b.Entity<CatalogModifierGroup>(e =>
         {
-            // No tenant filter — grandchild discipline, reached through the product.
+            // Reusable store-level groups (2026-12-16): TenantId/StoreId on
+            // the row, fail-closed tenant filter like every tenant-owned
+            // aggregate. ProductId is the ORIGIN food only (nullable);
+            // assignments (below) are which foods use the group.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("CAT_ModifierGroups", t =>
             {
                 // The selection rules the service validates (spec §7.6), restated
@@ -208,9 +214,31 @@ public sealed class CatalogDbContext : DbContext
             e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(120).IsRequired();
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
-            e.HasIndex(x => new { x.ProductId, x.Name }).IsUnique();
+            // NON-unique (StoreId, Name): legacy per-food groups may share a
+            // name across foods and must survive the migration; the service
+            // refuses a duplicate name for any NEW create (either endpoint)
+            // and any rename onto a taken name.
+            e.HasIndex(x => new { x.StoreId, x.Name });
+            e.HasIndex(x => new { x.StoreId, x.DisplayOrder });
+            e.HasIndex(x => new { x.TenantId, x.StoreId });
+            // Deleting the origin food clears the origin, never the group
+            // (a shared group outlives any one food).
+            e.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.SetNull);
+        });
+        b.Entity<CatalogProductModifierGroup>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through the
+            // tenant-filtered product/group. One row per (food, group);
+            // both legs cascade (deleting either side removes only the
+            // assignment).
+            e.ToTable("CAT_ProductModifierGroups"); e.HasKey(x => x.Id);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.ProductId, x.GroupId }).IsUnique();
             e.HasIndex(x => new { x.ProductId, x.DisplayOrder });
-            e.HasOne(x => x.Product).WithMany(x => x.ModifierGroups).HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.Product).WithMany(x => x.ModifierGroupAssignments)
+                .HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.Group).WithMany(x => x.Assignments)
+                .HasForeignKey(x => x.GroupId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<CatalogModifier>(e =>
         {
@@ -222,6 +250,22 @@ public sealed class CatalogDbContext : DbContext
             e.HasIndex(x => new { x.GroupId, x.Name }).IsUnique();
             e.HasIndex(x => new { x.GroupId, x.DisplayOrder });
             e.HasOne(x => x.Group).WithMany(x => x.Modifiers).HasForeignKey(x => x.GroupId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<CatalogBranchModifierOverride>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through the
+            // modifier's tenant-filtered group. BranchId is a plain value
+            // (Store-owned; no cross-schema FK), validated through
+            // IBranchResolver at write time.
+            e.ToTable("CAT_BranchModifierOverrides", t =>
+                t.HasCheckConstraint("CK_CAT_BranchModifierOverrides_PriceDelta",
+                    "CAST(\"PriceDelta\" AS NUMERIC) >= 0"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.PriceDelta).HasPrecision(18, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.ModifierId, x.BranchId }).IsUnique();
+            e.HasIndex(x => x.BranchId);
+            e.HasOne(x => x.Modifier).WithMany().HasForeignKey(x => x.ModifierId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<CatalogBranchItemOverride>(e =>
         {

@@ -180,6 +180,7 @@ public sealed partial class CatalogService
     /// deal refuses on any row, not only live ones).</summary>
     private async Task<bool> HasVariantsOrGroupsAsync(Guid productId, CancellationToken ct)
         => await _db.ProductVariants.AnyAsync(x => x.ProductId == productId, ct)
+            || await _db.ProductModifierGroups.AnyAsync(x => x.ProductId == productId, ct)
             || await _db.ModifierGroups.AnyAsync(x => x.ProductId == productId, ct);
 
     private static CatalogResult<T> DealHasSizesOrExtras<T>()

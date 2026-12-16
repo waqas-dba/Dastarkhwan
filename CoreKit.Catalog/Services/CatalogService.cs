@@ -562,7 +562,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     // Audit C-A04: paged lists carry a failure channel — denied/suspended/
     // no-store answers the same honest 403/404 as single reads, never an
     // empty 200 indistinguishable from "no data".
-    public async Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search, bool? isActive = null, string? sort = null, CancellationToken ct = default)
+    public async Task<CatalogResult<CatalogPage<CatalogProductDto>>> ListProductsAsync(int page, int pageSize, string? search, bool? isActive = null, string? sort = null, bool? isDeal = null, CancellationToken ct = default)
     {
         var (normalizedPage, normalizedSize) = NormalizePage(page, pageSize);
         var (failure, scope) = await ResolveScopeAsync<CatalogPage<CatalogProductDto>>(CatalogPermissionNames.View, fresh: false, ct);
@@ -578,6 +578,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             query = query.Where(x => x.Name.ToLower().Contains(lowered));
         }
         if (isActive is { } active) query = query.Where(x => x.IsActive == active);
+        if (isDeal is { } deal) query = query.Where(x => x.IsDeal == deal);
         var total = await query.CountAsync(ct);
         var ordered = sort switch
         {
@@ -595,13 +596,11 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             .GroupBy(x => x.ProductId)
             .Select(g => new { ProductId = g.Key, Count = g.Count(), From = g.Min(x => x.Price) })
             .ToListAsync(ct);
-        var groupCounts = await _db.ModifierGroups.AsNoTracking()
-            .Where(x => pageIds.Contains(x.ProductId) && x.IsActive)
-            .GroupBy(x => x.ProductId)
-            .Select(g => new { ProductId = g.Key, Count = g.Count() })
-            .ToListAsync(ct);
+        // Active add-on groups per food, through assignments (+ legacy
+        // origin fallback) — a shared group counts on every assigned food.
+        var activeGroups = await GroupsByProductAsync(pageIds, activeOnly: true, ct);
         var variantByProduct = variantSummary.ToDictionary(x => x.ProductId);
-        var groupsByProduct = groupCounts.ToDictionary(x => x.ProductId, x => x.Count);
+        var groupsByProduct = activeGroups.ToDictionary(x => x.Key, x => x.Value.Count);
         // Deal compositions for the page's deals, one batched query.
         var dealComponentsByProduct = await DealComponentDtosAsync(
             rows.Where(x => x.IsDeal).Select(x => x.Id).ToArray(), ct);
@@ -1087,14 +1086,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         IReadOnlyCollection<Guid> productIds, CancellationToken ct)
     {
         if (productIds.Count == 0) return new Dictionary<Guid, decimal>();
-        var groups = await _db.ModifierGroups.AsNoTracking()
-            .Where(x => productIds.Contains(x.ProductId) && x.IsActive && x.MinSelections > 0)
-            .Include(x => x.Modifiers).ToListAsync(ct);
-        return groups.GroupBy(g => g.ProductId).ToDictionary(
-            g => g.Key,
-            g => CatalogPricing.MandatoryModifierMinimum(g.Select(group => (
-                group.MinSelections,
-                group.Modifiers.Where(m => m.IsActive).Select(m => m.PriceDelta)))));
+        var groupsByProduct = await GroupsByProductAsync(productIds, activeOnly: true, ct);
+        return groupsByProduct.ToDictionary(
+            x => x.Key,
+            x => CatalogPricing.MandatoryModifierMinimum(x.Value
+                .Where(group => group.MinSelections > 0)
+                .Select(group => (
+                    group.MinSelections,
+                    group.Modifiers.Where(m => m.IsActive).Select(m => m.PriceDelta)))));
     }
 
     /// <summary>One item DTO with its price legs composed — the
@@ -1274,17 +1273,26 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// tenant-filtered set; the caller's save persists the bumps with the change
     /// itself.
     /// </summary>
-    private async Task BumpMenusContainingProductAsync(Guid productId, CancellationToken ct)
+    private Task BumpMenusContainingProductAsync(Guid productId, CancellationToken ct)
+        => BumpMenusContainingProductsAsync(new[] { productId }, ct);
+
+    /// <summary>The plural form (shared add-on groups, 2026-12-16): every
+    /// menu placing ANY of the named foods bumps exactly once, however
+    /// many of the foods it places.</summary>
+    private async Task BumpMenusContainingProductsAsync(
+        IReadOnlyCollection<Guid> productIds, CancellationToken ct)
     {
+        if (productIds.Count == 0) return;
+        var ids = productIds.Distinct().ToArray();
         // Deal (2026-12-15): a component's change (rename, price,
         // deactivation) changes what the next publish of every menu
         // placing a DEAL containing it would produce — those menus bump
         // too, so HasUnpublishedChanges stays truthful.
         var dealIds = await _db.DealComponents.AsNoTracking()
-            .Where(x => x.ComponentProductId == productId)
+            .Where(x => ids.Contains(x.ComponentProductId))
             .Select(x => x.DealProductId).Distinct().ToListAsync(ct);
         var menuIds = await _db.MenuItems
-            .Where(x => x.ProductId == productId || dealIds.Contains(x.ProductId))
+            .Where(x => ids.Contains(x.ProductId) || dealIds.Contains(x.ProductId))
             .Select(x => x.MenuId).Distinct().ToListAsync(ct);
         if (menuIds.Count == 0) return;
         var menus = await _db.Menus.Where(x => menuIds.Contains(x.Id)).ToListAsync(ct);

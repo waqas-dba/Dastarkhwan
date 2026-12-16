@@ -7,11 +7,10 @@ namespace CoreKit.Catalog.Services;
 
 /// <summary>
 /// CatalogService — copy/duplicate (B-23) and hard delete (B-25(a)), D-128.
-/// Copy is a DEEP copy under a new identity: the copy is built row by row from
-/// the source aggregate (the "read aggregate → create with new identity"
-/// pattern, executed at entity level inside this module so the whole copy
-/// commits or rolls back as one unit), never by sharing rows or snapshots —
-/// editing or publishing the copy can never touch the source. Copies start
+/// Copy is a deep copy under a new identity EXCEPT add-on groups, which
+/// are SHARED since reusable groups (2026-12-16): the copy is assigned
+/// the same store-level groups, so a later group edit changes both
+/// foods — that is the point of a reusable group. Copies start
 /// safe: a copied product is INACTIVE and a copied menu is an unpublished
 /// DRAFT (never the default), so nothing a copy carries can go live without
 /// the merchant's own activate/publish step.
@@ -44,10 +43,15 @@ public sealed partial class CatalogService
         var variants = await _db.ProductVariants.AsNoTracking()
             .Where(x => x.ProductId == productId)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id).ToListAsync(ct);
-        var groups = await _db.ModifierGroups.AsNoTracking()
+        var groupAssignments = await _db.ProductModifierGroups.AsNoTracking()
             .Where(x => x.ProductId == productId)
-            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id)
-            .Include(x => x.Modifiers).ToListAsync(ct);
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.GroupId)
+            .ToListAsync(ct);
+        var assignedGroupIds = groupAssignments.Select(x => x.GroupId).ToHashSet();
+        // Legacy origin groups with no assignment row ride the copy too.
+        var legacyGroupIds = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => x.ProductId == productId)
+            .Select(x => new { x.Id, x.DisplayOrder }).ToListAsync(ct);
         // The product's placements ride the copy ("branch assignments" in the
         // B-23 spec are the placements' per-branch overrides): each placement
         // is recreated for the copy on the same menu/section with the same
@@ -97,28 +101,33 @@ public sealed partial class CatalogService
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
         }
-        foreach (var variant in variants)
-            _db.ProductVariants.Add(new CatalogProductVariant
-            {
-                Id = Guid.NewGuid(), ProductId = copy.Id, Name = variant.Name, Price = variant.Price,
-                DisplayOrder = variant.DisplayOrder, IsActive = variant.IsActive,
-                CreatedAtUtc = UtcNow, CreatedBy = ActorId
-            });
-        foreach (var group in groups)
+        // A deal has no sizes and no add-on groups (review M-5): copying
+        // a deal that still carries legacy variants/groups must not mint
+        // a second deal in that forbidden state — composition (above)
+        // and placements (below) are the deal copy.
+        if (!source.IsDeal)
         {
-            var groupCopy = new CatalogModifierGroup
-            {
-                Id = Guid.NewGuid(), ProductId = copy.Id, Name = group.Name, IsRequired = group.IsRequired,
-                MinSelections = group.MinSelections, MaxSelections = group.MaxSelections,
-                DisplayOrder = group.DisplayOrder, IsActive = group.IsActive,
-                CreatedAtUtc = UtcNow, CreatedBy = ActorId
-            };
-            _db.ModifierGroups.Add(groupCopy);
-            foreach (var modifier in group.Modifiers.OrderBy(m => m.DisplayOrder).ThenBy(m => m.Id))
-                _db.Modifiers.Add(new CatalogModifier
+            foreach (var variant in variants)
+                _db.ProductVariants.Add(new CatalogProductVariant
                 {
-                    Id = Guid.NewGuid(), GroupId = groupCopy.Id, Name = modifier.Name, PriceDelta = modifier.PriceDelta,
-                    DisplayOrder = modifier.DisplayOrder, IsActive = modifier.IsActive,
+                    Id = Guid.NewGuid(), ProductId = copy.Id, Name = variant.Name, Price = variant.Price,
+                    DisplayOrder = variant.DisplayOrder, IsActive = variant.IsActive,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                });
+            // Shared groups: assign the SAME groups to the copy (same
+            // per-food order), never deep-copy them.
+            foreach (var assignment in groupAssignments)
+                _db.ProductModifierGroups.Add(new CatalogProductModifierGroup
+                {
+                    Id = Guid.NewGuid(), ProductId = copy.Id, GroupId = assignment.GroupId,
+                    DisplayOrder = assignment.DisplayOrder,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                });
+            foreach (var legacy in legacyGroupIds.Where(x => !assignedGroupIds.Contains(x.Id)))
+                _db.ProductModifierGroups.Add(new CatalogProductModifierGroup
+                {
+                    Id = Guid.NewGuid(), ProductId = copy.Id, GroupId = legacy.Id,
+                    DisplayOrder = legacy.DisplayOrder,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
         }
@@ -287,11 +296,46 @@ public sealed partial class CatalogService
         }
 
         // Never ordered: the product and everything it owns go — placements
-        // (their branch overrides cascade), variants, modifier groups and
-        // modifiers (cascade). Affected menus' draft revisions bump: their
-        // next publish no longer contains the placements.
+        // (their branch overrides cascade) and variants (cascade). Add-on
+        // groups are shared (2026-12-16): a group used ONLY by this food
+        // is deleted with it; a shared group survives with only this
+        // food's assignment removed and its origin cleared.
         var menuIds = placements.Select(x => x.MenuId).Distinct().ToArray();
         _db.MenuItems.RemoveRange(placements);
+        var groupIds = (await AssignedGroupIdsForProductAsync(productId, ct)).ToArray();
+        if (groupIds.Length > 0)
+        {
+            var assignments = await _db.ProductModifierGroups
+                .Where(x => groupIds.Contains(x.GroupId)).ToListAsync(ct);
+            var sharedGroupIds = assignments
+                .Where(x => x.ProductId != productId).Select(x => x.GroupId).ToHashSet();
+            var groups = await _db.ModifierGroups
+                .Where(x => groupIds.Contains(x.Id)).ToListAsync(ct);
+            foreach (var group in groups)
+            {
+                if (sharedGroupIds.Contains(group.Id))
+                {
+                    if (group.ProductId == productId)
+                    {
+                        group.ProductId = null;
+                        Touch(group);
+                    }
+                }
+                else
+                {
+                    var modifiers = await _db.Modifiers
+                        .Where(x => x.GroupId == group.Id).ToListAsync(ct);
+                    var modifierIds = modifiers.Select(x => x.Id).ToArray();
+                    var branchPrices = await _db.BranchModifierOverrides
+                        .Where(x => modifierIds.Contains(x.ModifierId)).ToListAsync(ct);
+                    _db.BranchModifierOverrides.RemoveRange(branchPrices);
+                    _db.Modifiers.RemoveRange(modifiers);
+                    _db.ModifierGroups.Remove(group);
+                }
+            }
+            _db.ProductModifierGroups.RemoveRange(
+                assignments.Where(x => x.ProductId == productId));
+        }
         // A deleted deal's composition goes with it (the FK cascades;
         // removing the rows explicitly keeps every provider identical).
         var ownComponents = await _db.DealComponents
@@ -308,5 +352,19 @@ public sealed partial class CatalogService
         _logger?.LogInformation("Catalog product {ProductId} hard-deleted in store {StoreId}.",
             row.Id, scope.Store.StoreId);
         return CatalogResult<bool>.Success(true);
+    }
+
+    /// <summary>Group ids a food uses: assignments union legacy origin.</summary>
+    private async Task<IReadOnlyList<Guid>> AssignedGroupIdsForProductAsync(
+        Guid productId, CancellationToken ct)
+    {
+        var ids = await _db.ProductModifierGroups.AsNoTracking()
+            .Where(x => x.ProductId == productId)
+            .Select(x => x.GroupId).Distinct().ToListAsync(ct);
+        var legacy = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => x.ProductId == productId).Select(x => x.Id).ToListAsync(ct);
+        foreach (var id in legacy)
+            if (!ids.Contains(id)) ids.Add(id);
+        return ids;
     }
 }

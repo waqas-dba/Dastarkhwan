@@ -100,7 +100,10 @@ public sealed class CatalogMigrationSnapshotTests
             "CoreKit.Catalog.Domain.CatalogMenu",
             "CoreKit.Catalog.Domain.CatalogPublishedMenu",
             "CoreKit.Catalog.Domain.CatalogImportSession",
-            "CoreKit.Catalog.Domain.CatalogAuditLog"
+            "CoreKit.Catalog.Domain.CatalogAuditLog",
+            // Reusable add-on groups (2026-12-16): the group is a
+            // store-level tenant row now, filter included.
+            "CoreKit.Catalog.Domain.CatalogModifierGroup"
         })
         {
             var type = model.FindEntityType(entity);
@@ -113,8 +116,9 @@ public sealed class CatalogMigrationSnapshotTests
             "CoreKit.Catalog.Domain.CatalogMenuSection",
             "CoreKit.Catalog.Domain.CatalogMenuItem",
             "CoreKit.Catalog.Domain.CatalogProductVariant",
-            "CoreKit.Catalog.Domain.CatalogModifierGroup",
+            "CoreKit.Catalog.Domain.CatalogProductModifierGroup",
             "CoreKit.Catalog.Domain.CatalogModifier",
+            "CoreKit.Catalog.Domain.CatalogBranchModifierOverride",
             "CoreKit.Catalog.Domain.CatalogBranchItemOverride",
             "CoreKit.Catalog.Domain.CatalogMenuBranch",
             "CoreKit.Catalog.Domain.CatalogImportRow"
@@ -129,16 +133,24 @@ public sealed class CatalogMigrationSnapshotTests
     [Fact]
     public void Phase3_Uniques_AndTheSelectionRulesCheck_ArePresent()
     {
-        // Phase 3 backstops: variant names unique per product, group names unique
-        // per product, modifier names unique per group, one override per
-        // (item, branch) — and the modifier selection rules restated as a check
-        // constraint the service cannot bypass.
+        // Phase 3 backstops: variant names unique per product, modifier
+        // names unique per group, one override per (item, branch) — and
+        // the modifier selection rules restated as a check constraint
+        // the service cannot bypass. Reusable groups (2026-12-16):
+        // (StoreId, Name) is deliberately NON-unique (legacy duplicate
+        // names survive; the service refuses new ones), one assignment
+        // per (food, group), one branch price per (choice, branch).
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {
             AssertUnique(model, "CoreKit.Catalog.Domain.CatalogProductVariant", "ProductId", "Name");
-            AssertUnique(model, "CoreKit.Catalog.Domain.CatalogModifierGroup", "ProductId", "Name");
             AssertUnique(model, "CoreKit.Catalog.Domain.CatalogModifier", "GroupId", "Name");
             AssertUnique(model, "CoreKit.Catalog.Domain.CatalogBranchItemOverride", "MenuItemId", "BranchId");
+            AssertUnique(model, "CoreKit.Catalog.Domain.CatalogProductModifierGroup", "ProductId", "GroupId");
+            AssertUnique(model, "CoreKit.Catalog.Domain.CatalogBranchModifierOverride", "ModifierId", "BranchId");
+            var groupType = model.FindEntityType("CoreKit.Catalog.Domain.CatalogModifierGroup");
+            Assert.NotNull(groupType);
+            Assert.Contains(groupType!.GetIndexes(), i => !i.IsUnique
+                && i.Properties.Select(p => p.Name).SequenceEqual(new[] { "StoreId", "Name" }));
 
             var group = model.FindEntityType("CoreKit.Catalog.Domain.CatalogModifierGroup");
             Assert.NotNull(group);

@@ -568,7 +568,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         var product = created.Value!;
         createdByName[NormalizeMatchKey(row.ProductName)] = product.Id;
         await ApplyVariantsAsync(scope, product.Id, row, details, ct);
-        await ApplyModifierGroupsAsync(product.Id, row, details, ct);
+        await ApplyModifierGroupsAsync(scope, product.Id, row, details, ct);
         return await PlaceOnMenuAsync(scope, target, product.Id, row, sectionCache,
             updatePlacementPrice: false, ct);
     }
@@ -616,7 +616,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         else
         {
             await ApplyVariantsAsync(scope, productId, row, details, ct);
-            await ApplyModifierGroupsAsync(productId, row, details, ct);
+            await ApplyModifierGroupsAsync(scope, productId, row, details, ct);
         }
         return await PlaceOnMenuAsync(scope, target, productId, row, sectionCache,
             updatePlacementPrice: true, ct);
@@ -624,21 +624,30 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
 
     /// <summary>The row's modifier-group spec (B-22) becomes the product's
     /// modifier groups and modifiers — best-effort per group, exactly like
-    /// <see cref="ApplyVariantsAsync"/>: a group whose name the product already
-    /// has is skipped, never fatal and never duplicated. The spec was
-    /// validated at staging; the rules are re-checked here defensively and an
-    /// invalid group is skipped rather than written. Rows are written as
-    /// entities inside the confirm transaction (the group/modifier create
-    /// operations carry their own guards and saves, which cannot nest inside
-    /// the confirm's atomic apply) — the audit rows and menu-revision bumps
-    /// follow the same discipline those operations apply.</summary>
+    /// <see cref="ApplyVariantsAsync"/>: a group whose name the product
+    /// already has is left unchanged, a same-name store group is shared,
+    /// never duplicated, and every rule/choice difference not applied is
+    /// reported in <paramref name="details"/>. The spec was validated at
+    /// staging; the rules are re-checked here defensively BEFORE any
+    /// reuse and an invalid group is skipped rather than written or
+    /// satisfied by an existing group. Rows are written as entities
+    /// inside the confirm transaction and flushed there, so the next row
+    /// reuses what this row created — the menu-revision bumps follow the
+    /// same discipline the group operations apply.</summary>
     private async Task ApplyModifierGroupsAsync(
-        Guid productId, CatalogImportRow row, List<string> details, CancellationToken ct)
+        Scope scope, Guid productId, CatalogImportRow row, List<string> details, CancellationToken ct)
     {
         var spec = ReadModifierGroups(row);
         if (spec.Count == 0) return;
-        var existingGroups = await _db.ModifierGroups.AsNoTracking()
-            .Where(x => x.ProductId == productId)
+        var existingGroups = ((await GroupsByProductAsync(
+            new[] { productId }, activeOnly: false, ct))
+            .GetValueOrDefault(productId) ?? Array.Empty<CatalogModifierGroup>()).ToList();
+        // Reusable groups (2026-12-16): a store group with the same name
+        // is ASSIGNED instead of duplicated, so importing the same menu
+        // twice — or a menu whose foods share "Extras" — converges on one
+        // shared group. Loaded once for the row's specs.
+        var storeGroups = await _db.ModifierGroups.AsNoTracking()
+            .Where(x => x.StoreId == scope.Store.StoreId)
             .Include(x => x.Modifiers).ToListAsync(ct);
         var taken = new HashSet<string>(
             existingGroups.Select(x => x.Name), StringComparer.OrdinalIgnoreCase);
@@ -656,39 +665,69 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 details.Add($"Row {row.RowNumber} '{row.ProductName}': a modifier group with no name was skipped.");
                 continue;
             }
-            if (taken.Contains(name))
-            {
-                // BE-09: an existing group is never overwritten by import —
-                // report it, including any modifier price change not applied.
-                var existing = existingGroups.FirstOrDefault(
-                    x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
-                details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier group '{name}' already exists and was not changed.");
-                if (existing is not null && group.Modifiers is not null)
-                    foreach (var modifier in group.Modifiers)
-                    {
-                        var modifierName = CleanText(modifier?.Name);
-                        var existingModifier = modifierName is null ? null : existing.Modifiers.FirstOrDefault(
-                            m => string.Equals(m.Name, modifierName, StringComparison.OrdinalIgnoreCase));
-                        if (existingModifier is not null && modifier is not null
-                            && existingModifier.PriceDelta != modifier.PriceDelta)
-                            details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier '{modifierName}' in group '{name}' keeps its price {FormatMoney(existingModifier.PriceDelta)}; the imported {FormatMoney(modifier.PriceDelta)} was not applied.");
-                    }
-                continue;
-            }
+            // Validate the spec BEFORE any reuse (review M-4): an invalid
+            // spec must be skipped and reported, never silently satisfied
+            // by assigning an existing same-name group.
             if (ValidateGroup(group.Name, group.IsRequired,
                     group.MinSelections, group.MaxSelections) is { } groupError)
             {
                 details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier group '{name}' was skipped — {groupError}");
                 continue;
             }
+            if (taken.Contains(name))
+            {
+                // BE-09: an existing group is never overwritten by import —
+                // report it, and every rule/choice difference not applied.
+                var existing = existingGroups.FirstOrDefault(
+                    x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': modifier group '{name}' already exists and was not changed.");
+                if (existing is not null)
+                    ReportImportedGroupDifferences(details, row, name, existing, group,
+                        groupInactiveAlreadyReported: false);
+                continue;
+            }
+            var reusable = storeGroups
+                .Where(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(x => x.IsActive).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+                .FirstOrDefault();
+            if (reusable is not null)
+            {
+                _db.ProductModifierGroups.Add(new CatalogProductModifierGroup
+                {
+                    Id = Guid.NewGuid(), ProductId = productId, GroupId = reusable.Id,
+                    DisplayOrder = group.DisplayOrder,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                });
+                taken.Add(name);
+                applied = true;
+                details.Add(reusable.IsActive
+                    ? $"Row {row.RowNumber} '{row.ProductName}': add-on group '{name}' already exists in this store and was shared with this food — editing it changes every food that uses it."
+                    : $"Row {row.RowNumber} '{row.ProductName}': add-on group '{name}' already exists in this store but is turned off; it was shared with this food and stays off until turned on.");
+                // Reuse by name never overwrites: every rule/choice
+                // difference between the spec and the shared group is
+                // reported, never silent (review M-4).
+                ReportImportedGroupDifferences(details, row, name, reusable, group,
+                    groupInactiveAlreadyReported: true);
+                continue;
+            }
             var groupRow = new CatalogModifierGroup
             {
-                Id = Guid.NewGuid(), ProductId = productId, Name = name, IsRequired = group.IsRequired,
+                Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
+                ProductId = productId, Name = name, IsRequired = group.IsRequired,
                 MinSelections = group.MinSelections, MaxSelections = group.MaxSelections,
                 DisplayOrder = group.DisplayOrder, IsActive = true,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
             };
             _db.ModifierGroups.Add(groupRow);
+            _db.ProductModifierGroups.Add(new CatalogProductModifierGroup
+            {
+                Id = Guid.NewGuid(), ProductId = productId, GroupId = groupRow.Id,
+                DisplayOrder = group.DisplayOrder,
+                CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            });
+            // A second spec in THIS row reuses the group just created via
+            // the taken set; later rows see it through the flush below.
+            storeGroups.Add(groupRow);
             taken.Add(name);
             applied = true;
             if (group.Modifiers is null) continue;
@@ -720,9 +759,93 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             }
         }
         if (!applied) return;
-        // The confirm's own SaveChanges (same context, same transaction)
-        // persists these rows with the rest of the apply.
         await BumpMenusContainingProductAsync(productId, ct);
+        // Flush inside the confirm transaction (review M-3): a group
+        // created or assigned by this row must be visible to the NEXT
+        // row's store-group load, or two already-placed, price-less rows
+        // sharing a new group name would each mint their own group when
+        // no intervening save happens. Nested saves join the confirm
+        // transaction, so atomicity is unchanged.
+        await _db.SaveChangesAsync(ct);
+    }
+
+    /// <summary>Every difference between an imported group spec and the
+    /// existing group import reuses by name, as plain row details (review
+    /// M-4): selection rules, turned-off group/choices, choices missing
+    /// from the existing group, extra choices it keeps, and choice price
+    /// changes — none of them applied, none of them silent.</summary>
+    private static void ReportImportedGroupDifferences(
+        List<string> details, CatalogImportRow row, string name,
+        CatalogModifierGroup existing, CatalogImportModifierGroupSpecDto spec,
+        bool groupInactiveAlreadyReported)
+    {
+        var prefix = $"Row {row.RowNumber} '{row.ProductName}': ";
+        if (!existing.IsActive && !groupInactiveAlreadyReported)
+            details.Add(prefix
+                + $"add-on group '{name}' is turned off and stays off until turned on.");
+        if (existing.IsRequired != spec.IsRequired)
+            details.Add(prefix
+                + $"add-on group '{name}' stays {(existing.IsRequired ? "required" : "optional")}; "
+                + $"the imported {(spec.IsRequired ? "required" : "optional")} rule was not applied.");
+        if (existing.MinSelections != spec.MinSelections)
+            details.Add(prefix
+                + $"add-on group '{name}' keeps its minimum of {existing.MinSelections} selection(s); "
+                + $"the imported minimum of {spec.MinSelections} was not applied.");
+        if (existing.MaxSelections != spec.MaxSelections)
+            details.Add(prefix
+                + $"add-on group '{name}' keeps its maximum of {existing.MaxSelections} selection(s); "
+                + $"the imported maximum of {spec.MaxSelections} was not applied.");
+
+        var importedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (spec.Modifiers is not null)
+            foreach (var modifier in spec.Modifiers)
+            {
+                if (modifier is null)
+                {
+                    details.Add(prefix + $"a modifier in group '{name}' was missing and was skipped.");
+                    continue;
+                }
+                var modifierName = CleanText(modifier.Name);
+                if (modifierName is null)
+                {
+                    details.Add(prefix + $"a modifier in group '{name}' with no name was skipped.");
+                    continue;
+                }
+                if (!importedNames.Add(modifierName))
+                {
+                    details.Add(prefix
+                        + $"modifier '{modifierName}' in group '{name}' was a duplicate and was skipped.");
+                    continue;
+                }
+                if (ValidateNamedPrice(modifier.Name, modifier.PriceDelta) is { } modifierError)
+                {
+                    details.Add(prefix
+                        + $"modifier '{modifierName}' in group '{name}' was skipped — {modifierError}");
+                    continue;
+                }
+                var existingModifier = existing.Modifiers.FirstOrDefault(
+                    m => string.Equals(m.Name, modifierName, StringComparison.OrdinalIgnoreCase));
+                if (existingModifier is null)
+                {
+                    details.Add(prefix
+                        + $"choice '{modifierName}' is not in add-on group '{name}' and was not added — "
+                        + "the existing group was not changed.");
+                    continue;
+                }
+                if (existingModifier.PriceDelta != modifier.PriceDelta)
+                    details.Add(prefix
+                        + $"modifier '{modifierName}' in group '{name}' keeps its price {FormatMoney(existingModifier.PriceDelta)}; "
+                        + $"the imported {FormatMoney(modifier.PriceDelta)} was not applied.");
+                if (!existingModifier.IsActive)
+                    details.Add(prefix
+                        + $"choice '{modifierName}' in add-on group '{name}' is turned off and stays off.");
+            }
+        foreach (var existingModifier in existing.Modifiers
+                     .OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id))
+            if (!importedNames.Contains(existingModifier.Name))
+                details.Add(prefix
+                    + $"choice '{existingModifier.Name}' is in add-on group '{name}' but was not in the import; "
+                    + "it stays in the group.");
     }
 
     /// <summary>Accepted variant candidates become variants of the product —
@@ -744,6 +867,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         }
         var existingVariants = await _db.ProductVariants.AsNoTracking()
             .Where(x => x.ProductId == productId).ToListAsync(ct);
+        var applied = false;
         foreach (var candidate in candidates)
         {
             var candidateName = CleanText(candidate.ColumnName);
@@ -771,12 +895,19 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             if (!created.IsSuccess)
                 details.Add($"Row {row.RowNumber} '{row.ProductName}': variant '{candidateName}' was skipped — {created.Failure!.Message}");
             else
+            {
+                applied = true;
                 existingVariants.Add(new CatalogProductVariant
                 {
                     Id = created.Value!.Id, ProductId = productId,
                     Name = candidateName, Price = candidate.Price.Value
                 });
+            }
         }
+        // Symmetric with ApplyModifierGroupsAsync (review M-3): flush
+        // inside the confirm transaction so the next row reads this
+        // row's variants from the database, not only from this cache.
+        if (applied) await _db.SaveChangesAsync(ct);
     }
 
     /// <summary>Places the product on the target menu under the row's section —
@@ -959,13 +1090,12 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // product, in the import spec's own shape — the exact DTO the
         // staged-row JSON column already carries, so export and import can
         // never drift on the format.
-        var modifierGroups = await _db.ModifierGroups.AsNoTracking()
-            .Where(x => productIds.Contains(x.ProductId) && x.IsActive)
-            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
-            .Include(x => x.Modifiers).ToListAsync(ct);
-        var modifierSpecByProduct = modifierGroups
-            .GroupBy(g => g.ProductId)
-            .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogImportModifierGroupSpecDto>)g
+        // Through assignments (+ legacy origin): a shared group exports
+        // on every food that uses it, and re-import shares it again.
+        var modifierGroupsByProduct = await GroupsByProductAsync(
+            productIds, activeOnly: true, ct);
+        var modifierSpecByProduct = modifierGroupsByProduct
+            .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogImportModifierGroupSpecDto>)g.Value
                 .Select(group => new CatalogImportModifierGroupSpecDto(
                     group.Name, group.IsRequired,
                     group.MinSelections, group.MaxSelections, group.DisplayOrder,

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
@@ -1070,5 +1071,192 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.True(corrected.IsSuccess);
         Assert.Equal(150m, corrected.Value!.Price);
         Assert.Null(corrected.Value.Error);
+    }
+
+    // -- Fix cycle 1 (independent review 06): priority 3, M-3/M-4. --------
+
+    private static CatalogImportModifierGroupSpecDto ExtrasSpec(
+        bool isRequired = false, int min = 0, int max = 2,
+        params CatalogImportModifierSpecDto[] modifiers)
+        => new("Extras", isRequired, min, max, 0,
+            modifiers.Length > 0
+                ? modifiers
+                : new[] { new CatalogImportModifierSpecDto("Extra Cheese", 80m, 0) });
+
+    private static StageCatalogImportRowDto SpecRow(
+        string productName, CatalogImportModifierGroupSpecDto spec)
+        // Price-less: a matched update keeps the product's own price and
+        // placement, so no save intervenes between rows unless the group
+        // apply itself flushes (the M-3 shape).
+        => new(null, null, productName, null, null, false, null,
+            ModifierGroups: new[] { spec });
+
+    private async Task PlaceBothAsync(
+        CatalogService service, CatalogProductDto first, CatalogProductDto second)
+    {
+        var menu = (await service.GetDefaultMenuAsync()).Value!;
+        Assert.True((await service.AddMenuItemAsync(menu.Id,
+            new CreateCatalogMenuItemRequest(first.Id))).IsSuccess);
+        Assert.True((await service.AddMenuItemAsync(menu.Id,
+            new CreateCatalogMenuItemRequest(second.Id))).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Confirm_two_placed_price_less_rows_share_one_new_group()
+    {
+        // M-3: both rows update-match already-placed foods with no price,
+        // so placement saves nothing between them. The group the first
+        // row creates must still be the group the second row reuses —
+        // one group, two assignments, never two same-name groups.
+        var tenantId = Guid.NewGuid();
+        var burger = await CreateProductAsync(tenantId, "Burger", 500m);
+        var pizza = await CreateProductAsync(tenantId, "Pizza", 900m);
+        var service = Service(AllowAll);
+        await PlaceBothAsync(service, burger, pizza);
+
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(
+            "menu.xlsx", new[] { SpecRow("Burger", ExtrasSpec()), SpecRow("Pizza", ExtrasSpec()) }));
+        Assert.True(staged.IsSuccess, staged.Failure?.Message);
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value!.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess, confirmed.Failure?.Message);
+        Assert.Equal(2, confirmed.Value!.Applied);
+        Assert.Contains(confirmed.Value.Details!,
+            d => d.Contains("Pizza") && d.Contains("shared with this food"));
+
+        var groups = await service.ListModifierGroupsAsync(null, null);
+        var group = Assert.Single(groups.Value!);
+        Assert.Equal("Extras", group.Name);
+        Assert.Equal(2, group.AssignedProducts!.Count);
+        Assert.Equal(2, await _db.ProductModifierGroups.CountAsync(
+            x => x.GroupId == group.Id));
+    }
+
+    [Fact]
+    public async Task Confirm_reuse_reports_rule_and_choice_differences()
+    {
+        // M-4: reuse by name never overwrites and never stays silent —
+        // required/minimum, a missing choice, an extra choice and a price
+        // change are each reported as not applied.
+        var tenantId = Guid.NewGuid();
+        var burger = await CreateProductAsync(tenantId, "Burger", 500m);
+        var pizza = await CreateProductAsync(tenantId, "Pizza", 900m);
+        var service = Service(AllowAll);
+        await PlaceBothAsync(service, burger, pizza);
+        var existing = (await service.CreateStoreModifierGroupAsync(
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 2,
+                Choices: new[]
+                {
+                    new CreateCatalogModifierRequest("Extra Cheese", 80m),
+                    new CreateCatalogModifierRequest("Fries", 50m, 1)
+                }))).Value!;
+        await service.SetModifierGroupProductsAsync(existing.Id,
+            new SetCatalogModifierGroupProductsRequest(new[] { burger.Id }));
+
+        var spec = ExtrasSpec(isRequired: true, min: 2, max: 2, modifiers: new[]
+        {
+            new CatalogImportModifierSpecDto("Extra Cheese", 90m, 0),
+            new CatalogImportModifierSpecDto("Extra Sauce", 30m, 1)
+        });
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(
+            "menu.xlsx", new[] { SpecRow("Pizza", spec) }));
+        Assert.True(staged.IsSuccess, staged.Failure?.Message);
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value!.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess, confirmed.Failure?.Message);
+        var details = confirmed.Value!.Details!;
+        Assert.Contains(details, d => d.Contains("stays optional"));
+        Assert.Contains(details, d => d.Contains("keeps its minimum of 0"));
+        Assert.Contains(details, d => d.Contains("'Extra Sauce'") && d.Contains("was not added"));
+        Assert.Contains(details, d => d.Contains("'Fries'") && d.Contains("it stays in the group"));
+        Assert.Contains(details, d => d.Contains("'Extra Cheese'") && d.Contains("keeps its price"));
+
+        // The shared group itself is unchanged and now serves Pizza too.
+        var group = Assert.Single((await service.ListModifierGroupsAsync(null, null)).Value!);
+        Assert.Equal(existing.Id, group.Id);
+        Assert.False(group.IsRequired);
+        Assert.Equal(0, group.MinSelections);
+        Assert.Equal(2, group.Modifiers.Count);
+        Assert.Equal(80m, group.Modifiers.Single(m => m.Name == "Extra Cheese").PriceDelta);
+        Assert.Equal(2, group.AssignedProducts!.Count);
+    }
+
+    [Fact]
+    public async Task Confirm_invalid_spec_is_skipped_not_satisfied_by_reuse()
+    {
+        // M-4 defensive leg: staging flags an invalid spec as a row
+        // error, so this seeds the staged JSON directly (a row edited
+        // around staging) — confirm must validate before reuse and skip
+        // the group instead of assigning the existing "Extras".
+        var tenantId = Guid.NewGuid();
+        var pizza = await CreateProductAsync(tenantId, "Pizza", 900m);
+        var service = Service(AllowAll);
+        var menu = (await service.GetDefaultMenuAsync()).Value!;
+        Assert.True((await service.AddMenuItemAsync(menu.Id,
+            new CreateCatalogMenuItemRequest(pizza.Id))).IsSuccess);
+        var existing = (await service.CreateStoreModifierGroupAsync(
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 2))).Value!;
+
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(
+            "menu.xlsx", new[] { SpecRow("Pizza", ExtrasSpec()) }));
+        Assert.True(staged.IsSuccess, staged.Failure?.Message);
+        var stagedRow = await _db.ImportRows.SingleAsync(
+            x => x.SessionId == staged.Value!.Session.Id);
+        stagedRow.ModifierGroupsJson = JsonSerializer.Serialize(new[]
+        {
+            ExtrasSpec(isRequired: true, min: 2, max: 1)
+        });
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess, confirmed.Failure?.Message);
+        Assert.Contains(confirmed.Value!.Details!,
+            d => d.Contains("modifier group 'Extras' was skipped"));
+        Assert.Empty((await service.GetProductDetailAsync(pizza.Id))
+            .Value!.ModifierGroups);
+        var group = Assert.Single((await service.ListModifierGroupsAsync(null, null)).Value!);
+        Assert.Equal(existing.Id, group.Id);
+        Assert.Empty(group.AssignedProducts!);
+    }
+
+    [Fact]
+    public async Task Export_then_import_reshares_the_group()
+    {
+        // Priority 3 round trip: a shared group exports on every food;
+        // after unassigning it from Pizza, re-importing the export
+        // shares the SAME group back instead of minting a second one.
+        var tenantId = Guid.NewGuid();
+        var burger = await CreateProductAsync(tenantId, "Burger", 500m);
+        var pizza = await CreateProductAsync(tenantId, "Pizza", 900m);
+        var service = Service(AllowAll);
+        await PlaceBothAsync(service, burger, pizza);
+        var group = (await service.CreateStoreModifierGroupAsync(
+            new CreateCatalogModifierGroupRequest("Extras", false, 0, 2,
+                Choices: new[] { new CreateCatalogModifierRequest("Extra Cheese", 80m) }))).Value!;
+        await service.SetModifierGroupProductsAsync(group.Id,
+            new SetCatalogModifierGroupProductsRequest(new[] { burger.Id, pizza.Id }));
+
+        var exported = await service.ExportMenuCsvAsync(null);
+        Assert.True(exported.IsSuccess, exported.Failure?.Message);
+        Assert.True((await service.DeleteModifierGroupAsync(pizza.Id, group.Id)).IsSuccess);
+        Assert.Empty((await service.GetProductDetailAsync(pizza.Id))
+            .Value!.ModifierGroups);
+
+        var staged = await service.StageImportAsync(
+            new MemoryStream(exported.Value!.Content), exported.Value.FileName);
+        Assert.True(staged.IsSuccess, staged.Failure?.Message);
+        Assert.All(staged.Value!.Rows, row => Assert.Null(row.Error));
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess, confirmed.Failure?.Message);
+        Assert.Contains(confirmed.Value!.Details!,
+            d => d.Contains("Pizza") && d.Contains("shared with this food"));
+
+        var groups = await service.ListModifierGroupsAsync(null, null);
+        var reshared = Assert.Single(groups.Value!);
+        Assert.Equal(group.Id, reshared.Id);
+        Assert.Equal(2, reshared.AssignedProducts!.Count);
     }
 }

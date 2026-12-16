@@ -61,7 +61,7 @@ public sealed partial class CatalogService
         // A product placed in several sections reports each of its problems
         // once per placement; the merchant reads distinct problems.
         var problems = composed.Problems
-            .DistinctBy(problem => (problem.Code, problem.Message, problem.ProductName))
+            .DistinctBy(problem => (problem.Code, problem.Message, problem.ProductName, problem.ProductId, problem.MenuItemId, problem.GroupId))
             .ToArray();
         var publishWarnings = composed.Warnings.Distinct(StringComparer.Ordinal).ToArray();
         if (problems.Length > 0)
@@ -355,6 +355,50 @@ public sealed partial class CatalogService
     }
 
     /// <summary>
+    /// The pre-publish check (Menu Builder 2026-12-16): composes exactly
+    /// what a publish would compose and answers its problems (linked to
+    /// the records to fix), warnings and summary counts — with NO state
+    /// change. Publish remains the explicit operation; its failure keeps
+    /// the previous live snapshot, which the dialog states plainly.
+    /// Counts are the draft's plain totals (labelled as such in the
+    /// contract), not sellable totals: categories on the menu including
+    /// turned-off ones, every placement, and distinct deal foods placed
+    /// including turned-off deals.
+    /// </summary>
+    public async Task<CatalogResult<CatalogPublishCheckDto>> GetPublishCheckAsync(
+        Guid menuId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogPublishCheckDto>(
+            CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        var menu = await MenuRowAsync(scope!, menuId, ct);
+        if (menu is null)
+            return Fail<CatalogPublishCheckDto>("catalog.not_found", "Menu was not found.", 404);
+        if (menu.Status == CatalogMenuStatus.Archived)
+            return Fail<CatalogPublishCheckDto>(
+                "catalog.menu_archived", "An archived menu cannot be published.", 409);
+
+        var composed = await ComposeForPublishAsync(scope!, menu, ct);
+        var problems = composed.Problems
+            .DistinctBy(problem => (problem.Code, problem.Message, problem.ProductName,
+                problem.ProductId, problem.MenuItemId, problem.GroupId))
+            .ToArray();
+        var warnings = composed.Warnings.Distinct(StringComparer.Ordinal).ToArray();
+        var sectionCount = await _db.MenuSections.CountAsync(x => x.MenuId == menu.Id, ct);
+        var itemProductIds = await _db.MenuItems.AsNoTracking()
+            .Where(x => x.MenuId == menu.Id).Select(x => x.ProductId).ToListAsync(ct);
+        var distinctProductIds = itemProductIds.Distinct().ToArray();
+        var dealCount = distinctProductIds.Length == 0
+            ? 0
+            : await _db.Products.AsNoTracking()
+                .CountAsync(x => distinctProductIds.Contains(x.Id) && x.IsDeal, ct);
+        var dto = await ToDtoAsync(menu, ct);
+        return CatalogResult<CatalogPublishCheckDto>.Success(new CatalogPublishCheckDto(
+            problems, warnings, sectionCount, itemProductIds.Count, dealCount,
+            dto.HasUnpublishedChanges, dto.IsPublished));
+    }
+
+    /// <summary>
     /// Composes the publishable menu and collects EVERY validation problem
     /// (publish reports them together, not one round-trip per mistake):
     /// the menu must contain at least one sellable item; every sellable item
@@ -385,10 +429,25 @@ public sealed partial class CatalogService
         var variants = await _db.ProductVariants.AsNoTracking()
             .Where(x => productIds.Contains(x.ProductId) && x.IsActive)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
-        var groups = await _db.ModifierGroups.AsNoTracking()
-            .Where(x => productIds.Contains(x.ProductId) && x.IsActive)
-            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
-            .Include(x => x.Modifiers).ToListAsync(ct);
+        // Reusable groups (2026-12-16): composition through assignments
+        // (+ legacy origin fallback), active groups only.
+        var groupsByProduct = await GroupsByProductAsync(productIds, activeOnly: true, ct);
+        var groups = groupsByProduct.Values.SelectMany(x => x)
+            .GroupBy(g => g.Id).Select(g => g.First()).ToArray();
+        // Branch choice prices freeze per choice (2026-12-16): every
+        // branch override for the included choices, one batched query.
+        var modifierIds = groups.SelectMany(g => g.Modifiers)
+            .Where(m => m.IsActive).Select(m => m.Id).Distinct().ToArray();
+        var branchPriceDeltas = modifierIds.Length == 0
+            ? new Dictionary<Guid, IReadOnlyList<CatalogPublishedBranchPriceDelta>>()
+            : (await _db.BranchModifierOverrides.AsNoTracking()
+                .Where(x => modifierIds.Contains(x.ModifierId))
+                .OrderBy(x => x.BranchId).ToListAsync(ct))
+                .GroupBy(x => x.ModifierId)
+                .ToDictionary(g => g.Key,
+                    g => (IReadOnlyList<CatalogPublishedBranchPriceDelta>)g
+                        .Select(x => new CatalogPublishedBranchPriceDelta(
+                            x.BranchId, x.PriceDelta)).ToArray());
         var itemIds = items.Select(x => x.Id).ToArray();
         var overrides = await _db.BranchItemOverrides.AsNoTracking()
             .Where(x => itemIds.Contains(x.MenuItemId)).ToListAsync(ct);
@@ -436,8 +495,7 @@ public sealed partial class CatalogService
 
         var variantsByProduct = variants.GroupBy(v => v.ProductId)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogProductVariant>)g.ToArray());
-        var groupsByProduct = groups.GroupBy(g => g.ProductId)
-            .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogModifierGroup>)g.ToArray());
+        // (groupsByProduct already composed through assignments above.)
         var overridesByItem = overrides.GroupBy(o => o.MenuItemId)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<CatalogBranchItemOverride>)g.ToArray());
 
@@ -492,7 +550,7 @@ public sealed partial class CatalogService
                         problems.Add(new CatalogPublishProblemDto(
                             "catalog.publish_deal_component_missing",
                             $"'{product.Name}' is a deal containing a food that no longer exists in this store — fix the deal before publishing.",
-                            product.Name));
+                            product.Name, product.Id, item.Id));
                         continue;
                     }
                     if (component.IsDeal)
@@ -500,14 +558,14 @@ public sealed partial class CatalogService
                         problems.Add(new CatalogPublishProblemDto(
                             "catalog.publish_deal_component_is_deal",
                             $"'{product.Name}' contains '{component.Name}', which is itself a deal — a deal can only contain regular foods.",
-                            product.Name));
+                            product.Name, product.Id, item.Id));
                         continue;
                     }
                     if (sellable && !component.IsActive)
                         problems.Add(new CatalogPublishProblemDto(
                             "catalog.publish_deal_component_unavailable",
                             $"'{product.Name}' contains '{component.Name}', which is turned off — turn it back on, take it out of the deal, or mark the deal sold out before publishing.",
-                            product.Name));
+                            product.Name, product.Id, item.Id));
                     frozen.Add(new CatalogPublishedDealComponent(
                         component.Id, component.Name, row.Quantity,
                         componentVariantPrices.TryGetValue(component.Id, out var fromPrice)
@@ -518,12 +576,12 @@ public sealed partial class CatalogService
                     problems.Add(new CatalogPublishProblemDto(
                         "catalog.publish_deal_too_small",
                         $"'{product.Name}' is a deal with fewer than 2 items inside — add foods to the deal before publishing.",
-                        product.Name));
+                        product.Name, product.Id, item.Id));
                 if (sellable && (productVariants.Count > 0 || productGroups.Count > 0))
                     problems.Add(new CatalogPublishProblemDto(
                         "catalog.publish_deal_has_sizes_or_extras",
                         $"'{product.Name}' is a deal but has sizes or add-on groups — deals have none. Remove them before publishing.",
-                        product.Name));
+                        product.Name, product.Id, item.Id));
                 frozenComponents = frozen;
             }
 
@@ -540,7 +598,7 @@ public sealed partial class CatalogService
                 problems.Add(new CatalogPublishProblemDto(
                     "catalog.publish_item_no_price",
                     $"'{product.Name}' has no price — set a product, menu-item or variant price before publishing.",
-                    product.Name));
+                    product.Name, product.Id, item.Id));
 
             if (sellable)
             {
@@ -576,7 +634,7 @@ public sealed partial class CatalogService
                         problems.Add(new CatalogPublishProblemDto(
                             "catalog.publish_modifier_group_no_choices",
                             $"'{product.Name}' modifier group '{group.Name}' has no active choices.",
-                            product.Name));
+                            product.Name, product.Id, item.Id, group.Id));
                     continue;
                 }
                 if (group.MinSelections > activeModifiers.Length)
@@ -585,7 +643,7 @@ public sealed partial class CatalogService
                         problems.Add(new CatalogPublishProblemDto(
                             "catalog.publish_modifier_group_unsatisfiable",
                             $"'{product.Name}' modifier group '{group.Name}' requires at least {group.MinSelections} selections but offers only {activeModifiers.Length} active choices.",
-                            product.Name));
+                            product.Name, product.Id, item.Id, group.Id));
                     // An unsatisfiable group never freezes: a snapshot group a
                     // customer cannot satisfy would break ordering for the
                     // item the moment it becomes sellable in a later snapshot
@@ -596,7 +654,8 @@ public sealed partial class CatalogService
                     group.Id, group.Name, group.IsRequired,
                     group.MinSelections, group.MaxSelections,
                     activeModifiers.Select(m => new CatalogPublishedModifier(
-                        m.Id, m.Name, m.PriceDelta)).ToArray()));
+                        m.Id, m.Name, m.PriceDelta,
+                        branchPriceDeltas.GetValueOrDefault(m.Id))).ToArray()));
             }
 
             return new CatalogPublishedItem(

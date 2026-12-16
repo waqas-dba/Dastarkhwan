@@ -139,6 +139,147 @@ public sealed partial class CatalogService
         return CatalogResult<CatalogMenuSectionDto>.Success(ToDto(row));
     }
 
+    /// <summary>Deletes a category (Menu Builder 2026-12-16): placements
+    /// become unsectioned, foods are kept, the draft bumps once. Refused
+    /// when unsectioning would duplicate an existing unsectioned placement
+    /// of the same food on this menu — the owner moves/removes that one
+    /// first, nothing is silently merged or dropped.</summary>
+    public async Task<CatalogResult<bool>> DeleteSectionAsync(
+        Guid menuId, Guid sectionId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<bool>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var (menuFailure, menu) = await LoadEditableMenuAsync<bool>(scope!, menuId, ct);
+        if (menuFailure is not null) return menuFailure;
+        var row = await SectionRowAsync(menu!, sectionId, ct);
+        if (row is null)
+            return Fail<bool>("catalog.not_found", "Section was not found.", 404);
+
+        var placements = await _db.MenuItems
+            .Where(x => x.MenuId == menu!.Id && x.SectionId == sectionId).ToListAsync(ct);
+        if (placements.Count > 0)
+        {
+            var placedProductIds = placements.Select(x => x.ProductId).Distinct().ToArray();
+            var unsectionedProductIds = await _db.MenuItems.AsNoTracking()
+                .Where(x => x.MenuId == menu.Id && x.SectionId == null
+                    && placedProductIds.Contains(x.ProductId))
+                .Select(x => x.ProductId).Distinct().ToListAsync(ct);
+            if (unsectionedProductIds.Count > 0)
+            {
+                var clashName = await _db.Products.AsNoTracking()
+                    .Where(x => x.Id == unsectionedProductIds[0])
+                    .Select(x => x.Name).FirstOrDefaultAsync(ct);
+                return Fail<bool>("catalog.duplicate_item",
+                    $"'{clashName ?? "A food"}' is already on this menu without a category, so this category cannot be deleted yet — move or remove that placement first. No foods were changed.",
+                    409);
+            }
+        }
+        foreach (var placement in placements)
+        {
+            placement.SectionId = null;
+            Touch(placement);
+        }
+        _db.MenuSections.Remove(row);
+        TouchMenu(menu!);
+        StageAudit(scope!.Store.StoreId, "catalog.section_deleted", "menu_section", row.Id, row.Name);
+        try
+        {
+            if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // A concurrent placement won the duplicate-unsectioned partial
+            // unique index between the pre-check and this save: the same
+            // plain 409 refusal, never a 500 (review minor 1).
+            _db.ChangeTracker.Clear();
+            return Fail<bool>("catalog.duplicate_item",
+                "A food in this category is already on this menu without a category, so this category cannot be deleted yet — move or remove that placement first. No foods were changed.",
+                409);
+        }
+        return CatalogResult<bool>.Success(true);
+    }
+
+    /// <summary>Duplicates a category (Menu Builder 2026-12-16): the copy
+    /// appends after the menu's categories, name suffixed " (Copy)" (then
+    /// " (Copy 2)"… when taken), active state preserved; placements and
+    /// their branch overrides are copied as new placements.</summary>
+    public async Task<CatalogResult<CatalogMenuSectionDto>> CopySectionAsync(
+        Guid menuId, Guid sectionId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogMenuSectionDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogMenuSectionDto>(
+            scope!, menuId, ct);
+        if (menuFailure is not null) return menuFailure;
+        var source = await SectionRowAsync(menu!, sectionId, ct);
+        if (source is null)
+            return Fail<CatalogMenuSectionDto>("catalog.not_found", "Section was not found.", 404);
+
+        var siblings = await _db.MenuSections.AsNoTracking()
+            .Where(x => x.MenuId == menu!.Id).ToListAsync(ct);
+        string copyName;
+        for (var attempt = 1; ; attempt++)
+        {
+            var suffix = attempt == 1 ? CopySuffix : $" (Copy {attempt})";
+            copyName = source.Name.Length + suffix.Length <= 120
+                ? source.Name + suffix
+                : source.Name[..(120 - suffix.Length)] + suffix;
+            if (siblings.All(x => !string.Equals(x.Name, copyName, StringComparison.OrdinalIgnoreCase)))
+                break;
+        }
+        var copy = new CatalogMenuSection
+        {
+            Id = Guid.NewGuid(), MenuId = menu!.Id, Name = copyName,
+            DisplayOrder = siblings.Count == 0 ? source.DisplayOrder
+                : siblings.Max(x => x.DisplayOrder) + 1,
+            IsActive = source.IsActive, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.MenuSections.Add(copy);
+
+        var placements = await _db.MenuItems.AsNoTracking()
+            .Where(x => x.MenuId == menu.Id && x.SectionId == sectionId)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id)
+            .Include(x => x.BranchOverrides)
+            .ToListAsync(ct);
+        foreach (var placement in placements)
+        {
+            var itemCopy = new CatalogMenuItem
+            {
+                Id = Guid.NewGuid(), MenuId = menu.Id, SectionId = copy.Id,
+                ProductId = placement.ProductId, DisplayOrder = placement.DisplayOrder,
+                Price = placement.Price, Description = placement.Description,
+                IsAvailable = placement.IsAvailable, DineIn = placement.DineIn,
+                Takeaway = placement.Takeaway, WhatsAppOrdering = placement.WhatsAppOrdering,
+                Delivery = placement.Delivery, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            };
+            _db.MenuItems.Add(itemCopy);
+            foreach (var branchOverride in placement.BranchOverrides)
+                _db.BranchItemOverrides.Add(new CatalogBranchItemOverride
+                {
+                    Id = Guid.NewGuid(), MenuItemId = itemCopy.Id,
+                    BranchId = branchOverride.BranchId, Price = branchOverride.Price,
+                    IsAvailable = branchOverride.IsAvailable,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                });
+        }
+        TouchMenu(menu);
+        StageAudit(scope!.Store.StoreId, "catalog.section_copied", "menu_section", copy.Id,
+            $"copied from {source.Id:N}");
+        try
+        {
+            if (await TrySaveAsync<CatalogMenuSectionDto>(ct) is { } conflict) return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<CatalogMenuSectionDto>("catalog.section_name_taken",
+                "A section with that name already exists on this menu.", 409);
+        }
+        return CatalogResult<CatalogMenuSectionDto>.Success(ToDto(copy));
+    }
+
     // ---------------------------------------------------------------------------
     // Menu items (placements)
     // ---------------------------------------------------------------------------

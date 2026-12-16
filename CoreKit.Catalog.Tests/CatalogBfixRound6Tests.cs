@@ -200,7 +200,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
     // ------------------------------------------------------------------ B-23
 
     [Fact]
-    public async Task B23_product_copy_is_deep_inactive_and_independent()
+    public async Task B23_product_copy_is_deep_inactive_and_shares_addon_groups()
     {
         SetupTenant();
         var service = Service();
@@ -232,9 +232,15 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         Assert.Equal("Large", copiedVariant.Name);
         Assert.Equal(800m, copiedVariant.Price);
         Assert.NotEqual(variant.Value!.Id, copiedVariant.Id);
+        // Reusable groups (2026-12-16, plan-stated semantic change):
+        // the copy SHARES the source's add-on group — same group id,
+        // both foods listed as assigned — instead of a deep copy.
         var copiedGroup = Assert.Single(detail.ModifierGroups);
+        Assert.Equal(group.Value!.Id, copiedGroup.Id);
         Assert.Equal("Extras", copiedGroup.Name);
+        Assert.Equal(2, copiedGroup.AssignedProducts!.Count);
         var copiedModifier = Assert.Single(copiedGroup.Modifiers);
+        Assert.Equal(modifier.Value!.Id, copiedModifier.Id);
         Assert.Equal("Extra Cheese", copiedModifier.Name);
         Assert.Equal(80m, copiedModifier.PriceDelta);
 
@@ -242,7 +248,8 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var menuDetail = await service.GetMenuAsync(menu.Value.Id);
         Assert.Contains(menuDetail.Value!.Items, i => i.ProductId == detail.Product.Id && i.Price == 550m);
 
-        // Independence: editing the copy leaves the source untouched.
+        // Product independence: editing the copy leaves the source untouched
+        // (the shared group above is the deliberate exception).
         var edited = await service.UpdateProductAsync(detail.Product.Id, new UpdateCatalogProductRequest("Burger Copy Renamed", null, null, 999m, "PKR", null));
         Assert.True(edited.IsSuccess, edited.Failure?.Message);
         var sourceAfter = await service.GetProductAsync(source.Id);

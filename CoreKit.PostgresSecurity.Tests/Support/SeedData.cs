@@ -132,8 +132,10 @@ public static class SeedData
         INSERT INTO catalog."CAT_MenuItems" ("Id","MenuId","ProductId","Price","IsAvailable","DisplayOrder","DineIn","Takeaway","Delivery","WhatsAppOrdering","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{MenuItemA}','{MenuA}','{ProductA}',500,true,0,true,true,false,false,{Now},'{Stamp}'),
           ('{MenuItemB}','{MenuB}','{ProductB}',700,true,0,true,true,false,false,{Now},'{Stamp}');
-        INSERT INTO catalog."CAT_ModifierGroups" ("Id","ProductId","Name","IsActive","IsRequired","MinSelections","MaxSelections","DisplayOrder","CreatedAtUtc","ConcurrencyStamp") VALUES
-          ('{ModifierGroupA}','{ProductA}','Extras A',true,false,0,3,0,{Now},'{Stamp}');
+        INSERT INTO catalog."CAT_ModifierGroups" ("Id","TenantId","StoreId","ProductId","Name","IsActive","IsRequired","MinSelections","MaxSelections","DisplayOrder","CreatedAtUtc","ConcurrencyStamp") VALUES
+          ('{ModifierGroupA}','{TenantA}','{StoreA}','{ProductA}','Extras A',true,false,0,3,0,{Now},'{Stamp}');
+        INSERT INTO catalog."CAT_ProductModifierGroups" ("Id","ProductId","GroupId","DisplayOrder","CreatedAtUtc","ConcurrencyStamp") VALUES
+          (gen_random_uuid(),'{ProductA}','{ModifierGroupA}',0,{Now},'{Stamp}');
         INSERT INTO catalog."CAT_Modifiers" ("Id","GroupId","Name","PriceDelta","IsActive","DisplayOrder","CreatedAtUtc","ConcurrencyStamp") VALUES
           ('{ModifierA}','{ModifierGroupA}','Extra cheese',50,true,0,{Now},'{Stamp}');
         INSERT INTO catalog."CAT_PublishedMenus" ("Id","TenantId","StoreId","MenuId","PublishedVersion","SourceDraftVersion","Content","PublishedAtUtc") VALUES

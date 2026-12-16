@@ -72,8 +72,29 @@ public sealed record CatalogPublishedModifierGroup(
     Guid GroupId, string Name, bool IsRequired, int MinSelections, int MaxSelections,
     IReadOnlyList<CatalogPublishedModifier> Modifiers);
 
-/// <summary>One frozen modifier: id, display identity, additive delta.</summary>
-public sealed record CatalogPublishedModifier(Guid ModifierId, string Name, decimal PriceDelta);
+/// <summary>One frozen modifier: id, display identity, additive delta.
+/// BranchPriceDeltas (2026-12-16) freezes each branch's different price
+/// for this choice; appended optional so older snapshots deserialize as
+/// one store price everywhere.</summary>
+public sealed record CatalogPublishedModifier(Guid ModifierId, string Name, decimal PriceDelta,
+    IReadOnlyList<CatalogPublishedBranchPriceDelta>? BranchPriceDeltas = null);
+
+/// <summary>One frozen branch choice price: at this branch the choice
+/// adds PriceDelta instead of the store delta.</summary>
+public sealed record CatalogPublishedBranchPriceDelta(Guid BranchId, decimal PriceDelta);
+
+/// <summary>The one effective-delta rule every surface composes: a branch
+/// context with a frozen branch price charges that; every other context
+/// charges the store delta. Public menu, staff menu, trusted read and
+/// order validation all route through here so display == charge.</summary>
+public static class CatalogPublishedModifierPricing
+{
+    public static decimal EffectiveDelta(CatalogPublishedModifier modifier, Guid? branchId)
+        => branchId is { } id
+            ? modifier.BranchPriceDeltas?.FirstOrDefault(x => x.BranchId == id)?.PriceDelta
+                ?? modifier.PriceDelta
+            : modifier.PriceDelta;
+}
 
 /// <summary>One frozen branch override: the branch's price leg (null = fall
 /// through) and its availability leg, kept separate (decisions 3 and 4).</summary>
@@ -132,7 +153,7 @@ public static class CatalogPublishedContentSerializer
                 && item.BranchOverrides.All(o => o is not null)
                 && item.ModifierGroups.All(g => g is not null && g.Name is not null
                     && g.Modifiers is not null
-                    && g.Modifiers.All(m => m is not null && m.Name is not null))
+                    && g.Modifiers.All(m => m is not null && m.Name is not null && (m.BranchPriceDeltas is null || m.BranchPriceDeltas.All(d => d is not null))))
                 // Deal (2026-12-15): a deal item must carry a structurally
                 // sound composition (present, named, quantities in the
                 // write bounds, at least 2 items total) — anything else

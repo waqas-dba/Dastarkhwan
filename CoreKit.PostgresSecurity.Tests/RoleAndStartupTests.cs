@@ -45,8 +45,10 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // STO_StoreDomains (both tenant-direct) take store 10 → 12.
             Assert.Equal(12, bySchema["store"]);
             // Deals (2026-12-15): CAT_DealComponents (child-via-parent)
-            // takes catalog 13 -> 14.
-            Assert.Equal(14, bySchema["catalog"]);
+            // takes catalog 13 -> 14. Reusable add-on groups (2026-12-16):
+            // CAT_ProductModifierGroups + CAT_BranchModifierOverrides
+            // (both child-via-parent) take catalog 14 -> 16.
+            Assert.Equal(16, bySchema["catalog"]);
             // D-119: ORD_OrderNotifications (tenant-direct) takes orders 6 → 7.
             // D-121: ORD_TableSessions (tenant-direct) takes orders 7 → 8.
             // D-124 (B-06): ORD_OrderNotificationReads (child-via-parent) takes orders 8 → 9.
@@ -78,10 +80,11 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // 58 + R2 assignment history + R2 Payments three tables +
         // identity revoked tokens = 63, + Phase 2 Lane B activation
         // tokens = 64, + Deals CAT_DealComponents and
-        // ORD_OrderItemDealComponents = 66 (all nine schemas; 78 tables,
-        // 12 unpolicied by design — see StartupComposition probe
-        // inventory).
-        Assert.Equal(66L, (long)(await forced.ExecuteScalarAsync())!);
+        // ORD_OrderItemDealComponents = 66, + reusable add-on groups
+        // CAT_ProductModifierGroups and CAT_BranchModifierOverrides
+        // = 68 (all nine schemas; 80 tables, 12 unpolicied by design —
+        // see StartupComposition probe inventory).
+        Assert.Equal(68L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

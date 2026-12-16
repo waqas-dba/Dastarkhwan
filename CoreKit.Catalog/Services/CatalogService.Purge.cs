@@ -24,6 +24,23 @@ public sealed partial class CatalogService : ITenantDataPurge
             .Where(x => x.TenantId == tenantId).Select(x => x.Id);
         await _db.DealComponents.IgnoreQueryFilters()
             .Where(x => productIds.Contains(x.DealProductId)).ExecuteDeleteAsync(ct);
+        // Reusable groups (2026-12-16): branch choice prices, choices,
+        // assignments and the store-level groups themselves — explicit
+        // order, never relying on cascade through the product delete
+        // (the origin leg is SET NULL, so groups would otherwise survive).
+        var groupIds = _db.ModifierGroups.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).Select(x => x.Id);
+        var modifierIds = _db.Modifiers.IgnoreQueryFilters()
+            .Where(x => groupIds.Contains(x.GroupId)).Select(x => x.Id);
+        await _db.BranchModifierOverrides.IgnoreQueryFilters()
+            .Where(x => modifierIds.Contains(x.ModifierId)).ExecuteDeleteAsync(ct);
+        await _db.Modifiers.IgnoreQueryFilters()
+            .Where(x => groupIds.Contains(x.GroupId)).ExecuteDeleteAsync(ct);
+        await _db.ProductModifierGroups.IgnoreQueryFilters()
+            .Where(x => groupIds.Contains(x.GroupId) || productIds.Contains(x.ProductId))
+            .ExecuteDeleteAsync(ct);
+        await _db.ModifierGroups.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.Products.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.ImportSessions.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
     }

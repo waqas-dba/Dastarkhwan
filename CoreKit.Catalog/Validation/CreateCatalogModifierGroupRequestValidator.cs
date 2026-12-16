@@ -21,5 +21,10 @@ public sealed class CreateCatalogModifierGroupRequestValidator : AbstractValidat
         RuleFor(request => request)
             .Must(request => CatalogService.ValidateGroup(request.Name, request.IsRequired, request.MinSelections, request.MaxSelections) is null)
             .WithMessage((request, _) => CatalogService.ValidateGroup(request.Name, request.IsRequired, request.MinSelections, request.MaxSelections) ?? string.Empty);
+        // Choices riding the create (2026-12-16): named-price rules and
+        // distinct names, the same checks the choice create applies.
+        RuleFor(request => request)
+            .Must(request => CatalogService.ValidateGroupChoices(request.Choices) is null)
+            .WithMessage((request, _) => CatalogService.ValidateGroupChoices(request.Choices) ?? string.Empty);
     }
 }

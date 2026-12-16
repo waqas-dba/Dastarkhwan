@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 66 — not a curated subset.
+        // fact covers every policy the migrations created — all 68 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -86,7 +86,11 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             return list;
         });
 
-        Assert.Equal(64, tables.Count); // R3 nine schemas + Lane B activation tokens
+        // R3 nine schemas + Lane B activation tokens = 64, + Deals
+        // CAT_DealComponents/ORD_OrderItemDealComponents = 66, +
+        // reusable add-on groups CAT_ProductModifierGroups/
+        // CAT_BranchModifierOverrides = 68 distinct policied tables.
+        Assert.Equal(68, tables.Count);
 
         foreach (var (schema, table) in tables)
         {
@@ -178,9 +182,11 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // in the reverse of the seed's dependency order — every DELETE still
         // unqualified and policy-bounded to tenant A:
         //   CAT_MenuItems (RESTRICT child of CAT_Products; its own child
-        //     CAT_BranchItemOverrides cascades from it, and the remaining
-        //     CAT_Products children — CAT_ModifierGroups, CAT_ProductVariants —
-        //     are CASCADE, so no other seeded row can block the product delete).
+        //     CAT_BranchItemOverrides cascades from it; of the remaining
+        //     CAT_Products children, CAT_ProductVariants and the group
+        //     assignments CASCADE and CAT_ModifierGroups' origin leg is
+        //     SET NULL (reusable groups, 2026-12-16), so no other seeded
+        //     row can block the product delete).
         var (itemsDeleted, productsDeleted) = await AsAppAsync(async (c, t) =>
         {
             var items = await ExecAsync(c, t, """DELETE FROM catalog."CAT_MenuItems" """);

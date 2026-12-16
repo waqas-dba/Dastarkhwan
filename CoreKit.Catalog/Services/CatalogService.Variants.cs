@@ -5,12 +5,13 @@ using Microsoft.EntityFrameworkCore;
 namespace CoreKit.Catalog.Services;
 
 /// <summary>
-/// CatalogService — variants and modifiers (Phase 3, CAT-07). Both are
-/// product-scoped configuration: they ride every menu placement of the product,
-/// so every mutation bumps the draft revision of each menu placing the product
-/// (the next publish then differs from the live snapshot — decision 5).
-/// Name uniqueness within the parent is pre-checked and database-backstopped by
-/// unique indexes, mirroring the product and section discipline.
+/// CatalogService — variants and modifiers (Phase 3, CAT-07; reusable
+/// groups 2026-12-16). Variants are product-scoped; modifier groups are
+/// STORE-level and assigned to foods (see the ReusableGroups partial) —
+/// the per-product operations here address a group AS USED BY one food,
+/// and every group/choice mutation bumps the draft revision of each menu
+/// placing ANY assigned food (the next publish then differs from the
+/// live snapshot — decision 5).
 /// </summary>
 public sealed partial class CatalogService
 {
@@ -38,11 +39,10 @@ public sealed partial class CatalogService
             .Where(x => x.ProductId == product.Id)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
             .ToListAsync(ct);
-        var groups = await _db.ModifierGroups.AsNoTracking()
-            .Where(x => x.ProductId == product.Id)
-            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id)
-            .Include(x => x.Modifiers)
-            .ToListAsync(ct);
+        var groupsByProduct = await GroupsByProductAsync(
+            new[] { product.Id }, activeOnly: false, ct);
+        var groups = groupsByProduct.GetValueOrDefault(product.Id)
+            ?? Array.Empty<CatalogModifierGroup>();
         var activeVariants = variants.Where(x => x.IsActive).ToArray();
         var dealComponents = await DealComponentDtosAsync(new[] { product.Id }, ct);
         return new CatalogProductDetailDto(
@@ -55,7 +55,7 @@ public sealed partial class CatalogService
                     ?? Array.Empty<CatalogDealComponentDto>(),
             },
             variants.Select(ToVariantDto).ToArray(),
-            groups.Select(ToGroupDto).ToArray());
+            await BuildGroupDtosAsync(groups, ct));
     }
 
     // ---------------------------------------------------------------------------
@@ -219,30 +219,45 @@ public sealed partial class CatalogService
         if (RefuseIfDeal<CatalogModifierGroupDto>(product) is { } dealRefusal) return dealRefusal;
 
         var name = CleanText(request.Name)!;
-        if (await NameTakenAsync(_db.ModifierGroups.Where(x => x.ProductId == productId)
-                .Select(x => x.Name), name, ct))
+        // A per-product create mints a NEW store-level group (reusable
+        // groups), so its name must be free within the whole store —
+        // checking only this food's groups would mint the duplicate the
+        // reusable model exists to prevent (review M-2).
+        if (await StoreGroupNameTakenAsync(scope!, name, null, ct))
             return DuplicateGroupName();
 
         var row = new CatalogModifierGroup
         {
-            Id = Guid.NewGuid(), ProductId = productId, Name = name, IsRequired = request.IsRequired,
+            Id = Guid.NewGuid(), TenantId = scope!.TenantId, StoreId = scope.Store.StoreId,
+            ProductId = productId, Name = name, IsRequired = request.IsRequired,
             MinSelections = request.MinSelections, MaxSelections = request.MaxSelections,
             DisplayOrder = request.DisplayOrder, IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.ModifierGroups.Add(row);
+        _db.ProductModifierGroups.Add(new CatalogProductModifierGroup
+        {
+            Id = Guid.NewGuid(), ProductId = productId, GroupId = row.Id,
+            DisplayOrder = request.DisplayOrder,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        });
+        StageChoices(row.Id, request.Choices);
         await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, "catalog.modifier_group_created", "modifier_group", row.Id, null);
+        StageAudit(scope.Store.StoreId, "catalog.modifier_group_created", "modifier_group", row.Id, null);
         try
         {
             if (await TrySaveAsync<CatalogModifierGroupDto>(ct) is { } conflict) return conflict;
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
+            // A unique-index race (e.g. a legacy lower-name index on a
+            // not-yet-migrated database) is the duplicate-name answer,
+            // never a 500 (review M-1 defence in depth).
             _db.ChangeTracker.Clear();
             return DuplicateGroupName();
         }
-        return CatalogResult<CatalogModifierGroupDto>.Success(ToGroupDto(row));
+        return CatalogResult<CatalogModifierGroupDto>.Success(
+            await ReloadGroupDtoAsync(row.Id, ct));
     }
 
     public async Task<CatalogResult<CatalogModifierGroupDto>> UpdateModifierGroupAsync(
@@ -261,15 +276,28 @@ public sealed partial class CatalogService
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<CatalogModifierGroupDto>("catalog.not_found", "Product was not found.", 404);
-        var row = await GroupRowAsync(productId, groupId, ct);
+        var row = await GroupRowForProductAsync(scope!, productId, groupId, ct);
         if (row is null)
             return Fail<CatalogModifierGroupDto>("catalog.not_found", "Modifier group was not found.", 404);
+        return await UpdateModifierGroupCoreAsync(scope!, row, request, ct);
+    }
+
+    /// <summary>The shared group full-replace. A rename must not land on a
+    /// name taken anywhere in the store, whichever endpoint addresses the
+    /// group — every group is store-level now (review M-2). Keeping the
+    /// current name is always allowed, so legacy same-name groups stay
+    /// editable. A real change bumps every assigned food's menus — a
+    /// shared edit is never local.</summary>
+    private async Task<CatalogResult<CatalogModifierGroupDto>> UpdateModifierGroupCoreAsync(
+        Scope scope, CatalogModifierGroup row, UpdateCatalogModifierGroupRequest request,
+        CancellationToken ct)
+    {
         if (CheckStamp<CatalogModifierGroupDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
             return stale;
 
         var name = CleanText(request.Name)!;
-        if (await NameTakenAsync(_db.ModifierGroups
-                .Where(x => x.ProductId == productId && x.Id != row.Id).Select(x => x.Name), name, ct))
+        if (!string.Equals(row.Name, name, StringComparison.OrdinalIgnoreCase)
+            && await StoreGroupNameTakenAsync(scope, name, row.Id, ct))
             return DuplicateGroupName();
         if (row.Name == name
             && row.IsRequired == request.IsRequired
@@ -284,14 +312,16 @@ public sealed partial class CatalogService
         row.MaxSelections = request.MaxSelections;
         row.DisplayOrder = request.DisplayOrder;
         Touch(row);
-        await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, "catalog.modifier_group_updated", "modifier_group", row.Id, null);
+        await BumpMenusForGroupAsync(row, ct);
+        StageAudit(scope.Store.StoreId, "catalog.modifier_group_updated", "modifier_group", row.Id, null);
         try
         {
             if (await TrySaveAsync<CatalogModifierGroupDto>(ct) is { } conflict) return conflict;
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
+            // Same duplicate-name answer as the pre-check when a unique
+            // index arbitrates the race instead (review M-1).
             _db.ChangeTracker.Clear();
             return DuplicateGroupName();
         }
@@ -315,21 +345,29 @@ public sealed partial class CatalogService
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<CatalogModifierGroupDto>("catalog.not_found", "Product was not found.", 404);
-        var row = await GroupRowAsync(productId, groupId, ct);
+        var row = await GroupRowForProductAsync(scope!, productId, groupId, ct);
         if (row is null)
             return Fail<CatalogModifierGroupDto>("catalog.not_found", "Modifier group was not found.", 404);
+        return await SetModifierGroupActiveCoreAsync(scope!, row, active, operation, ct);
+    }
+
+    private async Task<CatalogResult<CatalogModifierGroupDto>> SetModifierGroupActiveCoreAsync(
+        Scope scope, CatalogModifierGroup row, bool active, string operation, CancellationToken ct)
+    {
         if (row.IsActive == active)
             return CatalogResult<CatalogModifierGroupDto>.Success(await ReloadGroupDtoAsync(row.Id, ct));
         row.IsActive = active;
         Touch(row);
-        await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, operation, "modifier_group", row.Id, null);
+        await BumpMenusForGroupAsync(row, ct);
+        StageAudit(scope.Store.StoreId, operation, "modifier_group", row.Id, null);
         if (await TrySaveAsync<CatalogModifierGroupDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogModifierGroupDto>.Success(await ReloadGroupDtoAsync(row.Id, ct));
     }
 
     // ---------------------------------------------------------------------------
-    // Modifiers
+    // Modifiers (choices). Per-product wrappers resolve the group AS USED
+    // BY that food; store-level wrappers (ReusableGroups partial) resolve
+    // it directly. The cores are shared and bump every assigned food.
     // ---------------------------------------------------------------------------
 
     public async Task<CatalogResult<CatalogModifierDto>> CreateModifierAsync(
@@ -341,31 +379,35 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogModifierDto>("catalog.validation", "Modifier details are required.");
-        // Shape validation (FluentValidation Stage 4): CreateCatalogModifierRequestValidator
-        // delegates to the lifted ValidateNamedPrice helper.
         if (await FirstValidationErrorAsync(_createModifierValidator, request, ct) is { } error)
             return Fail<CatalogModifierDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Product was not found.", 404);
-        var group = await GroupRowAsync(productId, groupId, ct);
+        var group = await GroupRowForProductAsync(scope!, productId, groupId, ct);
         if (group is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Modifier group was not found.", 404);
+        return await CreateModifierCoreAsync(scope!, group, request, ct);
+    }
 
+    private async Task<CatalogResult<CatalogModifierDto>> CreateModifierCoreAsync(
+        Scope scope, CatalogModifierGroup group, CreateCatalogModifierRequest request,
+        CancellationToken ct)
+    {
         var name = CleanText(request.Name)!;
-        if (await NameTakenAsync(_db.Modifiers.Where(x => x.GroupId == groupId)
+        if (await NameTakenAsync(_db.Modifiers.Where(x => x.GroupId == group.Id)
                 .Select(x => x.Name), name, ct))
             return DuplicateModifierName();
 
         var row = new CatalogModifier
         {
-            Id = Guid.NewGuid(), GroupId = groupId, Name = name, PriceDelta = request.PriceDelta,
+            Id = Guid.NewGuid(), GroupId = group.Id, Name = name, PriceDelta = request.PriceDelta,
             DisplayOrder = request.DisplayOrder, IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.Modifiers.Add(row);
-        await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, "catalog.modifier_created", "modifier", row.Id, null);
+        await BumpMenusForGroupAsync(group, ct);
+        StageAudit(scope.Store.StoreId, "catalog.modifier_created", "modifier", row.Id, null);
         try
         {
             if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;
@@ -387,25 +429,30 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogModifierDto>("catalog.validation", "Modifier details are required.");
-        // Shape validation (FluentValidation Stage 4): UpdateCatalogModifierRequestValidator
-        // delegates to the lifted ValidateNamedPrice helper.
         if (await FirstValidationErrorAsync(_updateModifierValidator, request, ct) is { } error)
             return Fail<CatalogModifierDto>("catalog.validation", error);
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Product was not found.", 404);
-        var group = await GroupRowAsync(productId, groupId, ct);
+        var group = await GroupRowForProductAsync(scope!, productId, groupId, ct);
         if (group is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Modifier group was not found.", 404);
         var row = await ModifierRowAsync(groupId, modifierId, ct);
         if (row is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Modifier was not found.", 404);
+        return await UpdateModifierCoreAsync(scope!, group, row, request, ct);
+    }
+
+    private async Task<CatalogResult<CatalogModifierDto>> UpdateModifierCoreAsync(
+        Scope scope, CatalogModifierGroup group, CatalogModifier row,
+        UpdateCatalogModifierRequest request, CancellationToken ct)
+    {
         if (CheckStamp<CatalogModifierDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
             return stale;
 
         var name = CleanText(request.Name)!;
         if (await NameTakenAsync(_db.Modifiers
-                .Where(x => x.GroupId == groupId && x.Id != row.Id).Select(x => x.Name), name, ct))
+                .Where(x => x.GroupId == group.Id && x.Id != row.Id).Select(x => x.Name), name, ct))
             return DuplicateModifierName();
         if (row.Name == name
             && row.PriceDelta == request.PriceDelta && row.DisplayOrder == request.DisplayOrder)
@@ -417,8 +464,8 @@ public sealed partial class CatalogService
         row.PriceDelta = request.PriceDelta;
         row.DisplayOrder = request.DisplayOrder;
         Touch(row);
-        await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId,
+        await BumpMenusForGroupAsync(group, ct);
+        StageAudit(scope.Store.StoreId,
             priceChanged ? "catalog.modifier_price_changed" : "catalog.modifier_updated",
             "modifier", row.Id,
             priceChanged ? $"price delta {FormatMoney(oldDelta)} -> {FormatMoney(request.PriceDelta)}" : null);
@@ -454,30 +501,35 @@ public sealed partial class CatalogService
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Product was not found.", 404);
-        var group = await GroupRowAsync(productId, groupId, ct);
+        var group = await GroupRowForProductAsync(scope!, productId, groupId, ct);
         if (group is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Modifier group was not found.", 404);
         var row = await ModifierRowAsync(groupId, modifierId, ct);
         if (row is null)
             return Fail<CatalogModifierDto>("catalog.not_found", "Modifier was not found.", 404);
+        return await SetModifierActiveCoreAsync(scope!, group, row, active, operation, ct);
+    }
+
+    private async Task<CatalogResult<CatalogModifierDto>> SetModifierActiveCoreAsync(
+        Scope scope, CatalogModifierGroup group, CatalogModifier row,
+        bool active, string operation, CancellationToken ct)
+    {
         if (row.IsActive == active)
             return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
         row.IsActive = active;
         Touch(row);
-        await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, operation, "modifier", row.Id, null);
+        await BumpMenusForGroupAsync(group, ct);
+        StageAudit(scope.Store.StoreId, operation, "modifier", row.Id, null);
         if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogModifierDto>.Success(ToModifierDto(row));
     }
 
-
     // ---------------------------------------------------------------------------
-    // Deletes (owner request 2026-12-14): hard delete of configuration.
+    // Deletes (owner request 2026-12-14; reusable groups 2026-12-16).
     // Order lines snapshot variant/modifier names and prices as sold and
-    // hold no FK into catalog, so history is never rewritten. Every delete
-    // bumps menus placing the product, like every other variant mutation,
-    // so the next publish (auto-republish of live menus from the editor)
-    // drops the deleted choice from the customer snapshot.
+    // hold no FK into catalog, so history is never rewritten. Per-product
+    // group DELETE is now UNASSIGN ONLY: the group, its choices and its
+    // other foods survive; deleting the group itself is store-level.
     // ---------------------------------------------------------------------------
 
     public async Task<CatalogResult<bool>> DeleteVariantAsync(
@@ -508,14 +560,22 @@ public sealed partial class CatalogService
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<bool>("catalog.not_found", "Product was not found.", 404);
-        var row = await GroupRowAsync(productId, groupId, ct);
+        var row = await GroupRowForProductAsync(scope!, productId, groupId, ct);
         if (row is null)
             return Fail<bool>("catalog.not_found", "Modifier group was not found.", 404);
-        var modifiers = await _db.Modifiers.Where(x => x.GroupId == groupId).ToListAsync(ct);
-        _db.Modifiers.RemoveRange(modifiers);
-        _db.ModifierGroups.Remove(row);
+        var assignments = await _db.ProductModifierGroups
+            .Where(x => x.ProductId == productId && x.GroupId == groupId).ToListAsync(ct);
+        _db.ProductModifierGroups.RemoveRange(assignments);
+        if (row.ProductId == productId)
+        {
+            // Clear the origin leg too, or the legacy fallback would put
+            // the group straight back on this food.
+            row.ProductId = null;
+            Touch(row);
+        }
         await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, "catalog.modifier_group_deleted", "modifier_group", row.Id, row.Name);
+        StageAudit(scope!.Store.StoreId, "catalog.modifier_group_unassigned",
+            "modifier_group", row.Id, row.Name);
         if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
         return CatalogResult<bool>.Success(true);
     }
@@ -529,15 +589,24 @@ public sealed partial class CatalogService
         var product = await ProductRowAsync(scope!, productId, ct);
         if (product is null)
             return Fail<bool>("catalog.not_found", "Product was not found.", 404);
-        var group = await GroupRowAsync(productId, groupId, ct);
+        var group = await GroupRowForProductAsync(scope!, productId, groupId, ct);
         if (group is null)
             return Fail<bool>("catalog.not_found", "Modifier group was not found.", 404);
         var row = await ModifierRowAsync(groupId, modifierId, ct);
         if (row is null)
             return Fail<bool>("catalog.not_found", "Modifier was not found.", 404);
+        return await DeleteModifierCoreAsync(scope!, group, row, ct);
+    }
+
+    private async Task<CatalogResult<bool>> DeleteModifierCoreAsync(
+        Scope scope, CatalogModifierGroup group, CatalogModifier row, CancellationToken ct)
+    {
+        var branchPrices = await _db.BranchModifierOverrides
+            .Where(x => x.ModifierId == row.Id).ToListAsync(ct);
+        _db.BranchModifierOverrides.RemoveRange(branchPrices);
         _db.Modifiers.Remove(row);
-        await BumpMenusContainingProductAsync(productId, ct);
-        StageAudit(scope!.Store.StoreId, "catalog.modifier_deleted", "modifier", row.Id, row.Name);
+        await BumpMenusForGroupAsync(group, ct);
+        StageAudit(scope.Store.StoreId, "catalog.modifier_deleted", "modifier", row.Id, row.Name);
         if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
         return CatalogResult<bool>.Success(true);
     }
@@ -592,7 +661,7 @@ public sealed partial class CatalogService
 
     private static CatalogResult<CatalogModifierGroupDto> DuplicateGroupName()
         => Fail<CatalogModifierGroupDto>("catalog.duplicate_modifier_group_name",
-            "A modifier group with that name already exists on this product.", 409);
+            "A modifier group with that name already exists.", 409);
 
     private static CatalogResult<CatalogModifierDto> DuplicateModifierName()
         => Fail<CatalogModifierDto>("catalog.duplicate_modifier_name",
@@ -603,23 +672,13 @@ public sealed partial class CatalogService
         => _db.ProductVariants.FirstOrDefaultAsync(
             x => x.Id == variantId && x.ProductId == productId, ct);
 
-    private Task<CatalogModifierGroup?> GroupRowAsync(
-        Guid productId, Guid groupId, CancellationToken ct)
-        => _db.ModifierGroups.FirstOrDefaultAsync(
-            x => x.Id == groupId && x.ProductId == productId, ct);
-
+    // Group ownership is already proven by the callers' StoreGroupRowAsync /
+    // GroupRowForProductAsync resolution before every call, so the
+    // group-scoped lookup is sufficient — same discipline as VariantRowAsync.
     private Task<CatalogModifier?> ModifierRowAsync(
         Guid groupId, Guid modifierId, CancellationToken ct)
         => _db.Modifiers.FirstOrDefaultAsync(
             x => x.Id == modifierId && x.GroupId == groupId, ct);
-
-    private async Task<CatalogModifierGroupDto> ReloadGroupDtoAsync(Guid groupId, CancellationToken ct)
-    {
-        var group = await _db.ModifierGroups.AsNoTracking()
-            .Include(x => x.Modifiers)
-            .SingleAsync(x => x.Id == groupId, ct);
-        return ToGroupDto(group);
-    }
 
     private void Touch(CatalogProductVariant row)
     {
@@ -650,10 +709,13 @@ public sealed partial class CatalogService
         row.Id, row.GroupId, row.Name, row.PriceDelta, row.DisplayOrder,
         row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
-    private static CatalogModifierGroupDto ToGroupDto(CatalogModifierGroup row) => new(
+    private static CatalogModifierGroupDto ToGroupDto(
+        CatalogModifierGroup row,
+        IReadOnlyList<CatalogAssignedProductDto>? assignedProducts = null) => new(
         row.Id, row.ProductId, row.Name, row.IsRequired,
         row.MinSelections, row.MaxSelections, row.DisplayOrder, row.IsActive,
         row.Modifiers.OrderBy(m => m.DisplayOrder).ThenBy(m => m.Name).ThenBy(m => m.Id)
             .Select(ToModifierDto).ToArray(),
-        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp,
+        assignedProducts ?? Array.Empty<CatalogAssignedProductDto>());
 }

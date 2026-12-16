@@ -92,6 +92,11 @@ public sealed class StorePublicArchitectureTests
 
         Assert.Equal(new[]
         {
+            "Name", "Polygon", "RadiusKm", "ShapeType"
+        }, PropertyNames(typeof(StorePublicDeliveryZoneDto)));
+
+        Assert.Equal(new[]
+        {
             "Days", "Timezone"
         }, PropertyNames(typeof(StorePublicWeeklyHoursDto)));
 
@@ -179,7 +184,13 @@ public sealed class StorePublicArchitectureTests
                                 new[] { new BranchHoursIntervalDto(new TimeOnly(9, 0), new TimeOnly(17, 0)) }),
                             new StorePublicDayHoursDto(DayOfWeek.Sunday, true,
                                 Array.Empty<BranchHoursIntervalDto>())
-                        }))
+                        }),
+                    // Multiple delivery zones populated so its nested keys
+                    // are pinned by this allow-list too.
+                    DeliveryZones: new[]
+                    {
+                        new StorePublicDeliveryZoneDto("Main Market", "circle", null, 5m)
+                    })
             });
 
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(profile));
@@ -222,6 +233,9 @@ public sealed class StorePublicArchitectureTests
             "code", "isMain", "address", "latitude", "longitude", "availability", "channels",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
             "deliveryFeeAmount", "deliveryRadiusKm", "deliveryAreaType", "deliveryPolygon",
+            // Multiple delivery zones (2026-12-16): active areas only,
+            // name + shape + geometry, never ids.
+            "deliveryZones", "shapeType", "polygon", "radiusKm",
             // address
             "country", "province", "district", "city", "locality", "street", "building", "landmark", "postalCode",
             // availability + interval

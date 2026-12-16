@@ -43,7 +43,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // takes store 9 → 10.
             // Completion program (A5a/A5b): STO_StorefrontConfigs and
             // STO_StoreDomains (both tenant-direct) take store 10 → 12.
-            Assert.Equal(12, bySchema["store"]);
+            // Store boundary (2026-12-16): STO_StoreBoundaries
+            // (tenant-direct) takes store 12 → 13.
+            Assert.Equal(13, bySchema["store"]);
             // Deals (2026-12-15): CAT_DealComponents (child-via-parent)
             // takes catalog 13 -> 14. Reusable add-on groups (2026-12-16):
             // CAT_ProductModifierGroups + CAT_BranchModifierOverrides
@@ -61,8 +63,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // D-148: Delivery tables; R2 added assignment history and R3
             // (M-5) split both history tables into SELECT/INSERT/UPDATE/
             // DELETE policies: settings 1 + jobs 1 + history 4 +
-            // assignment history 4 + audit 1 = 11.
-            Assert.Equal(11, bySchema["delivery"]);
+            // assignment history 4 + audit 1 = 11. Multiple zones
+            // (2026-12-16): DEL_DeliveryZones tenant_isolation = 12.
+            Assert.Equal(12, bySchema["delivery"]);
             // R2 Payments: COD 1 + history split 4 + audit split 3 = 8.
             // Identity: revoked-token system-only policy (R2/R3 H-2).
             Assert.Equal(8, bySchema["payments"]);
@@ -82,7 +85,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // tokens = 64, + Deals CAT_DealComponents and
         // ORD_OrderItemDealComponents = 66, + reusable add-on groups
         // CAT_ProductModifierGroups and CAT_BranchModifierOverrides
-        // = 68 (all nine schemas; 80 tables, 12 unpolicied by design —
+        // = 68, + delivery zones DEL_DeliveryZones and store boundary
+        // STO_StoreBoundaries (2026-12-16) = 70 (all nine schemas;
+        // 82 tables, 12 unpolicied by design —
         // see StartupComposition probe inventory).
         Assert.Equal(70L, (long)(await forced.ExecuteScalarAsync())!);
     }

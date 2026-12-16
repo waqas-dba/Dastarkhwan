@@ -17,7 +17,7 @@ namespace CoreKit.Subscription.Tests;
 /// unknown/custom keys cannot be created at all (T6-01), cannot be put on
 /// plans or overrides even as legacy rows (T6-02), and never reach public
 /// pricing (T6-03); the registry carries plain name/unit/unlimited
-/// suggestions for all nine keys (T6-04); count limits are whole numbers
+/// suggestions for all ten keys (T6-04); count limits are whole numbers
 /// (T6-05); kind mismatches against the registry are hard refusals on
 /// create and update; features delete only while unused and report their
 /// usage; a mandatory Numeric limit of 0 does not satisfy the mandate;
@@ -49,9 +49,10 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         var result = await _service.ListKnownEntitlementKeysAsync();
         Assert.True(result.IsSuccess);
         var byKey = result.Value!.ToDictionary(x => x.Key);
-        Assert.Equal(9, byKey.Count); // + store.max_employees_per_branch (D-154)
+        Assert.Equal(10, byKey.Count); // + delivery.max_zones_per_branch (2026-12-16)
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_branches"].Type);
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_employees_per_branch"].Type);
+        Assert.Equal(EntitlementType.Numeric, byKey["delivery.max_zones_per_branch"].Type);
         foreach (var key in new[]
                  {
                      "ordering.dine_in", "ordering.takeaway", "ordering.whatsapp",
@@ -73,6 +74,9 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         Assert.Equal("Employees per branch", byKey["store.max_employees_per_branch"].Name);
         Assert.Equal("employees", byKey["store.max_employees_per_branch"].Unit);
         Assert.True(byKey["store.max_employees_per_branch"].UnlimitedAllowed);
+        Assert.Equal("Delivery areas per branch", byKey["delivery.max_zones_per_branch"].Name);
+        Assert.Equal("delivery areas", byKey["delivery.max_zones_per_branch"].Unit);
+        Assert.True(byKey["delivery.max_zones_per_branch"].UnlimitedAllowed);
         Assert.Equal("Online menu for customers", byKey["store.digital_menu"].Name);
         Assert.Equal("Dine-in ordering (at the table)", byKey["ordering.dine_in"].Name);
         Assert.Equal("Takeaway ordering", byKey["ordering.takeaway"].Name);

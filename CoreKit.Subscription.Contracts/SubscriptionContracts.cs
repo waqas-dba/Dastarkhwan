@@ -112,7 +112,7 @@ public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, st
 /// <summary>
 /// The single backend source of truth for entitlement keys consumed by
 /// application code (audited 2026-12-11: every GetEntitlementAsync /
-/// HasFeatureAsync call site resolves to one of these nine, through
+/// HasFeatureAsync call site resolves to one of these ten, through
 /// Store's StoreFeatureKeys constants — that class stays a literal mirror
 /// because Store.Contracts references no other project by architecture
 /// rule; a Store.Tests pin asserts the two never drift). Feature creation

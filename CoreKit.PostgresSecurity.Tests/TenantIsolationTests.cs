@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 68 — not a curated subset.
+        // fact covers every policy the migrations created — all 70 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -89,7 +89,8 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // R3 nine schemas + Lane B activation tokens = 64, + Deals
         // CAT_DealComponents/ORD_OrderItemDealComponents = 66, +
         // reusable add-on groups CAT_ProductModifierGroups/
-        // CAT_BranchModifierOverrides = 68 distinct policied tables.
+        // CAT_BranchModifierOverrides = 68, + DEL_DeliveryZones and
+        // STO_StoreBoundaries (2026-12-16) = 70 distinct policied tables.
         Assert.Equal(70, tables.Count);
 
         foreach (var (schema, table) in tables)

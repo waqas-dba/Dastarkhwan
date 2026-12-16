@@ -201,9 +201,11 @@ public sealed class CatalogProductDeleteTests : IDisposable
         Assert.True(sharedSet.IsSuccess, sharedSet.Failure?.Message);
         var item = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
+        // Availability-only: a branch PRICE is refused for a sized item
+        // by design (each size keeps its own price at every branch).
         var branchOverride = await service.SetBranchOverrideAsync(
             item.MenuId, item.Id, scenario.BranchB,
-            new SetCatalogBranchOverrideRequest(650m));
+            new SetCatalogBranchOverrideRequest(null, IsAvailable: false));
         Assert.True(branchOverride.IsSuccess, branchOverride.Failure?.Message);
 
         // A staged import row matched to the food must not dangle.

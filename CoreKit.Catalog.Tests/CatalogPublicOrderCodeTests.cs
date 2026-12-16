@@ -5,6 +5,7 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
 using CoreKit.Store.Contracts;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Xunit;
 using CoreKit.Catalog.Tests.Support;
 
@@ -130,12 +131,17 @@ public sealed class CatalogPublicOrderCodeTests : IDisposable
 
         // Republish: the same fries-only content lands as version 2 and the
         // menu's pointer flips to it (the publish operation's storage half).
+        // The item names the real fries product, as publish writes it:
+        // since permanent deletion (2026-12-16) a snapshot item whose
+        // product no longer exists reads as deleted.
+        var friesProductId = await _db.MenuItems.IgnoreQueryFilters()
+            .Where(x => x.Id == s.FriesItemId).Select(x => x.ProductId).SingleAsync();
         var republished = new CatalogPublishedContent(
             SourceDraftVersion: 2,
             Sections: Array.Empty<CatalogPublishedSection>(),
             UnsectionedItems: new[]
             {
-                new CatalogPublishedItem(s.FriesItemId, Guid.NewGuid(), "Fries", null, null, ItemPrice: 200m, ProductBasePrice: null, Currency: "PKR", IsAvailable: true, DineIn: true, Takeaway: true, WhatsAppOrdering: true, Delivery: false, Variants: Array.Empty<CatalogPublishedVariant>(), ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(), BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
+                new CatalogPublishedItem(s.FriesItemId, friesProductId, "Fries", null, null, ItemPrice: 200m, ProductBasePrice: null, Currency: "PKR", IsAvailable: true, DineIn: true, Takeaway: true, WhatsAppOrdering: true, Delivery: false, Variants: Array.Empty<CatalogPublishedVariant>(), ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(), BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
             },
             BranchIds: Array.Empty<Guid>());
         await CatalogSeed.SeedSnapshotAsync(_db, s.TenantId, s.StoreId, s.MenuId, republished, _time, _actor, version: 2);

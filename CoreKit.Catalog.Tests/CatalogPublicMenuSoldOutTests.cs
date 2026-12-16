@@ -36,11 +36,18 @@ public sealed class CatalogPublicMenuSoldOutTests : IDisposable
     private readonly FakeCatalogTenantStatusChecker _tenantStatus = new();
     private readonly MemoryCache _cache = new(new MemoryCacheOptions());
 
-    // Frozen placement identities (snapshot-only; no draft rows needed).
+    // Frozen placement identities (snapshot-only; no draft placements
+    // needed). The PRODUCTS behind them are real rows, created in
+    // BuildAsync: since permanent deletion (2026-12-16) a snapshot item
+    // whose product no longer exists reads as deleted (absent from
+    // display, refused at validation), so publish-shaped seeds must name
+    // products that exist — sold-out is the published item leg, not a
+    // missing product.
     private readonly Guid _karahiId = Guid.NewGuid();       // sold out, priced
     private readonly Guid _burgerId = Guid.NewGuid();       // available
     private readonly Guid _branchOffId = Guid.NewGuid();    // not sold at main
     private readonly Guid _deliveryOffId = Guid.NewGuid();  // sold out, no delivery
+    private readonly Dictionary<string, Guid> _productIds = new();
 
     public CatalogPublicMenuSoldOutTests()
     {
@@ -53,10 +60,10 @@ public sealed class CatalogPublicMenuSoldOutTests : IDisposable
 
     private CatalogResolver Resolver() => new(_db, _lookup, _entitlements, _stores, cache: _cache);
 
-    private static CatalogPublishedItem Frozen(
+    private CatalogPublishedItem Frozen(
         Guid itemId, string name, decimal? price, bool isAvailable,
         bool delivery = true, params CatalogPublishedBranchOverride[] overrides)
-        => new(itemId, Guid.NewGuid(), name, null, null,
+        => new(itemId, _productIds[name], name, null, null,
             ItemPrice: price, ProductBasePrice: null, Currency: "PKR",
             IsAvailable: isAvailable, DineIn: true, Takeaway: true,
             WhatsAppOrdering: true, Delivery: delivery,
@@ -69,6 +76,21 @@ public sealed class CatalogPublicMenuSoldOutTests : IDisposable
         var scenario = await CatalogSeed.BuildAsync(
             _db, _tenant, _time, _actor, _stores, _lookup, _tenantStatus, publish: false);
         _entitlements.GrantBoolean(scenario.TenantId, StoreFeatureKeys.DigitalMenu);
+
+        // Real products behind every frozen item (see _productIds note).
+        // The snapshot price legs stay exactly as frozen below; the live
+        // product rows only have to exist and be active.
+        foreach (var name in new[]
+                 {
+                     "Chicken Karahi", "Chicken Burger", "Branch Fries",
+                     "Unpriced Sold Out", "Unpriced Available",
+                     "Takeaway Platter", "Sold Out Special", "Fries"
+                 })
+        {
+            var product = (await scenario.Service.CreateProductAsync(
+                new CreateCatalogProductRequest(name, BasePrice: 100m))).Value!;
+            _productIds[name] = product.Id;
+        }
 
         var content = new CatalogPublishedContent(1,
             new[]

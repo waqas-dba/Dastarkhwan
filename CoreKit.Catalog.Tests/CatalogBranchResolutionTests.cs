@@ -4,6 +4,7 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
 using CoreKit.Store.Contracts;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Xunit;
 using CoreKit.Catalog.Tests.Support;
 
@@ -86,13 +87,24 @@ public sealed class CatalogBranchResolutionTests : IDisposable
     /// variant 900, cheese +80).</summary>
     private async Task PublishAsync(Scenario s, Guid[] branchIds, int version)
     {
+        // Snapshot items name the REAL product behind each placement, as
+        // publish writes them: since permanent deletion (2026-12-16) a
+        // snapshot item whose product no longer exists reads as deleted
+        // (absent from display, refused at validation), so an invented
+        // product id would freeze a menu of deleted foods.
+        var itemIds = new[]
+            { s.StarterItemId, s.BiryaniItemId, s.KebabItemId, s.PizzaItemId };
+        var productIds = await _db.MenuItems.IgnoreQueryFilters()
+            .Where(x => itemIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, x => x.ProductId);
+
         CatalogPublishedItem Item(
             Guid itemId, string name, decimal? itemPrice, decimal? basePrice,
             bool delivery = true,
             CatalogPublishedVariant[]? variants = null,
             CatalogPublishedModifierGroup[]? groups = null,
             CatalogPublishedBranchOverride[]? overrides = null)
-            => new(itemId, Guid.NewGuid(), name, null, null,
+            => new(itemId, productIds[itemId], name, null, null,
                 itemPrice, basePrice, "PKR",
                 IsAvailable: true, DineIn: true, Takeaway: true,
                 WhatsAppOrdering: true, Delivery: delivery,

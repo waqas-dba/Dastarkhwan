@@ -59,7 +59,7 @@ public sealed class CatalogBranchOverrideTests : IDisposable
         var product = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: productPrice))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, Price: itemPrice))).Value!;
         return (tenantId, branch, item);
     }

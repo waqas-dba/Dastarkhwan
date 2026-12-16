@@ -235,7 +235,7 @@ public sealed class CatalogProductDiscountTests : IDisposable
         var extras = extrasResult.Value!;
         var raita = (await service.CreateModifierAsync(karahi.Id, extras.Id,
             new CreateCatalogModifierRequest("Raita", PriceDelta: 100m))).Value!;
-        var karahiItem = (await service.AddMenuItemAsync(scenario.MenuId,
+        var karahiItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(karahi.Id))).Value!;
 
         // A fixed discount larger than the price: free, clamped at zero.
@@ -243,7 +243,7 @@ public sealed class CatalogProductDiscountTests : IDisposable
             "Free Fries", BasePrice: 200m,
             DiscountEnabled: true, DiscountType: CatalogDiscountType.FixedAmount,
             DiscountValue: 250m))).Value!;
-        var freeItem = (await service.AddMenuItemAsync(scenario.MenuId,
+        var freeItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(free.Id))).Value!;
 
         var published = await service.PublishMenuAsync(scenario.MenuId);

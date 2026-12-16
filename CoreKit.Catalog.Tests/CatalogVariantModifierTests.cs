@@ -215,7 +215,7 @@ public sealed class CatalogVariantModifierTests : IDisposable
         var product = await CreateProductAsync(tenantId);
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
 
         var before = (await _db.Menus.IgnoreQueryFilters().AsNoTracking()
             .SingleAsync(x => x.Id == menu.Id)).Version;

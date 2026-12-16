@@ -301,6 +301,12 @@ public sealed partial class CatalogService
         // delegates to the lifted ValidateItem helper.
         if (await FirstValidationErrorAsync(_createItemValidator, request, ct) is { } error)
             return Fail<CatalogMenuItemDto>("catalog.validation", error);
+        // Owner rule 2026-12-16: without a category/group, a food is not
+        // added to a menu. Existing unsectioned placements (e.g. after a
+        // category delete) stay editable, but no new one is created.
+        if (request.SectionId is null)
+            return Fail<CatalogMenuItemDto>("catalog.validation",
+                "Pick a group for this food, or make a new group.");
 
         // The product must be one of the caller's own store's products; a foreign
         // product id answers exactly like a missing one (catalog.not_found).
@@ -376,6 +382,12 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuItemDto>("catalog.validation", error);
         if (CheckStamp<CatalogMenuItemDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
             return stale;
+        // Owner rule 2026-12-16: a grouped food cannot be moved to no
+        // group. A food already without a group (legacy/category delete)
+        // may still be edited and saved until it is regrouped.
+        if (row.SectionId is not null && request.SectionId is null)
+            return Fail<CatalogMenuItemDto>("catalog.validation",
+                "Pick a group for this food, or make a new group.");
         if (request.SectionId is { } sectionId && await SectionRowAsync(menu!, sectionId, ct) is null)
             return Fail<CatalogMenuItemDto>("catalog.not_found", "Section was not found.", 404);
         if (await _db.MenuItems.AnyAsync(

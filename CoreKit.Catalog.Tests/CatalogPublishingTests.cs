@@ -61,7 +61,7 @@ public sealed class CatalogPublishingTests : IDisposable
         var product = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: basePrice))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         return (tenantId, menu, product);
     }
 
@@ -133,7 +133,7 @@ public sealed class CatalogPublishingTests : IDisposable
         var (_, menu, product) = await SetupAsync();
         var service = Service();
         var second = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast"))).Value!;
-        await service.AddMenuItemAsync(second.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, second.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.CreateMenuAsync(new CreateCatalogMenuRequest("Empty"));
 
         var containing = await service.ListMenusContainingProductAsync(product.Id);
@@ -167,12 +167,12 @@ public sealed class CatalogPublishingTests : IDisposable
 
         // Item placements carry the same guard.
         var staleItem = await service.UpdateMenuItemAsync(menu.Id, item.Id,
-            new UpdateCatalogMenuItemRequest(null, 1m, null, 0, true, true, true, true, true, ConcurrencyStamp: Guid.NewGuid()));
+            new UpdateCatalogMenuItemRequest(item.SectionId, 1m, null, 0, true, true, true, true, true, ConcurrencyStamp: Guid.NewGuid()));
         Assert.False(staleItem.IsSuccess);
         Assert.Equal("catalog.concurrency_conflict", staleItem.Failure!.Code);
         // Legacy callers (no stamp) still save.
         var legacy = await service.UpdateMenuItemAsync(menu.Id, item.Id,
-            new UpdateCatalogMenuItemRequest(null, 460m, null, 0, true, true, true, true, true));
+            new UpdateCatalogMenuItemRequest(item.SectionId, 460m, null, 0, true, true, true, true, true));
         Assert.True(legacy.IsSuccess);
     }
 
@@ -233,7 +233,7 @@ public sealed class CatalogPublishingTests : IDisposable
         await service.CreateVariantAsync(drink.Id,
             new CreateCatalogVariantRequest("Large", Price: 450m));
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(drink.Id))).Value!;
 
         var published = await service.PublishMenuAsync(menu.Id);
@@ -269,7 +269,7 @@ public sealed class CatalogPublishingTests : IDisposable
         var second = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast"))).Value!;
         var fries = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
-        await service.AddMenuItemAsync(second.Id, new CreateCatalogMenuItemRequest(fries.Id));
+        await CatalogSeed.AddItemAsync(service, second.Id, new CreateCatalogMenuItemRequest(fries.Id));
 
         await service.PublishMenuAsync(menu.Id);
         await service.PublishMenuAsync(second.Id);
@@ -334,7 +334,7 @@ public sealed class CatalogPublishingTests : IDisposable
         // An item with no price anywhere (no base, no item price, no variants).
         var priceless = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Mystery Dish", BasePrice: null))).Value!;
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(priceless.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(priceless.Id));
         var unpriceable = await service.PublishMenuAsync(menu.Id);
         Assert.False(unpriceable.IsSuccess);
         Assert.Equal("catalog.publish_validation_failed", unpriceable.Failure!.Code);
@@ -370,7 +370,7 @@ public sealed class CatalogPublishingTests : IDisposable
             new CreateCatalogProductRequest("Secret Dish", BasePrice: 300m))).Value!;
         var section = (await service.CreateSectionAsync(menu.Id,
             new CreateCatalogMenuSectionRequest("Hidden Section"))).Value!;
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(hidden.Id, section.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(hidden.Id, section.Id));
         await service.DeactivateProductAsync(hidden.Id);
 
         var published = await service.PublishMenuAsync(menu.Id);
@@ -388,7 +388,7 @@ public sealed class CatalogPublishingTests : IDisposable
         // The default menu cannot be archived — publish a second menu instead.
         var seasonal = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Seasonal"))).Value!;
         var product = (await service.ListProductsAsync(1, 20, null)).Value!.Items[0];
-        await service.AddMenuItemAsync(seasonal.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, seasonal.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.PublishMenuAsync(seasonal.Id);
         // While published and Draft, the seasonal menu IS the public menu
         // (the default menu was never published)…

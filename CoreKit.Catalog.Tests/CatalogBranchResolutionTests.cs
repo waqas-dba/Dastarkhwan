@@ -67,7 +67,7 @@ public sealed class CatalogBranchResolutionTests : IDisposable
         {
             var product = (await seed.Service.CreateProductAsync(
                 new CreateCatalogProductRequest(name, BasePrice: price))).Value!;
-            var item = (await seed.Service.AddMenuItemAsync(seed.MenuId,
+            var item = (await CatalogSeed.AddItemAsync(seed.Service, seed.MenuId,
                 new CreateCatalogMenuItemRequest(product.Id))).Value!;
             return item.Id;
         }

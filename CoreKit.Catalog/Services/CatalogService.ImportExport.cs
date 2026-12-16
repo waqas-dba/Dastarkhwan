@@ -1286,6 +1286,10 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 }
             }
         }
+        // Owner rule 2026-12-16: without a category/group, a food is not
+        // created/added — an import row must name its group.
+        if (string.IsNullOrWhiteSpace(sectionName))
+            return "The group is missing. Write a group for this food.";
         if (string.IsNullOrWhiteSpace(productName)) return "The product name is missing.";
         if (productName.Trim().Length > 160) return "The product name is longer than 160 characters.";
         // The staged-row column caps (CatalogDbContext: SectionName 120,

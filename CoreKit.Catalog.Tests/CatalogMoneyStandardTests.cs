@@ -114,7 +114,7 @@ public sealed class CatalogMoneyStandardTests : IDisposable
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
 
-        var scaled = await service.AddMenuItemAsync(menu.Id,
+        var scaled = await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, Price: 250.505m));
 
         Assert.False(scaled.IsSuccess);
@@ -147,7 +147,7 @@ public sealed class CatalogMoneyStandardTests : IDisposable
         var branch = _stores.AddBranch(tenantId, store.StoreId);
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
 
         var scaled = await service.SetBranchOverrideAsync(menu.Id, item.Id, branch.BranchId,

@@ -117,7 +117,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
             new CreateCatalogVariantRequest("Small", Price: 250m))).Value!;
         var large = (await service.CreateVariantAsync(drink.Id,
             new CreateCatalogVariantRequest("Large", Price: 400m))).Value!;
-        var item = (await service.AddMenuItemAsync(scenario.MenuId,
+        var item = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(drink.Id))).Value!;
 
         var content = new CatalogPublishedContent(1,
@@ -160,9 +160,9 @@ public sealed class CatalogPublicMenuTests : IDisposable
             new CreateCatalogProductRequest("Loaded Fries", BasePrice: 200m))).Value!;
         var unpriced = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Mystery Dish", BasePrice: null))).Value!;
-        var pricedItem = (await service.AddMenuItemAsync(scenario.MenuId,
+        var pricedItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(priced.Id))).Value!;
-        var unpricedItem = (await service.AddMenuItemAsync(scenario.MenuId,
+        var unpricedItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(unpriced.Id))).Value!;
 
         static CatalogPublishedItem Frozen(Guid itemId, Guid productId, string name, decimal? basePrice)

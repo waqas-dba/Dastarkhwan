@@ -63,7 +63,7 @@ public sealed class CatalogBulkEditTests : IDisposable
         var service = Service();
         var product = (await service.CreateProductAsync(
             new CreateCatalogProductRequest(name, BasePrice: basePrice))).Value!;
-        var item = (await service.AddMenuItemAsync(menuId,
+        var item = (await CatalogSeed.AddItemAsync(service, menuId,
             new CreateCatalogMenuItemRequest(product.Id, sectionId, Price: itemPrice,
                 IsAvailable: isAvailable))).Value!;
         return (product, item);
@@ -308,10 +308,10 @@ public sealed class CatalogBulkEditTests : IDisposable
             new CreateCatalogMenuSectionRequest("Mains"))).Value!;
         // The SAME product placed a second time, in a section: two
         // selection handles, one distinct product.
-        var second = (await service.AddMenuItemAsync(menu.Id,
+        var second = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, section.Id))).Value!;
         var menu2 = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Dinner"))).Value!;
-        await service.AddMenuItemAsync(menu2.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu2.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.PublishMenuAsync(menu2.Id);
         Assert.False((await service.GetMenuAsync(menu2.Id)).Value!.Menu.HasUnpublishedChanges);
 

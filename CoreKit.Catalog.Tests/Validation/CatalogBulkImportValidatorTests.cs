@@ -216,7 +216,7 @@ public sealed class CatalogBulkImportValidatorTests
         // Even a row edit whose content ValidateImportRow would flag passes
         // this validator: the service stores the recomputed error ON the row
         // instead of rejecting the edit.
-        var request = new UpdateCatalogImportRowRequest(null, "", null, -1m, CatalogImportRowResolution.Undecided, false);
+        var request = new UpdateCatalogImportRowRequest("Foods", "", null, -1m, CatalogImportRowResolution.Undecided, false);
         Assert.True(_updateRow.Validate(request).IsValid);
     }
 

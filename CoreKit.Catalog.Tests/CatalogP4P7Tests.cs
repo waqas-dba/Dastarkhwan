@@ -88,9 +88,9 @@ public sealed class CatalogP4P7Tests : IDisposable
 
         var other = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
-        var item1 = (await service.AddMenuItemAsync(menu.Id,
+        var item1 = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, first.Id))).Value!;
-        var item2 = (await service.AddMenuItemAsync(menu.Id,
+        var item2 = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(other.Id, first.Id))).Value!;
         Assert.Equal(0, item1.DisplayOrder);
         Assert.Equal(1, item2.DisplayOrder);
@@ -132,7 +132,7 @@ public sealed class CatalogP4P7Tests : IDisposable
     {
         var (menu, product) = await SetupAsync();
         var service = Service();
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
         await service.PublishMenuAsync(menu.Id);
         var auditsBefore = await AuditCountAsync();
@@ -140,7 +140,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         Assert.True((await service.UpdateProductAsync(product.Id, new UpdateCatalogProductRequest("Chicken Burger", null, null, 450m, "PKR"))).IsSuccess);
         var menuNow = (await service.GetMenuAsync(menu.Id)).Value!.Menu;
         Assert.True((await service.UpdateMenuAsync(menu.Id, new UpdateCatalogMenuRequest(menuNow.Name, menuNow.Description, menuNow.DisplayOrder))).IsSuccess);
-        Assert.True((await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(null, null, null, item.DisplayOrder, true, true, true, true, true))).IsSuccess);
+        Assert.True((await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(item.SectionId, null, null, item.DisplayOrder, true, true, true, true, true))).IsSuccess);
 
         Assert.Equal(auditsBefore, await AuditCountAsync());
         var detail = (await service.GetMenuAsync(menu.Id)).Value!;
@@ -162,11 +162,11 @@ public sealed class CatalogP4P7Tests : IDisposable
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
         var cola = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Cola", BasePrice: 100m))).Value!;
-        var item1 = (await service.AddMenuItemAsync(menu.Id,
+        var item1 = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, burgers.Id))).Value!;
-        var item2 = (await service.AddMenuItemAsync(menu.Id,
+        var item2 = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(fries.Id, burgers.Id))).Value!;
-        var item3 = (await service.AddMenuItemAsync(menu.Id,
+        var item3 = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(cola.Id, drinks.Id))).Value!;
         await service.PublishMenuAsync(menu.Id);
         var auditsBefore = await AuditCountAsync();
@@ -208,7 +208,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var service = Service();
         var section = (await service.CreateSectionAsync(menu.Id,
             new CreateCatalogMenuSectionRequest("Burgers"))).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, section.Id))).Value!;
 
         var missingItem = await service.ReorderMenuAsync(menu.Id, new ReorderCatalogMenuRequest(
@@ -246,13 +246,13 @@ public sealed class CatalogP4P7Tests : IDisposable
     {
         var (menu, product) = await SetupAsync();
         var service = Service();
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         var first = await service.PublishMenuAsync(menu.Id);
         Assert.True(first.IsSuccess);
         Assert.Null(first.Value!.ServingWarning);
 
         var second = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Seasonal"))).Value!;
-        await service.AddMenuItemAsync(second.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, second.Id, new CreateCatalogMenuItemRequest(product.Id));
         var shadowed = await service.PublishMenuAsync(second.Id);
         Assert.True(shadowed.IsSuccess);
         Assert.NotNull(shadowed.Value!.ServingWarning);
@@ -282,7 +282,7 @@ public sealed class CatalogP4P7Tests : IDisposable
     {
         var (menu, product) = await SetupAsync();
         var service = Service();
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         var mystery = (await service.CreateProductAsync(
             new CreateCatalogProductRequest("Mystery Dish", BasePrice: null))).Value!;
         var group = (await service.CreateModifierGroupAsync(mystery.Id,
@@ -290,7 +290,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         await service.CreateModifierAsync(mystery.Id, group.Id,
             new CreateCatalogModifierRequest("Only choice", PriceDelta: 0m));
         // Sold out: its missing price and unsatisfiable group must not block.
-        await service.AddMenuItemAsync(menu.Id,
+        await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(mystery.Id, IsAvailable: false));
 
         var published = await service.PublishMenuAsync(menu.Id);
@@ -303,7 +303,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var (menu, product) = await SetupAsync();
         var service = Service();
         var branch = _stores.AddBranch(_tenantId, _storeId);
-        var item = (await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(
             product.Id, DineIn: false, Takeaway: false, WhatsAppOrdering: false, Delivery: false))).Value!;
         var noChannel = await service.PublishMenuAsync(menu.Id);
         Assert.False(noChannel.IsSuccess);
@@ -311,7 +311,7 @@ public sealed class CatalogP4P7Tests : IDisposable
             p => p.Code == "catalog.publish_no_sellable_items");
 
         // Channels back on, but unavailable at the only branch: still not sellable.
-        await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(null, null, null, item.DisplayOrder, true, true, true, true, true));
+        await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(item.SectionId, null, null, item.DisplayOrder, true, true, true, true, true));
         await service.SetBranchOverrideAsync(menu.Id, item.Id, branch.BranchId,
             new SetCatalogBranchOverrideRequest(null, IsAvailable: false));
         var branchOff = await service.PublishMenuAsync(menu.Id);
@@ -326,7 +326,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var (menu, _) = await SetupAsync(basePrice: null);
         var service = Service();
         var product = (await service.ListProductsAsync(1, 20, null)).Value!.Items[0];
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         var result = await service.PublishMenuAsync(menu.Id);
         Assert.False(result.IsSuccess);
         Assert.Equal(422, result.Failure!.HttpStatus);
@@ -342,7 +342,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var (menu, product) = await SetupAsync();
         var service = Service();
         var branch = _stores.AddBranch(_tenantId, _storeId, name: "Main Branch");
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
         await service.SetBranchOverrideAsync(menu.Id, item.Id, branch.BranchId,
             new SetCatalogBranchOverrideRequest(0m));
@@ -366,7 +366,7 @@ public sealed class CatalogP4P7Tests : IDisposable
     {
         var (menu, product) = await SetupAsync();
         var service = Service();
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         var first = await service.PublishMenuAsync(menu.Id);
         Assert.Equal(1, first.Value!.PublishedVersion);
 
@@ -386,7 +386,7 @@ public sealed class CatalogP4P7Tests : IDisposable
     {
         var (menu, product) = await SetupAsync();
         var service = Service();
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.PublishMenuAsync(menu.Id);
 
         var snapshot = await _db.PublishedMenus.IgnoreQueryFilters().SingleAsync();
@@ -416,7 +416,7 @@ public sealed class CatalogP4P7Tests : IDisposable
             new CreateCatalogModifierRequest("Cola", PriceDelta: 50m));
         await service.CreateModifierAsync(product.Id, group.Id,
             new CreateCatalogModifierRequest("Water", PriceDelta: 30m));
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
         // Unsized + mandatory drink (cheapest +30): the builder leg is the
         // base alone; display adds the mandatory minimum.
@@ -461,7 +461,7 @@ public sealed class CatalogP4P7Tests : IDisposable
             new CreateCatalogModifierRequest("Cola", PriceDelta: 50m));
         await service.CreateModifierAsync(product.Id, group.Id,
             new CreateCatalogModifierRequest("Water", PriceDelta: 30m));
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.PublishMenuAsync(menu.Id);
 
         var projected = Assert.Single(Assert.Single(
@@ -487,7 +487,7 @@ public sealed class CatalogP4P7Tests : IDisposable
             new CreateCatalogModifierGroupRequest("Choose a drink", true, 1, 1))).Value!;
         await service.CreateModifierAsync(product.Id, group.Id,
             new CreateCatalogModifierRequest("Water", PriceDelta: 30m));
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
         // Builder: no base leg at all, display = min variant 250 + 30.
         Assert.Null(item.ResolvedPrice);
@@ -526,7 +526,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var staged = (await service.StageImportRowsAsync(new StageCatalogImportRowsRequest("sheet",
             new[]
             {
-                new StageCatalogImportRowDto(null, null, "Chicken Burger", null, 450m, false, new[]
+                new StageCatalogImportRowDto(null, "Foods", "Chicken Burger", null, 450m, false, new[]
                     {
                         new CatalogImportVariantCandidateDto("Large", 600m),
                         new CatalogImportVariantCandidateDto("Family", 900m),
@@ -537,7 +537,7 @@ public sealed class CatalogP4P7Tests : IDisposable
             }))).Value!;
         var row = Assert.Single(staged.Rows);
         var edited = await service.UpdateImportRowAsync(staged.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Chicken Burger", null, 450m, CatalogImportRowResolution.UpdateMatched, AcceptVariants: true, ModifierGroups: row.ModifierGroups));
+            new UpdateCatalogImportRowRequest("Foods", "Chicken Burger", null, 450m, CatalogImportRowResolution.UpdateMatched, AcceptVariants: true, ModifierGroups: row.ModifierGroups));
         Assert.True(edited.IsSuccess, edited.Failure?.Message);
 
         var confirmed = await service.ConfirmImportAsync(staged.Session.Id, new ConfirmCatalogImportRequest());
@@ -560,7 +560,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var staged = (await service.StageImportRowsAsync(new StageCatalogImportRowsRequest("sheet",
             new[]
             {
-                new StageCatalogImportRowDto(null, null, "New Dish", null, 100m, false, new[]
+                new StageCatalogImportRowDto(null, "Foods", "New Dish", null, 100m, false, new[]
                     {
                         new CatalogImportVariantCandidateDto("Large", 200m),
                         new CatalogImportVariantCandidateDto("large", 210m),
@@ -576,7 +576,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         Assert.Contains(row.Warnings!, w => w.Contains("Extras"));
 
         await service.UpdateImportRowAsync(staged.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "New Dish", null, 100m, CatalogImportRowResolution.AddNew, AcceptVariants: true, ModifierGroups: row.ModifierGroups));
+            new UpdateCatalogImportRowRequest("Foods", "New Dish", null, 100m, CatalogImportRowResolution.AddNew, AcceptVariants: true, ModifierGroups: row.ModifierGroups));
         var confirmed = await service.ConfirmImportAsync(staged.Session.Id, new ConfirmCatalogImportRequest());
         Assert.True(confirmed.IsSuccess, confirmed.Failure?.Message);
         Assert.Contains(confirmed.Value!.Details!, d => d.Contains("large") && d.Contains("already exists"));
@@ -605,18 +605,18 @@ public sealed class CatalogP4P7Tests : IDisposable
         await SetupAsync();
         var service = Service();
         var staged = (await service.StageImportRowsAsync(new StageCatalogImportRowsRequest("sheet",
-            new[] { new StageCatalogImportRowDto(null, null, "Dish", null, 100m, false, null) }))).Value!;
+            new[] { new StageCatalogImportRowDto(null, "Foods", "Dish", null, 100m, false, null) }))).Value!;
         var row = Assert.Single(staged.Rows);
 
         var undefined = await service.UpdateImportRowAsync(staged.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Dish", null, 100m, (CatalogImportRowResolution)99, AcceptVariants: false));
+            new UpdateCatalogImportRowRequest("Foods", "Dish", null, 100m, (CatalogImportRowResolution)99, AcceptVariants: false));
         Assert.False(undefined.IsSuccess);
         Assert.Equal("catalog.validation", undefined.Failure!.Code);
         Assert.False(new UpdateCatalogImportRowRequestValidator().Validate(
-            new UpdateCatalogImportRowRequest(null, "Dish", null, 100m, (CatalogImportRowResolution)99, false)).IsValid);
+            new UpdateCatalogImportRowRequest("Foods", "Dish", null, 100m, (CatalogImportRowResolution)99, false)).IsValid);
 
         var edited = await service.UpdateImportRowAsync(staged.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Dish", null, 120m, CatalogImportRowResolution.AddNew, AcceptVariants: false));
+            new UpdateCatalogImportRowRequest("Foods", "Dish", null, 120m, CatalogImportRowResolution.AddNew, AcceptVariants: false));
         Assert.True(edited.IsSuccess);
         Assert.Equal(1, await AuditCountAsync("catalog.import_row_updated"));
         var audit = await _db.AuditLogs.IgnoreQueryFilters()
@@ -630,7 +630,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         await SetupAsync();
         var service = Service();
         var staged = (await service.StageImportRowsAsync(new StageCatalogImportRowsRequest("sheet",
-            new[] { new StageCatalogImportRowDto(null, null, "Dish", null, 100m, false, null) }))).Value!;
+            new[] { new StageCatalogImportRowDto(null, "Foods", "Dish", null, 100m, false, null) }))).Value!;
         var row = Assert.Single(staged.Rows);
         // Simulate an in-flight confirm holding the claim.
         var session = await _db.ImportSessions.IgnoreQueryFilters().SingleAsync();
@@ -639,7 +639,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         _db.ChangeTracker.Clear();
 
         var edit = await service.UpdateImportRowAsync(staged.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Dish", null, 120m, CatalogImportRowResolution.AddNew, false));
+            new UpdateCatalogImportRowRequest("Foods", "Dish", null, 120m, CatalogImportRowResolution.AddNew, false));
         Assert.False(edit.IsSuccess);
         Assert.Equal("catalog.import_confirm_in_progress", edit.Failure!.Code);
         var discard = await service.DiscardImportAsync(staged.Session.Id);
@@ -653,7 +653,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         await SetupAsync();
         var service = Service();
         var staged = (await service.StageImportRowsAsync(new StageCatalogImportRowsRequest("sheet",
-            new[] { new StageCatalogImportRowDto(null, null, "Dish", null, 100m, false, null) }))).Value!;
+            new[] { new StageCatalogImportRowDto(null, "Foods", "Dish", null, 100m, false, null) }))).Value!;
         Assert.True((await service.DiscardImportAsync(staged.Session.Id)).IsSuccess);
         Assert.Equal(1, await AuditCountAsync("catalog.import_discarded"));
         var confirm = await service.ConfirmImportAsync(staged.Session.Id, new ConfirmCatalogImportRequest());
@@ -668,7 +668,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var (menu, product) = await SetupAsync();
         var service = Service();
         var branch = _stores.AddBranch(_tenantId, _storeId);
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
         var set = (await service.SetBranchOverrideAsync(menu.Id, item.Id, branch.BranchId,
             new SetCatalogBranchOverrideRequest(500m))).Value!;
@@ -730,7 +730,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var service = Service();
         await service.CreateVariantAsync(product.Id,
             new CreateCatalogVariantRequest("Regular", Price: 300m));
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
 
         var exported = await service.ExportMenuCsvAsync(menu.Id);
         Assert.True(exported.IsSuccess);
@@ -758,7 +758,7 @@ public sealed class CatalogP4P7Tests : IDisposable
     {
         var (menu, product) = await SetupAsync();
         var service = Service();
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.PublishMenuAsync(menu.Id);
         Assert.NotNull(await Resolver().GetPublicMenuAsync("al-noor"));
 
@@ -775,7 +775,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var (menu, product) = await SetupAsync();
         var service = Service();
         var branch = _stores.AddBranch(_tenantId, _storeId);
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
         await service.SetBranchOverrideAsync(menu.Id, item.Id, branch.BranchId,
             new SetCatalogBranchOverrideRequest(500m));

@@ -83,7 +83,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         Assert.Equal("Desi ghee only; extra green chillies", updated.Value!.PrepNotes);
 
         var menu = await service.GetDefaultMenuAsync();
-        var placed = await service.AddMenuItemAsync(menu.Value!.Id,
+        var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
             new CreateCatalogMenuItemRequest(product.Id));
         Assert.True(placed.IsSuccess, placed.Failure?.Message);
         var published = await service.PublishMenuAsync(menu.Value.Id);
@@ -215,7 +215,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
             new CreateCatalogModifierRequest("Extra Cheese", PriceDelta: 80m));
         Assert.True(modifier.IsSuccess, modifier.Failure?.Message);
         var menu = await service.GetDefaultMenuAsync();
-        var placed = await service.AddMenuItemAsync(menu.Value!.Id,
+        var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
             new CreateCatalogMenuItemRequest(source.Id, Price: 550m));
         Assert.True(placed.IsSuccess, placed.Failure?.Message);
 
@@ -268,7 +268,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var section = await service.CreateSectionAsync(menu.Value!.Id,
             new CreateCatalogMenuSectionRequest("Sides"));
         Assert.True(section.IsSuccess, section.Failure?.Message);
-        var item = await service.AddMenuItemAsync(menu.Value.Id,
+        var item = await CatalogSeed.AddItemAsync(service, menu.Value.Id,
             new CreateCatalogMenuItemRequest(product.Id, section.Value.Id, Price: 250m));
         Assert.True(item.IsSuccess, item.Failure?.Message);
         var published = await service.PublishMenuAsync(menu.Value.Id);
@@ -318,7 +318,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var service = Service(checker);
         var product = await CreateProductAsync(service, "Placed Once");
         var menu = await service.GetDefaultMenuAsync();
-        var placed = await service.AddMenuItemAsync(menu.Value!.Id,
+        var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
             new CreateCatalogMenuItemRequest(product.Id));
         Assert.True(placed.IsSuccess, placed.Failure?.Message);
 
@@ -338,7 +338,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var service = Service(checker);
         var product = await CreateProductAsync(service, "Best Seller");
         var menu = await service.GetDefaultMenuAsync();
-        var placed = await service.AddMenuItemAsync(menu.Value!.Id,
+        var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
             new CreateCatalogMenuItemRequest(product.Id));
         Assert.True(placed.IsSuccess, placed.Failure?.Message);
 
@@ -361,7 +361,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
         var service = Service(ordered: null);
         var product = await CreateProductAsync(service, "Placed");
         var menu = await service.GetDefaultMenuAsync();
-        var placed = await service.AddMenuItemAsync(menu.Value!.Id,
+        var placed = await CatalogSeed.AddItemAsync(service, menu.Value!.Id,
             new CreateCatalogMenuItemRequest(product.Id));
         Assert.True(placed.IsSuccess, placed.Failure?.Message);
 

@@ -255,7 +255,7 @@ public sealed class CatalogDealTests : IDisposable
             DiscountValue: 10m,
             IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 2), Component(drink.Id, 2) }))).Value!;
-        var dealItem = (await service.AddMenuItemAsync(scenario.MenuId,
+        var dealItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(deal.Id))).Value!;
 
         var published = await service.PublishMenuAsync(scenario.MenuId);
@@ -365,7 +365,7 @@ public sealed class CatalogDealTests : IDisposable
         var deal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
             "Publish Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 2), Component(drink.Id, 1) }))).Value!;
-        await service.AddMenuItemAsync(scenario.MenuId,
+        await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(deal.Id));
 
         var refused = await service.PublishMenuAsync(scenario.MenuId);
@@ -383,7 +383,7 @@ public sealed class CatalogDealTests : IDisposable
         var mysteryDeal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
             "Mystery Deal", BasePrice: 700m, IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 1), Component(unpriced.Id, 1) }))).Value!;
-        await service.AddMenuItemAsync(scenario.MenuId,
+        await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(mysteryDeal.Id));
 
         var published = await service.PublishMenuAsync(scenario.MenuId);

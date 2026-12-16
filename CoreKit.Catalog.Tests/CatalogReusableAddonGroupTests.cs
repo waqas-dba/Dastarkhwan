@@ -170,8 +170,8 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         await service.SetModifierGroupProductsAsync(group.Id,
             new SetCatalogModifierGroupProductsRequest(new[] { burger.Id, pizza.Id }));
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(burger.Id));
-        await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(pizza.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(burger.Id));
+        await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(pizza.Id));
         var before = await _db.Menus.AsNoTracking()
             .Where(x => x.Id == menu.Id).Select(x => x.Version).SingleAsync();
 
@@ -250,7 +250,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         Assert.Single(listed.Value!);
 
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(burger.Id))).Value!;
         var published = await service.PublishMenuAsync(menu.Id);
         Assert.True(published.IsSuccess, published.Failure?.Message);
@@ -294,7 +294,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         var section = (await service.CreateSectionAsync(menu.Id,
             new CreateCatalogMenuSectionRequest("Burgers"))).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(burger.Id, section.Id, Price: 550m))).Value!;
         await service.SetBranchOverrideAsync(menu.Id, item.Id, branch.BranchId,
             new SetCatalogBranchOverrideRequest(525m));
@@ -334,7 +334,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         await service.SetModifierGroupProductsAsync(group.Id,
             new SetCatalogModifierGroupProductsRequest(new[] { unpriced.Id }));
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(unpriced.Id))).Value!;
         var versionBefore = await _db.Menus.AsNoTracking()
             .Where(x => x.Id == menu.Id).Select(x => x.Version).SingleAsync();
@@ -580,7 +580,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
             Assert.Single(Assert.Single(storeGroups.Value!).AssignedProducts!).ProductId);
 
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(burger.Id))).Value!;
         Assert.True((await service.PublishMenuAsync(menu.Id)).IsSuccess);
         var cheeseId = loaded.Modifiers.Single().Id;

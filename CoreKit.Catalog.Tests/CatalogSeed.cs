@@ -1,5 +1,6 @@
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
+using CoreKit.Catalog.Domain;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Catalog.Services;
 using CoreKit.Store.Contracts;
@@ -72,8 +73,18 @@ internal static class CatalogSeed
             new CreateCatalogMenuSectionRequest("Burgers"))).Value!;
         var burgerItem = (await service.AddMenuItemAsync(menu.Id,
             new CreateCatalogMenuItemRequest(burger.Id, section.Id))).Value!;
-        var friesItem = (await service.AddMenuItemAsync(menu.Id,
-            new CreateCatalogMenuItemRequest(fries.Id, Price: 200m, Delivery: false))).Value!;
+        // Legacy unsectioned placement, seeded directly: since 2026-12-16
+        // AddMenuItemAsync refuses a missing group (owner rule), but foods
+        // left without a group by a category delete must keep working.
+        var friesRow = new CatalogMenuItem
+        {
+            Id = Guid.NewGuid(), MenuId = menu.Id, SectionId = null, ProductId = fries.Id,
+            Price = 200m, Delivery = false,
+            CreatedAtUtc = time.GetUtcNow().UtcDateTime, CreatedBy = actor
+        };
+        db.MenuItems.Add(friesRow);
+        await db.SaveChangesAsync();
+        var friesItem = friesRow;
 
         if (publish)
         {
@@ -114,6 +125,30 @@ internal static class CatalogSeed
 
         return new CatalogScenario(tenantId, store.StoreId, menu.Id, burgerItem.Id, friesItem.Id,
             large.Id, cheese.Id, friesMod.Id, cola.Id, branchB, branchC, service);
+    }
+
+
+    /// <summary>Test fixture add: since 2026-12-16 a food cannot be added
+    /// to a menu without a group (owner rule), so fixtures that do not
+    /// care about grouping place the food in a shared "Foods" group,
+    /// created on first use. A request that already names a group, or a
+    /// menu that cannot be read, passes through unchanged.</summary>
+    public static async Task<CatalogResult<CatalogMenuItemDto>> AddItemAsync(
+        CatalogService service, Guid menuId, CreateCatalogMenuItemRequest request)
+    {
+        if (request.SectionId is null)
+        {
+            var detail = await service.GetMenuAsync(menuId);
+            if (detail.IsSuccess)
+            {
+                var section = detail.Value!.Sections.FirstOrDefault(x => x.Name == "Foods")
+                    ?? (await service.CreateSectionAsync(menuId,
+                        new CreateCatalogMenuSectionRequest("Foods"))).Value;
+                if (section is not null)
+                    request = request with { SectionId = section.Id };
+            }
+        }
+        return await service.AddMenuItemAsync(menuId, request);
     }
 
     /// <summary>Inserts a snapshot row and flips the menu's pointer — the storage

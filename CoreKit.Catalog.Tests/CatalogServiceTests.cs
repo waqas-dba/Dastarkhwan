@@ -300,12 +300,12 @@ public sealed class CatalogServiceTests : IDisposable
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
 
-        var withBase = await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id));
+        var withBase = await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         Assert.True(withBase.IsSuccess);
         Assert.Equal(450m, withBase.Value!.ResolvedPrice);
         Assert.Null(withBase.Value.Price);
 
-        var withOwn = await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(priceless.Id, Price: 999m));
+        var withOwn = await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(priceless.Id, Price: 999m));
         Assert.True(withOwn.IsSuccess);
         Assert.Equal(999m, withOwn.Value!.ResolvedPrice);
 
@@ -325,12 +325,12 @@ public sealed class CatalogServiceTests : IDisposable
         var burgers = (await service.CreateSectionAsync(menu.Id, new CreateCatalogMenuSectionRequest("Burgers"))).Value!;
         var deals = (await service.CreateSectionAsync(menu.Id, new CreateCatalogMenuSectionRequest("Deals"))).Value!;
 
-        var first = await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id, burgers.Id));
+        var first = await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id, burgers.Id));
         Assert.True(first.IsSuccess);
-        var duplicate = await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id, burgers.Id));
+        var duplicate = await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id, burgers.Id));
         Assert.False(duplicate.IsSuccess);
         Assert.Equal("catalog.duplicate_item", duplicate.Failure!.Code);
-        var otherSection = await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id, deals.Id));
+        var otherSection = await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id, deals.Id));
         Assert.True(otherSection.IsSuccess);
     }
 
@@ -345,11 +345,11 @@ public sealed class CatalogServiceTests : IDisposable
         var otherMenu = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Other"))).Value!;
         var foreignSection = (await service.CreateSectionAsync(otherMenu.Id, new CreateCatalogMenuSectionRequest("Elsewhere"))).Value!;
 
-        var badSection = await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id, foreignSection.Id));
+        var badSection = await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id, foreignSection.Id));
         Assert.False(badSection.IsSuccess);
         Assert.Equal("catalog.not_found", badSection.Failure!.Code);
 
-        var badProduct = await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(Guid.NewGuid()));
+        var badProduct = await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(Guid.NewGuid()));
         Assert.False(badProduct.IsSuccess);
         Assert.Equal("catalog.not_found", badProduct.Failure!.Code);
     }
@@ -362,7 +362,7 @@ public sealed class CatalogServiceTests : IDisposable
         _tenant.Id = tenantId;
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id, new CreateCatalogMenuItemRequest(product.Id))).Value!;
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id))).Value!;
 
         // AsNoTracking + a captured VALUE: the service mutates the tracked menu
         // instance on this same context, so comparing two tracked loads would
@@ -385,10 +385,10 @@ public sealed class CatalogServiceTests : IDisposable
         _tenant.Id = tenantId;
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
+        var item = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, Price: 400m))).Value!;
 
-        var updated = await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(null, 425m, null, 0, true, true, true, true, true));
+        var updated = await service.UpdateMenuItemAsync(menu.Id, item.Id, new UpdateCatalogMenuItemRequest(item.SectionId, 425m, null, 0, true, true, true, true, true));
         Assert.True(updated.IsSuccess);
         Assert.Equal(425m, updated.Value!.Price);
 

@@ -77,7 +77,22 @@ public sealed class CatalogImportExportTests : IDisposable
 
     private async Task<CatalogResult<CatalogImportSessionDetailDto>> StageAsync(
         CatalogService service, string csv, string fileName = "menu.csv")
-        => await service.StageImportAsync(CsvStream(csv), fileName);
+    {
+        // Since 2026-12-16 an import row must name its group (owner rule);
+        // fixtures that do not care about grouping get a "Foods" group
+        // column injected. A CSV that already names a section/category
+        // column passes through unchanged.
+        var lines = csv.Split('\n');
+        var header = lines[0].TrimEnd('\r').ToLowerInvariant();
+        if (!header.Contains("section") && !header.Contains("category"))
+        {
+            lines[0] = "section," + lines[0];
+            for (var i = 1; i < lines.Length; i++)
+                if (lines[i].Trim().Length > 0) lines[i] = "Foods," + lines[i];
+            csv = string.Join("\n", lines);
+        }
+        return await service.StageImportAsync(CsvStream(csv), fileName);
+    }
 
     // ------------------------------------------------------------------ staging
 
@@ -285,7 +300,7 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.Null(row.MatchedProductId);
 
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "chicken burger", null, 300m, CatalogImportRowResolution.Undecided, false));
+            new UpdateCatalogImportRowRequest("Foods", "chicken burger", null, 300m, CatalogImportRowResolution.Undecided, false));
 
         Assert.True(edited.IsSuccess);
         Assert.Equal(burger.Id, edited.Value!.MatchedProductId);
@@ -308,7 +323,7 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.NotNull(row.MatchedProductId);
 
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "fries", null, 350m, CatalogImportRowResolution.Undecided, false));
+            new UpdateCatalogImportRowRequest("Foods", "fries", null, 350m, CatalogImportRowResolution.Undecided, false));
 
         Assert.True(edited.IsSuccess);
         Assert.Equal(row.MatchedProductId, edited.Value!.MatchedProductId);
@@ -326,7 +341,7 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.NotNull(row.Error);
 
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Fries", null, 150m, CatalogImportRowResolution.Undecided, false));
+            new UpdateCatalogImportRowRequest("Foods", "Fries", null, 150m, CatalogImportRowResolution.Undecided, false));
 
         Assert.True(edited.IsSuccess);
         Assert.Null(edited.Value!.Error);
@@ -342,7 +357,7 @@ public sealed class CatalogImportExportTests : IDisposable
         SetupTenant(tenantId);
         var service = Service(AllowAll);
         var staged = await StageAsync(service,
-            "section,name,price\nBurgers,Zinger,550\n,Loaded Fries,300\n");
+            "section,name,price\nBurgers,Zinger,550\nSides,Loaded Fries,300\n");
         Assert.True(staged.IsSuccess);
 
         var confirmed = await service.ConfirmImportAsync(
@@ -414,7 +429,7 @@ public sealed class CatalogImportExportTests : IDisposable
         var staged = await StageAsync(service, "name,price\nKeep Me,100\nSkip Me,200\n");
         var skipRow = staged.Value!.Rows.Single(r => r.ProductName == "Skip Me");
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, skipRow.Id,
-            new UpdateCatalogImportRowRequest(null, "Skip Me", null, 200m, CatalogImportRowResolution.Skip, false));
+            new UpdateCatalogImportRowRequest("Foods", "Skip Me", null, 200m, CatalogImportRowResolution.Skip, false));
         Assert.True(edited.IsSuccess);
 
         var confirmed = await service.ConfirmImportAsync(
@@ -440,7 +455,7 @@ public sealed class CatalogImportExportTests : IDisposable
         var badRow = staged.Value!.Rows.Single(r => r.ProductName == "Bad Product");
         Assert.NotNull(badRow.Error);
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, badRow.Id,
-            new UpdateCatalogImportRowRequest(null, "Bad Product", null, -5m, CatalogImportRowResolution.Skip, false));
+            new UpdateCatalogImportRowRequest("Foods", "Bad Product", null, -5m, CatalogImportRowResolution.Skip, false));
         Assert.True(edited.IsSuccess);
 
         var confirmed = await service.ConfirmImportAsync(
@@ -466,7 +481,7 @@ public sealed class CatalogImportExportTests : IDisposable
         var staged = await StageAsync(service, "name,price\nKeep Me,100\nSkip Me,200\n");
         var skipRow = staged.Value!.Rows.Single(r => r.ProductName == "Skip Me");
         await service.UpdateImportRowAsync(staged.Value.Session.Id, skipRow.Id,
-            new UpdateCatalogImportRowRequest(null, "Skip Me", null, 200m, CatalogImportRowResolution.Skip, false));
+            new UpdateCatalogImportRowRequest("Foods", "Skip Me", null, 200m, CatalogImportRowResolution.Skip, false));
         var first = await service.ConfirmImportAsync(
             staged.Value.Session.Id, new ConfirmCatalogImportRequest());
         Assert.True(first.IsSuccess);
@@ -525,7 +540,7 @@ public sealed class CatalogImportExportTests : IDisposable
         var staged = await StageAsync(service, "name,price,Large\nVeggie Burger,400,600\n");
         var row = Assert.Single(staged.Value!.Rows);
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Veggie Burger", null, 400m, CatalogImportRowResolution.Undecided, AcceptVariants: true));
+            new UpdateCatalogImportRowRequest("Foods", "Veggie Burger", null, 400m, CatalogImportRowResolution.Undecided, AcceptVariants: true));
         Assert.True(edited.IsSuccess);
 
         var confirmed = await service.ConfirmImportAsync(
@@ -605,7 +620,7 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.True(confirmed.IsSuccess);
 
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Fries", null, 175m, CatalogImportRowResolution.Undecided, false));
+            new UpdateCatalogImportRowRequest("Foods", "Fries", null, 175m, CatalogImportRowResolution.Undecided, false));
 
         Assert.False(edited.IsSuccess);
         Assert.Equal("catalog.import_not_staged", edited.Failure!.Code);
@@ -652,7 +667,7 @@ public sealed class CatalogImportExportTests : IDisposable
         await ClaimSessionAsync(staged.Value.Session.Id);
 
         var edited = await service.UpdateImportRowAsync(staged.Value.Session.Id, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Fries", null, 175m, CatalogImportRowResolution.Undecided, false));
+            new UpdateCatalogImportRowRequest("Foods", "Fries", null, 175m, CatalogImportRowResolution.Undecided, false));
 
         Assert.False(edited.IsSuccess);
         Assert.Equal("catalog.import_confirm_in_progress", edited.Failure!.Code);
@@ -682,7 +697,7 @@ public sealed class CatalogImportExportTests : IDisposable
         // this helper set it only on the product and both export facts would
         // have failed against correct production behaviour (independent
         // review, D-090).
-        var item = await service.AddMenuItemAsync(menu.Value.Id,
+        var item = await CatalogSeed.AddItemAsync(service, menu.Value.Id,
             new CreateCatalogMenuItemRequest(product.Id, section.Value!.Id, Description: description));
         Assert.True(item.IsSuccess);
         return (service, product);
@@ -885,7 +900,7 @@ public sealed class CatalogImportExportTests : IDisposable
     // --------------------------------------- structured-rows staging (D-100)
 
     private static StageCatalogImportRowDto JsonRow(string? productName, decimal? price,
-        string? sectionName = null, IReadOnlyList<CatalogImportVariantCandidateDto>? candidates = null)
+        string? sectionName = "Foods", IReadOnlyList<CatalogImportVariantCandidateDto>? candidates = null)
         => new(null, sectionName, productName, null, price, false, candidates);
 
     [Fact]
@@ -1059,14 +1074,14 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.Equal(100m, row.Price);
 
         var broken = await service.UpdateImportRowAsync(sessionId, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Fries", null, 10_000_000_000_000_000m, CatalogImportRowResolution.Undecided, false));
+            new UpdateCatalogImportRowRequest("Foods", "Fries", null, 10_000_000_000_000_000m, CatalogImportRowResolution.Undecided, false));
 
         Assert.True(broken.IsSuccess);
         Assert.Null(broken.Value!.Price);
         Assert.Equal("The price is larger than the supported maximum.", broken.Value.Error);
 
         var corrected = await service.UpdateImportRowAsync(sessionId, row.Id,
-            new UpdateCatalogImportRowRequest(null, "Fries", null, 150m, CatalogImportRowResolution.Undecided, false));
+            new UpdateCatalogImportRowRequest("Foods", "Fries", null, 150m, CatalogImportRowResolution.Undecided, false));
 
         Assert.True(corrected.IsSuccess);
         Assert.Equal(150m, corrected.Value!.Price);
@@ -1088,16 +1103,16 @@ public sealed class CatalogImportExportTests : IDisposable
         // Price-less: a matched update keeps the product's own price and
         // placement, so no save intervenes between rows unless the group
         // apply itself flushes (the M-3 shape).
-        => new(null, null, productName, null, null, false, null,
+        => new(null, "Foods", productName, null, null, false, null,
             ModifierGroups: new[] { spec });
 
     private async Task PlaceBothAsync(
         CatalogService service, CatalogProductDto first, CatalogProductDto second)
     {
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        Assert.True((await service.AddMenuItemAsync(menu.Id,
+        Assert.True((await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(first.Id))).IsSuccess);
-        Assert.True((await service.AddMenuItemAsync(menu.Id,
+        Assert.True((await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(second.Id))).IsSuccess);
     }
 
@@ -1192,7 +1207,7 @@ public sealed class CatalogImportExportTests : IDisposable
         var pizza = await CreateProductAsync(tenantId, "Pizza", 900m);
         var service = Service(AllowAll);
         var menu = (await service.GetDefaultMenuAsync()).Value!;
-        Assert.True((await service.AddMenuItemAsync(menu.Id,
+        Assert.True((await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(pizza.Id))).IsSuccess);
         var existing = (await service.CreateStoreModifierGroupAsync(
             new CreateCatalogModifierGroupRequest("Extras", false, 0, 2))).Value!;

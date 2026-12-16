@@ -175,7 +175,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<string>("Description")
                         .HasMaxLength(100)
-                        .HasColumnType("character varying(50)");
+                        .HasColumnType("character varying(100)");
 
                     b.Property<string>("Error")
                         .HasMaxLength(500)
@@ -305,7 +305,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<string>("Description")
                         .HasMaxLength(100)
-                        .HasColumnType("character varying(50)");
+                        .HasColumnType("character varying(100)");
 
                     b.Property<int>("DisplayOrder")
                         .HasColumnType("integer");
@@ -414,7 +414,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<string>("Description")
                         .HasMaxLength(100)
-                        .HasColumnType("character varying(50)");
+                        .HasColumnType("character varying(100)");
 
                     b.Property<bool>("DineIn")
                         .HasColumnType("boolean");
@@ -653,7 +653,7 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<string>("Description")
                         .HasMaxLength(100)
-                        .HasColumnType("character varying(50)");
+                        .HasColumnType("character varying(100)");
 
                     b.Property<bool>("DiscountEnabled")
                         .ValueGeneratedOnAdd()

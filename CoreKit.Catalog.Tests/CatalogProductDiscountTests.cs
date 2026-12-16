@@ -226,8 +226,13 @@ public sealed class CatalogProductDiscountTests : IDisposable
         Assert.Equal(20m, karahi.DiscountValue);
         var large = (await service.CreateVariantAsync(karahi.Id,
             new CreateCatalogVariantRequest("Large", Price: 1500m))).Value!;
-        var extras = (await service.CreateModifierGroupAsync(karahi.Id,
-            new CreateCatalogModifierGroupRequest("Extras", true, 1, 1))).Value!;
+        // Group names are store-wide unique since reusable groups
+        // (2026-12-16); the seed already owns an "Extras" group, so this
+        // food's required group needs its own name.
+        var extrasResult = await service.CreateModifierGroupAsync(karahi.Id,
+            new CreateCatalogModifierGroupRequest("Karahi Extras", true, 1, 1));
+        Assert.True(extrasResult.IsSuccess, extrasResult.Failure?.Message);
+        var extras = extrasResult.Value!;
         var raita = (await service.CreateModifierAsync(karahi.Id, extras.Id,
             new CreateCatalogModifierRequest("Raita", PriceDelta: 100m))).Value!;
         var karahiItem = (await service.AddMenuItemAsync(scenario.MenuId,

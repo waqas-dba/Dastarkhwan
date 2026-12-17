@@ -178,12 +178,21 @@ public sealed record PublicOrderRequest(IReadOnlyList<OrderLineRequest> Lines,
     // customer-facing configuration, not an existence signal.
     OrderPaymentIntent? PaymentIntent = null);
 
-/// <summary>What a public placement returns: the speakable order number and its
-/// status — nothing else (no internal ids, no tenant/store detail).</summary>
-public sealed record PublicOrderPlacementDto(string OrderNumber, OrderStatus Status);
+/// <summary>What a public placement returns: the speakable order number, its
+/// status, and — S-01 (L4-01) — the per-order public access token, the
+/// unguessable credential for the status/receipt/cancel/WhatsApp-link
+/// surfaces. The token is 256-bit CSPRNG output (43 base64url chars); only
+/// its SHA-256 hash is stored server-side, so this response is the ONE time
+/// the plaintext is disclosed (an exact idempotent replay of the placement
+/// rotates it and returns the fresh value). The client carries it in the
+/// confirmation link's fragment — never in a URL path/query a server or
+/// proxy would log. No internal ids, no tenant/store detail.</summary>
+public sealed record PublicOrderPlacementDto(string OrderNumber, OrderStatus Status,
+    string? AccessToken = null);
 
 /// <summary>The minimal public status projection: reachable only with the order
-/// number AND the customer's phone, so the surface is no enumeration oracle.</summary>
+/// number, the customer's phone AND the per-order access token (S-01), so
+/// the surface is no enumeration oracle.</summary>
 public sealed record PublicOrderStatusDto(string OrderNumber, OrderStatus Status,
     PaymentStatus PaymentStatus, FulfillmentStatus FulfillmentStatus,
     decimal Total, string Currency, DateTime CreatedAtUtc);
@@ -489,18 +498,24 @@ public sealed record UpdateCustomerRequest(string? Notes, string? Preferences,
 public sealed record SaveCustomerAddressRequest(string AddressText, string? DeliveryInstructions = null,
     bool IsDefault = false, Guid? ExpectedConcurrencyStamp = null);
 
-/// <summary>The public status-lookup request body (D-115, N-20): the
-/// customer's phone travels in a POST body, never in a URL query string
-/// (URLs are logged by proxies and browsers; a phone number is PII).</summary>
-public sealed record PublicOrderStatusRequest(string Phone);
+/// <summary>The public status-lookup request body (D-115, N-20; S-01): the
+/// customer's phone AND the per-order access token travel in a POST body,
+/// never in a URL query string (URLs are logged by proxies and browsers; a
+/// phone number is PII and the token is a credential). Both must match —
+/// the token is the secret, the phone the second check; every mismatch
+/// (including a missing/malformed token) answers the one identical
+/// orders.not_found.</summary>
+public sealed record PublicOrderStatusRequest(string Phone, string? AccessToken = null);
 
-/// <summary>The public cancel request body (A-11, D-129): the customer's
-/// phone, in a POST body exactly like the status/receipt lookups (D-115,
-/// N-20) — never in a URL. Reason is optional: the transition table
-/// requires no reason for a cancel from PendingConfirmation, and a
-/// customer who mis-ordered owes no explanation; when given it is stored
-/// on the history row (≤500, the history column's limit).</summary>
-public sealed record PublicOrderCancelRequest(string Phone, string? Reason = null);
+/// <summary>The public cancel request body (A-11, D-129; S-01): the
+/// customer's phone and the per-order access token, in a POST body exactly
+/// like the status/receipt lookups (D-115, N-20) — never in a URL. Reason
+/// is optional: the transition table requires no reason for a cancel from
+/// PendingConfirmation, and a customer who mis-ordered owes no explanation;
+/// when given it is stored on the history row (≤500, the history column's
+/// limit).</summary>
+public sealed record PublicOrderCancelRequest(string Phone, string? Reason = null,
+    string? AccessToken = null);
 
 // ---------------------------------------------------------------------------
 // Receipt (D-119, F2 — PRD §8)
@@ -600,12 +615,12 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     // handoff can name the table ("Dine-in — Table {name}"). Null for
     // every non-dine-in order, and when the table cannot be resolved;
     // the name is already shown to the QR holder on the table page,
-    // so it is not a new disclosure on this phone-gated surface.
+    // so it is not a new disclosure on this phone-and-token-gated surface.
     string? TableName = null,
     // Phase 2 WhatsApp completeness (L4 F-3): the customer's own delivery
     // facts, appended so the server-composed WhatsApp message can be
     // fulfilled from the message alone. This DTO is only ever returned
-    // after the order-number + phone proof, to the customer who supplied
+    // after the order-number + phone + access-token proof, to the customer who supplied
     // these values at placement; no Guids join it. Null on non-delivery
     // orders (address/instructions) exactly as stored.
     string? CustomerName = null,
@@ -613,11 +628,11 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     string? DeliveryInstructions = null,
     string? Notes = null);
 
-/// <summary>The public receipt-lookup request body: the customer's phone,
-/// in a POST body exactly like the status lookup (D-115, N-20) — never in
-/// a URL. The phone must match the order's phone; every mismatch answers
-/// the one identical orders.not_found.</summary>
-public sealed record PublicOrderReceiptRequest(string Phone);
+/// <summary>The public receipt-lookup request body (S-01): the customer's
+/// phone and the per-order access token, in a POST body exactly like the
+/// status lookup (D-115, N-20) — never in a URL. Both must match; every
+/// mismatch answers the one identical orders.not_found.</summary>
+public sealed record PublicOrderReceiptRequest(string Phone, string? AccessToken = null);
 
 // ---------------------------------------------------------------------------
 // Staff notifications (D-119, F3 — PRD §14)
@@ -1214,21 +1229,25 @@ public interface IOrderPublicService
     Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAtMainBranchAsync(string? slug,
         PublicOrderRequest request, CancellationToken ct = default);
 
-    /// <summary>The minimal status projection; the customer's phone must match
-    /// the order's phone, and every mismatch answers the same orders.not_found.</summary>
+    /// <summary>The minimal status projection (S-01): the customer's phone
+    /// must match the order's phone AND the per-order access token issued
+    /// at placement must verify against its stored hash; every mismatch —
+    /// unknown store/number, wrong phone, missing/malformed/wrong token,
+    /// an order with no token issued — answers the same orders.not_found.</summary>
     Task<OrdersResult<PublicOrderStatusDto>> GetPublicOrderStatusAsync(string? slug, string? orderNumber,
-        string? phone, CancellationToken ct = default);
+        string? phone, string? accessToken, CancellationToken ct = default);
 
-    /// <summary>The public itemized receipt (D-119, F2): the same
-    /// phone-matched, oracle-free lookup as the status projection. The
+    /// <summary>The public itemized receipt (D-119, F2; S-01): the same
+    /// phone-and-token, oracle-free lookup as the status projection. The
     /// returned DTO's StoreName is left empty — the Integration endpoint
     /// composes it from Store's public profile (see PublicOrderReceiptDto).</summary>
     Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(string? slug, string? orderNumber,
-        string? phone, CancellationToken ct = default);
+        string? phone, string? accessToken, CancellationToken ct = default);
 
     /// <summary>Cancels a customer's own order from the public plane
-    /// (A-11, D-129): the order number + phone credential of the status
-    /// lookup, only from PendingConfirmation, only while no collected
+    /// (A-11, D-129; S-01): the order number + phone + access-token
+    /// credential of the status lookup, only from PendingConfirmation,
+    /// only while no collected
     /// money is outstanding (the D-115 refund gate — a paid order stays
     /// staff-handled). Success returns the same minimal projection as
     /// the status lookup. Lookup failures are the one identical

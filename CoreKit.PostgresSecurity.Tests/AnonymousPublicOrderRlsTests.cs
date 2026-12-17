@@ -77,17 +77,19 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
         var orderNumber = placed.Value!.OrderNumber;
 
-        var status = await service.GetPublicOrderStatusAsync("store-a", orderNumber, "03001234567");
+        var status = await service.GetPublicOrderStatusAsync("store-a", orderNumber, "03001234567",
+            placed.Value.AccessToken);
         Assert.True(status.IsSuccess, status.Failure?.Code);
         Assert.Equal(900m, status.Value!.Total); // 2 x branch-override 450
 
-        var receipt = await service.GetPublicReceiptAsync("store-a", orderNumber, "03001234567");
+        var receipt = await service.GetPublicReceiptAsync("store-a", orderNumber, "03001234567",
+            placed.Value.AccessToken);
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         Assert.Equal(900m, receipt.Value!.Total);
         Assert.Single(receipt.Value.Items);
 
         var cancelled = await service.CancelPublicOrderAsync("store-a", orderNumber,
-            new PublicOrderCancelRequest("03001234567", "Changed my mind"));
+            new PublicOrderCancelRequest("03001234567", "Changed my mind", placed.Value.AccessToken));
         Assert.True(cancelled.IsSuccess, cancelled.Failure?.Code);
         Assert.Equal(OrderStatus.Cancelled, cancelled.Value!.Status);
     }
@@ -110,7 +112,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
         // Tenant B's seeded order (same number shape, its own phone) is
         // not findable through tenant A's storefront.
         var crossTenant = await service.GetPublicOrderStatusAsync(
-            "store-a", "DK-main-20261201-0001", "03007654321");
+            "store-a", "DK-main-20261201-0001", "03007654321", null);
         Assert.False(crossTenant.IsSuccess);
         Assert.Equal("orders.not_found", crossTenant.Failure!.Code);
 

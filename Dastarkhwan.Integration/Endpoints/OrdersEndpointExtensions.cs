@@ -288,8 +288,12 @@ public static class OrdersEndpointExtensions
     /// order validator, and
     /// every non-servable state (hidden store, unknown branch, ineligible
     /// channel) surfaces as the service's one identical orders.not_found
-    /// failure — no existence oracle. The status lookup additionally requires
-    /// the customer's phone to match, enforced inside the service.
+    /// failure — no existence oracle. The status/receipt/cancel lookups
+    /// additionally require the customer's phone AND the per-order access
+    /// token issued at placement (S-01, L4-01), enforced inside the
+    /// service; both travel in POST bodies, never URLs, and are never
+    /// logged. Credential attempts ride their own tighter rate-limit
+    /// partition (StoreEndpointExtensions.AddStorePublicRateLimiting).
     /// </summary>
     public static IEndpointRouteBuilder MapOrdersPublic(this IEndpointRouteBuilder app)
     {
@@ -360,13 +364,15 @@ public static class OrdersEndpointExtensions
             if (request is null) return InvalidPublicOrder();
             return ToHttp(await service.PlacePublicOrderAtMainBranchAsync(slug, request, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
-        // D-115 (N-20): the status lookup is a POST with the phone in the
+        // D-115 (N-20) + S-01: the status lookup is a POST with the phone
+        // and the per-order access token in the
         // BODY — the previous GET took it as a query parameter, and URLs
         // (with query strings) are written into proxy, server and browser
         // logs, leaking customer phone numbers. The old GET route is gone
         // (pre-production, no external consumers). Oracle-free behaviour is
         // unchanged: the service answers the one identical orders.not_found
-        // for unknown store, unknown number and phone mismatch alike.
+        // for unknown store, unknown number, phone mismatch and token
+        // mismatch alike — number+phone alone finds nothing (S-01).
         app.MapPost("/s/{slug}/orders/{orderNumber}/status", async (string slug, string orderNumber,
             HttpContext http, IOrderPublicService service, CancellationToken ct) =>
         {
@@ -397,7 +403,8 @@ public static class OrdersEndpointExtensions
                 return NotFoundPublicOrder();
             }
             if (request is null) return NotFoundPublicOrder();
-            return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber, request.Phone ?? string.Empty, ct));
+            return ToHttp(await service.GetPublicOrderStatusAsync(slug, orderNumber,
+                request.Phone ?? string.Empty, request.AccessToken, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         // A-11 (D-129): the customer self-cancel — a clone of the
         // status-lookup handler above, discipline for discipline:
@@ -408,7 +415,7 @@ public static class OrdersEndpointExtensions
         // The service owns every other answer (invalid_transition for a
         // found-but-no-longer-pending order, refund_required for a paid
         // one) — neither is an existence signal beyond what the status
-        // lookup already shows the number+phone credential holder.
+        // lookup already shows the number+phone+token credential holder.
         app.MapPost("/s/{slug}/orders/{orderNumber}/cancel", async (string slug, string orderNumber,
             HttpContext http, IOrderPublicService service, CancellationToken ct) =>
         {
@@ -434,9 +441,10 @@ public static class OrdersEndpointExtensions
             if (request is null) return NotFoundPublicOrder();
             return ToHttp(await service.CancelPublicOrderAsync(slug, orderNumber,
                 request with { Phone = request.Phone ?? string.Empty }, ct));
+            // S-01: the access token rides the cancel body DTO itself.
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
-        // D-119 (F2): the public receipt — a clone of the status-lookup
-        // handler above, same discipline: POST with the phone in the body,
+        // D-119 (F2) + S-01: the public receipt — a clone of the status-lookup
+        // handler above, same discipline: POST with phone + access token in the body,
         // read BY HAND under the same 4 KB cap, and a malformed/oversized
         // body IS an unknown order (the one identical orders.not_found).
         // The Orders projection carries no store display name (no
@@ -469,16 +477,19 @@ public static class OrdersEndpointExtensions
             if (request is null) return NotFoundPublicOrder();
             // B9: no public-profile gate here — the service resolves the
             // receipt identity so a placed order's receipt survives the
-            // store going unpublic (number+phone proof). Browsing stays gated.
-            return ToHttp(await service.GetPublicReceiptAsync(slug, orderNumber, request.Phone ?? string.Empty, ct));
+            // store going unpublic (number+phone+token proof, S-01).
+            // Browsing stays gated.
+            return ToHttp(await service.GetPublicReceiptAsync(slug, orderNumber,
+                request.Phone ?? string.Empty, request.AccessToken, ct));
         }).AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);
         // WhatsApp composition (D-1xx, completion A3): the customer-plane
         // wa.me link — a clone of the receipt handler above, discipline for
         // discipline: anonymous, the store.public rate limit, no-store, the
         // body read BY HAND under the same 4 KB cap into
         // PublicOrderStatusRequest, and a malformed/oversized/null body IS
-        // an unknown order. The phone gate is the receipt's own
-        // (GetPublicReceiptAsync — order number + matching phone, every
+        // an unknown order. The credential gate is the receipt's own
+        // (GetPublicReceiptAsync — order number + matching phone + access
+        // token (S-01), every
         // failure the one identical orders.not_found, no oracle). The
         // composed message is addressed to the STORE's WhatsApp number:
         // the order branch's resolved number on the public profile (branch
@@ -511,7 +522,8 @@ public static class OrdersEndpointExtensions
                 return NotFoundPublicOrder();
             }
             if (request is null) return NotFoundPublicOrder();
-            var receipt = await service.GetPublicReceiptAsync(slug, orderNumber, request.Phone ?? string.Empty, ct);
+            var receipt = await service.GetPublicReceiptAsync(slug, orderNumber,
+                request.Phone ?? string.Empty, request.AccessToken, ct);
             if (!receipt.IsSuccess) return ToHttp(receipt);
             // B9: branch matched by its public CODE (stable identity), never
             // by display name; name is only a fallback for a receipt minted
@@ -621,8 +633,9 @@ public static class OrdersEndpointExtensions
     private static IResult InvalidPublicOrder() => CanonicalProblem.Create(
         "orders", "orders.invalid_request", "The order request is not valid.", StatusCodes.Status400BadRequest);
 
-    /// <summary>The bounded public-status body cap: a phone number in a JSON
-    /// envelope is tens of bytes; 4 KB (the QR route's cap) is generous.</summary>
+    /// <summary>The bounded public-status body cap: a phone number plus a
+    /// 43-char access token (S-01) in a JSON envelope is ~100 bytes; 4 KB
+    /// (the QR route's cap) is generous.</summary>
     private const long MaxPublicStatusRequestBytes = 4L * 1024;
 
     /// <summary>The one identical status-lookup failure — byte-for-byte the

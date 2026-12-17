@@ -171,7 +171,7 @@ public sealed class OrdersPaymentIntentTests : IDisposable
         Assert.Equal(OrderPaymentIntent.CashAtCounter, staffReceipt.Value!.PaymentIntent);
 
         var publicReceipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.True(publicReceipt.IsSuccess, publicReceipt.Failure?.Code);
         Assert.Equal(OrderPaymentIntent.CashAtCounter, publicReceipt.Value!.PaymentIntent);
     }

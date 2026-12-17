@@ -162,6 +162,18 @@ public sealed class Order
     /// the migration backfill could not link (matched defensively by
     /// phone on the history read).</summary>
     public Guid? CustomerId { get; set; }
+    /// <summary>S-01 (L4-01): SHA-256 hex digest (64 lowercase chars) of
+    /// the per-order public access token — the unguessable credential for
+    /// the public status/receipt/cancel/WhatsApp-link surfaces. The
+    /// plaintext (256-bit CSPRNG, base64url) is returned ONCE in the
+    /// public placement response and never stored, logged or projected
+    /// into a staff DTO. Null on orders placed before S-01 and on
+    /// staff-placed orders (no public credential was issued): those fail
+    /// closed on the public plane — order number + phone alone is never
+    /// sufficient again. Rotated only by an exact idempotent replay of
+    /// the public placement (same key + same fingerprint), which returns
+    /// the fresh plaintext and invalidates the previous one.</summary>
+    public string? PublicAccessTokenHash { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

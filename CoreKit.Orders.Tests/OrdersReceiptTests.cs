@@ -183,7 +183,7 @@ public sealed class OrdersReceiptTests : IDisposable
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var receipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         var r = receipt.Value!;
         Assert.Equal(placed.Value.OrderNumber, r.OrderNumber);
@@ -212,18 +212,18 @@ public sealed class OrdersReceiptTests : IDisposable
         _lookup.MakeUnpublic(OrdersSeed.Slug);
 
         var receipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         Assert.Equal("Al Noor", receipt.Value!.StoreName);
         Assert.Equal(OrdersSeed.BranchCode, receipt.Value.BranchCode);
 
         var wrongPhone = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value.OrderNumber, "03009999999");
+            OrdersSeed.Slug, placed.Value.OrderNumber, "03009999999", placed.Value.AccessToken);
         Assert.False(wrongPhone.IsSuccess);
         Assert.Equal("orders.not_found", wrongPhone.Failure!.Code);
         // Status keeps the public-visibility gate (browsing plane).
         var status = await s.Service.GetPublicOrderStatusAsync(
-            OrdersSeed.Slug, placed.Value.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.False(status.IsSuccess);
     }
 
@@ -236,13 +236,18 @@ public sealed class OrdersReceiptTests : IDisposable
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
         var number = placed.Value!.OrderNumber;
 
-        var wrongPhone = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, "03009999999");
-        var unknownNumber = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, "DK-main-20261209-9999", "03007654321");
-        var unknownStore = await s.Service.GetPublicReceiptAsync("no-such-store", number, "03007654321");
-        var malformedPhone = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, "not-a-phone");
-        var nullPhone = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, null);
+        var token = placed.Value.AccessToken;
+        var wrongPhone = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, "03009999999", token);
+        var unknownNumber = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, "DK-main-20261209-9999", "03007654321", token);
+        var unknownStore = await s.Service.GetPublicReceiptAsync("no-such-store", number, "03007654321", token);
+        var malformedPhone = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, "not-a-phone", token);
+        var nullPhone = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, null, token);
+        // S-01 legs: correct number+phone with NO token (the L4-01
+        // credential) and with a malformed token collapse identically.
+        var noToken = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, "03007654321", null);
+        var malformedToken = await s.Service.GetPublicReceiptAsync(OrdersSeed.Slug, number, "03007654321", "not-a-token");
 
-        foreach (var failure in new[] { wrongPhone, unknownNumber, unknownStore, malformedPhone, nullPhone })
+        foreach (var failure in new[] { wrongPhone, unknownNumber, unknownStore, malformedPhone, nullPhone, noToken, malformedToken })
         {
             Assert.False(failure.IsSuccess);
             Assert.Equal("orders.not_found", failure.Failure!.Code);

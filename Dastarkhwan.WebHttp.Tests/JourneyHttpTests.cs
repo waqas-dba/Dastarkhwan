@@ -69,16 +69,31 @@ public sealed class JourneyHttpTests
             });
         Assert.True(status == HttpStatusCode.OK, $"guest delivery placement: {(int)status} {body}");
         string orderNumber;
+        string accessToken;
         using (var doc = JsonDocument.Parse(body))
         {
             orderNumber = doc.RootElement.GetProperty("orderNumber").GetString()!;
             Assert.False(string.IsNullOrWhiteSpace(orderNumber));
             Assert.Equal(0, doc.RootElement.GetProperty("status").GetInt32()); // PendingConfirmation
+            // S-01 (L4-01): placement issues the per-order access token
+            // (256-bit, 43 base64url chars) exactly once, in this body.
+            accessToken = doc.RootElement.GetProperty("accessToken").GetString()!;
+            Assert.Equal(43, accessToken.Length);
         }
 
-        // The guest can read the order back with the phone in the POST body.
+        // S-01: order number + phone alone (the old guessable
+        // credential) now finds NOTHING — the generic not-found.
         (status, body) = await SendAsync(host, HttpMethod.Post,
             $"/s/journey-foods/orders/{orderNumber}/status", null, new { phone = "03001234567" });
+        Assert.True(status == HttpStatusCode.NotFound,
+            $"phone-only status must refuse: {(int)status} {body}");
+        Assert.Contains("orders.not_found", body);
+
+        // The guest can read the order back with phone + access token
+        // in the POST body (never in the URL).
+        (status, body) = await SendAsync(host, HttpMethod.Post,
+            $"/s/journey-foods/orders/{orderNumber}/status", null,
+            new { phone = "03001234567", accessToken });
         Assert.True(status == HttpStatusCode.OK, $"public status: {(int)status} {body}");
         Assert.Contains(orderNumber, body);
 

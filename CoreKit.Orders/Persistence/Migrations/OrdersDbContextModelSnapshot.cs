@@ -292,6 +292,10 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasMaxLength(16)
                         .HasColumnType("character varying(16)");
 
+                    b.Property<string>("PublicAccessTokenHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<string>("SectionNameSnapshot")
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
@@ -343,6 +347,10 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.HasAlternateKey("TenantId", "Id");
 
+                    b.HasIndex("PublicAccessTokenHash")
+                        .IsUnique()
+                        .HasFilter("\"PublicAccessTokenHash\" IS NOT NULL");
+
                     b.HasIndex("TenantId", "CustomerId");
 
                     b.HasIndex("TenantId", "IdempotencyKey")
@@ -372,6 +380,8 @@ namespace CoreKit.Orders.Persistence.Migrations
                             t.HasCheckConstraint("CK_ORD_Orders_OrderType", "\"OrderType\" IN ('Takeaway','WalkIn','Delivery','DineIn')");
 
                             t.HasCheckConstraint("CK_ORD_Orders_PaymentStatus", "\"PaymentStatus\" IN ('Unpaid','Pending','Paid','Failed','Refunded')");
+
+                            t.HasCheckConstraint("CK_ORD_Orders_PublicAccessTokenHashLength", "\"PublicAccessTokenHash\" IS NULL OR length(\"PublicAccessTokenHash\") = 64");
                         });
                 });
 

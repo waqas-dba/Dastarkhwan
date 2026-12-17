@@ -496,7 +496,19 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         string? TableNameSnapshot = null, string? SectionNameSnapshot = null,
         string? DineInVerificationOutcome = null, string? DineInVerificationPolicy = null,
         int? DineInAccuracyMeters = null, DateTime? DineInVerifiedAtUtc = null,
-        DineInLocationDto? DineInLocation = null, string? DineInLocationStatus = null);
+        DineInLocationDto? DineInLocation = null, string? DineInLocationStatus = null,
+        // S-01 (L4-01): only the anonymous public planes (website +
+        // table QR) issue a per-order public access token. Staff/session
+        // placements construct this without it — no public credential
+        // exists for those orders and they fail closed publicly.
+        bool IssuePublicAccessToken = false);
+
+    /// <summary>What the creation funnel returns: the order id, plus —
+    /// public placements only — the access-token PLAINTEXT for the
+    /// placement response. The plaintext is generated inside the funnel,
+    /// hashed onto the order row, and never stored or logged; staff
+    /// callers receive null and never see a credential.</summary>
+    private sealed record CreatedOrder(Guid Id, string? PublicAccessToken);
 
     public async Task<OrdersResult<OrderDetailDto>> CreateStaffOrderAsync(
         CreateStaffOrderRequest request, CancellationToken ct = default)
@@ -554,7 +566,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             request.DeliveryLatitude, request.DeliveryLongitude,
             PaymentIntent: request.PaymentIntent), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
-        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
+        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Id, ct));
     }
 
     /// <summary>
@@ -572,7 +584,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     /// platform-login membership paths): system scope ONLY where anonymous
     /// access is by design, with isolation still enforced by the explicit
     /// tenant/store predicates every public query already names (slug →
-    /// store → tenant, token → table chain, order number + phone) and by
+    /// store → tenant, token → table chain, order number + phone +
+    /// access-token hash) and by
     /// the published-snapshot-only catalog reads. The staff plane never
     /// enters it — its tenant GUC scopes it exactly as before.
     /// </summary>
@@ -621,7 +634,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
             ActorUserId: null, OrderActorKind.Customer,
             DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude,
-            PaymentIntent: request.PaymentIntent), ct);
+            PaymentIntent: request.PaymentIntent,
+            IssuePublicAccessToken: true), ct);
         if (!created.IsSuccess)
         {
             // Channel-ineligibility on the public plane collapses into the same
@@ -635,9 +649,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<PublicOrderPlacementDto>(created.Failure.Code, created.Failure.Message, created.Failure.HttpStatus);
         }
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
-            .FirstAsync(x => x.Id == created.Value!.Value, ct);
+            .FirstAsync(x => x.Id == created.Value!.Id, ct);
+        // S-01: the access-token plaintext rides this response ONCE; only
+        // its hash is at rest. It is never logged.
         return OrdersResult<PublicOrderPlacementDto>.Success(
-            new PublicOrderPlacementDto(order.OrderNumber, order.OrderStatus));
+            new PublicOrderPlacementDto(order.OrderNumber, order.OrderStatus,
+                created.Value!.PublicAccessToken));
     }
 
     public async Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAtMainBranchAsync(
@@ -721,7 +738,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     /// delivery legs (D-115) and the area check land on every channel by
     /// construction.
     /// </summary>
-    private async Task<OrdersResult<Guid?>> CreateOrderAsync(CreationInput input, CancellationToken ct)
+    private async Task<OrdersResult<CreatedOrder?>> CreateOrderAsync(CreationInput input, CancellationToken ct)
     {
         // -- Request validation -------------------------------------------------
         // FluentValidation Stage 4: the request-shape legs of this block —
@@ -738,17 +755,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // the request validators run the identical predicates first, so
         // these legs are pass-through there.
         if (string.IsNullOrWhiteSpace(input.CustomerName) || input.CustomerName.Trim().Length > 160)
-            return Fail<Guid?>("orders.validation", "A customer name is required.", 400);
+            return Fail<CreatedOrder?>("orders.validation", "A customer name is required.", 400);
         var phone = OrdersPhone.Normalize(input.CustomerPhoneRaw);
         if (phone is null)
-            return Fail<Guid?>("orders.validation", "A valid Pakistani mobile number is required.", 400);
+            return Fail<CreatedOrder?>("orders.validation", "A valid Pakistani mobile number is required.", 400);
         // Dine-in link (D-121): a DineIn order MUST ride on a table session —
         // the two session paths are the only constructors that supply one,
         // so this leg makes an unattached dine-in order structurally
         // impossible on every other path (including the generic public
         // placement, which is branch-addressed, not table-addressed).
         if (input.OrderType == OrderType.DineIn && input.TableSessionId is null)
-            return Fail<Guid?>("orders.validation",
+            return Fail<CreatedOrder?>("orders.validation",
                 "A dine-in order requires an open table session.", 400);
         var fingerprint = Fingerprint(input, phone);
 
@@ -763,10 +780,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 await EnsureCodNonFatalAsync(input.TenantId, existing.Id, existing.BranchId,
                     existing.Total, existing.Currency, ct);
             }
-            return existing.IdempotencyFingerprint == fingerprint
-                ? OrdersResult<Guid?>.Success(existing.Id)
-                : Fail<Guid?>("orders.idempotency_conflict",
+            if (existing.IdempotencyFingerprint != fingerprint)
+                return Fail<CreatedOrder?>("orders.idempotency_conflict",
                     "Idempotency key was already used with different order details.", 409);
+            // S-01 replay: only the hash is at rest, so the original
+            // plaintext cannot be re-disclosed. An exact replay (same
+            // idempotency key — a client-generated random UUID — AND the
+            // same full fingerprint) is proof of placement at least as
+            // strong as the token itself, so it ROTATES the token and
+            // returns the fresh plaintext; the previous link dies. This
+            // is what lets a customer whose placement response was lost
+            // to a network drop recover access by retrying, instead of
+            // being locked out of their own order.
+            var replayToken = input.IssuePublicAccessToken
+                ? await RotatePublicAccessTokenAsync(existing.Id, ct)
+                : null;
+            return OrdersResult<CreatedOrder?>.Success(new CreatedOrder(existing.Id, replayToken));
         }
 
         // -- Eligibility (Store legs: entitled ∧ configured ∧ open) ------------
@@ -774,7 +803,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var eligibility = await _availability.GetBranchChannelEligibilityAsync(
             input.TenantId, input.BranchId, branchChannel, UtcNow, ct);
         if (eligibility is null || !eligibility.IsEligible)
-            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+            return Fail<CreatedOrder?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
         // D-115 (N-03): a Delivery order must pass the DELIVERY legs as well,
         // whatever channel it arrived on. Previously a WhatsApp order with
         // OrderType=Delivery checked only the WhatsAppOrdering legs, so a
@@ -788,7 +817,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             var deliveryEligibility = await _availability.GetBranchChannelEligibilityAsync(
                 input.TenantId, input.BranchId, BranchChannel.Delivery, UtcNow, ct);
             if (deliveryEligibility is null || !deliveryEligibility.IsEligible)
-                return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+                return Fail<CreatedOrder?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
         }
 
         // -- Ordering settings (D-118): the branch's delivery fee and the
@@ -804,7 +833,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var settings = await _orderingSettings.GetBranchOrderingSettingsAsync(
             input.TenantId, input.BranchId, ct);
         if (settings is null)
-            return Fail<Guid?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+            return Fail<CreatedOrder?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
 
         // -- Payment-intent validation (D-125, B-07): a stated intent the
         // branch has switched OFF is refused here — after eligibility, with
@@ -837,7 +866,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 _ => false
             };
             if (!accepted)
-                return Fail<Guid?>("orders.payment_method_not_eligible",
+                return Fail<CreatedOrder?>("orders.payment_method_not_eligible",
                     intent == OrderPaymentIntent.ManualTransfer
                         ? "Manual bank transfer is not accepted; delivery orders are cash on delivery and other orders settle in cash at the counter."
                         : "This branch does not accept the stated payment method for this order type.", 409);
@@ -856,7 +885,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (input.OrderType == OrderType.Delivery)
         {
             if (_delivery is null)
-                return Fail<Guid?>("orders.channel_not_eligible",
+                return Fail<CreatedOrder?>("orders.channel_not_eligible",
                     "This branch cannot accept orders for this channel right now.", 409);
             var quote = await _delivery.QuoteAsync(input.TenantId, input.BranchId,
                 input.DeliveryLatitude, input.DeliveryLongitude, ct);
@@ -868,11 +897,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             {
                 return quote.ReasonCode switch
                 {
-                    "pin_required" => Fail<Guid?>("orders.validation",
+                    "pin_required" => Fail<CreatedOrder?>("orders.validation",
                         "A delivery location is required for this branch.", 400),
-                    "out_of_area" => Fail<Guid?>("orders.delivery_out_of_area",
+                    "out_of_area" => Fail<CreatedOrder?>("orders.delivery_out_of_area",
                         "The delivery address is outside this branch's delivery area.", 409),
-                    _ => Fail<Guid?>("orders.channel_not_eligible",
+                    _ => Fail<CreatedOrder?>("orders.channel_not_eligible",
                         "This branch cannot accept orders for this channel right now.", 409),
                 };
             }
@@ -894,7 +923,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             input.Lines.Select(l => new CatalogOrderLineRequest(
                 l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
         if (!validation.IsValid)
-            return Fail<Guid?>(validation.FailureCode ?? "catalog.not_found",
+            return Fail<CreatedOrder?>(validation.FailureCode ?? "catalog.not_found",
                 "The order could not be validated against the published menu.", 400);
         // D-115 (N-03, Catalog leg): every item must ALSO be offered for
         // Delivery when the order type is Delivery and the source channel
@@ -908,7 +937,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 input.Lines.Select(l => new CatalogOrderLineRequest(
                     l.MenuItemId, l.VariantId, l.ModifierIds ?? Array.Empty<Guid>(), l.Quantity)).ToArray()), ct);
             if (!deliveryValidation.IsValid)
-                return Fail<Guid?>(deliveryValidation.FailureCode ?? "catalog.not_found",
+                return Fail<CreatedOrder?>(deliveryValidation.FailureCode ?? "catalog.not_found",
                     "The order could not be validated against the published menu.", 400);
         }
 
@@ -933,7 +962,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // A fixed discount may zero the goods, never make them negative
         // (the percent leg is bounded by its ≤ 100 validation above).
         if (discountAmount > subtotal)
-            return Fail<Guid?>("orders.validation",
+            return Fail<CreatedOrder?>("orders.validation",
                 "The discount may not exceed the order subtotal.", 400);
         // -- Discount approval tier (D-124, B-03): when the store has
         // configured DiscountApprovalThresholdPercent, a discount whose
@@ -965,7 +994,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                             : await _permissions.HasFreshPermissionAsync(
                                 OrdersPermissionNames.DiscountsApprove, ct)));
                 if (!approved)
-                    return Fail<Guid?>("orders.discount_approval_required",
+                    return Fail<CreatedOrder?>("orders.discount_approval_required",
                         "This discount exceeds the store's approval threshold; the discounts.approve permission is required.", 403);
                 discountApprovalExercised = true;
             }
@@ -981,11 +1010,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var deliveryCharge = input.OrderType == OrderType.Delivery ? deliveryFee : 0m;
         var total = taxableBase + taxAmount + serviceChargeAmount + deliveryCharge;
         if (OrdersMoney.Validate(total, "total") is { } moneyError)
-            return Fail<Guid?>("orders.validation", moneyError, 400);
+            return Fail<CreatedOrder?>("orders.validation", moneyError, 400);
 
         // -- Price-change guard (public placement, spec §7.1) -------------------
         if (input.ExpectedTotal is { } expected && expected != total)
-            return Fail<Guid?>("orders.price_changed",
+            return Fail<CreatedOrder?>("orders.price_changed",
                 $"The menu prices have changed; the current total is {total:0.00}.", 409);
 
         // -- Name snapshots from the validator's own read (single-read rule).
@@ -999,7 +1028,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             var menu = await _menuReader.GetPublishedMenuAsync(
                 input.TenantId, input.StoreId, input.BranchId, ct);
             if (menu is null)
-                return Fail<Guid?>("catalog.menu_not_published",
+                return Fail<CreatedOrder?>("catalog.menu_not_published",
                     "The order could not be validated against the published menu.", 400);
             menuById = menu.Items.ToDictionary(i => i.MenuItemId);
         }
@@ -1019,6 +1048,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 && x.CreatedAtUtc >= windowStart && x.CreatedAtUtc <= UtcNow, ct);
 
         var now = UtcNow;
+        // S-01 (L4-01): mint the public access token inside the funnel so
+        // hash and order commit in the same insert. The plaintext lives
+        // only in this local and the placement response; the row carries
+        // the SHA-256 hash alone. Staff placements mint nothing.
+        var publicAccessToken = input.IssuePublicAccessToken
+            ? PublicOrderAccessToken.Generate()
+            : null;
         var order = new Order
         {
             Id = Guid.NewGuid(),
@@ -1088,6 +1124,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             Currency = validation.Currency ?? "PKR",
             AmountPaid = 0m,
             CreatedByUserId = input.ActorUserId,
+            PublicAccessTokenHash = publicAccessToken is null
+                ? null
+                : PublicOrderAccessToken.Hash(publicAccessToken),
             IdempotencyKey = input.IdempotencyKey,
             IdempotencyFingerprint = fingerprint,
             ConcurrencyStamp = Guid.NewGuid(),
@@ -1107,14 +1146,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             CatalogPublishedMenuItemReadDto? menuItem = null;
             if (line.ProductName is null
                 && (menuById is null || !menuById.TryGetValue(line.MenuItemId, out menuItem)))
-                return Fail<Guid?>("catalog.item_not_found",
+                return Fail<CreatedOrder?>("catalog.item_not_found",
                     "The order could not be validated against the published menu.", 400);
             string? variantName = line.VariantName;
             if (line.VariantId is { } vid && variantName is null)
             {
                 variantName = menuItem?.Variants.FirstOrDefault(v => v.VariantId == vid)?.Name;
                 if (variantName is null)
-                    return Fail<Guid?>("catalog.variant_invalid",
+                    return Fail<CreatedOrder?>("catalog.variant_invalid",
                         "The order could not be validated against the published menu.", 400);
             }
             var item = new OrderItem
@@ -1152,7 +1191,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 {
                     var modifier = menuItem?.Modifiers.FirstOrDefault(m => m.ModifierId == modifierId);
                     if (modifier is null)
-                        return Fail<Guid?>("catalog.modifier_invalid",
+                        return Fail<CreatedOrder?>("catalog.modifier_invalid",
                             "The order could not be validated against the published menu.", 400);
                     item.Modifiers.Add(new OrderItemModifier
                     {
@@ -1238,7 +1277,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     || (input.TableId is { } tableId && session.TableId != tableId))
                 {
                     await tx.RollbackAsync(ct);
-                    return Fail<Guid?>("orders.session_not_open",
+                    return Fail<CreatedOrder?>("orders.session_not_open",
                         "Orders can only be added to an open table session.", 409);
                 }
             }
@@ -1270,7 +1309,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 await EnsureCodNonFatalAsync(input.TenantId, order.Id, input.BranchId,
                     order.Total, order.Currency, ct);
             }
-            return OrdersResult<Guid?>.Success(order.Id);
+            return OrdersResult<CreatedOrder?>.Success(new CreatedOrder(order.Id, publicAccessToken));
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
@@ -1288,10 +1327,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     await EnsureCodNonFatalAsync(input.TenantId, winner.Id, winner.BranchId,
                         winner.Total, winner.Currency, ct);
                 }
-                return winner.IdempotencyFingerprint == fingerprint
-                    ? OrdersResult<Guid?>.Success(winner.Id)
-                    : Fail<Guid?>("orders.idempotency_conflict",
+                if (winner.IdempotencyFingerprint != fingerprint)
+                    return Fail<CreatedOrder?>("orders.idempotency_conflict",
                         "Idempotency key was already used with different order details.", 409);
+                // S-01: same rotate-on-exact-replay as the pre-check —
+                // the race loser's response carries the live token.
+                var winnerToken = input.IssuePublicAccessToken
+                    ? await RotatePublicAccessTokenAsync(winner.Id, ct)
+                    : null;
+                return OrdersResult<CreatedOrder?>.Success(new CreatedOrder(winner.Id, winnerToken));
             }
             // A-01 (D-131): no idempotency winner, but the violation was
             // the customer unique index — a concurrent first order for
@@ -1341,6 +1385,27 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         }
         counter.LastSequence++;
         return $"DK-{input.BranchCode}-{now:yyyyMMdd}-{counter.LastSequence:D4}";
+    }
+
+    /// <summary>
+    /// S-01: replaces an order's public access token with a fresh one and
+    /// returns the plaintext. Used ONLY by the exact-replay paths (same
+    /// idempotency key + same fingerprint — proof of placement), because
+    /// hash-at-rest makes re-disclosing the original plaintext
+    /// impossible. ExecuteUpdate, deliberately: rotation must not rotate
+    /// the ConcurrencyStamp (a customer's retry must not invalidate a
+    /// staff member's in-flight optimistic-concurrency write), and the
+    /// update is a single-column credential swap with no other invariant.
+    /// The previous token stops verifying the moment this commits.
+    /// </summary>
+    private async Task<string> RotatePublicAccessTokenAsync(Guid orderId, CancellationToken ct)
+    {
+        var token = PublicOrderAccessToken.Generate();
+        var hash = PublicOrderAccessToken.Hash(token);
+        await _db.Orders.IgnoreQueryFilters()
+            .Where(x => x.Id == orderId)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.PublicAccessTokenHash, hash), ct);
+        return token;
     }
 
     private async Task<Order?> FindByIdempotencyKeyAsync(Guid tenantId, string key, CancellationToken ct)
@@ -2177,16 +2242,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                StringComparison.Ordinal);
 
     // ---------------------------------------------------------------------------
-    // Public status and receipt (D-119: both consume the one phone-matched
-    // lookup below, so the two surfaces can never drift apart in what they
-    // treat as findable)
+    // Public status and receipt (D-119: both consume the one
+    // phone-and-token lookup below, so the two surfaces can never drift
+    // apart in what they treat as findable; S-01 added the token leg)
     // ---------------------------------------------------------------------------
 
     public async Task<OrdersResult<PublicOrderStatusDto>> GetPublicOrderStatusAsync(
-        string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
+        string? slug, string? orderNumber, string? phone, string? accessToken,
+        CancellationToken ct = default)
     {
         using var _ = EnterPublicSystemScope();
-        var order = await FindPublicOrderAsync(slug, orderNumber, phone, ct);
+        var order = await FindPublicOrderAsync(slug, orderNumber, phone, accessToken, ct);
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
@@ -2196,20 +2262,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     }
 
     public async Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(
-        string? slug, string? orderNumber, string? phone, CancellationToken ct = default)
+        string? slug, string? orderNumber, string? phone, string? accessToken,
+        CancellationToken ct = default)
     {
         using var _ = EnterPublicSystemScope();
-        // B9: receipt access survives unpublishing (number+phone proof).
-        var (order, receiptStore) = await FindPublicOrderForReceiptAsync(slug, orderNumber, phone, ct);
+        // B9: receipt access survives unpublishing (number+phone+token proof).
+        var (order, receiptStore) = await FindPublicOrderForReceiptAsync(
+            slug, orderNumber, phone, accessToken, ct);
         if (order is null)
             return Fail<PublicOrderReceiptDto>(NotFoundCode, "The order was not found.", 404);
         var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
         // Trusted table context (public-ordering program): a dine-in
         // order's table NAME, resolved server-side from the order's
         // own TableId through Store's resolver under the order's
-        // tenant+branch — the same phone-gated lookup above is the
+        // tenant+branch — the same phone-and-token lookup above is the
         // only door, so the oracle-free discipline is unchanged (a
-        // wrong phone never reaches this line). Non-dine-in orders
+        // wrong phone or token never reaches this line). Non-dine-in orders
         // and an unwired/unresolvable table answer null.
         var tableName = order.OrderType == OrderType.DineIn
             ? await ResolveTableNameAsync(order, ct)
@@ -2238,9 +2306,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     }
 
     /// <summary>
-    /// Customer self-service cancellation (A-11, D-129 — PRD §4): the
-    /// public plane's one WRITE. The credential is the status lookup's
-    /// (order number + phone, resolved through the same
+    /// Customer self-service cancellation (A-11, D-129 — PRD §4; S-01):
+    /// the public plane's one WRITE. The credential is the status
+    /// lookup's (order number + phone + access token, resolved through
+    /// the same
     /// <see cref="FindPublicOrderAsync"/> discipline, tracked), so every
     /// lookup failure is the one identical orders.not_found — including a
     /// suspended tenant's order, whose store does not resolve publicly
@@ -2265,7 +2334,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     {
         ArgumentNullException.ThrowIfNull(request);
         using var _ = EnterPublicSystemScope();
-        var order = await FindPublicOrderAsync(slug, orderNumber, request.Phone, ct, tracked: true);
+        var order = await FindPublicOrderAsync(slug, orderNumber, request.Phone,
+            request.AccessToken, ct, tracked: true);
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
         // Dine-in exclusion (D-129): a session order is one line of a
@@ -2345,21 +2415,29 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     }
 
     /// <summary>
-    /// The one public-plane order lookup (D-119 extraction): resolves the
-    /// store through Store's public lookup, normalizes the phone, and loads
-    /// the order (items/modifiers included, tracking-free) under
-    /// an explicit tenant — the public plane has no ambient tenant, so the
-    /// query opts out of the tenant filter and names its tenant itself.
-    /// Every failure — unknown store, blank number, un-normalizable phone,
-    /// unknown number, phone mismatch — answers the same null, so callers
+    /// The one public-plane order lookup (D-119 extraction; S-01 token
+    /// leg): resolves the store through Store's public lookup, normalizes
+    /// the phone, and loads the order (items/modifiers included,
+    /// tracking-free) under an explicit tenant — the public plane has no
+    /// ambient tenant, so the query opts out of the tenant filter and
+    /// names its tenant itself. The presented access token must then
+    /// verify (constant-time) against the order's stored hash: order
+    /// number + phone alone — the L4-01 guessable credential — find
+    /// NOTHING here, and neither does a neighbour order's token, a
+    /// malformed token, or an order with no token issued (pre-S-01 /
+    /// staff-placed; no grace path). Every failure — unknown store,
+    /// blank number, un-normalizable phone, unknown number, phone
+    /// mismatch, token mismatch — answers the same null, so callers
     /// surface the one identical orders.not_found (no oracle).
     /// </summary>
     private async Task<Order?> FindPublicOrderAsync(
-        string? slug, string? orderNumber, string? phone, CancellationToken ct, bool tracked = false)
+        string? slug, string? orderNumber, string? phone, string? accessToken,
+        CancellationToken ct, bool tracked = false)
     {
         var store = await _publicLookup.GetPublicStoreAsync(slug, ct);
         var normalizedPhone = OrdersPhone.Normalize(phone);
-        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
+        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber)
+            || !PublicOrderAccessToken.IsWellFormed(accessToken))
             return null;
         var number = orderNumber.Trim();
         var query = _db.Orders.IgnoreQueryFilters();
@@ -2370,27 +2448,38 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // WRITE) loads the bare order row: the transition needs no
         // navigation properties, and tracking is what lets its save
         // carry the concurrency stamp.
-        return await query
+        var order = await query
             .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
                 && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
+        return order is not null
+            && PublicOrderAccessToken.Verify(accessToken, order.PublicAccessTokenHash)
+            ? order
+            : null;
     }
 
     /// <summary>B9 receipt variant: store resolves through the receipt
     /// identity (IsPublic does not gate it). Status/cancel keep the
     /// public-visibility gate. All failures remain the one null.</summary>
     private async Task<(Order? Order, StoreReceiptIdentity? Store)> FindPublicOrderForReceiptAsync(
-        string? slug, string? orderNumber, string? phone, CancellationToken ct)
+        string? slug, string? orderNumber, string? phone, string? accessToken,
+        CancellationToken ct)
     {
         var store = await _publicLookup.GetStoreForReceiptAsync(slug, ct);
         var normalizedPhone = OrdersPhone.Normalize(phone);
-        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber))
+        if (store is null || normalizedPhone is null || string.IsNullOrWhiteSpace(orderNumber)
+            || !PublicOrderAccessToken.IsWellFormed(accessToken))
             return (null, null);
         var number = orderNumber.Trim();
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
             .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
                 && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
-        return (order, order is null ? null : store);
+        // S-01: the token leg, identical to FindPublicOrderAsync — a
+        // number+phone pair without the token finds nothing.
+        if (order is null
+            || !PublicOrderAccessToken.Verify(accessToken, order.PublicAccessTokenHash))
+            return (null, null);
+        return (order, store);
     }
 
     // ---------------------------------------------------------------------------

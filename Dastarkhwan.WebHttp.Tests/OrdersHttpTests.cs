@@ -432,10 +432,11 @@ public sealed class OrdersHttpTests
     [Fact]
     public async Task Public_receipt_lookup_stays_oracle_free_including_malformed_bodies()
     {
-        // D-119 (F2): the public receipt is a clone of the status lookup —
-        // POST, phone in the body, hand-read under the 4 KB cap, and EVERY
-        // failure (unknown number, wrong phone, malformed or oversized
-        // body) is the one identical orders.not_found.
+        // D-119 (F2) + S-01: the public receipt is a clone of the status
+        // lookup — POST, phone + access token in the body, hand-read
+        // under the 4 KB cap, and EVERY failure (unknown number, wrong
+        // phone, missing/wrong token, malformed or oversized body) is
+        // the one identical orders.not_found.
         var unknownNumber = await PostPublicReceipt("DK-main-20261208-0001", "03001234567");
         var otherPhone = await PostPublicReceipt("DK-main-20261208-0001", "03007654321");
 
@@ -472,10 +473,11 @@ public sealed class OrdersHttpTests
     [Fact]
     public async Task Public_cancel_is_anonymous_and_oracle_free_including_malformed_bodies()
     {
-        // A-11 (D-129): the customer self-cancel is a clone of the status
-        // lookup — POST, phone in the body, hand-read under the 4 KB cap,
-        // anonymous — and EVERY lookup failure (unknown number, wrong
-        // phone, unknown store, malformed or oversized body) is the one
+        // A-11 (D-129) + S-01: the customer self-cancel is a clone of the
+        // status lookup — POST, phone + access token in the body,
+        // hand-read under the 4 KB cap, anonymous — and EVERY lookup
+        // failure (unknown number, wrong phone, missing/wrong token,
+        // unknown store, malformed or oversized body) is the one
         // identical orders.not_found. (A full cancel SUCCESS needs a
         // sellable branch this fixture does not seed; it is proven at
         // the service layer by OrdersPublicCancelTests.)

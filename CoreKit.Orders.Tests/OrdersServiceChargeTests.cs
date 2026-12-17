@@ -228,7 +228,7 @@ public sealed class OrdersServiceChargeTests : IDisposable
         // The placement DTO carries no money (the public plane's
         // discipline); the receipt proves the composed total.
         var receipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         Assert.Equal(50.00m, receipt.Value!.ServiceChargeAmount);
         Assert.Equal(1050m, receipt.Value.Total);
@@ -257,12 +257,22 @@ public sealed class OrdersServiceChargeTests : IDisposable
         Assert.Equal(r.Total,
             (r.Subtotal - r.DiscountAmount) + r.TaxAmount + r.ServiceChargeAmount + r.DeliveryCharge);
 
+        // S-01: the public receipt needs the per-order access token, so
+        // its leg is a public placement under the same settings
+        // (subtotal 1000 + tax 160 + SC 50 = 1210, takeaway — no
+        // delivery fee, no staff discount on the public plane). A
+        // staff-placed order has no public credential at all.
+        var publicPlaced = await s.Service.PlacePublicOrderAsync(
+            OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "sc-rcpt-pub") with { ExpectedTotal = 1210m });
+        Assert.True(publicPlaced.IsSuccess, publicPlaced.Failure?.Code);
         var pub = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value.OrderNumber, "03001234567");
+            OrdersSeed.Slug, publicPlaced.Value!.OrderNumber, "03007654321",
+            publicPlaced.Value.AccessToken);
         Assert.True(pub.IsSuccess, pub.Failure?.Code);
         var p = pub.Value!;
         Assert.Equal(5m, p.ServiceChargeRatePercent);
-        Assert.Equal(45.00m, p.ServiceChargeAmount);
+        Assert.Equal(50.00m, p.ServiceChargeAmount);
         Assert.Equal(p.Total,
             (p.Subtotal - p.DiscountAmount) + p.TaxAmount + p.ServiceChargeAmount + p.DeliveryCharge);
     }

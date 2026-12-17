@@ -117,13 +117,13 @@ public sealed class OrdersPublicPlacementTests : IDisposable
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var found = await s.Service.GetPublicOrderStatusAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.True(found.IsSuccess, found.Failure?.Code);
         Assert.Equal(placed.Value.OrderNumber, found.Value!.OrderNumber);
         Assert.Equal(OrderStatus.PendingConfirmation, found.Value.Status);
 
         var wrongPhone = await s.Service.GetPublicOrderStatusAsync(
-            OrdersSeed.Slug, placed.Value.OrderNumber, "03009999999");
+            OrdersSeed.Slug, placed.Value.OrderNumber, "03009999999", placed.Value.AccessToken);
         Assert.False(wrongPhone.IsSuccess);
     }
 

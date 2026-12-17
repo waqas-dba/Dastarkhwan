@@ -396,7 +396,7 @@ public sealed partial class OrderService
                     : await _tableNames.GetTableNameAsync(session.TenantId, session.BranchId, session.TableId, ct)),
             DineInVerificationOutcome: DineInVerificationOutcomes.NotRequired), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
-        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
+        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Id, ct));
     }
 
     // -----------------------------------------------------------------------
@@ -449,8 +449,15 @@ public sealed partial class OrderService
                         DineInLocation: request.Location,
                         DineInLocationStatus: request.LocationStatus);
                     if (Fingerprint(probe, replayPhone) == existing.IdempotencyFingerprint)
+                    {
+                        // S-01: exact replay rotates the access token
+                        // (hash-at-rest — the original plaintext cannot
+                        // be re-disclosed) and returns the fresh one.
+                        var replayToken = await RotatePublicAccessTokenAsync(existing.Id, ct);
                         return OrdersResult<PublicOrderPlacementDto>.Success(
-                            new PublicOrderPlacementDto(existing.OrderNumber, existing.OrderStatus));
+                            new PublicOrderPlacementDto(existing.OrderNumber,
+                                existing.OrderStatus, replayToken));
+                    }
                 }
             }
         }
@@ -527,7 +534,8 @@ public sealed partial class OrderService
             DineInVerifiedAtUtc: verdict.Outcome == DineInVerificationOutcomes.Verified
                 ? UtcNow : null,
             DineInLocation: request.Location,
-            DineInLocationStatus: request.LocationStatus), ct);
+            DineInLocationStatus: request.LocationStatus,
+            IssuePublicAccessToken: true), ct);
         if (!created.IsSuccess)
         {
             // Eligibility and validator failures collapse to the identical
@@ -539,9 +547,11 @@ public sealed partial class OrderService
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         }
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
-            .FirstAsync(x => x.Id == created.Value!.Value, ct);
+            .FirstAsync(x => x.Id == created.Value!.Id, ct);
+        // S-01: access-token plaintext once, hash at rest, never logged.
         return OrdersResult<PublicOrderPlacementDto>.Success(
-            new PublicOrderPlacementDto(order.OrderNumber, order.OrderStatus));
+            new PublicOrderPlacementDto(order.OrderNumber, order.OrderStatus,
+                created.Value!.PublicAccessToken));
     }
 
     // -----------------------------------------------------------------------

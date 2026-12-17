@@ -71,6 +71,11 @@ public sealed class OrdersDbContext : DbContext
                     "\"OrderStatus\" IN ('PendingConfirmation','Confirmed','Preparing','Ready','Completed','Rejected','Cancelled')");
                 t.HasCheckConstraint("CK_ORD_Orders_PaymentStatus",
                     "\"PaymentStatus\" IN ('Unpaid','Pending','Paid','Failed','Refunded')");
+                // S-01 (L4-01): the public access token hash, when present,
+                // is exactly the 64-char lowercase hex SHA-256 digest —
+                // never a plaintext token, never a truncated hash.
+                t.HasCheckConstraint("CK_ORD_Orders_PublicAccessTokenHashLength",
+                    "\"PublicAccessTokenHash\" IS NULL OR length(\"PublicAccessTokenHash\") = 64");
             });
             e.HasKey(x => x.Id);
             e.HasAlternateKey(x => new { x.TenantId, x.Id });
@@ -145,6 +150,15 @@ public sealed class OrdersDbContext : DbContext
             // Duplicate detection (D-126, B-15): the line-set hash the
             // 10-minute window probe matches on, indexed with branch+time.
             e.Property(x => x.DuplicateLineHash).HasMaxLength(64);
+            // S-01 (L4-01): hash-only public access credential (see the
+            // entity). Unique where present — one live token per order,
+            // and a hash collision across orders is structurally refused
+            // rather than silently cross-authorizing. Lookup itself is by
+            // (TenantId, OrderNumber) + constant-time hash comparison in
+            // the service; this index is the integrity backstop.
+            e.Property(x => x.PublicAccessTokenHash).HasMaxLength(64);
+            e.HasIndex(x => x.PublicAccessTokenHash).IsUnique()
+                .HasFilter("\"PublicAccessTokenHash\" IS NOT NULL");
             e.HasIndex(x => new { x.TenantId, x.BranchId, x.DuplicateLineHash, x.CreatedAtUtc });
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // Idempotency (§14): one order per (tenant, key); the service's

@@ -249,7 +249,8 @@ public sealed class OrdersDineInPlacementTests : IDisposable
 
     // -- Trusted table context on the public receipt (public-ordering
     //    program): the WhatsApp handoff names the table from server
-    //    data only, behind the same phone gate as every public read. --
+    //    data only, behind the same phone-and-token gate (S-01) as
+    //    every public read. --
 
     [Fact]
     public async Task PublicReceipt_DineInOrder_CarriesTheServerResolvedTableName()
@@ -270,7 +271,7 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         // receipt path: no live resolution happens at all.
         _tableNames.Calls.Clear();
         var receipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         Assert.Equal(OrderType.DineIn, receipt.Value!.OrderType);
         Assert.Equal("Table 1", receipt.Value.TableName);
@@ -291,12 +292,14 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         // clear the log so the assertion below pins the receipt path only.
         _tableNames.Calls.Clear();
 
+        // Correct token, wrong phone: the phone second check still
+        // refuses, oracle-free (S-01).
         var receipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03009998888");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03009998888", placed.Value.AccessToken);
         Assert.False(receipt.IsSuccess);
         Assert.Equal("orders.not_found", receipt.Failure!.Code);
         Assert.Equal(404, receipt.Failure.HttpStatus);
-        // The phone gate answers before any table-name resolution: a
+        // The credential gate answers before any table-name resolution: a
         // wrong-phone probe never even reaches the Store resolver.
         Assert.Empty(_tableNames.Calls);
     }
@@ -310,7 +313,7 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var receipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         Assert.Equal(OrderType.Takeaway, receipt.Value!.OrderType);
         Assert.Null(receipt.Value.TableName);

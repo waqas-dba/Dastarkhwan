@@ -58,6 +58,60 @@ public sealed class StorePublicRateLimitTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Public_order_credential_routes_have_their_own_tighter_partition()
+    {
+        // S-01 (L4-01): status/receipt/cancel/whatsapp-link attempts
+        // ride a dedicated 30/min/IP partition — credential guessing
+        // and number/phone enumeration probing throttle independently
+        // of, and tighter than, the shared 60/min storefront budget.
+        // Boundary proof: requests 1..30 pass the limiter (404 on the
+        // unknown order), the 31st is 429, and ordinary browsing from
+        // the same IP is still served (its partition is untouched).
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 31; i++)
+        {
+            using var content = new StringContent(
+                "{\"phone\":\"03001234567\"}", System.Text.Encoding.UTF8, "application/json");
+            using var response = await _host.Client.PostAsync(
+                $"/s/{WebHttpSeed.UnknownSlug}/orders/DK-main-20261217-0001/status", content);
+            statuses.Add(response.StatusCode);
+        }
+
+        Assert.All(statuses.Take(30), s => Assert.Equal(HttpStatusCode.NotFound, s));
+        Assert.Equal(HttpStatusCode.TooManyRequests, statuses[30]);
+
+        using var browsing = await _host.Client.GetAsync($"/s/{WebHttpSeed.UnknownSlug}");
+        Assert.Equal(HttpStatusCode.NotFound, browsing.StatusCode);
+    }
+
+    [Fact]
+    public async Task Public_order_credential_routes_match_case_insensitively()
+    {
+        // S-01 fix cycle 1: routing is case-insensitive, so a
+        // capitalised credential path reaches the same handler — it
+        // must land in the same 30/min partition, not slip into the
+        // shared 60/min storefront budget by capitalisation. Same
+        // boundary proof as the lowercase route: 1..30 pass the
+        // limiter (404 on the unknown order), the 31st is 429, and
+        // ordinary browsing from the same IP is still served.
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 31; i++)
+        {
+            using var content = new StringContent(
+                "{\"phone\":\"03001234567\"}", System.Text.Encoding.UTF8, "application/json");
+            using var response = await _host.Client.PostAsync(
+                $"/S/{WebHttpSeed.UnknownSlug}/ORDERS/DK-main-20261217-0001/STATUS", content);
+            statuses.Add(response.StatusCode);
+        }
+
+        Assert.All(statuses.Take(30), s => Assert.Equal(HttpStatusCode.NotFound, s));
+        Assert.Equal(HttpStatusCode.TooManyRequests, statuses[30]);
+
+        using var browsing = await _host.Client.GetAsync($"/s/{WebHttpSeed.UnknownSlug}");
+        Assert.Equal(HttpStatusCode.NotFound, browsing.StatusCode);
+    }
+
+    [Fact]
     public async Task Table_qr_validation_keeps_the_qr_table_partition()
     {
         // B9: /qr/table/* partition is 120/min/IP (polling diners behind

@@ -128,7 +128,14 @@ public sealed class OrdersBfixRound6Tests : IDisposable
     public async Task B25c_public_receipt_carries_the_amount_refunded()
     {
         var s = Build();
-        var placed = await OrdersSeed.CreatePendingAsync(s, "b25c-receipt");
+        // S-01: placed publicly so the public receipt below carries the
+        // per-order access token (a staff-placed order has none).
+        var publicPlaced = await s.Service.PlacePublicOrderAsync(
+            OrdersSeed.Slug, OrdersSeed.BranchCode, OrdersSeed.PublicRequest(s, "b25c-receipt"));
+        Assert.True(publicPlaced.IsSuccess, publicPlaced.Failure?.Code);
+        var page = await s.Service.ListOrdersAsync(
+            new OrderListQuery(Search: publicPlaced.Value!.OrderNumber));
+        var placed = (await s.Service.GetOrderAsync(Assert.Single(page.Items).Id)).Value!;
 
         var paid = await s.Service.RecordPaymentAsync(placed.Id,
             new RecordOrderPaymentRequest(placed.Total, OrderPaymentMethod.Cash, "b25c-pay"));
@@ -138,7 +145,7 @@ public sealed class OrdersBfixRound6Tests : IDisposable
         Assert.True(refunded.IsSuccess, refunded.Failure?.Code);
 
         var receipt = await s.Service.GetPublicReceiptAsync(
-            OrdersSeed.Slug, placed.OrderNumber, "03001234567");
+            OrdersSeed.Slug, placed.OrderNumber, "03007654321", publicPlaced.Value.AccessToken);
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         Assert.Equal(200m, receipt.Value!.AmountRefunded);
         Assert.Equal(placed.Total, receipt.Value.AmountPaid);

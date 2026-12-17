@@ -887,6 +887,23 @@ public static class StoreEndpointExtensions
                 // shop-wall QR is scanned by many customers behind one
                 // carrier-grade NAT egress IP, and a strict limit would 429
                 // legitimate shoppers at a busy branch.
+                // S-01 (L4-01): the public order credential routes
+                // (status / receipt / cancel / whatsapp-link under
+                // /s/{slug}/orders/{orderNumber}/…) get their OWN
+                // partition, tighter than the shared storefront budget
+                // and not competing with it: 30/min/IP. A genuine
+                // customer polls status every ~30s (2/min) plus a receipt
+                // or WhatsApp tap, so 30/min still covers ~10 customers
+                // behind one carrier-NAT egress IP, while credential
+                // guessing (already a non-event against a 256-bit token)
+                // and phone/number enumeration probing are throttled
+                // independently of menu browsing. Partitioned by IP only
+                // — never by slug, order number, phone or token, which
+                // are attacker-mintable partition keys.
+                if (IsPublicOrderCredentialPath(httpContext.Request.Path))
+                    return RateLimitPartition.GetFixedWindowLimiter(
+                        $"store-public:order-access:ip:{ip}",
+                        _ => new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
                 return httpContext.Request.Path.StartsWithSegments("/qr/table")
                     ? RateLimitPartition.GetFixedWindowLimiter(
                         $"store-public:qr:ip:{ip}",
@@ -897,6 +914,27 @@ public static class StoreEndpointExtensions
             });
         });
         return services;
+    }
+
+    /// <summary>S-01: exactly the four public order credential routes —
+    /// /s/{slug}/orders/{orderNumber}/(status|receipt|cancel|whatsapp-link).
+    /// Segment-exact, so placement (/s/{slug}/orders,
+    /// /s/{slug}/branches/{code}/orders) and every browsing route stay in
+    /// the shared partition. The literal segments compare
+    /// OrdinalIgnoreCase: routing itself is case-insensitive, so
+    /// /S/{slug}/ORDERS/{orderNumber}/STATUS reaches the same handler
+    /// and must draw from the same 30/min partition, not slip into the
+    /// shared 60/min one by capitalisation.</summary>
+    private static bool IsPublicOrderCredentialPath(PathString path)
+    {
+        var segments = path.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segments is { Length: 5 }
+            && string.Equals(segments[0], "s", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(segments[2], "orders", StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(segments[4], "status", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segments[4], "receipt", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segments[4], "cancel", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segments[4], "whatsapp-link", StringComparison.OrdinalIgnoreCase));
     }
 
     private static IResult ToHttp<T>(StoreResult<T> result)

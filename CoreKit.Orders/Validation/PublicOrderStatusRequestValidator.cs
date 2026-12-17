@@ -5,10 +5,11 @@ namespace CoreKit.Orders.Validation;
 
 /// <summary>
 /// Rule-free by design — covered via translation. The Integration endpoint
-/// translates this body DTO to the phone argument of
+/// translates this body DTO to the phone + access-token arguments of
 /// IOrderPublicService.GetPublicOrderStatusAsync, so no service entry point
-/// ever receives the DTO itself. Its one field is half of the lookup
-/// credential (order number + phone): the service normalizes it inside
+/// ever receives the DTO itself. Its fields are the lookup credential
+/// (order number + phone + per-order access token, S-01): the service
+/// normalizes/verifies them inside
 /// FindPublicOrderAsync, where EVERY failure — blank, un-normalizable,
 /// non-matching — answers the one identical orders.not_found (audit S-5,
 /// oracle-free). Any executed shape rule here would manufacture a

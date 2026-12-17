@@ -348,13 +348,27 @@ public sealed class TenantService : ITenantService
     public Task<TenantResult<TenantDto>> RestoreAsync(Guid id, CancellationToken ct = default)
         => ChangeStatusAsync(id, TenantStatus.Suspended, null, TenantAuditActions.Restored, ct, requireArchived: true);
 
-    public async Task<TenantResult> DeleteAsync(Guid id, CancellationToken ct = default)
+    public async Task<TenantResult> DeleteAsync(Guid id, ChangeTenantStatusRequest request, CancellationToken ct = default)
     {
         if (await _guard.EnsurePlatformScopeAsync(ct) is { } denied)
             return denied;
 
         if (!await _permissions.HasPlatformPermissionAsync(TenantPermissionNames.Delete, ct))
             return TenantErrors.Forbidden(TenantPermissionNames.Delete);
+
+        // Shape validation (FluentValidation Stage 4) after the platform-scope and
+        // permission gates above, exactly as ChangeStatusAsync: the optional
+        // delete reason shares suspend/archive's {reason} request and validator
+        // (absent/whitespace cleans to null; trimmed length capped at
+        // TenantValidation.MaxReasonLength).
+        var validation = await _changeStatusValidator.ValidateAsync(request, ct);
+
+        if (!validation.IsValid)
+            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+
+        // The validator has already proven the reason passes; the helper is re-run
+        // only to obtain the cleaned (trimmed) reason recorded in the audit detail.
+        TenantValidation.ValidateReason(request.Reason, out var cleanReason);
 
         var tenant = await _tenants.FindForUpdateAsync(id, ct);
 
@@ -367,7 +381,8 @@ public sealed class TenantService : ITenantService
         var now = Now();
 
         _tenants.Remove(tenant); // settings and members go with it (cascade); the audit trail stays
-        _audit.Record(id, TenantAuditActions.Deleted, "deleted");
+        _audit.Record(id, TenantAuditActions.Deleted,
+            cleanReason is null ? "deleted" : $"deleted; reason: {cleanReason}");
 
         // The tenant row is gone after this SaveChanges, so this is the only event that can tell an external
         // consumer the tenant no longer exists. The outbox has no foreign key to the tenant, so it survives.

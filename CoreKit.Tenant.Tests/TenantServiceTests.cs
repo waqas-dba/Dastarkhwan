@@ -407,7 +407,7 @@ public sealed class TenantServiceStatusTests : IDisposable
             OccurredAt = _env.UtcNow
         }));
 
-        ResultAssert.Ok(await Svc.DeleteAsync(tenant.Id));
+        ResultAssert.Ok(await Svc.DeleteAsync(tenant.Id, new ChangeTenantStatusRequest()));
 
         Assert.Empty(_env.Read(db => db.Tenants.ToList()));
         Assert.Empty(_env.Read(db => db.Settings.IgnoreQueryFilters().ToList()));
@@ -421,6 +421,45 @@ public sealed class TenantServiceStatusTests : IDisposable
         Assert.Equal(tenant.Id, deleted.TenantId);
     }
 
+    [Fact]
+    public async Task Delete_RecordsTheReasonInTheAuditDetail()
+    {
+        var tenant = _env.AddTenant(status: TenantStatus.Archived);
+
+        ResultAssert.Ok(await Svc.DeleteAsync(
+            tenant.Id, new ChangeTenantStatusRequest { Reason = "  Owner asked to close the account  " }));
+
+        var entry = _env.Read(db => db.AuditEntries.IgnoreQueryFilters()
+            .Single(a => a.TenantId == tenant.Id && a.Action == TenantAuditActions.Deleted));
+        Assert.Equal("deleted; reason: Owner asked to close the account", entry.Details);
+    }
+
+    [Fact]
+    public async Task Delete_WithoutAReason_KeepsThePlainAuditDetail()
+    {
+        var tenant = _env.AddTenant(status: TenantStatus.Archived);
+
+        ResultAssert.Ok(await Svc.DeleteAsync(
+            tenant.Id, new ChangeTenantStatusRequest { Reason = "   " }));
+
+        var entry = _env.Read(db => db.AuditEntries.IgnoreQueryFilters()
+            .Single(a => a.TenantId == tenant.Id && a.Action == TenantAuditActions.Deleted));
+        Assert.Equal("deleted", entry.Details);
+    }
+
+    [Fact]
+    public async Task Delete_RejectsAReasonThatIsTooLong_AndKeepsTheTenant()
+    {
+        var tenant = _env.AddTenant(status: TenantStatus.Archived);
+
+        ResultAssert.Fails(
+            await Svc.DeleteAsync(tenant.Id, new ChangeTenantStatusRequest { Reason = new string('x', 501) }),
+            TenantErrorKind.Validation);
+        Assert.Single(_env.Read(db => db.Tenants.ToList()));
+        Assert.Empty(_env.Read(db => db.AuditEntries.IgnoreQueryFilters()
+            .Where(a => a.Action == TenantAuditActions.Deleted).ToList()));
+    }
+
     [Theory]
     [InlineData(TenantStatus.Pending)]
     [InlineData(TenantStatus.Active)]
@@ -429,13 +468,13 @@ public sealed class TenantServiceStatusTests : IDisposable
     {
         var tenant = _env.AddTenant(status: status);
 
-        ResultAssert.Fails(await Svc.DeleteAsync(tenant.Id), TenantErrorKind.Conflict);
+        ResultAssert.Fails(await Svc.DeleteAsync(tenant.Id, new ChangeTenantStatusRequest()), TenantErrorKind.Conflict);
         Assert.Single(_env.Read(db => db.Tenants.ToList()));
     }
 
     [Fact]
     public async Task Delete_UnknownTenantIsNotFound()
-        => ResultAssert.Fails(await Svc.DeleteAsync(Guid.NewGuid()), TenantErrorKind.NotFound);
+        => ResultAssert.Fails(await Svc.DeleteAsync(Guid.NewGuid(), new ChangeTenantStatusRequest()), TenantErrorKind.NotFound);
 
     [Fact]
     public async Task Delete_WorksWithTenantBound_WhenPlatformAccessGranted()
@@ -443,7 +482,7 @@ public sealed class TenantServiceStatusTests : IDisposable
         var tenant = _env.AddTenant(status: TenantStatus.Archived);
         using var _ = _env.CurrentTenant.Change(tenant.Id);
 
-        ResultAssert.Ok(await Svc.DeleteAsync(tenant.Id));
+        ResultAssert.Ok(await Svc.DeleteAsync(tenant.Id, new ChangeTenantStatusRequest()));
         Assert.Empty(_env.Read(db => db.Tenants.ToList()));
     }
 
@@ -453,7 +492,7 @@ public sealed class TenantServiceStatusTests : IDisposable
         var tenant = _env.AddTenant(status: TenantStatus.Archived);
         await _env.InfoProvider.GetByIdAsync(tenant.Id);
 
-        await Svc.DeleteAsync(tenant.Id);
+        await Svc.DeleteAsync(tenant.Id, new ChangeTenantStatusRequest());
 
         Assert.Null(await _env.InfoProvider.GetByIdAsync(tenant.Id));
     }

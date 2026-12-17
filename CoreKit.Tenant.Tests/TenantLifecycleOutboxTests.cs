@@ -94,7 +94,7 @@ public sealed class TenantLifecycleOutboxTests : IDisposable
         ResultAssert.Ok(await _env.CreateTenantService().ArchiveAsync(
             dto.Id, new ChangeTenantStatusRequest { Reason = "closed" }));
 
-        ResultAssert.Ok(await _env.CreateTenantService().DeleteAsync(dto.Id));
+        ResultAssert.Ok(await _env.CreateTenantService().DeleteAsync(dto.Id, new ChangeTenantStatusRequest()));
 
         Assert.Empty(_env.Read(db => db.Tenants.Where(t => t.Id == dto.Id).ToList()));
 
@@ -113,7 +113,7 @@ public sealed class TenantLifecycleOutboxTests : IDisposable
             new CreateTenantRequest { Name = "Acme Foods", OwnerUserId = Guid.NewGuid(), ActivateImmediately = true }));
         var before = Outbox(dto.Id).Count;
 
-        ResultAssert.Fails(await _env.CreateTenantService().DeleteAsync(dto.Id), TenantErrorKind.Conflict);
+        ResultAssert.Fails(await _env.CreateTenantService().DeleteAsync(dto.Id, new ChangeTenantStatusRequest()), TenantErrorKind.Conflict);
 
         Assert.Equal(before, Outbox(dto.Id).Count);
     }

@@ -98,7 +98,7 @@ public sealed class OnboardingTrialFallThroughTests
             => throw new NotImplementedException();
         public Task<TenantResult<TenantDto>> RestoreAsync(Guid id, CancellationToken ct = default)
             => throw new NotImplementedException();
-        public Task<TenantResult> DeleteAsync(Guid id, CancellationToken ct = default)
+        public Task<TenantResult> DeleteAsync(Guid id, ChangeTenantStatusRequest request, CancellationToken ct = default)
             => throw new NotImplementedException();
     }
 

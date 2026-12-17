@@ -117,8 +117,11 @@ public static class TenantEndpointExtensions
         tenants.MapPost("/{id:guid}/restore", async (Guid id, ITenantService s, CancellationToken ct) =>
             (await s.RestoreAsync(id, ct)).ToHttpResult())
             .RequirePlatformScopePermission(TenantPermissionNames.ManageStatus).RequireRateLimiting(TenantWritePolicy);
-        tenants.MapDelete("/{id:guid}", async (Guid id, ITenantService s, CancellationToken ct) =>
-            (await s.DeleteAsync(id, ct)).ToHttpResult())
+        // Optional {reason} body, same shape as suspend/archive: an absent
+        // body stays valid (backward compatible) and the reason, when sent,
+        // is recorded in the audit detail by the service.
+        tenants.MapDelete("/{id:guid}", async (Guid id, ChangeTenantStatusRequest? r, ITenantService s, CancellationToken ct) =>
+            (await s.DeleteAsync(id, r ?? new ChangeTenantStatusRequest(), ct)).ToHttpResult())
             .RequirePlatformScopePermission(TenantPermissionNames.Delete).RequireRateLimiting(TenantWritePolicy);
         return app;
     }

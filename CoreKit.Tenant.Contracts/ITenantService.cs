@@ -38,6 +38,8 @@ public interface ITenantService
     /// <summary>Platform only. Archived to Suspended. An administrator then activates it on purpose.</summary>
     Task<TenantResult<TenantDto>> RestoreAsync(Guid id, CancellationToken ct = default);
 
-    /// <summary>Platform only. Permanently deletes a tenant, and only an archived one.</summary>
-    Task<TenantResult> DeleteAsync(Guid id, CancellationToken ct = default);
+    /// <summary>Platform only. Permanently deletes a tenant, and only an archived one.
+    /// The request's optional reason (same {reason} shape as suspend/archive) is
+    /// recorded in the audit detail; absent/blank keeps the plain "deleted" detail.</summary>
+    Task<TenantResult> DeleteAsync(Guid id, ChangeTenantStatusRequest request, CancellationToken ct = default);
 }

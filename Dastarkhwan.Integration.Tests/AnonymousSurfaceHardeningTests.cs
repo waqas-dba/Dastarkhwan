@@ -80,11 +80,15 @@ public sealed class AnonymousSurfaceHardeningTests
     public void Sec7_the_qr_validate_handler_sets_no_store_before_every_return_path()
     {
         var source = ReadSource("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");
-        // The end marker is the full MapStorefront signature: the bare name
-        // "MapStorefront" also appears in this method's own doc comment,
-        // before the method itself.
+        // MapStoreQrValidation now maps TWO table-token handlers —
+        // /qr/table/validate and (2026-12-16) /qr/table/menu — each with
+        // its own NoStore(http); at the top. Pin each handler's region
+        // separately: the validate region ends where the menu route
+        // begins, and the menu region ends at the full MapStorefront
+        // signature (the bare name "MapStorefront" also appears in doc
+        // comments before the method itself).
         var handler = Region(source, "MapStoreQrValidation",
-            "public static IEndpointRouteBuilder MapStorefront");
+            "app.MapPost(\"/qr/table/menu\"");
 
         // NoStore(http) is called exactly once, at the top of the handler:
         // its position precedes the first failure return AND the success
@@ -96,6 +100,17 @@ public sealed class AnonymousSurfaceHardeningTests
             "NoStore(http) must precede the first QrInvalid() return.");
         Assert.True(noStoreAt < handler.IndexOf("Results.Ok", StringComparison.Ordinal),
             "NoStore(http) must precede the success return.");
+
+        // The menu handler carries the identical discipline: exactly one
+        // NoStore(http);, before its first failure and success returns.
+        var menuHandler = Region(source, "app.MapPost(\"/qr/table/menu\"",
+            "public static IEndpointRouteBuilder MapStorefront");
+        Assert.Equal(1, menuHandler.Split("NoStore(http);").Length - 1);
+        var menuNoStoreAt = menuHandler.IndexOf("NoStore(http);", StringComparison.Ordinal);
+        Assert.True(menuNoStoreAt < menuHandler.IndexOf("QrInvalid()", StringComparison.Ordinal),
+            "Menu handler: NoStore(http) must precede the first QrInvalid() return.");
+        Assert.True(menuNoStoreAt < menuHandler.IndexOf("Results.Ok", StringComparison.Ordinal),
+            "Menu handler: NoStore(http) must precede the success return.");
 
         // The helper itself still pins the exact header value.
         Assert.Contains("http.Response.Headers.CacheControl = \"no-store\"", source, StringComparison.Ordinal);

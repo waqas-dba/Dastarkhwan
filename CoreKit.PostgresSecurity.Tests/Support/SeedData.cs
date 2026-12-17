@@ -109,8 +109,8 @@ public static class SeedData
           (gen_random_uuid(),'{TenantB}','{BranchB}',false,0,'radius',{Now},'{Stamp}');
         INSERT INTO store."STO_StoreSlugAliases" ("Id","StoreId","OldSlug","CreatedAtUtc") VALUES
           (gen_random_uuid(),'{StoreA}','store-a-old',{Now});
-        INSERT INTO store."STO_BranchTables" ("Id","BranchId","Name","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES
-          ('{BranchTableA}','{BranchA}','Table 1',true,{Now},'{Stamp}');
+        INSERT INTO store."STO_BranchTables" ("Id","BranchId","Name","NormalizedName","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES
+          ('{BranchTableA}','{BranchA}','Table 1','TABLE 1',true,{Now},'{Stamp}');
         INSERT INTO store."STO_BranchTableQrs" ("Id","BranchId","TableId","TokenHash","Status","CreatedAtUtc") VALUES
           ('{BranchTableQrA}','{BranchA}','{BranchTableA}','{BranchTableQrTokenHashA}','Active',{Now});
         INSERT INTO store."STO_StoreQrs" ("Id","StoreId","BranchId","Scope","TokenHash","Status","CreatedAtUtc") VALUES

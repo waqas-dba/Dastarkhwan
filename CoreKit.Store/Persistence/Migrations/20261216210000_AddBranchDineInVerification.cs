@@ -35,6 +35,15 @@ namespace CoreKit.Store.Persistence.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
+            // FORCE RLS on STO_BranchTables/STO_BranchSections hides
+            // existing rows from the backfill UPDATEs and the conflict
+            // check below when the migration connection carries no
+            // tenant/system setting — NormalizedName then stays NULL
+            // and SET NOT NULL aborts (same class as the catalog
+            // ReusableAddonGroups fix, 2026-12-16). The setting is
+            // session-scoped; Npgsql resets pooled connections.
+            migrationBuilder.Sql("SET app.is_system = 'true';");
+
             migrationBuilder.CreateTable(
                 name: "STO_BranchDineInVerifications",
                 schema: "store",

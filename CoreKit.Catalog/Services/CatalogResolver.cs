@@ -118,10 +118,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();
-        var entitlement = await _entitlements.GetEntitlementAsync(
-            tenantId, StoreFeatureKeys.DigitalMenu, ct);
-        if (!(entitlement.Configured && entitlement.Type == EntitlementType.Boolean
-            && entitlement.BooleanValue == true))
+        if (!await HasDigitalMenuAsync(tenantId, ct))
             return null;
         var (menu, content, _) = await LoadPublishedCoreAsync(tenantId, storeId, branchId, ct);
         if (menu is null || content is null) return null;
@@ -138,10 +135,29 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     {
         var store = await _lookup.GetPublicStoreAsync(slug, ct);
         if (store is null) return null;
-        var entitlement = await _entitlements.GetEntitlementAsync(
-            store.TenantId, StoreFeatureKeys.DigitalMenu, ct);
-        return entitlement.Configured && entitlement.Type == EntitlementType.Boolean
-            && entitlement.BooleanValue == true ? store : null;
+        return await HasDigitalMenuAsync(store.TenantId, ct) ? store : null;
+    }
+
+    /// <summary>The digital-menu entitlement leg, fail-closed (S-06,
+    /// audit L1-14): a reader failure (e.g. Subscription DB down) answers
+    /// the same "not entitled" as an unconfigured/false plan, so callers
+    /// return the one generic null — never a 500 that would signal the
+    /// store lookup had already succeeded. The house try/catch shape
+    /// every other entitlement consumer uses; cancellation still
+    /// propagates.</summary>
+    private async Task<bool> HasDigitalMenuAsync(Guid tenantId, CancellationToken ct)
+    {
+        try
+        {
+            var entitlement = await _entitlements.GetEntitlementAsync(
+                tenantId, StoreFeatureKeys.DigitalMenu, ct);
+            return entitlement.Configured && entitlement.Type == EntitlementType.Boolean
+                && entitlement.BooleanValue == true;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     /// <summary>The winning menu's identity facts a read needs beside the
@@ -593,7 +609,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     private static bool TryParseItemCode(string? code, out int version, out int sectionIdx, out int itemIdx)
     {
         version = sectionIdx = itemIdx = 0;
-        if (string.IsNullOrWhiteSpace(code)) return false;
+        if (string.IsNullOrWhiteSpace(code) || code.Length > MaxOrderCodeLength) return false;
         var parts = code.Trim().Split('-');
         if (parts.Length != 2 || !int.TryParse(parts[0], out version)) return false;
         var position = parts[1].Split('.');
@@ -671,18 +687,22 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             if (!string.IsNullOrWhiteSpace(line.VariantOrderCode))
             {
                 var prefix = itemCode + "/v";
-                if (!line.VariantOrderCode.StartsWith(prefix, StringComparison.Ordinal)
+                if (line.VariantOrderCode.Length > MaxOrderCodeLength
+                    || !line.VariantOrderCode.StartsWith(prefix, StringComparison.Ordinal)
                     || !int.TryParse(line.VariantOrderCode.AsSpan(prefix.Length), out var variantIdx)
                     || variantIdx < 0 || variantIdx >= item.Variants.Count)
                     return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
                 variantId = item.Variants[variantIdx].VariantId;
             }
 
+            if ((line.ModifierOrderCodes?.Count ?? 0) > MaxModifiersPerLine)
+                return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
             var modifierIds = new List<Guid>();
             foreach (var modifierCode in line.ModifierOrderCodes ?? Array.Empty<string>())
             {
                 var prefix = itemCode + "/m";
-                if (modifierCode is null || !modifierCode.StartsWith(prefix, StringComparison.Ordinal))
+                if (modifierCode is null || modifierCode.Length > MaxOrderCodeLength
+                    || !modifierCode.StartsWith(prefix, StringComparison.Ordinal))
                     return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
                 var position = modifierCode.AsSpan(prefix.Length).ToString().Split('.');
                 if (position.Length != 2
@@ -768,6 +788,17 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// boundary (per-module copy, the house pattern).</summary>
     public const int MaxOrderLines = 100;
     public const int MaxLineQuantity = 1000;
+
+    /// <summary>S-06 (audit L4-05) per-line caps, mirrored at Orders'
+    /// request boundary (OrderPlacementLimits — per-module copy, the
+    /// house pattern): chosen add-ons per line and one order code's
+    /// length. Without them a single line could carry ~10^4 repeated
+    /// modifier ids/codes (bounded only by the request body) through
+    /// resolution, distinct/selection checks and fingerprint sorting.
+    /// Generous for any real dish; minted order codes are far shorter
+    /// than the length cap.</summary>
+    public const int MaxModifiersPerLine = 50;
+    public const int MaxOrderCodeLength = 64;
 
     public async Task<CatalogOrderValidationResult> ValidateAsync(
         CatalogOrderValidationRequest request, CancellationToken ct = default)
@@ -867,6 +898,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // must belong to a group of THIS item, no id twice, and each group's
             // chosen count must satisfy its frozen rules.
             var chosenIds = (line.ModifierIds ?? Array.Empty<Guid>()).ToArray();
+            if (chosenIds.Length > MaxModifiersPerLine)
+                return CatalogOrderValidationResult.Invalid("catalog.modifier_invalid");
             if (chosenIds.Length != chosenIds.Distinct().Count())
                 return CatalogOrderValidationResult.Invalid("catalog.modifier_invalid");
             var deltas = new List<decimal>();

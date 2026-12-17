@@ -54,7 +54,7 @@ public sealed class OrdersSnapshotTests : IDisposable
                 new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1),
                 new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 3)
             },
-            CustomerName: "Counter", CustomerPhone: "03001112223", IdempotencyKey: "snap-1"));
+            CustomerName: "Counter", CustomerPhone: "03001112223", IdempotencyKey: "snap-1----------"));
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
         var order = result.Value!;
@@ -81,7 +81,7 @@ public sealed class OrdersSnapshotTests : IDisposable
                 new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1, "First line note"),
                 new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.ColaId }, 1, "Second line note")
             },
-            CustomerName: "Counter", CustomerPhone: "03001112223", IdempotencyKey: "dup-lines-1"));
+            CustomerName: "Counter", CustomerPhone: "03001112223", IdempotencyKey: "dup-lines-1-----"));
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
         Assert.Equal(2, result.Value!.Items.Count);

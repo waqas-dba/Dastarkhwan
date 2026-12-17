@@ -64,7 +64,7 @@ public sealed class OrdersSessionDiscountTests : IDisposable
         OrderDiscountType type = OrderDiscountType.None, decimal? value = null, string? reason = null)
         => new(
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
-            IdempotencyKey: key,
+            IdempotencyKey: OrdersSeed.PadKey(key),
             DiscountType: type, DiscountValue: value, DiscountReason: reason);
 
     [Fact]
@@ -167,7 +167,7 @@ public sealed class OrdersSessionDiscountTests : IDisposable
         var placed = await s.Service.PlacePublicDineInOrderAsync(new PublicDineInOrderRequest(
             QrToken,
             new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
-            "Guest", "03001234567", "sd-qr-1", ExpectedTotal: 500m));
+            "Guest", "03001234567", "sd-qr-1----------", ExpectedTotal: 500m));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var order = Assert.Single(await _db.Orders.IgnoreQueryFilters().ToListAsync());

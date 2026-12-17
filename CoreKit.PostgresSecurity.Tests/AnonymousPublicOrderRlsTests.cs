@@ -122,7 +122,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
             new PublicOrderRequest(
                 Lines: new[] { new OrderLineRequest(SeedData.MenuItemB, null, Array.Empty<Guid>(), 1) },
                 CustomerName: "Guest", CustomerPhone: "03001234567",
-                OrderType: OrderType.Takeaway, IdempotencyKey: "b1-foreign"));
+                OrderType: OrderType.Takeaway, IdempotencyKey: "b1-foreign-0123456"));
         Assert.False(foreignItem.IsSuccess);
     }
 
@@ -139,7 +139,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
             Token: TableToken,
             Lines: new[] { new OrderLineRequest(Guid.Empty, null, Array.Empty<Guid>(), 1, OrderCode: "1-0.0") },
             CustomerName: "Guest", CustomerPhone: "03001234567",
-            IdempotencyKey: "b1-dinein", ExpectedTotal: 450m));
+            IdempotencyKey: "b1-dinein-01234567", ExpectedTotal: 450m));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var bill = await service.GetPublicTableSessionBillAsync(new PublicTableBillRequest(TableToken));
@@ -151,7 +151,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
     private static PublicOrderRequest TakeawayRequest(string key) => new(
         Lines: new[] { new OrderLineRequest(Guid.Empty, null, Array.Empty<Guid>(), 2, OrderCode: "1-0.0") },
         CustomerName: "Guest Customer", CustomerPhone: "03001234567",
-        OrderType: OrderType.Takeaway, IdempotencyKey: key, ExpectedTotal: 900m);
+        OrderType: OrderType.Takeaway, IdempotencyKey: key.PadRight(16, '-'), ExpectedTotal: 900m);
 
     /// <summary>Composes the anonymous plane the way the host does: real
     /// resolvers/reader/service over app-role contexts carrying the RLS

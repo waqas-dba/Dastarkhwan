@@ -119,7 +119,7 @@ public sealed class OrdersIdempotencyTests : IDisposable
                 new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 1)
             },
             CustomerName: "Delivery Customer", CustomerPhone: "03001234567",
-            IdempotencyKey: "digest-1",
+            IdempotencyKey: "digest-1--------",
             DeliveryAddress: "House 12, Street 3, Block C, DHA Phase 5, Lahore, Punjab, Pakistan",
             DeliveryInstructions: "Ring the bell twice and wait at the gate",
             Notes: "Call on arrival");

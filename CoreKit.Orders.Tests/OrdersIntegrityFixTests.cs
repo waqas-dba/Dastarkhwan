@@ -92,7 +92,7 @@ public sealed class OrdersIntegrityFixTests : IDisposable
             BranchId: s.BranchId, Channel: OrderChannel.Staff, OrderType: OrderType.Delivery,
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Delivery Customer", CustomerPhone: "03001234567",
-            IdempotencyKey: key, DeliveryAddress: "House 1, Street 2, Rawalpindi"));
+            IdempotencyKey: OrdersSeed.PadKey(key), DeliveryAddress: "House 1, Street 2, Rawalpindi"));
         Assert.True(created.IsSuccess, created.Failure?.Code);
         return await OrdersSeed.CollectCodAsync(s, created.Value!);
     }

@@ -62,7 +62,7 @@ public sealed class OrdersDealTests : IDisposable
             {
                 new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 2)
             },
-            CustomerName: "Counter", CustomerPhone: "03001112223", IdempotencyKey: "deal-1"));
+            CustomerName: "Counter", CustomerPhone: "03001112223", IdempotencyKey: "deal-1----------"));
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
         var order = result.Value!;

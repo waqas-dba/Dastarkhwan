@@ -86,7 +86,7 @@ public sealed class OrdersDineInVerificationTests : IDisposable
         var session = await OpenAsync(s, DineInVerificationPolicies.Check);
         Assert.Equal("Window 2", session.TableName);
 
-        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-1",
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-1",
             new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted"));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
@@ -110,12 +110,12 @@ public sealed class OrdersDineInVerificationTests : IDisposable
         await OpenAsync(s, DineInVerificationPolicies.Check);
 
         var denied = await s.Service.PlacePublicDineInOrderAsync(
-            QrOrder(s, "verify-2", locationStatus: "denied"));
+            QrOrder(s, "verify-dinein-key-2", locationStatus: "denied"));
         Assert.True(denied.IsSuccess, denied.Failure?.Code);
         Assert.Equal(DineInVerificationOutcomes.Denied,
             (await OnlyOrderAsync()).DineInVerificationOutcome);
 
-        var outside = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-3",
+        var outside = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-3",
             new DineInLocationDto(31.5304m, 74.3587m, 20m), "granted"));
         Assert.False(outside.IsSuccess);
         Assert.Equal(DineInVerificationEvaluator.OutsideAreaCode, outside.Failure!.Code);
@@ -130,15 +130,15 @@ public sealed class OrdersDineInVerificationTests : IDisposable
         await OpenAsync(s, DineInVerificationPolicies.Strict);
 
         var denied = await s.Service.PlacePublicDineInOrderAsync(
-            QrOrder(s, "verify-4", locationStatus: "denied"));
+            QrOrder(s, "verify-dinein-key-4", locationStatus: "denied"));
         Assert.Equal(DineInVerificationEvaluator.LocationRequiredCode, denied.Failure!.Code);
         Assert.Equal(403, denied.Failure.HttpStatus);
 
-        var uncertain = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-5",
+        var uncertain = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-5",
             new DineInLocationDto(31.5222m, 74.3587m, 50m), "granted"));
         Assert.Equal(DineInVerificationEvaluator.AccuracyTooLowCode, uncertain.Failure!.Code);
 
-        var verified = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-6",
+        var verified = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-6",
             new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted"));
         Assert.True(verified.IsSuccess, verified.Failure?.Code);
         Assert.Equal(DineInVerificationOutcomes.Verified,
@@ -151,7 +151,7 @@ public sealed class OrdersDineInVerificationTests : IDisposable
         var s = Build();
         var session = await OpenAsync(s); // no verification configured
 
-        var qr = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-7"));
+        var qr = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-7"));
         Assert.True(qr.IsSuccess, qr.Failure?.Code);
         var qrOrder = await OnlyOrderAsync();
         Assert.Equal(DineInVerificationOutcomes.NotRequired, qrOrder.DineInVerificationOutcome);
@@ -160,7 +160,7 @@ public sealed class OrdersDineInVerificationTests : IDisposable
 
         var staff = await s.Service.AddSessionOrderAsync(session.Id, new CreateSessionOrderRequest(
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
-            IdempotencyKey: "verify-8"));
+            IdempotencyKey: "verify-dinein-key-8"));
         Assert.True(staff.IsSuccess, staff.Failure?.Code);
         Assert.Equal("Window 2", staff.Value!.TableName);
         Assert.Equal(DineInVerificationOutcomes.NotRequired, staff.Value.DineInVerificationOutcome);
@@ -172,7 +172,7 @@ public sealed class OrdersDineInVerificationTests : IDisposable
     {
         var s = Build();
         await OpenAsync(s, DineInVerificationPolicies.Check);
-        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-9",
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-9",
             new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted"));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
         var order = await OnlyOrderAsync();
@@ -188,7 +188,7 @@ public sealed class OrdersDineInVerificationTests : IDisposable
     {
         var s = Build();
         var session = await OpenAsync(s, DineInVerificationPolicies.Check);
-        var request = QrOrder(s, "verify-10",
+        var request = QrOrder(s, "verify-dinein-key-10",
             new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted");
         var placed = await s.Service.PlacePublicDineInOrderAsync(request);
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
@@ -207,17 +207,105 @@ public sealed class OrdersDineInVerificationTests : IDisposable
         Assert.Equal(placed.Value!.OrderNumber, replay.Value!.OrderNumber);
         Assert.Equal(1, await _db.Orders.IgnoreQueryFilters().CountAsync());
 
-        // Same key, moved location: not a replay — the oracle 404
-        // stands on the closed session.
-        var moved = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-10",
-            new DineInLocationDto(31.5205m, 74.3587m, 20m), "granted"));
-        Assert.False(moved.IsSuccess);
-        Assert.Equal(404, moved.Failure!.HttpStatus);
+        // S-05 (L5-05): same key, jittered/moved location is STILL
+        // the same order — the guest fix is not a fingerprint
+        // detail, so GPS jitter no longer defeats the replay (and
+        // the stored digest carries no recoverable coordinates).
+        // The exact replay rotates the S-01 access token.
+        var moved = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-10",
+            new DineInLocationDto(31.5205m, 74.3588m, 35m), "granted"));
+        Assert.True(moved.IsSuccess, moved.Failure?.Code);
+        Assert.Equal(placed.Value!.OrderNumber, moved.Value!.OrderNumber);
+        Assert.NotNull(moved.Value.AccessToken);
+        Assert.NotEqual(replay.Value!.AccessToken, moved.Value.AccessToken);
+        Assert.Equal(1, await _db.Orders.IgnoreQueryFilters().CountAsync());
 
         // A fresh order on the closed session is the same oracle 404.
-        var fresh = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-11",
+        var fresh = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-11",
             new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted"));
         Assert.False(fresh.IsSuccess);
         Assert.Equal(404, fresh.Failure!.HttpStatus);
+    }
+
+    // S-05 (L5-05): precise guest coordinates must not be
+    // recoverable from the stored idempotency fingerprint, while
+    // dedupe/conflict semantics and S-01 replay rotation hold.
+
+    [Fact]
+    public async Task Retry_with_jittered_fix_dedupes_and_rotates_token()
+    {
+        var s = Build();
+        await OpenAsync(s, DineInVerificationPolicies.Check);
+
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "s05-retry-jitter-0001",
+            new DineInLocationDto(31.5204123m, 74.3587654m, 20.4m), "granted"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+
+        // Same key + same order, jittered fix and accuracy: one
+        // order only, and the exact replay rotates the S-01 token.
+        var retry = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "s05-retry-jitter-0001",
+            new DineInLocationDto(31.5204987m, 74.3587012m, 27.9m), "granted"));
+        Assert.True(retry.IsSuccess, retry.Failure?.Code);
+        Assert.Equal(placed.Value!.OrderNumber, retry.Value!.OrderNumber);
+        Assert.NotNull(retry.Value.AccessToken);
+        Assert.NotEqual(placed.Value.AccessToken, retry.Value.AccessToken);
+        Assert.Equal(1, await _db.Orders.IgnoreQueryFilters().CountAsync());
+
+        // The snapshot keeps policy + outcome + rounded accuracy only.
+        var order = await OnlyOrderAsync();
+        Assert.Equal(DineInVerificationPolicies.Check, order.DineInVerificationPolicy);
+        Assert.Equal(DineInVerificationOutcomes.Verified, order.DineInVerificationOutcome);
+        Assert.Equal(20, order.DineInAccuracyMeters);
+    }
+
+    [Fact]
+    public async Task Fingerprint_carries_no_coordinate_or_status_information()
+    {
+        var s = Build();
+        await OpenAsync(s, DineInVerificationPolicies.Check);
+
+        // Identical order details under two keys, wildly different
+        // precise fixes/accuracies/statuses: if any of those fed
+        // the digest the fingerprints would differ, and a database
+        // reader could brute-force the fix back out. They must be
+        // byte-identical.
+        var first = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "s05-fingerprint-a-0002",
+            new DineInLocationDto(31.5204123m, 74.3587654m, 20.4m), "granted"));
+        Assert.True(first.IsSuccess, first.Failure?.Code);
+        var second = await s.Service.PlacePublicDineInOrderAsync(
+            QrOrder(s, "s05-fingerprint-b-0003", locationStatus: "denied"));
+        Assert.True(second.IsSuccess, second.Failure?.Code);
+
+        var orders = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .OrderBy(x => x.IdempotencyKey).ToListAsync();
+        Assert.Equal(2, orders.Count);
+        Assert.Equal(64, orders[0].IdempotencyFingerprint.Length);
+        Assert.Equal(orders[0].IdempotencyFingerprint, orders[1].IdempotencyFingerprint);
+    }
+
+    [Fact]
+    public async Task Same_key_materially_different_order_still_conflicts()
+    {
+        var s = Build();
+        await OpenAsync(s, DineInVerificationPolicies.Check);
+
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "s05-conflict-key-0004",
+            new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+
+        // Same key + same fix but a different quantity is key
+        // reuse, not a replay: conflict, no second order, and the
+        // original token is not rotated by the refused attempt.
+        var conflict = await s.Service.PlacePublicDineInOrderAsync(new PublicDineInOrderRequest(
+            Token,
+            Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 2) },
+            CustomerName: "Guest", CustomerPhone: "03007654321",
+            IdempotencyKey: "s05-conflict-key-0004", ExpectedTotal: 1000m,
+            Location: new DineInLocationDto(31.5204m, 74.3587m, 20m),
+            LocationStatus: "granted"));
+        Assert.False(conflict.IsSuccess);
+        Assert.Equal("orders.idempotency_conflict", conflict.Failure!.Code);
+        Assert.Equal(409, conflict.Failure.HttpStatus);
+        Assert.Equal(1, await _db.Orders.IgnoreQueryFilters().CountAsync());
     }
 }

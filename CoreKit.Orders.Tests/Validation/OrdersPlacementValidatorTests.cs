@@ -9,7 +9,7 @@ namespace CoreKit.Orders.Tests.Validation;
 // former request-validation block in OrderService.CreateOrderAsync —
 // checks, order and messages lifted verbatim: lines non-empty / ≤ 100
 // (OrderService.MaxOrderLines), line quantity ≤ 1,000 (MaxLineQuantity),
-// name ≤ 160, phone via OrdersPhone, idempotency key ≤ 120, the D-120
+// name ≤ 160, phone via OrdersPhone, idempotency key 16–120 (S-06 entropy floor), the D-120
 // coordinate rules, the ORD-17 F-6 length guards and the D-118 discount
 // shape. The quantity LOWER bound is deliberately absent here: it is
 // Catalog's catalog.invalid_quantity leg, pinned by
@@ -29,7 +29,7 @@ public sealed class OrdersPlacementValidatorTests
 
     private static CreateStaffOrderRequest Staff(
         IReadOnlyList<OrderLineRequest>? lines = null, string name = "Walk-in Customer",
-        string phone = "03001234567", string key = "key-1", OrderType type = OrderType.Takeaway,
+        string phone = "03001234567", string key = "key-1-0123456789", OrderType type = OrderType.Takeaway,
         string? deliveryAddress = null, string? notes = null,
         OrderDiscountType discountType = OrderDiscountType.None, decimal? discountValue = null,
         string? discountReason = null, decimal? lat = null, decimal? lon = null,
@@ -51,7 +51,7 @@ public sealed class OrdersPlacementValidatorTests
         Assert.Equal("An order needs at least one line.", empty.Errors[0].ErrorMessage);
 
         var nullLines = _staff.Validate(new CreateStaffOrderRequest(Guid.NewGuid(), OrderChannel.Staff,
-            OrderType.Takeaway, null!, "Walk-in Customer", "03001234567", "key-1"));
+            OrderType.Takeaway, null!, "Walk-in Customer", "03001234567", "key-1-0123456789"));
         Assert.False(nullLines.IsValid);
         Assert.Equal("An order needs at least one line.", nullLines.Errors[0].ErrorMessage);
 
@@ -111,13 +111,13 @@ public sealed class OrdersPlacementValidatorTests
     {
         var blank = _staff.Validate(Staff(key: " "));
         Assert.False(blank.IsValid);
-        Assert.Equal("An idempotency key of at most 120 characters is required.", blank.Errors[0].ErrorMessage);
+        Assert.Equal("An idempotency key of 16 to 120 characters is required.", blank.Errors[0].ErrorMessage);
 
         Assert.True(_staff.Validate(Staff(key: new string('k', 120))).IsValid);
 
         var over = _staff.Validate(Staff(key: new string('k', 121)));
         Assert.False(over.IsValid);
-        Assert.Equal("An idempotency key of at most 120 characters is required.", over.Errors[0].ErrorMessage);
+        Assert.Equal("An idempotency key of 16 to 120 characters is required.", over.Errors[0].ErrorMessage);
     }
 
     [Fact]
@@ -232,7 +232,7 @@ public sealed class OrdersPlacementValidatorTests
     private static PublicOrderRequest Public(
         IReadOnlyList<OrderLineRequest>? lines = null, decimal? expectedTotal = 500m)
         => new(lines ?? Lines(1), "Guest Customer", "03007654321", OrderType.Takeaway,
-            "key-1", expectedTotal);
+            "key-1-0123456789", expectedTotal);
 
     [Fact]
     public void Public_Valid_Passes()
@@ -256,7 +256,7 @@ public sealed class OrdersPlacementValidatorTests
         Assert.Equal("An order needs at least one line.", empty.Errors[0].ErrorMessage);
 
         var phone = _public.Validate(new PublicOrderRequest(Lines(1), "Guest", "12345",
-            OrderType.Takeaway, "key-1"));
+            OrderType.Takeaway, "key-1-0123456789"));
         Assert.False(phone.IsValid);
         Assert.Equal("A valid Pakistani mobile number is required.", phone.Errors[0].ErrorMessage);
     }
@@ -264,7 +264,7 @@ public sealed class OrdersPlacementValidatorTests
     // --- Session plane ---------------------------------------------------------
 
     private static CreateSessionOrderRequest Session(
-        IReadOnlyList<OrderLineRequest>? lines = null, string key = "key-1",
+        IReadOnlyList<OrderLineRequest>? lines = null, string key = "key-1-0123456789",
         OrderDiscountType discountType = OrderDiscountType.None, decimal? discountValue = null,
         string? discountReason = null)
         => new(lines ?? Lines(1), key, null, null, null, discountType, discountValue, discountReason);
@@ -284,7 +284,7 @@ public sealed class OrdersPlacementValidatorTests
 
         var key = _session.Validate(Session(key: ""));
         Assert.False(key.IsValid);
-        Assert.Equal("An idempotency key of at most 120 characters is required.", key.Errors[0].ErrorMessage);
+        Assert.Equal("An idempotency key of 16 to 120 characters is required.", key.Errors[0].ErrorMessage);
 
         var discount = _session.Validate(Session(discountType: OrderDiscountType.Percent, discountValue: 10m));
         Assert.False(discount.IsValid);
@@ -297,24 +297,24 @@ public sealed class OrdersPlacementValidatorTests
     public void DineIn_Valid_Passes_AndTokenHasNoShapeRule()
     {
         Assert.True(_dineIn.Validate(new PublicDineInOrderRequest(
-            "token", Lines(1), "Guest", "03001234567", "key-1", ExpectedTotal: 500m)).IsValid);
+            "token", Lines(1), "Guest", "03001234567", "key-1-0123456789", ExpectedTotal: 500m)).IsValid);
         // The token is the plane's credential, resolved oracle-free — even
         // a blank one is not a validator failure (it collapses to
         // orders.not_found in the service, never a per-field message).
         Assert.True(_dineIn.Validate(new PublicDineInOrderRequest(
-            "", Lines(1), "Guest", "03001234567", "key-1", ExpectedTotal: 500m)).IsValid);
+            "", Lines(1), "Guest", "03001234567", "key-1-0123456789", ExpectedTotal: 500m)).IsValid);
     }
 
     [Fact]
     public void DineIn_ShapeRules_Apply()
     {
         var phone = _dineIn.Validate(new PublicDineInOrderRequest(
-            "token", Lines(1), "Guest", "12345", "key-1"));
+            "token", Lines(1), "Guest", "12345", "key-1-0123456789"));
         Assert.False(phone.IsValid);
         Assert.Equal("A valid Pakistani mobile number is required.", phone.Errors[0].ErrorMessage);
 
         var qty = _dineIn.Validate(new PublicDineInOrderRequest(
-            "token", Lines(1, 1001), "Guest", "03001234567", "key-1"));
+            "token", Lines(1, 1001), "Guest", "03001234567", "key-1-0123456789"));
         Assert.False(qty.IsValid);
         Assert.Equal("A line quantity may not exceed 1000.", qty.Errors[0].ErrorMessage);
     }
@@ -326,7 +326,7 @@ public sealed class OrdersPlacementValidatorTests
     [InlineData(OrderType.Delivery)]
     public void Public_TakeawayAndDelivery_Pass(OrderType type)
         => Assert.True(_public.Validate(new PublicOrderRequest(Lines(1), "Guest Customer",
-            "03007654321", type, "key-1",
+            "03007654321", type, "key-1-0123456789",
             DeliveryAddress: type == OrderType.Delivery ? "House 1, Lahore" : null,
             ExpectedTotal: 500m)).IsValid);
 
@@ -341,7 +341,7 @@ public sealed class OrdersPlacementValidatorTests
         // staff counter sale, DineIn lives on the QR session plane, and
         // an undefined numeric value must never persist.
         var result = _public.Validate(new PublicOrderRequest(Lines(1), "Guest Customer",
-            "03007654321", type, "key-1", ExpectedTotal: 500m));
+            "03007654321", type, "key-1-0123456789", ExpectedTotal: 500m));
         Assert.False(result.IsValid);
         Assert.Equal("A public order must be a takeaway or delivery order.",
             result.Errors[0].ErrorMessage);

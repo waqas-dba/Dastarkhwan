@@ -28,14 +28,16 @@ public sealed class ReorderCatalogMenuRequestValidator : AbstractValidator<Reord
             .Must(entries => entries is null || entries.All(e => e is not null && e.ItemIds is not null))
             .WithMessage("An item list in the reorder is missing.")
             .Must(entries => entries is null
-                || entries.Select(e => e.SectionId).Distinct().Count() == entries.Count)
+                || entries.Select(e => e?.SectionId).Distinct().Count() == entries.Count)
             .WithMessage("A section's items are listed twice in the reorder.")
             .Must(entries => entries is null
-                || entries.SelectMany(e => e.ItemIds).All(id => id != Guid.Empty))
+                || entries.SelectMany(e => e?.ItemIds ?? Array.Empty<Guid>())
+                    .All(id => id != Guid.Empty))
             .WithMessage("An item id in the reorder is missing.")
             .Must(entries => entries is null
-                || entries.SelectMany(e => e.ItemIds).Distinct().Count()
-                    == entries.Sum(e => e.ItemIds.Count))
+                || entries.SelectMany(e => e?.ItemIds ?? Array.Empty<Guid>())
+                        .Distinct().Count()
+                    == entries.Sum(e => e?.ItemIds?.Count ?? 0))
             .WithMessage("An item appears twice in the reorder.");
     }
 }

@@ -292,7 +292,7 @@ public sealed class OrdersServiceChargeTests : IDisposable
             OrderDiscountType type = OrderDiscountType.None, decimal? value = null, string? reason = null)
             => new(
                 Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
-                IdempotencyKey: key,
+                IdempotencyKey: OrdersSeed.PadKey(key),
                 DiscountType: type, DiscountValue: value, DiscountReason: reason);
 
         // Order 1 (the B-04 interaction): subtotal 500, 10% discount →

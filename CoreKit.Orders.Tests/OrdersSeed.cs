@@ -116,6 +116,12 @@ internal static class OrdersSeed
             burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery, db, actor, cod);
     }
 
+    /// <summary>S-06: placement keys need ≥16 chars (entropy floor);
+    /// short readable test keys are padded deterministically, so a test
+    /// reusing the same literal still replays/conflicts against itself.</summary>
+    public static string PadKey(string key)
+        => key.Length >= 16 ? key : key.PadRight(16, '-');
+
     /// <summary>A valid staff-plane order: two burgers on the Takeaway type
     /// through the Staff channel, priced by the fake validator.</summary>
     public static CreateStaffOrderRequest StaffRequest(OrdersScenario s, string idempotencyKey,
@@ -130,7 +136,7 @@ internal static class OrdersSeed
             },
             CustomerName: "Walk-in Customer",
             CustomerPhone: "03001234567",
-            IdempotencyKey: idempotencyKey);
+            IdempotencyKey: PadKey(idempotencyKey));
 
     /// <summary>A valid public-plane order against the scenario's slug/branch.</summary>
     public static PublicOrderRequest PublicRequest(OrdersScenario s, string idempotencyKey,
@@ -145,7 +151,7 @@ internal static class OrdersSeed
             CustomerName: "Guest Customer",
             CustomerPhone: "03007654321",
             OrderType: OrderType.Takeaway,
-            IdempotencyKey: idempotencyKey,
+            IdempotencyKey: PadKey(idempotencyKey),
             ExpectedTotal: expectedTotal ?? 500m * quantity);
 
     // -- Lifecycle drivers: each drives the real transition surface so the

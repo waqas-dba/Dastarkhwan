@@ -31,6 +31,14 @@ public static class OrdersServiceCollectionExtensions
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
         services.AddSingleton(configuration.GetSection(OrdersOptions.SectionName).Get<OrdersOptions>()
             ?? new OrdersOptions());
+        // S-02: anonymous anti-spam counters are process-wide state, so the
+        // guard is a SINGLETON (a scoped instance would reset per request
+        // and count nothing). In-memory = single-instance MVP limit; see
+        // AnonymousOrderAntiSpamGuard. Tunables: "Orders:AntiSpam" section.
+        services.AddSingleton(configuration
+            .GetSection(AnonymousOrderAntiSpamOptions.SectionName)
+            .Get<AnonymousOrderAntiSpamOptions>() ?? new AnonymousOrderAntiSpamOptions());
+        services.AddSingleton<AnonymousOrderAntiSpamGuard>();
         // Request-shape validators (FluentValidation Stage 4), executed at the
         // service boundary by OrderService — mirroring Identity's registration.
         services.AddValidatorsFromAssemblyContaining<CreateStaffOrderRequestValidator>();

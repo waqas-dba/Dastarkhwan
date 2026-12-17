@@ -307,7 +307,7 @@ public sealed class OrdersPublicCancelTests : IDisposable
             "cx-table-token",
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: "cx-dine-in", ExpectedTotal: 500m));
+            IdempotencyKey: "cx-dine-in------", ExpectedTotal: 500m));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
         var added = await FindByNumberAsync(s, placed.Value!.OrderNumber);
 

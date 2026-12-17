@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -81,6 +80,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IOrderCodLifecyclePort? _cod;
     private readonly ILogger<OrderService>? _logger;
     private readonly IBranchAccessGuard? _branchGuard;
+    private readonly AnonymousOrderAntiSpamGuard _antiSpam;
 
     // D-115 (N-26): every cross-module port is REQUIRED. They were optional
     // nullable parameters, so a composition that forgot one still booted and
@@ -146,7 +146,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // completion guard falls back to the order's own payment state.
         IOrderCodLifecyclePort? cod = null,
         ILogger<OrderService>? logger = null,
-        IBranchAccessGuard? branchGuard = null)
+        IBranchAccessGuard? branchGuard = null,
+        // S-02: layered anonymous anti-spam. Production composition
+        // (AddOrders) supplies the SINGLETON guard so counters outlive one
+        // request; the default keeps hand-built instances (tests, tools)
+        // guarded within their own lifetime.
+        AnonymousOrderAntiSpamGuard? antiSpam = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _tenant = tenant ?? throw new ArgumentNullException(nameof(tenant));
@@ -186,6 +191,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _cod = cod;
         _logger = logger;
         _branchGuard = branchGuard;
+        _antiSpam = antiSpam ?? new AnonymousOrderAntiSpamGuard();
     }
 
     /// <summary>M1: delivery-job creation is post-commit enrichment of a
@@ -491,12 +497,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         OrderPaymentIntent? PaymentIntent = null,
         // Table + verification snapshots (2026-12-16): names as sold
         // and the QR verification verdict, threaded from the two
-        // session paths; the guest fix itself rides only for the
-        // idempotency fingerprint and is never stored.
+        // session paths. S-05 (L5-05): the guest fix itself NEVER
+        // enters this funnel — it is judged in the QR path and only
+        // policy + outcome + rounded accuracy snapshot here, so no
+        // stored value (fingerprint included) can recover precise
+        // coordinates (binding: precise coordinates not retained).
         string? TableNameSnapshot = null, string? SectionNameSnapshot = null,
         string? DineInVerificationOutcome = null, string? DineInVerificationPolicy = null,
         int? DineInAccuracyMeters = null, DateTime? DineInVerifiedAtUtc = null,
-        DineInLocationDto? DineInLocation = null, string? DineInLocationStatus = null,
         // S-01 (L4-01): only the anonymous public planes (website +
         // table QR) issue a per-order public access token. Staff/session
         // placements construct this without it — no public credential
@@ -627,15 +635,40 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (await FirstValidationErrorAsync(_publicOrderValidator, request, ct) is { } validation)
             return Fail<PublicOrderPlacementDto>("orders.validation", validation, 400);
 
-        var created = await CreateOrderAsync(new CreationInput(
-            store.TenantId, store.StoreId, branch.BranchId, branch.Code,
-            OrderChannel.Website, request.OrderType, lines.Value!, request.CustomerName,
-            request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
-            request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
-            ActorUserId: null, OrderActorKind.Customer,
-            DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude,
-            PaymentIntent: request.PaymentIntent,
-            IssuePublicAccessToken: true), ct);
+        // S-02: layered anti-spam (IP + phone + branch velocity) before
+        // the funnel — a throttled burst creates nothing. One plain
+        // refusal for every leg; a funnel refusal below releases the
+        // reservation so genuine corrections never burn quota.
+        if (!TryReserveAnonymousOrder(store.TenantId, branch.BranchId, tableSessionId: null,
+                request.CustomerPhone, request.IdempotencyKey, out var antiSpamLease))
+            return AntiSpamRefusal<PublicOrderPlacementDto>();
+
+        // S-02 settle on EVERY exit: a funnel exception or cancellation
+        // (client abort — RequestAborted) releases the reservation and
+        // rethrows unchanged. Settling only on the result path would let
+        // an abort-flood hold phone/branch/session slots for the full
+        // window with zero orders placed, locking out genuine customers.
+        OrdersResult<CreatedOrder?> created;
+        try
+        {
+            created = await CreateOrderAsync(new CreationInput(
+                store.TenantId, store.StoreId, branch.BranchId, branch.Code,
+                OrderChannel.Website, request.OrderType, lines.Value!, request.CustomerName,
+                request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
+                request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
+                ActorUserId: null, OrderActorKind.Customer,
+                DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude,
+                PaymentIntent: request.PaymentIntent,
+                IssuePublicAccessToken: true), ct);
+        }
+        catch
+        {
+            antiSpamLease.Release();
+            throw;
+        }
+        // S-02 settle: placed (or idempotent replay) keeps the slot; any
+        // funnel refusal frees it (exception/cancellation freed it above).
+        if (created.IsSuccess) antiSpamLease.Commit(); else antiSpamLease.Release();
         if (!created.IsSuccess)
         {
             // Channel-ineligibility on the public plane collapses into the same
@@ -1451,21 +1484,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // they will pay is a key reuse, not a replay.
             input.PaymentIntent,
             string.Join(";", lines));
-        // Dine-in verification (2026-12-16): the guest fix + status
-        // are client-supplied details, so a replay that moves them
-        // is a key reuse. The segment is appended ONLY when present,
-        // so fingerprints of every pre-verification order (and of
-        // qr_only orders sending no location) are unchanged.
-        if (input.DineInLocation is not null || input.DineInLocationStatus is not null)
-        {
-            var location = input.DineInLocation;
-            canonical += "|dinein-location:"
-                + (location is null ? "" : string.Join(",",
-                    location.Latitude.ToString(CultureInfo.InvariantCulture),
-                    location.Longitude.ToString(CultureInfo.InvariantCulture),
-                    location.AccuracyMeters.ToString(CultureInfo.InvariantCulture)))
-                + ":" + (input.DineInLocationStatus?.Trim().ToLowerInvariant() ?? "");
-        }
+        // S-05 (L5-05): the dine-in guest fix + location status are
+        // deliberately NOT fingerprinted. The previous segment put
+        // exact latitude/longitude/accuracy into this unsalted
+        // SHA-256, so a database reader could brute-force the small
+        // branch-area search space and recover the guest's precise
+        // fix — breaching the binding "precise coordinates not
+        // retained" rule — and ordinary GPS jitter turned a
+        // legitimate retry into idempotency_conflict. The
+        // verification verdict is server-derived (like price/tax,
+        // already excluded); only policy + outcome + rounded
+        // accuracy are snapshotted on the order. A replay differing
+        // only in fix/status is the same order and dedupes (and
+        // rotates the S-01 token); a materially different order
+        // still conflicts on the details above. Pre-S-05
+        // location-bearing fingerprints are scrubbed by migration
+        // 20261217153000_ScrubDineInLocationIdempotencyFingerprints.
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 

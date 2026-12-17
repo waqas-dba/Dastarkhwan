@@ -445,9 +445,11 @@ public sealed partial class OrderService
                         request.ExpectedTotal,
                         DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
                         ActorUserId: null, OrderActorKind.Customer,
-                        TableSessionId: existing.TableSessionId, TableId: context.TableId,
-                        DineInLocation: request.Location,
-                        DineInLocationStatus: request.LocationStatus);
+                        TableSessionId: existing.TableSessionId, TableId: context.TableId);
+                    // S-05 (L5-05): the probe carries no guest fix —
+                    // location/status are not fingerprint details, so
+                    // a retry with jittered (or denied) location
+                    // still matches and rotates the S-01 token.
                     if (Fingerprint(probe, replayPhone) == existing.IdempotencyFingerprint)
                     {
                         // S-01: exact replay rotates the access token
@@ -519,23 +521,51 @@ public sealed partial class OrderService
                         "Your phone location is not accurate enough to confirm you are at the branch. Please try again, or ask staff for help.",
                 }, 403);
 
-        var created = await CreateOrderAsync(new CreationInput(
-            context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
-            OrderChannel.Website, OrderType.DineIn, lines.Value!, request.CustomerName,
-            request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
-            DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
-            ActorUserId: null, OrderActorKind.Customer,
-            TableSessionId: session.Id, TableId: context.TableId,
-            TableNameSnapshot: context.TableName, SectionNameSnapshot: context.SectionName,
-            DineInVerificationOutcome: verdict.Outcome,
-            DineInVerificationPolicy: context.Verification?.Policy
-                ?? DineInVerificationPolicies.QrOnly,
-            DineInAccuracyMeters: verdict.AccuracyMeters,
-            DineInVerifiedAtUtc: verdict.Outcome == DineInVerificationOutcomes.Verified
-                ? UtcNow : null,
-            DineInLocation: request.Location,
-            DineInLocationStatus: request.LocationStatus,
-            IssuePublicAccessToken: true), ct);
+        // S-02: layered anti-spam incl. the per-table-session cap,
+        // evaluated only now — token, session, shape and verification
+        // all passed — so the distinct plain refusal can never probe
+        // token/session existence, and a throttled flood creates
+        // nothing. One refusal for every leg; funnel refusal releases.
+        if (!TryReserveAnonymousOrder(context.TenantId, context.BranchId, session.Id,
+                request.CustomerPhone, request.IdempotencyKey, out var antiSpamLease))
+            return AntiSpamRefusal<PublicOrderPlacementDto>();
+
+        // S-02 settle on EVERY exit: a funnel exception or cancellation
+        // (client abort — RequestAborted) releases the reservation and
+        // rethrows unchanged. Settling only on the result path would let
+        // an abort-flood hold phone/branch/session slots for the full
+        // window with zero orders placed, locking out genuine customers.
+        OrdersResult<CreatedOrder?> created;
+        try
+        {
+            created = await CreateOrderAsync(new CreationInput(
+                context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
+                OrderChannel.Website, OrderType.DineIn, lines.Value!, request.CustomerName,
+                request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
+                DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
+                ActorUserId: null, OrderActorKind.Customer,
+                TableSessionId: session.Id, TableId: context.TableId,
+                TableNameSnapshot: context.TableName, SectionNameSnapshot: context.SectionName,
+                DineInVerificationOutcome: verdict.Outcome,
+                DineInVerificationPolicy: context.Verification?.Policy
+                    ?? DineInVerificationPolicies.QrOnly,
+                DineInAccuracyMeters: verdict.AccuracyMeters,
+                DineInVerifiedAtUtc: verdict.Outcome == DineInVerificationOutcomes.Verified
+                    ? UtcNow : null,
+                // S-05 (L5-05): request.Location/LocationStatus stop
+                // here — judged above, never threaded into the funnel,
+                // so neither a column nor the idempotency fingerprint
+                // can recover the precise fix.
+                IssuePublicAccessToken: true), ct);
+        }
+        catch
+        {
+            antiSpamLease.Release();
+            throw;
+        }
+        // S-02 settle: placed (or idempotent replay) keeps the slot; any
+        // funnel refusal frees it (exception/cancellation freed it above).
+        if (created.IsSuccess) antiSpamLease.Commit(); else antiSpamLease.Release();
         if (!created.IsSuccess)
         {
             // Eligibility and validator failures collapse to the identical

@@ -42,12 +42,21 @@ public sealed class CreateSessionOrderRequestValidator : AbstractValidator<Creat
             .Must(lines => lines is null || lines.Count <= OrderService.MaxOrderLines)
             .WithMessage($"An order may contain at most {OrderService.MaxOrderLines} lines.");
 
+        // S-06 (L4-05): a null line element must fail here — FluentValidation's
+        // RuleForEach skips null elements, so the child validator never sees
+        // one, and the funnel's fingerprint dereferences every line (the
+        // former 500). Plain shape failure, like every rule above.
+        RuleFor(request => request.Lines)
+            .Must(lines => lines is null || lines.All(line => line is not null))
+            .WithMessage("An order line is missing.");
+
         RuleForEach(request => request.Lines)
             .SetValidator(new OrderLineRequestValidator());
 
+        // S-06 (L4-05): 16-char entropy floor — see OrderPlacementLimits.
         RuleFor(request => request.IdempotencyKey)
-            .Must(key => !string.IsNullOrWhiteSpace(key) && key.Length <= 120)
-            .WithMessage("An idempotency key of at most 120 characters is required.");
+            .Must(OrderPlacementLimits.IsValidIdempotencyKey)
+            .WithMessage("An idempotency key of 16 to 120 characters is required.");
 
         // Length guards (ORD-17 F-6): notes and line notes, one shared
         // message, as in the funnel. (A session add carries no delivery

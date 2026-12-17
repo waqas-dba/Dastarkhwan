@@ -182,7 +182,10 @@ public sealed class Order
     /// can be told apart from a key REUSE with different details (the
     /// Subscription precedent compares details; Orders stores the comparison,
     /// §14). Only the digest is stored (ORD-17 F-1) — the canonical string
-    /// itself exceeds the column. Never projected into any DTO.
+    /// itself exceeds the column. Never projected into any DTO. S-05
+    /// (L5-05): the dine-in guest fix/status are excluded from the
+    /// canonical string, so this digest cannot be brute-forced back to
+    /// precise coordinates.
     /// </summary>
     public string IdempotencyFingerprint { get; set; } = null!;
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();

@@ -81,7 +81,7 @@ public sealed class OrdersSecurityTests : IDisposable
             new OrderTransitionRequest(TargetStatus: OrderStatus.Preparing, ExpectedConcurrencyStamp: mine.ConcurrencyStamp));
         Assert.False(transition.IsSuccess);
         var payment = await other.Service.RecordPaymentAsync(mine.Id,
-            new RecordOrderPaymentRequest(Amount: mine.Total, Method: OrderPaymentMethod.Cash, IdempotencyKey: "sec-1-foreign"));
+            new RecordOrderPaymentRequest(Amount: mine.Total, Method: OrderPaymentMethod.Cash, IdempotencyKey: "sec-1-foreign---"));
         Assert.False(payment.IsSuccess);
 
         // The owner still sees the untouched order.

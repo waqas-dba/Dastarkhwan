@@ -60,7 +60,7 @@ public sealed class OrdersTableSessionTests : IDisposable
     private static CreateSessionOrderRequest SessionOrder(OrdersScenario s, string key, int quantity = 1)
         => new(
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, quantity) },
-            IdempotencyKey: key);
+            IdempotencyKey: OrdersSeed.PadKey(key));
 
     private async Task<OrderDetailDto> AddAsync(OrdersScenario s, Guid sessionId, string key, int quantity = 1)
     {

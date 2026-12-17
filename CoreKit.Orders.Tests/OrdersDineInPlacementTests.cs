@@ -68,14 +68,14 @@ public sealed class OrdersDineInPlacementTests : IDisposable
     private static CreateSessionOrderRequest SessionOrder(OrdersScenario s, string key)
         => new(
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
-            IdempotencyKey: key);
+            IdempotencyKey: OrdersSeed.PadKey(key));
 
     private PublicDineInOrderRequest QrOrder(OrdersScenario s, string key, string token = Token,
         decimal? expectedTotal = null)
         => new(token,
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: key, ExpectedTotal: expectedTotal ?? 500m);
+            IdempotencyKey: OrdersSeed.PadKey(key), ExpectedTotal: expectedTotal ?? 500m);
 
     // -- Eligibility legs (staff session-add path surfaces the house code) --
 

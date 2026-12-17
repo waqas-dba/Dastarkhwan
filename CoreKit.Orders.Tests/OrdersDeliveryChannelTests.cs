@@ -54,7 +54,7 @@ public sealed class OrdersDeliveryChannelTests : IDisposable
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Delivery Customer",
             CustomerPhone: "03001234567",
-            IdempotencyKey: key,
+            IdempotencyKey: OrdersSeed.PadKey(key),
             DeliveryAddress: "House 1, Street 2, Rawalpindi");
 
     [Fact]
@@ -110,7 +110,7 @@ public sealed class OrdersDeliveryChannelTests : IDisposable
             CustomerName: "Guest Customer",
             CustomerPhone: "03007654321",
             OrderType: OrderType.Delivery,
-            IdempotencyKey: "web-del-1",
+            IdempotencyKey: "web-del-1-------",
             DeliveryAddress: "House 9, Street 4, Rawalpindi", ExpectedTotal: 500m);
         var result = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode, request);
 
@@ -144,7 +144,7 @@ public sealed class OrdersDeliveryChannelTests : IDisposable
         var request = new CreateStaffOrderRequest(
             BranchId: s.BranchId, Channel: OrderChannel.Staff, OrderType: OrderType.Takeaway,
             Lines: lines, CustomerName: "Bulk Customer", CustomerPhone: "03001234567",
-            IdempotencyKey: "cap-lines");
+            IdempotencyKey: "cap-lines-------");
 
         var result = await s.Service.CreateStaffOrderAsync(request);
 

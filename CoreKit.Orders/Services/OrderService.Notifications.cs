@@ -48,6 +48,7 @@ public sealed partial class OrderService
             Currency = order.Currency,
             // D-126 (B-15): the duplicate flag rides the notification.
             IsPossibleDuplicate = order.IsPossibleDuplicate,
+            TableNameSnapshot = order.TableNameSnapshot,
             CreatedAtUtc = UtcNow,
             ReadAtUtc = null,
         });
@@ -70,8 +71,12 @@ public sealed partial class OrderService
         // Caller-relative read state (D-124, B-06): one extra query for
         // THIS caller's read rows over exactly the page's notifications.
         var reads = await CallerReadsAsync(rows.Select(x => x.Id).ToArray(), ct);
+        var tableNames = await NotificationTableNamesAsync(rows, ct);
         return new OrdersPage<OrderNotificationDto>(
-            rows.Select(row => ToNotificationDto(row, reads)).ToArray(), page, pageSize, total);
+            rows.Select(row => ToNotificationDto(row, reads,
+                row.TableNameSnapshot
+                ?? (tableNames.TryGetValue(row.Id, out var name) ? name : null))).ToArray(),
+            page, pageSize, total);
     }
 
     public async Task<OrdersResult<int>> GetUnreadNotificationCountAsync(CancellationToken ct = default)
@@ -120,7 +125,7 @@ public sealed partial class OrderService
                 ToNotificationDto(row, new OrderNotificationRead
                 {
                     NotificationId = row.Id, UserId = Guid.Empty, ReadAtUtc = UtcNow,
-                }));
+                }, await NotificationTableNameAsync(row, ct)));
         var existing = await _db.OrderNotificationReads
             .FirstOrDefaultAsync(x => x.NotificationId == notificationId && x.UserId == userId, ct);
         if (existing is null)
@@ -146,7 +151,8 @@ public sealed partial class OrderService
                     .FirstAsync(x => x.NotificationId == notificationId && x.UserId == userId, ct);
             }
         }
-        return OrdersResult<OrderNotificationDto>.Success(ToNotificationDto(row, existing));
+        return OrdersResult<OrderNotificationDto>.Success(
+            ToNotificationDto(row, existing, await NotificationTableNameAsync(row, ct)));
     }
 
     public async Task<OrdersResult<int>> MarkAllOrderNotificationsReadAsync(
@@ -224,13 +230,53 @@ public sealed partial class OrderService
         return reads.ToDictionary(x => x.NotificationId);
     }
 
-    private static OrderNotificationDto ToNotificationDto(
-        OrderNotification row, IReadOnlyDictionary<Guid, OrderNotificationRead> callerReads)
-        => ToNotificationDto(row,
-            callerReads.TryGetValue(row.Id, out var read) ? read : null);
+    /// <summary>Table names for pre-snapshot notifications, keyed by
+    /// notification id: the order's snapshot first, then the live
+    /// Store name — batch reads only, never an N+1.</summary>
+    private async Task<IReadOnlyDictionary<Guid, string>> NotificationTableNamesAsync(
+        IReadOnlyList<OrderNotification> rows, CancellationToken ct)
+    {
+        var legacy = rows.Where(r => r.TableNameSnapshot is null
+            && r.OrderType == OrderType.DineIn).ToArray();
+        if (legacy.Length == 0) return new Dictionary<Guid, string>();
+        var orderIds = legacy.Select(r => r.OrderId).Distinct().ToArray();
+        var orders = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => orderIds.Contains(x.Id))
+            .Select(x => new { x.Id, x.TenantId, x.TableId, x.TableNameSnapshot })
+            .ToListAsync(ct);
+        var byOrder = orders.ToDictionary(x => x.Id);
+        var liveNames = await LiveTableNamesAsync(
+            legacy[0].TenantId,
+            orders.Where(o => o.TableNameSnapshot is null).Select(o => o.TableId), ct);
+        var result = new Dictionary<Guid, string>();
+        foreach (var row in legacy)
+        {
+            if (!byOrder.TryGetValue(row.OrderId, out var order)) continue;
+            var name = order.TableNameSnapshot
+                ?? (order.TableId is { } tableId
+                    && liveNames.TryGetValue(tableId, out var live) ? live : null);
+            if (name is not null) result[row.Id] = name;
+        }
+        return result;
+    }
 
-    private static OrderNotificationDto ToNotificationDto(OrderNotification row, OrderNotificationRead? callerRead)
+    private async Task<string?> NotificationTableNameAsync(OrderNotification row, CancellationToken ct)
+    {
+        if (row.TableNameSnapshot is not null) return row.TableNameSnapshot;
+        var names = await NotificationTableNamesAsync(new[] { row }, ct);
+        return names.TryGetValue(row.Id, out var name) ? name : null;
+    }
+
+    private static OrderNotificationDto ToNotificationDto(
+        OrderNotification row, IReadOnlyDictionary<Guid, OrderNotificationRead> callerReads,
+        string? tableName = null)
+        => ToNotificationDto(row,
+            callerReads.TryGetValue(row.Id, out var read) ? read : null, tableName);
+
+    private static OrderNotificationDto ToNotificationDto(
+        OrderNotification row, OrderNotificationRead? callerRead, string? tableName = null)
         => new(row.Id, row.Kind, row.OrderId, row.OrderNumber, row.BranchId, row.Channel,
             row.OrderType, row.Total, row.Currency, row.CreatedAtUtc,
-            callerRead is not null, callerRead?.ReadAtUtc, row.IsPossibleDuplicate);
+            callerRead is not null, callerRead?.ReadAtUtc, row.IsPossibleDuplicate,
+            tableName);
 }

@@ -191,7 +191,7 @@ public static class StartupComposition
                     // creating migrations; + reusable add-on groups
                     // (2026-12-16): CAT_ProductModifierGroups +
                     // CAT_BranchModifierOverrides, likewise.
-                    const int expectedPolicedTables = 70; // + delivery zones + store boundary (2026-12-16), policied in their creating migrations
+                    const int expectedPolicedTables = 71; // + delivery zones + store boundary + branch dine-in verification (2026-12-16), policied in their creating migrations
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches

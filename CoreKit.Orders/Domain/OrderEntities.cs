@@ -114,6 +114,29 @@ public sealed class Order
     public Guid? TableSessionId { get; set; }
     /// <summary>The table this dine-in order was placed for.</summary>
     public Guid? TableId { get; set; }
+    /// <summary>Table name AS SOLD (2026-12-16), frozen at placement
+    /// on both the QR and staff paths — renaming, deactivating or
+    /// reusing the table name never rewrites order history. Null on
+    /// non-dine-in and pre-snapshot orders (DTOs fall back to the
+    /// live name for those).</summary>
+    public string? TableNameSnapshot { get; set; }
+    /// <summary>Section name as sold, beside TableNameSnapshot.</summary>
+    public string? SectionNameSnapshot { get; set; }
+    /// <summary>Dine-in verification outcome at QR placement
+    /// (not_required | verified | uncertain | denied | unavailable).
+    /// Null on non-dine-in orders. NO raw guest coordinates or
+    /// distance are ever stored.</summary>
+    public string? DineInVerificationOutcome { get; set; }
+    /// <summary>The branch policy in effect at placement
+    /// (qr_only | check | strict); null for staff-placed dine-in
+    /// orders (staff presence is the verification) and non-dine-in.</summary>
+    public string? DineInVerificationPolicy { get; set; }
+    /// <summary>The fix's accuracy radius, rounded to whole metres,
+    /// when a usable fix was evaluated.</summary>
+    public int? DineInAccuracyMeters { get; set; }
+    /// <summary>When the fix verified inside the area; null unless
+    /// the outcome is verified.</summary>
+    public DateTime? DineInVerifiedAtUtc { get; set; }
     /// <summary>The customer's stated payment intent, snapshotted at
     /// placement (D-125, B-07): validated against the branch's
     /// payment-method settings before the insert and never rewritten.

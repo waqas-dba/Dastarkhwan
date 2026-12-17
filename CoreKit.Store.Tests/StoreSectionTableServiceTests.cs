@@ -437,10 +437,14 @@ public sealed class StoreSectionTableServiceTests : IDisposable
         Assert.True((await Service().CreateTableAsync(branch.Id, new CreateBranchTableRequest("T-1"))).IsSuccess);
 
         // Service-bypassing insert: the partial unique index itself arbitrates
-        // (provable on SQLite — filtered indexes are real there).
+        // (provable on SQLite — filtered indexes are real there). The index
+        // is on (BranchId, NormalizedName), so the raw row must carry the
+        // normalized form the service would have written ("T-1" here);
+        // leaving it at the entity default (empty) would not collide.
         _db.BranchTables.Add(new CoreKit.Store.Domain.BranchTable
         {
-            Id = Guid.NewGuid(), BranchId = branch.Id, Name = "T-1", IsActive = true,
+            Id = Guid.NewGuid(), BranchId = branch.Id, Name = "T-1",
+            NormalizedName = "T-1", IsActive = true,
             CreatedAtUtc = _time.GetUtcNow().UtcDateTime
         });
         await Assert.ThrowsAsync<DbUpdateException>(() => _db.SaveChangesAsync());

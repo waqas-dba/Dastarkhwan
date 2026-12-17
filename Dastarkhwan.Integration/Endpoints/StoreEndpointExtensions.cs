@@ -228,6 +228,18 @@ public static class StoreEndpointExtensions
         group.MapPut("/branches/{branchId:guid}/session-settings", async (Guid branchId, UpdateBranchSessionSettingsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchSessionSettingsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Branch dine-in verification (table ordering, 2026-12-16): the
+        // area + policy a QR guest's phone location is checked against.
+        // Same any-of discipline as the table surface (tables.view |
+        // store.view reads, tables.manage | store.manage writes); the
+        // service re-checks branch scope, Closed freeze and the
+        // ordering.dine_in entitlement for enabling a check.
+        group.MapGet("/branches/{branchId:guid}/dine-in-verification", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetBranchDineInVerificationAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("tables.view", "store.view");
+        group.MapPut("/branches/{branchId:guid}/dine-in-verification", async (Guid branchId, SaveBranchDineInVerificationRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SaveBranchDineInVerificationAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         // Branch sections & tables (ST-08, STR-API-003): dumb-label sections and
         // furniture tables under the branch. D-146A: reads accept tables.view
         // OR store.view, writes tables.manage OR store.manage (fresh +
@@ -271,8 +283,13 @@ public static class StoreEndpointExtensions
         group.MapGet("/branches/{branchId:guid}/tables/{tableId:guid}/qr", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.GetTableQrAsync(branchId, tableId, ct)))
             .RequireAuthorization().RequireAccessPermissionAny("tables.view", "store.view");
-        group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
-            ToHttp(await service.IssueTableQrAsync(branchId, tableId, ct)))
+        group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr", async (Guid branchId, Guid tableId, HttpContext http, IStoreService service, CancellationToken ct) =>
+        {
+            // The one response carrying a raw token: never cached
+            // (2026-12-16 hardening; the image endpoints already are).
+            NoStore(http);
+            return ToHttp(await service.IssueTableQrAsync(branchId, tableId, ct));
+        })
             .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/revoke", async (Guid branchId, Guid tableId, RevokeBranchTableQrRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.RevokeTableQrAsync(branchId, tableId, request ?? new RevokeBranchTableQrRequest(), ct)))
@@ -290,6 +307,7 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapPost("/qr", async (HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
         {
+            NoStore(http); // raw token in the body: never cached
             // M4: validate the payload base BEFORE issuing/rotating — a
             // missing production BaseUrl must fail without killing the
             // printed code already in use.
@@ -308,6 +326,7 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapPost("/branches/{branchId:guid}/qr", async (Guid branchId, HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
         {
+            NoStore(http); // raw token in the body: never cached
             var qrBaseUrl = ResolveQrBaseUrl(http, options); // M4: before rotate
             var result = await service.IssueBranchQrAsync(branchId, ct);
             return result.IsSuccess
@@ -494,33 +513,8 @@ public static class StoreEndpointExtensions
             // "token" costs a few KB of memory at most. The resolver's own
             // syntactic gate then rejects anything that is not exactly a token,
             // at zero query cost.
-            if (http.Request.ContentLength is > 4096) return QrInvalid();
-            string? token = null;
-            try
-            {
-                using var buffer = new MemoryStream();
-                var chunk = new byte[1024];
-                int read;
-                while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
-                {
-                    buffer.Write(chunk, 0, read);
-                    if (buffer.Length > 4096) return QrInvalid();
-                }
-                using var document = JsonDocument.Parse(buffer.ToArray());
-                if (document.RootElement.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var property in document.RootElement.EnumerateObject())
-                    {
-                        if (string.Equals(property.Name, "token", StringComparison.OrdinalIgnoreCase)
-                            && property.Value.ValueKind == JsonValueKind.String)
-                            token = property.Value.GetString();
-                    }
-                }
-            }
-            catch (JsonException)
-            {
-                return QrInvalid();
-            }
+            var (tokenParsed, token) = await ReadTableTokenAsync(http, ct);
+            if (!tokenParsed) return QrInvalid();
             // Shape validation (FluentValidation Stage 4):
             // ValidateTableQrRequestValidator is deliberately RULE-FREE
             // (see its doc comment) — this route is oracle-free by design
@@ -537,7 +531,11 @@ public static class StoreEndpointExtensions
             if (!(await qrValidator.ValidateAsync(new ValidateTableQrRequest(token), ct)).IsValid)
                 return QrInvalid();
             var context = await resolver.ResolveTableContextAsync(token, ct);
-            if (context is null) return QrInvalid();
+            // Honesty fix (2026-12-16): validate enforces the same
+            // digital-menu leg placement does — a table whose store
+            // lost StoreFeatureKeys.DigitalMenu must not validate into a guest
+            // page that can never order. Same identical 404.
+            if (context is null || !context.DigitalMenuEnabled) return QrInvalid();
             // B9: session state + applicable rates/fees ride the validate
             // response, so the guest page need not probe the bill for state
             // nor fetch the public profile for rates (which also fails when
@@ -556,9 +554,80 @@ public static class StoreEndpointExtensions
                 HasOpenSession: sessionState == TableSessionStatus.Open,
                 TaxRatePercent: rates?.TaxRatePercent ?? 0m,
                 ServiceChargeRatePercent: rates?.ServiceChargeRatePercent ?? 0m,
-                DeliveryFeeAmount: deliverySettings?.DeliveryFeeAmount ?? 0m));
+                DeliveryFeeAmount: deliverySettings?.DeliveryFeeAmount ?? 0m,
+                // Dine-in verification summary (2026-12-16): policy +
+                // area mode + accuracy ceiling ONLY — never geometry,
+                // so the guest page knows whether to ask for location
+                // without learning the area it is judged against.
+                Verification: new TableQrVerificationSummary(
+                    context.Verification?.Policy ?? DineInVerificationPolicies.QrOnly,
+                    context.Verification?.AreaMode ?? DineInVerificationAreaModes.Disabled,
+                    context.Verification?.MaxAccuracyMeters ?? 100)));
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        // The table-token menu (2026-12-16): the same published-menu
+        // payload the guest page previously fetched from the public
+        // branch menu, addressed by the QR token instead of the slug —
+        // so a store that is not publicly listed still serves its
+        // seated guests. Token resolution keeps every dine-in leg
+        // (QR/branch/table/store active, ordering.dine_in entitled);
+        // the digital-menu leg is enforced here and again in Catalog;
+        // only public visibility is bypassed. Every failure is the
+        // one identical QrInvalid, and the /qr/table path prefix puts
+        // it in the same 120/min/IP partition as validate.
+        app.MapPost("/qr/table/menu", async (HttpContext http, ITableContextResolver resolver,
+            ICatalogPublicMenu menu, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var (tokenParsed, token) = await ReadTableTokenAsync(http, ct);
+            if (!tokenParsed) return QrInvalid();
+            var context = await resolver.ResolveTableContextAsync(token, ct);
+            if (context is null || !context.DigitalMenuEnabled) return QrInvalid();
+            var result = await menu.GetTableTokenMenuAsync(
+                context.TenantId, context.StoreId, context.StoreName,
+                context.BranchId, context.BranchCode, context.BranchName, ct);
+            return result is null ? QrInvalid() : Results.Ok(result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
+    }
+
+    /// <summary>The bounded hand-parse both table-token routes share
+    /// (the validate route's original discipline): 4 KB cap, JSON
+    /// object, case-insensitive string "token" property. Parsed=false
+    /// for every unreadable/oversized/malformed body — the caller
+    /// answers its one identical failure; a parsed body without a
+    /// usable token yields Token=null and the resolver's syntactic
+    /// gate answers the same.</summary>
+    private static async Task<(bool Parsed, string? Token)> ReadTableTokenAsync(
+        HttpContext http, CancellationToken ct)
+    {
+        if (http.Request.ContentLength is > 4096) return (false, null);
+        string? token = null;
+        try
+        {
+            using var buffer = new MemoryStream();
+            var chunk = new byte[1024];
+            int read;
+            while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+            {
+                buffer.Write(chunk, 0, read);
+                if (buffer.Length > 4096) return (false, null);
+            }
+            using var document = JsonDocument.Parse(buffer.ToArray());
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var property in document.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(property.Name, "token", StringComparison.OrdinalIgnoreCase)
+                        && property.Value.ValueKind == JsonValueKind.String)
+                        token = property.Value.GetString();
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            return (false, null);
+        }
+        return (true, token);
     }
 
     /// <summary>
@@ -831,8 +900,18 @@ public static class StoreEndpointExtensions
     }
 
     private static IResult ToHttp<T>(StoreResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
-            "store", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+        // A successful null value (e.g. "no shop boundary saved yet") must
+        // serialize as an explicit JSON null body. Results.Ok(null) writes
+        // an EMPTY body, which clients read as undefined — React Query then
+        // errors the query ("Query data cannot be undefined") and the
+        // boundary editor showed "could not be loaded" on every branch
+        // without a saved boundary (owner live bug, 2026-12-17).
+        => result.IsSuccess
+            ? result.Value is null
+                ? Results.Content("null", "application/json")
+                : Results.Ok(result.Value)
+            : CanonicalProblem.Create(
+                "store", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
 }
 
 /// <summary>The validate request body SHAPE: the token, and nothing else — the
@@ -858,7 +937,15 @@ public sealed record TableQrValidationResponse(string StoreName, string BranchNa
     // fee carried for completeness). Display only, server-priced placement.
     string SessionStatus = "None", bool HasOpenSession = false,
     decimal TaxRatePercent = 0m, decimal ServiceChargeRatePercent = 0m,
-    decimal DeliveryFeeAmount = 0m);
+    decimal DeliveryFeeAmount = 0m,
+    // Dine-in verification summary (2026-12-16), appended.
+    TableQrVerificationSummary? Verification = null);
+
+/// <summary>What the guest page may know about dine-in verification
+/// (2026-12-16): the policy, the area mode and the accuracy ceiling
+/// — never the geometry. Absent configuration reads
+/// qr_only/disabled/100.</summary>
+public sealed record TableQrVerificationSummary(string Policy, string AreaMode, int MaxAccuracyMeters);
 
 /// <summary>The Web-composition canonical base for minted QR payloads
 /// (A-02, D-134): section "PublicStorefront", key "BaseUrl" — absolute, no

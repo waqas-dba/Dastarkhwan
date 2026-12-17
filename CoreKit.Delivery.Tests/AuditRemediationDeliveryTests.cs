@@ -37,7 +37,11 @@ public sealed class AuditRemediationDeliveryTests
         var ring = Enumerable.Range(0, 201)
             .Select(i => new GeoPointDto(31.5m + i * 0.0001m, 74.3m + (i % 7) * 0.001m))
             .ToArray();
-        Assert.Contains("at most 200", await PolygonError(ring));
+        // Current cap is 100 corners (Delivery:MaxZonePolygonPoints
+        // default; the former 200 was superseded by the zones round).
+        // The ring also self-crosses: the cap must be reported first,
+        // before the O(n^2) self-intersection check.
+        Assert.Contains("at most 100", await PolygonError(ring));
     }
 
     [Fact]

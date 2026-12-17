@@ -190,6 +190,9 @@ public sealed class SharePreviewTests
         // Brand/table previews stay generic: no structured data.
         Assert.Null(SharePreviewTagBuilder.Brand("https://x.example", "/").JsonLd);
         Assert.Null(SharePreviewTagBuilder.Table("https://x.example", "/t/abc").JsonLd);
+        // The raw table token is never echoed into og:url (2026-12-16).
+        Assert.Equal("https://x.example/t/",
+            SharePreviewTagBuilder.Table("https://x.example", "/t/abc").PageUrl);
     }
 
     [Fact]

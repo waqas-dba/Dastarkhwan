@@ -338,10 +338,13 @@ public sealed class FakeTableContextResolver : ITableContextResolver
     public List<string?> Calls { get; } = new();
 
     public TableContextDto AddTable(string token, Guid tenantId, Guid storeId, Guid branchId, Guid tableId,
-        string slug = "al-noor", string branchCode = "main", bool digitalMenuEnabled = true)
+        string slug = "al-noor", string branchCode = "main", bool digitalMenuEnabled = true,
+        BranchDineInVerificationDto? verification = null,
+        string tableName = "Table 1", string? sectionName = null)
     {
         var context = new TableContextDto(tenantId, storeId, slug, "Al Noor",
-            branchId, branchCode, "Main Branch", tableId, "Table 1", null, null, digitalMenuEnabled);
+            branchId, branchCode, "Main Branch", tableId, tableName, null, sectionName,
+            digitalMenuEnabled, verification);
         _contexts[token] = context;
         return context;
     }
@@ -382,6 +385,18 @@ public sealed class FakeBranchTableResolver : IBranchTableResolver
         if (_names.TryGetValue((tenantId, branchId, tableId), out var name))
             return Task.FromResult<string?>(name);
         return Task.FromResult<string?>(Strict ? null : "Table");
+    }
+
+    /// <summary>Batch twin (2026-12-16 snapshot fallback): registered
+    /// names for this tenant only; unregistered ids are absent (the
+    /// real resolver's join answers nothing for them), strict or not.</summary>
+    public Task<IReadOnlyDictionary<Guid, string>> GetTableNamesAsync(
+        Guid tenantId, IReadOnlyCollection<Guid> tableIds, CancellationToken ct = default)
+    {
+        IReadOnlyDictionary<Guid, string> result = _names
+            .Where(kv => kv.Key.TenantId == tenantId && tableIds.Contains(kv.Key.TableId))
+            .ToDictionary(kv => kv.Key.TableId, kv => kv.Value);
+        return Task.FromResult(result);
     }
 }
 

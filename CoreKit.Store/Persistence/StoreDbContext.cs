@@ -44,6 +44,7 @@ public sealed class StoreDbContext : DbContext
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
     public DbSet<StoreBoundary> Boundaries => Set<StoreBoundary>();
+    public DbSet<BranchDineInVerification> BranchDineInVerifications => Set<BranchDineInVerification>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -230,11 +231,14 @@ public sealed class StoreDbContext : DbContext
             e.ToTable("STO_BranchSections");
             e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.NormalizedName).HasMaxLength(160).IsRequired();
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // A section's name is taken within its branch for as long as the
             // section exists — active or not (STR-DB-004 states this unique
-            // without the active-only qualifier it gives tables; rename frees it).
-            e.HasIndex(x => new { x.BranchId, x.Name }).IsUnique();
+            // without the active-only qualifier it gives tables; rename frees
+            // it). On the NORMALIZED name (2026-12-16) so case/whitespace
+            // variants are duplicates structurally, races included.
+            e.HasIndex(x => new { x.BranchId, x.NormalizedName }).IsUnique();
             e.HasAlternateKey(x => new { x.BranchId, x.Id });
             e.HasOne(x => x.Branch).WithMany(x => x.Sections).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
         });
@@ -251,12 +255,15 @@ public sealed class StoreDbContext : DbContext
             });
             e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
+            e.Property(x => x.NormalizedName).HasMaxLength(160).IsRequired();
             e.Property(x => x.Notes).HasMaxLength(500);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // Unique among ACTIVE tables only (STR-FR-021): deactivation frees
             // the name for reuse. Bare-boolean filter — the portable form the
-            // ST-06 special-hours marker index already ships.
-            e.HasIndex(x => new { x.BranchId, x.Name }).IsUnique().HasFilter("\"IsActive\"");
+            // ST-06 special-hours marker index already ships. On the
+            // NORMALIZED name (2026-12-16): case/whitespace variants are
+            // duplicates structurally, races included.
+            e.HasIndex(x => new { x.BranchId, x.NormalizedName }).IsUnique().HasFilter("\"IsActive\"");
             e.HasIndex(x => new { x.BranchId, x.IsActive });
             e.HasIndex(x => new { x.BranchId, x.SectionId });
             e.HasOne(x => x.Branch).WithMany(x => x.Tables).HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Cascade);
@@ -455,6 +462,47 @@ public sealed class StoreDbContext : DbContext
             e.HasIndex(x => x.TenantId);
             // StoreId is a plain value (no FK): the boundary is deleted
             // explicitly on tenant purge, like Delivery's zones.
+        });
+        b.Entity<BranchDineInVerification>(e =>
+        {
+            // Denormalized TenantId carries the fail-closed filter
+            // (STR-SEC-004, tenant-direct for RLS). The anonymous QR
+            // resolver reads it with AsPlatformAdmin + explicit
+            // tenant/branch predicates (the token chain's facts).
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("STO_BranchDineInVerifications", t =>
+            {
+                t.HasCheckConstraint("CK_STO_BranchDineInVerifications_AreaMode",
+                    "\"AreaMode\" IN ('disabled','radius','polygon')");
+                t.HasCheckConstraint("CK_STO_BranchDineInVerifications_Policy",
+                    "\"Policy\" IN ('qr_only','check','strict')");
+                // XOR by mode (the boundary shape precedent): radius
+                // carries centre + metres and no ring; polygon the
+                // ring only; disabled neither. A non-qr_only policy
+                // requires a real area. NULL/range comparisons only —
+                // provider-safe (CAST for the decimal centre ranges).
+                t.HasCheckConstraint("CK_STO_BranchDineInVerifications_Shape",
+                    "(\"AreaMode\" = 'disabled' AND \"CenterLatitude\" IS NULL AND \"CenterLongitude\" IS NULL AND \"RadiusMeters\" IS NULL AND \"PolygonJson\" IS NULL)"
+                    + " OR (\"AreaMode\" = 'radius' AND \"CenterLatitude\" IS NOT NULL AND \"CenterLongitude\" IS NOT NULL AND \"RadiusMeters\" IS NOT NULL AND \"RadiusMeters\" >= 10 AND \"RadiusMeters\" <= 5000 AND \"PolygonJson\" IS NULL)"
+                    + " OR (\"AreaMode\" = 'polygon' AND \"PolygonJson\" IS NOT NULL AND \"CenterLatitude\" IS NULL AND \"CenterLongitude\" IS NULL AND \"RadiusMeters\" IS NULL)");
+                t.HasCheckConstraint("CK_STO_BranchDineInVerifications_PolicyArea",
+                    "\"Policy\" = 'qr_only' OR \"AreaMode\" <> 'disabled'");
+                t.HasCheckConstraint("CK_STO_BranchDineInVerifications_MaxAccuracy",
+                    "\"MaxAccuracyMeters\" >= 10 AND \"MaxAccuracyMeters\" <= 1000");
+                t.HasCheckConstraint("CK_STO_BranchDineInVerifications_CenterRange",
+                    "(\"CenterLatitude\" IS NULL OR (CAST(\"CenterLatitude\" AS NUMERIC) >= -90 AND CAST(\"CenterLatitude\" AS NUMERIC) <= 90))"
+                    + " AND (\"CenterLongitude\" IS NULL OR (CAST(\"CenterLongitude\" AS NUMERIC) >= -180 AND CAST(\"CenterLongitude\" AS NUMERIC) <= 180))");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.AreaMode).HasMaxLength(16).IsRequired();
+            e.Property(x => x.Policy).HasMaxLength(16).IsRequired();
+            e.Property(x => x.CenterLatitude).HasPrecision(9, 6);
+            e.Property(x => x.CenterLongitude).HasPrecision(9, 6);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // ONE verification configuration per branch.
+            e.HasIndex(x => x.BranchId).IsUnique();
+            e.HasIndex(x => x.TenantId);
+            // BranchId is a plain value (no FK), the boundary posture.
         });
     }
 }

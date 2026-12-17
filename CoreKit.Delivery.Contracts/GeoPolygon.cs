@@ -100,6 +100,54 @@ public static class GeoPolygon
         return inside;
     }
 
+    /// <summary>Shortest distance in metres from a point to the ring
+    /// (the polygon boundary), for accuracy-aware containment checks
+    /// (dine-in verification): a point inside whose distance to the
+    /// ring exceeds the GPS accuracy radius is certainly inside, and
+    /// symmetrically outside; anything closer is uncertain. Computed
+    /// in a local equirectangular projection centred on the point
+    /// (x scaled by cos(latitude)) — at building/neighbourhood scale
+    /// the distortion is far below GPS accuracy. A ring with fewer
+    /// than 3 points has no boundary: positive infinity (callers
+    /// treat the verdict as uncertain / fail closed).</summary>
+    public static double DistanceToRingMeters(
+        IReadOnlyList<GeoPointDto>? polygon, decimal latitude, decimal longitude)
+    {
+        if (polygon is null || polygon.Count < 3) return double.PositiveInfinity;
+        var ring = polygon.Count > 3 && polygon[0] == polygon[^1]
+            ? polygon.Take(polygon.Count - 1).ToArray()
+            : polygon.ToArray();
+        if (ring.Length < 3) return double.PositiveInfinity;
+        const double earthRadiusMeters = 6371008.8;
+        var lat0 = (double)latitude * Math.PI / 180d;
+        var cosLat = Math.Cos(lat0);
+        (double X, double Y) Project(GeoPointDto point) => (
+            earthRadiusMeters * cosLat * ((double)point.Longitude - (double)longitude) * Math.PI / 180d,
+            earthRadiusMeters * ((double)point.Latitude - (double)latitude) * Math.PI / 180d);
+        var best = double.PositiveInfinity;
+        for (var i = 0; i < ring.Length; i++)
+        {
+            var a = Project(ring[i]);
+            var b = Project(ring[(i + 1) % ring.Length]);
+            best = Math.Min(best, PointToSegmentMeters(a, b));
+        }
+        return best;
+    }
+
+    /// <summary>Distance from the origin (the projected query point)
+    /// to segment a-b, clamped to the segment's endpoints.</summary>
+    private static double PointToSegmentMeters((double X, double Y) a, (double X, double Y) b)
+    {
+        var dx = b.X - a.X;
+        var dy = b.Y - a.Y;
+        var lengthSquared = dx * dx + dy * dy;
+        var t = lengthSquared == 0d ? 0d
+            : Math.Clamp(-(a.X * dx + a.Y * dy) / lengthSquared, 0d, 1d);
+        var px = a.X + t * dx;
+        var py = a.Y + t * dy;
+        return Math.Sqrt(px * px + py * py);
+    }
+
     /// <summary>Shared ring validation (delivery zones + store boundary):
     /// at least 3 distinct points, at most maxDistinctPoints distinct
     /// corners (a stored ring over the cap is grandfathered — it may be
@@ -111,6 +159,12 @@ public static class GeoPolygon
     {
         if (polygon is null) return "A delivery polygon is required.";
         if (polygon.Count < 3) return "A delivery polygon must have at least three points.";
+        // ORDER IS LOAD-BEARING: the count cap is judged before every
+        // shape check below, in particular the O(n^2) self-intersection
+        // scan — an oversize ring is refused for its size, cheaply,
+        // whatever else is wrong with it. Callers must pass the STORED
+        // ring's size as grandfatheredDistinct, never the supplied
+        // ring's own (that would grandfather any size past the cap).
         // Hard ceiling regardless of cap/grandfathering (config clamps at
         // 500, the former cap was 200): bounds the O(n^2) self-intersection
         // check even when a validator passes the ring's own size as the

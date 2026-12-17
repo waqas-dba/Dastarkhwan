@@ -80,6 +80,23 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                   select table.Name)
             .FirstOrDefaultAsync(ct);
 
+    /// <summary>Batch twin (table-name snapshot fallback): one query
+    /// for a page of table ids, same tenant predicate through the
+    /// branch join; foreign/missing ids are absent from the map.</summary>
+    public async Task<IReadOnlyDictionary<Guid, string>> GetTableNamesAsync(
+        Guid tenantId, IReadOnlyCollection<Guid> tableIds, CancellationToken ct = default)
+    {
+        if (tableIds.Count == 0) return new Dictionary<Guid, string>();
+        var ids = tableIds.Distinct().ToArray();
+        var rows = await (from table in _db.BranchTables.AsNoTracking()
+                          join branch in _db.Branches.AsPlatformAdmin().AsNoTracking()
+                              on table.BranchId equals branch.Id
+                          where ids.Contains(table.Id) && branch.TenantId == tenantId
+                          select new { table.Id, table.Name })
+            .ToListAsync(ct);
+        return rows.ToDictionary(x => x.Id, x => x.Name);
+    }
+
     // Ordering settings (D-118, F1): the branch's delivery fee/radius and
     // location marker, composed with the PARENT STORE's tax rate in one
     // flat shape — the store leg is a second indexed probe on the branch's
@@ -335,10 +352,21 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         var digitalMenu = await _entitlements.HasFeatureAsync(
             chain.BranchTenantId, StoreFeatureKeys.DigitalMenu, ct);
 
+        // Dine-in verification configuration (2026-12-16), composed
+        // for the placement evaluator + validate summary. Explicit
+        // tenant/branch predicates from the verified chain; an
+        // absent row is disabled + qr_only (null here).
+        var verificationRow = await _db.BranchDineInVerifications.AsPlatformAdmin().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == chain.BranchTenantId
+                && x.BranchId == chain.BranchId, ct);
+
         return new TableContextDto(chain.BranchTenantId, chain.StoreId, chain.StoreSlug, chain.StoreName,
             chain.BranchId, chain.BranchCode, chain.BranchName,
             chain.TableId, chain.TableName, chain.SectionId, chain.SectionName,
-            digitalMenu);
+            digitalMenu,
+            verificationRow is null
+                ? null
+                : StoreService.ToDineInVerificationDto(verificationRow));
     }
 
     // Store/branch QR resolution (A-02, PRD §2.2, D-134): the table

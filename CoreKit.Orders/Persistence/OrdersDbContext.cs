@@ -129,6 +129,13 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.DeliveryLongitude).HasPrecision(9, 6);
             e.Property(x => x.DeliveryDistanceKm).HasPrecision(18, 2);
             e.Property(x => x.DeliveryZoneName).HasMaxLength(80);
+            // Table + verification snapshots (2026-12-16): names match
+            // the Store name length; outcome/policy are closed
+            // vocabularies (longest: "not_required" / "qr_only").
+            e.Property(x => x.TableNameSnapshot).HasMaxLength(160);
+            e.Property(x => x.SectionNameSnapshot).HasMaxLength(160);
+            e.Property(x => x.DineInVerificationOutcome).HasMaxLength(16);
+            e.Property(x => x.DineInVerificationPolicy).HasMaxLength(16);
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.AmountPaid).HasPrecision(18, 2);
             e.Property(x => x.AmountRefunded).HasPrecision(18, 2);
@@ -242,6 +249,7 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.OrderType).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.TableNameSnapshot).HasMaxLength(160);
             e.HasIndex(x => new { x.TenantId, x.ReadAtUtc, x.CreatedAtUtc });
         });
         b.Entity<OrderNotificationRead>(e =>
@@ -269,6 +277,7 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.CustomerName).HasMaxLength(160);
             e.Property(x => x.CustomerPhone).HasMaxLength(20);
+            e.Property(x => x.TableNameSnapshot).HasMaxLength(160);
             e.Property(x => x.CancelReason).HasMaxLength(500);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.BranchId, x.Status });

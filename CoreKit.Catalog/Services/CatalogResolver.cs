@@ -104,6 +104,32 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, live);
     }
 
+    /// <summary>Table-token menu (2026-12-16): the caller resolved
+    /// the QR token through Store (which already judged QR active,
+    /// branch/table/store active and the ordering.dine_in
+    /// entitlement); this read deliberately bypasses ONLY the
+    /// public-visibility leg — a non-public store's seated guests
+    /// still order — and keeps the digital-menu entitlement and
+    /// branch-assignment legs, answering the same null for every
+    /// non-servable state.</summary>
+    public async Task<CatalogPublicMenuDto?> GetTableTokenMenuAsync(
+        Guid tenantId, Guid storeId, string storeName,
+        Guid branchId, string? branchCode, string? branchName,
+        CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var entitlement = await _entitlements.GetEntitlementAsync(
+            tenantId, StoreFeatureKeys.DigitalMenu, ct);
+        if (!(entitlement.Configured && entitlement.Type == EntitlementType.Boolean
+            && entitlement.BooleanValue == true))
+            return null;
+        var (menu, content, _) = await LoadPublishedCoreAsync(tenantId, storeId, branchId, ct);
+        if (menu is null || content is null) return null;
+        var live = await LiveMenuStateAsync(tenantId, storeId, content, ct);
+        return ProjectPublicMenu(storeName, branchCode, branchName, menu, content,
+            branchId, CatalogChannel.DineIn, live);
+    }
+
     /// <summary>Store visibility + the digital-menu entitlement: both legs must
     /// pass, either failing answers null. The entitlement is read through
     /// GetEntitlementAsync and must be Configured ∧ Boolean ∧ true — an

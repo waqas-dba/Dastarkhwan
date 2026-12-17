@@ -1337,6 +1337,22 @@ public interface ICatalogPublicMenu
     /// <paramref name="channel"/> behaves exactly as on
     /// <see cref="GetPublicMenuAsync"/>.</summary>
     Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(string? slug, string? branchCode, CatalogChannel? channel = null, CancellationToken ct = default);
+
+    /// <summary>The dine-in menu behind a table QR token (table
+    /// ordering, 2026-12-16): the SAME payload as
+    /// <see cref="GetPublicBranchMenuAsync"/> with the DineIn
+    /// channel, but addressed by the trusted table context the
+    /// caller resolved from the token — so a store that is not
+    /// publicly listed (IsPublic off) still serves its seated
+    /// guests. The digital-menu entitlement leg and the
+    /// branch-assignment leg still apply; every non-servable state
+    /// answers the same null. Default: not served (implementations
+    /// that cannot judge the legs fail closed).</summary>
+    Task<CatalogPublicMenuDto?> GetTableTokenMenuAsync(
+        Guid tenantId, Guid storeId, string storeName,
+        Guid branchId, string? branchCode, string? branchName,
+        CancellationToken ct = default)
+        => Task.FromResult<CatalogPublicMenuDto?>(null);
 }
 
 /// <summary>One line an order wants to buy: the placement (menu item) it refers

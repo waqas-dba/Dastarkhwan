@@ -45,7 +45,8 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
-                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null))
+                x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null,
+                null, null, x.TableNameSnapshot))
             .ToListAsync(ct);
         return new OrdersPage<OrderSummaryDto>(await EnrichSummariesAsync(tenantId, rows, ct), page, pageSize, totalCount);
     }

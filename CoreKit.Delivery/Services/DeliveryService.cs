@@ -319,15 +319,7 @@ public sealed partial class DeliveryService : IDeliveryService
             return Fail<BranchDeliverySettingsDto>("delivery.validation", "Delivery settings are required.");
         var branch = _branches is null ? null : await _branches.GetBranchAsync(tenantId, branchId, ct);
         if (branch is null) return Fail<BranchDeliverySettingsDto>("delivery.not_found", "Branch was not found.", 404);
-        if (await FirstValidationErrorAsync(_settingsValidator, request, ct) is { } validation)
-            return Fail<BranchDeliverySettingsDto>("delivery.validation", validation);
-
         var row = await SettingsRowAsync(tenantId, branchId, tracking: true, ct);
-        // D-03: a stale settings editor must not silently overwrite.
-        if (request.ExpectedConcurrencyStamp is { } expectedSettings
-            && expectedSettings != (row?.ConcurrencyStamp ?? Guid.Empty))
-            return Fail<BranchDeliverySettingsDto>("delivery.concurrency_conflict",
-                "The delivery settings were changed by someone else; reload and retry.", 409);
         var areaType = NormalizeAreaType(request.DeliveryAreaType)!;
         var effectivePolygon = request.DeliveryPolygon ?? ParsePolygon(row?.PolygonJson);
         if (areaType == DeliveryAreaTypes.Polygon && effectivePolygon is null)
@@ -371,6 +363,31 @@ public sealed partial class DeliveryService : IDeliveryService
             : zones.Count == 0
                 ? ParsePolygon(row?.PolygonJson)?.Distinct().Count() ?? 0
                 : 0;
+        // Cap BEFORE shape (2026-12-16): the settings validator below
+        // shape-checks the ring with its own size grandfathered (it
+        // cannot know the stored ring or the configured cap), so an
+        // oversize self-crossing ring would otherwise be refused for
+        // crossing — after paying the O(n^2) intersection check — and
+        // never reach the service cap check under it. Refuse a supplied
+        // non-echo ring over max(cap, grandfathered) here first, with
+        // GeoPolygon.Validate's own cap wording; an echoed stored ring
+        // stays exempt (fee save), and full shape validation still
+        // runs in the validator + the ValidatePolygon leg below.
+        if (request.DeliveryPolygon is { } suppliedPolygon && !polygonIsEcho)
+        {
+            var distinctCap = Math.Max(MaxPolygonPoints, grandfatheredDistinct);
+            if (suppliedPolygon.Distinct().Count() > distinctCap
+                || suppliedPolygon.Count > distinctCap + 1)
+                return Fail<BranchDeliverySettingsDto>("delivery.validation",
+                    $"A delivery area can have at most {MaxPolygonPoints} corners. Please draw it again with fewer corners.");
+        }
+        if (await FirstValidationErrorAsync(_settingsValidator, request, ct) is { } validation)
+            return Fail<BranchDeliverySettingsDto>("delivery.validation", validation);
+        // D-03: a stale settings editor must not silently overwrite.
+        if (request.ExpectedConcurrencyStamp is { } expectedSettings
+            && expectedSettings != (row?.ConcurrencyStamp ?? Guid.Empty))
+            return Fail<BranchDeliverySettingsDto>("delivery.concurrency_conflict",
+                "The delivery settings were changed by someone else; reload and retry.", 409);
         if (!geometryIsEcho
             && areaType == DeliveryAreaTypes.Polygon && effectivePolygon is not null
             && ValidatePolygon(effectivePolygon, MaxPolygonPoints, grandfatheredDistinct)

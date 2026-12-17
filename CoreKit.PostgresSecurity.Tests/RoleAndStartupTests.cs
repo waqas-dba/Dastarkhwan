@@ -44,8 +44,10 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // Completion program (A5a/A5b): STO_StorefrontConfigs and
             // STO_StoreDomains (both tenant-direct) take store 10 → 12.
             // Store boundary (2026-12-16): STO_StoreBoundaries
-            // (tenant-direct) takes store 12 → 13.
-            Assert.Equal(13, bySchema["store"]);
+            // (tenant-direct) takes store 12 → 13. Branch dine-in
+            // verification (2026-12-16): STO_BranchDineInVerifications
+            // (tenant-direct) takes store 13 → 14.
+            Assert.Equal(14, bySchema["store"]);
             // Deals (2026-12-15): CAT_DealComponents (child-via-parent)
             // takes catalog 13 -> 14. Reusable add-on groups (2026-12-16):
             // CAT_ProductModifierGroups + CAT_BranchModifierOverrides
@@ -85,11 +87,12 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // tokens = 64, + Deals CAT_DealComponents and
         // ORD_OrderItemDealComponents = 66, + reusable add-on groups
         // CAT_ProductModifierGroups and CAT_BranchModifierOverrides
-        // = 68, + delivery zones DEL_DeliveryZones and store boundary
-        // STO_StoreBoundaries (2026-12-16) = 70 (all nine schemas;
-        // 82 tables, 12 unpolicied by design —
+        // = 68, + delivery zones DEL_DeliveryZones, store boundary
+        // STO_StoreBoundaries and branch dine-in verification
+        // STO_BranchDineInVerifications (2026-12-16) = 71 (all nine
+        // schemas; 83 tables, 12 unpolicied by design —
         // see StartupComposition probe inventory).
-        Assert.Equal(70L, (long)(await forced.ExecuteScalarAsync())!);
+        Assert.Equal(71L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

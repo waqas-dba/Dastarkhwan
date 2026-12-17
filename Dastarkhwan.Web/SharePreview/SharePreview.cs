@@ -57,12 +57,15 @@ public static class SharePreviewTagBuilder
         Absolute(baseUrl, pagePath));
 
     /// <summary>Table-QR link preview: deliberately generic — the token is
-    /// never resolved, so the preview cannot leak store/table state.</summary>
+    /// never resolved, so the preview cannot leak store/table state.
+    /// The page URL is the bare /t/ path (2026-12-16 hardening): the
+    /// raw token in pagePath must never be echoed into og:url, where
+    /// link unfurlers and logs would keep a live credential.</summary>
     public static SharePreviewTags Table(string baseUrl, string pagePath) => new(
         "Order at your table — Dastarkhwan",
         "Scan, see the menu and order from your table.",
         Absolute(baseUrl, DefaultImagePath),
-        Absolute(baseUrl, pagePath));
+        Absolute(baseUrl, "/t/"));
 
     /// <summary>Per-store (and optionally per-branch) preview from the public
     /// profile allow-list only: name, short/full description, cover/logo.</summary>

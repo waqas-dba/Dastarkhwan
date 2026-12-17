@@ -68,11 +68,30 @@ public sealed partial class StoreService
         if (store is null)
             return Fail<StoreBoundaryDto>("store.not_found", "This tenant has no store yet.", 404);
         if (ClosedStoreFreeze<StoreBoundaryDto>(store) is { } closed) return closed;
+        var row = await BoundaryRowAsync(store, ct);
+        // Cap BEFORE shape (2026-12-16, delivery-settings twin): the
+        // validator shape-checks with the ring's own size grandfathered
+        // (it cannot know the stored ring or configured cap), so an
+        // oversize self-crossing ring would be refused for crossing
+        // after the O(n^2) check instead of for its size. Refuse a
+        // changed ring over max(cap, stored) first, GeoPolygon's own
+        // cap wording; re-saving the stored ring stays exempt.
+        var storedPolygon = ParseBoundaryPolygon(row?.PolygonJson);
+        if (request.ShapeType?.Trim().ToLowerInvariant() == StoreBoundaryShapeTypes.Polygon
+            && request.Polygon is { } suppliedPolygon
+            && !(storedPolygon is not null && suppliedPolygon.SequenceEqual(storedPolygon)))
+        {
+            var distinctCap = Math.Max(_maxBoundaryPolygonPoints,
+                storedPolygon?.Distinct().Count() ?? 0);
+            if (suppliedPolygon.Distinct().Count() > distinctCap
+                || suppliedPolygon.Count > distinctCap + 1)
+                return Fail<StoreBoundaryDto>("store.validation",
+                    $"A delivery area can have at most {_maxBoundaryPolygonPoints} corners. Please draw it again with fewer corners.");
+        }
         if (await FirstValidationErrorAsync(_saveBoundaryValidator, request, ct) is { } validation)
             return Fail<StoreBoundaryDto>("store.validation", validation);
 
-        var shape = request.ShapeType.Trim().ToLowerInvariant();
-        var row = await BoundaryRowAsync(store, ct);
+        var shape = request.ShapeType!.Trim().ToLowerInvariant(); // validator above guarantees a shape
         if (request.ExpectedConcurrencyStamp is { } expected
             && expected != (row?.ConcurrencyStamp ?? Guid.Empty))
             return Fail<StoreBoundaryDto>("store.concurrency_conflict",

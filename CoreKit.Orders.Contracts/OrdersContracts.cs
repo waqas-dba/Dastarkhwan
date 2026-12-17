@@ -303,7 +303,13 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     // Delivery zone snapshot at placement, appended: matched zone id
     // (historical value, no FK to the live zone) + name as sold. Zone
     // edit/delete never rewrites these.
-    Guid? DeliveryZoneId = null, string? DeliveryZoneName = null);
+    Guid? DeliveryZoneId = null, string? DeliveryZoneName = null,
+    // Table snapshot (2026-12-16), appended: the table/section names
+    // AS SOLD (snapshot-first; legacy rows fall back to the live
+    // name) plus the dine-in verification outcome/policy snapshotted
+    // at QR placement. Null on non-dine-in orders.
+    string? TableName = null, string? SectionName = null,
+    string? DineInVerificationOutcome = null, string? DineInVerificationPolicy = null);
 
 /// <summary>Live order counts by status (PERF-04): one grouped query,
 /// explicit fields so the wire shape never depends on enum-key
@@ -324,7 +330,10 @@ public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
     // Incremental polling cursor legs, appended: when the order last
     // changed and its concurrency stamp, so list consumers can detect
     // changes without opening every order.
-    DateTime? UpdatedAtUtc = null, Guid? ConcurrencyStamp = null);
+    DateTime? UpdatedAtUtc = null, Guid? ConcurrencyStamp = null,
+    // Table snapshot (2026-12-16), appended: dine-in table name as
+    // sold (legacy fallback: live name). Null otherwise.
+    string? TableName = null);
 
 /// <summary>Incremental order-changes feed for ~5s polling: summaries whose
 /// (UpdatedAtUtc ?? CreatedAtUtc, Id) is after the caller's cursor, oldest
@@ -351,7 +360,9 @@ public sealed record OrderListQuery(OrderStatus? Status = null, OrderChannel? Ch
 /// </summary>
 public sealed record KitchenOrderDto(Guid Id, string OrderNumber, OrderType OrderType,
     OrderStatus Status, string CustomerName, string? Notes, DateTime CreatedAtUtc,
-    IReadOnlyList<OrderItemDto> Items);
+    IReadOnlyList<OrderItemDto> Items,
+    // Table snapshot (2026-12-16), appended: which table to serve.
+    string? TableName = null);
 
 /// <summary>The kitchen queue answer (B7, 2026-12-11): the bounded oldest-
 /// first page of live orders PLUS the truncation signal — TotalCount is the
@@ -528,7 +539,9 @@ public sealed record OrderReceiptDto(Guid OrderId, string OrderNumber, Guid Bran
     // D-125 (B-07): the placement-time payment intent snapshot, appended —
     // the receipt's "to pay: …" line renders from this (e.g. cash on
     // delivery). Null when the placement stated no intent.
-    OrderPaymentIntent? PaymentIntent = null);
+    OrderPaymentIntent? PaymentIntent = null,
+    // Table snapshot (2026-12-16), appended.
+    string? TableName = null);
 
 /// <summary>One modifier on a public receipt line (D-119 review fix-up):
 /// name and price delta AS SOLD only — deliberately NO ModifierId, so the
@@ -631,7 +644,9 @@ public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, G
     DateTime CreatedAtUtc, bool IsRead, DateTime? ReadAtUtc,
     // D-126 (B-15): the soft duplicate flag rides the NewOrder notification,
     // appended.
-    bool IsPossibleDuplicate = false);
+    bool IsPossibleDuplicate = false,
+    // Table snapshot (2026-12-16), appended: dine-in table name.
+    string? TableName = null);
 
 // ---------------------------------------------------------------------------
 // Dine-in table sessions (D-121, F5 — PRD §2.4/§6; amends D-004)
@@ -712,7 +727,10 @@ public sealed record TableSessionDto(Guid Id, Guid BranchId, Guid TableId, Table
     // D-126 (B-14/B-13): the snapshotted expiry and the waiter-assignment
     // audit (who + when), appended.
     DateTime? ExpiresAtUtc = null, DateTime? WaiterAssignedAtUtc = null,
-    Guid? WaiterAssignedByUserId = null);
+    Guid? WaiterAssignedByUserId = null,
+    // Table snapshot (2026-12-16), appended: the table name as it
+    // was when the session opened (legacy fallback: live name).
+    string? TableName = null);
 
 /// <summary>
 /// Reassigns the waiter of a table session (D-126, B-13 — PRD §5's
@@ -800,7 +818,18 @@ public sealed record TableSessionDetailDto(TableSessionDto Session, TableSession
 /// </summary>
 public sealed record PublicDineInOrderRequest(string Token, IReadOnlyList<OrderLineRequest> Lines,
     string CustomerName, string CustomerPhone, string IdempotencyKey,
-    decimal? ExpectedTotal = null, string? Notes = null);
+    decimal? ExpectedTotal = null, string? Notes = null,
+    // Dine-in verification (2026-12-16), appended optional: the
+    // guest phone's fix and how location permission went
+    // (granted | denied | unavailable | unsupported). Evaluated
+    // only after token + session validate; raw coordinates are
+    // never stored — outcome/policy/rounded accuracy snapshot.
+    DineInLocationDto? Location = null, string? LocationStatus = null);
+
+/// <summary>One browser geolocation fix as the guest page reports
+/// it: coordinates in decimal degrees and the accuracy radius in
+/// metres (the browser's own figure, validated server-side).</summary>
+public sealed record DineInLocationDto(decimal Latitude, decimal Longitude, decimal AccuracyMeters);
 
 // ---------------------------------------------------------------------------
 // Transitions and payments

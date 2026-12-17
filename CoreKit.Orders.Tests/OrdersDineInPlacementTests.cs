@@ -262,15 +262,19 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-table-name"));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
+        // Snapshot-first (2026-12-16): the QR placement snapshots the
+        // table name from the server-resolved token context ("Table 1",
+        // the fake's registered name); the live resolver name ("5"
+        // above, as if renamed after placement) must NOT rewrite the
+        // receipt. Clear the call log so the assertion pins the
+        // receipt path: no live resolution happens at all.
+        _tableNames.Calls.Clear();
         var receipt = await s.Service.GetPublicReceiptAsync(
             OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321");
         Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
         Assert.Equal(OrderType.DineIn, receipt.Value!.OrderType);
-        Assert.Equal("5", receipt.Value.TableName);
-        // Resolved under the order's own tenant+branch — the trusted
-        // association, never anything the customer supplied.
-        Assert.Contains(_tableNames.Calls,
-            c => c.TenantId == s.TenantId && c.BranchId == s.BranchId && c.TableId == _tableId);
+        Assert.Equal("Table 1", receipt.Value.TableName);
+        Assert.Empty(_tableNames.Calls);
     }
 
     [Fact]

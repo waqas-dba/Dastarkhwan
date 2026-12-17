@@ -65,4 +65,67 @@ public sealed class GeoPolygonTests
         Assert.False(GeoPolygon.Contains(ell, 31.53m, 74.37m)); // the notch
     }
 
+    // ------------------------------------------------- DistanceToRingMeters
+
+    [Fact]
+    public void Distance_to_ring_at_centre_is_half_the_square_width()
+    {
+        // The ring is square in DEGREES (0.04 x 0.04), not metres: at
+        // latitude 31.52 a degree of longitude is cos(31.52) ~ 0.853 of
+        // a degree of latitude, so the east/west edges are the nearest
+        // ring — 0.02 deg lng ~ 1,896 m, vs ~2,224 m to north/south.
+        var distance = GeoPolygon.DistanceToRingMeters(Square, 31.52m, 74.36m);
+        Assert.InRange(distance, 1850d, 1950d);
+    }
+
+    [Fact]
+    public void Distance_to_ring_east_outside_scales_longitude_by_cos_latitude()
+    {
+        // 0.01 degrees of longitude east of the square at centre
+        // latitude: ~948 m (cos-scaled), materially less than the
+        // ~1,112 m the same 0.01 degrees of latitude measures north.
+        var east = GeoPolygon.DistanceToRingMeters(Square, 31.52m, 74.39m);
+        Assert.InRange(east, 900d, 1000d);
+        var north = GeoPolygon.DistanceToRingMeters(Square, 31.55m, 74.36m);
+        Assert.True(east < north - 100d);
+    }
+
+    [Fact]
+    public void Distance_to_ring_on_an_edge_or_vertex_is_zero()
+    {
+        Assert.InRange(GeoPolygon.DistanceToRingMeters(Square, 31.50m, 74.36m), 0d, 0.01d);
+        Assert.InRange(GeoPolygon.DistanceToRingMeters(Square, 31.54m, 74.38m), 0d, 0.01d);
+    }
+
+    [Fact]
+    public void Distance_to_ring_outside_measures_to_the_nearest_edge()
+    {
+        // 0.01 degrees of latitude north of the square: ~1,112 m.
+        var distance = GeoPolygon.DistanceToRingMeters(Square, 31.55m, 74.36m);
+        Assert.InRange(distance, 1050d, 1180d);
+        // Diagonally outside a corner measures to the corner itself.
+        var corner = GeoPolygon.DistanceToRingMeters(Square, 31.55m, 74.39m);
+        Assert.True(corner > distance);
+    }
+
+    [Fact]
+    public void Distance_to_ring_ignores_a_repeated_closing_point()
+    {
+        var closed = Square.Concat(new[] { Square[0] }).ToArray();
+        Assert.Equal(
+            GeoPolygon.DistanceToRingMeters(Square, 31.52m, 74.36m),
+            GeoPolygon.DistanceToRingMeters(closed, 31.52m, 74.36m), precision: 6);
+    }
+
+    [Fact]
+    public void Distance_to_ring_without_a_ring_is_infinite()
+    {
+        Assert.Equal(double.PositiveInfinity,
+            GeoPolygon.DistanceToRingMeters(null, 31.52m, 74.36m));
+        Assert.Equal(double.PositiveInfinity,
+            GeoPolygon.DistanceToRingMeters(
+                new[] { new GeoPointDto(31.5m, 74.3m), new GeoPointDto(31.5m, 74.4m) },
+                31.52m, 74.36m));
+    }
+
 }

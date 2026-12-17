@@ -31,6 +31,10 @@ public sealed class OrderNotification
     /// for a possible duplicate carries the flag so staff see it in the
     /// inbox without opening the order.</summary>
     public bool IsPossibleDuplicate { get; set; }
+    /// <summary>The order's table-name snapshot (2026-12-16),
+    /// frozen at staging like every fact here. Null on non-dine-in
+    /// and pre-snapshot notifications (DTO fallback via the order).</summary>
+    public string? TableNameSnapshot { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     /// <summary>Legacy tenant-wide read stamp (D-119). Superseded by the
     /// per-user reads table (D-124, B-06): no longer written or read by the

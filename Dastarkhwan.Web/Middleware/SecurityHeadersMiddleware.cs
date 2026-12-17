@@ -38,8 +38,11 @@ public sealed class SecurityHeadersMiddleware
         context.Response.Headers["X-XSS-Protection"] = "0";
 
         // Permit-Policy: explicitly deny dangerous browser features this API does not use.
+        // Geolocation is (self) since 2026-12-16: the dine-in guest page
+        // (same origin) asks the phone for its fix under a branch's
+        // verification policy; no cross-origin embed may.
         context.Response.Headers["Permissions-Policy"] =
-            "camera=(), microphone=(), geolocation=(), payment=()";
+            "camera=(), microphone=(), geolocation=(self), payment=()";
 
         // Cross-Origin resource isolation headers for future hardening (safe defaults for a JSON API).
         context.Response.Headers["Cross-Origin-Opener-Policy"] = "same-origin";

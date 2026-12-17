@@ -33,6 +33,8 @@ public sealed partial class StoreService : ITenantDataPurge
             .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.Boundaries.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await _db.BranchDineInVerifications.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         // Domains/configs/aliases cascade from the store row.
         await _db.Stores.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);

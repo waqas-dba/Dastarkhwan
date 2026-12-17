@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -487,7 +488,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // creation path like the discount. Validated against the branch's
         // payment-method settings (in the ordering-settings read) and
         // snapshotted; the session paths construct this without one.
-        OrderPaymentIntent? PaymentIntent = null);
+        OrderPaymentIntent? PaymentIntent = null,
+        // Table + verification snapshots (2026-12-16): names as sold
+        // and the QR verification verdict, threaded from the two
+        // session paths; the guest fix itself rides only for the
+        // idempotency fingerprint and is never stored.
+        string? TableNameSnapshot = null, string? SectionNameSnapshot = null,
+        string? DineInVerificationOutcome = null, string? DineInVerificationPolicy = null,
+        int? DineInAccuracyMeters = null, DateTime? DineInVerifiedAtUtc = null,
+        DineInLocationDto? DineInLocation = null, string? DineInLocationStatus = null);
 
     public async Task<OrdersResult<OrderDetailDto>> CreateStaffOrderAsync(
         CreateStaffOrderRequest request, CancellationToken ct = default)
@@ -1059,6 +1068,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // placement fact; null for every non-dine-in order.
             TableSessionId = input.TableSessionId,
             TableId = input.TableId,
+            // Table + verification snapshots (2026-12-16): frozen at
+            // placement; no raw guest coordinates anywhere on the row.
+            TableNameSnapshot = input.TableNameSnapshot,
+            SectionNameSnapshot = input.SectionNameSnapshot,
+            DineInVerificationOutcome = input.DineInVerificationOutcome,
+            DineInVerificationPolicy = input.DineInVerificationPolicy,
+            DineInAccuracyMeters = input.DineInAccuracyMeters,
+            DineInVerifiedAtUtc = input.DineInVerifiedAtUtc,
             // Payment intent (D-125, B-07): frozen at placement — a later
             // payment-methods change never rewrites what this customer
             // stated. Informational only; PaymentStatus above stays Unpaid.
@@ -1369,6 +1386,21 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // they will pay is a key reuse, not a replay.
             input.PaymentIntent,
             string.Join(";", lines));
+        // Dine-in verification (2026-12-16): the guest fix + status
+        // are client-supplied details, so a replay that moves them
+        // is a key reuse. The segment is appended ONLY when present,
+        // so fingerprints of every pre-verification order (and of
+        // qr_only orders sending no location) are unchanged.
+        if (input.DineInLocation is not null || input.DineInLocationStatus is not null)
+        {
+            var location = input.DineInLocation;
+            canonical += "|dinein-location:"
+                + (location is null ? "" : string.Join(",",
+                    location.Latitude.ToString(CultureInfo.InvariantCulture),
+                    location.Longitude.ToString(CultureInfo.InvariantCulture),
+                    location.AccuracyMeters.ToString(CultureInfo.InvariantCulture)))
+                + ":" + (input.DineInLocationStatus?.Trim().ToLowerInvariant() ?? "");
+        }
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
@@ -1451,7 +1483,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
                 x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null,
-                x.UpdatedAtUtc, x.ConcurrencyStamp))
+                x.UpdatedAtUtc, x.ConcurrencyStamp, x.TableNameSnapshot))
             .ToListAsync(ct);
         return new OrdersPage<OrderSummaryDto>(await EnrichSummariesAsync(CurrentTenantId.Value, rows, ct), page, pageSize, totalCount);
     }
@@ -1483,7 +1515,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,
                 x.Total, x.Currency, x.AmountPaid, x.CreatedAtUtc, null,
-                x.UpdatedAtUtc, x.ConcurrencyStamp))
+                x.UpdatedAtUtc, x.ConcurrencyStamp, x.TableNameSnapshot))
             .ToListAsync(ct);
         var hasMore = rows.Count > 100;
         if (hasMore) rows.RemoveAt(rows.Count - 1);
@@ -1609,7 +1641,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             order.Payments.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Id)
                 .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
                     p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
-            order.PaymentIntent));
+            order.PaymentIntent,
+            await ResolveTableNameAsync(order, ct)));
     }
 
     /// <summary>The kitchen queue cap (ORD-17 F-8): the oldest 100 live
@@ -1641,9 +1674,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .ToListAsync(ct);
         // The kitchen projection is need-to-know: item snapshots and the
         // customer name only — no payment data, no phone, no address.
+        var liveTableNames = await LiveTableNamesAsync(
+            rows.FirstOrDefault()?.TenantId ?? Guid.Empty,
+            rows.Where(o => o.TableNameSnapshot is null).Select(o => o.TableId), ct);
         var queue = rows.Select(o => new KitchenOrderDto(
             o.Id, o.OrderNumber, o.OrderType, o.OrderStatus, o.CustomerName, o.Notes, o.CreatedAtUtc,
-            o.Items.Select(ProjectItem).ToArray())).ToArray();
+            o.Items.Select(ProjectItem).ToArray(),
+            o.TableNameSnapshot
+                ?? (o.TableId is { } kitchenTableId
+                    && liveTableNames.TryGetValue(kitchenTableId, out var kitchenName)
+                    ? kitchenName : null))).ToArray();
         return OrdersResult<KitchenQueueDto>.Success(new KitchenQueueDto(
             queue, total, total > queue.Length, KitchenQueueCap));
     }
@@ -2171,9 +2211,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // only door, so the oracle-free discipline is unchanged (a
         // wrong phone never reaches this line). Non-dine-in orders
         // and an unwired/unresolvable table answer null.
-        var tableName = order.OrderType == OrderType.DineIn && order.TableId is { } tableId
-            && _tableNames is not null
-            ? await _tableNames.GetTableNameAsync(order.TenantId, order.BranchId, tableId, ct)
+        var tableName = order.OrderType == OrderType.DineIn
+            ? await ResolveTableNameAsync(order, ct)
             : null;
         return OrdersResult<PublicOrderReceiptDto>.Success(new PublicOrderReceiptDto(
             order.OrderNumber, branch?.Name ?? string.Empty,
@@ -2420,9 +2459,48 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             : (FulfillmentStatus)(int)DeliveryStatus.AwaitingDispatch;
     }
 
+    /// <summary>Table name for one order: the placement snapshot
+    /// first (rename-proof history), the live Store name only for
+    /// pre-snapshot rows.</summary>
+    private async Task<string?> ResolveTableNameAsync(Order order, CancellationToken ct)
+        => order.TableNameSnapshot
+           ?? (order.TableId is { } tableId && _tableNames is not null
+               ? await _tableNames.GetTableNameAsync(order.TenantId, order.BranchId, tableId, ct)
+               : null);
+
+    /// <summary>Batch live table names for snapshot-less rows (one
+    /// Store query for the page, never an N+1).</summary>
+    private async Task<IReadOnlyDictionary<Guid, string>> LiveTableNamesAsync(
+        Guid tenantId, IEnumerable<Guid?> tableIds, CancellationToken ct)
+    {
+        var ids = tableIds.OfType<Guid>().Distinct().ToArray();
+        if (ids.Length == 0 || _tableNames is null || tenantId == Guid.Empty)
+            return new Dictionary<Guid, string>();
+        return await _tableNames.GetTableNamesAsync(tenantId, ids, ct);
+    }
+
     private async Task<IReadOnlyList<OrderSummaryDto>> EnrichSummariesAsync(
         Guid tenantId, IReadOnlyList<OrderSummaryDto> rows, CancellationToken ct)
     {
+        // Table-name fallback for pre-snapshot dine-in rows: one
+        // Orders probe for their table ids + one batch Store read.
+        var legacyIds = rows
+            .Where(r => r.OrderType == OrderType.DineIn && r.TableName is null)
+            .Select(r => r.Id).ToArray();
+        if (legacyIds.Length > 0)
+        {
+            var tableIdsByOrder = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.TenantId == tenantId && legacyIds.Contains(x.Id) && x.TableId != null)
+                .Select(x => new { x.Id, TableId = x.TableId!.Value })
+                .ToDictionaryAsync(x => x.Id, x => x.TableId, ct);
+            var liveNames = await LiveTableNamesAsync(tenantId, tableIdsByOrder.Values.Cast<Guid?>(), ct);
+            if (liveNames.Count > 0)
+                rows = rows.Select(r => r.TableName is null
+                        && tableIdsByOrder.TryGetValue(r.Id, out var tableId)
+                        && liveNames.TryGetValue(tableId, out var name)
+                    ? r with { TableName = name }
+                    : r).ToArray();
+        }
         var deliveryIds = rows.Where(r => r.OrderType == OrderType.Delivery)
             .Select(r => r.Id).ToArray();
         if (deliveryIds.Length == 0 || _delivery is null)
@@ -2495,7 +2573,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             o.PaymentIntent, CustomerWhatsAppUrl(o), o.IsPossibleDuplicate,
             o.DiscountApprovalThresholdPercent, o.DiscountApprovalExercised,
             job?.DispatchedAtUtc, job?.DeliveredAtUtc,
-            o.DeliveryZoneId, o.DeliveryZoneName);
+            o.DeliveryZoneId, o.DeliveryZoneName,
+            await ResolveTableNameAsync(o, ct), o.SectionNameSnapshot,
+            o.DineInVerificationOutcome, o.DineInVerificationPolicy);
     }
 
     /// <summary>The staff one-tap WhatsApp contact for an order's customer

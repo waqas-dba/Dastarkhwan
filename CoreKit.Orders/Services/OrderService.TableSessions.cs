@@ -40,11 +40,31 @@ public sealed partial class OrderService
         return await q.FirstOrDefaultAsync(x => x.Id == sessionId, ct);
     }
 
-    private static TableSessionDto ToSessionDto(TableSession s) => new(
+    private static TableSessionDto ToSessionDto(TableSession s, string? liveTableName = null) => new(
         s.Id, s.BranchId, s.TableId, s.Status, s.WaiterUserId, s.OpenedByUserId,
         s.CustomerName, s.CustomerPhone, s.OpenedAtUtc, s.BillRequestedAtUtc,
         s.ClosedAtUtc, s.ConcurrencyStamp,
-        s.ExpiresAtUtc, s.WaiterAssignedAtUtc, s.WaiterAssignedByUserId);
+        s.ExpiresAtUtc, s.WaiterAssignedAtUtc, s.WaiterAssignedByUserId,
+        // Snapshot-first (2026-12-16); the live name only fills
+        // pre-snapshot sessions.
+        s.TableNameSnapshot ?? liveTableName);
+
+    /// <summary>One session DTO with the legacy live-name fallback.</summary>
+    private async Task<TableSessionDto> SessionDtoAsync(TableSession s, CancellationToken ct)
+        => ToSessionDto(s, s.TableNameSnapshot is null && _tableNames is not null
+            ? await _tableNames.GetTableNameAsync(s.TenantId, s.BranchId, s.TableId, ct)
+            : null);
+
+    /// <summary>A page of session DTOs, one batch live-name read.</summary>
+    private async Task<IReadOnlyList<TableSessionDto>> SessionDtosAsync(
+        IReadOnlyList<TableSession> rows, CancellationToken ct)
+    {
+        var liveNames = await LiveTableNamesAsync(
+            rows.FirstOrDefault()?.TenantId ?? Guid.Empty,
+            rows.Where(r => r.TableNameSnapshot is null).Select(r => (Guid?)r.TableId), ct);
+        return rows.Select(r => ToSessionDto(r,
+            liveNames.TryGetValue(r.TableId, out var name) ? name : null)).ToArray();
+    }
 
     // -----------------------------------------------------------------------
     // Lazy expiry (D-126, B-14)
@@ -163,8 +183,10 @@ public sealed partial class OrderService
         // another branch's table alike; an unwired resolver fails closed.
         // (The D-121 MVP seam accepted any Guid, which let staff block
         // another branch's table and surface its session on the QR bill.)
-        if (_tableNames is null
-            || await _tableNames.GetTableNameAsync(tenantId, branch.BranchId, request.TableId, ct) is null)
+        var openedTableName = _tableNames is null
+            ? null
+            : await _tableNames.GetTableNameAsync(tenantId, branch.BranchId, request.TableId, ct);
+        if (openedTableName is null)
             return Fail<TableSessionDto>(NotFoundCode, "The table was not found.", 404);
         // The branch must be able to serve dine-in right now (entitled ∧
         // configured ∧ open — the same composed Store verdict placement
@@ -204,6 +226,7 @@ public sealed partial class OrderService
             StoreId = store.StoreId,
             BranchId = branch.BranchId,
             TableId = request.TableId,
+            TableNameSnapshot = openedTableName,
             Status = TableSessionStatus.Open,
             WaiterUserId = request.WaiterUserId,
             WaiterAssignedAtUtc = request.WaiterUserId is null ? null : now,
@@ -249,7 +272,7 @@ public sealed partial class OrderService
         var totalCount = await q.CountAsync(ct);
         var rows = await q.OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
-        return new OrdersPage<TableSessionDto>(rows.Select(ToSessionDto).ToArray(), page, pageSize, totalCount);
+        return new OrdersPage<TableSessionDto>(await SessionDtosAsync(rows, ct), page, pageSize, totalCount);
     }
 
     public async Task<OrdersResult<TableSessionDetailDto>> GetTableSessionAsync(
@@ -264,7 +287,7 @@ public sealed partial class OrderService
             return branchGuard;
         session = await ExpireSessionIfPastAsync(session, ct);
         return OrdersResult<TableSessionDetailDto>.Success(
-            new TableSessionDetailDto(ToSessionDto(session), await BuildBillAsync(session, ct)));
+            new TableSessionDetailDto(await SessionDtoAsync(session, ct), await BuildBillAsync(session, ct)));
     }
 
     /// <summary>The running bill: the session's orders projected from their
@@ -364,7 +387,14 @@ public sealed partial class OrderService
             // so a customer can never self-discount (the D-118 rule).
             DiscountType: request.DiscountType, DiscountValue: request.DiscountValue,
             DiscountReason: request.DiscountReason,
-            TableSessionId: session.Id, TableId: session.TableId), ct);
+            TableSessionId: session.Id, TableId: session.TableId,
+            // Table snapshot as sold + not_required (2026-12-16):
+            // staff presence is the verification on this path, so no
+            // policy is read or snapshotted.
+            TableNameSnapshot: session.TableNameSnapshot
+                ?? (_tableNames is null ? null
+                    : await _tableNames.GetTableNameAsync(session.TenantId, session.BranchId, session.TableId, ct)),
+            DineInVerificationOutcome: DineInVerificationOutcomes.NotRequired), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Value, ct));
     }
@@ -388,13 +418,50 @@ public sealed partial class OrderService
         // PlacePublicOrderAsync), collapsing to the identical not-found.
         if (context is null || !context.DigitalMenuEnabled)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // Idempotent replay after close (2026-12-16): a guest whose
+        // phone retries after staff closed the session must get their
+        // EXISTING order back, not the oracle not-found — but only on
+        // an exact key + fingerprint match against an order of THIS
+        // table (the token above must still resolve valid; a revoked
+        // code keeps the identical 404). A non-match falls through to
+        // the normal flow untouched: open session ⇒ the funnel's
+        // idempotency_conflict, closed ⇒ the oracle 404.
+        if (!string.IsNullOrWhiteSpace(request.IdempotencyKey))
+        {
+            var existing = await FindByIdempotencyKeyAsync(context.TenantId, request.IdempotencyKey, ct);
+            if (existing is not null && existing.TableId == context.TableId
+                && existing.TableSessionId is not null)
+            {
+                var replayLines = await ResolvePublicLinesAsync(
+                    context.TenantId, context.StoreId, context.BranchId, request.Lines, ct);
+                var replayPhone = OrdersPhone.Normalize(request.CustomerPhone);
+                if (replayLines.IsSuccess && replayPhone is not null
+                    && !string.IsNullOrWhiteSpace(request.CustomerName))
+                {
+                    var probe = new CreationInput(
+                        context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
+                        OrderChannel.Website, OrderType.DineIn, replayLines.Value!,
+                        request.CustomerName, request.CustomerPhone, request.IdempotencyKey,
+                        request.ExpectedTotal,
+                        DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
+                        ActorUserId: null, OrderActorKind.Customer,
+                        TableSessionId: existing.TableSessionId, TableId: context.TableId,
+                        DineInLocation: request.Location,
+                        DineInLocationStatus: request.LocationStatus);
+                    if (Fingerprint(probe, replayPhone) == existing.IdempotencyFingerprint)
+                        return OrdersResult<PublicOrderPlacementDto>.Success(
+                            new PublicOrderPlacementDto(existing.OrderNumber, existing.OrderStatus));
+                }
+            }
+        }
         // The waiter-activation control (PRD §6): the customer can only ADD
         // to a session staff already opened for this table, and only while
         // it is Open. The lookup names its tenant explicitly (the public
         // plane has no ambient tenant; the session set's filter is bypassed
         // per query, the public-plane discipline).
         var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == context.TenantId && x.TableId == context.TableId
+            .FirstOrDefaultAsync(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId
+                && x.TableId == context.TableId
                 && x.Status == TableSessionStatus.Open, ct);
         if (session is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
@@ -424,13 +491,43 @@ public sealed partial class OrderService
         if (await FirstValidationErrorAsync(_publicDineInValidator, request, ct) is not null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
 
+        // Dine-in verification (2026-12-16), evaluated only now —
+        // token, digital menu, open session, lines and shape all
+        // validated — so its distinct 403 codes can never probe
+        // token/session existence. Raw coordinates are judged in
+        // memory and never stored; the verdict snapshots below.
+        var verdict = DineInVerificationEvaluator.Evaluate(
+            context.Verification,
+            request.Location?.Latitude, request.Location?.Longitude,
+            request.Location?.AccuracyMeters, request.LocationStatus);
+        if (!verdict.Allowed)
+            return Fail<PublicOrderPlacementDto>(verdict.FailureCode!,
+                verdict.FailureCode switch
+                {
+                    DineInVerificationEvaluator.LocationRequiredCode =>
+                        "Please allow location so we can confirm you are at the branch, then try again. If it still does not work, please ask staff for help.",
+                    DineInVerificationEvaluator.OutsideAreaCode =>
+                        "Your phone location looks outside this branch's dine-in area. Please ask staff for help.",
+                    _ =>
+                        "Your phone location is not accurate enough to confirm you are at the branch. Please try again, or ask staff for help.",
+                }, 403);
+
         var created = await CreateOrderAsync(new CreationInput(
             context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
             OrderChannel.Website, OrderType.DineIn, lines.Value!, request.CustomerName,
             request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
             DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
             ActorUserId: null, OrderActorKind.Customer,
-            TableSessionId: session.Id, TableId: context.TableId), ct);
+            TableSessionId: session.Id, TableId: context.TableId,
+            TableNameSnapshot: context.TableName, SectionNameSnapshot: context.SectionName,
+            DineInVerificationOutcome: verdict.Outcome,
+            DineInVerificationPolicy: context.Verification?.Policy
+                ?? DineInVerificationPolicies.QrOnly,
+            DineInAccuracyMeters: verdict.AccuracyMeters,
+            DineInVerifiedAtUtc: verdict.Outcome == DineInVerificationOutcomes.Verified
+                ? UtcNow : null,
+            DineInLocation: request.Location,
+            DineInLocationStatus: request.LocationStatus), ct);
         if (!created.IsSuccess)
         {
             // Eligibility and validator failures collapse to the identical
@@ -670,6 +767,6 @@ public sealed partial class OrderService
             return Fail<TableSessionDto>("orders.concurrency_conflict",
                 "The session was changed by someone else; reload and retry.", 409);
         }
-        return OrdersResult<TableSessionDto>.Success(ToSessionDto(session));
+        return OrdersResult<TableSessionDto>.Success(await SessionDtoAsync(session, ct));
     }
 }

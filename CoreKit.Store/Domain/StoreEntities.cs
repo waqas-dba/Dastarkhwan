@@ -206,6 +206,13 @@ public sealed class BranchSection
     public Guid BranchId { get; set; }
     public StoreBranch Branch { get; set; } = null!;
     public string Name { get; set; } = null!;
+    /// <summary>Duplicate-arbitration form of Name (2026-12-16):
+    /// trimmed, internal whitespace collapsed, upper-invariant —
+    /// maintained by the service on every write and backfilled by
+    /// migration, so the (BranchId, NormalizedName) unique index
+    /// makes case/whitespace-variant duplicates structurally
+    /// impossible, races included.</summary>
+    public string NormalizedName { get; set; } = string.Empty;
     public int DisplayOrder { get; set; }
     public bool IsActive { get; set; } = true;
     public DateTime CreatedAtUtc { get; set; }
@@ -241,6 +248,11 @@ public sealed class BranchTable
     public Guid? SectionId { get; set; }
     public BranchSection? Section { get; set; }
     public string Name { get; set; } = null!;
+    /// <summary>Duplicate-arbitration form of Name — see
+    /// BranchSection.NormalizedName. The partial unique index on
+    /// (BranchId, NormalizedName) WHERE IsActive is the structural
+    /// form of the active-table name rule.</summary>
+    public string NormalizedName { get; set; } = string.Empty;
     public int? Capacity { get; set; }
     public string? Notes { get; set; }
     public bool IsActive { get; set; } = true;
@@ -498,6 +510,41 @@ public sealed class StoreBoundary
     public decimal? RadiusKm { get; set; }
     public string? PolygonJson { get; set; }
     public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>One branch's dine-in verification configuration (table
+/// ordering, 2026-12-16): ONE row per branch (unique BranchId), the
+/// area a QR guest's phone location is checked against at placement
+/// (radius circle in whole metres XOR one drawn polygon, or
+/// disabled) plus the policy (qr_only | check | strict) and the
+/// accuracy ceiling. An absent row means disabled + qr_only — the
+/// pre-verification behaviour, so existing branches need no
+/// backfill. TenantId is denormalized (STR-SEC-004) so the
+/// fail-closed tenant filter applies directly; BranchId is a plain
+/// value (the StoreBoundary posture — no FK, deleted explicitly on
+/// tenant purge). Geometry is configuration only: it is never
+/// projected to guests (validate exposes policy/mode/accuracy).</summary>
+public sealed class BranchDineInVerification
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid BranchId { get; set; }
+    public string AreaMode { get; set; } = DineInVerificationAreaModes.Disabled;
+    public string Policy { get; set; } = DineInVerificationPolicies.QrOnly;
+    public decimal? CenterLatitude { get; set; }
+    public decimal? CenterLongitude { get; set; }
+    /// <summary>Whole metres (10..5000) — building scale, unlike the
+    /// km/2dp radii delivery areas use.</summary>
+    public int? RadiusMeters { get; set; }
+    /// <summary>The ring as JSON [{latitude, longitude}, ...]
+    /// (the wire shape), polygon mode only.</summary>
+    public string? PolygonJson { get; set; }
+    public int MaxAccuracyMeters { get; set; } = 100;
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }

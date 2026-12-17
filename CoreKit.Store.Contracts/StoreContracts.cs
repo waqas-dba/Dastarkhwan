@@ -213,6 +213,64 @@ public sealed record SaveStoreBoundaryRequest(string ShapeType,
     decimal? RadiusKm = null, IReadOnlyList<GeoPointDto>? Polygon = null,
     bool IsActive = true, Guid? ExpectedConcurrencyStamp = null);
 
+/// <summary>Dine-in verification area modes (table ordering,
+/// 2026-12-16): the branch-level area a QR guest's phone location is
+/// checked against. Wire values are these exact strings.</summary>
+public static class DineInVerificationAreaModes
+{
+    public const string Disabled = "disabled";
+    public const string Radius = "radius";
+    public const string Polygon = "polygon";
+}
+
+/// <summary>Dine-in verification policies: qr_only never asks for
+/// location (the pre-verification behaviour); check asks, refuses a
+/// guest certainly outside the area, and lets an uncertain / denied /
+/// unavailable fix order with the outcome snapshotted for staff;
+/// strict refuses unless the fix is certainly inside with accuracy
+/// at most MaxAccuracyMeters.</summary>
+public static class DineInVerificationPolicies
+{
+    public const string QrOnly = "qr_only";
+    public const string Check = "check";
+    public const string Strict = "strict";
+}
+
+/// <summary>The verification outcome snapshotted onto a dine-in order
+/// (never raw guest coordinates). not_required = qr_only/disabled or
+/// a staff-placed order; verified = certainly inside; uncertain =
+/// the accuracy circle straddles the boundary (or accuracy worse
+/// than the branch maximum under check); denied / unavailable = no
+/// usable fix under check.</summary>
+public static class DineInVerificationOutcomes
+{
+    public const string NotRequired = "not_required";
+    public const string Verified = "verified";
+    public const string Uncertain = "uncertain";
+    public const string Denied = "denied";
+    public const string Unavailable = "unavailable";
+}
+
+/// <summary>One polygon corner on the dine-in verification wire:
+/// an object {latitude, longitude} (deliberately NOT the delivery
+/// [lat, lng] array shape — this contract is its own surface).</summary>
+public sealed record DineInPolygonPointDto(decimal Latitude, decimal Longitude);
+
+/// <summary>One branch's dine-in verification configuration. An
+/// absent stored row reads as disabled + qr_only + 100 m. Radius
+/// mode carries centre + RadiusMeters (whole metres, building
+/// scale); polygon mode carries the ring; the unused legs are null.</summary>
+public sealed record BranchDineInVerificationDto(Guid BranchId, string AreaMode, string Policy,
+    decimal? CenterLatitude, decimal? CenterLongitude, int? RadiusMeters,
+    IReadOnlyList<DineInPolygonPointDto>? Polygon, int MaxAccuracyMeters);
+
+/// <summary>The PUT body for the same configuration (branchId rides
+/// the route; a body branchId is accepted and must agree when sent).</summary>
+public sealed record SaveBranchDineInVerificationRequest(string AreaMode, string Policy,
+    decimal? CenterLatitude = null, decimal? CenterLongitude = null,
+    int? RadiusMeters = null, IReadOnlyList<DineInPolygonPointDto>? Polygon = null,
+    int MaxAccuracyMeters = 100, Guid? BranchId = null);
+
 /// <summary>
 /// The store's service-charge rate (D-133, A-05): a percentage, 0–100
 /// with at most two decimal places, carried by its OWN dedicated
@@ -601,7 +659,13 @@ public sealed record TableContextDto(Guid TenantId, Guid StoreId, string StoreSl
     // S-5: store.digital_menu entitlement composed by Store (fail-closed
     // default) so Orders can gate the anonymous QR plane without reading
     // entitlements itself. Staff placement never consults it.
-    bool DigitalMenuEnabled = false);
+    bool DigitalMenuEnabled = false,
+    // Dine-in verification (2026-12-16): the branch's full area +
+    // policy, composed by Store for the placement evaluator and the
+    // validate summary projection (which exposes policy/areaMode/
+    // maxAccuracyMeters only — geometry never leaves this trusted
+    // shape). Null = no row saved = disabled + qr_only.
+    BranchDineInVerificationDto? Verification = null);
 
 /// <summary>
 /// Table-context resolution for other modules (ST-08): given the raw token from
@@ -1225,6 +1289,21 @@ public interface IStoreService
     Task<StoreResult<bool>> DeleteStoreBoundaryAsync(CancellationToken ct = default)
         => Task.FromResult(StoreResult<bool>.Success(true));
 
+    // Branch dine-in verification (2026-12-16): reads tables.view |
+    // store.view, writes tables.manage | store.manage, both
+    // branch-guarded; enabling a non-qr_only policy requires the
+    // ordering.dine_in entitlement. Absent row = disabled + qr_only.
+    Task<StoreResult<BranchDineInVerificationDto>> GetBranchDineInVerificationAsync(
+        Guid branchId, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<BranchDineInVerificationDto>.Success(
+            new BranchDineInVerificationDto(branchId,
+                DineInVerificationAreaModes.Disabled, DineInVerificationPolicies.QrOnly,
+                null, null, null, null, 100)));
+    Task<StoreResult<BranchDineInVerificationDto>> SaveBranchDineInVerificationAsync(
+        Guid branchId, SaveBranchDineInVerificationRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<BranchDineInVerificationDto>.Fail(
+            "store.not_found", "Branch was not found.", 404));
+
     // Service charge (D-133, A-05): the dedicated operation for the
     // store-wide service-charge rate. Fresh store.manage guard; a
     // no-change request succeeds without a save or an audit row (the
@@ -1383,6 +1462,15 @@ public interface IBranchResolver
 public interface IBranchTableResolver
 {
     Task<string?> GetTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default);
+
+    /// <summary>Batch twin for list projections (table-name snapshot
+    /// fallback): table id -> current name for every id that belongs
+    /// to the tenant, in ONE query — never an N+1 of the single read.
+    /// Ids of another tenant (or missing) are simply absent.</summary>
+    Task<IReadOnlyDictionary<Guid, string>> GetTableNamesAsync(
+        Guid tenantId, IReadOnlyCollection<Guid> tableIds, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyDictionary<Guid, string>>(
+            new Dictionary<Guid, string>());
 }
 
 /// <summary>

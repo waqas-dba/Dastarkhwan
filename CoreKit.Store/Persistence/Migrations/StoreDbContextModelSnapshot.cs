@@ -23,6 +23,84 @@ namespace CoreKit.Store.Persistence.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("CoreKit.Store.Domain.BranchDineInVerification", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AreaMode")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal?>("CenterLatitude")
+                        .HasPrecision(9, 6)
+                        .HasColumnType("numeric(9,6)");
+
+                    b.Property<decimal?>("CenterLongitude")
+                        .HasPrecision(9, 6)
+                        .HasColumnType("numeric(9,6)");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("MaxAccuracyMeters")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Policy")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("PolygonJson")
+                        .HasColumnType("text");
+
+                    b.Property<int?>("RadiusMeters")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId");
+
+                    b.ToTable("STO_BranchDineInVerifications", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_BranchDineInVerifications_AreaMode", "\"AreaMode\" IN ('disabled','radius','polygon')");
+
+                            t.HasCheckConstraint("CK_STO_BranchDineInVerifications_CenterRange", "(\"CenterLatitude\" IS NULL OR (CAST(\"CenterLatitude\" AS NUMERIC) >= -90 AND CAST(\"CenterLatitude\" AS NUMERIC) <= 90)) AND (\"CenterLongitude\" IS NULL OR (CAST(\"CenterLongitude\" AS NUMERIC) >= -180 AND CAST(\"CenterLongitude\" AS NUMERIC) <= 180))");
+
+                            t.HasCheckConstraint("CK_STO_BranchDineInVerifications_MaxAccuracy", "\"MaxAccuracyMeters\" >= 10 AND \"MaxAccuracyMeters\" <= 1000");
+
+                            t.HasCheckConstraint("CK_STO_BranchDineInVerifications_Policy", "\"Policy\" IN ('qr_only','check','strict')");
+
+                            t.HasCheckConstraint("CK_STO_BranchDineInVerifications_PolicyArea", "\"Policy\" = 'qr_only' OR \"AreaMode\" <> 'disabled'");
+
+                            t.HasCheckConstraint("CK_STO_BranchDineInVerifications_Shape", "(\"AreaMode\" = 'disabled' AND \"CenterLatitude\" IS NULL AND \"CenterLongitude\" IS NULL AND \"RadiusMeters\" IS NULL AND \"PolygonJson\" IS NULL) OR (\"AreaMode\" = 'radius' AND \"CenterLatitude\" IS NOT NULL AND \"CenterLongitude\" IS NOT NULL AND \"RadiusMeters\" IS NOT NULL AND \"RadiusMeters\" >= 10 AND \"RadiusMeters\" <= 5000 AND \"PolygonJson\" IS NULL) OR (\"AreaMode\" = 'polygon' AND \"PolygonJson\" IS NOT NULL AND \"CenterLatitude\" IS NULL AND \"CenterLongitude\" IS NULL AND \"RadiusMeters\" IS NULL)");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.BranchHours", b =>
                 {
                     b.Property<Guid>("Id")
@@ -86,6 +164,11 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
 
+                    b.Property<string>("NormalizedName")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
                     b.Property<DateTime?>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -94,7 +177,7 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("BranchId", "Name")
+                    b.HasIndex("BranchId", "NormalizedName")
                         .IsUnique();
 
                     b.ToTable("STO_BranchSections", "store");
@@ -170,6 +253,11 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
 
+                    b.Property<string>("NormalizedName")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
                     b.Property<string>("Notes")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
@@ -187,7 +275,7 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasIndex("BranchId", "IsActive");
 
-                    b.HasIndex("BranchId", "Name")
+                    b.HasIndex("BranchId", "NormalizedName")
                         .IsUnique()
                         .HasFilter("\"IsActive\"");
 

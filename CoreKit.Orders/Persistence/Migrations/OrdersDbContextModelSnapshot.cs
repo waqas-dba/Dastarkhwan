@@ -204,6 +204,20 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
 
+                    b.Property<int?>("DineInAccuracyMeters")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("DineInVerificationOutcome")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("DineInVerificationPolicy")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<DateTime?>("DineInVerifiedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<decimal>("DiscountAmount")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
@@ -278,6 +292,10 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .HasMaxLength(16)
                         .HasColumnType("character varying(16)");
 
+                    b.Property<string>("SectionNameSnapshot")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
                     b.Property<decimal>("ServiceChargeAmount")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
@@ -295,6 +313,10 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.Property<Guid?>("TableId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("TableNameSnapshot")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
 
                     b.Property<Guid?>("TableSessionId")
                         .HasColumnType("uuid");
@@ -561,6 +583,10 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.Property<DateTime?>("ReadAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("TableNameSnapshot")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
@@ -753,6 +779,10 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.Property<Guid>("TableId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("TableNameSnapshot")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");

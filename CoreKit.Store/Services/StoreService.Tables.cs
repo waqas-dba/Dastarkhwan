@@ -78,19 +78,20 @@ public sealed partial class StoreService
         var name = CleanText(request.Name)!;
         // The sections unique is NOT active-only (STR-DB-004): a deactivated
         // section's name stays taken until the section is renamed.
-        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower(), ct))
+        var normalizedName = NormalizeName(name);
+        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.NormalizedName == normalizedName, ct))
             return SectionNameTaken<BranchSectionDto>(name);
 
         var row = new BranchSection
         {
-            Id = Guid.NewGuid(), BranchId = branch.Id, Name = name,
+            Id = Guid.NewGuid(), BranchId = branch.Id, Name = name, NormalizedName = normalizedName,
             DisplayOrder = request.DisplayOrder, IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.BranchSections.Add(row);
         StageBranchChildAudit(store!, branch, "section.created", "section", row.Id, null);
         if (await TrySaveTablesAsync<BranchSectionDto>(ct, async () =>
-                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower(), ct)
+                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.NormalizedName == normalizedName, ct)
                     ? SectionNameTaken<BranchSectionDto>(name) : null) is { } saveFailure)
             return saveFailure;
         return StoreResult<BranchSectionDto>.Success(ToSectionDto(row));
@@ -118,15 +119,17 @@ public sealed partial class StoreService
         var name = CleanText(request.Name)!;
         if (name == row.Name && request.DisplayOrder == row.DisplayOrder)
             return StoreResult<BranchSectionDto>.Success(ToSectionDto(row)); // no change: no save, no audit
-        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower() && x.Id != row.Id, ct))
+        var normalizedName = NormalizeName(name);
+        if (await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.NormalizedName == normalizedName && x.Id != row.Id, ct))
             return SectionNameTaken<BranchSectionDto>(name);
 
         row.Name = name;
+        row.NormalizedName = normalizedName;
         row.DisplayOrder = request.DisplayOrder;
         Touch(row);
         StageBranchChildAudit(store!, branch, "section.updated", "section", row.Id, null);
         if (await TrySaveTablesAsync<BranchSectionDto>(ct, async () =>
-                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.Name.ToLower() == name.ToLower() && x.Id != row.Id, ct)
+                await _db.BranchSections.AnyAsync(x => x.BranchId == branch.Id && x.NormalizedName == normalizedName && x.Id != row.Id, ct)
                     ? SectionNameTaken<BranchSectionDto>(name) : null) is { } saveFailure)
             return saveFailure;
         return StoreResult<BranchSectionDto>.Success(ToSectionDto(row));
@@ -239,6 +242,7 @@ public sealed partial class StoreService
         var row = new BranchTable
         {
             Id = Guid.NewGuid(), BranchId = branch.Id, SectionId = section?.Id, Name = name,
+            NormalizedName = NormalizeName(name),
             Capacity = request.Capacity, Notes = CleanText(request.Notes), IsActive = true,
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
@@ -293,6 +297,7 @@ public sealed partial class StoreService
             return TableNameTaken<BranchTableDto>(name);
 
         row.Name = name;
+        row.NormalizedName = NormalizeName(name);
         row.SectionId = section?.Id;
         row.Capacity = request.Capacity;
         row.Notes = notes;
@@ -631,11 +636,24 @@ public sealed partial class StoreService
     private Task<bool> HasActiveQrAsync(Guid tableId, CancellationToken ct)
         => _db.BranchTableQrs.AnyAsync(x => x.TableId == tableId && x.Status == BranchTableQrStatus.Active, ct);
 
+    /// <summary>The duplicate-arbitration form of a section/table
+    /// name (2026-12-16): trimmed, every internal whitespace run
+    /// collapsed to one space, upper-invariant. The migration
+    /// backfill applies the same rule in SQL; the unique indexes on
+    /// (BranchId, NormalizedName) make the rule structural.</summary>
+    internal static string NormalizeName(string name)
+        => string.Join(' ', name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            .ToUpperInvariant();
+
     /// <summary>The active-name rule (STR-FR-021): a name is taken when another
-    /// ACTIVE table in the branch already carries it.</summary>
+    /// ACTIVE table in the branch already carries it (normalized form).</summary>
     private Task<bool> ActiveTableNameTakenAsync(Guid branchId, string name, Guid? excludingTableId, CancellationToken ct)
-        => _db.BranchTables.AnyAsync(x => x.BranchId == branchId && x.IsActive && x.Name.ToLower() == name.ToLower()
+    {
+        var normalized = NormalizeName(name);
+        return _db.BranchTables.AnyAsync(x => x.BranchId == branchId && x.IsActive
+            && x.NormalizedName == normalized
             && x.Id != (excludingTableId ?? Guid.Empty), ct);
+    }
 
     /// <summary>The per-table advisory lock serializing the table's whole QR
     /// lifecycle — issue/rotate, revoke, and the QR side of table deactivation —

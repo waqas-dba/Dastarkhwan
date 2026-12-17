@@ -25,6 +25,10 @@ public sealed class TableSession
     public Guid StoreId { get; set; }
     public Guid BranchId { get; set; }
     public Guid TableId { get; set; }
+    /// <summary>Table name as it was when the session opened
+    /// (2026-12-16) — a mid-sitting rename never rewrites the
+    /// session. Null on pre-snapshot sessions (DTO fallback: live).</summary>
+    public string? TableNameSnapshot { get; set; }
     public TableSessionStatus Status { get; set; } = TableSessionStatus.Open;
     /// <summary>The staff member serving this table, when named at open;
     /// validated as a tenant member through the F4 membership port.</summary>

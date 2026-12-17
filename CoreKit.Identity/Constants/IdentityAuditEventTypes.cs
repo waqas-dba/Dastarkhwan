@@ -78,4 +78,8 @@ public static class IdentityAuditEventTypes
     public const string EmployeeActivationReissued = "identity.employee_activation_reissued";
     public const string EmployeeAccountActivated = "identity.employee_account_activated";
     public const string EmployeeDetailsUpdated = "identity.employee_details_updated";
+
+    /// <summary>B9 (UX-033): the account holder edited their own display
+    /// name (tenant or platform profile). UserId is the account itself.</summary>
+    public const string ProfileUpdated = "identity.profile_updated";
 }

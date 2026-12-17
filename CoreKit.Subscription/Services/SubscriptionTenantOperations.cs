@@ -739,7 +739,10 @@ public sealed partial class SubscriptionService
         return Page(items, page, pageSize, total);
     }
 
-    public async Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default)
+    public Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default)
+        => ListAuditAsync(tenantId, page, pageSize, null, ct);
+
+    public async Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, string? operation, CancellationToken ct = default)
     {
         if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformAudit, ct))
             return Page(Array.Empty<SubscriptionAuditDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
@@ -747,6 +750,8 @@ public sealed partial class SubscriptionService
         // Platform/system operation: cross-tenant by design (permission-guarded).
         var query = _db.AuditLogs.IgnoreQueryFilters().AsNoTracking().AsQueryable();
         if (tenantId.HasValue) query = query.Where(x => x.TenantId == tenantId.Value);
+        var op = operation?.Trim();
+        if (!string.IsNullOrEmpty(op)) query = query.Where(x => x.Operation == op);
         var total = await query.CountAsync(ct);
         var items = await query.OrderByDescending(x => x.OccurredAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new SubscriptionAuditDto(x.Id, x.TenantId, x.Operation, x.EntityType, x.EntityId, x.ActorId, x.Reason, x.OccurredAtUtc)).ToListAsync(ct);

@@ -433,6 +433,10 @@ public sealed class AuthService : IAuthService
         if (!await _userRepository.UpdateAsync(user, ct))
             return IdentityErrors.Conflict("The account was changed by another request. Please try again.");
 
+        // B9: self-service profile edits are audited like every other
+        // account change (the platform My-profile dialog included).
+        await _audit.RecordAsync(IdentityAuditEventTypes.ProfileUpdated, userId, null, ct);
+
         return Common.IdentityResult.Success(IdentityMapper.ToDto(user));
     }
 

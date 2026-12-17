@@ -144,7 +144,7 @@ internal sealed class TestEnv : IDisposable
     /// <summary>Builds the trusted bootstrap service directly (it is not registered in the general DI container).</summary>
     public AccessBootstrap CreateBootstrap() => new(Db, Roles, Assignments, Audit, UnitOfWork, Cache, Catalog, Time);
 
-    public AccessAuditLog CreateAuditLog() => new(Guard, AuditRepo);
+    public AccessAuditLog CreateAuditLog() => new(Guard, AuditRepo, UserDirectory);
 
     // ---- seeding and reading ----
 

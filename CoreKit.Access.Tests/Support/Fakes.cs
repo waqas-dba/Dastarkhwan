@@ -50,6 +50,14 @@ public sealed class FakeMembership : IAccessMembership
 /// and MFA-unenrolled unless the test marks them otherwise.</summary>
 public sealed class FakeAccessUserDirectory : IAccessUserDirectory
 {
+    public Dictionary<Guid, string> DisplayNames { get; } = new();
+
+    public Task<IReadOnlyDictionary<Guid, string>> GetDisplayNamesAsync(
+        IReadOnlyCollection<Guid> userIds, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyDictionary<Guid, string>>(
+            DisplayNames.Where(kv => userIds.Contains(kv.Key))
+                .ToDictionary(kv => kv.Key, kv => kv.Value));
+
     public HashSet<Guid> Incapable { get; } = new();
     public HashSet<Guid> MfaEnrolledUsers { get; } = new();
     /// <summary>REV-R2-01: pending D-154 employees (open activation token).</summary>

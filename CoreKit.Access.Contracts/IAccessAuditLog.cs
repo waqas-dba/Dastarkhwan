@@ -9,6 +9,10 @@ public sealed class AccessAuditEntryDto
 
     public Guid? ActorUserId { get; set; }
 
+    /// <summary>B9 (UX-048): the actor's plain display name when the host
+    /// can resolve it; null falls back to the short id in clients.</summary>
+    public string? ActorName { get; set; }
+
     public string ActorType { get; set; } = null!;
 
     public string? ActorSource { get; set; }
@@ -38,4 +42,10 @@ public interface IAccessAuditLog
     /// <summary>Newest first.</summary>
     Task<AccessResult<AccessPagedResult<AccessAuditEntryDto>>> ListAsync(
         int page = 1, int pageSize = 50, CancellationToken ct = default);
+
+    /// <summary>B9 (UX-048): exact-action filter. Default body keeps
+    /// fakes compiling; AccessAuditLog implements the filter.</summary>
+    Task<AccessResult<AccessPagedResult<AccessAuditEntryDto>>> ListAsync(
+        int page, int pageSize, string? action, CancellationToken ct = default)
+        => ListAsync(page, pageSize, ct);
 }

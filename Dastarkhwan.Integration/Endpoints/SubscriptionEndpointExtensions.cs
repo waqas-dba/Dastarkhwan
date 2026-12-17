@@ -220,10 +220,51 @@ public static class SubscriptionEndpointExtensions
         group.MapDelete("/payment-instructions/{id:guid}", async (Guid id, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.DeletePaymentInstructionAsync(id, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
-        group.MapGet("/audit", async (Guid? tenantId, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
-            Results.Ok(await service.ListAuditAsync(tenantId, page ?? 1, pageSize ?? 100, ct)))
+        group.MapGet("/audit", async (Guid? tenantId, int? page, int? pageSize, string? operation,
+                ISubscriptionService service, IUserContactReader contacts, ITenantService tenants,
+                CancellationToken ct) =>
+            Results.Ok(await EnrichAuditAsync(
+                await service.ListAuditAsync(tenantId, page ?? 1, pageSize ?? 100, operation, ct),
+                contacts, tenants, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.audit");
         return app;
+    }
+
+    /// <summary>B9 (UX-048): stamps plain actor + tenant names onto one
+    /// audit page (page-bounded; actor contacts batch in one read,
+    /// tenant names resolve per distinct tenant — the TenantNameEnricher
+    /// precedent). Unresolvable names stay null; the client shows the
+    /// short id instead of inventing a label.</summary>
+    private static async Task<SubscriptionPage<SubscriptionAuditDto>> EnrichAuditAsync(
+        SubscriptionPage<SubscriptionAuditDto> page, IUserContactReader contacts,
+        ITenantService tenants, CancellationToken ct)
+    {
+        if (page.Items.Count == 0) return page;
+        var actorIds = page.Items.Where(x => x.ActorId is not null)
+            .Select(x => x.ActorId!.Value).Distinct().ToList();
+        var actorContacts = actorIds.Count == 0
+            ? new Dictionary<Guid, UserContact>()
+            : new Dictionary<Guid, UserContact>(await contacts.GetContactsAsync(actorIds, ct));
+        var tenantNames = new Dictionary<Guid, string>();
+        foreach (var id in page.Items.Where(x => x.TenantId is not null)
+                     .Select(x => x.TenantId!.Value).Distinct())
+        {
+            var tenant = await tenants.GetAsync(id, ct);
+            if (tenant.IsSuccess) tenantNames[id] = tenant.Value!.Name;
+        }
+        return page with
+        {
+            Items = page.Items.Select(row => row with
+            {
+                ActorName = row.ActorId is { } actorId
+                    && actorContacts.TryGetValue(actorId, out var contact)
+                        ? contact.DisplayName ?? contact.Email
+                        : null,
+                TenantName = row.TenantId is { } tid && tenantNames.TryGetValue(tid, out var name)
+                    ? name
+                    : null
+            }).ToList()
+        };
     }
 
     private static IResult ToHttp<T>(SubscriptionResult<T> result)

@@ -75,7 +75,7 @@ public sealed class TenantService : ITenantService
         var page = Math.Max(query.Page, 1);
         var pageSize = Math.Clamp(query.PageSize, 1, 100);
 
-        var (items, totalCount) = await _tenants.ListAsync(query.Search, query.Status, page, pageSize, ct);
+        var (items, totalCount) = await _tenants.ListAsync(query.Search, query.Status, page, pageSize, ct, query.SortBy, query.SortDescending);
 
         return TenantResult.Success(new TenantPagedResult<TenantDto>
         {

@@ -3,6 +3,8 @@ using CoreKit.Access.Common;
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Endpoints;
 using CoreKit.Identity.Contracts;
+using CoreKit.Store.Contracts;
+using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Constants;
@@ -99,8 +101,20 @@ public static class TenantEndpointExtensions
         prefix = EndpointRoutes.NormalizePrefix(prefix);
         var createdPath = EndpointRoutes.NormalizePrefix(locationPrefix ?? prefix);
         var tenants = app.MapGroup(prefix).WithTags("Platform.Tenants");
-        tenants.MapGet("/", async (string? search, TenantStatus? status, int? page, int? pageSize, ITenantService s, CancellationToken ct) =>
-            (await s.ListAsync(new TenantListQuery { Search = search, Status = status, Page = page ?? 1, PageSize = pageSize ?? 20 }, ct)).ToHttpResult())
+        tenants.MapGet("/", async (string? search, TenantStatus? status, int? page, int? pageSize,
+                string? sort, bool? desc, ITenantService s, IStoreResolver stores,
+                ITenantMembershipReader members, IUserContactReader contacts,
+                IPlatformSubscriptionService subscriptions, CancellationToken ct) =>
+            {
+                var result = await s.ListAsync(new TenantListQuery
+                {
+                    Search = search, Status = status, Page = page ?? 1, PageSize = pageSize ?? 20,
+                    SortBy = sort, SortDescending = desc ?? false
+                }, ct);
+                if (result.IsSuccess)
+                    await EnrichTenantListAsync(result.Value!.Items, stores, members, contacts, subscriptions, ct);
+                return result.ToHttpResult();
+            })
             .RequirePlatformScopePermission(TenantPermissionNames.Platform);
         tenants.MapPost("/", async (CreateTenantRequest r, ITenantService s, CancellationToken ct) =>
         {
@@ -128,6 +142,48 @@ public static class TenantEndpointExtensions
             (await s.DeleteAsync(id, r ?? new ChangeTenantStatusRequest(), ct)).ToHttpResult())
             .RequirePlatformScopePermission(TenantPermissionNames.Delete).RequireRateLimiting(TenantWritePolicy);
         return app;
+    }
+
+    /// <summary>
+    /// B9 (UX-048): stamps shop slug / owner / plan onto one page of the
+    /// platform tenant list so an admin can tell businesses apart
+    /// without opening each one. Page-bounded composition over module
+    /// contracts (the TenantNameEnricher precedent): slug and owner id
+    /// resolve per tenant on the page, owner contacts batch in one
+    /// read, and the plan leg goes through the subscription service's
+    /// own platform guard — a caller without subscriptions.manage
+    /// simply gets no plan name, never a refusal of the whole list.
+    /// Every leg is fail-soft: a missing store/owner/plan leaves the
+    /// field null and the client shows an honest dash.
+    /// </summary>
+    private static async Task EnrichTenantListAsync(
+        IReadOnlyList<TenantDto> items, IStoreResolver stores,
+        ITenantMembershipReader members, IUserContactReader contacts,
+        IPlatformSubscriptionService subscriptions, CancellationToken ct)
+    {
+        if (items.Count == 0) return;
+        var ownerByTenant = new Dictionary<Guid, Guid>();
+        foreach (var tenant in items)
+        {
+            var store = await stores.GetStoreByTenantAsync(tenant.Id, ct);
+            if (store is not null) tenant.StoreSlug = store.Slug;
+            var memberList = await members.ListMembersAsync(tenant.Id, ct);
+            var owner = memberList.FirstOrDefault(m => m.IsOwner);
+            if (owner.UserId != Guid.Empty) ownerByTenant[tenant.Id] = owner.UserId;
+            var episodes = await subscriptions.ListSubscriptionsAsync(tenant.Id, null, 1, 1, ct);
+            tenant.PlanName = episodes.Items.FirstOrDefault()?.PlanName;
+        }
+        if (ownerByTenant.Count == 0) return;
+        var ownerContacts = await contacts.GetContactsAsync(ownerByTenant.Values.Distinct().ToList(), ct);
+        foreach (var tenant in items)
+        {
+            if (ownerByTenant.TryGetValue(tenant.Id, out var ownerId)
+                && ownerContacts.TryGetValue(ownerId, out var contact))
+            {
+                tenant.OwnerDisplayName = contact.DisplayName;
+                tenant.OwnerEmail = contact.Email;
+            }
+        }
     }
 
     public static IServiceCollection AddTenantRateLimiting(this IServiceCollection services, IConfiguration configuration)

@@ -3,6 +3,7 @@ using CoreKit.Identity.Models;
 using CoreKit.Identity.Settings;
 using CoreKit.Identity.Tests.Support;
 using Microsoft.Extensions.Configuration;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace CoreKit.Identity.Tests;
@@ -28,6 +29,22 @@ public sealed class ProfileAndCaptchaGuardTests
         Assert.Equal("Ali Raza", result.Value.DisplayName);
         var me = await env.AuthService.GetCurrentUserAsync();
         Assert.Equal("Ali Raza", me.Value.DisplayName);
+    }
+
+    [Fact]
+    public async Task UpdateProfile_WritesAuditRow()
+    {
+        // B9 (UX-033): the platform My-profile save is audited.
+        using var env = new TestEnv();
+        env.SignInStaff();
+
+        var result = await env.AuthService.UpdateProfileAsync(
+            new UpdateProfileRequest { DisplayName = "Ali Raza" });
+
+        Assert.True(result.IsSuccess);
+        var rows = await env.Db.IdentityAuditLogs.AsNoTracking().ToListAsync();
+        var row = Assert.Single(rows, r => r.EventType == "identity.profile_updated");
+        Assert.Equal(env.StaffUserId, row.UserId);
     }
 
     [Fact]

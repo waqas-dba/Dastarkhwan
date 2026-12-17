@@ -47,6 +47,15 @@ public interface IAccessUserDirectory
     /// employee-activation concept, where sign-in capability is the
     /// closest provenance signal available.
     /// </summary>
+    /// <summary>
+    /// B9 (UX-048): plain display names for audit actors, batch by user
+    /// id. Access knows no user names, so the host supplies them;
+    /// default empty (audit rows fall back to the short id).
+    /// </summary>
+    Task<IReadOnlyDictionary<Guid, string>> GetDisplayNamesAsync(
+        IReadOnlyCollection<Guid> userIds, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyDictionary<Guid, string>>(new Dictionary<Guid, string>());
+
     async Task<bool> CanReceivePlatformGrantAsync(
         Guid userId, bool isExistingMember, CancellationToken ct = default)
         => isExistingMember || await IsSignInCapableUserAsync(userId, ct);

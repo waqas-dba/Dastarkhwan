@@ -332,7 +332,11 @@ public interface ISubscriptionUsagePort
 
 public sealed record SubscriptionPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 public sealed record SubscriptionAuditDto(Guid Id, Guid? TenantId, string Operation, string EntityType,
-    string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
+    string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc,
+    // B9 (UX-048): plain actor/tenant names, composed at the Integration
+    // endpoint (Identity/Tenant facts Subscription never reads). Null
+    // when unresolvable — the client falls back to the short id.
+    string? ActorName = null, string? TenantName = null);
 
 /// <summary>The TENANT projection of one subscription audit entry (D-127, B-18):
 /// the platform <see cref="SubscriptionAuditDto"/> minus the platform-internal
@@ -438,6 +442,10 @@ public interface IPlatformSubscriptionService
     Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
+    /// <summary>B9 (UX-048): exact-operation filter. Default body keeps
+    /// test fakes compiling; SubscriptionService implements the filter.</summary>
+    Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, string? operation, CancellationToken ct = default)
+        => ListAuditAsync(tenantId, page, pageSize, ct);
 }
 
 /// <summary>

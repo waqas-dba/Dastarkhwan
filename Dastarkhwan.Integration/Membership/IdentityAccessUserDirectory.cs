@@ -8,13 +8,29 @@ namespace Dastarkhwan.Integration.Membership;
 public sealed class IdentityAccessUserDirectory : IAccessUserDirectory
 {
     private readonly IUserStatusReader _users;
+    private readonly IUserContactReader? _contacts;
     private readonly bool _requireMfa;
 
     public IdentityAccessUserDirectory(
-        IUserStatusReader users, IOptions<PlatformTotpOptions>? totpOptions = null)
+        IUserStatusReader users, IOptions<PlatformTotpOptions>? totpOptions = null,
+        IUserContactReader? contacts = null)
     {
         _users = users;
+        _contacts = contacts;
         _requireMfa = totpOptions?.Value.RequireMfa ?? false;
+    }
+
+    // B9 (UX-048): audit actor names from Identity contacts (display
+    // name, else email — the account's plain identity).
+    public async Task<IReadOnlyDictionary<Guid, string>> GetDisplayNamesAsync(
+        IReadOnlyCollection<Guid> userIds, CancellationToken ct = default)
+    {
+        if (_contacts is null || userIds.Count == 0)
+            return new Dictionary<Guid, string>();
+        var contacts = await _contacts.GetContactsAsync(userIds, ct);
+        return contacts
+            .Where(kv => !string.IsNullOrWhiteSpace(kv.Value.DisplayName ?? kv.Value.Email))
+            .ToDictionary(kv => kv.Key, kv => (kv.Value.DisplayName ?? kv.Value.Email)!);
     }
 
     public Task<bool> IsActiveUserAsync(Guid userId, CancellationToken ct = default)

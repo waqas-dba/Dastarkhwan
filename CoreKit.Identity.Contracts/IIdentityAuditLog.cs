@@ -18,6 +18,16 @@ public sealed class IdentityAuditEntryDto
 
     public Guid? UserId { get; set; }
 
+    /// <summary>B9 (UX-048): plain name/email of the account the event is
+    /// about, resolved in-module. Null when the account no longer exists.</summary>
+    public string? UserDisplayName { get; set; }
+
+    public string? UserEmail { get; set; }
+
+    /// <summary>B9: plain name of the acting administrator when Detail
+    /// carries "actor:{userId}" (admin actions); null otherwise.</summary>
+    public string? ActorDisplayName { get; set; }
+
     public string? Detail { get; set; }
 
     public DateTime OccurredAtUtc { get; set; }

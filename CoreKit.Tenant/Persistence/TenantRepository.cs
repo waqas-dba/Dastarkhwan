@@ -12,7 +12,8 @@ public interface ITenantRepository
     Task<TenantEntity?> FindForUpdateAsync(Guid id, CancellationToken ct = default);
 
     Task<(IReadOnlyList<TenantEntity> Items, int TotalCount)> ListAsync(
-        string? search, TenantStatus? status, int page, int pageSize, CancellationToken ct = default);
+        string? search, TenantStatus? status, int page, int pageSize, CancellationToken ct = default,
+        string? sortBy = null, bool sortDescending = false);
 
     /// <summary>Read-only Id projection: pages tenant ids without materializing tenant entities.</summary>
     Task<(IReadOnlyList<Guid> Ids, int TotalCount)> ListIdsAsync(
@@ -53,14 +54,20 @@ public sealed class TenantRepository : ITenantRepository
         => _db.Tenants.FirstOrDefaultAsync(t => t.Id == id, ct);
 
     public async Task<(IReadOnlyList<TenantEntity> Items, int TotalCount)> ListAsync(
-        string? search, TenantStatus? status, int page, int pageSize, CancellationToken ct = default)
+        string? search, TenantStatus? status, int page, int pageSize, CancellationToken ct = default,
+        string? sortBy = null, bool sortDescending = false)
     {
         var query = _db.Tenants.AsNoTracking().AsQueryable();
 
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim().ToLowerInvariant();
-            query = query.Where(t => t.Name.ToLower().Contains(term));
+            // B9: an exact tenant id finds that tenant too (support
+            // pastes ids from audit rows); name substring otherwise.
+            if (Guid.TryParse(search.Trim(), out var exactId))
+                query = query.Where(t => t.Id == exactId || t.Name.ToLower().Contains(term));
+            else
+                query = query.Where(t => t.Name.ToLower().Contains(term));
         }
 
         if (status.HasValue)
@@ -72,8 +79,19 @@ public sealed class TenantRepository : ITenantRepository
             ((long)page - 1) * pageSize,
             int.MaxValue);
 
-        var items = await query
-            .OrderBy(t => t.Name)
+        // B9 (UX-048): server sort so paging stays truthful; name is
+        // the tie-breaker for a stable order across pages.
+        IOrderedQueryable<TenantEntity> ordered = (sortBy?.Trim().ToLowerInvariant(), sortDescending) switch
+        {
+            ("joined", true) => query.OrderByDescending(t => t.CreatedAt).ThenBy(t => t.Name),
+            ("joined", false) => query.OrderBy(t => t.CreatedAt).ThenBy(t => t.Name),
+            ("status", true) => query.OrderByDescending(t => t.Status).ThenBy(t => t.Name),
+            ("status", false) => query.OrderBy(t => t.Status).ThenBy(t => t.Name),
+            (_, true) => query.OrderByDescending(t => t.Name),
+            _ => query.OrderBy(t => t.Name),
+        };
+
+        var items = await ordered
             .Skip(skip)
             .Take(pageSize)
             .ToListAsync(ct);

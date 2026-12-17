@@ -78,8 +78,8 @@ public static class AccessEndpointExtensions
             (await s.SetRolesAsync(userId, r, ct)).ToHttpResult())
             .RequireAccess(AccessPermissionNames.AssignmentsManage).RequireRateLimiting(AccessWritePolicy);
 
-        access.MapGet("/audit", async (int? page, int? pageSize, IAccessAuditLog s, CancellationToken ct) =>
-            (await s.ListAsync(page ?? 1, pageSize ?? 50, ct)).ToHttpResult())
+        access.MapGet("/audit", async (int? page, int? pageSize, string? action, IAccessAuditLog s, CancellationToken ct) =>
+            (await s.ListAsync(page ?? 1, pageSize ?? 50, action, ct)).ToHttpResult())
             .RequireAccess(AccessPermissionNames.AuditRead);
 
         return app;
@@ -133,8 +133,8 @@ public static class AccessEndpointExtensions
         platform.MapPut("/users/{userId:guid}/roles", async (Guid userId, SetAccessUserRolesRequest r, IAccessAssignmentService s, CancellationToken ct) =>
             (await s.SetRolesAsync(userId, r, ct)).ToHttpResult())
             .RequirePlatformScopePermission(AccessPermissionNames.AssignmentsManage).RequireRateLimiting(AccessWritePolicy);
-        platform.MapGet("/audit", async (int? page, int? pageSize, IAccessAuditLog s, CancellationToken ct) =>
-            (await s.ListAsync(page ?? 1, pageSize ?? 50, ct)).ToHttpResult())
+        platform.MapGet("/audit", async (int? page, int? pageSize, string? action, IAccessAuditLog s, CancellationToken ct) =>
+            (await s.ListAsync(page ?? 1, pageSize ?? 50, action, ct)).ToHttpResult())
             .RequirePlatformScopePermission(AccessPermissionNames.AuditRead);
         var members = platform.MapGroup("/members").WithTags("Platform.Access.Members");
         members.MapPost("", async (AddPlatformMemberRequest req, IPlatformMembershipService s, CancellationToken ct) =>

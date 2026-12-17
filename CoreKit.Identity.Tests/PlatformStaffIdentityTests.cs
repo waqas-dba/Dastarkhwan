@@ -110,6 +110,11 @@ public sealed class PlatformStaffIdentityTests : IDisposable
         Assert.Equal(IdentityAuditEventTypes.LoginSucceeded, page.Items[0].EventType);
         Assert.Equal(IdentityAuditEventTypes.PlatformMfaReset, page.Items[1].EventType);
         Assert.Equal($"actor:{_env.OwnerUserId}", page.Items[1].Detail);
+        // B9 (UX-048): plain names ride the row — account + acting admin.
+        Assert.Equal("Owner", page.Items[0].UserDisplayName);
+        Assert.Equal("owner@example.com", page.Items[0].UserEmail);
+        Assert.Equal("Staff Member", page.Items[1].UserDisplayName);
+        Assert.Equal("Owner", page.Items[1].ActorDisplayName);
 
         var filtered = ResultAssert.Ok(await queries.ListAsync(
             userId: _env.StaffUserId,

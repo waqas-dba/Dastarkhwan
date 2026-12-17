@@ -6,7 +6,7 @@ public interface IAccessAuditRepository
 
     /// <summary>Read-only audit entries for one scope, newest first, paginated.</summary>
     Task<(IReadOnlyList<AccessAuditEntry> Items, int TotalCount)> ListAsync(
-        AccessScope scope, int page, int pageSize, CancellationToken ct = default);
+        AccessScope scope, int page, int pageSize, CancellationToken ct = default, string? action = null);
 }
 
 public sealed class AccessAuditRepository : IAccessAuditRepository
@@ -18,7 +18,7 @@ public sealed class AccessAuditRepository : IAccessAuditRepository
     public void Add(AccessAuditEntry entry) => _db.AuditEntries.Add(entry);
 
     public async Task<(IReadOnlyList<AccessAuditEntry> Items, int TotalCount)> ListAsync(
-        AccessScope scope, int page, int pageSize, CancellationToken ct = default)
+        AccessScope scope, int page, int pageSize, CancellationToken ct = default, string? action = null)
     {
         var skip = (int)Math.Min(
             ((long)page - 1) * pageSize,
@@ -26,6 +26,10 @@ public sealed class AccessAuditRepository : IAccessAuditRepository
 
         var query = _db.AuditEntries.AsNoTracking()
             .Where(x => x.ScopeType == scope.Type && x.ScopeId == scope.Id);
+
+        var act = action?.Trim();
+        if (!string.IsNullOrEmpty(act))
+            query = query.Where(x => x.Action == act);
 
         var totalCount = await query.CountAsync(ct);
 

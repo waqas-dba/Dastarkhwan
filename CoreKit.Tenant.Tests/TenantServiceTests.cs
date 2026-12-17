@@ -587,6 +587,39 @@ public sealed class TenantServiceReadTests : IDisposable
     }
 
     [Fact]
+    public async Task List_SortsByNameDescending_AndJoined()
+    {
+        // B9 (UX-048): server sort, name tie-break, paging stays truthful.
+        _env.AddTenant("Bravo");
+        _env.AddTenant("Alpha");
+        _env.AddTenant("Charlie");
+
+        var desc = ResultAssert.Ok(await Svc.ListAsync(
+            new TenantListQuery { SortBy = "name", SortDescending = true }));
+        Assert.Equal(new[] { "Charlie", "Bravo", "Alpha" }, desc.Items.Select(t => t.Name));
+
+        var joined = ResultAssert.Ok(await Svc.ListAsync(new TenantListQuery { SortBy = "joined" }));
+        Assert.Equal(3, joined.TotalCount);
+        Assert.Equal(joined.Items.Select(t => t.CreatedAt).OrderBy(d => d),
+            joined.Items.Select(t => t.CreatedAt));
+
+        var unknown = ResultAssert.Ok(await Svc.ListAsync(new TenantListQuery { SortBy = "bogus" }));
+        Assert.Equal(new[] { "Alpha", "Bravo", "Charlie" }, unknown.Items.Select(t => t.Name));
+    }
+
+    [Fact]
+    public async Task List_SearchesByExactTenantId()
+    {
+        var wanted = _env.AddTenant("Green Grocers");
+        _env.AddTenant("Blue Books");
+
+        var page = ResultAssert.Ok(await Svc.ListAsync(
+            new TenantListQuery { Search = wanted.Id.ToString() }));
+
+        Assert.Equal(new[] { "Green Grocers" }, page.Items.Select(t => t.Name));
+    }
+
+    [Fact]
     public async Task List_FiltersByStatus()
     {
         _env.AddTenant("Live", "live", TenantStatus.Active);

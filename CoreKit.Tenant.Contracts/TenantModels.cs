@@ -19,6 +19,22 @@ public sealed class TenantDto
     public DateTime? UpdatedAt { get; set; }
 
     public DateTime StatusChangedAt { get; set; }
+
+    /// <summary>B9 (UX-048): platform tenant-list enrichment, composed at
+    /// the Integration endpoint from Store/Identity/Subscription
+    /// contracts — Tenant itself knows none of these facts. Null on
+    /// every other surface and when the tenant has no store/owner/plan
+    /// (or the caller's role cannot read the plan leg).</summary>
+    public string? StoreSlug { get; set; }
+
+    /// <summary>Owner's display name (B9 enrichment; see StoreSlug).</summary>
+    public string? OwnerDisplayName { get; set; }
+
+    /// <summary>Owner's account email (B9 enrichment; see StoreSlug).</summary>
+    public string? OwnerEmail { get; set; }
+
+    /// <summary>Current plan name (B9 enrichment; see StoreSlug).</summary>
+    public string? PlanName { get; set; }
 }
 
 public sealed class CreateTenantRequest
@@ -45,9 +61,16 @@ public sealed class ChangeTenantStatusRequest
 
 public sealed class TenantListQuery
 {
+    /// <summary>Business-name substring, or an exact tenant id (B9).</summary>
     public string? Search { get; set; }
 
     public TenantStatus? Status { get; set; }
+
+    /// <summary>B9 (UX-048): "name" (default) | "joined" | "status".
+    /// Unknown values fall back to name — never an error for a sort.</summary>
+    public string? SortBy { get; set; }
+
+    public bool SortDescending { get; set; }
 
     public int Page { get; set; } = 1;
 

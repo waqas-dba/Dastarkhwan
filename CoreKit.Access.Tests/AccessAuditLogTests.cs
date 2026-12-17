@@ -55,6 +55,37 @@ public sealed class AccessAuditLogTests : IDisposable
     }
 
     [Fact]
+    public async Task ListAsync_FiltersByAction_AndStampsActorName()
+    {
+        // B9 (UX-048): exact-action filter + plain actor name.
+        var actor = _env.AddMember(scope: _env.Scope, isOwner: true);
+        _env.UserDirectory.DisplayNames[actor] = "Ali Raza";
+        _env.SignInAs(AccessPermissionNames.AuditRead);
+
+        _env.Seed(db => db.AuditEntries.AddRange(
+            new AccessAuditEntry
+            {
+                Id = Guid.NewGuid(), ScopeType = _env.Scope.Type, ScopeId = _env.Scope.Id,
+                Action = AccessAuditActions.RoleCreated, ActorUserId = actor,
+                ActorType = AccessAuditEntry.ActorTypeUser, OccurredAt = _env.UtcNow
+            },
+            new AccessAuditEntry
+            {
+                Id = Guid.NewGuid(), ScopeType = _env.Scope.Type, ScopeId = _env.Scope.Id,
+                Action = AccessAuditActions.RoleDeleted, ActorUserId = actor,
+                ActorType = AccessAuditEntry.ActorTypeUser, OccurredAt = _env.UtcNow
+            }));
+
+        var filtered = ResultAssert.Ok(await Svc.ListAsync(1, 50, AccessAuditActions.RoleCreated));
+        var only = Assert.Single(filtered.Items);
+        Assert.Equal(AccessAuditActions.RoleCreated, only.Action);
+        Assert.Equal("Ali Raza", only.ActorName);
+
+        var all = ResultAssert.Ok(await Svc.ListAsync());
+        Assert.Equal(2, all.TotalCount);
+    }
+
+    [Fact]
     public async Task ListAsync_DoesNotReturnOtherScopeRecords()
     {
         var actor = _env.AddMember(scope: _env.Scope, isOwner: true);

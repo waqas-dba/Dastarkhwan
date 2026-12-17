@@ -39,6 +39,23 @@ public static class IdentityEndpointExtensions
     {
         var auth = app.MapGroup(NormalizePrefix(prefix)).WithTags("Platform.Authentication");
         var limited = auth.MapGroup("").RequireRateLimiting("platform.auth").AllowAnonymous();
+
+        // B9 (UX-033): the signed-in platform member's OWN profile — the
+        // routes the portal's My-profile dialog always called but which
+        // never existed. Deliberately NOT on the anonymous `limited`
+        // group: they inherit the platform group's PlatformBearer + host
+        // gate (PipelineComposition.MapPlatformRoutes), so only a
+        // fully MFA-completed platform session reaches them; mapped
+        // standalone they still fail closed (no sub claim = not
+        // authenticated in the service). Display name only, own account
+        // only (sub claim) — email/mobile/roles/permissions are never
+        // self-editable here; the tenant-plane /identity/auth/me pair
+        // is the exact precedent (D-146A).
+        auth.MapGet("/me", async (IAuthService s, CancellationToken ct) =>
+                (await s.GetCurrentUserAsync(ct)).ToHttpResult());
+        auth.MapPut("/me/profile", async (UpdateProfileRequest r, IAuthService s, CancellationToken ct) =>
+                (await s.UpdateProfileAsync(r, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
         // Platform-plane captcha config (01 §4.9): platform login/MFA
         // accept captchaToken, so the platform sign-in page gets the
         // same public-safe config on its own plane instead of fetching

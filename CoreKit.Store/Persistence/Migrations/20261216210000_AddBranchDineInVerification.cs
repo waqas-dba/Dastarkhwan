@@ -24,7 +24,11 @@ namespace CoreKit.Store.Persistence.Migrations
     ///    — it never silently merges or renames a table; rename one
     ///    of each pair in the app, then re-apply. Owner-applied; the
     ///    NormalizedName SQL is idempotent so a re-run after fixing
-    ///    duplicates (or a partial apply) is safe.
+    ///    duplicates (or a partial apply) is safe. Legacy NULL/blank
+    ///    names are repaired to a deterministic unique fallback
+    ///    ('Table '/'Section ' + id prefix) before the backfill —
+    ///    they predate the required-name validation and must not
+    ///    abort startup (owner database, 2026-12-17).
     /// </summary>
     public partial class AddBranchDineInVerification : Migration
     {
@@ -105,14 +109,29 @@ $$;");
             // the service; only a pre-existing exotic-space duplicate
             // pair could slip the backfill check, and the unique
             // index still arbitrates from then on.
+            //
+            // Legacy NULL/blank names (found on the owner's database
+            // 2026-12-17: btrim(NULL) is NULL, so the backfill left
+            // NormalizedName NULL and SET NOT NULL aborted startup):
+            // current validation requires a non-blank name on every
+            // write, so these rows predate it. Repair Name itself to
+            // a deterministic unique fallback first — the row then
+            // displays honestly in the UI and can be renamed there —
+            // and treat a blank NormalizedName left by a partial
+            // earlier run the same as NULL. Genuine duplicate names
+            // still hit the conflict check below and fail loudly.
             migrationBuilder.Sql(
                 "ALTER TABLE store.\"STO_BranchSections\" ADD COLUMN IF NOT EXISTS \"NormalizedName\" character varying(160);");
             migrationBuilder.Sql(
                 "ALTER TABLE store.\"STO_BranchTables\" ADD COLUMN IF NOT EXISTS \"NormalizedName\" character varying(160);");
             migrationBuilder.Sql(
-                "UPDATE store.\"STO_BranchSections\" SET \"NormalizedName\" = upper(regexp_replace(btrim(\"Name\"), '\\s+', ' ', 'g')) WHERE \"NormalizedName\" IS NULL;");
+                "UPDATE store.\"STO_BranchSections\" SET \"Name\" = 'Section ' || left(\"Id\"::text, 12) WHERE \"Name\" IS NULL OR btrim(\"Name\") = '';");
             migrationBuilder.Sql(
-                "UPDATE store.\"STO_BranchTables\" SET \"NormalizedName\" = upper(regexp_replace(btrim(\"Name\"), '\\s+', ' ', 'g')) WHERE \"NormalizedName\" IS NULL;");
+                "UPDATE store.\"STO_BranchTables\" SET \"Name\" = 'Table ' || left(\"Id\"::text, 12) WHERE \"Name\" IS NULL OR btrim(\"Name\") = '';");
+            migrationBuilder.Sql(
+                "UPDATE store.\"STO_BranchSections\" SET \"NormalizedName\" = upper(regexp_replace(btrim(\"Name\"), '\\s+', ' ', 'g')) WHERE \"NormalizedName\" IS NULL OR btrim(\"NormalizedName\") = '';");
+            migrationBuilder.Sql(
+                "UPDATE store.\"STO_BranchTables\" SET \"NormalizedName\" = upper(regexp_replace(btrim(\"Name\"), '\\s+', ' ', 'g')) WHERE \"NormalizedName\" IS NULL OR btrim(\"NormalizedName\") = '';");
             migrationBuilder.Sql(@"
 DO $$
 DECLARE conflicts text;

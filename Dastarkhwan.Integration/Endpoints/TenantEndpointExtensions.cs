@@ -14,6 +14,8 @@ using Dastarkhwan.Integration.Validation;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -119,8 +121,10 @@ public static class TenantEndpointExtensions
             .RequirePlatformScopePermission(TenantPermissionNames.ManageStatus).RequireRateLimiting(TenantWritePolicy);
         // Optional {reason} body, same shape as suspend/archive: an absent
         // body stays valid (backward compatible) and the reason, when sent,
-        // is recorded in the audit detail by the service.
-        tenants.MapDelete("/{id:guid}", async (Guid id, ChangeTenantStatusRequest? r, ITenantService s, CancellationToken ct) =>
+        // is recorded in the audit detail by the service. DELETE gets no
+        // minimal-API body inference (unlike the suspend/archive POSTs), so
+        // [FromBody] must be explicit or endpoint creation throws at startup.
+        tenants.MapDelete("/{id:guid}", async (Guid id, [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] ChangeTenantStatusRequest? r, ITenantService s, CancellationToken ct) =>
             (await s.DeleteAsync(id, r ?? new ChangeTenantStatusRequest(), ct)).ToHttpResult())
             .RequirePlatformScopePermission(TenantPermissionNames.Delete).RequireRateLimiting(TenantWritePolicy);
         return app;

@@ -95,6 +95,10 @@ public sealed partial class StoreService
         }
         if (!branch.CashAtCounterEnabled && !branch.CashOnDeliveryEnabled)
             missing.Add("at least one way for customers to pay");
+        // E-03: cash on delivery is the only delivery payment — delivery
+        // on with COD off can never be fulfilled, so it cannot open.
+        else if (deliveryEnabled && !branch.CashOnDeliveryEnabled)
+            missing.Add("cash on delivery turned on (delivery orders are paid when they arrive)");
         return missing;
     }
 

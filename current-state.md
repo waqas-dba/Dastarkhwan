@@ -16,6 +16,26 @@ Use these evidence labels consistently:
 
 A status must describe the evidence available, not the intended architecture or an agent's confidence.
 
+## Truth reset — 2026-12-17 (E-16, read this first)
+
+Everything below the historical sections is dated evidence, not current fact. This section is the current snapshot; where it disagrees with older text below, this section wins.
+
+**Heads.** Pushed and remote-verified 2026-12-17: backend master `9ef7cf7`, frontend main `837270b` (management B3/B6/B9). Local implementation trees are ahead of the pushed heads and move during parallel rounds — always re-verify HEAD and working-tree state before quoting a head. Not production-ready: production RLS activation, secrets rotation, launch plan data/prices, support contacts and legal review remain owner acts; no legal/support/plan values are recorded here because none have been supplied.
+
+**Built and pushed by 2026-12-17:** CoreKit Identity/Tenant/Access (branch-scoped RBAC D-153, manager-created employees D-154), Subscription + Plan & Bills, Store, Catalog, Orders (dine-in QR, delivery charges/discounts/tax, receipts), Delivery module (D-148), Payments COD module (D-149), custom-domain serving (D-150), public storefront + ordering with persist-first WhatsApp handoff, Complete Menu Builder, real Deals, delivery zones + store boundary + map editor, table ordering, platform portal, mandatory city+branch location gate, category-mandatory foods, permanent product deletion (D-155…D-162). Management roadmap A1–A7 + B1–B4/B6/B8/B9 landed in the pushed heads above; remaining B-items were in flight in parallel trees at recording time.
+
+**Storefront plan (owner-approved 2026-12-17, S+E+Q) status at recording:**
+
+| Task | Status |
+|---|---|
+| S-01 public order access token (P0) | **Pushed** (BE `304554f`, FE in `837270b` ancestry) |
+| S-02 anti-spam, S-05 coordinate retention, S-06 validation edges | **Pushed** (BE `9ef7cf7`) |
+| E-01 scan-and-order default, E-02 guest identity, E-11 no-dead-ends | **Local, push-ready, not yet pushed** at recording time |
+| E-03…E-15, E-17, E-18, S-03, S-04, Q-01…Q-17 | In progress in parallel local trees / not started — do not read as landed until a pushed head is recorded here |
+| E-16 documentation truth reset | This change (local, unpushed at writing) |
+
+**Binding wording:** delivery zones per branch are a plan entitlement (`delivery.max_zones_per_branch`); a polygon has at most **100 vertices** (D-160) — "100 configurable delivery polygons" is superseded. Scan-and-order is the table default, waiter activation optional per branch (D-161). Public receipt/status/cancel need the unguessable per-order token, never order-number+phone (D-164).
+
 ## Historical M0 baseline
 
 | Field | Value |
@@ -32,7 +52,7 @@ A status must describe the evidence available, not the intended architecture or 
 
 | Field | Value |
 |---|---|
-| Latest inspected commit | `e12269f` (`master`, verified 2026-12-13 Phase 2 baseline) |
+| Latest inspected commit | HISTORICAL: `e12269f` (2026-12-13). Current heads are in the Truth reset section at the top of this file. |
 | Commit date | 2026-12-13 |
 | Repository evidence | Store ST-01..ST-09, Catalog (`D-076`..`D-078`), and the RLS gate package (`D-079`..`D-087`, including `CoreKit.PostgresSecurity.Tests`) are merged on `master` through `bedd690`. The Phase 2 held `.github/workflows/ci.yml` (web-editor landing pending; workflow files cannot be pushed by tooling) defines 13 test suites with floors totaling `3,032`, re-based 2026-12-13 to executed counts. Subsequent working-tree fixes address the `bbbeb39` `TenantScopeEndpointExtensions` platform-admin regression, `/catalog/import` 6 MB body limit, XLSX formula neutralization, `PlatformAuthService.ResetMfaAsync` guarded update + `secver` cache eviction, Subscription lifecycle per-row transaction isolation, advisory locks on trial/grace extension, member add, and role creation, `ConfirmImportAsync` hoisted scope checks, outbox recovery (`RetryLater` / `SkipDeadLetterAsync` / `RequeueDeadLetterAsync`), `HashGen` masked/stdin input, `StoreSystemCall`/`CatalogSystemCall` fail-closed guards, `/onboarding/business` token re-issue + `POST /identity/auth/switch-tenant`, and `ForwardedHeadersStartupCheck` / opt-in RLS DB-role startup checks. |
 | Local HEAD | `bedd690` (`master`) |
@@ -103,19 +123,11 @@ Subscription EF checks report no pending model changes. A PostgreSQL migration s
 | M5 — Tenant and Store | **Verified at current snapshot** | Tenant executed-verified in CI throughout; Store ST-01..ST-09 complete and executed-verified at CI #178 (1,317/1,317). |
 | M6 — SaaS Subscription (`CoreKit.Subscription`) | **Verified at current snapshot** | Executed-verified in CI (most recently within run #189, 1,433/1,433). |
 | M8 — Store + Catalog | **Verified at current snapshot** | Store complete (above); Catalog complete, D-078 review fixes landed, CI #188/#189 green (Catalog 86/86). |
-| M7, M9–M14 | Pending | Not started. |
+| M7, M9–M14 | Built (see Truth reset 2026-12-17) | Marketplace (M13) is not part of the product. The earlier "Pending / Not started" text contradicted the Built row above and is corrected. |
 
-## Deferred decisions
+## Deferred decisions (reset 2026-12-17)
 
-Do not resolve these prematurely. Decide only when the dependent milestone needs them:
-
-- Single-store vs multi-store checkout.
-- Parcel pickup initiation and lifecycle details.
-- Payment methods, COD behavior and payment provider.
-- Detailed country, currency and tax behavior.
-- Storefront and website technology.
-- Custom-domain verification and HTTPS operations.
-- Marketplace behavior.
+Decided and no longer deferred: one tenant → one store → one or more branches; COD-only payments, no online payment/provider (D-149); storefront stack locked (React+TS+Vite+Tailwind+shadcn SPA, no SSR/Next); custom-domain serving built (D-150); marketplace excluded. Still genuinely open (owner): production RLS activation, plan values/prices incl. `delivery.max_zones_per_branch` and per-branch employee limits, support contacts, legal text/review, production map tile provider, monitoring repo/hosting/SMTP/backup wiring, token-lifetime settings placement.
 
 ## Security follow-up — committed secrets
 
@@ -132,9 +144,9 @@ Only one agent may modify the shared working tree at a time. Routine implementat
 
 ## Next proposed work
 
-1. Push the RLS gate-completion round (D-079…) and take its CI verdict, including the PostgreSQL verification suite's first executed run.
+1. Finish and push the owner-approved storefront S+E+Q plan and remaining management B-items; record pushed heads in the Truth reset section as they land.
 2. At go-live, execute the RLS Activation Checklist (`docs/database/RLS-IMPLEMENTATION-PLAN.md` §9) — owner act per D-033 — together with the remaining operational gates (secrets rotation, platform-host/MFA ceremony, backup/restore drill, and setting `Access:Rls:RequireInProduction=true`).
-3. Start the next product milestone on the Project Owner's direction (Domain routing, Orders, or the storefront experience).
+3. Owner launch data: plan values/prices, support contacts, legal review (values not invented in docs).
 
 ## Update log
 

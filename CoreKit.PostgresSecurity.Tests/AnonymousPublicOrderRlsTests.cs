@@ -122,7 +122,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
             new PublicOrderRequest(
                 Lines: new[] { new OrderLineRequest(SeedData.MenuItemB, null, Array.Empty<Guid>(), 1) },
                 CustomerName: "Guest", CustomerPhone: "03001234567",
-                OrderType: OrderType.Takeaway, IdempotencyKey: "b1-foreign-0123456"));
+                OrderType: OrderType.Takeaway, IdempotencyKey: "foreign-test-key-test"));
         Assert.False(foreignItem.IsSuccess);
     }
 
@@ -139,7 +139,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
             Token: TableToken,
             Lines: new[] { new OrderLineRequest(Guid.Empty, null, Array.Empty<Guid>(), 1, OrderCode: "1-0.0") },
             CustomerName: "Guest", CustomerPhone: "03001234567",
-            IdempotencyKey: "b1-dinein-01234567", ExpectedTotal: 450m));
+            IdempotencyKey: "dinein-test-key-test", ExpectedTotal: 450m));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
         var bill = await service.GetPublicTableSessionBillAsync(new PublicTableBillRequest(TableToken));

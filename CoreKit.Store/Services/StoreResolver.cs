@@ -3,6 +3,7 @@ using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
 
@@ -20,17 +21,33 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     private readonly StoreEntitlementGate? _entitlements;
     private readonly IRlsSystemScope? _rls;
     private readonly IDeliveryService? _delivery;
+    private readonly ILogger<StoreResolver>? _logger;
 
     public StoreResolver(StoreDbContext db, IStoreTenantStatusChecker? tenantStatus = null,
         StoreEntitlementGate? entitlements = null, IRlsSystemScope? rls = null,
-        IDeliveryService? delivery = null)
+        IDeliveryService? delivery = null, ILogger<StoreResolver>? logger = null)
     {
         _db = db;
         _tenantStatus = tenantStatus;
         _entitlements = entitlements;
         _rls = rls;
         _delivery = delivery;
+        _logger = logger;
     }
+
+    /// <summary>S-03 failed-resolve audit: one structured log line
+    /// per refused table-QR resolution, carrying the reason
+    /// CATEGORY only — never the raw token and never its hash (both
+    /// are secrets for log purposes, STR-SEC-016). Known-token
+    /// failures additionally increment the staff-visible counter on
+    /// the QR row (RecordFailedQrAttemptAsync); malformed/unknown
+    /// tokens can be attributed to no tenant, so this log is their
+    /// only audit trail. The caller still answers the identical
+    /// null — the reason never reaches the anonymous plane.</summary>
+    private void AuditFailedTableResolve(string reason, Guid? tableId = null, Guid? branchId = null)
+        => _logger?.LogInformation(
+            "Table QR resolution failed ({Reason}) table {TableId} branch {BranchId}.",
+            reason, tableId, branchId);
 
     public async Task<StoreSummary?> GetStoreByTenantAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Stores.AsPlatformAdmin().AsNoTracking()
@@ -279,7 +296,11 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         // RLS activation would fail this surface closed to "no such code" for
         // every table in every store.
         using var _ = _rls?.EnterSystem();
-        if (!TableQrToken.IsWellFormed(token)) return null;
+        if (!TableQrToken.IsWellFormed(token))
+        {
+            AuditFailedTableResolve("malformed");
+            return null;
+        }
         var tokenHash = TableQrToken.Hash(token!);
 
         var chain = await (
@@ -313,7 +334,11 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 StoreStatus = store.Status
             }).FirstOrDefaultAsync(ct);
 
-        if (chain is null) return null;
+        if (chain is null)
+        {
+            AuditFailedTableResolve("unknown");
+            return null;
+        }
         // D-126 (B-15, detection-lite): every failure from here on is a
         // failed attempt against a token that EXISTS (its hash matched this
         // row), so it is counted on that row before answering the same null
@@ -321,8 +346,9 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         // about the answer (failures still collapse; no new oracle).
         // Malformed and unknown tokens never reach here and are counted
         // nowhere: attributing them would need attacker-steered rows.
-        async Task<TableContextDto?> Fail()
+        async Task<TableContextDto?> Fail(string reason)
         {
+            AuditFailedTableResolve(reason, chain.TableId, chain.BranchId);
             await RecordFailedQrAttemptAsync(chain.QrId, ct);
             return null;
         }
@@ -330,25 +356,25 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         // with the table's actual branch: a disagreement means the row was
         // forged or corrupted, and a forged row fails closed like any other
         // rejection (STR-SEC-003's verified chain).
-        if (chain.QrStatus != BranchTableQrStatus.Active) return await Fail();
-        if (chain.QrBranchId != chain.TableBranchId) return await Fail();
-        if (!chain.TableIsActive) return await Fail();
-        if (chain.BranchStatus != StoreBranchStatus.Active) return await Fail();
-        if (!chain.BranchDineInEnabled) return await Fail();
-        if (chain.StoreStatus != StoreStatus.Active) return await Fail();
+        if (chain.QrStatus != BranchTableQrStatus.Active) return await Fail("revoked_or_rotated");
+        if (chain.QrBranchId != chain.TableBranchId) return await Fail("chain_mismatch");
+        if (!chain.TableIsActive) return await Fail("table_inactive");
+        if (chain.BranchStatus != StoreBranchStatus.Active) return await Fail("branch_not_active");
+        if (!chain.BranchDineInEnabled) return await Fail("dine_in_not_configured");
+        if (chain.StoreStatus != StoreStatus.Active) return await Fail("store_not_active");
 
         // Tenant status (T-3) on the resolver posture (D-050): unwired checker,
         // throwing checker and non-Active tenant all fail closed.
-        if (_tenantStatus is null) return await Fail();
+        if (_tenantStatus is null) return await Fail("tenant_status_unwired");
         bool tenantActive;
         try { tenantActive = await _tenantStatus.IsActiveAsync(chain.BranchTenantId, ct); }
-        catch (Exception) when (!ct.IsCancellationRequested) { return await Fail(); }
-        if (!tenantActive) return await Fail();
+        catch (Exception) when (!ct.IsCancellationRequested) { return await Fail("tenant_status_error"); }
+        if (!tenantActive) return await Fail("tenant_not_active");
 
         // Entitlement LAST (STR-NFR-002): the gate is the sole reader call site
         // and fails closed on every non-grant shape, an unwired gate included.
-        if (_entitlements is null) return await Fail();
-        if (!await _entitlements.HasFeatureAsync(chain.BranchTenantId, StoreFeatureKeys.DineIn, ct)) return await Fail();
+        if (_entitlements is null) return await Fail("entitlements_unwired");
+        if (!await _entitlements.HasFeatureAsync(chain.BranchTenantId, StoreFeatureKeys.DineIn, ct)) return await Fail("dine_in_not_entitled");
         var digitalMenu = await _entitlements.HasFeatureAsync(
             chain.BranchTenantId, StoreFeatureKeys.DigitalMenu, ct);
 
@@ -472,7 +498,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     // (branch Active, store Active, tenant Active) are exactly this surface's
     // inclusion/gate conditions, so the evaluator over the branch's composed
     // hours IS its verdict here. Channel eligibility is likewise composed in
-    // memory (entitled ∧ configured ∧ open, D-051(g)) with the entitlement
+    // memory (entitled ∧ configured ∧ open, D-051(g); delivery also
+    // ∧ cash-on-delivery on ∧ an active delivery area, E-03/E-04) with the entitlement
     // legs read ONCE per key for the whole profile through the scoped gate
     // (its memoisation makes them one reader call per key per request,
     // STR-NFR-003) — only the composed booleans are projected, never the legs.
@@ -762,7 +789,17 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 entitled[BranchChannel.DineIn] && branch.DineInEnabled && verdict.IsOpen,
                 entitled[BranchChannel.Takeaway] && branch.TakeawayEnabled && verdict.IsOpen,
                 entitled[BranchChannel.WhatsAppOrdering] && branch.WhatsAppOrderingEnabled && verdict.IsOpen,
-                entitled[BranchChannel.Delivery] && (delivery?.Enabled ?? false) && verdict.IsOpen);
+                // Delivery composes two further legs the quote/placement
+                // verdict always enforces (E-03/E-04): cash on delivery
+                // on (the only delivery payment, D-149) and an ACTIVE
+                // delivery area — otherwise the public flag advertises
+                // a channel every order is refused on. No new oracle:
+                // both facts already travel on this same projection
+                // (paymentMethods.cashOnDelivery; the active zones /
+                // legacy area geometry below), so the composed boolean
+                // reveals nothing the payload does not already state.
+                entitled[BranchChannel.Delivery] && (delivery?.Enabled ?? false) && verdict.IsOpen
+                    && branch.CashOnDeliveryEnabled && HasActiveDeliveryArea(delivery));
             result.Add(new StorePublicBranchDto(branch.Name, branch.Code, branch.IsMain,
                 new StoreBranchAddressDto(branch.Country, branch.Province, branch.District, branch.City,
                     branch.Locality, branch.Street, branch.Building, branch.Landmark, branch.PostalCode),
@@ -805,6 +842,25 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 ProjectWeeklyHours(hours)));
         }
         return result;
+    }
+
+    /// <summary>An ACTIVE delivery area exists for a customer pin to
+    /// match — the completeness gate's definition (StoreService
+    /// .Completeness), mirrored so the public channel flag and the
+    /// activation gate can never disagree: zones saved ⇒ at least one
+    /// turned on (all-off fails closed, the frozen legacy geometry is
+    /// never resurrected); no zones ⇒ the legacy single area, judged
+    /// by its OWN mode — polygon mode needs a ring of at least 3
+    /// points (a malformed ring never falls through to a stale saved
+    /// radius), radius mode needs a radius.</summary>
+    private static bool HasActiveDeliveryArea(BranchDeliverySettingsDto? delivery)
+    {
+        if (delivery is null) return false;
+        if (delivery.Zones is { Count: > 0 } zones)
+            return zones.Any(z => z.IsActive);
+        return delivery.DeliveryAreaType == DeliveryAreaTypes.Polygon
+            ? delivery.DeliveryPolygon is { Count: >= 3 }
+            : delivery.DeliveryRadiusKm is not null;
     }
 
     private static readonly (BranchChannel Channel, string Key)[] ChannelKeys =

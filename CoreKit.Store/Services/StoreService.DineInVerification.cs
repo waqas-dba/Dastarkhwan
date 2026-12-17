@@ -24,11 +24,16 @@ public sealed partial class StoreService
 {
     internal static BranchDineInVerificationDto DefaultDineInVerification(Guid branchId) => new(
         branchId, DineInVerificationAreaModes.Disabled, DineInVerificationPolicies.QrOnly,
-        null, null, null, null, 100);
+        null, null, null, null, 100, DineInActivationModes.ScanAndOrder);
 
     internal static BranchDineInVerificationDto ToDineInVerificationDto(BranchDineInVerification row) => new(
         row.BranchId, row.AreaMode, row.Policy, row.CenterLatitude, row.CenterLongitude,
-        row.RadiusMeters, ParseDineInPolygon(row.PolygonJson), row.MaxAccuracyMeters);
+        row.RadiusMeters, ParseDineInPolygon(row.PolygonJson), row.MaxAccuracyMeters,
+        // A blank/unknown stored value (pre-E-01 row shape) reads as
+        // the scan_and_order default, never as waiter activation.
+        row.ActivationMode == DineInActivationModes.WaiterActivation
+            ? DineInActivationModes.WaiterActivation
+            : DineInActivationModes.ScanAndOrder);
 
     internal static IReadOnlyList<DineInPolygonPointDto>? ParseDineInPolygon(string? json)
     {
@@ -120,16 +125,22 @@ public sealed partial class StoreService
         row.PolygonJson = areaMode == DineInVerificationAreaModes.Polygon
             ? JsonSerializer.Serialize(request.Polygon) : null;
         row.MaxAccuracyMeters = request.MaxAccuracyMeters;
+        // E-01: null preserves the stored mode (older clients); a
+        // sent mode is stored normalized. Switching mode never
+        // touches live sessions or printed QRs — it only changes
+        // how the NEXT sitting starts.
+        if (request.ActivationMode is not null)
+            row.ActivationMode = request.ActivationMode.Trim().ToLowerInvariant();
         row.UpdatedAtUtc = UtcNow;
         row.UpdatedBy = ActorId;
         row.ConcurrencyStamp = Guid.NewGuid();
         StageBranchChildAudit(store!, branch, "branch.dine_in_verification_saved",
-            "branch_dine_in_verification", row.Id, $"{areaMode}/{policy}");
+            "branch_dine_in_verification", row.Id, $"{areaMode}/{policy}/{row.ActivationMode}");
         if (await TrySaveTablesAsync<BranchDineInVerificationDto>(ct) is { } conflict)
             return conflict;
         _logger?.LogInformation(
-            "Dine-in verification saved for branch {BranchId} of tenant {TenantId} ({AreaMode}/{Policy}).",
-            branch.Id, tenantId, areaMode, policy);
+            "Dine-in verification saved for branch {BranchId} of tenant {TenantId} ({AreaMode}/{Policy}/{ActivationMode}).",
+            branch.Id, tenantId, areaMode, policy, row.ActivationMode);
         return StoreResult<BranchDineInVerificationDto>.Success(ToDineInVerificationDto(row));
     }
 }

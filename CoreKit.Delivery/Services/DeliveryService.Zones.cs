@@ -22,8 +22,12 @@ public sealed class DeliveryOptions
 {
     public int MaxZonePolygonPoints { get; set; } = 100;
     public int MaxZoneRadiusMeters { get; set; } = 100_000;
+    // 100 is the VERTEX cap (owner default, E-05): config may lower it
+    // for a smaller deployment but never raise it past 100 — zone COUNT
+    // is the plan entitlement's job, not this setting's. Stored rings
+    // over the cap stay grandfathered (save unchanged/shrink).
     internal int EffectiveMaxPolygonPoints =>
-        Math.Clamp(MaxZonePolygonPoints, 3, 500);
+        Math.Clamp(MaxZonePolygonPoints, 3, 100);
     // A non-positive configured cap is a misconfiguration, not a
     // deliberate "no circles" switch (the plan allowance owns that):
     // fall back to the documented default instead of blocking every
@@ -40,8 +44,9 @@ public sealed class DeliveryOptions
 /// the settings row are kept frozen as the pre-migration record (rollback
 /// + audit) and mirrored only for the legacy-origin zone. Eligibility:
 /// inside ANY active zone = eligible (edge counts inside); zones exist
-/// but none active = fail closed; no zones at all = the exact legacy
-/// radius/polygon/address-only semantics.
+/// but none active = fail closed; no zones at all = the legacy
+/// radius/polygon area if one is configured, else fail closed —
+/// never address-only/unlimited (E-04).
 /// </summary>
 public sealed partial class DeliveryService
 {
@@ -312,8 +317,8 @@ public sealed partial class DeliveryService
         // history is untouched. Deleting the LAST zone also clears the
         // frozen legacy geometry columns: otherwise eligibility would
         // resurrect the deleted area from the pre-migration record. The
-        // branch returns to the address-only posture, exactly as the
-        // delete confirmation promises.
+        // With no area left the quote fails closed (E-04) — deleting
+        // the last area stops delivery, it never widens it.
         var remaining = await _db.Zones.IgnoreQueryFilters()
             .CountAsync(x => x.TenantId == tenantId && x.BranchId == branchId && x.Id != zoneId, ct);
         _db.Zones.Remove(zone);

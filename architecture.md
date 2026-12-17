@@ -16,16 +16,16 @@ These are responsibilities, not a requirement to create every project immediatel
 | Subscription | Plans, feature catalogue, tenant subscriptions, overrides, invoices, manual payments, audit rows, lifecycle processing | Catalog pricing, orders, payments |
 | Store | Store profile, status, settings, branding, store ownership | Catalog pricing, orders, payments |
 | Catalog | Products, categories, attributes, availability | Checkout totals/payment state |
-| Cart & Checkout | Cart, checkout validation and calculation | Payment settlement |
+| Cart & Checkout *(logical only — no project; lives in FE + Orders validation)* | Cart, checkout validation and calculation | Payment settlement |
 | Orders | Order lifecycle, order lines, immutable price/currency snapshots | Provider internals or fulfillment execution |
 | Payments | Customer COD lifecycle for delivery orders only (D-149); NO online payment/provider adapters | Catalog management, subscription billing |
 | Delivery | Branch delivery settings, serviceability/fee quotes, rider assignment, delivery fulfilment lifecycle + history, delivery board (D-148) | Order placement/money snapshots (Orders), store/branch identity (Store), payment settlement/pricing |
 | Fulfillment | Pickup handover stays in Orders; delivery fulfilment is the Delivery module (D-148) | Payment settlement/pricing |
 | Gateway API | HTTP composition, request validation, response mapping | Duplicated business rules/private persistence |
 | Website/UI | Customer, merchant, platform interfaces | Replacement for server authorization |
-| Marketplace | Public store discovery/listing | Private merchant data |
+| Marketplace *(excluded — not part of the product, no project)* | — | — |
 | Market configuration | Country/currency/address/tax/payment settings and adapters | Duplicated core business logic |
-| Notifications | Workflow message delivery/preferences when justified | Owning the triggering transaction |
+| Notifications *(logical only — no project; tenant inbox + manual WhatsApp share)* | Workflow message delivery/preferences when justified | Owning the triggering transaction |
 
 **SharedKernel:** No active `CoreKit.SharedKernel` project, source files or project references are present in the committed repository. SharedKernel is not part of the approved architecture. Cross-module contracts remain owned by their respective `*.Contracts` assemblies. Do not introduce or populate SharedKernel.
 
@@ -122,7 +122,7 @@ D-019's Option B outbox/projection runtime machinery (event consumer, snapshot i
 These are distinct concepts:
 - Tenant: SaaS account boundary.
 - Store: merchant business.
-- Store owns any public storefront slug; Tenant has no slug. Proposed uniqueness is within a tenant, but M8 must confirm this together with the URL/host shape and Domain routing before adding the Store schema or publishing storefront URLs. A slug is a routing key only, never authorization.
+- Store owns any public storefront slug; Tenant has no slug. Slug uniqueness is **global** (one store, one slug; retired slugs kept as aliases) — decided and built. A slug is a routing key only, never authorization.
 - Market: country/market rules and availability.
 - Currency: transaction unit.
 - Domain/hostname: routing input, not authorization.
@@ -132,7 +132,7 @@ Pakistan is the initial market. Future UK support should use market settings/ada
 ## 10. Authentication and session security
 - Use short-lived JWT access tokens (in memory on the client) and rotating refresh tokens carried only in an HttpOnly cookie; "remember me" (default on) makes the cookie persistent, otherwise session-only; logout revokes server-side. Login accepts email or mobile. No tokens in browser web storage.
 - Platform administration uses a dedicated configured host (`Platform:Host`), `/platform` route group, and JWT audience distinct from public/merchant tokens. Platform routes accept only the `PlatformBearer` scheme; public signup and ordinary login do not grant platform membership or the `platform_admin` claim.
-- Platform login requires password plus TOTP and issues a 10-minute platform access token without refresh. TOTP seeds are encrypted at rest in Identity. A different platform administrator with `identity.users.update` can reset another member's MFA; recovery for the last administrator remains an operational gap until a reviewed owner procedure is implemented.
+- Platform login requires password plus TOTP **in Production; MFA is optional in Development (D-145)** and issues a 10-minute platform access token without refresh. TOTP seeds are encrypted at rest in Identity. A different platform administrator with `identity.users.update` can reset another member's MFA; recovery for the last administrator remains an operational gap until a reviewed owner procedure is implemented.
 - Declare each Access permission as tenant-only, platform-only, or shared. Tenant owners receive tenant-scoped permissions only; the platform Administrator template receives the explicit platform grant set, including designated support reads.
 - Keep platform-host rate limits and security-event logging separate. `Platform.SecurityAudit` emits structured warning logs for logins, sensitive writes, and failed responses; alert delivery is configured by the deployment's log sink.
 - Detect refresh-token reuse and revoke the affected token family/session according to the approved implementation design.

@@ -71,13 +71,22 @@ public sealed class OrdersDineInRound4Tests : IDisposable
     private void RegisterToken(OrdersScenario s)
         => _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
 
+    private void RegisterWaiterToken(OrdersScenario s)
+        => _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId,
+            verification: new BranchDineInVerificationDto(s.BranchId,
+                DineInVerificationAreaModes.Disabled, DineInVerificationPolicies.QrOnly,
+                null, null, null, null, 100, DineInActivationModes.WaiterActivation));
+
     // ------------------------------------------------------------------ B-12
 
     [Fact]
     public async Task B9_session_state_is_none_then_open_and_null_for_bad_token()
     {
         var s = Build();
-        RegisterToken(s);
+        // Waiter-activation branch (E-01): state is a pure read —
+        // null until staff open. Scan-mode auto-open is pinned in
+        // OrdersScanAndOrderTests.
+        RegisterWaiterToken(s);
         Assert.Null(await s.Service.GetPublicTableSessionStateAsync(Token));
         Assert.Null(await s.Service.GetPublicTableSessionStateAsync("no-such-token"));
         await OpenAsync(s);
@@ -124,6 +133,9 @@ public sealed class OrdersDineInRound4Tests : IDisposable
         var cancelled = await s.Service.CancelTableSessionAsync(session.Id,
             new CancelTableSessionRequest("Opened by mistake"));
         Assert.True(cancelled.IsSuccess, cancelled.Failure?.Code);
+        // E-08: an EMPTY cancelled shell has no final bill — it still
+        // collapses. (A terminal sitting that carried orders answers
+        // its final bill instead; see OrdersGuestBillE08Tests.)
         var closedSession = await s.Service.GetPublicTableSessionBillAsync(new PublicTableBillRequest(Token));
 
         foreach (var failure in new[] { badToken, noSession, closedSession })
@@ -225,10 +237,15 @@ public sealed class OrdersDineInRound4Tests : IDisposable
             .FirstAsync(x => x.Id == session.Id);
         Assert.Equal("Session expired.", row.CancelReason);
 
-        // The QR plane collapses for the expired session.
+        // E-08: the expired sitting's FINAL bill stays readable by the
+        // table-token holder inside the bounded window — its order and
+        // outstanding survive the expiry (the old collapse is gone).
         var bill = await s.Service.GetPublicTableSessionBillAsync(new PublicTableBillRequest(Token));
-        Assert.False(bill.IsSuccess);
-        Assert.Equal("orders.not_found", bill.Failure!.Code);
+        Assert.True(bill.IsSuccess, bill.Failure?.Code);
+        Assert.Equal(TableSessionStatus.Cancelled, bill.Value!.Status);
+        Assert.True(bill.Value.IsFinal);
+        Assert.Single(bill.Value.Orders);
+        Assert.Equal(bill.Value.Total, bill.Value.OutstandingAmount);
 
         // The table is free for a new session.
         var reopened = await s.Service.OpenTableSessionAsync(new OpenTableSessionRequest(
@@ -245,11 +262,16 @@ public sealed class OrdersDineInRound4Tests : IDisposable
     }
 
     [Fact]
-    public async Task ExpiredSession_QrPlacementCollapsesToNotFound()
+    public async Task ExpiredSession_QrPlacementAnswersTableNotOpen()
     {
         _settings.TableSessionLifetimeHours = 1;
         var s = Build();
-        RegisterToken(s);
+        // Waiter mode (E-01): an expired sitting refuses the QR
+        // placement (S-04 orders.table_not_open) until staff open a
+        // new one. In scan mode the
+        // same send opens a fresh sitting instead (pinned in
+        // OrdersScanAndOrderTests).
+        RegisterWaiterToken(s);
         await OpenAsync(s);
         _time.Now = _time.Now.AddHours(2);
         var placed = await s.Service.PlacePublicDineInOrderAsync(new PublicDineInOrderRequest(
@@ -257,7 +279,7 @@ public sealed class OrdersDineInRound4Tests : IDisposable
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
             CustomerName: "Guest", CustomerPhone: "03007654321", IdempotencyKey: "exp-qr-1--------", ExpectedTotal: 500m));
         Assert.False(placed.IsSuccess);
-        Assert.Equal("orders.not_found", placed.Failure!.Code);
+        Assert.Equal("orders.table_not_open", placed.Failure!.Code);
         Assert.Empty(await _db.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync());
     }
 

@@ -18,7 +18,9 @@ namespace CoreKit.Orders.Tests.Validation;
 /// </summary>
 public sealed class OrdersValidationEdgesS06Tests : IDisposable
 {
-    private const string Key = "0123456789abcdef0123456789abcdef";
+    // Obviously-fake low-entropy fixture (still ≥16 chars for the S-06
+    // floor); a hex-shaped value here trips gitleaks generic-api-key.
+    private const string Key = "test-key-test-key-test";
 
     private readonly SqliteConnection _connection = new("DataSource=:memory:");
     private readonly TestDb _testDb = TestDb.Create();
@@ -178,7 +180,7 @@ public sealed class OrdersValidationEdgesS06Tests : IDisposable
     [InlineData("short-key", false)]
     [InlineData("123456789012345", false)] // 15 chars
     [InlineData("1234567890123456", true)] // 16 chars
-    [InlineData("0123456789abcdef0123456789abcdef", true)]
+    [InlineData("test-key-test-key-test-key-test", true)]
     [InlineData("has a space in it ok", false)]
     [InlineData("", false)]
     [InlineData(null, false)]

@@ -195,7 +195,14 @@ public sealed record PublicOrderPlacementDto(string OrderNumber, OrderStatus Sta
 /// the surface is no enumeration oracle.</summary>
 public sealed record PublicOrderStatusDto(string OrderNumber, OrderStatus Status,
     PaymentStatus PaymentStatus, FulfillmentStatus FulfillmentStatus,
-    decimal Total, string Currency, DateTime CreatedAtUtc);
+    decimal Total, string Currency, DateTime CreatedAtUtc,
+    // E-07 (confirmation/receipt completeness), appended additive: the
+    // order's type (Delivery/Pickup/Table naming is the client's one
+    // plain label) and — only for a Cancelled/Rejected order — the
+    // reason recorded on that transition, so the customer is told why
+    // in the shop's own words. Null in every other state.
+    OrderType? OrderType = null,
+    string? StatusReason = null);
 
 // ---------------------------------------------------------------------------
 // Reads
@@ -569,7 +576,19 @@ public sealed record PublicOrderReceiptModifierDto(string ModifierName, decimal 
 /// <see cref="OrderItemDto"/> unchanged; this projection exists so the
 /// anonymous endpoint can never serialize an internal Guid by accident.</summary>
 public sealed record PublicOrderReceiptItemDto(string ProductName, string? VariantName, int Quantity, decimal UnitPrice, decimal LineTotal, string? Notes,
-    IReadOnlyList<PublicOrderReceiptModifierDto> Modifiers);
+    IReadOnlyList<PublicOrderReceiptModifierDto> Modifiers,
+    // E-07/Q-03 ride-along, appended: a deal line's frozen composition
+    // (name + quantity per deal, as sold) so the customer's receipt
+    // shows what is inside the bundle, exactly like the cart did.
+    // IsDeal false / Components null on a standard line. No savings
+    // figure: none is snapshotted, and none is invented here.
+    bool IsDeal = false,
+    IReadOnlyList<PublicOrderReceiptDealComponentDto>? Components = null);
+
+/// <summary>One deal component on a public receipt line (E-07): name
+/// and quantity per deal AS SOLD — no internal ids, the public
+/// receipt discipline.</summary>
+public sealed record PublicOrderReceiptDealComponentDto(string Name, int Quantity);
 
 /// <summary>
 /// The public (customer) receipt projection: the same snapshot figures as
@@ -626,7 +645,12 @@ public sealed record PublicOrderReceiptDto(string OrderNumber, string BranchName
     string? CustomerName = null,
     string? DeliveryAddress = null,
     string? DeliveryInstructions = null,
-    string? Notes = null);
+    string? Notes = null,
+    // E-07, appended: cancellation/rejection reason from the history
+    // row of that transition (the customer's own order, behind the
+    // same number+phone+token proof). Null unless Cancelled/Rejected
+    // with a recorded reason.
+    string? StatusReason = null);
 
 /// <summary>The public receipt-lookup request body (S-01): the customer's
 /// phone and the per-order access token, in a POST body exactly like the
@@ -677,10 +701,10 @@ public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, G
 public enum TableSessionStatus { Open = 0, BillRequested = 1, Closed = 2, Cancelled = 3 }
 
 /// <summary>
-/// Opens a table session on the staff plane (D-121, F5). Sessions are
-/// STAFF-opened only — the PRD §6 waiter-activation control: a customer
-/// scanning the table QR can add orders to an already-open session but can
-/// never open one, so a stray scan can never start a bill. BranchId/TableId
+/// Opens a table session on the staff plane (D-121, F5). Staff can
+/// always open a table; whether a guest scan may also open one is the
+/// branch activation mode (E-01: scan_and_order default, or
+/// waiter_activation for the old staff-first control). BranchId/TableId
 /// are plain values staff read from Store's own table list; Orders holds no
 /// by-id table read (an accepted MVP seam, recorded in D-121 — a bogus id
 /// is tenant-contained and staff-supplied only, while the customer QR path
@@ -700,8 +724,8 @@ public sealed record OpenTableSessionRequest(Guid BranchId, Guid TableId,
 /// field, so a client can never attach an order to another session (or
 /// another tenant's session) by guessing an id on the generic create path —
 /// the generic staff create rejects OrderType.DineIn outright. Name/phone
-/// default from the session; at least one of session/request must supply a
-/// phone, else orders.validation.
+/// default from the session and are optional (E-02: the table is the
+/// identity); supplied values must still be usable.
 /// </summary>
 public sealed record CreateSessionOrderRequest(IReadOnlyList<OrderLineRequest> Lines,
     string IdempotencyKey, string? CustomerName = null, string? CustomerPhone = null,
@@ -733,9 +757,9 @@ public sealed record CloseTableSessionRequest(Guid? ExpectedConcurrencyStamp = n
 public sealed record CancelTableSessionRequest(string Reason, Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>One table session (D-121, F5): the staff-facing session header.
-/// OpenedByUserId is the staff opener (never null on the staff path — the
-/// only path that opens sessions); ClosedAtUtc/closed-by are recorded at
-/// closure.</summary>
+/// OpenedByUserId is the staff opener, or null when a guest scan opened
+/// the session in scan_and_order mode (E-01 — the opener kind);
+/// ClosedAtUtc/closed-by are recorded at closure.</summary>
 public sealed record TableSessionDto(Guid Id, Guid BranchId, Guid TableId, TableSessionStatus Status,
     Guid? WaiterUserId, Guid? OpenedByUserId, string? CustomerName, string? CustomerPhone,
     DateTime OpenedAtUtc, DateTime? BillRequestedAtUtc, DateTime? ClosedAtUtc, Guid ConcurrencyStamp,
@@ -765,21 +789,38 @@ public sealed record PublicTableBillRequest(string Token);
 
 /// <summary>One order's line on the PUBLIC session bill (D-126, B-12): the
 /// order number and its frozen money snapshots — deliberately NO order id
-/// or any other internal Guid (the PublicOrderReceiptDto discipline).</summary>
+/// or any other internal Guid (the PublicOrderReceiptDto discipline).
+/// E-08: Items carries the round's lines as sold (the id-free public
+/// receipt projection — names, variant, quantity, unit/line price,
+/// modifiers, deal composition) so the guest can verify every rupee;
+/// OutstandingAmount is this round's still-to-pay (0 on a
+/// Cancelled/Rejected round, which is listed but never counted);
+/// CreatedAtUtc is when the round was submitted. All appended.</summary>
 public sealed record PublicTableSessionBillOrderDto(string OrderNumber, OrderStatus Status,
     PaymentStatus PaymentStatus, decimal Subtotal, decimal DiscountAmount, decimal TaxAmount,
     decimal Total, decimal AmountPaid, decimal AmountRefunded,
     // D-133 (A-05): the order's service-charge amount, appended — the
     // public bill carries the same money breakouts as the staff bill.
-    decimal ServiceChargeAmount = 0m);
+    decimal ServiceChargeAmount = 0m,
+    IReadOnlyList<PublicOrderReceiptItemDto>? Items = null,
+    decimal OutstandingAmount = 0m,
+    DateTime? CreatedAtUtc = null);
 
 /// <summary>
-/// The public (customer) running bill for a table's currently-live session
-/// (D-126, B-12): the id-free projection of TableSessionBillDto — same
-/// sums over the same frozen snapshots, so the customer's bill always
-/// matches the staff bill totals. No session id, no table/branch ids, no
-/// customer phone. Read-only: this plane never changes session state
-/// (expiry evaluation aside, which only closes a dead session).
+/// The public (customer) running bill for a table's session (D-126, B-12;
+/// E-08): the id-free projection of TableSessionBillDto — same sums over
+/// the same frozen snapshots, so the customer's bill always matches the
+/// staff bill totals; the backend sums are authoritative and the guest
+/// UI never recomputes them. No session id, no table/branch ids, no
+/// customer name/phone. Read-only: this plane never changes session
+/// state (expiry evaluation aside, which only closes a dead session) and
+/// carries no settle/close operation for the guest. E-08 appended:
+/// Currency (the orders' own), IsFinal + ClosedAtUtc for the final bill
+/// a Closed/Cancelled sitting still returns to the table-token holder
+/// for a bounded window after it ends (only while it is the table's
+/// most recent sitting and it carried at least one order — a newer
+/// sitting, live or empty, replaces it, so the next party never reads
+/// the previous party's bill through the shared printed QR).
 /// </summary>
 public sealed record PublicTableSessionBillDto(TableSessionStatus Status,
     IReadOnlyList<PublicTableSessionBillOrderDto> Orders,
@@ -788,7 +829,10 @@ public sealed record PublicTableSessionBillDto(TableSessionStatus Status,
     // D-133 (A-05): the bill's service-charge sum over live orders,
     // appended — same sums as the staff bill, so the customer's bill
     // reconciles with it exactly.
-    decimal ServiceChargeAmount = 0m);
+    decimal ServiceChargeAmount = 0m,
+    string? Currency = null,
+    bool IsFinal = false,
+    DateTime? ClosedAtUtc = null);
 
 /// <summary>One order's line on the running bill (D-121, F5): the order's
 /// frozen F1 money snapshots — the bill sums snapshots, it never
@@ -825,14 +869,20 @@ public sealed record TableSessionDetailDto(TableSessionDto Session, TableSession
 /// A customer dine-in order placed by scanning the table QR (D-121, F5):
 /// the QR token travels in the BODY, exactly like /qr/table/validate. The
 /// token resolves through Store's ITableContextResolver (oracle-free:
-/// every failure is the identical orders.not_found), and the order can only
-/// join an already staff-opened Open session for that table — no session,
-/// or a BillRequested one, is the same orders.not_found on this plane.
+/// every failure is the identical orders.not_found). Session start
+/// follows the branch activation mode (E-01): scan_and_order (default)
+/// opens/joins the table's session server-side; waiter_activation joins
+/// only an already staff-opened Open session — no session, or a
+/// BillRequested one, is the same orders.not_found on this plane.
+/// Guest identity is OPTIONAL (E-02, owner default): CustomerName /
+/// CustomerPhone may both be absent — the table + order number are the
+/// identity — and either may be given alone; a supplied phone must
+/// still be a valid Pakistani mobile, a supplied name must fit.
 /// ExpectedTotal is honoured exactly like public placement
 /// (orders.price_changed passes through; it is not an existence signal).
 /// </summary>
 public sealed record PublicDineInOrderRequest(string Token, IReadOnlyList<OrderLineRequest> Lines,
-    string CustomerName, string CustomerPhone, string IdempotencyKey,
+    string? CustomerName, string? CustomerPhone, string IdempotencyKey,
     decimal? ExpectedTotal = null, string? Notes = null,
     // Dine-in verification (2026-12-16), appended optional: the
     // guest phone's fix and how location permission went
@@ -1260,33 +1310,61 @@ public interface IOrderPublicService
         PublicOrderCancelRequest request, CancellationToken ct = default);
 
     /// <summary>Places a customer dine-in order from a table QR scan
-    /// (D-121, F5): the token resolves through Store's
-    /// ITableContextResolver and the order joins the table's already
-    /// staff-opened Open session. EVERY failure on this plane — bad token,
-    /// unknown table, no open session, BillRequested session, ineligible
-    /// branch, invalid items — is the one identical orders.not_found,
-    /// except orders.price_changed and orders.idempotency_conflict, which
-    /// pass through (the placement precedent: neither is an existence
-    /// signal).</summary>
+    /// (D-121, F5; E-01/E-02): the token resolves through Store's
+    /// ITableContextResolver and the order joins the table's Open
+    /// session — opened by the scan itself in scan_and_order mode
+    /// (the default), staff-opened in waiter_activation mode. Guest
+    /// name/mobile are optional. Token/digital-menu/shape failures
+    /// are the one identical orders.not_found. Once the token has
+    /// resolved, a session-state refusal (BillRequested, waiter mode
+    /// not yet opened, closed/ineligible branch, or losing the
+    /// S-04 close/request-bill race) answers the additive
+    /// orders.table_not_open (409) so the guest page can say plainly
+    /// that the table is closed and keep the cart — the token holder
+    /// already saw that state on validate, so it is no oracle.
+    /// orders.price_changed, orders.idempotency_conflict, the
+    /// dine-in verification refusals and orders.too_many_orders
+    /// also pass through.</summary>
     Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicDineInOrderAsync(
         PublicDineInOrderRequest request, CancellationToken ct = default);
 
-    /// <summary>The public running bill for a table's live session
-    /// (D-126, B-12): the QR token resolves through Store's
+    /// <summary>The public running bill for a table's session
+    /// (D-126, B-12; E-08): the QR token resolves through Store's
     /// ITableContextResolver and the bill composes the session's frozen
-    /// snapshots. EVERY failure — bad token, unknown table, no live
-    /// session, a Closed/Cancelled/expired session — is the one identical
-    /// orders.not_found, exactly like placement on this plane.</summary>
+    /// snapshots, itemized per round. A live (Open/BillRequested)
+    /// session answers its running bill; the table's most recent
+    /// Closed/Cancelled session still answers its FINAL bill (read-only,
+    /// IsFinal) for a bounded window after it ended, provided it
+    /// carried at least one order — after that window, or once a newer
+    /// sitting exists, it collapses like every other failure. EVERY
+    /// failure — bad token, unknown table, no session, an old/empty
+    /// terminal session, or a plan without the digital-menu entitlement
+    /// (S-04: the same leg validate, menu and placement enforce) — is
+    /// the one identical orders.not_found, exactly like placement on
+    /// this plane. The token reaches only its own table's bill (S-03).</summary>
     Task<OrdersResult<PublicTableSessionBillDto>> GetPublicTableSessionBillAsync(
         PublicTableBillRequest request, CancellationToken ct = default);
 
-    /// <summary>B9: the live table-session state for a QR token (Open /
-    /// BillRequested), or null when the token is invalid or no live session
-    /// exists — the light read behind /qr/table/validate, so the guest page
-    /// need not probe the full bill to learn whether staff opened the table.
-    /// Same oracle-free collapse as the bill read.</summary>
+    /// <summary>B9 + E-01 + S-03: the live table-session state for a
+    /// QR token (Open / BillRequested), or null when the token is
+    /// invalid or no live session exists — the light read behind
+    /// /qr/table/validate. In scan_and_order mode (the default) a
+    /// FRESH scan (allowAutoOpen) AUTO-OPENS the session when none
+    /// is live, provided the branch channel legs pass (entitled ∧
+    /// configured ∧ open — the same composed eligibility staff
+    /// opening checks) and the per-table guest auto-open rate cap
+    /// has room; a closed or ineligible branch opens nothing and
+    /// answers null. allowAutoOpen=false is the join-only poll: it
+    /// reports/joins a live sitting but never creates one, so a
+    /// guest page left open after staff close the table cannot
+    /// reopen it without a new scan. A branch with a location
+    /// verification policy (check/strict) never auto-opens on
+    /// validate either — the sitting opens at placement, after the
+    /// verification verdict — so a photographed QR alone starts
+    /// nothing there. In waiter_activation mode it stays a pure
+    /// read. Same oracle-free collapse as the bill read.</summary>
     Task<TableSessionStatus?> GetPublicTableSessionStateAsync(string? token,
-        CancellationToken ct = default);
+        bool allowAutoOpen = true, CancellationToken ct = default);
 }
 
 // ---------------------------------------------------------------------------

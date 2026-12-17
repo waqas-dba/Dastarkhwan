@@ -29,7 +29,7 @@ Full responsibilities and coordination rules are defined in `ai-tasks.md`.
 4. `roadmap.md` — milestone order and acceptance criteria.
 5. `architecture.md` — target architecture and module boundaries.
 6. `product-requirements.md` — authoritative product requirements baseline (when present).
-6. `decisions.md` — accepted decisions and open questions.
+7. `decisions.md` + `docs/decisions/README.md` — accepted decisions (D-155…D-164 are the Dec 14–17 binding rules).
 
 Read only the sections relevant to the assigned task.
 

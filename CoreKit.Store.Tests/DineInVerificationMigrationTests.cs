@@ -17,7 +17,8 @@ namespace CoreKit.Store.Tests;
 /// </summary>
 public sealed class DineInVerificationMigrationTests
 {
-    private static string MigrationSource()
+    private static string MigrationSource(
+        string fileName = "20261216210000_AddBranchDineInVerification.cs")
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null
@@ -27,7 +28,7 @@ public sealed class DineInVerificationMigrationTests
         Assert.True(dir is not null,
             $"Could not locate the repo root above '{AppContext.BaseDirectory}'.");
         var path = Path.Combine(dir!.FullName, "CoreKit.Store", "Persistence", "Migrations",
-            "20261216210000_AddBranchDineInVerification.cs");
+            fileName);
         Assert.True(File.Exists(path), $"Migration not found at '{path}'.");
         return File.ReadAllText(path);
     }
@@ -65,5 +66,26 @@ public sealed class DineInVerificationMigrationTests
 
         // Genuine duplicates still fail loudly; nothing is merged.
         Assert.Contains("NormalizedName conflicts must be renamed", source);
+    }
+
+    [Fact]
+    public void Activation_mode_repair_runs_in_system_scope_before_the_update()
+    {
+        // STO_BranchDineInVerifications is FORCE RLS: without system
+        // scope the repair UPDATE in 20261217180000 sees zero rows,
+        // blank/unknown ActivationMode values survive, and the check
+        // constraint aborts the migration (20261216210000 precedent).
+        var source = MigrationSource(
+            "20261217180000_AddBranchDineInActivationMode.cs");
+
+        var setSystem = source.IndexOf(
+            "SET app.is_system = 'true';", StringComparison.Ordinal);
+        var repair = source.IndexOf(
+            "UPDATE store.\\\"STO_BranchDineInVerifications\\\" SET \\\"ActivationMode\\\"",
+            StringComparison.Ordinal);
+
+        Assert.True(setSystem >= 0, "SET app.is_system is missing.");
+        Assert.True(repair > setSystem,
+            "System scope must be entered before the repair UPDATE.");
     }
 }

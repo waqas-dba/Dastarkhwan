@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Http;
 using CoreKit.Store.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Xunit;
 using CoreKit.Store.Tests.Support;
 
@@ -48,7 +49,19 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
         new FakeStorePermissionChecker(allowAll: true),
         new StoreEntitlementGate(_entitlements), _tenantStatus);
 
-    private ITableContextResolver Resolver() => new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
+    private ITableContextResolver Resolver(ILogger<StoreResolver>? logger = null)
+        => new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements), logger: logger);
+
+    /// <summary>S-03 audit capture: formatted log lines only.</summary>
+    private sealed class CapturingLogger : ILogger<StoreResolver>
+    {
+        public List<string> Lines { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+            => Lines.Add(formatter(state, exception));
+    }
 
     private async Task<(Guid TenantId, StoreBranchDto Branch)> SetupTradingAsync()
     {
@@ -164,5 +177,40 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
         Assert.Equal(0, row.FailedAttemptCount);
         var tables = await Service().ListTablesAsync(branch.Id);
         Assert.Equal(0, Assert.Single(tables.Value!).FailedQrAttemptCount);
+    }
+
+    [Fact]
+    public async Task FailedResolutions_AreAuditedByReason_NeverWithTheRawToken()
+    {
+        var (_, branch) = await SetupTradingAsync();
+        var table = await CreateTableAsync(branch.Id);
+        var issued = await Service().IssueTableQrAsync(branch.Id, table.Id);
+        Assert.True(issued.IsSuccess, issued.Failure?.Message);
+        var raw = issued.Value!.RawToken;
+        var logger = new CapturingLogger();
+        var resolver = Resolver(logger);
+
+        // Malformed + unknown: audited by category, counted nowhere.
+        Assert.Null(await resolver.ResolveTableContextAsync("not-a-token"));
+        Assert.Null(await resolver.ResolveTableContextAsync(new string('A', 43)));
+        // Revoked known token: audited AND counted on the row.
+        Assert.True((await Service().RevokeTableQrAsync(branch.Id, table.Id,
+            new RevokeBranchTableQrRequest())).IsSuccess);
+        Assert.Null(await resolver.ResolveTableContextAsync(raw));
+        // A live code resolving cleanly logs no failure.
+        var reissued = await Service().IssueTableQrAsync(branch.Id, table.Id);
+        Assert.True(reissued.IsSuccess, reissued.Failure?.Message);
+        Assert.NotNull(await resolver.ResolveTableContextAsync(reissued.Value!.RawToken));
+
+        Assert.Equal(3, logger.Lines.Count);
+        Assert.Contains(logger.Lines, l => l.Contains("malformed", StringComparison.Ordinal));
+        Assert.Contains(logger.Lines, l => l.Contains("unknown", StringComparison.Ordinal));
+        Assert.Contains(logger.Lines, l => l.Contains("revoked_or_rotated", StringComparison.Ordinal));
+        // The raw token (and the live successor) never reach a log line.
+        Assert.All(logger.Lines, l =>
+        {
+            Assert.DoesNotContain(raw, l, StringComparison.Ordinal);
+            Assert.DoesNotContain(reissued.Value.RawToken, l, StringComparison.Ordinal);
+        });
     }
 }

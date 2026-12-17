@@ -1,3 +1,4 @@
+using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using CoreKit.Tenant.Abstractions;
 using Microsoft.EntityFrameworkCore;
@@ -476,6 +477,8 @@ public sealed class StoreDbContext : DbContext
                     "\"AreaMode\" IN ('disabled','radius','polygon')");
                 t.HasCheckConstraint("CK_STO_BranchDineInVerifications_Policy",
                     "\"Policy\" IN ('qr_only','check','strict')");
+                t.HasCheckConstraint("CK_STO_BranchDineInVerifications_ActivationMode",
+                    "\"ActivationMode\" IN ('scan_and_order','waiter_activation')");
                 // XOR by mode (the boundary shape precedent): radius
                 // carries centre + metres and no ring; polygon the
                 // ring only; disabled neither. A non-qr_only policy
@@ -496,6 +499,11 @@ public sealed class StoreDbContext : DbContext
             e.HasKey(x => x.Id);
             e.Property(x => x.AreaMode).HasMaxLength(16).IsRequired();
             e.Property(x => x.Policy).HasMaxLength(16).IsRequired();
+            // E-01: database default mirrors the entity default, so a
+            // row inserted without the column (or the migration's
+            // backfill of existing rows) is scan_and_order.
+            e.Property(x => x.ActivationMode).HasMaxLength(32).IsRequired()
+                .HasDefaultValue(DineInActivationModes.ScanAndOrder);
             e.Property(x => x.CenterLatitude).HasPrecision(9, 6);
             e.Property(x => x.CenterLongitude).HasPrecision(9, 6);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();

@@ -1,6 +1,8 @@
 using System.Collections;
 using System.Reflection;
+using CoreKit.Catalog.Contracts;
 using CoreKit.Orders.Contracts;
+using Microsoft.EntityFrameworkCore;
 using CoreKit.Orders.Persistence;
 using Microsoft.Data.Sqlite;
 using Xunit;
@@ -200,6 +202,88 @@ public sealed class OrdersReceiptTests : IDisposable
         Assert.Equal(0m, r.AmountPaid);
         Assert.Equal(1000m, r.OutstandingAmount);
         Assert.Single(r.Items);
+    }
+
+    [Fact]
+    public async Task E07_public_receipt_and_status_carry_type_deal_components_and_rejection_reason()
+    {
+        var s = Build();
+        _validator.DealComponents[s.BurgerItemId] = new[]
+        {
+            new CatalogDealComponentSnapshotDto("Chicken Burger", 1),
+            new CatalogDealComponentSnapshotDto("Fries", 1),
+        };
+        var placed = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "rcpt-e07-1"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        var number = placed.Value!.OrderNumber;
+        var token = placed.Value.AccessToken;
+
+        // Live order: type present, no reason invented.
+        var live = await s.Service.GetPublicOrderStatusAsync(
+            OrdersSeed.Slug, number, "03007654321", token);
+        Assert.True(live.IsSuccess, live.Failure?.Code);
+        Assert.Equal(OrderType.Takeaway, live.Value!.OrderType);
+        Assert.Null(live.Value.StatusReason);
+
+        // Staff reject with a reason: status + receipt tell the
+        // customer why, and the deal line shows its composition.
+        var orderId = _db.Orders.IgnoreQueryFilters()
+            .Where(o => o.OrderNumber == number).Select(o => o.Id).First();
+        var detail = await s.Service.GetOrderAsync(orderId);
+        Assert.True(detail.IsSuccess, detail.Failure?.Code);
+        // Round-4 P1-1: staff tap a plain reason and add an internal
+        // note (ReasonPicker composeReason: "<tapped> \u2014 <note>").
+        await OrdersSeed.TransitionAsync(s, detail.Value!, OrderStatus.Rejected,
+            reason: "We are closing now \u2014 staff note: gas leak, do not tell customer");
+
+        var status = await s.Service.GetPublicOrderStatusAsync(
+            OrdersSeed.Slug, number, "03007654321", token);
+        Assert.True(status.IsSuccess, status.Failure?.Code);
+        Assert.Equal(OrderStatus.Rejected, status.Value!.Status);
+        // Only the tapped plain reason reaches the customer.
+        Assert.Equal("We are closing now", status.Value.StatusReason);
+        Assert.DoesNotContain("gas leak", status.Value.StatusReason);
+
+        var receipt = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, number, "03007654321", token);
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        Assert.Equal("We are closing now", receipt.Value!.StatusReason);
+        Assert.DoesNotContain("gas leak", receipt.Value.StatusReason);
+        var line = Assert.Single(receipt.Value.Items);
+        Assert.True(line.IsDeal);
+        Assert.Equal(2, line.Components!.Count);
+        Assert.Contains(line.Components, c => c.Name == "Fries" && c.Quantity == 1);
+    }
+
+    [Fact]
+    public async Task P1_1_free_text_other_reason_is_never_projected_verbatim()
+    {
+        var s = Build();
+        var placed = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "rcpt-p11-other"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        var number = placed.Value!.OrderNumber;
+        var token = placed.Value.AccessToken;
+        var orderId = _db.Orders.IgnoreQueryFilters()
+            .Where(o => o.OrderNumber == number).Select(o => o.Id).First();
+        var detail = await s.Service.GetOrderAsync(orderId);
+        Assert.True(detail.IsSuccess, detail.Failure?.Code);
+        // "Other \u2014 write the reason": entirely free text, internal.
+        await OrdersSeed.TransitionAsync(s, detail.Value!, OrderStatus.Rejected,
+            reason: "Internal: customer is on the no-serve list, manager decision");
+
+        var status = await s.Service.GetPublicOrderStatusAsync(
+            OrdersSeed.Slug, number, "03007654321", token);
+        Assert.True(status.IsSuccess, status.Failure?.Code);
+        Assert.Equal("The shop could not take this order right now", status.Value!.StatusReason);
+        Assert.DoesNotContain("no-serve", status.Value.StatusReason);
+
+        var receipt = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, number, "03007654321", token);
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        Assert.Equal("The shop could not take this order right now", receipt.Value!.StatusReason);
+        Assert.DoesNotContain("no-serve", receipt.Value.StatusReason);
     }
 
     [Fact]

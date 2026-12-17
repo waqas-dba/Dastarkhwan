@@ -1,3 +1,5 @@
+> **DO NOT READ FOR CURRENT TRUTH (E-16, 2026-12-17):** historical duplicate; current truth is root `current-state.md` / `architecture.md` / `decisions.md` + `docs/decisions/`.
+
 > **DUPLICATE HISTORICAL COPY (audit H-12):** do not add decisions here. Root `decisions.md` (D-001…~D-114) and `docs/decisions/D-115…` control; see `docs/decisions/README.md`.
 
 # Architecture and Product Decisions

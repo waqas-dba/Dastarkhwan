@@ -47,12 +47,20 @@ public sealed class PublicDineInOrderRequestValidator : AbstractValidator<Public
         RuleForEach(request => request.Lines)
             .SetValidator(new OrderLineRequestValidator());
 
+        // E-02 (owner default): guest identity at the table is
+        // OPTIONAL — the first send succeeds with no name and no
+        // mobile, and either may be given alone. What IS supplied
+        // must still be usable: a name must fit, a phone must be a
+        // valid Pakistani mobile (a mistyped number is refused here
+        // rather than silently dropped, so the guest can fix or
+        // clear it).
         RuleFor(request => request.CustomerName)
-            .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160)
+            .Must(name => string.IsNullOrWhiteSpace(name) || name.Trim().Length <= 160)
             .WithMessage("A customer name is required.");
 
         RuleFor(request => request.CustomerPhone)
-            .Must(phone => OrdersPhone.Normalize(phone) is not null)
+            .Must(phone => string.IsNullOrWhiteSpace(phone)
+                || OrdersPhone.Normalize(phone) is not null)
             .WithMessage("A valid Pakistani mobile number is required.");
 
         // D-09: the customer-stated total is mandatory on the public

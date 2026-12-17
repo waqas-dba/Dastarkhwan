@@ -15,7 +15,8 @@ namespace CoreKit.Orders.Tests;
 /// open, composed by Store's availability verdict, plus Catalog item
 /// DineIn applicability) and the customer QR path, which resolves the table
 /// through Store's ITableContextResolver and can only ADD to an already
-/// staff-opened session (the PRD §6 waiter-activation control). Every QR
+/// staff-opened session in waiter-activation mode (E-01; scan-and-order
+/// auto-open is pinned in OrdersScanAndOrderTests). Every QR
 /// failure is the identical orders.not_found. WalkIn behaviour is pinned
 /// unchanged (the D-115/N-07 regression guard for the comment rewrite).
 /// Same harness shape as OrdersTableSessionTests.
@@ -131,19 +132,24 @@ public sealed class OrdersDineInPlacementTests : IDisposable
     }
 
     [Fact]
-    public async Task QrOrder_NoOpenSession_FailsOracleFree()
+    public async Task QrOrder_NoOpenSession_FailsTableNotOpen()
     {
         var s = Build();
-        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
-        // Nobody opened a session: a customer can never open one (PRD §6).
+        // Waiter-activation branch (E-01): nobody opened a session, so
+        // the guest cannot send yet — S-04 orders.table_not_open (the
+        // token resolved; validate already showed the waiting state).
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId,
+            verification: new BranchDineInVerificationDto(s.BranchId,
+                DineInVerificationAreaModes.Disabled, DineInVerificationPolicies.QrOnly,
+                null, null, null, null, 100, DineInActivationModes.WaiterActivation));
         var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-2"));
         Assert.False(placed.IsSuccess);
-        Assert.Equal("orders.not_found", placed.Failure!.Code);
-        Assert.Equal(404, placed.Failure.HttpStatus);
+        Assert.Equal("orders.table_not_open", placed.Failure!.Code);
+        Assert.Equal(409, placed.Failure.HttpStatus);
     }
 
     [Fact]
-    public async Task QrOrder_BadTokenUnknownTableAndBillRequestedSession_AreIdentical()
+    public async Task QrOrder_BadTokenIsOracleFree_BillRequestedIsTableNotOpen()
     {
         var s = Build();
         var session = await OpenAsync(s);
@@ -152,7 +158,12 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         var badToken = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-3a", token: "nope"));
         var unknownTable = await s.Service.PlacePublicDineInOrderAsync(
             QrOrder(s, "qr-3b", token: "other-token"));
-        _tableContexts.AddTable("other-token", s.TenantId, s.StoreId, s.BranchId, Guid.NewGuid());
+        // Waiter mode for the other table: no staff-opened session
+        // there, so its scan cannot order (scan mode would auto-open).
+        _tableContexts.AddTable("other-token", s.TenantId, s.StoreId, s.BranchId, Guid.NewGuid(),
+            verification: new BranchDineInVerificationDto(s.BranchId,
+                DineInVerificationAreaModes.Disabled, DineInVerificationPolicies.QrOnly,
+                null, null, null, null, 100, DineInActivationModes.WaiterActivation));
         unknownTable = await s.Service.PlacePublicDineInOrderAsync(
             QrOrder(s, "qr-3c", token: "other-token"));
 
@@ -160,26 +171,35 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         Assert.True(billed.IsSuccess, billed.Failure?.Code);
         var billRequested = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-3d"));
 
-        foreach (var failure in new[] { badToken, unknownTable, billRequested })
+        // Token failures stay the identical oracle not-found; the
+        // resolved-token session-state refusals (waiter table not
+        // opened, bill requested) answer S-04 orders.table_not_open.
+        foreach (var failure in new[] { badToken })
         {
             Assert.False(failure.IsSuccess);
             Assert.Equal("orders.not_found", failure.Failure!.Code);
             Assert.Equal(404, failure.Failure.HttpStatus);
-            Assert.Equal(badToken.Failure!.Message, failure.Failure.Message);
+        }
+        foreach (var failure in new[] { unknownTable, billRequested })
+        {
+            Assert.False(failure.IsSuccess);
+            Assert.Equal("orders.table_not_open", failure.Failure!.Code);
+            Assert.Equal(409, failure.Failure.HttpStatus);
+            Assert.Equal(unknownTable.Failure!.Message, failure.Failure.Message);
         }
     }
 
     [Fact]
-    public async Task QrOrder_SessionFlipsToBillRequestedDuringPlacement_CollapsesToNotFoundAndCreatesNoOrder()
+    public async Task QrOrder_SessionFlipsToBillRequestedDuringPlacement_TableNotOpenAndCreatesNoOrder()
     {
         // D-121 review fix-up (L-1): the same race on the QR plane — the
         // session is Open when the QR path pre-checks it, then a request-bill
         // commits mid-placement (validator hook, as in the staff-plane pin).
-        // CreateOrderAsync's in-transaction revalidation answers
-        // orders.session_not_open, and the QR caller must collapse it to the
-        // identical orders.not_found like its other non-passthrough failures
-        // (the oracle discipline) — never surfacing the session code — and
-        // no order is created.
+        // CreateOrderAsync's serialized in-transaction revalidation
+        // answers orders.session_not_open, and the QR caller maps it
+        // to the plain S-04 orders.table_not_open (the token had
+        // resolved; validate already showed the state) — and no
+        // order is created.
         var s = Build();
         var session = await OpenAsync(s);
         _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
@@ -192,9 +212,8 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         };
         var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-race-1"));
         Assert.False(placed.IsSuccess);
-        Assert.Equal("orders.not_found", placed.Failure!.Code);
-        Assert.Equal(404, placed.Failure.HttpStatus);
-        Assert.Equal("The store or branch could not be found.", placed.Failure.Message);
+        Assert.Equal("orders.table_not_open", placed.Failure!.Code);
+        Assert.Equal(409, placed.Failure.HttpStatus);
         var orders = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TableSessionId == session.Id).ToListAsync();
         Assert.Empty(orders);

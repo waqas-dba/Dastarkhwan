@@ -33,9 +33,9 @@ public sealed class TableSession
     /// <summary>The staff member serving this table, when named at open;
     /// validated as a tenant member through the F4 membership port.</summary>
     public Guid? WaiterUserId { get; set; }
-    /// <summary>The staff member who opened the session; never null on the
-    /// staff path — the only path that opens sessions (the PRD §6
-    /// waiter-activation control).</summary>
+    /// <summary>The staff member who opened the session; null when a
+    /// guest scan opened it in scan_and_order mode (E-01 — this null
+    /// is the opener kind, staff vs guest).</summary>
     public Guid? OpenedByUserId { get; set; }
     /// <summary>The sitting party's name, when staff recorded it; the
     /// default customer name for the session's orders.</summary>

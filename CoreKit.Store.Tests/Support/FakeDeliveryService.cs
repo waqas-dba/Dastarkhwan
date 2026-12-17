@@ -10,9 +10,11 @@ internal sealed class FakeDeliveryService : IDeliveryService
     private readonly Dictionary<Guid, BranchDeliverySettingsDto> _settings = new();
 
     public void Set(Guid branchId, bool enabled, decimal fee = 0m, decimal? radius = null,
-        string areaType = DeliveryAreaTypes.Radius, IReadOnlyList<GeoPointDto>? polygon = null)
+        string areaType = DeliveryAreaTypes.Radius, IReadOnlyList<GeoPointDto>? polygon = null,
+        IReadOnlyList<DeliveryZoneDto>? zones = null)
         => _settings[branchId] = new BranchDeliverySettingsDto(
-            branchId, enabled, fee, radius, areaType, polygon, null, null);
+            branchId, enabled, fee, radius, areaType, polygon, null, null,
+            Zones: zones);
 
     public Task<DeliveryResult<BranchDeliverySettingsDto>> UpdateSettingsAsync(
         Guid branchId, UpdateDeliverySettingsRequest request, CancellationToken ct = default)

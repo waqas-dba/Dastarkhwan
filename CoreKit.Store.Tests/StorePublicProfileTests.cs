@@ -1,4 +1,5 @@
 using System.Data.Common;
+using CoreKit.Delivery.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
@@ -64,6 +65,11 @@ public sealed class StorePublicProfileTests : IDisposable
         new StoreEntitlementGate(_entitlements), _tenantStatus);
 
     private IStorePublicProfile Public() => new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
+
+    private readonly FakeDeliveryService _delivery = new();
+
+    private IStorePublicProfile PublicWithDelivery() => new StoreResolver(
+        _db, _tenantStatus, new StoreEntitlementGate(_entitlements), delivery: _delivery);
 
     // Structural projection equality (the CI #171 fix): the public DTOs are
     // records whose collection members (Branches, TodayIntervals) are
@@ -669,6 +675,72 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.True(main.Channels.Takeaway);      // entitled ∧ configured ∧ open
         Assert.False(main.Channels.WhatsAppOrdering); // neither entitled nor configured
         Assert.False(main.Channels.Delivery);     // entitled but NOT configured
+    }
+
+    [Fact]
+    public async Task Public_delivery_channel_also_requires_cod_on_and_an_active_area()
+    {
+        // E-03/E-04: entitled ∧ enabled ∧ open is not enough — cash on
+        // delivery off or no live delivery area makes every delivery
+        // order refuse, so channels.delivery must read false (the
+        // facts are already public on this projection: paymentMethods
+        // and the area geometry — no new oracle).
+        var (_, slug) = await SetupStoreAsync();
+        var branch = await AddBranchAsync("Main Branch");
+        await SetSaturdayHoursAsync(branch.Id);
+        _entitlements.ScriptBoolean(StoreFeatureKeys.Delivery, true);
+
+        async Task<bool> DeliveryChannelAsync()
+        {
+            var profile = await PublicWithDelivery().GetPublicProfileAsync(slug, Instant);
+            var main = Assert.Single(profile!.Branches);
+            Assert.True(main.Availability.IsOpen);
+            return main.Channels.Delivery;
+        }
+
+        // Positive control: enabled + radius area + COD on (default).
+        _delivery.Set(branch.Id, enabled: true, fee: 150m, radius: 5m);
+        Assert.True(await DeliveryChannelAsync());
+
+        // COD off: ineligible however good the area is.
+        Assert.True((await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
+            new UpdateBranchPaymentMethodsRequest(true, false))).IsSuccess);
+        Assert.False(await DeliveryChannelAsync());
+        Assert.True((await Service().UpdateBranchPaymentMethodsAsync(branch.Id,
+            new UpdateBranchPaymentMethodsRequest(true, true))).IsSuccess);
+        Assert.True(await DeliveryChannelAsync());
+
+        // Enabled with no area at all: fail closed, never unlimited.
+        _delivery.Set(branch.Id, enabled: true, fee: 150m, radius: null);
+        Assert.False(await DeliveryChannelAsync());
+
+        // Malformed legacy polygon (< 3 points) with a stale radius
+        // behind it: still no area.
+        _delivery.Set(branch.Id, enabled: true, fee: 150m, radius: 5m,
+            areaType: DeliveryAreaTypes.Polygon,
+            polygon: new[] { new GeoPointDto(31.50m, 74.34m), new GeoPointDto(31.54m, 74.38m) });
+        Assert.False(await DeliveryChannelAsync());
+
+        // A real drawn ring is an active area.
+        _delivery.Set(branch.Id, enabled: true, fee: 150m, radius: 5m,
+            areaType: DeliveryAreaTypes.Polygon,
+            polygon: new[]
+            {
+                new GeoPointDto(31.50m, 74.34m), new GeoPointDto(31.50m, 74.38m),
+                new GeoPointDto(31.54m, 74.38m)
+            });
+        Assert.True(await DeliveryChannelAsync());
+
+        // Zones saved but all off: the legacy echo never resurrects.
+        DeliveryZoneDto Zone(bool active) => new(Guid.NewGuid(), branch.Id, "Main",
+            DeliveryZoneShapeTypes.Circle, null, 5m, active, false,
+            Guid.NewGuid(), DateTime.UtcNow, null);
+        _delivery.Set(branch.Id, enabled: true, fee: 150m, radius: 5m,
+            zones: new[] { Zone(active: false) });
+        Assert.False(await DeliveryChannelAsync());
+        _delivery.Set(branch.Id, enabled: true, fee: 150m, radius: 5m,
+            zones: new[] { Zone(active: false), Zone(active: true) });
+        Assert.True(await DeliveryChannelAsync());
     }
 
     [Fact]

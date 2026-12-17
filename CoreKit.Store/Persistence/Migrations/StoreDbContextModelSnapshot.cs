@@ -29,6 +29,13 @@ namespace CoreKit.Store.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("ActivationMode")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("scan_and_order");
+
                     b.Property<string>("AreaMode")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -87,6 +94,8 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.ToTable("STO_BranchDineInVerifications", "store", t =>
                         {
+                            t.HasCheckConstraint("CK_STO_BranchDineInVerifications_ActivationMode", "\"ActivationMode\" IN ('scan_and_order','waiter_activation')");
+
                             t.HasCheckConstraint("CK_STO_BranchDineInVerifications_AreaMode", "\"AreaMode\" IN ('disabled','radius','polygon')");
 
                             t.HasCheckConstraint("CK_STO_BranchDineInVerifications_CenterRange", "(\"CenterLatitude\" IS NULL OR (CAST(\"CenterLatitude\" AS NUMERIC) >= -90 AND CAST(\"CenterLatitude\" AS NUMERIC) <= 90)) AND (\"CenterLongitude\" IS NULL OR (CAST(\"CenterLongitude\" AS NUMERIC) >= -180 AND CAST(\"CenterLongitude\" AS NUMERIC) <= 180))");

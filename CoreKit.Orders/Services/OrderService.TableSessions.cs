@@ -12,9 +12,16 @@ namespace CoreKit.Orders.Services;
 /// will; a session is ordering state whose entire content is orders.
 ///
 /// The controls that shape this file:
-///  - WAITER ACTIVATION (PRD §6): a session is opened by STAFF only. The
-///    customer QR path (PlacePublicDineInOrderAsync) can only ADD to an
-///    already-open session — a stray scan can never start a bill.
+///  - ACTIVATION MODE (E-01, 2026-12-17; supersedes the PRD §6
+///    waiter-only rule): scan_and_order is the branch DEFAULT — a
+///    guest scan resolves, auto-opens/joins the session and orders
+///    with no staff action; waiter_activation is the opt-in branch
+///    setting keeping the old control (staff open first, the QR path
+///    can only ADD). Auto-open never bypasses the channel legs: it
+///    checks the same composed eligibility (entitled ∧ configured ∧
+///    open) staff opening checks, on top of the resolver's token /
+///    table / branch / store / tenant / entitlement chain. The
+///    opener kind is on the row: OpenedByUserId null = guest scan.
 ///  - READING OF THE STATE RULE (recorded in D-121): orders may be added
 ///    only while a session is Open. BillRequested means the party has asked
 ///    for the bill, so it blocks new orders on BOTH planes (staff add
@@ -25,13 +32,45 @@ namespace CoreKit.Orders.Services;
 ///    settled (AmountPaid − AmountRefunded ≥ Total), else
 ///    orders.session_not_settled. Payments stay per-order through the
 ///    existing payment path — no session-level payment, no split bill.
+///  - S-03 (static-QR blast radius): a fresh scan may auto-open, a
+///    join-only poll never creates a sitting, a location-verification
+///    branch opens only at placement after the verdict, new guest
+///    sittings are rate-capped per table, and an empty guest sitting
+///    auto-expires after an hour instead of holding the table for the
+///    full session lifetime. The token reaches ordering + bill only.
+///  - S-04 (session integrity): placement and request-bill/close/
+///    cancel serialize on the session row (advisory lock in one
+///    transaction on PostgreSQL, ConcurrencyStamp version touch in
+///    the placement transaction on every provider) — exactly one
+///    winner, never a live order on a Closed session. The public
+///    bill enforces the digital-menu leg like its siblings.
 ///  - The running bill SUMS the session orders' frozen F1 snapshots; it
 ///    never recomputes. Cancelled/Rejected orders are listed but excluded
 ///    from the sums (the summary-report live/dead split).
+///  - E-08 guest bill: the public bill is itemized per round (lines as
+///    sold, deal composition, per-round tax/discount/service/paid/
+///    outstanding) and survives close — the table's most recent
+///    Closed/Cancelled sitting returns its read-only FINAL bill to the
+///    table-token holder for a bounded window (see
+///    FinalBillWindowHours), only while no newer sitting exists and it
+///    carried an order. No guest settle/close exists on this plane;
+///    staff settlement is B7's scope, not duplicated here.
 /// </summary>
 public sealed partial class OrderService
 {
     private const string SessionNotFoundMessage = "The table session was not found.";
+
+    /// <summary>S-04 additive refusal: the token resolved, but the
+    /// table is not open for ordering (bill asked, waiter mode not
+    /// yet opened, branch closed/ineligible, auto-open capped, or
+    /// placement lost the close/request-bill race). Distinct from
+    /// the oracle orders.not_found only AFTER token + digital-menu
+    /// resolution, so it reveals nothing validate did not already
+    /// show the token holder; the guest page maps it to plain
+    /// table-closed words and keeps the cart.</summary>
+    private const string TableNotOpenCode = "orders.table_not_open";
+    private const string TableNotOpenMessage =
+        "This table is not open for ordering right now. Please ask our staff for help.";
 
     private async Task<TableSession?> LoadSessionAsync(Guid sessionId, bool tracking, CancellationToken ct)
     {
@@ -77,6 +116,35 @@ public sealed partial class OrderService
         => s.Status is TableSessionStatus.Open or TableSessionStatus.BillRequested
             && s.ExpiresAtUtc is { } expires && expires <= UtcNow;
 
+    /// <summary>S-03 phantom-sitting cleanup: a guest-opened (scan)
+    /// sitting that still has NO orders an hour after opening is a
+    /// scan that never became a meal — a photographed QR, a guest who
+    /// left, a page left open. It auto-expires on the next touch
+    /// through this same lazy mechanism instead of holding the table
+    /// for the full session lifetime (default 12 h). A sitting with
+    /// any order, and every staff-opened sitting, keeps the normal
+    /// lifetime exactly as before.</summary>
+    private const int EmptyGuestSessionMinutes = 60;
+
+    private async Task<bool> IsEmptyGuestPhantomAsync(TableSession s, CancellationToken ct)
+        => s.Status == TableSessionStatus.Open && s.OpenedByUserId is null
+            && s.OpenedAtUtc <= UtcNow.AddMinutes(-EmptyGuestSessionMinutes)
+            && !await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+                .AnyAsync(x => x.TenantId == s.TenantId && x.TableSessionId == s.Id, ct);
+
+    /// <summary>When an expiring sitting actually ENDED, as opposed to
+    /// when a lazy touch noticed: a past-expiry sitting ended at its
+    /// snapshotted ExpiresAtUtc; an empty guest phantom ended when its
+    /// hour ran out. Stamped into ClosedAtUtc on expiry (only when not
+    /// already stamped) so the E-08 final-bill window measures from
+    /// the sitting's end — a sitting nobody touched for a day must not
+    /// gain a fresh window from the touch that finally expires it.
+    /// Call BEFORE flipping Status (IsPastExpiry reads it).</summary>
+    private DateTime ExpiryEndedAtUtc(TableSession s)
+        => IsPastExpiry(s) && s.ExpiresAtUtc is { } expires
+            ? expires
+            : s.OpenedAtUtc.AddMinutes(EmptyGuestSessionMinutes);
+
     /// <summary>
     /// Lazy expiry evaluation (D-126, B-14): there is NO background worker.
     /// A live session whose snapshotted ExpiresAtUtc has passed is
@@ -86,13 +154,19 @@ public sealed partial class OrderService
     /// table is freed (the partial unique live index no longer sees the
     /// row), while the session's orders are untouched: unsettled orders on
     /// an expired session remain payable and visible on the staff plane.
+    /// ClosedAtUtc records the expiry instant (ExpiryEndedAtUtc), never
+    /// the touch; UpdatedAtUtc remains the touch/audit time.
     /// </summary>
     private async Task<TableSession> ExpireSessionIfPastAsync(TableSession session, CancellationToken ct)
     {
-        if (!IsPastExpiry(session)) return session;
+        if (!IsPastExpiry(session) && !await IsEmptyGuestPhantomAsync(session, ct))
+            return session;
         var tracked = await _db.TableSessions.IgnoreQueryFilters()
             .FirstOrDefaultAsync(x => x.TenantId == session.TenantId && x.Id == session.Id, ct);
-        if (tracked is null || !IsPastExpiry(tracked)) return tracked ?? session;
+        if (tracked is null
+            || (!IsPastExpiry(tracked) && !await IsEmptyGuestPhantomAsync(tracked, ct)))
+            return tracked ?? session;
+        tracked.ClosedAtUtc ??= ExpiryEndedAtUtc(tracked);
         tracked.Status = TableSessionStatus.Cancelled;
         tracked.CancelReason = SessionExpiredReason;
         tracked.UpdatedAtUtc = UtcNow;
@@ -113,19 +187,35 @@ public sealed partial class OrderService
     }
 
     /// <summary>Expires every past-expiry live session of the ambient
-    /// tenant (the list/open touches): each is auto-cancelled with the
-    /// system reason in one save.</summary>
+    /// tenant (the list/open touches) plus S-03 empty guest phantom
+    /// sittings: each is auto-cancelled with the system reason in one
+    /// save.</summary>
     private async Task ExpireLiveSessionsAsync(CancellationToken ct, Guid? tableId = null)
     {
         var now = UtcNow;
+        var phantomCutoff = now.AddMinutes(-EmptyGuestSessionMinutes);
         var q = _db.TableSessions.Where(x =>
-            (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested)
-            && x.ExpiresAtUtc != null && x.ExpiresAtUtc <= now);
+            ((x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested)
+                && x.ExpiresAtUtc != null && x.ExpiresAtUtc <= now)
+            || (x.Status == TableSessionStatus.Open && x.OpenedByUserId == null
+                && x.OpenedAtUtc <= phantomCutoff));
         if (tableId is { } tid) q = q.Where(x => x.TableId == tid);
-        var stale = await q.ToListAsync(ct);
+        var candidates = await q.ToListAsync(ct);
+        // Phantom candidates still need the empty leg; past-expiry
+        // rows expire regardless of orders (the D-126 rule).
+        var phantomIds = candidates.Where(x => !IsPastExpiry(x)).Select(x => x.Id).ToArray();
+        var withOrders = phantomIds.Length == 0
+            ? new HashSet<Guid>()
+            : (await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.TableSessionId != null && phantomIds.Contains(x.TableSessionId.Value))
+                .Select(x => x.TableSessionId!.Value).Distinct().ToListAsync(ct)).ToHashSet();
+        var stale = candidates.Where(x => IsPastExpiry(x) || !withOrders.Contains(x.Id)).ToList();
         if (stale.Count == 0) return;
         foreach (var s in stale)
         {
+            // Same end-instant stamp as the single-session path: the
+            // final-bill window runs from expiry, not this sweep.
+            s.ClosedAtUtc ??= ExpiryEndedAtUtc(s);
             s.Status = TableSessionStatus.Cancelled;
             s.CancelReason = SessionExpiredReason;
             s.UpdatedAtUtc = now;
@@ -135,7 +225,120 @@ public sealed partial class OrderService
     }
 
     // -----------------------------------------------------------------------
-    // Open (staff only — the waiter-activation control)
+    // Scan-and-order auto-open (E-01)
+    // -----------------------------------------------------------------------
+
+    /// <summary>The branch activation mode from the resolved context:
+    /// anything that is not explicitly waiter_activation is the
+    /// scan_and_order default (absent configuration included).</summary>
+    private static bool IsWaiterActivation(TableContextDto context)
+        => context.Verification?.ActivationMode
+            == DineInActivationModes.WaiterActivation;
+
+    /// <summary>The table's live session (Open or BillRequested) on
+    /// the public plane: explicit tenant/branch/table predicates,
+    /// query filters bypassed (no ambient tenant here).</summary>
+    private async Task<TableSession?> LoadLiveSessionAsync(
+        TableContextDto context, CancellationToken ct)
+        => await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId
+                && x.TableId == context.TableId
+                && (x.Status == TableSessionStatus.Open
+                    || x.Status == TableSessionStatus.BillRequested))
+            .OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+
+    /// <summary>
+    /// Scan-and-order session start (E-01): join the live session if
+    /// one exists (expiring a past-expiry one first, which frees the
+    /// table), otherwise open a fresh guest session — but ONLY when
+    /// the branch can serve dine-in right now. The eligibility read
+    /// is the same composed Store verdict staff opening and placement
+    /// use (entitled ∧ configured ∧ open), so a closed / unentitled /
+    /// unconfigured branch opens nothing; the resolver chain (token,
+    /// table, branch, store, tenant, dine-in entitlement, digital
+    /// menu at the endpoint) has already passed before this runs.
+    /// A BillRequested session is returned as-is: the bill has been
+    /// asked for, so no new sitting starts under it. The partial
+    /// unique live index arbitrates the open race; the loser re-reads
+    /// and joins the winner. Caller holds the public system scope.
+    /// </summary>
+    private async Task<TableSession?> EnsureScanSessionAsync(
+        TableContextDto context, CancellationToken ct)
+    {
+        var live = await LoadLiveSessionAsync(context, ct);
+        if (live is not null)
+        {
+            live = await ExpireSessionIfPastAsync(live, ct);
+            if (live.Status is TableSessionStatus.Open or TableSessionStatus.BillRequested)
+                return live;
+        }
+        var eligibility = await _availability.GetBranchChannelEligibilityAsync(
+            context.TenantId, context.BranchId, BranchChannel.DineIn, UtcNow, ct);
+        if (eligibility is null || !eligibility.IsEligible)
+            return null;
+        // Same lifetime snapshot rule as staff opening.
+        var settings = await _orderingSettings.GetBranchOrderingSettingsAsync(
+            context.TenantId, context.BranchId, ct);
+        var lifetimeHours = settings?.TableSessionLifetimeHours is { } hours and >= 1 and <= 720 ? hours : 12;
+        // S-03 auto-open rate cap: only CREATING a guest sitting
+        // counts (joining above is free, staff opening never passes
+        // here). At the cap this behaves join-only — no sitting is
+        // created and the caller answers its plain not-open state;
+        // staff can still open the table by hand. The lease settles
+        // below: commit on creation, release on race-loss/failure.
+        if (!_antiSpam.TryReserveTableAutoOpen(context.TenantId, context.TableId,
+                UtcNow, out var autoOpenLease))
+            return null;
+        var now = UtcNow;
+        var session = new TableSession
+        {
+            Id = Guid.NewGuid(),
+            TenantId = context.TenantId,
+            StoreId = context.StoreId,
+            BranchId = context.BranchId,
+            TableId = context.TableId,
+            TableNameSnapshot = context.TableName,
+            Status = TableSessionStatus.Open,
+            // Guest-opened: no staff opener (the opener kind), no
+            // waiter, no guest identity demanded (E-02).
+            OpenedByUserId = null,
+            ExpiresAtUtc = now.AddHours(lifetimeHours),
+            OpenedAtUtc = now,
+            ConcurrencyStamp = Guid.NewGuid(),
+            CreatedAtUtc = now,
+        };
+        _db.TableSessions.Add(session);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            autoOpenLease.Commit();
+            return session;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // Lost the open race: another scan (or staff) opened the
+            // sitting first — join theirs. No sitting was created by
+            // this call, so the auto-open slot is freed.
+            autoOpenLease.Release();
+            _db.ChangeTracker.Clear();
+            var winner = await LoadLiveSessionAsync(context, ct);
+            if (winner is null) return null;
+            winner = await ExpireSessionIfPastAsync(winner, ct);
+            return winner.Status is TableSessionStatus.Open or TableSessionStatus.BillRequested
+                ? winner : null;
+        }
+        catch
+        {
+            // Any other creation failure (incl. cancellation) frees
+            // the auto-open slot and rethrows unchanged.
+            autoOpenLease.Release();
+            throw;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Open (staff plane — always available, both activation modes)
     // -----------------------------------------------------------------------
 
     public async Task<OrdersResult<TableSessionDto>> OpenTableSessionAsync(
@@ -300,7 +503,11 @@ public sealed partial class OrderService
     {
         var orders = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == session.TenantId && x.TableSessionId == session.Id)
-            .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            // Rounds in placement order: same-tick rounds tie-break on
+            // the order number (date + sequence within the branch),
+            // never the random Id — the guest bill's Order 1/2 labels
+            // must not shuffle between reads.
+            .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.OrderNumber).ThenBy(x => x.Id)
             .Select(x => new TableSessionBillOrderDto(x.Id, x.OrderNumber, x.OrderStatus, x.PaymentStatus,
                 x.Subtotal, x.DiscountAmount, x.TaxAmount, x.Total, x.AmountPaid, x.AmountRefunded,
                 x.ServiceChargeAmount))
@@ -394,7 +601,12 @@ public sealed partial class OrderService
             TableNameSnapshot: session.TableNameSnapshot
                 ?? (_tableNames is null ? null
                     : await _tableNames.GetTableNameAsync(session.TenantId, session.BranchId, session.TableId, ct)),
-            DineInVerificationOutcome: DineInVerificationOutcomes.NotRequired), ct);
+            DineInVerificationOutcome: DineInVerificationOutcomes.NotRequired,
+            // E-02: table identity is enough on a session add too —
+            // staff adding a round to an anonymous scan-opened table
+            // must not have to invent a name/mobile. Supplied values
+            // still validate in the funnel.
+            GuestIdentityOptional: true), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Id, ct));
     }
@@ -408,11 +620,13 @@ public sealed partial class OrderService
     {
         ArgumentNullException.ThrowIfNull(request);
         using var _ = EnterPublicSystemScope();
-        // Oracle-free, exactly like every public surface in the module:
-        // the resolver answers null for EVERY failure (bad token, unknown
-        // table, revoked code, dine-in not configured/entitled), and a
-        // table with no live Open session is indistinguishable from all of
-        // them — one identical orders.not_found.
+        // Oracle-free at the token leg, exactly like every public
+        // surface in the module: the resolver answers null for EVERY
+        // token failure (bad token, unknown table, revoked code,
+        // dine-in not configured/entitled) — one identical
+        // orders.not_found. S-04: session-state refusals AFTER the
+        // token resolves answer orders.table_not_open instead (see
+        // TableNotOpenCode); validate already showed that state.
         var context = await _tableContexts.ResolveTableContextAsync(request.Token, ct);
         // S-5: same digital-menu gate as website placement (see
         // PlacePublicOrderAsync), collapsing to the identical not-found.
@@ -425,7 +639,7 @@ public sealed partial class OrderService
         // table (the token above must still resolve valid; a revoked
         // code keeps the identical 404). A non-match falls through to
         // the normal flow untouched: open session ⇒ the funnel's
-        // idempotency_conflict, closed ⇒ the oracle 404.
+        // idempotency_conflict, closed ⇒ orders.table_not_open.
         if (!string.IsNullOrWhiteSpace(request.IdempotencyKey))
         {
             var existing = await FindByIdempotencyKeyAsync(context.TenantId, request.IdempotencyKey, ct);
@@ -434,14 +648,21 @@ public sealed partial class OrderService
             {
                 var replayLines = await ResolvePublicLinesAsync(
                     context.TenantId, context.StoreId, context.BranchId, request.Lines, ct);
+                // E-02: the probe mirrors the optional-identity
+                // fingerprint — absent name/phone fingerprint as
+                // empty, exactly as placement stored them. A supplied
+                // but unusable phone can never match (placement would
+                // have refused it), so it falls through untouched.
                 var replayPhone = OrdersPhone.Normalize(request.CustomerPhone);
-                if (replayLines.IsSuccess && replayPhone is not null
-                    && !string.IsNullOrWhiteSpace(request.CustomerName))
+                if (replayLines.IsSuccess
+                    && (replayPhone is not null
+                        || string.IsNullOrWhiteSpace(request.CustomerPhone)))
                 {
                     var probe = new CreationInput(
                         context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
                         OrderChannel.Website, OrderType.DineIn, replayLines.Value!,
-                        request.CustomerName, request.CustomerPhone, request.IdempotencyKey,
+                        request.CustomerName ?? string.Empty, request.CustomerPhone,
+                        request.IdempotencyKey,
                         request.ExpectedTotal,
                         DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
                         ActorUserId: null, OrderActorKind.Customer,
@@ -450,7 +671,8 @@ public sealed partial class OrderService
                     // location/status are not fingerprint details, so
                     // a retry with jittered (or denied) location
                     // still matches and rotates the S-01 token.
-                    if (Fingerprint(probe, replayPhone) == existing.IdempotencyFingerprint)
+                    if (Fingerprint(probe, replayPhone ?? string.Empty)
+                        == existing.IdempotencyFingerprint)
                     {
                         // S-01: exact replay rotates the access token
                         // (hash-at-rest — the original plaintext cannot
@@ -463,23 +685,28 @@ public sealed partial class OrderService
                 }
             }
         }
-        // The waiter-activation control (PRD §6): the customer can only ADD
-        // to a session staff already opened for this table, and only while
-        // it is Open. The lookup names its tenant explicitly (the public
-        // plane has no ambient tenant; the session set's filter is bypassed
-        // per query, the public-plane discipline).
-        var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
-            .FirstOrDefaultAsync(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId
-                && x.TableId == context.TableId
-                && x.Status == TableSessionStatus.Open, ct);
-        if (session is null)
-            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
-        // Lazy expiry (D-126, B-14): a past-expiry session is not open —
-        // this touch auto-cancels it and the placement collapses to the
-        // identical not-found, like every dead session on this plane.
-        session = await ExpireSessionIfPastAsync(session, ct);
-        if (session.Status != TableSessionStatus.Open)
-            return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // Activation mode (E-01): waiter_activation keeps the old
+        // control — the customer can only ADD to a session staff
+        // already opened. scan_and_order (default) defers the open
+        // until lines, shape, verification and anti-spam have passed
+        // (below), so a refused order never starts a sitting; a
+        // BillRequested sitting blocks both modes identically
+        // (S-04 orders.table_not_open, answered before lines so a
+        // bill-asked table never prices a doomed order).
+        var waiterMode = IsWaiterActivation(context);
+        var session = await LoadLiveSessionAsync(context, ct);
+        if (session is not null)
+        {
+            // Lazy expiry (D-126, B-14): a past-expiry session is not
+            // open — this touch auto-cancels it and frees the table.
+            session = await ExpireSessionIfPastAsync(session, ct);
+            if (session.Status is not (TableSessionStatus.Open
+                    or TableSessionStatus.BillRequested))
+                session = null;
+        }
+        if (session?.Status == TableSessionStatus.BillRequested
+            || (waiterMode && session is null))
+            return Fail<PublicOrderPlacementDto>(TableNotOpenCode, TableNotOpenMessage, 409);
 
         // D-123 (B-01): order-code lines resolve to Guids before the one
         // creation funnel, exactly as on the website plane. A resolution
@@ -501,10 +728,13 @@ public sealed partial class OrderService
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
 
         // Dine-in verification (2026-12-16), evaluated only now —
-        // token, digital menu, open session, lines and shape all
-        // validated — so its distinct 403 codes can never probe
-        // token/session existence. Raw coordinates are judged in
-        // memory and never stored; the verdict snapshots below.
+        // token, digital menu, lines and shape all validated (and, in
+        // waiter mode, the open session too) — so its distinct 403
+        // codes can never probe token/session existence. In scan
+        // mode session existence is not a secret: validate already
+        // showed the token holder the state. Raw coordinates are
+        // judged in memory and never stored; the verdict snapshots
+        // below.
         var verdict = DineInVerificationEvaluator.Evaluate(
             context.Verification,
             request.Location?.Latitude, request.Location?.Longitude,
@@ -521,26 +751,48 @@ public sealed partial class OrderService
                         "Your phone location is not accurate enough to confirm you are at the branch. Please try again, or ask staff for help.",
                 }, 403);
 
-        // S-02: layered anti-spam incl. the per-table-session cap,
-        // evaluated only now — token, session, shape and verification
-        // all passed — so the distinct plain refusal can never probe
-        // token/session existence, and a throttled flood creates
-        // nothing. One refusal for every leg; funnel refusal releases.
-        if (!TryReserveAnonymousOrder(context.TenantId, context.BranchId, session.Id,
+        // S-02 + O2 ordering: anti-spam reserves BEFORE any sitting
+        // opens. Token, shape and verification have passed, so the
+        // distinct plain refusal probes nothing; and a throttled
+        // flood now creates NOTHING — previously the scan open ran
+        // first, so every refused burst still left a phantom empty
+        // sitting on the table. When no sitting exists yet the
+        // session legs have nothing to bucket (the IP/phone/branch
+        // legs still cap the burst, and the S-03 auto-open cap
+        // bounds new sittings); rounds into a live sitting reserve
+        // with its id exactly as before. One refusal for every leg.
+        if (!TryReserveAnonymousOrder(context.TenantId, context.BranchId, session?.Id,
                 request.CustomerPhone, request.IdempotencyKey, out var antiSpamLease))
             return AntiSpamRefusal<PublicOrderPlacementDto>();
 
-        // S-02 settle on EVERY exit: a funnel exception or cancellation
-        // (client abort — RequestAborted) releases the reservation and
-        // rethrows unchanged. Settling only on the result path would let
-        // an abort-flood hold phone/branch/session slots for the full
-        // window with zero orders placed, locking out genuine customers.
+        // S-02 settle on EVERY exit: an open/funnel exception or
+        // cancellation (client abort — RequestAborted) releases the
+        // reservation and rethrows unchanged. Settling only on the
+        // result path would let an abort-flood hold phone/branch/
+        // session slots for the full window with zero orders placed,
+        // locking out genuine customers.
         OrdersResult<CreatedOrder?> created;
         try
         {
+            // Scan-and-order open (E-01): the first valid send opens
+            // the sitting when validate has not already (verification
+            // branch, closed-then-opened branch, expired/closed
+            // sitting since page load). Eligibility or the S-03
+            // auto-open cap refusing answers orders.table_not_open
+            // and frees the anti-spam slot — nothing was placed.
+            if (session is null)
+            {
+                session = await EnsureScanSessionAsync(context, ct);
+                if (session is null || session.Status != TableSessionStatus.Open)
+                {
+                    antiSpamLease.Release();
+                    return Fail<PublicOrderPlacementDto>(TableNotOpenCode, TableNotOpenMessage, 409);
+                }
+            }
             created = await CreateOrderAsync(new CreationInput(
                 context.TenantId, context.StoreId, context.BranchId, context.BranchCode,
-                OrderChannel.Website, OrderType.DineIn, lines.Value!, request.CustomerName,
+                OrderChannel.Website, OrderType.DineIn, lines.Value!,
+                request.CustomerName ?? string.Empty,
                 request.CustomerPhone, request.IdempotencyKey, request.ExpectedTotal,
                 DeliveryAddress: null, DeliveryInstructions: null, request.Notes,
                 ActorUserId: null, OrderActorKind.Customer,
@@ -556,7 +808,9 @@ public sealed partial class OrderService
                 // here — judged above, never threaded into the funnel,
                 // so neither a column nor the idempotency fingerprint
                 // can recover the precise fix.
-                IssuePublicAccessToken: true), ct);
+                IssuePublicAccessToken: true,
+                // E-02: name/mobile optional on this plane only.
+                GuestIdentityOptional: true), ct);
         }
         catch
         {
@@ -568,12 +822,18 @@ public sealed partial class OrderService
         if (created.IsSuccess) antiSpamLease.Commit(); else antiSpamLease.Release();
         if (!created.IsSuccess)
         {
-            // Eligibility and validator failures collapse to the identical
-            // not-found on this plane (they would leak branch/menu state);
-            // price_changed and idempotency_conflict pass through — neither
-            // is an existence signal (the placement precedent).
+            // Eligibility and validator failures collapse to the
+            // identical not-found on this plane; price_changed and
+            // idempotency_conflict pass through — neither is an
+            // existence signal (the placement precedent). S-04: the
+            // funnel's session_not_open (placement lost the
+            // close/request-bill race inside the transaction) maps
+            // to the plain orders.table_not_open — the guest keeps
+            // their cart and asks staff; no order was created.
             if (created.Failure!.Code is "orders.price_changed" or "orders.idempotency_conflict")
                 return Fail<PublicOrderPlacementDto>(created.Failure.Code, created.Failure.Message, created.Failure.HttpStatus);
+            if (created.Failure.Code == "orders.session_not_open")
+                return Fail<PublicOrderPlacementDto>(TableNotOpenCode, TableNotOpenMessage, 409);
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         }
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
@@ -588,57 +848,167 @@ public sealed partial class OrderService
     // The public running bill (D-126, B-12)
     // -----------------------------------------------------------------------
 
+    /// <summary>E-08: how long after a sitting ends its FINAL bill
+    /// stays readable by the table-token holder. Bounded on purpose:
+    /// the printed QR is shared and static (S-03), so the window
+    /// covers leaving, checking and disputing at the counter — not
+    /// the next party's meal. A newer sitting (live or empty) ends
+    /// it sooner.</summary>
+    private const int FinalBillWindowHours = 4;
+
+    /// <summary>When a terminal sitting ended, for the final-bill
+    /// window: ClosedAtUtc (staff close, or the expiry instant stamped
+    /// by lazy expiry), else the terminal transition's UpdatedAtUtc
+    /// (staff cancel). An expired sitting NEVER measures from the
+    /// lazy touch that cancelled it: rows expired before the
+    /// ClosedAtUtc stamp existed carry only UpdatedAtUtc = touch
+    /// time, so for the system expiry reason with ExpiresAtUtc at or
+    /// before that touch, the window measures from ExpiresAtUtc (the
+    /// earlier of the two stamps wins, so nothing extends it). A
+    /// staff cancel before expiry — even one reusing the words —
+    /// has ExpiresAtUtc after its UpdatedAtUtc and keeps measuring
+    /// from the cancel.</summary>
+    private static DateTime FinalBillEndedAtUtc(TableSession s)
+    {
+        var ended = s.ClosedAtUtc ?? s.UpdatedAtUtc ?? s.CreatedAtUtc;
+        if (s.Status == TableSessionStatus.Cancelled
+            && s.CancelReason == SessionExpiredReason
+            && s.ExpiresAtUtc is { } expires
+            && expires <= (s.UpdatedAtUtc ?? expires)
+            && expires < ended)
+            ended = expires;
+        return ended;
+    }
+
     public async Task<OrdersResult<PublicTableSessionBillDto>> GetPublicTableSessionBillAsync(
         PublicTableBillRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         using var _ = EnterPublicSystemScope();
         // The same oracle-free discipline as placement on this plane: the
-        // resolver answers null for EVERY token failure, and a table with
-        // no live session — or a closed/cancelled/expired one — is
-        // indistinguishable from all of them: one identical orders.not_found.
+        // resolver answers null for EVERY token failure, and every bill
+        // failure below is indistinguishable from it: one identical
+        // orders.not_found. The token scopes the read to its own table
+        // only (S-03) — tenant/branch/table all come from the resolver,
+        // never from the request.
         var context = await _tableContexts.ResolveTableContextAsync(request.Token, ct);
-        if (context is null)
+        // S-04 (L5-08): the digital-menu leg its siblings enforce
+        // (validate, table menu, placement) — a plan without
+        // store.digital_menu must not serve the public bill either.
+        // Same identical not-found; staff bill reads are unaffected.
+        if (context is null || !context.DigitalMenuEnabled)
             return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // E-08: the table's MOST RECENT sitting decides. A live one
+        // answers its running bill; a terminal one answers its final
+        // bill inside the bounded window; anything else (no sitting, an
+        // empty terminal shell, a final bill past its window) collapses.
+        // Most-recent-only is the privacy leg: once a newer sitting
+        // exists — the next party scanning or staff reopening — the
+        // previous party's bill is unreachable through the shared QR.
         var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId && x.TableId == context.TableId
-                && (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested))
-            .OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
+            .Where(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId && x.TableId == context.TableId)
+            // A live sitting is by construction the most recent (a new
+            // one cannot open over it); ordering it first only breaks
+            // same-tick OpenedAtUtc ties in the safe direction.
+            .OrderByDescending(x => x.Status == TableSessionStatus.Open
+                || x.Status == TableSessionStatus.BillRequested)
+            .ThenByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
             .FirstOrDefaultAsync(ct);
         if (session is null)
             return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
         // Lazy expiry (D-126, B-14): this read is a touch — a past-expiry
-        // session auto-cancels and the bill collapses to the same not-found.
+        // live session auto-cancels, and E-08 then serves its final bill
+        // (its orders and outstanding survive the expiry) instead of the
+        // old collapse, inside the same bounded window.
         session = await ExpireSessionIfPastAsync(session, ct);
-        if (session.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
+        var isFinal = session.Status is TableSessionStatus.Closed or TableSessionStatus.Cancelled;
+        // The window measures from when the sitting ENDED — for a
+        // lazy-expired sitting that is ExpiresAtUtc, not this read
+        // (the touch that just expired it). Untouched past
+        // ExpiresAtUtc + window, the first read already collapses.
+        var endedAtUtc = isFinal ? FinalBillEndedAtUtc(session) : (DateTime?)null;
+        if (endedAtUtc is { } ended && ended < UtcNow.AddHours(-FinalBillWindowHours))
             return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
         // The bill composes through the SAME BuildBillAsync the staff read
         // uses — same frozen snapshots, same live/dead split — so the
         // customer's totals always match the staff bill; only the
         // projection differs (id-free, the PublicOrderReceiptDto discipline).
         var bill = await BuildBillAsync(session, ct);
+        // An empty terminal shell (opened by mistake, phantom scan) has
+        // no final bill to show — collapse it like no session. A live
+        // empty sitting still answers its (empty) running bill.
+        if (isFinal && bill.Orders.Count == 0)
+            return Fail<PublicTableSessionBillDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // E-08 itemization: each round's lines as sold, through the same
+        // id-free public receipt projection (names/prices/modifiers/deal
+        // composition; prep notes and every Guid stay staff-side). One
+        // query for the sitting's orders, grouped in memory.
+        var orderIds = bill.Orders.Select(o => o.OrderId).ToArray();
+        var orderRows = orderIds.Length == 0
+            ? new List<Order>()
+            : await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+                .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+                .Include(x => x.Items).ThenInclude(i => i.DealComponents)
+                .Where(x => x.TenantId == session.TenantId && orderIds.Contains(x.Id))
+                .ToListAsync(ct);
+        var rowsById = orderRows.ToDictionary(x => x.Id);
         return OrdersResult<PublicTableSessionBillDto>.Success(new PublicTableSessionBillDto(
             bill.Status,
-            bill.Orders.Select(o => new PublicTableSessionBillOrderDto(o.OrderNumber, o.Status,
-                o.PaymentStatus, o.Subtotal, o.DiscountAmount, o.TaxAmount, o.Total,
-                o.AmountPaid, o.AmountRefunded, o.ServiceChargeAmount)).ToArray(),
+            bill.Orders.Select(o =>
+            {
+                var row = rowsById.GetValueOrDefault(o.OrderId);
+                var counted = o.Status is not (OrderStatus.Cancelled or OrderStatus.Rejected);
+                return new PublicTableSessionBillOrderDto(o.OrderNumber, o.Status,
+                    o.PaymentStatus, o.Subtotal, o.DiscountAmount, o.TaxAmount, o.Total,
+                    o.AmountPaid, o.AmountRefunded, o.ServiceChargeAmount,
+                    Items: row is null
+                        ? Array.Empty<PublicOrderReceiptItemDto>()
+                        : row.Items.Select(ProjectPublicItem).ToArray(),
+                    // This round's still-to-pay from its own frozen
+                    // snapshots; a dead round owes nothing and is
+                    // excluded from the bill sums above it.
+                    OutstandingAmount: counted ? o.Total - (o.AmountPaid - o.AmountRefunded) : 0m,
+                    CreatedAtUtc: row?.CreatedAtUtc);
+            }).ToArray(),
             bill.Subtotal, bill.DiscountAmount, bill.TaxAmount, bill.DeliveryCharge,
             bill.Total, bill.AmountPaid, bill.AmountRefunded, bill.OutstandingAmount,
-            bill.ServiceChargeAmount));
+            bill.ServiceChargeAmount,
+            Currency: bill.Orders.Count == 0
+                ? null
+                : rowsById.GetValueOrDefault(bill.Orders[0].OrderId)?.Currency,
+            IsFinal: isFinal,
+            ClosedAtUtc: endedAtUtc));
     }
 
-    /// <summary>B9 light session-state read for /qr/table/validate.</summary>
+    /// <summary>B9 session state for /qr/table/validate. E-01: in
+    /// scan_and_order mode (default) a fresh scan auto-opens the
+    /// session when none is live and the channel legs pass — the
+    /// guest lands on an open table with no staff action.
+    /// S-03: allowAutoOpen=false (the guest page's poll / recheck
+    /// after a sitting was live) is join-only — it reports a live
+    /// sitting but never creates one, so staff closing the table
+    /// is final until a new scan. A location-verification branch
+    /// (check/strict) is join-only on validate even for a fresh
+    /// scan: its sitting opens at placement, after the verdict, so
+    /// a photographed QR alone starts nothing. Waiter mode is the
+    /// pure read it always was. Null = invalid token, or no live
+    /// session (not yet opened, join-only after close, verification
+    /// branch before first send, or scan mode refused by
+    /// closed/entitlement/auto-open-cap legs).</summary>
     public async Task<TableSessionStatus?> GetPublicTableSessionStateAsync(
-        string? token, CancellationToken ct = default)
+        string? token, bool allowAutoOpen = true, CancellationToken ct = default)
     {
         using var _ = EnterPublicSystemScope();
         var context = await _tableContexts.ResolveTableContextAsync(token, ct);
-        if (context is null) return null;
-        var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.TenantId == context.TenantId && x.BranchId == context.BranchId && x.TableId == context.TableId
-                && (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested))
-            .OrderByDescending(x => x.OpenedAtUtc).ThenByDescending(x => x.Id)
-            .FirstOrDefaultAsync(ct);
+        if (context is null || !context.DigitalMenuEnabled) return null;
+        var verificationGated = context.Verification?.Policy
+            is DineInVerificationPolicies.Check or DineInVerificationPolicies.Strict;
+        if (!IsWaiterActivation(context) && allowAutoOpen && !verificationGated)
+        {
+            var ensured = await EnsureScanSessionAsync(context, ct);
+            return ensured?.Status;
+        }
+        var session = await LoadLiveSessionAsync(context, ct);
         if (session is null) return null;
         session = await ExpireSessionIfPastAsync(session, ct);
         return session.Status is TableSessionStatus.Open or TableSessionStatus.BillRequested
@@ -707,14 +1077,22 @@ public sealed partial class OrderService
             return branchGuard;
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
         session = await ExpireSessionIfPastAsync(session, ct);
-        if (session.Status != TableSessionStatus.Open)
-            return Fail<TableSessionDto>("orders.invalid_transition",
-                "Only an open session can move to bill-requested.", 409);
-        session.Status = TableSessionStatus.BillRequested;
-        session.BillRequestedAtUtc = UtcNow;
-        session.UpdatedAtUtc = UtcNow;
-        session.ConcurrencyStamp = Guid.NewGuid();
-        return await SaveSessionAsync(session, ct);
+        // S-04: the status check + write serialize against placement
+        // (TransitionSessionAsync) — a guest send either commits
+        // first (and this still succeeds over it, bill asked after
+        // the round) or loses inside its transaction with
+        // orders.table_not_open. Never a live order added after the
+        // bill was asked.
+        return await TransitionSessionAsync(sessionId, fresh =>
+        {
+            if (fresh.Status != TableSessionStatus.Open)
+                return Task.FromResult<OrdersResult<TableSessionDto>?>(Fail<TableSessionDto>(
+                    "orders.invalid_transition",
+                    "Only an open session can move to bill-requested.", 409));
+            fresh.Status = TableSessionStatus.BillRequested;
+            fresh.BillRequestedAtUtc = UtcNow;
+            return Task.FromResult<OrdersResult<TableSessionDto>?>(null);
+        }, ct);
     }
 
     public async Task<OrdersResult<TableSessionDto>> CloseTableSessionAsync(
@@ -730,29 +1108,37 @@ public sealed partial class OrderService
             return branchGuard;
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
         session = await ExpireSessionIfPastAsync(session, ct);
-        if (request.ExpectedConcurrencyStamp is { } expected && expected != session.ConcurrencyStamp)
-            return Fail<TableSessionDto>("orders.concurrency_conflict",
-                "The session was changed by someone else; reload and retry.", 409);
-        if (session.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
-            return Fail<TableSessionDto>("orders.invalid_transition",
-                "Only an open or bill-requested session can be closed.", 409);
-        // The close rule: EVERY session order terminal, and every Completed
-        // order fully settled. Cancelled/Rejected orders carry no settleable
-        // balance by construction (the D-115 refund guard refuses to cancel
-        // an order holding unrefunded money), so the settled leg is checked
-        // on Completed orders only.
-        var orders = await SessionOrdersAsync(session, ct);
-        var settled = orders.All(o => o.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected
-            || (o.OrderStatus == OrderStatus.Completed && o.AmountPaid - o.AmountRefunded >= o.Total));
-        if (!settled)
-            return Fail<TableSessionDto>("orders.session_not_settled",
-                "The session cannot close while an order is unfinished or unpaid.", 409);
-        session.Status = TableSessionStatus.Closed;
-        session.ClosedAtUtc = UtcNow;
-        session.ClosedByUserId = ActorId;
-        session.UpdatedAtUtc = UtcNow;
-        session.ConcurrencyStamp = Guid.NewGuid();
-        return await SaveSessionAsync(session, ct);
+        // S-04: expected-stamp, status and the settled-orders check
+        // all re-run on the fresh row INSIDE the serialized
+        // transaction, so a placement racing this close is either
+        // already committed (seen here: unsettled, close refused)
+        // or blocked behind the lock (and then refused
+        // table_not_open). Exactly one winner.
+        return await TransitionSessionAsync(sessionId, async fresh =>
+        {
+            if (request.ExpectedConcurrencyStamp is { } expected && expected != fresh.ConcurrencyStamp)
+                return Fail<TableSessionDto>("orders.concurrency_conflict",
+                    "The session was changed by someone else; reload and retry.", 409);
+            if (fresh.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
+                return Fail<TableSessionDto>("orders.invalid_transition",
+                    "Only an open or bill-requested session can be closed.", 409);
+            // The close rule: EVERY session order terminal, and every
+            // Completed order fully settled. Cancelled/Rejected
+            // orders carry no settleable balance by construction
+            // (the D-115 refund guard refuses to cancel an order
+            // holding unrefunded money), so the settled leg is
+            // checked on Completed orders only.
+            var orders = await SessionOrdersAsync(fresh, ct);
+            var settled = orders.All(o => o.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected
+                || (o.OrderStatus == OrderStatus.Completed && o.AmountPaid - o.AmountRefunded >= o.Total));
+            if (!settled)
+                return Fail<TableSessionDto>("orders.session_not_settled",
+                    "The session cannot close while an order is unfinished or unpaid.", 409);
+            fresh.Status = TableSessionStatus.Closed;
+            fresh.ClosedAtUtc = UtcNow;
+            fresh.ClosedByUserId = ActorId;
+            return null;
+        }, ct);
     }
 
     public async Task<OrdersResult<TableSessionDto>> CancelTableSessionAsync(
@@ -768,32 +1154,105 @@ public sealed partial class OrderService
             return branchGuard;
         if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
         session = await ExpireSessionIfPastAsync(session, ct);
-        if (request.ExpectedConcurrencyStamp is { } expected && expected != session.ConcurrencyStamp)
-            return Fail<TableSessionDto>("orders.concurrency_conflict",
-                "The session was changed by someone else; reload and retry.", 409);
         if (await FirstValidationErrorAsync(_cancelSessionValidator, request, ct) is { } cancelValidation)
             return Fail<TableSessionDto>("orders.validation", cancelValidation, 400);
-        if (session.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
-            return Fail<TableSessionDto>("orders.invalid_transition",
-                "Only an open or bill-requested session can be cancelled.", 409);
-        // A session with live orders is not cancellable as a unit: its
-        // orders are cancelled individually through the transition path
-        // (with the per-order refund guard), then the empty shell cancels.
-        var orders = await SessionOrdersAsync(session, ct);
-        if (orders.Any(o => o.OrderStatus is not (OrderStatus.Cancelled or OrderStatus.Rejected)))
-            return Fail<TableSessionDto>("orders.session_not_settled",
-                "The session cannot be cancelled while it has live orders.", 409);
-        session.Status = TableSessionStatus.Cancelled;
-        session.CancelReason = request.Reason.Trim();
-        session.UpdatedAtUtc = UtcNow;
-        session.ConcurrencyStamp = Guid.NewGuid();
-        return await SaveSessionAsync(session, ct);
+        // S-04: same serialized transaction as close — a racing
+        // placement is seen by the live-orders check or refused
+        // after it, never stranded on a Cancelled session.
+        return await TransitionSessionAsync(sessionId, async fresh =>
+        {
+            if (request.ExpectedConcurrencyStamp is { } expected && expected != fresh.ConcurrencyStamp)
+                return Fail<TableSessionDto>("orders.concurrency_conflict",
+                    "The session was changed by someone else; reload and retry.", 409);
+            if (fresh.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
+                return Fail<TableSessionDto>("orders.invalid_transition",
+                    "Only an open or bill-requested session can be cancelled.", 409);
+            // A session with live orders is not cancellable as a
+            // unit: its orders are cancelled individually through
+            // the transition path (with the per-order refund guard),
+            // then the empty shell cancels.
+            var orders = await SessionOrdersAsync(fresh, ct);
+            if (orders.Any(o => o.OrderStatus is not (OrderStatus.Cancelled or OrderStatus.Rejected)))
+                return Fail<TableSessionDto>("orders.session_not_settled",
+                    "The session cannot be cancelled while it has live orders.", 409);
+            fresh.Status = TableSessionStatus.Cancelled;
+            fresh.CancelReason = request.Reason.Trim();
+            return null;
+        }, ct);
     }
 
     private async Task<List<Order>> SessionOrdersAsync(TableSession session, CancellationToken ct)
         => await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == session.TenantId && x.TableSessionId == session.Id)
             .ToListAsync(ct);
+
+    /// <summary>S-04 per-session advisory lock (PostgreSQL): held to
+    /// transaction end, taken by placement (CreateOrderAsync, before
+    /// its in-transaction session re-read) and by every staff
+    /// transition below, so placement vs request-bill/close/cancel
+    /// serialize on the one session. Lock ordering is session →
+    /// order-number counter on the placement side and session-only
+    /// here, so no inverse ordering exists. On non-PostgreSQL
+    /// providers the call is skipped and the ConcurrencyStamp
+    /// version touch in the placement transaction arbitrates (the
+    /// TakeTableQrLockAsync precedent). Callers must already hold a
+    /// transaction.</summary>
+    private async Task TakeTableSessionLockAsync(Guid sessionId, CancellationToken ct)
+    {
+        if (!string.Equals(_db.Database.ProviderName, NpgsqlProviderName, StringComparison.Ordinal))
+            return;
+        var lockKey = $"orders:table-session:{sessionId:N}";
+        await _db.Database.ExecuteSqlRawAsync(
+            "SELECT pg_advisory_xact_lock(hashtextextended({0}, 0))", new object[] { lockKey }, ct);
+    }
+
+    /// <summary>S-04 serialized staff transition: one transaction,
+    /// the per-session lock, then a FRESH tracked reload (the
+    /// preamble's instance may predate a racing placement) on which
+    /// <paramref name="validateAndMutate"/> re-runs its checks and
+    /// stages the mutation. A returned failure rolls back; success
+    /// stamps UpdatedAt/ConcurrencyStamp and commits. A version
+    /// conflict (a writer that does not take the lock — waiter
+    /// assignment, lazy expiry, placement on a non-PostgreSQL
+    /// provider) answers the module's concurrency 409, never a 500.</summary>
+    private async Task<OrdersResult<TableSessionDto>> TransitionSessionAsync(
+        Guid sessionId,
+        Func<TableSession, Task<OrdersResult<TableSessionDto>?>> validateAndMutate,
+        CancellationToken ct)
+    {
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        await TakeTableSessionLockAsync(sessionId, ct);
+        // Detach the preamble instance so the reload below reads the
+        // row as committed by whoever held the lock before us.
+        _db.ChangeTracker.Clear();
+        var fresh = await LoadSessionAsync(sessionId, tracking: true, ct);
+        if (fresh is null)
+        {
+            await tx.RollbackAsync(ct);
+            return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        }
+        if (await validateAndMutate(fresh) is { } failure)
+        {
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return failure;
+        }
+        fresh.UpdatedAtUtc = UtcNow;
+        fresh.ConcurrencyStamp = Guid.NewGuid();
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<TableSessionDto>("orders.concurrency_conflict",
+                "The session was changed by someone else; reload and retry.", 409);
+        }
+        await tx.CommitAsync(ct);
+        return OrdersResult<TableSessionDto>.Success(await SessionDtoAsync(fresh, ct));
+    }
 
     private async Task<OrdersResult<TableSessionDto>> SaveSessionAsync(TableSession session, CancellationToken ct)
     {

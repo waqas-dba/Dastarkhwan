@@ -1,3 +1,5 @@
+> **DO NOT READ FOR CURRENT TRUTH (E-16, 2026-12-17):** historical duplicate; current truth is root `current-state.md` / `architecture.md` / `decisions.md` + `docs/decisions/`.
+
 # Architecture — Dastarkhwan / CoreKit
 
 > Historical snapshot retained for its design notes. The current architecture and implementation status are maintained in the repository-root [architecture.md](../../architecture.md) and [current-state.md](../../current-state.md). Do not use this snapshot to infer current module ownership or implementation status.

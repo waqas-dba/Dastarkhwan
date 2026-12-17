@@ -1,11 +1,12 @@
-# Decision index (audit H-12)
+# Decision index (reset 2026-12-17, E-16)
 
-Two logs exist: root `decisions.md` (D-001…~D-114, historical, append-only) and
-`docs/decisions/D-115…` one-file-per-decision (current). `docs/decisions/decisions.md`
-is a duplicate historical copy — do not add to it; root `decisions.md` + this folder control.
-D-103–D-114: no one-file records were minted; those numbers live only in root `decisions.md`
-(gap accounted, not missing files). D-146 has lettered parts A/B/C/F (D/E were never minted).
-Latest in this folder: D-149 Payments/COD, D-150 custom-domain serving, D-151 Urdu removal. D-152 (review fixes), D-153 (branch-scoped RBAC) and D-154 (employee management) currently live only in root `decisions.md` — read them there until one-file records are minted; do not treat this folder as complete past D-151.
+Where decisions live, in order of authority for their range:
+
+- Root `decisions.md` — D-001…D-102, then D-152…D-154 (full text). Append-only historical log.
+- This folder, one file per decision — D-115…D-151 and D-155…D-164 (Dec 14–17 binding rules, recorded 2026-12-17). D-152…D-154 have pointer files here; their full text stays in root `decisions.md`.
+- `docs/decisions/decisions.md` — duplicate historical copy. Do not read it for current truth; do not add to it.
+
+Known holes, stated honestly: **D-103…D-114 were never minted** — they do not exist in root `decisions.md` or anywhere else; the numbering jumps D-102 → D-152 in root and D-102 → D-115 across logs. Do not cite them. D-146 has lettered parts A/B/C/F (D/E were never minted). Next free number: **D-165**.
 
 - [D-115-orders-verification-and-money-path](D-115-orders-verification-and-money-path.md)
 - [D-116-cross-cutting-fixes](D-116-cross-cutting-fixes.md)
@@ -47,3 +48,16 @@ Latest in this folder: D-149 Payments/COD, D-150 custom-domain serving, D-151 Ur
 - [D-149-payments-module-cod](D-149-payments-module-cod.md)
 - [D-150-custom-domain-serving](D-150-custom-domain-serving.md)
 - [D-151-urdu-removal](D-151-urdu-removal.md)
+- [D-152-independent-review-round3](D-152-independent-review-round3.md)
+- [D-153-branch-scoped-rbac](D-153-branch-scoped-rbac.md)
+- [D-154-employee-management](D-154-employee-management.md)
+- [D-155-storefront-design-reference](D-155-storefront-design-reference.md)
+- [D-156-deals-discounts-one-price](D-156-deals-discounts-one-price.md)
+- [D-157-permanent-product-deletion](D-157-permanent-product-deletion.md)
+- [D-158-menu-builder-category-mandatory](D-158-menu-builder-category-mandatory.md)
+- [D-159-mandatory-location-gate](D-159-mandatory-location-gate.md)
+- [D-160-delivery-zones-boundary-map](D-160-delivery-zones-boundary-map.md)
+- [D-161-table-ordering-scan-and-order](D-161-table-ordering-scan-and-order.md)
+- [D-162-ui-density-standards](D-162-ui-density-standards.md)
+- [D-163-separate-production-monitoring](D-163-separate-production-monitoring.md)
+- [D-164-public-order-token-anti-spam](D-164-public-order-token-anti-spam.md)

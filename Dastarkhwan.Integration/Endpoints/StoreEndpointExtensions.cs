@@ -513,7 +513,7 @@ public static class StoreEndpointExtensions
             // "token" costs a few KB of memory at most. The resolver's own
             // syntactic gate then rejects anything that is not exactly a token,
             // at zero query cost.
-            var (tokenParsed, token) = await ReadTableTokenAsync(http, ct);
+            var (tokenParsed, token, freshScan) = await ReadTableTokenAsync(http, ct);
             if (!tokenParsed) return QrInvalid();
             // Shape validation (FluentValidation Stage 4):
             // ValidateTableQrRequestValidator is deliberately RULE-FREE
@@ -536,13 +536,17 @@ public static class StoreEndpointExtensions
             // lost StoreFeatureKeys.DigitalMenu must not validate into a guest
             // page that can never order. Same identical 404.
             if (context is null || !context.DigitalMenuEnabled) return QrInvalid();
-            // B9: session state + applicable rates/fees ride the validate
+            // B9 + E-01 + S-03: session state (auto-opened by a
+            // FRESH scan in scan_and_order mode; freshScan=false is
+            // the guest page's join-only poll, which never creates a
+            // sitting — staff closing the table is final until a new
+            // scan) + rates/fees ride the validate
             // response, so the guest page need not probe the bill for state
             // nor fetch the public profile for rates (which also fails when
             // the store is not public). Ids used here come from the resolved
             // token context, never from request data. Rates are the same
             // ordering-settings values placement snapshots (display only).
-            var sessionState = await orders.GetPublicTableSessionStateAsync(token, ct);
+            var sessionState = await orders.GetPublicTableSessionStateAsync(token, freshScan, ct);
             var rates = await settings.GetBranchOrderingSettingsAsync(context.TenantId, context.BranchId, ct);
             var deliverySettings = http.RequestServices.GetService<IDeliveryService>() is { } deliveryService
                 ? await deliveryService.GetSettingsForBranchSystemAsync(context.TenantId, context.BranchId, ct)
@@ -562,7 +566,14 @@ public static class StoreEndpointExtensions
                 Verification: new TableQrVerificationSummary(
                     context.Verification?.Policy ?? DineInVerificationPolicies.QrOnly,
                     context.Verification?.AreaMode ?? DineInVerificationAreaModes.Disabled,
-                    context.Verification?.MaxAccuracyMeters ?? 100)));
+                    context.Verification?.MaxAccuracyMeters ?? 100),
+                // E-01: how this branch starts table ordering, so the
+                // guest page tells the truth — scan_and_order (default,
+                // session auto-opened above) vs waiter_activation
+                // (waiting-for-staff state). Not a secret: the token
+                // holder experiences the mode either way.
+                ActivationMode: context.Verification?.ActivationMode
+                    ?? DineInActivationModes.ScanAndOrder));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         // The table-token menu (2026-12-16): the same published-menu
         // payload the guest page previously fetched from the public
@@ -578,7 +589,7 @@ public static class StoreEndpointExtensions
             ICatalogPublicMenu menu, CancellationToken ct) =>
         {
             NoStore(http);
-            var (tokenParsed, token) = await ReadTableTokenAsync(http, ct);
+            var (tokenParsed, token, _) = await ReadTableTokenAsync(http, ct);
             if (!tokenParsed) return QrInvalid();
             var context = await resolver.ResolveTableContextAsync(token, ct);
             if (context is null || !context.DigitalMenuEnabled) return QrInvalid();
@@ -592,16 +603,21 @@ public static class StoreEndpointExtensions
 
     /// <summary>The bounded hand-parse both table-token routes share
     /// (the validate route's original discipline): 4 KB cap, JSON
-    /// object, case-insensitive string "token" property. Parsed=false
-    /// for every unreadable/oversized/malformed body — the caller
-    /// answers its one identical failure; a parsed body without a
-    /// usable token yields Token=null and the resolver's syntactic
-    /// gate answers the same.</summary>
-    private static async Task<(bool Parsed, string? Token)> ReadTableTokenAsync(
+    /// object, case-insensitive string "token" property, plus the
+    /// S-03 optional boolean "freshScan" (validate only: true/absent
+    /// = a fresh scan may auto-open, false = join-only poll; absent
+    /// defaults true so older guest pages keep scan-and-order).
+    /// Parsed=false for every unreadable/oversized/malformed body —
+    /// a non-boolean freshScan included — and the caller answers
+    /// its one identical failure; a parsed body without a usable
+    /// token yields Token=null and the resolver's syntactic gate
+    /// answers the same.</summary>
+    private static async Task<(bool Parsed, string? Token, bool FreshScan)> ReadTableTokenAsync(
         HttpContext http, CancellationToken ct)
     {
-        if (http.Request.ContentLength is > 4096) return (false, null);
+        if (http.Request.ContentLength is > 4096) return (false, null, true);
         string? token = null;
+        var freshScan = true;
         try
         {
             using var buffer = new MemoryStream();
@@ -610,7 +626,7 @@ public static class StoreEndpointExtensions
             while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
             {
                 buffer.Write(chunk, 0, read);
-                if (buffer.Length > 4096) return (false, null);
+                if (buffer.Length > 4096) return (false, null, true);
             }
             using var document = JsonDocument.Parse(buffer.ToArray());
             if (document.RootElement.ValueKind == JsonValueKind.Object)
@@ -620,14 +636,20 @@ public static class StoreEndpointExtensions
                     if (string.Equals(property.Name, "token", StringComparison.OrdinalIgnoreCase)
                         && property.Value.ValueKind == JsonValueKind.String)
                         token = property.Value.GetString();
+                    else if (string.Equals(property.Name, "freshScan", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                            return (false, null, true);
+                        freshScan = property.Value.GetBoolean();
+                    }
                 }
             }
         }
         catch (JsonException)
         {
-            return (false, null);
+            return (false, null, true);
         }
-        return (true, token);
+        return (true, token, freshScan);
     }
 
     /// <summary>
@@ -977,7 +999,9 @@ public sealed record TableQrValidationResponse(string StoreName, string BranchNa
     decimal TaxRatePercent = 0m, decimal ServiceChargeRatePercent = 0m,
     decimal DeliveryFeeAmount = 0m,
     // Dine-in verification summary (2026-12-16), appended.
-    TableQrVerificationSummary? Verification = null);
+    TableQrVerificationSummary? Verification = null,
+    // E-01 appended: scan_and_order (default) | waiter_activation.
+    string ActivationMode = DineInActivationModes.ScanAndOrder);
 
 /// <summary>What the guest page may know about dine-in verification
 /// (2026-12-16): the policy, the area mode and the accuracy ceiling

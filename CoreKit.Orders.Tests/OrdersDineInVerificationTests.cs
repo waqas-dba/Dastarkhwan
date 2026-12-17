@@ -220,11 +220,16 @@ public sealed class OrdersDineInVerificationTests : IDisposable
         Assert.NotEqual(replay.Value!.AccessToken, moved.Value.AccessToken);
         Assert.Equal(1, await _db.Orders.IgnoreQueryFilters().CountAsync());
 
-        // A fresh order on the closed session is the same oracle 404.
+        // E-01 scan-and-order: a FRESH order after the sitting closed
+        // opens a new sitting (the next party at the same printed QR)
+        // instead of the old oracle 404. Waiter-mode branches keep
+        // the 404 until staff reopen (OrdersScanAndOrderTests).
         var fresh = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "verify-dinein-key-11",
             new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted"));
-        Assert.False(fresh.IsSuccess);
-        Assert.Equal(404, fresh.Failure!.HttpStatus);
+        Assert.True(fresh.IsSuccess, fresh.Failure?.Code);
+        Assert.NotEqual(placed.Value!.OrderNumber, fresh.Value!.OrderNumber);
+        Assert.Equal(2, await _db.Orders.IgnoreQueryFilters().CountAsync());
+        Assert.Equal(2, await _db.TableSessions.IgnoreQueryFilters().CountAsync());
     }
 
     // S-05 (L5-05): precise guest coordinates must not be
@@ -289,7 +294,7 @@ public sealed class OrdersDineInVerificationTests : IDisposable
         var s = Build();
         await OpenAsync(s, DineInVerificationPolicies.Check);
 
-        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "s05-conflict-key-0004",
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "conflict-test-key-test",
             new DineInLocationDto(31.5204m, 74.3587m, 20m), "granted"));
         Assert.True(placed.IsSuccess, placed.Failure?.Code);
 
@@ -300,7 +305,7 @@ public sealed class OrdersDineInVerificationTests : IDisposable
             Token,
             Lines: new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 2) },
             CustomerName: "Guest", CustomerPhone: "03007654321",
-            IdempotencyKey: "s05-conflict-key-0004", ExpectedTotal: 1000m,
+            IdempotencyKey: "conflict-test-key-test", ExpectedTotal: 1000m,
             Location: new DineInLocationDto(31.5204m, 74.3587m, 20m),
             LocationStatus: "granted"));
         Assert.False(conflict.IsSuccess);

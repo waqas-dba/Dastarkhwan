@@ -123,8 +123,13 @@ public sealed record DeliveryCheckRequest(decimal? Latitude, decimal? Longitude)
 /// <summary>
 /// The serviceability + fee verdict. ReasonCode is a stable machine code:
 /// "available", "delivery_disabled", "delivery_not_entitled",
-/// "pin_required", "out_of_area", "branch_not_found".
-/// PinRequired is true only when a radius/polygon area is configured.
+/// "cash_on_delivery_off", "no_delivery_area", "pin_required",
+/// "out_of_area", "branch_not_found". Delivery fails closed (E-04):
+/// no active area (no zones and no legacy geometry, or zones saved but
+/// all off) is never address-only/unlimited, and cash-on-delivery off
+/// (E-03, the only delivery payment) makes delivery ineligible.
+/// PinRequired is true only when an ACTIVE area exists for a pin to
+/// match — it never asks for a pin no area could accept.
 /// DistanceKm is the rounded (2dp) branch→customer distance when both
 /// pins exist, regardless of verdict; the radius comparison itself uses
 /// the unrounded value (placement parity).
@@ -133,7 +138,7 @@ public sealed record DeliveryQuoteDto(bool IsAvailable, string ReasonCode, strin
     decimal DeliveryFeeAmount, decimal? DistanceKm, bool PinRequired,
     // The active zone the customer pin matched (placement snapshots id +
     // name onto the order; no FK — zone edit/delete never rewrites
-    // history). Null when no zone matched / legacy address-only.
+    // history). Null when no zone matched (legacy single area).
     Guid? MatchedZoneId = null, string? MatchedZoneName = null);
 
 /// <summary>One delivery job: the delivery-owned fulfilment state of one order.</summary>
@@ -211,10 +216,13 @@ public sealed class DeliveryResult<T>
 
 /// <summary>Branch facts Delivery needs from Store: existence inside the
 /// tenant, the marker pin, the closed-freeze verdict (store or branch
-/// Closed), and the display name. Null = branch not in this tenant
-/// (foreign ≡ missing).</summary>
+/// Closed), the display name, and whether cash on delivery is accepted
+/// (E-03: COD is the only delivery payment, so off = delivery
+/// ineligible in the quote, not just refused at placement). Null =
+/// branch not in this tenant (foreign ≡ missing).</summary>
 public sealed record DeliveryBranchFactsDto(Guid BranchId, string Name,
-    decimal? Latitude, decimal? Longitude, bool IsStoreClosed, bool IsBranchClosed);
+    decimal? Latitude, decimal? Longitude, bool IsStoreClosed, bool IsBranchClosed,
+    bool CashOnDeliveryEnabled = true);
 
 public interface IDeliveryBranchPort
 {

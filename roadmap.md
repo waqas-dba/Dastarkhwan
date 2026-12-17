@@ -4,6 +4,8 @@
 
 Build a secure, reusable modular SaaS platform for restaurant/food businesses in Pakistan/AJK. Future markets should use market configuration and replaceable integrations rather than duplicated core logic.
 
+> **Status note (2026-12-17 truth reset, E-16):** Dec 14–17 binding rules are D-155…D-164 (`docs/decisions/`); current heads/status live in `current-state.md` Truth reset. The 2026-12-13 note follows.
+>
 > **Status note (2026-12-13):** milestones M7–M12 below (custom domains, checkout, Orders, Delivery, COD-only Payments, storefront, tenant/platform frontends) are built and pushed; their sections are retained as the acceptance record, not a forward plan. Binding corrections since they were written: NO online payment or provider adapters anywhere (D-149 — any "provider adapter / signature / callback" text below is superseded), Delivery is its own module (D-148), English only (D-151), branch-scoped RBAC + manager-created employees (D-153/D-154). Marketplace (M13) is not part of the product. Current forward work is the Phase 2 gap-closure / go-live gate list, not this milestone queue.
 
 ## Delivery rules
@@ -172,11 +174,11 @@ Implement approved food delivery and parcel pickup workflows. Keep fulfillment s
 
 ## M12 — API and Website
 
-Build customer, merchant and platform interfaces after backend contracts stabilize. Keep endpoints thin and enforce server-side security. Frontend is not the initial priority.
+Build customer, merchant and platform interfaces after backend contracts stabilize. Keep endpoints thin and enforce server-side security. Frontend is built (React SPA, separate repo) and is a first-class surface; this line is historical.
 
 **Done when:** primary user journeys work against stable APIs and are documented/tested.
 
-## M13 — Marketplace
+## M13 — Marketplace — NOT PART OF THE PRODUCT (excluded; section retained as history)
 
 Add store discovery after Store/Catalog contracts stabilize. Filter by public visibility, market and availability. Do not accidentally introduce multi-store checkout.
 

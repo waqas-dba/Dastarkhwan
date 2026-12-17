@@ -2,11 +2,9 @@
 
 ## 1. Product scope
 
-Build a secure, maintainable modular application for food-item delivery and parcel pickup/delivery. Pakistan is the first market; additional markets, including the UK, come later through configuration and replaceable integrations.
+Build Dastarkhwan: restaurant/food-business SaaS for Pakistan/AJK — one tenant, one store, one or more branches; public storefront ordering (delivery/takeaway/dine-in table QR), tenant workspace, platform portal. Dine-in is built and binding (D-161 scan-and-order default); the old dine-in exclusion is superseded (2026-12-17 truth reset). No marketplace, no hotel vertical, no online payment anywhere (COD only, D-149). Parcel is not a current product surface.
 
-Do not add hotel, dine-in, or unrelated verticals without an approved decision.
-
-Product requirements baseline: `product-requirements.md`. Dine-in is included there as a proposed product direction; existing exclusion remains in force until Project Owner approves amendment.
+Product requirements baseline: `product-requirements.md`. Binding decisions: root `decisions.md` + `docs/decisions/` (index README there). Current implementation truth: `current-state.md` Truth reset section.
 ## 2. Project source of truth
 
 - `roadmap.md` — milestone order and completion criteria.

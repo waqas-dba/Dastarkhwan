@@ -71,9 +71,11 @@ internal sealed class FakeBranches : IDeliveryBranchPort
     private readonly Dictionary<(Guid, Guid), DeliveryBranchFactsDto> _branches = new();
     public DeliveryBranchFactsDto Add(Guid tenantId, Guid branchId,
         decimal? lat = 31.5204m, decimal? lng = 74.3587m,
-        bool storeClosed = false, bool branchClosed = false)
+        bool storeClosed = false, bool branchClosed = false,
+        bool cashOnDeliveryEnabled = true)
     {
-        var facts = new DeliveryBranchFactsDto(branchId, "Main Branch", lat, lng, storeClosed, branchClosed);
+        var facts = new DeliveryBranchFactsDto(branchId, "Main Branch", lat, lng, storeClosed, branchClosed,
+            cashOnDeliveryEnabled);
         _branches[(tenantId, branchId)] = facts;
         return facts;
     }

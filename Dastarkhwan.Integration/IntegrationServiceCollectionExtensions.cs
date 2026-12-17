@@ -434,14 +434,16 @@ public static class IntegrationServiceCollectionExtensions
             var facts = await _reader.GetBranchFactsAsync(tenantId, branchId, ct);
             return facts is null ? null : new DeliveryBranchFactsDto(
                 facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
-                facts.IsStoreClosed, facts.IsBranchClosed);
+                facts.IsStoreClosed, facts.IsBranchClosed,
+                facts.CashOnDeliveryEnabled);
         }
         public async Task<IReadOnlyList<DeliveryBranchFactsDto>> GetBranchesAsync(
             Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default)
             => (await _reader.GetBranchFactsAsync(tenantId, branchIds, ct))
                 .Select(facts => new DeliveryBranchFactsDto(
                     facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
-                    facts.IsStoreClosed, facts.IsBranchClosed)).ToArray();
+                    facts.IsStoreClosed, facts.IsBranchClosed,
+                    facts.CashOnDeliveryEnabled)).ToArray();
     }
 
     private sealed class DeliveryOrderBridge : IDeliveryOrderPort

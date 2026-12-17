@@ -28,6 +28,13 @@ namespace CoreKit.Orders.Services;
 ///           table session — a table sending rounds (starters, mains,
 ///           drinks, dessert, extras) fits easily; a photographed-QR flood
 ///           into one open session is capped even from rotating IPs.
+///   AutoOpen 6 NEW guest-opened sittings / 60 min per table (S-03) —
+///           scan-and-order validate/placement creating a sitting is
+///           capped separately from ordering into one, so a photographed
+///           QR cannot reopen a table staff keep closing all day.
+///           Joining a live sitting and staff opening are never capped;
+///           genuine table turnover (a sitting every 10 minutes,
+///           sustained) still fits.
 ///
 /// Setting Enabled=false is the operator escape hatch (e.g. a branch whose
 /// genuine volume outgrows these defaults before the values are retuned).
@@ -48,6 +55,8 @@ public sealed class AnonymousOrderAntiSpamOptions
     public int TableSessionWindowMinutes { get; set; } = 30;
     public int TableSessionTotalLimit { get; set; } = 30;
     public int TableSessionTotalWindowMinutes { get; set; } = 720;
+    public int TableAutoOpenLimit { get; set; } = 6;
+    public int TableAutoOpenWindowMinutes { get; set; } = 60;
 }
 
 /// <summary>One anonymous placement attempt as the guard sees it. Phone is the
@@ -199,6 +208,42 @@ public sealed class AnonymousOrderAntiSpamGuard
         }
     }
 
+    /// <summary>S-03: reserve one NEW guest auto-opened sitting for a
+    /// table. Same reserve-then-settle lease as placement: commit when
+    /// the sitting row is created, release when creation loses the
+    /// open race or fails, so only sittings that actually started
+    /// consume the cap. Each call is its own attempt (no replay
+    /// exemption — a second new sitting is a second opening). Returns
+    /// false, recording nothing, when the table is at its cap; the
+    /// caller then behaves join-only (validate answers no live
+    /// session, placement answers orders.table_not_open) and staff
+    /// can still open the table by hand.</summary>
+    public bool TryReserveTableAutoOpen(Guid tenantId, Guid tableId,
+        DateTime nowUtc, out Lease lease)
+    {
+        lease = Lease.NoOp;
+        if (!_options.Enabled) return true;
+        var bucket = Hash($"table-auto-open:{tenantId:N}:{tableId:N}");
+        var attemptId = Hash($"table-auto-open-attempt:{Guid.NewGuid():N}");
+        var window = Math.Max(1, _options.TableAutoOpenWindowMinutes);
+        lock (_gate)
+        {
+            if (_buckets.TryGetValue(bucket, out var entries))
+            {
+                Prune(entries, nowUtc.AddMinutes(-window));
+                if (entries.Count == 0) _buckets.Remove(bucket);
+                else if (entries.Count >= Math.Max(1, _options.TableAutoOpenLimit))
+                    return false;
+            }
+            if (!_buckets.TryGetValue(bucket, out entries))
+                _buckets[bucket] = entries = new List<Entry>();
+            entries.Add(new Entry(nowUtc, attemptId));
+            if (_buckets.Count > SweepThreshold) Sweep(nowUtc);
+            lease = new Lease(this, new[] { (bucket, attemptId) });
+            return true;
+        }
+    }
+
     private void ReleaseSlots(IReadOnlyList<(string Bucket, string AttemptId)> slots)
     {
         lock (_gate)
@@ -250,7 +295,8 @@ public sealed class AnonymousOrderAntiSpamGuard
         {
             _options.IpWindowMinutes, _options.PhoneWindowMinutes,
             _options.BranchWindowMinutes, _options.TableSessionWindowMinutes,
-            _options.TableSessionTotalWindowMinutes
+            _options.TableSessionTotalWindowMinutes,
+            _options.TableAutoOpenWindowMinutes
         }.Max();
         var cutoff = nowUtc.AddMinutes(-Math.Max(1, longest));
         foreach (var bucket in _buckets.Keys.ToList())

@@ -545,6 +545,13 @@ public sealed class BranchDineInVerification
     /// (the wire shape), polygon mode only.</summary>
     public string? PolygonJson { get; set; }
     public int MaxAccuracyMeters { get; set; } = 100;
+    /// <summary>Table-ordering start rule (E-01, 2026-12-17):
+    /// scan_and_order (the default — a QR scan opens/joins the
+    /// session, no staff action) or waiter_activation (staff open
+    /// the table first). Lives on this row because it is the
+    /// branch's one dine-in configuration row; an absent row reads
+    /// the default, so existing branches need no backfill.</summary>
+    public string ActivationMode { get; set; } = DineInActivationModes.ScanAndOrder;
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }

@@ -251,25 +251,48 @@ public static class DineInVerificationOutcomes
     public const string Unavailable = "unavailable";
 }
 
+/// <summary>How a table session starts at a branch (E-01,
+/// 2026-12-17): scan_and_order is the DEFAULT — a guest scanning the
+/// printed table QR opens/joins the session and orders with no staff
+/// action; waiter_activation keeps the old control — staff must open
+/// the table before a guest can send. Wire values are these exact
+/// strings. An absent configuration row reads scan_and_order, so
+/// every existing branch and printed QR moves to the default with no
+/// backfill and no reprint.</summary>
+public static class DineInActivationModes
+{
+    public const string ScanAndOrder = "scan_and_order";
+    public const string WaiterActivation = "waiter_activation";
+}
+
 /// <summary>One polygon corner on the dine-in verification wire:
 /// an object {latitude, longitude} (deliberately NOT the delivery
 /// [lat, lng] array shape — this contract is its own surface).</summary>
 public sealed record DineInPolygonPointDto(decimal Latitude, decimal Longitude);
 
 /// <summary>One branch's dine-in verification configuration. An
-/// absent stored row reads as disabled + qr_only + 100 m. Radius
-/// mode carries centre + RadiusMeters (whole metres, building
-/// scale); polygon mode carries the ring; the unused legs are null.</summary>
+/// absent stored row reads as disabled + qr_only + 100 m +
+/// scan_and_order. Radius mode carries centre + RadiusMeters (whole
+/// metres, building scale); polygon mode carries the ring; the
+/// unused legs are null. ActivationMode (E-01, appended) is the
+/// branch's table-ordering start rule — see
+/// <see cref="DineInActivationModes"/>.</summary>
 public sealed record BranchDineInVerificationDto(Guid BranchId, string AreaMode, string Policy,
     decimal? CenterLatitude, decimal? CenterLongitude, int? RadiusMeters,
-    IReadOnlyList<DineInPolygonPointDto>? Polygon, int MaxAccuracyMeters);
+    IReadOnlyList<DineInPolygonPointDto>? Polygon, int MaxAccuracyMeters,
+    string ActivationMode = DineInActivationModes.ScanAndOrder);
 
 /// <summary>The PUT body for the same configuration (branchId rides
-/// the route; a body branchId is accepted and must agree when sent).</summary>
+/// the route; a body branchId is accepted and must agree when sent).
+/// ActivationMode is optional: null preserves the stored mode (an
+/// older client saving only the location check must never silently
+/// flip a waiter-activation branch back to scan-and-order); a new
+/// row with no mode starts at the scan_and_order default.</summary>
 public sealed record SaveBranchDineInVerificationRequest(string AreaMode, string Policy,
     decimal? CenterLatitude = null, decimal? CenterLongitude = null,
     int? RadiusMeters = null, IReadOnlyList<DineInPolygonPointDto>? Polygon = null,
-    int MaxAccuracyMeters = 100, Guid? BranchId = null);
+    int MaxAccuracyMeters = 100, Guid? BranchId = null,
+    string? ActivationMode = null);
 
 /// <summary>
 /// The store's service-charge rate (D-133, A-05): a percentage, 0–100
@@ -727,7 +750,10 @@ public sealed record StorePublicWeeklyHoursDto(string Timezone,
 
 /// <summary>
 /// A branch's public channel picture (ST-09): ELIGIBILITY booleans only — for
-/// each channel, the composed verdict entitled ∧ configured ∧ open, projected
+/// each channel, the composed verdict entitled ∧ configured ∧ open (delivery
+/// also ∧ cash-on-delivery on ∧ an active delivery area, E-03/E-04 — the legs
+/// quote/placement always enforce, so the flag never advertises a delivery
+/// every order is refused on), projected
 /// as the single boolean a customer surface may act on (D-051(g)). The legs
 /// never travel: there is no IsEntitled, no IsConfigured, no plan data here,
 /// so a downgrade and a never-configured channel are indistinguishable
@@ -764,8 +790,9 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     StorePublicAvailabilityDto Availability, StorePublicChannelsDto Channels,
     // D-125 (B-08): the branch's delivery economics, appended at the end —
     // the flat delivery fee a Delivery order will be charged and the
-    // service-area radius (null = no geo restriction, the address-only
-    // posture), projected from the Delivery module's settings row — the
+    // service-area radius (null = no live circle area; with no polygon
+    // either, delivery fails closed — never address-only/unlimited),
+    // projected from the Delivery module's settings row — the
     // same source Orders quotes from, so
     // the fee shown is the fee charged. DISPLAY ONLY: placement stays
     // server-priced and never trusts a client-computed figure.
@@ -782,7 +809,11 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     string DeliveryAreaType = "radius", IReadOnlyList<GeoPointDto>? DeliveryPolygon = null,
     // Multiple delivery zones: the branch's ACTIVE areas for checkout
     // coverage (name + shape + geometry only — no ids on the public
-    // surface). Null/empty = legacy single-area fields above decide.
+    // surface). Null = no zones saved (legacy single-area fields above
+    // decide, and no legacy geometry = delivery unavailable); empty =
+    // zones saved but every one off (fail closed — the legacy fields
+    // must NOT be resurrected). Polygon rings are [lat, lng] pairs
+    // (GeoPointDto's converter pins that wire shape).
     IReadOnlyList<StorePublicDeliveryZoneDto>? DeliveryZones = null,
     // GloriaFood mission 2026-12-13: the regular weekly opening-hours
     // table, appended at the end (the delivery-economics precedent). Null
@@ -1505,7 +1536,8 @@ public interface IBranchOrderingSettingsReader
 /// (Integration adapter): existence inside the tenant, marker pin, and
 /// the Closed-freeze verdicts. Explicit tenant; missing = null.</summary>
 public sealed record StoreBranchFactsDto(Guid BranchId, string Name,
-    decimal? Latitude, decimal? Longitude, bool IsStoreClosed, bool IsBranchClosed);
+    decimal? Latitude, decimal? Longitude, bool IsStoreClosed, bool IsBranchClosed,
+    bool CashOnDeliveryEnabled = true);
 
 public interface IStoreBranchFactsReader
 {

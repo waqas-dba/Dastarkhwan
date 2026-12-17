@@ -77,6 +77,36 @@ public sealed class StoreQrResolutionPinTests
     }
 
     [Fact]
+    public void The_table_token_reaches_ordering_and_bill_surfaces_only()
+    {
+        // S-03 token scope: ResolveTableContextAsync is the one
+        // credential entry point for a printed table QR. Its only
+        // production callers may be the ordering+bill plane
+        // (OrderService.TableSessions: placement, public bill,
+        // validate state) and the validate/menu endpoints — never a
+        // staff/management surface. A new caller fails this pin and
+        // must justify the scope widening in review.
+        var allowed = new[]
+        {
+            Path.Combine("CoreKit.Orders", "Services", "OrderService.TableSessions.cs"),
+            Path.Combine("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs"),
+            Path.Combine("CoreKit.Store", "Services", "StoreResolver.cs"),
+            Path.Combine("CoreKit.Store.Contracts", "StoreContracts.cs"),
+        };
+        var offenders = Directory
+            .EnumerateFiles(SolutionInventory.SolutionDir, "*.cs", SearchOption.AllDirectories)
+            .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")
+                           && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")
+                           && !path.Contains("Tests", StringComparison.Ordinal)
+                           && !path.Contains("Migrations", StringComparison.Ordinal))
+            .Where(path => File.ReadAllText(path).Contains("ResolveTableContextAsync", StringComparison.Ordinal))
+            .Select(path => Path.GetRelativePath(SolutionInventory.SolutionDir, path))
+            .Where(rel => !allowed.Contains(rel))
+            .ToArray();
+        Assert.Empty(offenders);
+    }
+
+    [Fact]
     public void QrCoder_is_referenced_only_by_the_integration_project()
     {
         var offenders = Directory

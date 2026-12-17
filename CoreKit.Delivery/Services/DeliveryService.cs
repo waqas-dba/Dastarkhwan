@@ -597,10 +597,20 @@ public sealed partial class DeliveryService : IDeliveryService
         var settings = ToSettingsDto(branchId, row, branch, zones);
         var hasZones = zones.Count > 0;
         var hasActiveZone = zones.Any(z => z.IsActive);
-        var pinRequired = hasZones
-            ? hasActiveZone
-            : settings.DeliveryAreaType == DeliveryAreaTypes.Polygon
-              || settings.DeliveryRadiusKm is not null;
+        // One pinRequired rule (L12-03): true only when an ACTIVE area
+        // exists for a pin to match, whatever the verdict leg below —
+        // never ask for a pin when no area could accept it.
+        // The legacy area is judged by its OWN mode: polygon mode
+        // needs a ring of at least 3 points — a malformed legacy ring
+        // (< 3, or unparseable to null) is NO area and must fail
+        // closed below, never fall through to a stale radius saved
+        // from before the mode switch (the radius is preserved on
+        // switch by design, so it is not evidence of a live area).
+        var hasLegacyArea = !hasZones
+            && (settings.DeliveryAreaType == DeliveryAreaTypes.Polygon
+                ? settings.DeliveryPolygon is { Count: >= 3 }
+                : settings.DeliveryRadiusKm is not null);
+        var pinRequired = hasActiveZone || hasLegacyArea;
 
         double? distance = null;
         if (latitude is { } customerLat && longitude is { } customerLon
@@ -622,19 +632,27 @@ public sealed partial class DeliveryService : IDeliveryService
         if (!entitled)
             return new DeliveryQuoteDto(false, "delivery_not_entitled",
                 "The tenant's plan does not include the delivery channel.", settings.DeliveryFeeAmount, distanceKm, pinRequired);
+        // E-03: cash on delivery is the ONLY delivery payment (D-149).
+        // COD off makes delivery ineligible here — the same verdict
+        // placement enforces — never advertised into a refusal loop.
+        if (!branch.CashOnDeliveryEnabled)
+            return new DeliveryQuoteDto(false, "cash_on_delivery_off",
+                "This shop does not take cash on delivery, so delivery orders cannot be placed. Choose pickup or call the shop.",
+                settings.DeliveryFeeAmount, distanceKm, pinRequired);
 
         // Zones are the geometry truth once any zone exists: inside ANY
         // active zone = eligible (edge = inside), matched zone reported
-        // for the order snapshot. Zones exist but none active (or the pin
-        // is outside every active zone) fails closed — the frozen legacy
-        // geometry is never resurrected. No zones at all keeps the exact
-        // former placement semantics below.
+        // for the order snapshot. Zones exist but none active fails
+        // closed with its own plain reason (the customer's pin is not
+        // the problem) — the frozen legacy geometry is never
+        // resurrected. No zones and no legacy geometry also fails
+        // closed below (E-04): there is no address-only/unlimited mode.
         if (hasZones)
         {
             if (!hasActiveZone)
-                return new DeliveryQuoteDto(false, "out_of_area",
-                    "The delivery address is outside this branch's delivery area.",
-                    settings.DeliveryFeeAmount, distanceKm, true);
+                return new DeliveryQuoteDto(false, "no_delivery_area",
+                    "This shop is not delivering right now — no delivery area is turned on. Choose pickup or call the shop.",
+                    settings.DeliveryFeeAmount, distanceKm, false);
             if (latitude is null || longitude is null)
                 return new DeliveryQuoteDto(false, "pin_required",
                     "A delivery location is required for this branch.",
@@ -649,7 +667,8 @@ public sealed partial class DeliveryService : IDeliveryService
                 settings.DeliveryFeeAmount, distanceKm, true,
                 matched.Id, matched.Name);
         }
-        if (settings.DeliveryAreaType == DeliveryAreaTypes.Polygon)
+        if (settings.DeliveryAreaType == DeliveryAreaTypes.Polygon
+            && settings.DeliveryPolygon is { Count: >= 3 })
         {
             if (latitude is null || longitude is null)
                 return new DeliveryQuoteDto(false, "pin_required",
@@ -658,7 +677,8 @@ public sealed partial class DeliveryService : IDeliveryService
                 return new DeliveryQuoteDto(false, "out_of_area",
                     "The delivery address is outside this branch's delivery area.", settings.DeliveryFeeAmount, distanceKm, true);
         }
-        else if (settings.DeliveryRadiusKm is { } radius)
+        else if (settings.DeliveryAreaType != DeliveryAreaTypes.Polygon
+            && settings.DeliveryRadiusKm is { } radius)
         {
             if (latitude is null || longitude is null)
                 return new DeliveryQuoteDto(false, "pin_required",
@@ -666,6 +686,17 @@ public sealed partial class DeliveryService : IDeliveryService
             if (distance is null || distance.Value > (double)radius)
                 return new DeliveryQuoteDto(false, "out_of_area",
                     "The delivery address is outside this branch's delivery area.", settings.DeliveryFeeAmount, distanceKm, true);
+        }
+        else
+        {
+            // E-04 fail closed: delivery enabled with no live area
+            // (never set up, the last zone deleted, or a malformed
+            // legacy polygon ring with only a stale radius behind it)
+            // must not silently become delivery everywhere at the
+            // flat fee.
+            return new DeliveryQuoteDto(false, "no_delivery_area",
+                "This shop is not delivering right now — no delivery area is set up. Choose pickup or call the shop.",
+                settings.DeliveryFeeAmount, distanceKm, false);
         }
         return new DeliveryQuoteDto(true, "available", "Delivery is available for this location.",
             settings.DeliveryFeeAmount, distanceKm, pinRequired);

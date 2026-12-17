@@ -97,6 +97,38 @@ public sealed class StoreDineInVerificationTests : IDisposable
     }
 
     [Fact]
+    public async Task Activation_mode_defaults_to_scan_and_order_and_round_trips()
+    {
+        var branch = await SetupAsync();
+        // E-01: absent row = scan-and-order default.
+        var absent = await Service().GetBranchDineInVerificationAsync(branch.Id);
+        Assert.Equal(DineInActivationModes.ScanAndOrder, absent.Value!.ActivationMode);
+
+        // Manager switches the branch to waiter activation.
+        var waiter = await Service().SaveBranchDineInVerificationAsync(branch.Id,
+            new SaveBranchDineInVerificationRequest(
+                DineInVerificationAreaModes.Disabled, DineInVerificationPolicies.QrOnly,
+                ActivationMode: DineInActivationModes.WaiterActivation));
+        Assert.True(waiter.IsSuccess, waiter.Failure?.Message);
+        Assert.Equal(DineInActivationModes.WaiterActivation, waiter.Value!.ActivationMode);
+        var read = await Service().GetBranchDineInVerificationAsync(branch.Id);
+        Assert.Equal(DineInActivationModes.WaiterActivation, read.Value!.ActivationMode);
+
+        // An older client saving only the location check (no mode)
+        // must not silently flip the branch back to scan-and-order.
+        var preserved = await Service().SaveBranchDineInVerificationAsync(branch.Id, RadiusCheck());
+        Assert.True(preserved.IsSuccess, preserved.Failure?.Message);
+        Assert.Equal(DineInActivationModes.WaiterActivation, preserved.Value!.ActivationMode);
+
+        // Unknown mode words are refused and change nothing.
+        var invalid = await Service().SaveBranchDineInVerificationAsync(branch.Id,
+            RadiusCheck() with { ActivationMode = "open_sesame" });
+        Assert.False(invalid.IsSuccess);
+        var after = await Service().GetBranchDineInVerificationAsync(branch.Id);
+        Assert.Equal(DineInActivationModes.WaiterActivation, after.Value!.ActivationMode);
+    }
+
+    [Fact]
     public async Task Enabling_a_check_needs_the_dine_in_entitlement_disabling_never_does()
     {
         var branch = await SetupAsync(dineInEntitled: false);

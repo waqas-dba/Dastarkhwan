@@ -57,6 +57,11 @@ public sealed partial class OrderService : IOrderCustomerService
     /// </summary>
     internal async Task UpsertCustomerForOrderAsync(Order order, CancellationToken ct)
     {
+        // E-02: an anonymous table guest (no mobile given) creates NO
+        // customer record — otherwise every anonymous guest would
+        // collapse into one shared ""-phone customer. The order
+        // simply carries no CustomerId.
+        if (string.IsNullOrWhiteSpace(order.CustomerPhone)) return;
         var customer = await _db.Customers.IgnoreQueryFilters()
             .FirstOrDefaultAsync(x => x.TenantId == order.TenantId
                 && x.NormalizedPhone == order.CustomerPhone, ct);
@@ -78,8 +83,12 @@ public sealed partial class OrderService : IOrderCustomerService
         }
         else
         {
-            // Name is a derived fact: the latest order wins.
-            customer.DisplayName = order.CustomerName;
+            // Name is a derived fact: the latest order wins — unless
+            // this order gave no name (E-02 phone-only guest), which
+            // must not overwrite a real name with "Table guest".
+            if (!string.IsNullOrWhiteSpace(order.CustomerName)
+                && order.CustomerName != "Table guest")
+                customer.DisplayName = order.CustomerName;
             customer.OrderCount += 1;
             customer.LastOrderAtUtc = order.CreatedAtUtc;
             customer.UpdatedAtUtc = UtcNow;

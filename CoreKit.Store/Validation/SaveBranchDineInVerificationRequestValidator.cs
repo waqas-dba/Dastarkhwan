@@ -26,6 +26,13 @@ public sealed class SaveBranchDineInVerificationRequestValidator
                 or DineInVerificationPolicies.Check
                 or DineInVerificationPolicies.Strict)
             .WithMessage("Choose the dine-in check: QR code only, check the guest is nearby, or require the guest to be inside the area.");
+        // E-01: optional on the wire (null preserves the stored
+        // mode); when sent it must be one of the two plain rules.
+        RuleFor(request => request.ActivationMode)
+            .Must(mode => mode is null
+                || Normalize(mode) is DineInActivationModes.ScanAndOrder
+                    or DineInActivationModes.WaiterActivation)
+            .WithMessage("Choose how table ordering starts: guests order straight away, or a waiter opens the table first.");
         RuleFor(request => request.MaxAccuracyMeters)
             .Must(value => value is >= 10 and <= 1000)
             .WithMessage("The location accuracy limit must be between 10 and 1000 metres.");

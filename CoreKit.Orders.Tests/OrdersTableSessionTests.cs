@@ -320,15 +320,18 @@ public sealed class OrdersTableSessionTests : IDisposable
     }
 
     [Fact]
-    public async Task SessionOrderWithoutAnyPhone_IsValidation()
+    public async Task SessionOrderWithoutAnyPhone_IsAccepted_E02()
     {
+        // E-02: the table is the identity — a session order needs no
+        // guest name/mobile from session or request.
         var s = Build();
         var opened = await s.Service.OpenTableSessionAsync(
             new OpenTableSessionRequest(s.BranchId, _tableId));
         Assert.True(opened.IsSuccess, opened.Failure?.Code);
         var add = await s.Service.AddSessionOrderAsync(opened.Value!.Id, SessionOrder(s, "phone-1"));
-        Assert.False(add.IsSuccess);
-        Assert.Equal("orders.validation", add.Failure!.Code);
+        Assert.True(add.IsSuccess, add.Failure?.Code);
+        Assert.Equal("Table guest", add.Value!.CustomerName);
+        Assert.Equal(string.Empty, add.Value.CustomerPhone);
     }
 
     [Fact]

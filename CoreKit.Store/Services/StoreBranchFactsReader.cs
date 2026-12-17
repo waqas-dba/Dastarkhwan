@@ -18,7 +18,7 @@ public sealed class StoreBranchFactsReader : IStoreBranchFactsReader, IStoreBran
     {
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new { x.Id, x.StoreId, x.Name, x.Latitude, x.Longitude, x.Status })
+            .Select(x => new { x.Id, x.StoreId, x.Name, x.Latitude, x.Longitude, x.Status, x.CashOnDeliveryEnabled })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
         var storeStatus = await _db.Stores.AsPlatformAdmin().AsNoTracking()
@@ -27,7 +27,8 @@ public sealed class StoreBranchFactsReader : IStoreBranchFactsReader, IStoreBran
             .FirstOrDefaultAsync(ct);
         if (storeStatus is null) return null;
         return new StoreBranchFactsDto(branch.Id, branch.Name, branch.Latitude, branch.Longitude,
-            storeStatus == StoreStatus.Closed, branch.Status == StoreBranchStatus.Closed);
+            storeStatus == StoreStatus.Closed, branch.Status == StoreBranchStatus.Closed,
+            branch.CashOnDeliveryEnabled);
     }
 
     public async Task<IReadOnlyList<StoreBranchFactsDto>> GetBranchFactsAsync(
@@ -40,10 +41,11 @@ public sealed class StoreBranchFactsReader : IStoreBranchFactsReader, IStoreBran
             .Join(_db.Stores.AsPlatformAdmin().AsNoTracking()
                     .Where(s => s.TenantId == tenantId),
                 b => b.StoreId, s => s.Id,
-                (b, s) => new { b.Id, b.Name, b.Latitude, b.Longitude, BranchStatus = b.Status, StoreStatus = s.Status })
+                (b, s) => new { b.Id, b.Name, b.Latitude, b.Longitude, BranchStatus = b.Status, StoreStatus = s.Status, b.CashOnDeliveryEnabled })
             .ToListAsync(ct);
         return rows.Select(r => new StoreBranchFactsDto(r.Id, r.Name, r.Latitude, r.Longitude,
-            r.StoreStatus == StoreStatus.Closed, r.BranchStatus == StoreBranchStatus.Closed)).ToArray();
+            r.StoreStatus == StoreStatus.Closed, r.BranchStatus == StoreBranchStatus.Closed,
+            r.CashOnDeliveryEnabled)).ToArray();
     }
 
     public async Task<StoreBranchScopeDto?> GetBranchScopeAsync(Guid branchId, CancellationToken ct = default)

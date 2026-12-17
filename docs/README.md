@@ -29,7 +29,8 @@ This directory contains supporting technical and operational guides. The authori
 - [roadmap.md](../roadmap.md) — Milestone order and acceptance criteria
 
 ### Decisions
-- [decisions.md](../decisions.md) — Accepted decisions and open questions (D-XXX)
+- [decisions.md](../decisions.md) — D-001…D-102 and D-152…D-154 full text
+- [decisions/](decisions/README.md) — one-file records D-115…D-164 and the decision index (start here for Dec 14–17 rules)
 
 ## Navigation Tips
 

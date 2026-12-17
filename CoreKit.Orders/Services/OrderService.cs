@@ -509,7 +509,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // table QR) issue a per-order public access token. Staff/session
         // placements construct this without it — no public credential
         // exists for those orders and they fail closed publicly.
-        bool IssuePublicAccessToken = false);
+        bool IssuePublicAccessToken = false,
+        // E-02: guest identity optional — set ONLY by the customer QR
+        // plane, where the table is the identity. Every other plane
+        // keeps the mandatory name + mobile legs below.
+        bool GuestIdentityOptional = false);
 
     /// <summary>What the creation funnel returns: the order id, plus —
     /// public placements only — the access-token PLAINTEXT for the
@@ -787,10 +791,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // funnel validates the defaulted values. On the other three planes
         // the request validators run the identical predicates first, so
         // these legs are pass-through there.
-        if (string.IsNullOrWhiteSpace(input.CustomerName) || input.CustomerName.Trim().Length > 160)
+        // E-02: on the QR plane (GuestIdentityOptional) a blank name /
+        // absent phone is a legitimate anonymous table guest; a
+        // supplied-but-unusable value still refuses. All other planes
+        // keep the mandatory legs exactly as before.
+        if (input.CustomerName.Trim().Length > 160
+            || (!input.GuestIdentityOptional && string.IsNullOrWhiteSpace(input.CustomerName)))
             return Fail<CreatedOrder?>("orders.validation", "A customer name is required.", 400);
         var phone = OrdersPhone.Normalize(input.CustomerPhoneRaw);
-        if (phone is null)
+        if (phone is null && !(input.GuestIdentityOptional
+                && string.IsNullOrWhiteSpace(input.CustomerPhoneRaw)))
             return Fail<CreatedOrder?>("orders.validation", "A valid Pakistani mobile number is required.", 400);
         // Dine-in link (D-121): a DineIn order MUST ride on a table session —
         // the two session paths are the only constructors that supply one,
@@ -800,7 +810,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (input.OrderType == OrderType.DineIn && input.TableSessionId is null)
             return Fail<CreatedOrder?>("orders.validation",
                 "A dine-in order requires an open table session.", 400);
-        var fingerprint = Fingerprint(input, phone);
+        var fingerprint = Fingerprint(input, phone ?? string.Empty);
 
         // -- Idempotency pre-check (§14: same key + same details ⇒ existing) ---
         var existing = await FindByIdempotencyKeyAsync(input.TenantId, input.IdempotencyKey, ct);
@@ -1073,12 +1083,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // The probe reuses the fingerprint machinery's hashing discipline
         // over the narrower duplicate inputs; an idempotent replay returned
         // earlier and never reaches here, so a replay is never flagged.
-        var duplicateHash = DuplicateHash(input, phone);
+        var duplicateHash = DuplicateHash(input, phone ?? string.Empty);
         var windowStart = UtcNow.AddMinutes(-10);
-        var isPossibleDuplicate = await _db.Orders.IgnoreQueryFilters().AsNoTracking().AnyAsync(
-            x => x.TenantId == input.TenantId && x.BranchId == input.BranchId
-                && x.CustomerPhone == phone && x.DuplicateLineHash == duplicateHash
-                && x.CreatedAtUtc >= windowStart && x.CreatedAtUtc <= UtcNow, ct);
+        // E-02: no phone = no duplicate identity to match on — two
+        // anonymous tables ordering the same food are not duplicates
+        // of each other, so the probe runs only with a real phone.
+        var isPossibleDuplicate = phone is not null
+            && await _db.Orders.IgnoreQueryFilters().AsNoTracking().AnyAsync(
+                x => x.TenantId == input.TenantId && x.BranchId == input.BranchId
+                    && x.CustomerPhone == phone && x.DuplicateLineHash == duplicateHash
+                    && x.CreatedAtUtc >= windowStart && x.CreatedAtUtc <= UtcNow, ct);
 
         var now = UtcNow;
         // S-01 (L4-01): mint the public access token inside the funnel so
@@ -1099,8 +1113,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             OrderStatus = OrderStatus.PendingConfirmation,
             PaymentStatus = PaymentStatus.Unpaid,
             FulfillmentStatus = OrderStatusTransitions.InitialFulfillmentFor(input.OrderType),
-            CustomerName = input.CustomerName.Trim(),
-            CustomerPhone = phone,
+            // E-02: an anonymous table guest reads plainly as
+            // "Table guest" to staff (the table snapshot names which
+            // table); no phone is stored as empty, never invented.
+            CustomerName = string.IsNullOrWhiteSpace(input.CustomerName)
+                ? "Table guest" : input.CustomerName.Trim(),
+            CustomerPhone = phone ?? string.Empty,
             DeliveryAddress = input.OrderType == OrderType.Delivery ? input.DeliveryAddress?.Trim() : null,
             DeliveryInstructions = input.OrderType == OrderType.Delivery ? input.DeliveryInstructions?.Trim() : null,
             // Geo snapshots (D-120): the coordinates as supplied and the
@@ -1280,27 +1298,41 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
         try
         {
-            // D-121 review fix-up (L-1, N-1): the session link is re-validated
-            // INSIDE the placement transaction, immediately before the insert.
-            // The session paths pre-check Status == Open on a no-tracking read
-            // BEFORE delegating here, but a request-bill/close committed in the
-            // window between that pre-check and this insert would otherwise
-            // leave a live order attached to a BillRequested/Closed session.
-            // This read is the backstop: AsNoTracking (never a possibly stale
-            // tracked instance) under an explicit tenant — IgnoreQueryFilters
-            // + TenantId == input.TenantId, the FindByIdempotencyKeyAsync
-            // pattern this method already uses, so it works identically on
-            // the staff plane (ambient tenant) and the public QR plane (no
-            // ambient tenant) while still requiring the session to belong to
-            // the order's tenant. The check is also REFERENTIAL (N-1): the
-            // session must exist, sit on the input's branch, and — when the
-            // input carries a table — sit on that table. Any failure answers
-            // orders.session_not_open (409) before any row is written; the QR
-            // caller collapses it to its identical orders.not_found like its
-            // other non-passthrough failures, the staff path surfaces it.
+            // D-121 review fix-up (L-1, N-1) + S-04 serialization: the
+            // session link is re-validated INSIDE the placement
+            // transaction, immediately before the insert — and now
+            // SERIALIZED against request-bill/close/cancel, which a
+            // bare re-read under READ COMMITTED could not guarantee
+            // (close could commit between this read and the insert,
+            // or read the orders before the insert and close over
+            // it). Two arbitrators, one winner:
+            //  1. the per-session advisory lock (PostgreSQL), taken
+            //     here before the re-read and by every staff
+            //     transition before its fresh reload + settled check;
+            //  2. the session row's ConcurrencyStamp version touch
+            //     staged below in THIS transaction on every provider:
+            //     if a transition committed first, this update's
+            //     version predicate matches nothing and the save
+            //     answers session_not_open; if placement commits
+            //     first, the transition's save conflicts and staff
+            //     reload to see the live unsettled order.
+            // The read is tracked (the touch needs the row) under an
+            // explicit tenant — IgnoreQueryFilters + TenantId ==
+            // input.TenantId, the FindByIdempotencyKeyAsync pattern
+            // this method already uses, so it works identically on
+            // the staff plane (ambient tenant) and the public QR
+            // plane (no ambient tenant) while still requiring the
+            // session to belong to the order's tenant. The check is
+            // also REFERENTIAL (N-1): the session must exist, sit on
+            // the input's branch, and — when the input carries a
+            // table — sit on that table. Any failure answers
+            // orders.session_not_open (409) before any row is
+            // written; the QR caller maps it to the plain
+            // orders.table_not_open, the staff path surfaces it.
             if (input.TableSessionId is { } sessionId)
             {
-                var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
+                await TakeTableSessionLockAsync(sessionId, ct);
+                var session = await _db.TableSessions.IgnoreQueryFilters()
                     .FirstOrDefaultAsync(x => x.TenantId == input.TenantId && x.Id == sessionId, ct);
                 if (session is null || session.Status != TableSessionStatus.Open
                     // D-126 (B-14): a past-expiry session is not open, even
@@ -1310,9 +1342,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     || (input.TableId is { } tableId && session.TableId != tableId))
                 {
                     await tx.RollbackAsync(ct);
+                    _db.ChangeTracker.Clear();
                     return Fail<CreatedOrder?>("orders.session_not_open",
                         "Orders can only be added to an open table session.", 409);
                 }
+                // S-04 version touch: rotate the stamp in the same
+                // save as the order insert (see above). A staff
+                // member holding the pre-order stamp gets the honest
+                // concurrency conflict and reloads over the new round.
+                session.ConcurrencyStamp = Guid.NewGuid();
+                session.UpdatedAtUtc = now;
             }
             order.OrderNumber = await AllocateOrderNumberAsync(input, now, ct);
             _db.Orders.Add(order);
@@ -1343,6 +1382,20 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                     order.Total, order.Currency, ct);
             }
             return OrdersResult<CreatedOrder?>.Success(new CreatedOrder(order.Id, publicAccessToken));
+        }
+        catch (DbUpdateConcurrencyException ex) when (input.TableSessionId is not null
+            && ex.Entries.Any(e => e.Entity is TableSession))
+        {
+            // S-04: a staff transition (request-bill/close/cancel,
+            // waiter assignment, lazy expiry) committed between the
+            // session re-read and this save — the version touch
+            // matched nothing, so the whole placement (order,
+            // notification, customer upsert) rolls back with it.
+            // Placement lost the race; exactly one winner stands.
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<CreatedOrder?>("orders.session_not_open",
+                "Orders can only be added to an open table session.", 409);
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
@@ -2292,7 +2345,68 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
             order.OrderNumber, order.OrderStatus, order.PaymentStatus,
             await ComposedFulfillmentAsync(order, ct),
-            order.Total, order.Currency, order.CreatedAtUtc));
+            order.Total, order.Currency, order.CreatedAtUtc,
+            OrderType: order.OrderType,
+            StatusReason: PublicStatusReason(order)));
+    }
+
+    /// <summary>The plain reasons staff TAP in the portal (ReasonPicker
+    /// REFUSE_REASONS / CANCEL_REASONS) — the only reason text that is
+    /// customer-safe by construction. Keep in step with the portal list:
+    /// a tapped reason the backend does not know projects as the
+    /// generic line below, never verbatim.</summary>
+    private static readonly string[] CustomerSafeTappedReasons =
+    [
+        "Kitchen is too busy right now",
+        "We are closing now",
+        "An item in this order is sold out",
+        "Delivery is not possible to this address",
+        "Customer asked to cancel",
+        "Customer did not come",
+        "We cannot make this order",
+        "Order was made by mistake",
+    ];
+
+    /// <summary>Round-4 P1-1: project a stored transition reason to
+    /// what the customer may see. Staff compose
+    /// "&lt;tapped plain reason&gt; — &lt;internal note&gt;" (ReasonPicker
+    /// composeReason) or write a free-text "Other" reason; the note /
+    /// free text is internal and must never reach the public plane
+    /// verbatim. Only an exact tapped reason (alone, or as the prefix
+    /// before the " — " note separator) is projected; anything else
+    /// answers a generic plain line for the terminal state.</summary>
+    private static string? CustomerSafeStatusReason(string? reason, OrderStatus status)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+            return null;
+        var trimmed = reason.Trim();
+        foreach (var tapped in CustomerSafeTappedReasons)
+        {
+            if (string.Equals(trimmed, tapped, StringComparison.Ordinal)
+                || trimmed.StartsWith(tapped + " \u2014 ", StringComparison.Ordinal))
+                return tapped;
+        }
+        return status == OrderStatus.Rejected
+            ? "The shop could not take this order right now"
+            : "This order was cancelled";
+    }
+
+    /// <summary>E-07: the reason the customer is owed when their order
+    /// was cancelled or rejected — the latest Status-history row that
+    /// moved the order into its current terminal state, projected
+    /// customer-safe (P1-1). Any other state (or no recorded reason)
+    /// answers null: internal transition notes for live orders never
+    /// reach the public plane.</summary>
+    private static string? PublicStatusReason(Order order)
+    {
+        if (order.OrderStatus is not (OrderStatus.Cancelled or OrderStatus.Rejected))
+            return null;
+        var reason = order.History
+            .Where(h => h.Kind == OrderHistoryKind.Status && h.ToStatus == order.OrderStatus)
+            .OrderByDescending(h => h.CreatedAtUtc)
+            .Select(h => h.Reason)
+            .FirstOrDefault();
+        return CustomerSafeStatusReason(reason, order.OrderStatus);
     }
 
     public async Task<OrdersResult<PublicOrderReceiptDto>> GetPublicReceiptAsync(
@@ -2336,7 +2450,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             CustomerName: order.CustomerName,
             DeliveryAddress: order.DeliveryAddress,
             DeliveryInstructions: order.DeliveryInstructions,
-            Notes: order.Notes));
+            Notes: order.Notes,
+            StatusReason: PublicStatusReason(order)));
     }
 
     /// <summary>
@@ -2445,7 +2560,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
             order.OrderNumber, order.OrderStatus, order.PaymentStatus,
             await ComposedFulfillmentAsync(order, ct),
-            order.Total, order.Currency, order.CreatedAtUtc));
+            order.Total, order.Currency, order.CreatedAtUtc,
+            OrderType: order.OrderType,
+            StatusReason: CustomerSafeStatusReason(request.Reason, OrderStatus.Cancelled)));
     }
 
     /// <summary>
@@ -2477,7 +2594,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var query = _db.Orders.IgnoreQueryFilters();
         if (!tracked)
             query = query.AsNoTracking()
-                .Include(x => x.Items).ThenInclude(i => i.Modifiers);
+                .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+                // E-07: history for the cancellation/rejection reason.
+                .Include(x => x.History);
         // The tracked variant (A-11's cancel — the one public-plane
         // WRITE) loads the bare order row: the transition needs no
         // navigation properties, and tracking is what lets its save
@@ -2506,6 +2625,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var number = orderNumber.Trim();
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
+            .Include(x => x.Items).ThenInclude(i => i.DealComponents)
+            .Include(x => x.History)
             .FirstOrDefaultAsync(x => x.TenantId == store.TenantId
                 && x.OrderNumber == number && x.CustomerPhone == normalizedPhone, ct);
         // S-01: the token leg, identical to FindPublicOrderAsync — a
@@ -2549,7 +2670,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private static PublicOrderReceiptItemDto ProjectPublicItem(OrderItem i) => new(
         i.ProductName, i.VariantName,
         i.Quantity, i.UnitPrice, i.LineTotal, i.Notes,
-        i.Modifiers.Select(m => new PublicOrderReceiptModifierDto(m.ModifierName, m.PriceDelta)).ToArray());
+        i.Modifiers.Select(m => new PublicOrderReceiptModifierDto(m.ModifierName, m.PriceDelta)).ToArray(),
+        // E-07/Q-03: deal composition as sold (presence of rows IS the
+        // deal marker, the staff projection's rule).
+        IsDeal: i.DealComponents.Count > 0,
+        Components: i.DealComponents.Count > 0
+            ? i.DealComponents
+                .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id)
+                .Select(c => new PublicOrderReceiptDealComponentDto(c.ComponentName, c.Quantity))
+                .ToArray()
+            : null);
 
     private static OrderItemDto ProjectItem(OrderItem i) => new(
         i.Id, i.MenuItemId, i.VariantId, i.ProductName, i.VariantName,

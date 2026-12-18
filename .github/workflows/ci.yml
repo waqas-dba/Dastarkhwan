@@ -191,7 +191,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/identity.trx 295
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-identity, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-access:
@@ -226,7 +226,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/access.trx 288
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-access, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-tenant:
@@ -261,7 +261,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/tenant.trx 317
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-tenant, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-subscription:
@@ -296,7 +296,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/subscription.trx 291
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-subscription, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-store:
@@ -331,7 +331,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/store.trx 497
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-store, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-catalog:
@@ -366,7 +366,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/catalog.trx 341
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-catalog, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-orders:
@@ -401,7 +401,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/orders.trx 445
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-orders, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   # FA-QA-01: Delivery suite (SQLite harness, no Postgres service needed -
@@ -423,7 +423,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/delivery.trx 88
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-delivery, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   # FA-QA-01: Payments suite (SQLite harness, no Postgres service needed -
@@ -445,7 +445,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/payments.trx 30
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-payments, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   test-postgres-security:
@@ -480,7 +480,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/postgres-security.trx 50
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-postgres-security, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   # Architecture scans production sources and project structure across all
@@ -502,7 +502,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/architecture.trx 168
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-architecture, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   # The Integration suite is DI-composition tests over the real service
@@ -526,7 +526,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/integration.trx 73
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-integration, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   # The Web HTTP suite boots the real Web pipeline on an ephemeral loopback
@@ -549,7 +549,7 @@ jobs:
         run: bash .github/scripts/check-test-count.sh TestResults/webhttp.trx 163
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: coverage-webhttp, path: TestResults/**/coverage.cobertura.xml, if-no-files-found: ignore }
 
   # The Dockerfile is built (never pushed) so a broken image definition

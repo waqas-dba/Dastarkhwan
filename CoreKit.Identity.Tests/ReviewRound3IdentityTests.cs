@@ -35,22 +35,13 @@ public sealed class ReviewRound3IdentityTests : IDisposable
         Assert.False(await reader.IsRevokedAsync(db, "jti-other", now));
     }
 
-    private sealed class CountingWork : IIdentityBackgroundWork
-    {
-        public int Enqueued;
-        public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work)
-        {
-            Enqueued++;
-            return true;
-        }
-    }
 
     [Fact]
     public async Task DuplicateRegistration_HolderNotice_CooldownPerHolder()
     {
-        var work = new CountingWork();
+        var queue = new FakeIdentityEmailQueue();
         var registration = new RegistrationService(
-            _env.UserRepository, _env.Hasher, work,
+            _env.UserRepository, _env.Hasher, new FakeEmailVerificationService(), queue,
             Options.Create(new IdentityRegistrationOptions()), _env.Time,
             NullLogger<RegistrationService>.Instance, new RegisterRequestValidator(),
             new MemoryCache(new MemoryCacheOptions()));
@@ -65,6 +56,6 @@ public sealed class ReviewRound3IdentityTests : IDisposable
         ResultAssert.Ok(await registration.RegisterAsync(Duplicate("a@example.com")));
         ResultAssert.Ok(await registration.RegisterAsync(Duplicate("b@example.com")));
         ResultAssert.Ok(await registration.RegisterAsync(Duplicate("c@example.com")));
-        Assert.Equal(1, work.Enqueued);
+        Assert.Equal(1, queue.AttemptNoticesEnqueued);
     }
 }

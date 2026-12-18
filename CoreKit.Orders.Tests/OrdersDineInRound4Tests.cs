@@ -215,7 +215,7 @@ public sealed class OrdersDineInRound4Tests : IDisposable
     }
 
     [Fact]
-    public async Task ExpiredSession_AutoCancelsOnNextTouch_FreesTheTable_AndItsOrderStaysPayable()
+    public async Task ExpiredSession_WithUnpaidOrder_BillRequestedNeverCancelled_Q06()
     {
         _settings.TableSessionLifetimeHours = 1;
         var s = Build();
@@ -228,31 +228,31 @@ public sealed class OrdersDineInRound4Tests : IDisposable
         var alive = await s.Service.GetTableSessionAsync(session.Id);
         Assert.Equal(TableSessionStatus.Open, alive.Value!.Session.Status);
 
-        // Past expiry: the next touch auto-cancels with the system reason.
+        // Q-06 (L5-07): past expiry with a live/unpaid order, the
+        // sitting is NEVER auto-cancelled — it moves to
+        // BillRequested, staff-visible and payable, bill readable.
         _time.Now = _time.Now.AddMinutes(2);
         var touched = await s.Service.GetTableSessionAsync(session.Id);
         Assert.True(touched.IsSuccess, touched.Failure?.Code);
-        Assert.Equal(TableSessionStatus.Cancelled, touched.Value!.Session.Status);
+        Assert.Equal(TableSessionStatus.BillRequested, touched.Value!.Session.Status);
         var row = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
             .FirstAsync(x => x.Id == session.Id);
-        Assert.Equal("Session expired.", row.CancelReason);
+        Assert.Null(row.CancelReason);
 
-        // E-08: the expired sitting's FINAL bill stays readable by the
-        // table-token holder inside the bounded window — its order and
-        // outstanding survive the expiry (the old collapse is gone).
         var bill = await s.Service.GetPublicTableSessionBillAsync(new PublicTableBillRequest(Token));
         Assert.True(bill.IsSuccess, bill.Failure?.Code);
-        Assert.Equal(TableSessionStatus.Cancelled, bill.Value!.Status);
-        Assert.True(bill.Value.IsFinal);
+        Assert.Equal(TableSessionStatus.BillRequested, bill.Value!.Status);
+        Assert.False(bill.Value.IsFinal);
         Assert.Single(bill.Value.Orders);
         Assert.Equal(bill.Value.Total, bill.Value.OutstandingAmount);
 
-        // The table is free for a new session.
+        // The table is NOT free under the unsettled sitting.
         var reopened = await s.Service.OpenTableSessionAsync(new OpenTableSessionRequest(
             s.BranchId, _tableId, CustomerName: "Next", CustomerPhone: "03001234567"));
-        Assert.True(reopened.IsSuccess, reopened.Failure?.Code);
+        Assert.False(reopened.IsSuccess);
+        Assert.Equal("orders.session_already_open", reopened.Failure!.Code);
 
-        // The expired session's unsettled order remains visible + payable.
+        // The unsettled order remains visible + payable.
         var visible = await s.Service.GetOrderAsync(order.Id);
         Assert.True(visible.IsSuccess, visible.Failure?.Code);
         var paid = await s.Service.RecordPaymentAsync(order.Id,

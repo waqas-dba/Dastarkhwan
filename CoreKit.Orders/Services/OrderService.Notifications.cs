@@ -4,7 +4,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Orders.Services;
 
-public sealed partial class OrderService
+public sealed partial class OrderService : IOrderNotificationRaiser
 {
     // The staff order-notification inbox (D-119, F3 — PRD §14): the Orders
     // mirror of Subscription's TenantAlert inbox (D-044), shape for shape.
@@ -54,6 +54,21 @@ public sealed partial class OrderService
         });
     }
 
+    /// <summary>MVP-15: cross-module raise (rider assigned / COD failed).
+    /// Trusted internal seam — the caller module already authorized its
+    /// own act; here we only verify tenant ownership of the order.
+    /// Best-effort by contract: a missing order is a no-op, never an
+    /// exception into Delivery/Payments.</summary>
+    public async Task RaiseOrderNotificationAsync(Guid tenantId, Guid orderId,
+        OrderNotificationKind kind, CancellationToken ct = default)
+    {
+        var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == orderId && x.TenantId == tenantId, ct);
+        if (order is null) return;
+        StageNotification(order, kind);
+        await _db.SaveChangesAsync(ct);
+    }
+
     public async Task<OrdersPage<OrderNotificationDto>> ListOrderNotificationsAsync(
         int page, int pageSize, Guid? branchId = null, CancellationToken ct = default)
     {
@@ -72,14 +87,19 @@ public sealed partial class OrderService
         // THIS caller's read rows over exactly the page's notifications.
         var reads = await CallerReadsAsync(rows.Select(x => x.Id).ToArray(), ct);
         var tableNames = await NotificationTableNamesAsync(rows, ct);
+        // MVP-15: branch label per row — distinct branches on the page only.
+        var branchNames = new Dictionary<Guid, string?>();
+        foreach (var rowBranchId in rows.Select(r => r.BranchId).Distinct())
+            branchNames[rowBranchId] = (await _branches.GetBranchAsync(rows[0].TenantId, rowBranchId, ct))?.Name;
         return new OrdersPage<OrderNotificationDto>(
             rows.Select(row => ToNotificationDto(row, reads,
                 row.TableNameSnapshot
-                ?? (tableNames.TryGetValue(row.Id, out var name) ? name : null))).ToArray(),
+                ?? (tableNames.TryGetValue(row.Id, out var name) ? name : null),
+                branchNames.GetValueOrDefault(row.BranchId))).ToArray(),
             page, pageSize, total);
     }
 
-    public async Task<OrdersResult<int>> GetUnreadNotificationCountAsync(CancellationToken ct = default)
+    public async Task<OrdersResult<int>> GetUnreadNotificationCountAsync(Guid? branchId = null, CancellationToken ct = default)
     {
         if (await GuardAsync<int>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
@@ -94,6 +114,8 @@ public sealed partial class OrderService
         // D-153: branch-only holders count only their authorized branches,
         // matching the list restriction above.
         var query = _db.OrderNotifications.AsNoTracking().AsQueryable();
+        // MVP-15: badge follows the selected branch when one is named.
+        if (branchId is { } bid) query = query.Where(x => x.BranchId == bid);
         if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
             query = query.Where(x => authorized.Contains(x.BranchId));
         var count = actorId is { } userId
@@ -269,14 +291,15 @@ public sealed partial class OrderService
 
     private static OrderNotificationDto ToNotificationDto(
         OrderNotification row, IReadOnlyDictionary<Guid, OrderNotificationRead> callerReads,
-        string? tableName = null)
+        string? tableName = null, string? branchName = null)
         => ToNotificationDto(row,
-            callerReads.TryGetValue(row.Id, out var read) ? read : null, tableName);
+            callerReads.TryGetValue(row.Id, out var read) ? read : null, tableName, branchName);
 
     private static OrderNotificationDto ToNotificationDto(
-        OrderNotification row, OrderNotificationRead? callerRead, string? tableName = null)
+        OrderNotification row, OrderNotificationRead? callerRead, string? tableName = null,
+        string? branchName = null)
         => new(row.Id, row.Kind, row.OrderId, row.OrderNumber, row.BranchId, row.Channel,
             row.OrderType, row.Total, row.Currency, row.CreatedAtUtc,
             callerRead is not null, callerRead?.ReadAtUtc, row.IsPossibleDuplicate,
-            tableName);
+            tableName, branchName);
 }

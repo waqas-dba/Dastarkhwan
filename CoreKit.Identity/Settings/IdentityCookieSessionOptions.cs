@@ -2,13 +2,16 @@ namespace CoreKit.Identity.Settings;
 
 /// <summary>
 /// The HttpOnly refresh-cookie session (frontend planning package §17.1
-/// Option A, completion-program decision D-1xx). When enabled, the tenant
-/// auth endpoints ADDITIONALLY carry the refresh token in an HttpOnly
-/// cookie so the SPA never has to store it in web storage; the existing
-/// JSON body is unchanged, so bearer clients keep working exactly as
-/// before. The cookie is consumed ONLY by the refresh/logout endpoints —
-/// it never authenticates an API call directly (access tokens stay
-/// bearer, in memory on the client).
+/// Option A, completion-program decision D-1xx; FA-SEC-08). When enabled,
+/// the refresh token travels ONLY in the HttpOnly cookie — login/refresh
+/// JSON bodies carry the access token and user, never a refreshToken
+/// field (LoginResponse/PlatformAuthResponse exclude it from
+/// serialization unconditionally), so the SPA never sees or stores it.
+/// The cookie is consumed ONLY by the refresh/logout endpoints — it never
+/// authenticates an API call directly (access tokens stay bearer, in
+/// memory on the client). Disabling this therefore means access-token-only
+/// sessions: no refresh token reaches the client by any channel and the
+/// session cannot be refreshed — it is NOT a return to body tokens.
 /// </summary>
 public sealed class IdentityCookieSessionOptions
 {

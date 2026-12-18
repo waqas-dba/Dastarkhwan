@@ -11,9 +11,11 @@ namespace CoreKit.Orders.Tests;
 
 /// <summary>
 /// D-127 (B-19): the orders CSV export. It runs over the SAME OrderListQuery
-/// filters as the list (one shared filter application), is gated by
-/// orders.view in-layer, follows the Catalog export's formula-injection
-/// discipline, and refuses — exporting nothing — when the filter set
+/// filters as the list (one shared filter application), is gated like the
+/// sales reports in-layer (MVP-06: orders.view AND billing.view or
+/// tenants.members.read — never orders.view alone), follows the Catalog
+/// export's formula-injection discipline, and refuses — exporting
+/// nothing — when the stated range spans over 366 days or the filter set
 /// matches more than the 10,000-row cap.
 /// </summary>
 public sealed class OrdersExportTests : IDisposable
@@ -41,8 +43,11 @@ public sealed class OrdersExportTests : IDisposable
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     private OrdersScenario Build(FakeOrdersPermissionChecker permissions,
-        FakeBranchOrderingSettingsReader? settings = null) => OrdersSeed.Build(_db, _tenant, _time, _actor,
-        _stores, _lookup, _validator, _availability, _menuReader, permissions, _tenantStatus, settings);
+        FakeBranchOrderingSettingsReader? settings = null,
+        Microsoft.Extensions.Logging.ILogger<CoreKit.Orders.Services.OrderService>? logger = null)
+        => OrdersSeed.Build(_db, _tenant, _time, _actor,
+        _stores, _lookup, _validator, _availability, _menuReader, permissions, _tenantStatus, settings,
+        logger: logger);
 
     private static string CsvText(OrdersFileDto file)
         => Encoding.UTF8.GetString(file.Content, 3, file.Content.Length - 3);
@@ -180,5 +185,113 @@ public sealed class OrdersExportTests : IDisposable
         Assert.False(export.IsSuccess);
         Assert.Equal("orders.forbidden", export.Failure!.Code);
         Assert.Equal(403, export.Failure.HttpStatus);
+    }
+
+    // MVP-06: orders.view alone (waiter/kitchen) must not bulk-export
+    // customer names, phones and amounts — the reports money gate applies.
+    [Theory]
+    // Waiter-shaped: sees and works orders, no money/reports leg.
+    [InlineData(OrdersPermissionNames.View, OrdersPermissionNames.Create, OrdersPermissionNames.Update)]
+    // Kitchen-shaped: sees orders and the kitchen queue, no money leg.
+    [InlineData(OrdersPermissionNames.View, OrdersPermissionNames.KitchenView, OrdersPermissionNames.KitchenUpdate)]
+    public async Task Export_refuses_orders_view_without_the_reports_leg(params string[] permissions)
+    {
+        var s = Build(new FakeOrdersPermissionChecker(allowAll: false, permissions));
+
+        var export = await s.Service.ExportOrdersCsvAsync(new OrderListQuery());
+
+        Assert.False(export.IsSuccess);
+        Assert.Equal("orders.forbidden", export.Failure!.Code);
+        Assert.Equal(403, export.Failure.HttpStatus);
+    }
+
+    [Theory]
+    // Cashier-shaped: passes the reports gate via billing.view.
+    [InlineData(OrdersPermissionNames.BillingView)]
+    // Manager-shaped: passes via tenants.members.read.
+    [InlineData(OrdersPermissionNames.MembersRead)]
+    public async Task Export_allows_orders_view_with_a_reports_leg(string reportsLeg)
+    {
+        var s = Build(new FakeOrdersPermissionChecker(allowAll: false,
+            OrdersPermissionNames.View, reportsLeg));
+
+        var export = await s.Service.ExportOrdersCsvAsync(new OrderListQuery());
+
+        Assert.True(export.IsSuccess, export.Failure?.Code);
+        Assert.StartsWith("OrderNumber,CreatedAtUtc,BranchId,", CsvText(export.Value!));
+    }
+
+    [Theory]
+    // Stated range beyond the 366-day reports cap.
+    [InlineData("2025-01-01", "2026-06-01")]
+    // Inverted range.
+    [InlineData("2026-06-01", "2026-01-01")]
+    public async Task Export_refuses_a_stated_range_beyond_one_year(string from, string to)
+    {
+        var s = Build(new FakeOrdersPermissionChecker(allowAll: true));
+
+        var export = await s.Service.ExportOrdersCsvAsync(new OrderListQuery(
+            FromUtc: DateTime.Parse(from, CultureInfo.InvariantCulture),
+            ToUtc: DateTime.Parse(to, CultureInfo.InvariantCulture)));
+
+        Assert.False(export.IsSuccess);
+        Assert.Equal("orders.validation", export.Failure!.Code);
+        Assert.Equal(400, export.Failure.HttpStatus);
+    }
+
+    // FA-BE-08: a successful export writes exactly one audit record
+    // (who/when/tenant/rows/range); a refused export writes none, and
+    // the search term (possibly a customer phone) never reaches it.
+    [Fact]
+    public async Task Export_writes_one_audit_record_and_refused_export_writes_none()
+    {
+        var logger = new CapturingLogger();
+        var s = Build(new FakeOrdersPermissionChecker(allowAll: true), logger: logger);
+        await OrdersSeed.CreateConfirmedAsync(s, "exp-audit");
+
+        var from = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var to = new DateTime(2026, 12, 31, 0, 0, 0, DateTimeKind.Utc);
+        var export = await s.Service.ExportOrdersCsvAsync(
+            new OrderListQuery(FromUtc: from, ToUtc: to, Search: "03001234567"));
+        Assert.True(export.IsSuccess, export.Failure?.Code);
+
+        var audit = Assert.Single(logger.Entries,
+            e => e.Message.Contains("orders.csv_exported"));
+        Assert.Contains(_actor.ToString(), audit.Message);
+        Assert.Contains(s.TenantId.ToString(), audit.Message);
+        Assert.Contains("RowCount=1", audit.Message);
+        Assert.Contains("2026-12-01", audit.Message);
+        Assert.Contains("2026-12-31", audit.Message);
+        Assert.Contains("HasSearch=True", audit.Message);
+        Assert.DoesNotContain("03001234567", audit.Message);
+
+        var refused = await s.Service.ExportOrdersCsvAsync(new OrderListQuery(
+            FromUtc: to, ToUtc: from));
+        Assert.False(refused.IsSuccess);
+        Assert.Single(logger.Entries, e => e.Message.Contains("orders.csv_exported"));
+    }
+
+    private sealed class CapturingLogger
+        : Microsoft.Extensions.Logging.ILogger<CoreKit.Orders.Services.OrderService>
+    {
+        public List<(Microsoft.Extensions.Logging.LogLevel Level, string Message)> Entries { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Entries.Add((logLevel, formatter(state, exception)));
+    }
+
+    [Fact]
+    public async Task Export_allows_a_stated_range_within_one_year()
+    {
+        var s = Build(new FakeOrdersPermissionChecker(allowAll: true));
+
+        var export = await s.Service.ExportOrdersCsvAsync(new OrderListQuery(
+            FromUtc: new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            ToUtc: new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc)));
+
+        Assert.True(export.IsSuccess, export.Failure?.Code);
     }
 }

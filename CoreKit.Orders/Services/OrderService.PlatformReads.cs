@@ -3,6 +3,7 @@ using System.Text;
 using CoreKit.Orders.Contracts;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Orders.Services;
 
@@ -11,7 +12,10 @@ namespace CoreKit.Orders.Services;
 /// same OrderService as every other plane: the platform reads take the
 /// tenant id EXPLICITLY (the Subscription platform-surface precedent) and
 /// re-check platform.support.read in-layer; the export stays on the tenant
-/// plane under orders.view. Cross-tenant reads use IgnoreQueryFilters plus
+/// plane under the reports gate (orders.view AND billing.view or
+/// tenants.members.read — MVP-06: the file carries customer names, phones
+/// and amounts in bulk, so orders.view alone must not reach it).
+/// Cross-tenant reads use IgnoreQueryFilters plus
 /// an explicit TenantId predicate — the public plane's discipline — so the
 /// ambient tenant filter can never silently widen or narrow them.
 /// </summary>
@@ -82,8 +86,22 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
     public async Task<OrdersResult<OrdersFileDto>> ExportOrdersCsvAsync(OrderListQuery query, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(query);
-        if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null)
+        // MVP-06: same gate as the sales reports — orders.view AND
+        // (billing.view OR tenants.members.read), branch-scope
+        // members.read included (tenantOnly: false, the reports leg).
+        // Waiter/kitchen hold orders.view alone and are refused here
+        // even on a direct request; branch scoping below is unchanged.
+        if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null
+            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
             return Fail<OrdersFileDto>(ForbiddenCode, ForbiddenMessage, 403);
+        // MVP-06 date-range cap: a stated range may span at most the
+        // reports cap (366 days) and must not be inverted. No stated
+        // range stays bounded by the row cap below.
+        if (query.FromUtc is { } fromUtc && query.ToUtc is { } toUtc
+            && (toUtc < fromUtc || toUtc - fromUtc > TimeSpan.FromDays(MaxReportRangeDays)))
+            return Fail<OrdersFileDto>("orders.validation",
+                "Choose dates within one year, with the end date not before the start date, then download again.",
+                StatusCodes.Status400BadRequest);
         // The tenant plane's own filtered set (ambient tenant filter + the
         // shared predicates): the export can never see another tenant's row.
         var q = ApplyListFilters(_db.Orders.AsNoTracking().AsQueryable(), query);
@@ -147,6 +165,22 @@ public sealed partial class OrderService : IPlatformOrderReadService, IOrderExpo
         var bytes = new byte[3 + Encoding.UTF8.GetByteCount(text)];
         bytes[0] = 0xEF; bytes[1] = 0xBB; bytes[2] = 0xBF;
         Encoding.UTF8.GetBytes(text, 0, text.Length, bytes, 3);
+        // FA-BE-08: bulk data egress is audited (the Catalog menu-export
+        // SEC-07 precedent). Orders has no generic audit table — its audit
+        // rows are per-order history and the erasure log — so the minimum
+        // existing mechanism is the structured log: one audit record per
+        // successful export with who/when/tenant/rows/range and the
+        // non-PII filter shape. The search term itself is never logged
+        // (it can be a customer phone); only that one was present.
+        // Refused exports (gate/range/cap) return above and write nothing.
+        _logger?.LogInformation(
+            "Audit orders.csv_exported ActorUserId={ActorUserId} TenantId={TenantId} " +
+            "ExportedAtUtc={ExportedAtUtc:o} RowCount={RowCount} FromUtc={FromUtc:o} ToUtc={ToUtc:o} " +
+            "Status={Status} Channel={Channel} OrderType={OrderType} BranchId={BranchId} " +
+            "PaymentStatus={PaymentStatus} HasSearch={HasSearch}",
+            ActorId, CurrentTenantId, UtcNow, rows.Count, query.FromUtc, query.ToUtc,
+            query.Status, query.Channel, query.OrderType, query.BranchId,
+            query.PaymentStatus, !string.IsNullOrWhiteSpace(query.Search));
         return OrdersResult<OrdersFileDto>.Success(new OrdersFileDto(bytes, CsvContentType, "orders-export.csv"));
     }
 

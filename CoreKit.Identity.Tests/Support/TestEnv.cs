@@ -169,14 +169,17 @@ internal sealed class TestEnv : IDisposable
 
     public Guid InactiveUserId { get; }
 
-    public IdentityDbContext NewContext()
+    public IdentityDbContext NewContext(
+        params Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor[] interceptors)
     {
         var connection = new SqliteConnection($"Data Source={_databasePath};Foreign Keys=True");
         connection.Open();
         _connections.Add(connection);
-        return new IdentityDbContext(new DbContextOptionsBuilder<IdentityDbContext>()
-            .UseSqlite(connection)
-            .Options);
+        var builder = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlite(connection);
+        if (interceptors.Length > 0)
+            builder.AddInterceptors(interceptors);
+        return new IdentityDbContext(builder.Options);
     }
 
     public void SignInOwner()

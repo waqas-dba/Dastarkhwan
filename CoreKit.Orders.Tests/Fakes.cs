@@ -314,6 +314,20 @@ public sealed class FakeOrdersStaffMembershipChecker : IOrdersStaffMembershipChe
 
     public void AddMember(Guid tenantId, Guid userId) => Members.Add((tenantId, userId));
 
+    /// <summary>Q-06: when non-null, branch-staff answers come from
+    /// this exact (tenant, branch, user) set; null keeps the
+    /// tenant-membership fallback for existing tests.</summary>
+    public HashSet<(Guid TenantId, Guid BranchId, Guid UserId)>? BranchStaff { get; set; }
+
+    public Task<bool> IsBranchStaffAsync(Guid tenantId, Guid branchId, Guid userId, CancellationToken ct = default)
+    {
+        Calls.Add((tenantId, userId));
+        if (ThrowOnCheck) throw new InvalidOperationException("membership unavailable");
+        return Task.FromResult(BranchStaff is null
+            ? Members.Contains((tenantId, userId))
+            : BranchStaff.Contains((tenantId, branchId, userId)));
+    }
+
     public Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
     {
         Calls.Add((tenantId, userId));
@@ -378,6 +392,19 @@ public sealed class FakeBranchTableResolver : IBranchTableResolver
 
     public void AddTable(Guid tenantId, Guid branchId, Guid tableId, string name)
         => _names[(tenantId, branchId, tableId)] = name;
+
+    /// <summary>Q-06: tables deactivated in Store — name still
+    /// resolves historically, the active/opening leg answers null.</summary>
+    public HashSet<Guid> InactiveTables { get; } = new();
+    public Dictionary<Guid, string> Sections { get; } = new();
+
+    public Task<string?> GetActiveTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+        => InactiveTables.Contains(tableId)
+            ? Task.FromResult<string?>(null)
+            : GetTableNameAsync(tenantId, branchId, tableId, ct);
+
+    public Task<string?> GetTableSectionNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+        => Task.FromResult(Sections.GetValueOrDefault(tableId));
 
     public Task<string?> GetTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
     {
@@ -481,9 +508,11 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
     public void MakeUnpublic(string slug = "al-noor") => _stores.Remove(slug);
 
     public StorePublicBranchIdentity AddBranch(string slug, Guid branchId, string code = "main",
-        string name = "Main Branch", bool isMain = true)
+        string name = "Main Branch", bool isMain = true,
+        bool dineInEnabled = false, bool takeawayEnabled = true, bool deliveryEnabled = true)
     {
-        var identity = new StorePublicBranchIdentity(branchId, code, name, isMain, "Asia/Karachi");
+        var identity = new StorePublicBranchIdentity(branchId, code, name, isMain, "Asia/Karachi",
+            dineInEnabled, takeawayEnabled, deliveryEnabled);
         _branches[(slug, code)] = identity;
         return identity;
     }
@@ -504,6 +533,14 @@ public sealed class FakeStorePublicLookup : IStorePublicLookup
         => Task.FromResult(slug is not null && _stores.ContainsKey(slug)
             ? _branches.Where(kv => kv.Key.Slug == slug).Select(kv => kv.Value)
                 .FirstOrDefault(b => b.IsMain)
+            : null);
+
+    /// <summary>FA-RW-08: every registered branch for a registered slug,
+    /// channel legs included — the main-branch route's eligible count.</summary>
+    public Task<IReadOnlyList<StorePublicBranchIdentity>?> GetPublicBranchIdentitiesAsync(
+        string? slug, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<StorePublicBranchIdentity>?>(slug is not null && _stores.ContainsKey(slug)
+            ? _branches.Where(kv => kv.Key.Slug == slug).Select(kv => kv.Value).ToArray()
             : null);
 
     public Task<StoreReceiptIdentity?> GetStoreForReceiptAsync(string? slug, CancellationToken ct = default)
@@ -545,6 +582,12 @@ public sealed class FakeCatalogOrderValidator : ICatalogOrderValidator
     /// naming one validates as a deal line carrying these frozen
     /// components, exactly the real validator's payload.</summary>
     public Dictionary<Guid, IReadOnlyList<CatalogDealComponentSnapshotDto>> DealComponents { get; } = new();
+
+    /// <summary>Q-03 (L12-05): price-history payload by menu item id —
+    /// original unit, frozen discount, deal saving — exactly the real
+    /// validator's appended fields.</summary>
+    public Dictionary<Guid, (decimal? Original, CatalogDiscountType? Type, decimal? Value, decimal? Savings)>
+        PriceHistory { get; } = new();
     public decimal DefaultUnitPrice { get; set; } = 500m;
     public string Currency { get; set; } = "PKR";
 
@@ -571,8 +614,11 @@ public sealed class FakeCatalogOrderValidator : ICatalogOrderValidator
         {
             var unit = UnitPrices.TryGetValue(line.MenuItemId, out var price) ? price : DefaultUnitPrice;
             var dealComponents = DealComponents.GetValueOrDefault(line.MenuItemId);
+            var history = PriceHistory.GetValueOrDefault(line.MenuItemId);
             return new CatalogValidatedLine(line.MenuItemId, line.VariantId, unit, line.Quantity, unit * line.Quantity, Currency,
-                IsDeal: dealComponents is not null, DealComponents: dealComponents);
+                IsDeal: dealComponents is not null, DealComponents: dealComponents,
+                OriginalUnitPrice: history.Original, DiscountType: history.Type,
+                DiscountValue: history.Value, SavingsAmount: history.Savings);
         }).ToArray();
         return Task.FromResult(CatalogOrderValidationResult.Valid(lines, Currency));
     }
@@ -617,6 +663,15 @@ public sealed class FakeStoreAvailability : IStoreAvailability
 {
     public bool Eligible { get; set; } = true;
 
+    /// <summary>E-09 leg overrides: when set, that leg answers the given
+    /// value instead of following <see cref="Eligible"/>, so a test can
+    /// model closed-only / switched-off / not-in-plan separately.</summary>
+    public bool? Entitled { get; set; }
+    public bool? Configured { get; set; }
+    public bool? Open { get; set; }
+    public DateTime? NextOpeningUtc { get; set; }
+    public string Timezone { get; set; } = "Asia/Karachi";
+
     /// <summary>Channels that answer ineligible even when <see cref="Eligible"/>
     /// is true (D-115, N-03): models a branch whose Delivery legs fail while
     /// its other channels pass.</summary>
@@ -633,8 +688,12 @@ public sealed class FakeStoreAvailability : IStoreAvailability
     {
         EligibilityCalls.Add((branchId, channel));
         var eligible = Eligible && !IneligibleChannels.Contains(channel);
+        var entitled = Entitled ?? eligible;
+        var configured = Configured ?? eligible;
+        var open = Open ?? eligible;
         return Task.FromResult<BranchChannelEligibilityDto?>(
-            new BranchChannelEligibilityDto(branchId, channel, eligible, eligible, eligible, eligible));
+            new BranchChannelEligibilityDto(branchId, channel, entitled, configured, open,
+                entitled && configured && open, NextOpeningUtc, Timezone));
     }
 }
 
@@ -642,9 +701,16 @@ public sealed class FakeStoreAvailability : IStoreAvailability
 /// <summary>
 /// In-memory IDeliveryService for Orders seam tests. Quote semantics mirror
 /// the real Delivery module (pin required only when radius/polygon is
-/// configured, boundary = inside, fail-closed broken config) driven by the
-/// same FakeBranchOrderingSettingsReader properties tests already set, so
-/// placement-seam tests keep their arrange shape. Jobs/history are plain
+/// configured, boundary = inside, fail-closed broken config, and OB-06:
+/// delivery on with NO area defined quotes no_delivery_area, never
+/// unlimited address-only) driven by the same
+/// FakeBranchOrderingSettingsReader properties tests already set, so
+/// placement-seam tests keep their arrange shape. The one harness
+/// concession is explicit: <see cref="AreaConfigured"/> defaults true,
+/// modelling a branch whose configured area (zones in the real module,
+/// which this fake does not model) admits the address — tests that mean
+/// "no area at all" set it false and get the real fail-closed verdict.
+/// Jobs/history are plain
 /// dictionaries; the real lifecycle rules are proven in
 /// CoreKit.Delivery.Tests — here only the composition seam matters.
 /// </summary>
@@ -671,6 +737,13 @@ public sealed class FakeDeliveryService : IDeliveryService
     public bool ThrowOnCancel { get; set; }
     public List<Guid> CancelCalls { get; } = new();
     public bool Entitled { get; set; } = true;
+    /// <summary>OB-06: false = delivery on but no delivery area defined
+    /// (no zones, no ring, no radius) — quote fails closed with
+    /// no_delivery_area exactly like the real module. True (the
+    /// harness default) = an area is configured and, absent a
+    /// radius/polygon restriction in the settings reader, admits the
+    /// address without a pin.</summary>
+    public bool AreaConfigured { get; set; } = true;
     public Guid? MatchedZoneId { get; set; }
     public string? MatchedZoneName { get; set; }
     public IReadOnlyDictionary<Guid, DeliveryJobDto> Jobs => _jobs;
@@ -709,6 +782,10 @@ public sealed class FakeDeliveryService : IDeliveryService
                 ? Verdict(true, "available", "Delivery is available.")
                 : Verdict(false, "out_of_area", "The delivery address is outside this branch's delivery area."));
         }
+        if (!AreaConfigured)
+            return Task.FromResult(new DeliveryQuoteDto(false, "no_delivery_area",
+                "This branch has not set its delivery area yet, so delivery orders cannot be taken.",
+                _settings.DeliveryFeeAmount, distanceKm, true));
         return Task.FromResult(Verdict(true, "available", "Delivery is available."));
     }
 

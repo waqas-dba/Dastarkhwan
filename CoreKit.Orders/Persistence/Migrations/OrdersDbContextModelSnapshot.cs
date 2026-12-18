@@ -110,6 +110,14 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.Property<DateTime>("LastUsedAtUtc")
                         .HasColumnType("timestamp with time zone");
+                    b.Property<decimal?>("Latitude")
+                        .HasPrecision(9, 6)
+                        .HasColumnType("numeric(9,6)");
+
+                    b.Property<decimal?>("Longitude")
+                        .HasPrecision(9, 6)
+                        .HasColumnType("numeric(9,6)");
+
 
                     b.Property<DateTime?>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -139,6 +147,10 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.Property<Guid>("BranchId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("BranchNameSnapshot")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
 
                     b.Property<string>("Channel")
                         .IsRequired()
@@ -311,9 +323,24 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.Property<Guid>("StoreId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("StoreNameSnapshot")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
                     b.Property<decimal>("Subtotal")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid?>("SuspiciousMatchedOrderId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("SuspiciousMatchedOrderNumber")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("SuspiciousReasons")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
 
                     b.Property<Guid?>("TableId")
                         .HasColumnType("uuid");
@@ -368,6 +395,8 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.HasIndex("TenantId", "UpdatedAtUtc", "Id");
 
                     b.HasIndex("TenantId", "BranchId", "DuplicateLineHash", "CreatedAtUtc");
+
+                    b.HasIndex("TenantId", "BranchId", "OrderStatus", "CreatedAtUtc");
 
                     b.ToTable("ORD_Orders", "orders", t =>
                         {
@@ -442,6 +471,14 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("DiscountType")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<decimal?>("DiscountValue")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
                     b.Property<decimal>("LineTotal")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
@@ -456,6 +493,10 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.Property<Guid>("OrderId")
                         .HasColumnType("uuid");
 
+                    b.Property<decimal?>("OriginalUnitPrice")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
                     b.Property<string>("PrepNotes")
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
@@ -467,6 +508,10 @@ namespace CoreKit.Orders.Persistence.Migrations
 
                     b.Property<int>("Quantity")
                         .HasColumnType("integer");
+
+                    b.Property<decimal?>("SavingsAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
 
                     b.Property<decimal>("UnitPrice")
                         .HasPrecision(18, 2)
@@ -731,6 +776,43 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.HasIndex("OrderId");
 
                     b.ToTable("ORD_OrderStatusHistory", "orders");
+                });
+
+            modelBuilder.Entity("CoreKit.Orders.Domain.OrderSuspiciousReview", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActorUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Note")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid>("OrderId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Outcome")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "OrderId", "CreatedAtUtc");
+
+                    b.ToTable("ORD_OrderSuspiciousReviews", "orders", t =>
+                        {
+                            t.HasCheckConstraint("CK_ORD_OrderSuspiciousReviews_Outcome", "\"Outcome\" IN ('Genuine','CancelledAsDuplicate','CustomerContacted')");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Orders.Domain.TableSession", b =>

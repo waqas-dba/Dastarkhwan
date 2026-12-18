@@ -221,11 +221,13 @@ public static class ServiceCollectionExtensions
         services.AddMemoryCache();
         services.AddSingleton<PlatformTokenRevocation>();
 
-        // Offloads email sends (password reset, resend verification) so response time does not reveal
-        // whether an account exists. Best-effort and in-process; use the identity outbox for durable delivery.
-        services.AddSingleton<IdentityBackgroundWorkQueue>();
-        services.AddSingleton<IIdentityBackgroundWork>(sp => sp.GetRequiredService<IdentityBackgroundWorkQueue>());
-        services.AddHostedService(sp => sp.GetRequiredService<IdentityBackgroundWorkQueue>());
+        // CTO-06: identity email (verification, password reset, registration
+        // notices) is queued durably in the database and delivered by a
+        // leased background dispatcher with bounded retry/dead-letter,
+        // replacing the in-process channel that lost mail on shutdown and
+        // dropped it when full. Enqueue is a fast DB write, so request
+        // timing still does not wait on a mail provider.
+        services.AddIdentityEmailQueue(configuration);
 
         // Persistence: the only code that touches the DbContext.
         services.AddScoped<IUserRepository, UserRepository>();
@@ -251,6 +253,8 @@ public static class ServiceCollectionExtensions
 
         // Business services.
         services.AddScoped<IAuthService, AuthService>();
+        // Bilingual tutorials Phase B: per-account state beside /me.
+        services.AddScoped<IUserTutorialService, UserTutorialService>();
         services.TryAddScoped<IUserAccessTokenIssuer, UserAccessTokenIssuer>();
         services.AddScoped<IPasswordResetService, PasswordResetService>();
         services.AddScoped<IUserService, UserService>();

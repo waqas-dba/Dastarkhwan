@@ -153,7 +153,7 @@ public sealed class OrdersTableSessionTests : IDisposable
         var result = await s.Service.OpenTableSessionAsync(
             new OpenTableSessionRequest(s.BranchId, _tableId));
         Assert.False(result.IsSuccess);
-        Assert.Equal("orders.channel_not_eligible", result.Failure!.Code);
+        Assert.Equal("orders.channel_not_in_plan", result.Failure!.Code);
     }
 
     [Fact]
@@ -239,6 +239,53 @@ public sealed class OrdersTableSessionTests : IDisposable
         var addClosed = await s.Service.AddSessionOrderAsync(session.Id, SessionOrder(s, "states-3"));
         Assert.False(addClosed.IsSuccess);
         Assert.Equal("orders.session_not_open", addClosed.Failure!.Code);
+    }
+
+    [Fact]
+    public async Task Reopen_BillRequestedSession_GuestsAddAnotherRound_ThenBillAgainAndSettle()
+    {
+        // MVP-08: BillRequested is no longer one-way. Reopen → add a round
+        // on the SAME bill → request bill again → settle → close.
+        var s = Build();
+        var session = await OpenAsync(s);
+
+        // An Open session cannot "reopen" — it is already ordering.
+        var reopenOpen = await s.Service.ReopenTableSessionAsync(session.Id);
+        Assert.False(reopenOpen.IsSuccess);
+        Assert.Equal("orders.invalid_transition", reopenOpen.Failure!.Code);
+        Assert.Equal(409, reopenOpen.Failure.HttpStatus);
+
+        var first = await AddAsync(s, session.Id, "reopen-1");
+        var billed = await s.Service.RequestSessionBillAsync(session.Id);
+        Assert.True(billed.IsSuccess, billed.Failure?.Code);
+        Assert.NotNull(billed.Value!.BillRequestedAtUtc);
+
+        var reopened = await s.Service.ReopenTableSessionAsync(session.Id);
+        Assert.True(reopened.IsSuccess, reopened.Failure?.Code);
+        Assert.Equal(TableSessionStatus.Open, reopened.Value!.Status);
+        Assert.Null(reopened.Value.BillRequestedAtUtc);
+        Assert.NotEqual(billed.Value.ConcurrencyStamp, reopened.Value.ConcurrencyStamp);
+
+        // The next round joins the same session/bill.
+        var second = await AddAsync(s, session.Id, "reopen-2");
+        var detail = await s.Service.GetTableSessionAsync(session.Id);
+        Assert.True(detail.IsSuccess, detail.Failure?.Code);
+        Assert.Equal(2, detail.Value!.Bill.Orders.Count);
+        Assert.Equal(first.Total + second.Total, detail.Value.Bill.Total);
+
+        // Bill again stamps afresh; settle both rounds and close.
+        var billedAgain = await s.Service.RequestSessionBillAsync(session.Id);
+        Assert.True(billedAgain.IsSuccess, billedAgain.Failure?.Code);
+        Assert.NotNull(billedAgain.Value!.BillRequestedAtUtc);
+        await PayAsync(s, await CompleteAsync(s, first), "reopen-1-pay");
+        await PayAsync(s, await CompleteAsync(s, second), "reopen-2-pay");
+        var closed = await s.Service.CloseTableSessionAsync(session.Id, new CloseTableSessionRequest());
+        Assert.True(closed.IsSuccess, closed.Failure?.Code);
+
+        // A closed session can never reopen.
+        var reopenClosed = await s.Service.ReopenTableSessionAsync(session.Id);
+        Assert.False(reopenClosed.IsSuccess);
+        Assert.Equal("orders.invalid_transition", reopenClosed.Failure!.Code);
     }
 
     [Fact]

@@ -219,7 +219,7 @@ public sealed class OrdersOperationValidatorTests
     private readonly EraseTenantCustomerDataRequestValidator _erasure = new();
 
     [Fact]
-    public void Erasure_TenantNamedAndConfirmationRequired()
+    public void Erasure_TenantNamedConfirmationAndReasonRequired()
     {
         var tenant = _erasure.Validate(new EraseTenantCustomerDataRequest(Guid.Empty, true));
         Assert.False(tenant.IsValid);
@@ -229,7 +229,12 @@ public sealed class OrdersOperationValidatorTests
         Assert.False(confirm.IsValid);
         Assert.Equal("Data erasure is irreversible; the request must confirm that explicitly.", confirm.Errors[0].ErrorMessage);
 
-        Assert.True(_erasure.Validate(new EraseTenantCustomerDataRequest(Guid.NewGuid(), true)).IsValid);
+        var reason = _erasure.Validate(new EraseTenantCustomerDataRequest(Guid.NewGuid(), true));
+        Assert.False(reason.IsValid);
+        Assert.Equal("A reason is required for data erasure.", reason.Errors[0].ErrorMessage);
+
+        Assert.True(_erasure.Validate(new EraseTenantCustomerDataRequest(
+            Guid.NewGuid(), true, "Owner request")).IsValid);
     }
 
     // --- Rule-free inventory ------------------------------------------------------------------

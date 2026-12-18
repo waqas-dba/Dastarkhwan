@@ -173,7 +173,47 @@ public sealed class OrdersCreationTests : IDisposable
         var result = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "not-eligible"));
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("orders.channel_not_eligible", result.Failure!.Code);
+        Assert.Equal("orders.channel_not_in_plan", result.Failure!.Code);
         Assert.Equal(0, (await s.Service.ListOrdersAsync(new OrderListQuery())).TotalCount);
+    }
+    [Fact]
+    public async Task E09_closed_only_staff_refusal_names_closed_and_opening()
+    {
+        var s = Build();
+        _availability.Open = false;
+        _availability.NextOpeningUtc = new DateTime(2026, 12, 18, 12, 0, 0, DateTimeKind.Utc); // 17:00 PKT
+
+        var result = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "closed-only"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.branch_closed", result.Failure!.Code);
+        Assert.Contains("closed now", result.Failure.Message);
+        Assert.Contains("5:00 pm", result.Failure.Message); // branch time, not UTC
+    }
+
+    [Fact]
+    public async Task E09_switched_off_staff_refusal_names_the_channel()
+    {
+        var s = Build();
+        _availability.Configured = false;
+
+        var result = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "switched-off"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.channel_switched_off", result.Failure!.Code);
+        Assert.Contains("switched off", result.Failure.Message);
+    }
+
+    [Fact]
+    public async Task E09_not_in_plan_staff_refusal_names_the_plan()
+    {
+        var s = Build();
+        _availability.Entitled = false;
+
+        var result = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "not-in-plan"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.channel_not_in_plan", result.Failure!.Code);
+        Assert.Contains("not in your plan", result.Failure.Message);
     }
 }

@@ -165,15 +165,30 @@ public sealed partial class OrderService
         var branchNames = CurrentTenantId is { } tenantId
             ? (await _branches.ListBranchesAsync(tenantId, ct)).ToDictionary(b => b.BranchId, b => b.Name)
             : new Dictionary<Guid, string>();
-        var rows = groups
-            .OrderBy(g => g.BranchId)
-            .Select(g => new BranchSalesDto(g.BranchId, g.TotalOrders,
-                countsByBranch.TryGetValue(g.BranchId, out var counts)
-                    ? counts
-                    : new Dictionary<OrderStatus, int>(),
-                g.SalesTotal ?? 0m, g.CollectedAmount ?? 0m, g.OutstandingAmount ?? 0m,
-                currency,
-                branchNames.TryGetValue(g.BranchId, out var branchName) ? branchName : null)).ToArray();
+        // MVP-14: zero-order branches are included (an idle branch is a
+        // fact, not an absence) and rows are in branch-name order.
+        // Branch-scoped callers only get their own branches zero-filled.
+        var authorizedBranches = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
+        var byBranch = groups.ToDictionary(g => g.BranchId);
+        var allBranchIds = new HashSet<Guid>(byBranch.Keys);
+        foreach (var id in branchNames.Keys)
+            if (authorizedBranches is null || authorizedBranches.Contains(id))
+                allBranchIds.Add(id);
+        var rows = allBranchIds
+            .Select(id =>
+            {
+                byBranch.TryGetValue(id, out var g);
+                return new BranchSalesDto(id, g?.TotalOrders ?? 0,
+                    countsByBranch.TryGetValue(id, out var counts)
+                        ? counts
+                        : new Dictionary<OrderStatus, int>(),
+                    g?.SalesTotal ?? 0m, g?.CollectedAmount ?? 0m, g?.OutstandingAmount ?? 0m,
+                    currency,
+                    branchNames.TryGetValue(id, out var branchName) ? branchName : null);
+            })
+            .OrderBy(r => r.BranchName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(r => r.BranchId)
+            .ToArray();
         return OrdersResult<IReadOnlyList<BranchSalesDto>>.Success(rows);
     }
 
@@ -207,6 +222,21 @@ public sealed partial class OrderService
                     .Sum(p => (decimal?)p.Amount),
             })
             .ToListAsync(ct);
+        // MVP-14 held leg: net money sitting on cancelled/rejected orders.
+        var heldGroups = await _db.OrderPayments.AsNoTracking()
+            .Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc <= toUtc)
+            .Where(p => _db.Orders.Any(o => o.Id == p.OrderId
+                && (o.OrderStatus == OrderStatus.Cancelled || o.OrderStatus == OrderStatus.Rejected)
+                && (branchId == null || o.BranchId == branchId)
+                && (authorized == null || authorized.Contains(o.BranchId))))
+            .GroupBy(p => p.Method)
+            .Select(g => new
+            {
+                Method = g.Key,
+                Held = g.Where(p => p.Status == PaymentStatus.Paid).Sum(p => (decimal?)p.Amount)
+                    - g.Where(p => p.Status == PaymentStatus.Refunded).Sum(p => (decimal?)p.Amount),
+            })
+            .ToListAsync(ct);
         // Both enum members are always present (zero-filled): two rows
         // maximum — filling them is not range aggregation.
         var rows = Enum.GetValues<OrderPaymentMethod>().Select(method =>
@@ -214,7 +244,8 @@ public sealed partial class OrderService
             var group = groups.FirstOrDefault(g => g.Method == method);
             var collected = group?.CollectedAmount ?? 0m;
             var refunded = group?.RefundedAmount ?? 0m;
-            return new PaymentMethodTotalDto(method, collected, refunded, collected - refunded, currency);
+            var held = heldGroups.FirstOrDefault(g => g.Method == method)?.Held ?? 0m;
+            return new PaymentMethodTotalDto(method, collected, refunded, collected - refunded, currency, held);
         }).ToArray();
         return OrdersResult<IReadOnlyList<PaymentMethodTotalDto>>.Success(rows);
     }
@@ -230,8 +261,9 @@ public sealed partial class OrderService
             return range;
         var take = Math.Clamp(limit, 1, 50);
         var authorized = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
-        // The LIVE order set (the summary's: Cancelled/Rejected
-        // excluded — a cancelled order's items were never sold), read
+        // MVP-14: SOLD means Completed — pending/confirmed items are not
+        // sales yet, so best-sellers count finished orders only (the
+        // summary's SalesTotal set), read
         // from the item SNAPSHOTS through the parent-order correlation.
         // Grouping carries the snapshot name beside the id: one
         // MenuItemId carries one snapshot name per order, so a
@@ -242,7 +274,7 @@ public sealed partial class OrderService
                 && o.CreatedAtUtc >= fromUtc && o.CreatedAtUtc <= toUtc
                 && (branchId == null || o.BranchId == branchId)
                 && (authorized == null || authorized.Contains(o.BranchId))
-                && o.OrderStatus != OrderStatus.Cancelled && o.OrderStatus != OrderStatus.Rejected))
+                && o.OrderStatus == OrderStatus.Completed))
             .GroupBy(i => new { i.MenuItemId, i.ProductName, i.VariantName })
             .OrderByDescending(g => g.Sum(i => i.Quantity))
             .ThenByDescending(g => g.Sum(i => i.LineTotal))

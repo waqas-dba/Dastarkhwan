@@ -47,13 +47,34 @@ public sealed class CreateStaffOrderRequestValidator : AbstractValidator<CreateS
         RuleForEach(request => request.Lines)
             .SetValidator(new OrderLineRequestValidator());
 
-        RuleFor(request => request.CustomerName)
-            .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160)
+        // Q-05 (L3-09): a WalkIn is a counter sale — the customer is
+        // here now and handed the food now, so name/mobile are
+        // OPTIONAL (blank reads "Counter guest", no phone invented).
+        // Takeaway (collect later) and Delivery keep both mandatory:
+        // staff must be able to reach that customer. A supplied value
+        // still validates on every type.
+        RuleFor(request => request)
+            .Must(request => request.OrderType == OrderType.WalkIn
+                ? (request.CustomerName?.Trim().Length ?? 0) <= 160
+                : !string.IsNullOrWhiteSpace(request.CustomerName)
+                    && request.CustomerName.Trim().Length <= 160)
             .WithMessage("A customer name is required.");
 
-        RuleFor(request => request.CustomerPhone)
-            .Must(phone => OrdersPhone.Normalize(phone) is not null)
+        RuleFor(request => request)
+            .Must(request => request.OrderType == OrderType.WalkIn
+                ? string.IsNullOrWhiteSpace(request.CustomerPhone)
+                    || OrdersPhone.Normalize(request.CustomerPhone) is not null
+                : OrdersPhone.Normalize(request.CustomerPhone) is not null)
             .WithMessage("A valid Pakistani mobile number is required.");
+
+        // Q-05 (L3-09): WhatsApp + WalkIn is a contradiction — a
+        // WhatsApp order arrives by message (collect/delivery later),
+        // a walk-in is standing at the counter. Refuse the pair
+        // plainly instead of corrupting type reporting.
+        RuleFor(request => request)
+            .Must(request => !(request.Channel == OrderChannel.WhatsApp
+                && request.OrderType == OrderType.WalkIn))
+            .WithMessage("A WhatsApp order cannot be a walk-in. Choose takeaway or delivery, or change how it came to counter / phone.");
 
         // S-06 (L4-05): 16-char entropy floor — see OrderPlacementLimits.
         RuleFor(request => request.IdempotencyKey)

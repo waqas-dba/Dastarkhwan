@@ -56,6 +56,12 @@ public static class IdentityEndpointExtensions
         auth.MapPut("/me/profile", async (UpdateProfileRequest r, IAuthService s, CancellationToken ct) =>
                 (await s.UpdateProfileAsync(r, ct)).ToHttpResult())
             .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
+        // Bilingual tutorials Phase B: the platform member's OWN tutorial
+        // state, same service and shaping as the tenant plane. Like /me
+        // above, deliberately no plain RequireAuthorization — the platform
+        // group's PlatformBearer gate is the authorization, and the
+        // default (tenant) scheme would refuse platform sessions.
+        MapMyTutorials(auth, requireAuthorization: false);
         // Platform-plane captcha config (01 §4.9): platform login/MFA
         // accept captchaToken, so the platform sign-in page gets the
         // same public-safe config on its own plane instead of fetching
@@ -167,6 +173,33 @@ public static class IdentityEndpointExtensions
         return app;
     }
 
+    /// <summary>The /me/tutorials trio both planes answer with (design
+    /// 04 §3): GET state+progress, PUT partial state, PUT one progress
+    /// row. Writes carry the AuthPolicy rate limit like profile edits.
+    /// The tenant plane requires authorization explicitly; the platform
+    /// plane inherits its group's PlatformBearer gate instead (the /me
+    /// precedent), so only the flag differs.</summary>
+    private static void MapMyTutorials(RouteGroupBuilder auth, bool requireAuthorization)
+    {
+        var get = auth.MapGet("/me/tutorials", async (IUserTutorialService s, CancellationToken ct) =>
+            (await s.GetMyTutorialsAsync(ct)).ToHttpResult());
+        var putState = auth.MapPut("/me/tutorials",
+                async (UpdateUserTutorialsRequest r, IUserTutorialService s, CancellationToken ct) =>
+                    (await s.UpdateMyTutorialsAsync(r, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
+        var putProgress = auth.MapPut("/me/tutorials/{key}",
+                async (string key, UpdateUserTutorialProgressRequest r, IUserTutorialService s, CancellationToken ct) =>
+                    (await s.UpdateMyTutorialProgressAsync(key, r, ct)).ToHttpResult())
+            .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
+
+        if (requireAuthorization)
+        {
+            get.RequireAuthorization();
+            putState.RequireAuthorization();
+            putProgress.RequireAuthorization();
+        }
+    }
+
     /// <summary>The one captcha-config shaping both planes answer with:
     /// public-safe fields only; provider/site key are advertised only
     /// while captcha is enabled.</summary>
@@ -199,6 +232,13 @@ public static class IdentityEndpointExtensions
             .RequireAuthorization()
             .RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
 
+        // Bilingual tutorials Phase B: own-account tutorial state beside
+        // /me/profile. RequireAuthorization only — no permission key, no
+        // entitlement (help is not a plan feature; design 04 §3/§4) — so
+        // owners, employees and pre-tenant accounts all reach it. The
+        // platform plane mirrors these routes (MapPlatformAuth).
+        MapMyTutorials(auth, requireAuthorization: true);
+
         var limited = auth.MapGroup("").RequireRateLimiting(IdentityRateLimiting.AuthPolicy);
 
         // Public captcha configuration (B4): everything the sign-in widget
@@ -211,9 +251,11 @@ public static class IdentityEndpointExtensions
                 (IOptions<IdentityCaptchaOptions> captcha) => CaptchaConfig(captcha.Value))
             .AllowAnonymous();
 
-        // Login ALSO sets the dk_refresh cookie when the cookie session is
-        // enabled (Option A, D-1xx); the JSON body is unchanged, so existing
-        // bearer clients are unaffected.
+        // Login sets the dk_refresh cookie when the cookie session is
+        // enabled (Option A, D-1xx). FA-SEC-08: the refresh token is
+        // cookie-only — the JSON body carries accessToken/user and never
+        // a refreshToken field (excluded at the DTO), in both remember-me
+        // modes; the checkbox only chooses persistent vs session cookie.
         limited.MapPost("/login", async (LoginRequest r, IAuthService s, HttpContext http,
                 IOptions<IdentityCookieSessionOptions> cookieOptions, CancellationToken ct) =>
             {
@@ -476,6 +518,13 @@ public static class IdentityEndpointExtensions
     /// module's canonical access-denied ProblemDetails when the operation is
     /// not allowed — the endpoint-layer twin of the check UserService performs.
     /// </summary>
+    // FA-DB-01: HttpContext item key that establishes platform scope for
+    // the request. The literal is a cross-module contract with Access
+    // (AccessScopeContextItemKeys.PlatformScope); Identity may not
+    // reference Access for one constant, so the architecture parity test
+    // pins the two literals together (tenant_id precedent, F-11).
+    public const string PlatformScopeItemKey = "platform_scope";
+
     private static RouteHandlerBuilder RequireIdentityAdminOperation(this RouteHandlerBuilder builder, IdentityAdminOperation operation)
         => builder.AddEndpointFilter(async (context, next) =>
         {
@@ -483,7 +532,26 @@ public static class IdentityEndpointExtensions
             if (!await authorizer.IsAllowedAsync(operation, context.HttpContext.RequestAborted))
                 return Common.IdentityResult.Failure(IdentityErrors.AccessDenied(
                     "You do not have permission to perform this user-management operation.")).ToHttpResult();
-            return await next(context);
+            // Check-then-scope: platform scope exists only after the
+            // specific operation check passed. FA-DB-01 must-fix: the
+            // handler then runs in RLS system scope (the
+            // RequirePlatformScopePermissionFilter twin) — identity user
+            // administration is cross-tenant by design and the
+            // app.platform_scope leg admits only platform-plane Access
+            // SELECTs, so a limited identity.users.* staff member would
+            // otherwise see/write zero user rows under FORCE RLS.
+            // Unregistered (RLS disabled) = null = no-op.
+            var items = context.HttpContext.Items;
+            var hadPrevious = items.TryGetValue(PlatformScopeItemKey, out var previous);
+            items[PlatformScopeItemKey] = true;
+            using var system = context.HttpContext.RequestServices
+                .GetService<IIdentitySystemScope>()?.EnterSystem();
+            try { return await next(context); }
+            finally
+            {
+                if (hadPrevious) items[PlatformScopeItemKey] = previous;
+                else items.Remove(PlatformScopeItemKey);
+            }
         });
 
     /// <summary>

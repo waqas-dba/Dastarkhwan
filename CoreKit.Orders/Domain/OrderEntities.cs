@@ -119,6 +119,13 @@ public sealed class Order
     /// reusing the table name never rewrites order history. Null on
     /// non-dine-in and pre-snapshot orders (DTOs fall back to the
     /// live name for those).</summary>
+    /// <summary>Branch display name AS SOLD (Q-03/L12-11), frozen at
+    /// placement — renaming the branch never rewrites old receipts.
+    /// Null on pre-snapshot orders (projections fall back to the live
+    /// name for those, plainly).</summary>
+    public string? BranchNameSnapshot { get; set; }
+    /// <summary>Store display name as sold, beside BranchNameSnapshot.</summary>
+    public string? StoreNameSnapshot { get; set; }
     public string? TableNameSnapshot { get; set; }
     /// <summary>Section name as sold, beside TableNameSnapshot.</summary>
     public string? SectionNameSnapshot { get; set; }
@@ -154,6 +161,18 @@ public sealed class Order
     /// hashing discipline as IdempotencyFingerprint, over the narrower
     /// duplicate inputs. Null on orders placed before the field existed.</summary>
     public string? DuplicateLineHash { get; set; }
+    /// <summary>MVP-04 suspicious-order reasons frozen at placement:
+    /// comma-joined SuspiciousOrderReasons codes (duplicate /
+    /// excessive_quantity / excessive_total), null when nothing looked
+    /// unusual. FLAG ONLY — placement is never refused, held or
+    /// auto-cancelled for these; staff record a check outcome instead
+    /// (OrderSuspiciousReview) and the order follows the normal path.</summary>
+    public string? SuspiciousReasons { get; set; }
+    /// <summary>The earlier live order a duplicate flag matched (plain
+    /// value, no FK — history must survive either order's lifecycle).</summary>
+    public Guid? SuspiciousMatchedOrderId { get; set; }
+    /// <summary>Matched order's number as placed, for staff display.</summary>
+    public string? SuspiciousMatchedOrderNumber { get; set; }
     /// <summary>The customer record this order belongs to (A-01, D-131):
     /// a plain value, deliberately NO FK (the D-121 TableSessionId
     /// precedent) — the link is written inside the placement transaction
@@ -208,6 +227,19 @@ public sealed class OrderItem
     public int Quantity { get; set; }
     public decimal UnitPrice { get; set; }
     public decimal LineTotal { get; set; }
+    /// <summary>Q-03 (L12-05): undiscounted unit price AS SOLD (leg +
+    /// modifier deltas, the twin of UnitPrice). Null on pre-snapshot
+    /// orders / payload-less validation — receipts then show no
+    /// struck-through price rather than recomputing from live catalog.</summary>
+    public decimal? OriginalUnitPrice { get; set; }
+    /// <summary>Product discount type as frozen at placement (null =
+    /// none/unknown); value is percent or fixed amount as entered.</summary>
+    public ProductDiscountType? DiscountType { get; set; }
+    public decimal? DiscountValue { get; set; }
+    /// <summary>Deal saving per unit AS SOLD (components separately
+    /// minus the discounted deal leg); null when unknown/not positive
+    /// or not a deal — never recomputed after placement.</summary>
+    public decimal? SavingsAmount { get; set; }
     public string? Notes { get; set; }
     /// <summary>The product's prep notes AS SOLD (B-24, D-128): the
     /// product-level default frozen from the published snapshot at placement,

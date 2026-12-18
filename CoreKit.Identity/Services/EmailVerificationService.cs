@@ -1,4 +1,5 @@
 ﻿using CoreKit.Identity.Common;
+using CoreKit.Identity.Email;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
@@ -23,8 +24,7 @@ public sealed class EmailVerificationService : IEmailVerificationService
     private readonly IUserRepository _userRepository;
     private readonly IEmailVerificationTokenRepository _tokenRepository;
     private readonly ICurrentUserService _currentUser;
-    private readonly IIdentityEmailSender _sender;
-    private readonly IIdentityBackgroundWork _work;
+    private readonly IIdentityEmailQueue _queue;
     private readonly IdentityEmailVerificationOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<EmailVerificationService> _logger;
@@ -35,8 +35,7 @@ public sealed class EmailVerificationService : IEmailVerificationService
         IUserRepository userRepository,
         IEmailVerificationTokenRepository tokenRepository,
         ICurrentUserService currentUser,
-        IIdentityEmailSender sender,
-        IIdentityBackgroundWork work,
+        IIdentityEmailQueue queue,
         IOptions<IdentityEmailVerificationOptions> options,
         TimeProvider time,
         ILogger<EmailVerificationService> logger,
@@ -46,8 +45,7 @@ public sealed class EmailVerificationService : IEmailVerificationService
         _userRepository = userRepository;
         _tokenRepository = tokenRepository;
         _currentUser = currentUser;
-        _sender = sender;
-        _work = work;
+        _queue = queue;
         _options = options.Value;
         _time = time;
         _logger = logger;
@@ -72,35 +70,44 @@ public sealed class EmailVerificationService : IEmailVerificationService
         // one (silent success), so the response never reveals registered emails.
         var resendValidation = await _resendValidator.ValidateAsync(request, ct);
         if (!resendValidation.IsValid)
+        {
+            await PerformResendDecoyWorkAsync(ct);
             return Common.IdentityResult.Success();
+        }
 
         var email = request.Email.Trim();
         var normalized = IdentityNormalizer.NormalizeEmail(email);
         var userId = await _userRepository.FindUnconfirmedActiveIdByEmailAsync(normalized, ct);
         if (userId is { } id)
         {
-            // Everything after the lookup (token write, cooldown check, SMTP) runs in the background so the
-            // response time is the same for known and unknown addresses.
-            _work.TryEnqueue(async (sp, token) =>
+            // CTO-06: token write + durable queue insert happen inline (fast
+            // database writes; delivery is the dispatcher's job), so the mail
+            // cannot be lost to a shutdown or a full in-process queue. A
+            // failure is logged and swallowed: the answer stays silent
+            // success either way, revealing nothing about the address.
+            // Must-fix 5: enumerationSafe makes SendCore's early exits
+            // (cooldown, confirmed/inactive race) run decoy queue work so
+            // their shape matches the queued branch.
+            try
             {
-                if (sp.GetRequiredService<IEmailVerificationService>() is EmailVerificationService svc)
-                    await svc.SendForResendAsync(id, token);
-            });
+                await SendCoreAsync(id, enforceCooldown: true, ct, enumerationSafe: true);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogError(ex,
+                    "Queueing the verification email for user {UserId} failed ({ErrorKind}).",
+                    id, ex.GetType().Name);
+            }
+        }
+        else
+        {
+            // Unknown / already-confirmed / inactive: same-shape decoy work
+            // as the lookup + cooldown check + token write + queue insert
+            // the real branch performs (must-fix 5).
+            await PerformResendDecoyWorkAsync(ct);
         }
 
         return Common.IdentityResult.Success();
-    }
-
-    internal async Task SendForResendAsync(Guid userId, CancellationToken ct)
-    {
-        try
-        {
-            await SendCoreAsync(userId, enforceCooldown: true, ct);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogError(ex, "Sending the verification email for user {UserId} failed.", userId);
-        }
     }
 
     public async Task<Common.IdentityResult> VerifyAsync(VerifyEmailRequest request, CancellationToken ct = default)
@@ -127,19 +134,41 @@ public sealed class EmailVerificationService : IEmailVerificationService
         return Common.IdentityResult.Success();
     }
 
-    private async Task<Common.IdentityResult> SendCoreAsync(Guid userId, bool enforceCooldown, CancellationToken ct)
+    /// <summary>Must-fix 5: two decoy units approximate SendCore's shape
+    /// (user lookup + cooldown check + token replace + queue insert) for
+    /// resend branches that queue no mail.</summary>
+    private async Task PerformResendDecoyWorkAsync(CancellationToken ct)
+    {
+        await _queue.PerformDecoyWorkAsync(ct);
+        await _queue.PerformDecoyWorkAsync(ct);
+    }
+
+    private async Task<Common.IdentityResult> SendCoreAsync(
+        Guid userId, bool enforceCooldown, CancellationToken ct, bool enumerationSafe = false)
     {
         var user = await _userRepository.FindByIdAsync(userId, ct);
         if (user is null || !user.IsActive)
+        {
+            if (enumerationSafe) await _queue.PerformDecoyWorkAsync(ct);
             return IdentityErrors.NotFound("User");
+        }
 
         if (user.EmailConfirmed)
+        {
+            if (enumerationSafe) await _queue.PerformDecoyWorkAsync(ct);
             return IdentityErrors.Conflict("The email address is already confirmed.");
+        }
 
         var now = Now();
         if (enforceCooldown &&
             await _tokenRepository.HasCreatedSinceAsync(userId, now.AddSeconds(-_options.ResendCooldownSeconds), ct))
+        {
+            // Cooldown exit must cost like the token-write + queue-insert
+            // it skips, or resend timing reveals an unconfirmed account
+            // inside its cooldown window (must-fix 5).
+            if (enumerationSafe) await _queue.PerformDecoyWorkAsync(ct);
             return IdentityErrors.Validation("A verification email was sent a moment ago. Please wait before asking again.");
+        }
 
         var rawToken = OpaqueToken.Generate(32);
         var expiresAt = now.AddHours(_options.TokenHours);
@@ -156,12 +185,12 @@ public sealed class EmailVerificationService : IEmailVerificationService
 
         try
         {
-            await _sender.SendEmailVerificationAsync(
+            await _queue.EnqueueEmailVerificationAsync(
                 new EmailVerificationMessage(user.Id, user.Email, user.DisplayName, rawToken, expiresAt), ct);
         }
         catch
         {
-            // Do not let an unsent token lock the user behind the resend cooldown window.
+            // Do not let an unqueued token lock the user behind the resend cooldown window.
             try { await _tokenRepository.DeleteIfUnusedAsync(tokenEntity.Id, CancellationToken.None); }
             catch { /* Best-effort cleanup; original send exception must propagate. */ }
             throw;

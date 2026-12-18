@@ -532,7 +532,7 @@ public sealed class OrdersCustomerTests : IDisposable
         Assert.True(noted.IsSuccess, noted.Failure?.Code);
 
         var erased = await s.Service.EraseTenantCustomerDataAsync(
-            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true));
+            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true, Reason: "Owner request"));
         Assert.True(erased.IsSuccess, erased.Failure?.Code);
 
         var after = await _db.Customers.IgnoreQueryFilters().SingleAsync(x => x.Id == customer.Id);
@@ -550,7 +550,7 @@ public sealed class OrdersCustomerTests : IDisposable
 
         // A second erasure recognises the rows and leaves them as-is.
         var again = await s.Service.EraseTenantCustomerDataAsync(
-            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true));
+            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true, Reason: "Owner request"));
         Assert.True(again.IsSuccess, again.Failure?.Code);
         var still = await _db.Customers.IgnoreQueryFilters().SingleAsync(x => x.Id == customer.Id);
         Assert.Equal(after.NormalizedPhone, still.NormalizedPhone);
@@ -568,7 +568,7 @@ public sealed class OrdersCustomerTests : IDisposable
         await PlaceAsync(s, Staff(s, "cust-18b", phone: "03007654321", name: "Second Customer"));
 
         var erased = await s.Service.EraseTenantCustomerDataAsync(
-            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true));
+            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true, Reason: "Owner request"));
         Assert.True(erased.IsSuccess, erased.Failure?.Code);
 
         var rows = await _db.Customers.IgnoreQueryFilters()

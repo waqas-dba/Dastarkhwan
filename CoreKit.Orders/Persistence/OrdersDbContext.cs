@@ -45,6 +45,7 @@ public sealed class OrdersDbContext : DbContext
     public DbSet<OrderDataErasureLog> DataErasureLogs => Set<OrderDataErasureLog>();
     public DbSet<Customer> Customers => Set<Customer>();
     public DbSet<CustomerAddress> CustomerAddresses => Set<CustomerAddress>();
+    public DbSet<OrderSuspiciousReview> SuspiciousReviews => Set<OrderSuspiciousReview>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -139,6 +140,9 @@ public sealed class OrdersDbContext : DbContext
             // vocabularies (longest: "not_required" / "qr_only").
             e.Property(x => x.TableNameSnapshot).HasMaxLength(160);
             e.Property(x => x.SectionNameSnapshot).HasMaxLength(160);
+            // Q-03 (L12-11): identity snapshots, Store name lengths.
+            e.Property(x => x.BranchNameSnapshot).HasMaxLength(160);
+            e.Property(x => x.StoreNameSnapshot).HasMaxLength(160);
             e.Property(x => x.DineInVerificationOutcome).HasMaxLength(16);
             e.Property(x => x.DineInVerificationPolicy).HasMaxLength(16);
             e.Property(x => x.Total).HasPrecision(18, 2);
@@ -150,6 +154,12 @@ public sealed class OrdersDbContext : DbContext
             // Duplicate detection (D-126, B-15): the line-set hash the
             // 10-minute window probe matches on, indexed with branch+time.
             e.Property(x => x.DuplicateLineHash).HasMaxLength(64);
+            // MVP-04 suspicious queue: reason codes + matched order, and
+            // the queue index (tenant + reasons present is filtered in
+            // the service; branch/status narrow it further).
+            e.Property(x => x.SuspiciousReasons).HasMaxLength(120);
+            e.Property(x => x.SuspiciousMatchedOrderNumber).HasMaxLength(128);
+            e.HasIndex(x => new { x.TenantId, x.BranchId, x.OrderStatus, x.CreatedAtUtc });
             // S-01 (L4-01): hash-only public access credential (see the
             // entity). Unique where present — one live token per order,
             // and a hash collision across orders is structurally refused
@@ -193,6 +203,12 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.LineTotal).HasPrecision(18, 2);
             e.Property(x => x.Notes).HasMaxLength(500);
             e.Property(x => x.PrepNotes).HasMaxLength(1000);
+            // Q-03 (L12-05): price-history snapshot money columns;
+            // discount kind string-stored like every Orders enum.
+            e.Property(x => x.OriginalUnitPrice).HasPrecision(18, 2);
+            e.Property(x => x.DiscountType).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.DiscountValue).HasPrecision(18, 2);
+            e.Property(x => x.SavingsAmount).HasPrecision(18, 2);
             e.HasIndex(x => x.OrderId);
             e.HasMany(x => x.Modifiers).WithOne(x => x.OrderItem).HasForeignKey(x => x.OrderItemId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.DealComponents).WithOne(x => x.OrderItem).HasForeignKey(x => x.OrderItemId).OnDelete(DeleteBehavior.Cascade);
@@ -349,9 +365,26 @@ public sealed class OrdersDbContext : DbContext
             e.ToTable("ORD_CustomerAddresses"); e.HasKey(x => x.Id);
             e.Property(x => x.AddressText).HasMaxLength(1000).IsRequired();
             e.Property(x => x.DeliveryInstructions).HasMaxLength(1000);
+            e.Property(x => x.Latitude).HasPrecision(9, 6);
+            e.Property(x => x.Longitude).HasPrecision(9, 6);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => x.CustomerId);
             e.HasIndex(x => new { x.CustomerId, x.LastUsedAtUtc });
+        });
+        b.Entity<OrderSuspiciousReview>(e =>
+        {
+            // Classification (a) tenant-direct (MVP-04): the check audit
+            // is a tenant-owned root like ORD_Orders, fail-closed filter.
+            // Append-only; (TenantId, OrderId) serves detail history and
+            // the queue's NOT EXISTS probe.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("ORD_OrderSuspiciousReviews", t =>
+                t.HasCheckConstraint("CK_ORD_OrderSuspiciousReviews_Outcome",
+                    "\"Outcome\" IN ('Genuine','CancelledAsDuplicate','CustomerContacted')"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Outcome).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.Note).HasMaxLength(500);
+            e.HasIndex(x => new { x.TenantId, x.OrderId, x.CreatedAtUtc });
         });
         b.Entity<OrderCounter>(e =>
         {

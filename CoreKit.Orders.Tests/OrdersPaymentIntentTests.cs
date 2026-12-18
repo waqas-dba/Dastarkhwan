@@ -257,6 +257,42 @@ public sealed class OrdersPaymentIntentTests : IDisposable
         Assert.Equal("orders.not_found", result.Failure!.Code);
     }
 
+    [Fact]
+    public async Task Main_branch_route_refuses_when_another_branch_is_also_eligible()
+    {
+        // FA-RW-08: mandatory city/branch selection must not be bypassable
+        // through the short main-branch route in a multi-branch shop.
+        var s = Build();
+        _lookup.AddBranch(OrdersSeed.Slug, Guid.NewGuid(), "second", "Second Branch", isMain: false);
+
+        var result = await s.Service.PlacePublicOrderAtMainBranchAsync(
+            OrdersSeed.Slug, OrdersSeed.PublicRequest(s, "main-multi-1"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.branch_selection_required", result.Failure!.Code);
+        Assert.Equal(409, result.Failure.HttpStatus);
+        var page = await s.Service.ListOrdersAsync(new OrderListQuery());
+        Assert.Empty(page.Items); // nothing was placed at a guessed branch
+    }
+
+    [Fact]
+    public async Task Main_branch_route_ok_when_only_the_main_branch_is_eligible()
+    {
+        // FA-RW-08: exactly-one-eligible stays allowed — a second branch
+        // that is dine-in only does not make a takeaway order ambiguous.
+        var s = Build();
+        _validator.UnitPrices[s.BurgerItemId] = 790m;
+        _lookup.AddBranch(OrdersSeed.Slug, Guid.NewGuid(), "dine-only", "Dine Only",
+            isMain: false, dineInEnabled: true, takeawayEnabled: false, deliveryEnabled: false);
+
+        var result = await s.Service.PlacePublicOrderAtMainBranchAsync(
+            OrdersSeed.Slug, OrdersSeed.PublicRequest(s, "main-single-eligible-1", expectedTotal: 1580m));
+
+        Assert.True(result.IsSuccess, result.Failure?.Code);
+        var page = await s.Service.ListOrdersAsync(new OrderListQuery());
+        Assert.Equal(s.BranchId, Assert.Single(page.Items).BranchId);
+    }
+
     // ------------------------------------------------------------------ B-11
 
     [Fact]

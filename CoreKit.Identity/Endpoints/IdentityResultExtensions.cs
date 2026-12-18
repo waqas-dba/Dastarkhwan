@@ -1,4 +1,5 @@
 ﻿using Microsoft.AspNetCore.Http;
+using System.Linq;
 
 namespace CoreKit.Identity.Endpoints;
 
@@ -9,7 +10,7 @@ internal static class IdentityResultExtensions
         => result.IsSuccess ? (onSuccess?.Invoke() ?? Results.NoContent()) : Problem(result.Error!);
 
     public static IResult ToHttpResult<T>(this IdentityResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : Problem(result.Error!);
+        => result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : Problem(result.Error!);
 
     private static IResult Problem(Common.IdentityError error)
     {
@@ -20,11 +21,22 @@ internal static class IdentityResultExtensions
             statusCode: statusCode,
             title: title,
             type: $"urn:corekit:identity:error:{error.Code}",
-            extensions: new Dictionary<string, object?>
-            {
-                ["errorCode"] = error.Code,
-                ["traceId"] = System.Diagnostics.Activity.Current?.Id
-            });
+            extensions: Extensions(error));
+    }
+
+    /// <summary>OB-09: canonical extensions, plus the additive "errors"
+    /// field-error list on validation failures that carry one.</summary>
+    private static Dictionary<string, object?> Extensions(Common.IdentityError error)
+    {
+        var extensions = new Dictionary<string, object?>
+        {
+            ["errorCode"] = error.Code,
+            ["traceId"] = System.Diagnostics.Activity.Current?.Id
+        };
+        if (error.FieldErrors is { Count: > 0 } fieldErrors)
+            extensions["errors"] = fieldErrors
+                .Select(e => new { field = e.Field, message = e.Message }).ToArray();
+        return extensions;
     }
 
     private static (int StatusCode, string Title) MapErrorKind(IdentityErrorKind kind) => kind switch

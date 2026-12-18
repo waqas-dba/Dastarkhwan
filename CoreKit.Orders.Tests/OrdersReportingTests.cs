@@ -14,7 +14,8 @@ namespace CoreKit.Orders.Tests;
 /// existing summary. Every measure reuses the summary's definitions
 /// (Completed-only sales; collected = AmountPaid − AmountRefunded over
 /// live orders), payment-method totals bucket by the day the money
-/// MOVED, top products rank the live set's item snapshots, and staff
+/// MOVED, top products rank the Completed set's item snapshots
+/// (MVP-14: pending/confirmed items are not sales yet), and staff
 /// activity reads the already-recorded actor facts. All scenarios are
 /// driven through the real creation / transition / payment surfaces
 /// with the scenario clock moved between days — never seeded rows.
@@ -63,6 +64,21 @@ public sealed class OrdersReportingTests : IDisposable
         var paid = await s.Service.RecordPaymentAsync(order.Id,
             new RecordOrderPaymentRequest(order.Total, method, key));
         Assert.True(paid.IsSuccess, paid.Failure?.Code);
+    }
+
+    /// <summary>Drive a placed order to Completed through the real
+    /// transitions (Confirmed → Preparing → Ready → handed over →
+    /// Completed), the state MVP-14 top-products counts as sold.</summary>
+    private static async Task CompleteAsync(OrdersScenario s, OrderDetailDto order)
+    {
+        var confirmed = await OrdersSeed.TransitionAsync(s, order, OrderStatus.Confirmed);
+        var preparing = await OrdersSeed.TransitionAsync(s, confirmed, OrderStatus.Preparing);
+        var ready = await OrdersSeed.TransitionAsync(s, preparing, OrderStatus.Ready);
+        var handed = await s.Service.AdvanceFulfillmentAsync(ready.Id,
+            new AdvanceFulfillmentRequest(TargetStatus: FulfillmentStatus.HandedOver,
+                ExpectedConcurrencyStamp: ready.ConcurrencyStamp));
+        Assert.True(handed.IsSuccess, handed.Failure?.Code);
+        await OrdersSeed.TransitionAsync(s, handed.Value!, OrderStatus.Completed);
     }
 
     // -- Daily series ----------------------------------------------------
@@ -289,7 +305,7 @@ public sealed class OrdersReportingTests : IDisposable
     // -- Top products ---------------------------------------------------------
 
     [Fact]
-    public async Task Top_products_rank_by_quantity_over_live_orders_only()
+    public async Task Top_products_rank_by_quantity_over_completed_orders_only()
     {
         var s = Build();
         _validator.UnitPrices[s.FriesItemId] = 100m;
@@ -304,6 +320,14 @@ public sealed class OrdersReportingTests : IDisposable
         var third = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-3",
             new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 5)));
         Assert.True(third.IsSuccess, third.Failure?.Code);
+        await CompleteAsync(s, first.Value!);
+        await CompleteAsync(s, second.Value!);
+        await CompleteAsync(s, third.Value!);
+        // A still-pending order is not a sale yet (MVP-14): its 10 fries
+        // must not appear either.
+        var pending = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-pending",
+            new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 10)));
+        Assert.True(pending.IsSuccess, pending.Failure?.Code);
         // A cancelled order's items were never sold: its 10 burgers must
         // not appear anywhere in the ranking.
         var cancelled = await s.Service.CreateStaffOrderAsync(Lines(s, "tp-dead",
@@ -339,6 +363,7 @@ public sealed class OrdersReportingTests : IDisposable
             new OrderLineRequest(s.BurgerItemId, null, Array.Empty<Guid>(), 2),
             new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 2)));
         Assert.True(mixed.IsSuccess, mixed.Failure?.Code);
+        await CompleteAsync(s, mixed.Value!);
         var byRevenue = await s.Service.GetTopProductsAsync(From, To);
         Assert.True(byRevenue.IsSuccess, byRevenue.Failure?.Code);
         Assert.Equal(s.BurgerItemId, byRevenue.Value![0].MenuItemId);
@@ -354,6 +379,7 @@ public sealed class OrdersReportingTests : IDisposable
             new OrderLineRequest(s.BurgerItemId, null, Array.Empty<Guid>(), 1),
             new OrderLineRequest(s.FriesItemId, null, Array.Empty<Guid>(), 1)));
         Assert.True(order.IsSuccess, order.Failure?.Code);
+        await CompleteAsync(s, order.Value!);
 
         // 0 clamps up to 1; an oversized limit clamps to the [1, 50]
         // band and simply returns everything there is.

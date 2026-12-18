@@ -35,7 +35,9 @@ public sealed class OrdersMigrationSnapshotTests
         // D-131 (A-01): the customer record and its address book.
         "ORD_Customers", "ORD_CustomerAddresses",
         // Deals (2026-12-15): the deal composition snapshot on order lines.
-        "ORD_OrderItemDealComponents"
+        "ORD_OrderItemDealComponents",
+        // Suspicious-order review queue (2026-12-17 gaps stack).
+        "ORD_OrderSuspiciousReviews"
     };
 
     [Fact]
@@ -58,7 +60,7 @@ public sealed class OrdersMigrationSnapshotTests
     }
 
     [Fact]
-    public void TheOrdersSchemaCarriesExactlyTheThirteenOrdTables()
+    public void TheOrdersSchemaCarriesExactlyTheFourteenOrdTables()
     {
         foreach (var model in new[] { BuildSnapshotModel(), BuildLiveModel() })
         {

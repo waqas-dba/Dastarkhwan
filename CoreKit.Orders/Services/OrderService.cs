@@ -510,10 +510,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // placements construct this without it — no public credential
         // exists for those orders and they fail closed publicly.
         bool IssuePublicAccessToken = false,
-        // E-02: guest identity optional — set ONLY by the customer QR
-        // plane, where the table is the identity. Every other plane
-        // keeps the mandatory name + mobile legs below.
-        bool GuestIdentityOptional = false);
+        // E-02/Q-05: guest identity optional — the customer QR plane
+        // (the table is the identity) and staff WalkIn counter sales
+        // (the customer is here now). Every other plane/type keeps
+        // the mandatory name + mobile legs below.
+        bool GuestIdentityOptional = false,
+        // Q-03 (L12-11): branch/store display names AS SOLD, threaded
+        // from whichever plane resolved them; null only from a caller
+        // that cannot name them (receipt then falls back live).
+        string? BranchNameSnapshot = null,
+        string? StoreNameSnapshot = null);
 
     /// <summary>What the creation funnel returns: the order id, plus —
     /// public placements only — the access-token PLAINTEXT for the
@@ -570,13 +576,18 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
 
         var created = await CreateOrderAsync(new CreationInput(
             tenantId, store.StoreId, branch.BranchId, branch.Code,
-            request.Channel, request.OrderType, request.Lines, request.CustomerName,
+            request.Channel, request.OrderType, request.Lines, request.CustomerName ?? string.Empty,
             request.CustomerPhone, request.IdempotencyKey, ExpectedTotal: null,
             request.DeliveryAddress, request.DeliveryInstructions, request.Notes,
             ActorId, OrderActorKind.Staff,
             request.DiscountType, request.DiscountValue, request.DiscountReason,
             request.DeliveryLatitude, request.DeliveryLongitude,
-            PaymentIntent: request.PaymentIntent), ct);
+            PaymentIntent: request.PaymentIntent,
+            // Q-05 (L3-09): walk-in counter sale — identity optional
+            // (validator above enforces the same leg); every other
+            // staff type keeps name + mobile mandatory in the funnel.
+            GuestIdentityOptional: request.OrderType == OrderType.WalkIn,
+            BranchNameSnapshot: branch.Name, StoreNameSnapshot: store.Name), ct);
         if (!created.IsSuccess) return Fail<OrderDetailDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(created.Value!.Id, ct));
     }
@@ -603,6 +614,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     /// </summary>
     private IDisposable? EnterPublicSystemScope() => _rls?.EnterSystem();
 
+    /// <summary>Q-08 (L4-04): once slug/token resolution has named
+    /// the tenant, narrow the anonymous request from system scope
+    /// to that ONE tenant for the remainder. Nested resolver reads
+    /// that legitimately need system (Catalog/Store public legs)
+    /// re-enter it themselves and restore this scope on dispose;
+    /// Orders' own funnel/reads/writes run tenant-scoped, so a
+    /// missing app predicate cannot cross tenants under RLS.</summary>
+    private IDisposable? EnterPublicTenantScope(Guid tenantId) => _rls?.EnterTenant(tenantId);
+
     public async Task<OrdersResult<PublicOrderPlacementDto>> PlacePublicOrderAsync(
         string? slug, string? branchCode, PublicOrderRequest request, CancellationToken ct = default)
     {
@@ -621,6 +641,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var branch = await _publicLookup.GetPublicBranchIdentityAsync(slug, branchCode, ct);
         if (branch is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        using var tenantScope = EnterPublicTenantScope(store.TenantId);
 
         // D-123 (B-01): order-code lines are resolved to Guids BEFORE the
         // one creation funnel — everything downstream (eligibility, the
@@ -663,7 +684,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 ActorUserId: null, OrderActorKind.Customer,
                 DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude,
                 PaymentIntent: request.PaymentIntent,
-                IssuePublicAccessToken: true), ct);
+                IssuePublicAccessToken: true,
+                BranchNameSnapshot: branch.Name, StoreNameSnapshot: store.Name), ct);
         }
         catch
         {
@@ -675,15 +697,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (created.IsSuccess) antiSpamLease.Commit(); else antiSpamLease.Release();
         if (!created.IsSuccess)
         {
-            // Channel-ineligibility on the public plane collapses into the same
-            // generic not-found, so the surface stays no existence oracle.
-            // orders.delivery_out_of_area (D-120) deliberately does NOT
-            // collapse: it is not an existence signal — the customer addressed
-            // the branch themselves — so it passes through below like
-            // orders.price_changed.
-            if (created.Failure!.Code == "orders.channel_not_eligible")
-                return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
-            return Fail<PublicOrderPlacementDto>(created.Failure.Code, created.Failure.Message, created.Failure.HttpStatus);
+            // E-09: eligibility refusals pass through with their real
+            // reason (orders.branch_closed / orders.channel_not_eligible)
+            // — the store/branch already resolved publicly above, so this
+            // is no existence oracle, and a shop that closed mid-checkout
+            // must never read as "could not be found". Unknown/hidden
+            // stores still answer the identical not-found before here.
+            return Fail<PublicOrderPlacementDto>(created.Failure!.Code, created.Failure.Message, created.Failure.HttpStatus);
+            // OB-06: orders.delivery_out_of_area / delivery_area_not_set
+            // pass through the same way — shop configuration the customer
+            // can act on, not an existence signal.
         }
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .FirstAsync(x => x.Id == created.Value!.Id, ct);
@@ -709,6 +732,23 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var main = await _publicLookup.GetPublicMainBranchIdentityAsync(slug, ct);
         if (main is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
+        // FA-RW-08: the short route must not bypass mandatory city/branch
+        // selection (D-159). It may only guess the branch when exactly
+        // ONE Active branch is eligible for the requested order type and
+        // that branch is the main one; a multi-branch shop answers a
+        // plain branch-selection refusal and the customer orders through
+        // the canonical branch route the gate confirmed. A lookup that
+        // cannot list branches fails closed the same way.
+        var branches = await _publicLookup.GetPublicBranchIdentitiesAsync(slug, ct);
+        var eligible = branches?.Where(b => request.OrderType switch
+        {
+            OrderType.Delivery => b.DeliveryEnabled,
+            OrderType.Takeaway => b.TakeawayEnabled,
+            _ => true,
+        }).ToArray();
+        if (eligible is null || eligible.Length != 1 || eligible[0].BranchId != main.BranchId)
+            return Fail<PublicOrderPlacementDto>("orders.branch_selection_required",
+                "Please choose your branch before ordering.", 409);
         return await PlacePublicOrderAsync(slug, main.Code, request, ct);
     }
 
@@ -846,7 +886,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var eligibility = await _availability.GetBranchChannelEligibilityAsync(
             input.TenantId, input.BranchId, branchChannel, UtcNow, ct);
         if (eligibility is null || !eligibility.IsEligible)
-            return Fail<CreatedOrder?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+            return EligibilityRefusal<CreatedOrder?>(eligibility, branchChannel,
+                staffPlane: input.ActorKind == OrderActorKind.Staff);
         // D-115 (N-03): a Delivery order must pass the DELIVERY legs as well,
         // whatever channel it arrived on. Previously a WhatsApp order with
         // OrderType=Delivery checked only the WhatsAppOrdering legs, so a
@@ -860,7 +901,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             var deliveryEligibility = await _availability.GetBranchChannelEligibilityAsync(
                 input.TenantId, input.BranchId, BranchChannel.Delivery, UtcNow, ct);
             if (deliveryEligibility is null || !deliveryEligibility.IsEligible)
-                return Fail<CreatedOrder?>("orders.channel_not_eligible", "This branch cannot accept orders for this channel right now.", 409);
+                return EligibilityRefusal<CreatedOrder?>(deliveryEligibility, BranchChannel.Delivery,
+                    staffPlane: input.ActorKind == OrderActorKind.Staff);
         }
 
         // -- Ordering settings (D-118): the branch's delivery fee and the
@@ -944,6 +986,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                         "A delivery location is required for this branch.", 400),
                     "out_of_area" => Fail<CreatedOrder?>("orders.delivery_out_of_area",
                         "The delivery address is outside this branch's delivery area.", 409),
+                    // E-04/OB-06: delivery on, no live area — fail
+                    // closed, never unlimited. Not an existence signal.
+                    "no_delivery_area" or "delivery_area_not_set" =>
+                        Fail<CreatedOrder?>("orders.delivery_area_not_set",
+                        "This branch has not set its delivery area yet, so delivery orders cannot be taken.", 409),
                     _ => Fail<CreatedOrder?>("orders.channel_not_eligible",
                         "This branch cannot accept orders for this channel right now.", 409),
                 };
@@ -1087,12 +1134,34 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var windowStart = UtcNow.AddMinutes(-10);
         // E-02: no phone = no duplicate identity to match on — two
         // anonymous tables ordering the same food are not duplicates
-        // of each other, so the probe runs only with a real phone.
-        var isPossibleDuplicate = phone is not null
-            && await _db.Orders.IgnoreQueryFilters().AsNoTracking().AnyAsync(
-                x => x.TenantId == input.TenantId && x.BranchId == input.BranchId
-                    && x.CustomerPhone == phone && x.DuplicateLineHash == duplicateHash
-                    && x.CreatedAtUtc >= windowStart && x.CreatedAtUtc <= UtcNow, ct);
+        // of each other, so the probe only matches a real phone.
+        // MVP-04 tuning (L5-19): only a LIVE match flags — a cancelled,
+        // rejected or completed earlier order is not evidence this one is
+        // a repeat (genuine reorders after finishing must not false-flag),
+        // and an identical round inside the SAME table session is the
+        // table ordering again, not a duplicate. The matched order is
+        // kept so staff can open it from the queue/detail.
+        var duplicateMatch = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == input.TenantId && x.BranchId == input.BranchId
+                && phone != null && x.CustomerPhone == phone && x.DuplicateLineHash == duplicateHash
+                && x.CreatedAtUtc >= windowStart && x.CreatedAtUtc <= UtcNow
+                && x.OrderStatus != OrderStatus.Cancelled
+                && x.OrderStatus != OrderStatus.Rejected
+                && x.OrderStatus != OrderStatus.Completed
+                && (input.TableSessionId == null || x.TableSessionId != input.TableSessionId))
+            .OrderByDescending(x => x.CreatedAtUtc)
+            .Select(x => new { x.Id, x.OrderNumber })
+            .FirstOrDefaultAsync(ct);
+        var isPossibleDuplicate = duplicateMatch is not null;
+        // MVP-04 reason codes, frozen at placement. Advisory only: the
+        // order is placed exactly as an unflagged one (never auto-reject).
+        var suspiciousReasons = new List<string>();
+        if (isPossibleDuplicate) suspiciousReasons.Add(SuspiciousOrderReasons.Duplicate);
+        if (_options.SuspiciousQuantityThreshold > 0
+            && input.Lines.Sum(l => (long)l.Quantity) >= _options.SuspiciousQuantityThreshold)
+            suspiciousReasons.Add(SuspiciousOrderReasons.ExcessiveQuantity);
+        if (_options.SuspiciousTotalThreshold > 0 && total >= _options.SuspiciousTotalThreshold)
+            suspiciousReasons.Add(SuspiciousOrderReasons.ExcessiveTotal);
 
         var now = UtcNow;
         // S-01 (L4-01): mint the public access token inside the funnel so
@@ -1117,7 +1186,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // "Table guest" to staff (the table snapshot names which
             // table); no phone is stored as empty, never invented.
             CustomerName = string.IsNullOrWhiteSpace(input.CustomerName)
-                ? "Table guest" : input.CustomerName.Trim(),
+                ? input.OrderType == OrderType.WalkIn ? "Counter guest" : "Table guest"
+                : input.CustomerName.Trim(),
             CustomerPhone = phone ?? string.Empty,
             DeliveryAddress = input.OrderType == OrderType.Delivery ? input.DeliveryAddress?.Trim() : null,
             DeliveryInstructions = input.OrderType == OrderType.Delivery ? input.DeliveryInstructions?.Trim() : null,
@@ -1157,6 +1227,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             TableId = input.TableId,
             // Table + verification snapshots (2026-12-16): frozen at
             // placement; no raw guest coordinates anywhere on the row.
+            BranchNameSnapshot = input.BranchNameSnapshot,
+            StoreNameSnapshot = input.StoreNameSnapshot,
             TableNameSnapshot = input.TableNameSnapshot,
             SectionNameSnapshot = input.SectionNameSnapshot,
             DineInVerificationOutcome = input.DineInVerificationOutcome,
@@ -1172,6 +1244,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             // staged below and the staff detail projection.
             IsPossibleDuplicate = isPossibleDuplicate,
             DuplicateLineHash = duplicateHash,
+            SuspiciousReasons = suspiciousReasons.Count == 0
+                ? null : string.Join(",", suspiciousReasons),
+            SuspiciousMatchedOrderId = duplicateMatch?.Id,
+            SuspiciousMatchedOrderNumber = duplicateMatch?.OrderNumber,
             Currency = validation.Currency ?? "PKR",
             AmountPaid = 0m,
             CreatedByUserId = input.ActorUserId,
@@ -1221,6 +1297,18 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 Notes = string.IsNullOrWhiteSpace(requestLine.Notes) ? null : requestLine.Notes.Trim(),
                 // B-24: prep notes frozen in the same snapshot read.
                 PrepNotes = line.PrepNotes ?? menuItem?.PrepNotes,
+                // Q-03 (L12-05): price history frozen from the
+                // validator's same read; kind mapped by name (the two
+                // Contracts projects declare mirror enums).
+                OriginalUnitPrice = line.OriginalUnitPrice,
+                DiscountType = line.DiscountType switch
+                {
+                    CatalogDiscountType.Percentage => ProductDiscountType.Percentage,
+                    CatalogDiscountType.FixedAmount => ProductDiscountType.FixedAmount,
+                    _ => null,
+                },
+                DiscountValue = line.DiscountValue,
+                SavingsAmount = line.SavingsAmount,
             };
             if (line.Modifiers is not null)
             {
@@ -1614,6 +1702,73 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _ => CatalogChannel.Takeaway,
     };
 
+    /// <summary>E-09: name the real eligibility leg instead of one
+    /// remedy-blind refusal. Staff plane (trusted): distinct codes —
+    /// orders.channel_not_in_plan / orders.channel_switched_off /
+    /// orders.branch_closed — and a plain sentence naming every failed
+    /// leg, so staff know whether to fix the plan, switch the channel
+    /// on, or wait for opening. Public plane: the closed leg is distinct
+    /// (orders.branch_closed with the next opening in branch time — the
+    /// customer already addressed this branch and its open state is
+    /// already public, so this is no existence oracle), while the
+    /// entitlement/configuration legs stay collapsed into
+    /// orders.channel_not_eligible so plan state never leaks publicly;
+    /// that code now passes through to the customer as the truthful
+    /// "cannot take this kind of order" instead of a fake not-found.
+    /// A null verdict (composition failure) keeps the generic refusal.</summary>
+    private OrdersResult<T> EligibilityRefusal<T>(
+        BranchChannelEligibilityDto? eligibility, BranchChannel channel, bool staffPlane)
+    {
+        if (eligibility is null)
+            return Fail<T>("orders.channel_not_eligible",
+                "This branch cannot accept orders for this channel right now.", 409);
+        var channelName = channel switch
+        {
+            BranchChannel.DineIn => "Dine-in ordering",
+            BranchChannel.Delivery => "Delivery",
+            BranchChannel.WhatsAppOrdering => "WhatsApp ordering",
+            _ => "Takeaway ordering",
+        };
+        var closedWords = eligibility.NextOpeningUtc is { } opens
+            ? $"This branch is closed now. It opens {OpensAtWords(opens, eligibility.Timezone)}."
+            : "This branch is closed now.";
+        if (!staffPlane)
+        {
+            return !eligibility.IsOpen && eligibility.IsEntitled && eligibility.IsConfigured
+                ? Fail<T>("orders.branch_closed", closedWords, 409)
+                : Fail<T>("orders.channel_not_eligible",
+                    "This shop cannot take this kind of order right now. Please call the shop.", 409);
+        }
+        var legs = new List<string>();
+        if (!eligibility.IsEntitled) legs.Add($"{channelName} is not in your plan.");
+        if (!eligibility.IsConfigured) legs.Add($"{channelName} is switched off for this branch.");
+        if (!eligibility.IsOpen) legs.Add(closedWords);
+        var code = !eligibility.IsEntitled
+            ? "orders.channel_not_in_plan"
+            : !eligibility.IsConfigured
+                ? "orders.channel_switched_off"
+                : "orders.branch_closed";
+        return Fail<T>(code, string.Join(" ", legs), 409);
+    }
+
+    /// <summary>"5:00 pm" today, "Mon 9:00 am" another day — always in the
+    /// branch's timezone (E-10), never the server's or the device's.
+    /// Falls back to UTC only when the zone cannot be resolved.</summary>
+    private string OpensAtWords(DateTime nextOpeningUtc, string? timezone)
+    {
+        var zone = timezone is not null
+            && TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out var found)
+            ? found : TimeZoneInfo.Utc;
+        var openingLocal = TimeZoneInfo.ConvertTimeFromUtc(
+            DateTime.SpecifyKind(nextOpeningUtc, DateTimeKind.Utc), zone);
+        var nowLocal = TimeZoneInfo.ConvertTimeFromUtc(UtcNow, zone);
+        var hour = openingLocal.Hour % 12 == 0 ? 12 : openingLocal.Hour % 12;
+        var time = $"{hour}:{openingLocal.Minute:00} {(openingLocal.Hour >= 12 ? "pm" : "am")}";
+        return openingLocal.Date == nowLocal.Date
+            ? time
+            : $"{openingLocal.DayOfWeek.ToString()[..3]} {time}";
+    }
+
     // ---------------------------------------------------------------------------
     // Reads
     // ---------------------------------------------------------------------------
@@ -1717,11 +1872,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             .Select(g => new { Status = g.Key, Count = g.Count() })
             .ToListAsync(ct);
         int Of(OrderStatus status) => grouped.FirstOrDefault(g => g.Status == status)?.Count ?? 0;
+        var needsCheck = await q.CountAsync(x =>
+            (x.SuspiciousReasons != null || x.IsPossibleDuplicate)
+            && x.OrderStatus != OrderStatus.Completed
+            && x.OrderStatus != OrderStatus.Rejected
+            && x.OrderStatus != OrderStatus.Cancelled
+            && !_db.SuspiciousReviews.Any(r => r.OrderId == x.Id), ct);
         return OrdersResult<OrderStatusCountsDto>.Success(new OrderStatusCountsDto(
             Of(OrderStatus.PendingConfirmation), Of(OrderStatus.Confirmed),
             Of(OrderStatus.Preparing), Of(OrderStatus.Ready),
             Of(OrderStatus.Completed), Of(OrderStatus.Rejected),
-            Of(OrderStatus.Cancelled)));
+            Of(OrderStatus.Cancelled), needsCheck));
     }
 
     public async Task<OrdersResult<OrderDetailDto>> GetOrderAsync(Guid orderId, CancellationToken ct = default)
@@ -1740,13 +1901,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     /// tenant list, the platform-support list (D-127, B-17) and the CSV
     /// export (D-127, B-19) all run over exactly these predicates, so a
     /// filter means the same thing on every surface that accepts it.</summary>
-    private static IQueryable<Order> ApplyListFilters(IQueryable<Order> q, OrderListQuery query)
+    private IQueryable<Order> ApplyListFilters(IQueryable<Order> q, OrderListQuery query)
     {
         if (query.Status is { } status) q = q.Where(x => x.OrderStatus == status);
         // A-04 (D-130): the payment-status leg — "unpaid bills" is the
         // list (and, through this shared method, the export) filtered
         // to PaymentStatus.Unpaid.
         if (query.PaymentStatus is { } paymentStatus) q = q.Where(x => x.PaymentStatus == paymentStatus);
+        // MVP-04 Needs-check queue: flagged, not yet checked, still live.
+        // A checked or finished order leaves the queue; its flag + check
+        // history remain on the detail.
+        if (query.NeedsCheck == true)
+            q = q.Where(x => (x.SuspiciousReasons != null || x.IsPossibleDuplicate)
+                && x.OrderStatus != OrderStatus.Completed
+                && x.OrderStatus != OrderStatus.Rejected
+                && x.OrderStatus != OrderStatus.Cancelled
+                && !_db.SuspiciousReviews.Any(r => r.OrderId == x.Id));
         if (query.Channel is { } channel) q = q.Where(x => x.Channel == channel);
         if (query.OrderType is { } type) q = q.Where(x => x.OrderType == type);
         if (query.BranchId is { } branchId) q = q.Where(x => x.BranchId == branchId);
@@ -1755,7 +1925,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (!string.IsNullOrWhiteSpace(query.Search))
         {
             var search = query.Search.Trim();
-            q = q.Where(x => x.OrderNumber.Contains(search) || x.CustomerPhone.Contains(search));
+            // MVP-16: search by customer name and table too.
+            q = q.Where(x => x.OrderNumber.Contains(search) || x.CustomerPhone.Contains(search)
+                || x.CustomerName.Contains(search)
+                || (x.TableNameSnapshot != null && x.TableNameSnapshot.Contains(search)));
         }
         return q;
     }
@@ -1901,7 +2074,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             DiscountAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DiscountAmount, ct) ?? 0m,
             TaxAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.TaxAmount, ct) ?? 0m,
             DeliveryChargeTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DeliveryCharge, ct) ?? 0m,
-            ServiceChargeAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.ServiceChargeAmount, ct) ?? 0m);
+            ServiceChargeAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.ServiceChargeAmount, ct) ?? 0m,
+            // MVP-14 due/unfinished split of OutstandingAmount.
+            OutstandingDueAmount: await q.Where(x => x.OrderStatus == OrderStatus.Completed)
+                .SumAsync(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded)), ct) ?? 0m,
+            OutstandingUnfinishedAmount: await live.Where(x => x.OrderStatus != OrderStatus.Completed)
+                .SumAsync(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded)), ct) ?? 0m);
         return OrdersResult<OrderSummaryReportDto>.Success(report);
     }
 
@@ -1990,6 +2168,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // ActorKind = Customer.
         if (to == OrderStatus.Cancelled)
             StageNotification(order, OrderNotificationKind.OrderCancelled);
+        // MVP-15: rejected + ready join the staff inbox in the same save.
+        if (to == OrderStatus.Rejected)
+            StageNotification(order, OrderNotificationKind.OrderRejected);
+        if (to == OrderStatus.Ready)
+            StageNotification(order, OrderNotificationKind.OrderReady);
         _db.OrderStatusHistory.Add(new OrderStatusHistory
         {
             Id = Guid.NewGuid(),
@@ -2255,6 +2438,28 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<OrderDetailDto>("orders.invalid_amount",
                 "The refund exceeds the collected amount that has not already been refunded.", 400);
 
+        // Q-06 review: resolve the closed-session reopen BEFORE any
+        // mutation. If a new live sitting already occupies the
+        // table, reopening the old one to BillRequested would hit
+        // the one-live-session-per-table unique index and roll the
+        // whole refund back as a 500. Refuse plainly instead —
+        // nothing recorded, staff close the new sitting first and
+        // then record the refund (which reopens the old sitting).
+        TableSession? refundSession = null;
+        var reopeningClosedSession = false;
+        if (order.TableSessionId is { } sessionId
+            && order.Total - (order.AmountPaid - (order.AmountRefunded + request.Amount)) > 0)
+        {
+            refundSession = await _db.TableSessions.IgnoreQueryFilters()
+                .FirstOrDefaultAsync(x => x.TenantId == order.TenantId && x.Id == sessionId, ct);
+            if (refundSession is { Status: TableSessionStatus.Closed })
+            {
+                reopeningClosedSession = true;
+                if (await LiveSessionOccupiesTableAsync(order.TenantId, refundSession.TableId, refundSession.Id, ct))
+                    return RefundTableOccupiedFail();
+            }
+        }
+
         _db.OrderPayments.Add(new OrderPayment
         {
             Id = Guid.NewGuid(),
@@ -2270,6 +2475,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         order.AmountRefunded += request.Amount;
         if (order.AmountRefunded >= order.AmountPaid && order.AmountPaid > 0)
             order.PaymentStatus = PaymentStatus.Refunded;
+        // Q-06 (L5-09): a refund that reopens a balance on a CLOSED
+        // table session must not strand it invisibly — the sitting
+        // returns to BillRequested (staff-visible, bill readable, no
+        // new orders) until staff re-collect and close it again.
+        // Same save as the refund, so the two never diverge. (The
+        // occupied-table refusal above already ran; the save-race
+        // leg is in the DbUpdateException catch below.)
+        if (reopeningClosedSession && refundSession is not null)
+        {
+            refundSession.Status = TableSessionStatus.BillRequested;
+            refundSession.BillRequestedAtUtc = UtcNow;
+            refundSession.ClosedAtUtc = null;
+            refundSession.ClosedByUserId = null;
+            refundSession.UpdatedAtUtc = UtcNow;
+            refundSession.ConcurrencyStamp = Guid.NewGuid();
+        }
         order.UpdatedAtUtc = UtcNow;
         order.ConcurrencyStamp = Guid.NewGuid();
         try
@@ -2282,8 +2503,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<OrderDetailDto>("orders.concurrency_conflict",
                 "The order was changed by someone else; reload and retry.", 409);
         }
-        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        catch (DbUpdateException)
         {
+            // Two known races land here: the idempotency-key insert
+            // race (a winner refund row exists) and — Q-06 review —
+            // a new sitting opening on the table between the
+            // occupied pre-check and this save, so reopening the
+            // closed sitting hits the one-live-session index. Both
+            // answer plainly; anything else rethrows untouched.
+            var tenantId = order.TenantId;
+            var orderType = order.OrderType;
             _db.ChangeTracker.Clear();
             var winner = await _db.OrderPayments.AsNoTracking()
                 .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
@@ -2292,10 +2521,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 if (winner.Status != PaymentStatus.Refunded || !SameRefundDetails(winner, request))
                     return Fail<OrderDetailDto>("orders.idempotency_conflict",
                         "Idempotency key was already used with different payment details.", 409);
-                if (order.OrderType == OrderType.Delivery)
-                    await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
+                if (orderType == OrderType.Delivery)
+                    await OnOrderRefundedNonFatalAsync(tenantId, orderId, ct);
                 return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct));
             }
+            if (reopeningClosedSession && refundSession is not null
+                && await LiveSessionOccupiesTableAsync(tenantId, refundSession.TableId, refundSession.Id, ct))
+                return RefundTableOccupiedFail();
             throw;
         }
         // L4 F-1: the refund committed — reopen the COD lifecycle so the
@@ -2304,6 +2536,23 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
+
+    /// <summary>Q-06 review: is another LIVE sitting (Open or
+    /// BillRequested) on this table, so a closed sitting cannot be
+    /// reopened beside it (one-live-session-per-table index)?</summary>
+    private Task<bool> LiveSessionOccupiesTableAsync(
+        Guid tenantId, Guid tableId, Guid exceptSessionId, CancellationToken ct) =>
+        _db.TableSessions.IgnoreQueryFilters().AsNoTracking().AnyAsync(x =>
+            x.TenantId == tenantId && x.TableId == tableId && x.Id != exceptSessionId
+            && (x.Status == TableSessionStatus.Open || x.Status == TableSessionStatus.BillRequested), ct);
+
+    /// <summary>Q-06 review: the plain occupied-table refund
+    /// refusal — nothing was recorded; the refund can be recorded
+    /// once the new sitting is closed.</summary>
+    private static OrdersResult<OrderDetailDto> RefundTableOccupiedFail() =>
+        Fail<OrderDetailDto>("orders.refund_table_occupied",
+            "This refund cannot be recorded yet: the order's table sitting is closed and a new sitting is using the table now. Close the new sitting first, then record the refund.",
+            409);
 
     /// <summary>Whether a stored REFUND row is the same recording a replayed
     /// refund request describes (§14): amount, method and reference, with the
@@ -2342,6 +2591,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         var order = await FindPublicOrderAsync(slug, orderNumber, phone, accessToken, ct);
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
+        using var tenantScope = EnterPublicTenantScope(order.TenantId);
         return OrdersResult<PublicOrderStatusDto>.Success(new PublicOrderStatusDto(
             order.OrderNumber, order.OrderStatus, order.PaymentStatus,
             await ComposedFulfillmentAsync(order, ct),
@@ -2419,6 +2669,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             slug, orderNumber, phone, accessToken, ct);
         if (order is null)
             return Fail<PublicOrderReceiptDto>(NotFoundCode, "The order was not found.", 404);
+        using var tenantScope = EnterPublicTenantScope(order.TenantId);
         var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
         // Trusted table context (public-ordering program): a dine-in
         // order's table NAME, resolved server-side from the order's
@@ -2431,9 +2682,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             ? await ResolveTableNameAsync(order, ct)
             : null;
         return OrdersResult<PublicOrderReceiptDto>.Success(new PublicOrderReceiptDto(
-            order.OrderNumber, branch?.Name ?? string.Empty,
-            // B9: StoreName from the receipt identity (profile collapses when unpublic).
-            StoreName: receiptStore?.Name ?? string.Empty,
+            order.OrderNumber,
+            // Q-03 (L12-11): identity AS SOLD first; live names only
+            // for pre-snapshot orders. BranchCode stays the live
+            // stable code (immutable by design).
+            order.BranchNameSnapshot ?? branch?.Name ?? string.Empty,
+            StoreName: order.StoreNameSnapshot ?? receiptStore?.Name ?? string.Empty,
             order.OrderType, order.OrderStatus, order.PaymentStatus,
             order.Items.Select(ProjectPublicItem).ToArray(),
             order.Subtotal, order.DiscountAmount, order.TaxRatePercent, order.TaxAmount,
@@ -2487,6 +2741,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             request.AccessToken, ct, tracked: true);
         if (order is null)
             return Fail<PublicOrderStatusDto>(NotFoundCode, "The order was not found.", 404);
+        using var tenantScope = EnterPublicTenantScope(order.TenantId);
         // Dine-in exclusion (D-129): a session order is one line of a
         // running bill staff manage; cancelling it from the public plane
         // would corrupt the bill's bookkeeping — the session/staff path
@@ -2591,6 +2846,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             || !PublicOrderAccessToken.IsWellFormed(accessToken))
             return null;
         var number = orderNumber.Trim();
+        using var tenantScope = EnterPublicTenantScope(store.TenantId);
         var query = _db.Orders.IgnoreQueryFilters();
         if (!tracked)
             query = query.AsNoTracking()
@@ -2623,6 +2879,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             || !PublicOrderAccessToken.IsWellFormed(accessToken))
             return (null, null);
         var number = orderNumber.Trim();
+        using var tenantScope = EnterPublicTenantScope(store.TenantId);
         var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
             .Include(x => x.Items).ThenInclude(i => i.Modifiers)
             .Include(x => x.Items).ThenInclude(i => i.DealComponents)
@@ -2679,7 +2936,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id)
                 .Select(c => new PublicOrderReceiptDealComponentDto(c.ComponentName, c.Quantity))
                 .ToArray()
-            : null);
+            : null,
+        OriginalUnitPrice: i.OriginalUnitPrice,
+        DiscountType: i.DiscountType,
+        DiscountValue: i.DiscountValue,
+        SavingsAmount: i.SavingsAmount);
 
     private static OrderItemDto ProjectItem(OrderItem i) => new(
         i.Id, i.MenuItemId, i.VariantId, i.ProductName, i.VariantName,
@@ -2695,7 +2956,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         DealComponents: i.DealComponents
             .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id)
             .Select(c => new OrderItemDealComponentDto(c.ComponentName, c.Quantity))
-            .ToArray());
+            .ToArray(),
+        OriginalUnitPrice: i.OriginalUnitPrice,
+        DiscountType: i.DiscountType,
+        DiscountValue: i.DiscountValue,
+        SavingsAmount: i.SavingsAmount);
 
     /// <summary>Composed fulfilment for DTOs: pickup orders report their
     /// stored pickup value; delivery orders report the Delivery job
@@ -2735,6 +3000,46 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private async Task<IReadOnlyList<OrderSummaryDto>> EnrichSummariesAsync(
         Guid tenantId, IReadOnlyList<OrderSummaryDto> rows, CancellationToken ct)
     {
+        // MVP-16: branch labels (distinct branches on the page only).
+        if (rows.Count > 0)
+        {
+            var names = new Dictionary<Guid, string?>();
+            foreach (var bid in rows.Select(r => r.BranchId).Distinct())
+                names[bid] = (await _branches.GetBranchAsync(tenantId, bid, ct))?.Name;
+            rows = rows.Select(r => r with { BranchName = names.GetValueOrDefault(r.BranchId) }).ToArray();
+        }
+        // MVP-04: suspicious reasons + queue state for the page in two
+        // batch reads (flags, then which flagged orders were checked).
+        if (rows.Count > 0)
+        {
+            var ids = rows.Select(r => r.Id).ToArray();
+            var flags = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.TenantId == tenantId && ids.Contains(x.Id)
+                    && (x.SuspiciousReasons != null || x.IsPossibleDuplicate))
+                .Select(x => new { x.Id, x.SuspiciousReasons, x.IsPossibleDuplicate, x.SuspiciousMatchedOrderNumber })
+                .ToListAsync(ct);
+            if (flags.Count > 0)
+            {
+                var flagById = flags.ToDictionary(f => f.Id);
+                var checkedIds = (await _db.SuspiciousReviews.IgnoreQueryFilters().AsNoTracking()
+                    .Where(r => r.TenantId == tenantId && ids.Contains(r.OrderId))
+                    .Select(r => r.OrderId).Distinct().ToListAsync(ct)).ToHashSet();
+                rows = rows.Select(r =>
+                {
+                    if (!flagById.TryGetValue(r.Id, out var f)) return r;
+                    var reasons = !string.IsNullOrWhiteSpace(f.SuspiciousReasons)
+                        ? f.SuspiciousReasons.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        : new[] { SuspiciousOrderReasons.Duplicate };
+                    return r with
+                    {
+                        SuspiciousReasons = reasons,
+                        SuspiciousMatchedOrderNumber = f.SuspiciousMatchedOrderNumber,
+                        NeedsSuspiciousCheck = !checkedIds.Contains(r.Id)
+                            && !IsTerminalForSuspiciousQueue(r.Status),
+                    };
+                }).ToArray();
+            }
+        }
         // Table-name fallback for pre-snapshot dine-in rows: one
         // Orders probe for their table ids + one batch Store read.
         var legacyIds = rows
@@ -2802,6 +3107,24 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 h.FromStatus is { } from ? (FulfillmentStatus)(int)from : null,
                 (FulfillmentStatus)(int)h.ToStatus)))
             .OrderBy(h => h.CreatedAtUtc).ThenBy(h => h.Id).ToArray();
+        var suspicious = await SuspiciousDetailLegsAsync(o, ct);
+        // MVP-16: actor names (accepted / rider / waiter), names only.
+        var acceptedById = o.History
+            .Where(h => h.ToStatus == OrderStatus.Confirmed && h.ActorUserId != null)
+            .OrderBy(h => h.CreatedAtUtc).Select(h => h.ActorUserId).FirstOrDefault();
+        Guid? waiterId = null;
+        if (o.TableSessionId is { } sessionId)
+            waiterId = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking()
+                .Where(s => s.Id == sessionId && s.TenantId == o.TenantId)
+                .Select(s => s.WaiterUserId).FirstOrDefaultAsync(ct);
+        var actorIds = new[] { acceptedById, job?.AssignedRiderUserId, waiterId }
+            .OfType<Guid>().Distinct().ToArray();
+        var actorNames = _contacts is not null && actorIds.Length > 0
+            ? await _contacts.GetContactsAsync(actorIds, ct)
+            : new Dictionary<Guid, CoreKit.Identity.Contracts.UserContact>();
+        string? ActorName(Guid? id) => id is { } uid
+            && actorNames.TryGetValue(uid, out var c) ? c.DisplayName : null;
+        var branchName = (await _branches.GetBranchAsync(o.TenantId, o.BranchId, ct))?.Name;
         var fulfillment = o.OrderType == OrderType.Delivery
             ? (FulfillmentStatus)(int)(job?.Status ?? DeliveryStatus.AwaitingDispatch)
             : o.FulfillmentStatus;
@@ -2828,7 +3151,12 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             job?.DispatchedAtUtc, job?.DeliveredAtUtc,
             o.DeliveryZoneId, o.DeliveryZoneName,
             await ResolveTableNameAsync(o, ct), o.SectionNameSnapshot,
-            o.DineInVerificationOutcome, o.DineInVerificationPolicy);
+            o.DineInVerificationOutcome, o.DineInVerificationPolicy,
+            suspicious.Reasons,
+            o.SuspiciousMatchedOrderId, o.SuspiciousMatchedOrderNumber,
+            suspicious.NeedsCheck, suspicious.Reviews,
+            branchName, ActorName(acceptedById),
+            ActorName(job?.AssignedRiderUserId), ActorName(waiterId));
     }
 
     /// <summary>The staff one-tap WhatsApp contact for an order's customer

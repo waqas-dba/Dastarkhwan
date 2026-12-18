@@ -421,7 +421,7 @@ public sealed class AuthService : IAuthService
 
         var validation = await _updateProfileValidator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return IdentityErrors.Validation(validation.Errors[0].ErrorMessage);
+            return IdentityErrors.Validation(validation);
 
         var user = await _userRepository.FindForUpdateAsync(userId, ct);
         if (user is null || !user.IsActive)
@@ -458,7 +458,7 @@ public sealed class AuthService : IAuthService
         {
             return changeValidation.Errors.Any(e => e.PropertyName == nameof(ChangePasswordRequest.CurrentPassword))
                 ? IdentityErrors.WrongCurrentPassword
-                : IdentityErrors.Validation(changeValidation.Errors[0].ErrorMessage);
+                : IdentityErrors.Validation(changeValidation);
         }
 
         var currentPassword = request.CurrentPassword ?? string.Empty;

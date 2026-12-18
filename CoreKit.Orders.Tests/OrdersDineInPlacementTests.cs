@@ -91,7 +91,7 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         _availability.Eligible = false;
         var add = await s.Service.AddSessionOrderAsync(session.Id, SessionOrder(s, "legs-1"));
         Assert.False(add.IsSuccess);
-        Assert.Equal("orders.channel_not_eligible", add.Failure!.Code);
+        Assert.Equal("orders.channel_not_in_plan", add.Failure!.Code);
         Assert.Equal(409, add.Failure.HttpStatus);
         Assert.Contains(_availability.EligibilityCalls, c => c.Channel == BranchChannel.DineIn);
     }

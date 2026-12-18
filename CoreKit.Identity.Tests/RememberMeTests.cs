@@ -536,6 +536,44 @@ public sealed class RememberMeTests : IDisposable
         Assert.DoesNotContain(platform.RefreshToken!, platformJson);
         Assert.DoesNotContain("RefreshToken", tenantJson);
         Assert.DoesNotContain("RefreshToken", platformJson);
+
+        // FA-SEC-08: the REFRESH responses (same DTOs the endpoints return
+        // after setting the rotated HttpOnly cookie) are equally clean —
+        // neither the field name nor the rotated token value appears.
+        var tenantRefreshed = ResultAssert.Ok(await CreateAuthService().RefreshAsync(
+            new RefreshTokenRequest { RefreshToken = tenant.RefreshToken }));
+        var platformRefreshed = ResultAssert.Ok(
+            await CreatePlatformAuthService().RefreshAsync(platform.RefreshToken));
+        var tenantRefreshJson = JsonSerializer.Serialize(tenantRefreshed);
+        var platformRefreshJson = JsonSerializer.Serialize(platformRefreshed);
+        Assert.DoesNotContain(tenantRefreshed.RefreshToken, tenantRefreshJson);
+        Assert.DoesNotContain(platformRefreshed.RefreshToken!, platformRefreshJson);
+        Assert.DoesNotContain("RefreshToken", tenantRefreshJson);
+        Assert.DoesNotContain("RefreshToken", platformRefreshJson);
+        Assert.DoesNotContain("refreshToken", tenantRefreshJson);
+        Assert.DoesNotContain("refreshToken", platformRefreshJson);
+
+        // FA-SEC-08 contract the FE session layer relies on: removing the
+        // refresh token from the body must not take the rest of the
+        // session payload with it — access token (and, tenant-side, the
+        // user) still serialize on login AND refresh, both planes.
+        foreach (var json in new[] { tenantJson, tenantRefreshJson })
+        {
+            using var doc = JsonDocument.Parse(json);
+            Assert.False(string.IsNullOrWhiteSpace(
+                doc.RootElement.GetProperty("AccessToken").GetString()));
+            Assert.True(doc.RootElement.TryGetProperty("User", out _));
+            Assert.False(doc.RootElement.TryGetProperty("RefreshToken", out _));
+            Assert.False(doc.RootElement.TryGetProperty("RefreshTokenExpiresAt", out _));
+        }
+        foreach (var json in new[] { platformJson, platformRefreshJson })
+        {
+            using var doc = JsonDocument.Parse(json);
+            Assert.False(string.IsNullOrWhiteSpace(
+                doc.RootElement.GetProperty("AccessToken").GetString()));
+            Assert.False(doc.RootElement.TryGetProperty("RefreshToken", out _));
+            Assert.False(doc.RootElement.TryGetProperty("RefreshTokenExpiresAt", out _));
+        }
     }
 
     // ---- harness ----

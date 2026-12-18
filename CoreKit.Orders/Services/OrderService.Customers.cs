@@ -87,7 +87,7 @@ public sealed partial class OrderService : IOrderCustomerService
             // this order gave no name (E-02 phone-only guest), which
             // must not overwrite a real name with "Table guest".
             if (!string.IsNullOrWhiteSpace(order.CustomerName)
-                && order.CustomerName != "Table guest")
+                && order.CustomerName is not ("Table guest" or "Counter guest"))
                 customer.DisplayName = order.CustomerName;
             customer.OrderCount += 1;
             customer.LastOrderAtUtc = order.CreatedAtUtc;
@@ -109,6 +109,12 @@ public sealed partial class OrderService : IOrderCustomerService
             match.LastUsedAtUtc = order.CreatedAtUtc;
             if (!string.IsNullOrWhiteSpace(order.DeliveryInstructions))
                 match.DeliveryInstructions = order.DeliveryInstructions;
+            // MVP-10: keep the newest pin for this address.
+            if (order.DeliveryLatitude is not null && order.DeliveryLongitude is not null)
+            {
+                match.Latitude = order.DeliveryLatitude;
+                match.Longitude = order.DeliveryLongitude;
+            }
         }
         else if (addresses.Count < MaxAutoCapturedAddresses)
         {
@@ -121,6 +127,8 @@ public sealed partial class OrderService : IOrderCustomerService
                     ? null
                     : order.DeliveryInstructions,
                 IsDefault = addresses.Count == 0,
+                Latitude = order.DeliveryLatitude,
+                Longitude = order.DeliveryLongitude,
                 LastUsedAtUtc = order.CreatedAtUtc,
                 ConcurrencyStamp = Guid.NewGuid(),
                 CreatedAtUtc = UtcNow,
@@ -161,9 +169,16 @@ public sealed partial class OrderService : IOrderCustomerService
         CustomerListQuery query, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(query);
+        // MVP-09: branch staff see their branch's customers (the
+        // Customers gate accepts a branch-scope members.read leg, like
+        // reports); tenant-wide staff see everyone. The narrowing below
+        // is authoritative either way.
         if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null
-            || !await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct)
-            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: true, ct))
+            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return new OrdersPage<CustomerListItemDto>(Array.Empty<CustomerListItemDto>(), 1, 0, 0);
+        var authorized = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
+        if (query.BranchId is { } onlyBranch
+            && authorized is not null && !authorized.Contains(onlyBranch))
             return new OrdersPage<CustomerListItemDto>(Array.Empty<CustomerListItemDto>(), 1, 0, 0);
         var page = Math.Max(1, query.Page);
         var pageSize = Math.Clamp(query.PageSize, 1, 100);
@@ -199,13 +214,34 @@ public sealed partial class OrderService : IOrderCustomerService
                     || x.DisplayName.ToLower().Contains(nameNeedle));
             }
         }
+        // Branch narrowing: only customers with an order at an allowed
+        // branch (or the one branch asked for).
+        if (authorized is not null || query.BranchId is not null)
+        {
+            var branchIds = query.BranchId is { } bid
+                ? new[] { bid }
+                : authorized!.ToArray();
+            q = q.Where(x => _db.Orders.Any(o => o.CustomerId == x.Id
+                && branchIds.Contains(o.BranchId)));
+        }
         var totalCount = await q.CountAsync(ct);
-        var rows = await q
+        var pageRows = await q
             .OrderByDescending(x => x.LastOrderAtUtc).ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new CustomerListItemDto(x.Id, x.DisplayName, x.NormalizedPhone,
-                x.OrderCount, x.LastOrderAtUtc, x.Notes != null || x.Preferences != null))
+            .Select(x => new { x.Id, x.DisplayName, x.NormalizedPhone, x.Notes, x.Preferences })
             .ToListAsync(ct);
+        // MVP-09 honest counts: genuine orders only — cancelled, rejected
+        // and staff-reviewed-as-fake (cancelled-as-duplicate) orders do
+        // not count, and last-order/display name come from genuine ones.
+        var stats = await GenuineStatsAsync(pageRows.Select(x => x.Id).ToArray(), ct);
+        var rows = pageRows.Select(x =>
+        {
+            var st = stats.GetValueOrDefault(x.Id);
+            return new CustomerListItemDto(x.Id,
+                st?.LatestName ?? x.DisplayName, x.NormalizedPhone,
+                st?.Count ?? 0, st?.LastAtUtc ?? DateTime.MinValue,
+                x.Notes != null || x.Preferences != null);
+        }).ToList();
         return new OrdersPage<CustomerListItemDto>(rows, page, pageSize, totalCount);
     }
 
@@ -214,9 +250,10 @@ public sealed partial class OrderService : IOrderCustomerService
     {
         if (await GuardAsync<CustomerDetailDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
             return guard;
-        if (!await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct)
-            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: true, ct))
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
             return Fail<CustomerDetailDto>(ForbiddenCode, ForbiddenMessage, 403);
+        if (!await CustomerVisibleAsync(customerId, ct))
+            return Fail<CustomerDetailDto>(NotFoundCode, CustomerNotFoundMessage, 404);
         var detail = await LoadCustomerDetailAsync(customerId, ct);
         return detail is null
             ? Fail<CustomerDetailDto>(NotFoundCode, CustomerNotFoundMessage, 404)
@@ -227,8 +264,7 @@ public sealed partial class OrderService : IOrderCustomerService
         Guid customerId, int page, int pageSize, CancellationToken ct = default)
     {
         if (!await GuardListAsync(OrdersPermissionNames.View, ct) || CurrentTenantId is null
-            || !await TenantOnlyAsync(OrdersPermissionNames.View, fresh: false, ct)
-            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: true, ct))
+            || !await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
             return new OrdersPage<OrderSummaryDto>(Array.Empty<OrderSummaryDto>(), 1, 0, 0);
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
@@ -246,6 +282,9 @@ public sealed partial class OrderService : IOrderCustomerService
         var q = _db.Orders.AsNoTracking()
             .Where(x => x.CustomerId == customerId
                 || (x.CustomerId == null && x.CustomerPhone == customer.NormalizedPhone));
+        // MVP-09: branch staff see only their branch's orders here too.
+        if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorizedOrders)
+            q = q.Where(x => authorizedOrders.Contains(x.BranchId));
         var totalCount = await q.CountAsync(ct);
         var rows = await q
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
@@ -319,6 +358,8 @@ public sealed partial class OrderService : IOrderCustomerService
                 ? null
                 : request.DeliveryInstructions.Trim(),
             IsDefault = request.IsDefault,
+            Latitude = request.Latitude,
+            Longitude = request.Longitude,
             LastUsedAtUtc = UtcNow,
             ConcurrencyStamp = Guid.NewGuid(),
             CreatedAtUtc = UtcNow,
@@ -369,6 +410,11 @@ public sealed partial class OrderService : IOrderCustomerService
             : request.DeliveryInstructions.Trim();
         if (request.IsDefault) ClearOtherDefaults(customer, except: address);
         address.IsDefault = request.IsDefault;
+        if (request.Latitude is not null && request.Longitude is not null)
+        {
+            address.Latitude = request.Latitude;
+            address.Longitude = request.Longitude;
+        }
         address.UpdatedAtUtc = UtcNow;
         address.ConcurrencyStamp = Guid.NewGuid();
         return await SaveCustomerAsync(customer.Id, ct);
@@ -427,7 +473,19 @@ public sealed partial class OrderService : IOrderCustomerService
     {
         var customer = await _db.Customers.AsNoTracking().Include(x => x.Addresses)
             .FirstOrDefaultAsync(x => x.Id == customerId, ct);
-        return customer is null ? null : ProjectCustomerDetail(customer);
+        if (customer is null) return null;
+        var detail = ProjectCustomerDetail(customer);
+        // MVP-09 honest counts on the detail too (genuine orders only).
+        var stats = await GenuineStatsAsync(new[] { customerId }, ct);
+        return stats.TryGetValue(customerId, out var st)
+            ? detail with
+            {
+                DisplayName = st.LatestName ?? detail.DisplayName,
+                OrderCount = st.Count,
+                FirstOrderAtUtc = st.FirstAtUtc ?? detail.FirstOrderAtUtc,
+                LastOrderAtUtc = st.LastAtUtc ?? detail.LastOrderAtUtc,
+            }
+            : detail with { OrderCount = 0 };
     }
 
     private static CustomerDetailDto ProjectCustomerDetail(Customer customer) => new(
@@ -439,7 +497,7 @@ public sealed partial class OrderService : IOrderCustomerService
             .ThenByDescending(x => x.LastUsedAtUtc)
             .ThenByDescending(x => x.Id)
             .Select(x => new CustomerAddressDto(x.Id, x.AddressText, x.DeliveryInstructions,
-                x.IsDefault, x.LastUsedAtUtc, x.ConcurrencyStamp))
+                x.IsDefault, x.LastUsedAtUtc, x.ConcurrencyStamp, x.Latitude, x.Longitude))
             .ToArray());
 
     private async Task<OrdersResult<CustomerDetailDto>> SaveCustomerAsync(Guid customerId, CancellationToken ct)

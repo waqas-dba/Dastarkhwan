@@ -18,11 +18,12 @@ public sealed record PasswordResetMessage(
     string? ReturnTo = null);
 
 /// <summary>
-/// Identity never sends email itself. The host app implements this with its own provider
-/// (SMTP, SendGrid, ...) and builds the link, for example https://app/verify-email?token={Token}
-/// or https://app/reset-password?token={Token}.
-/// Implementations should queue the message and return quickly: a slow send for existing accounts and an
-/// instant return for unknown ones would let a caller tell them apart by response time.
+/// The host's mail TRANSPORT. Identity queues every mail durably first
+/// (CTO-06, IIdentityEmailQueue) and a background dispatcher calls this with
+/// bounded retry/dead-letter, so implementations should simply send and
+/// THROW on failure: returning normally means the provider accepted it and
+/// the queued row is marked sent. The host builds the verification/reset
+/// link from the token.
 /// </summary>
 public interface IIdentityEmailSender
 {

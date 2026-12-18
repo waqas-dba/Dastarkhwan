@@ -50,6 +50,10 @@ public sealed class CustomerAddress
     public string AddressText { get; set; } = null!;        // ≤1000
     public string? DeliveryInstructions { get; set; }       // ≤1000
     public bool IsDefault { get; set; }
+    /// <summary>MVP-10: map pin saved with the address (from the delivery
+    /// order that captured it, or set by staff). Null = no pin known.</summary>
+    public decimal? Latitude { get; set; }
+    public decimal? Longitude { get; set; }
     public DateTime LastUsedAtUtc { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public DateTime CreatedAtUtc { get; set; }

@@ -59,7 +59,7 @@ public sealed class OrdersExpiredPolicyTests : IDisposable
 
         var placement = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "lapse-new"));
         Assert.False(placement.IsSuccess);
-        Assert.Equal("orders.channel_not_eligible", placement.Failure!.Code);
+        Assert.Equal("orders.channel_not_in_plan", placement.Failure!.Code);
 
         // Settling existing business stays on: collect on the order placed
         // before the lapse…

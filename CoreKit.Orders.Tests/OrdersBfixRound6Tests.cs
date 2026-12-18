@@ -202,7 +202,7 @@ public sealed class OrdersBfixRound6Tests : IDisposable
 
         // A second erasure is a no-op over already-erased rows.
         var again = await s.Service.EraseTenantCustomerDataAsync(
-            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true));
+            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true, Reason: "Owner request"));
         Assert.True(again.IsSuccess, again.Failure?.Code);
         Assert.Equal(0, again.Value!.OrdersAnonymised);
     }
@@ -222,7 +222,7 @@ public sealed class OrdersBfixRound6Tests : IDisposable
             _validator, _availability, _menuReader, tenantOnly, _tenantStatus);
 
         var result = await gated.EraseTenantCustomerDataAsync(
-            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true));
+            new EraseTenantCustomerDataRequest(s.TenantId, ConfirmIrreversible: true, Reason: "Owner request"));
         Assert.False(result.IsSuccess);
         Assert.Equal("orders.forbidden", result.Failure!.Code);
 

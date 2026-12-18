@@ -14,4 +14,14 @@ public sealed class OrdersOptions
     /// Asia/Karachi (the product's market, UTC+5, no DST).
     /// </summary>
     public string ReportingTimeZoneId { get; set; } = "Asia/Karachi";
+
+    /// <summary>MVP-04: an order whose total item quantity reaches this is
+    /// flagged "very large quantity — please check" (never refused).
+    /// 0 or negative disables the quantity reason.</summary>
+    public int SuspiciousQuantityThreshold { get; set; } = 50;
+
+    /// <summary>MVP-04: an order whose total reaches this amount is
+    /// flagged "very large total — please check" (never refused).
+    /// 0 or negative disables the total reason.</summary>
+    public decimal SuspiciousTotalThreshold { get; set; } = 20000m;
 }

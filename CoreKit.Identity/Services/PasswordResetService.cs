@@ -1,4 +1,5 @@
 using CoreKit.Identity.Common;
+using CoreKit.Identity.Email;
 using CoreKit.Identity.Constants;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
@@ -21,7 +22,7 @@ public sealed class PasswordResetService : IPasswordResetService
     private readonly IUserLockoutRepository _lockouts;
     private readonly IPasswordHasher _hasher;
     private readonly PasswordResetTokenProtector _protector;
-    private readonly IIdentityBackgroundWork _work;
+    private readonly IIdentityEmailQueue _queue;
     private readonly IMemoryCache _cache;
     private readonly IdentityPasswordResetOptions _options;
     private readonly TimeProvider _time;
@@ -35,7 +36,7 @@ public sealed class PasswordResetService : IPasswordResetService
         IUserLockoutRepository lockouts,
         IPasswordHasher hasher,
         PasswordResetTokenProtector protector,
-        IIdentityBackgroundWork work,
+        IIdentityEmailQueue queue,
         IMemoryCache cache,
         IOptions<IdentityPasswordResetOptions> options,
         TimeProvider time,
@@ -48,7 +49,7 @@ public sealed class PasswordResetService : IPasswordResetService
         _lockouts = lockouts;
         _hasher = hasher;
         _protector = protector;
-        _work = work;
+        _queue = queue;
         _cache = cache;
         _options = options.Value;
         _time = time;
@@ -66,24 +67,31 @@ public sealed class PasswordResetService : IPasswordResetService
         // one (silent success), so the response never reveals registered emails.
         var forgotValidation = await _forgotValidator.ValidateAsync(request, ct);
         if (!forgotValidation.IsValid)
+        {
+            // Must-fix 5: constant-shape work on every silent branch.
+            await _queue.PerformDecoyWorkAsync(ct);
             return Common.IdentityResult.Success();
+        }
 
         var email = request.Email.Trim();
         var user = await _users.FindByNormalizedEmailAsync(IdentityNormalizer.NormalizeEmail(email), ct);
-        if (user is null || !user.IsActive)
-        {
-            _logger.LogInformation("Password reset requested for an unknown or inactive account.");
-            return Common.IdentityResult.Success();
-        }
 
         // Audit A-15: DB-backed cooldown + generation bump in one atomic
         // update — survives restart/scale-out, and every earlier reset
         // link stops working the moment a newer one is requested.
+        // Must-fix 5: the begin-update runs on EVERY branch (synthetic id
+        // for an unknown address; the predicate itself refuses inactive
+        // accounts), and branches that queue no mail run decoy queue work,
+        // so unknown / inactive / cooldown / queued all perform the same
+        // shape: lookup + begin-update + token/queue work. Response time
+        // therefore does not reveal whether the account exists.
         var generation = await _users.TryBeginPasswordResetAsync(
-            user.Id, Now(), _options.RequestCooldownSeconds, ct);
-        if (generation is null)
+            user?.Id ?? Guid.NewGuid(), Now(), _options.RequestCooldownSeconds, ct);
+        if (user is null || generation is null)
         {
-            _logger.LogInformation("Password reset for user {UserId} suppressed by cooldown.", user.Id);
+            _logger.LogInformation(
+                "Password reset requested for an unknown, inactive or cooling-down account.");
+            await _queue.PerformDecoyWorkAsync(ct);
             return Common.IdentityResult.Success();
         }
         user.PasswordResetGeneration = generation.Value;
@@ -97,14 +105,21 @@ public sealed class PasswordResetService : IPasswordResetService
         var message = new PasswordResetMessage(
             user.Id, user.Email, user.DisplayName, _protector.Create(user, expiresAt), expiresAt, returnTo);
 
-        // The send happens off the request path so response time does not reveal whether the account exists.
-        var queued = _work.TryEnqueue(async (sp, token) =>
-            await sp.GetRequiredService<IIdentityEmailSender>().SendPasswordResetAsync(message, token));
-
-        if (!queued)
+        // CTO-06: persist the mail in the durable queue inline (one fast DB
+        // write; delivery/retry is the dispatcher's job) so it survives
+        // shutdown and provider outages. A queue-write failure is logged and
+        // swallowed — the answer stays silent success either way, revealing
+        // nothing about the address, and the holder can request again after
+        // the cooldown.
+        try
         {
-            _logger.LogWarning("Password reset email for user {UserId} could not be queued (queue full).", user.Id);
-            return Common.IdentityResult.Success();
+            await _queue.EnqueuePasswordResetAsync(message, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex,
+                "Password reset email for user {UserId} could not be queued ({ErrorKind}).",
+                user.Id, ex.GetType().Name);
         }
 
         return Common.IdentityResult.Success();
@@ -122,7 +137,7 @@ public sealed class PasswordResetService : IPasswordResetService
         {
             return resetValidation.Errors.Any(e => e.PropertyName == nameof(ResetPasswordRequest.Token))
                 ? IdentityErrors.InvalidResetToken
-                : IdentityErrors.Validation(resetValidation.Errors[0].ErrorMessage);
+                : IdentityErrors.Validation(resetValidation);
         }
 
         var rawToken = request.Token.Trim();

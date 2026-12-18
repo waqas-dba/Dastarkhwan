@@ -78,45 +78,13 @@ public static class OrdersMoney
 }
 
 /// <summary>
-/// Pakistani mobile normalization for order customer phones: the same accepted
-/// spellings and E.164 stored form as Identity's MobileValidator (D-044) —
-/// local 03XXXXXXXXX, 923XXXXXXXXX and +923XXXXXXXXX all normalize to +92 plus
-/// the ten-digit national number. Orders carries its own copy because module
-/// boundaries forbid referencing Identity's implementation; the rule is small,
-/// stable and pinned identically in both places.
+/// Pakistani mobile normalization for order customer phones (D-044).
+/// Q-16 (L10-14): delegates to the one shared implementation
+/// (CoreKit.Shared.PhoneNumbers) — the same accepted spellings and
+/// E.164 stored form Identity and Store use, no longer a private copy.
 /// </summary>
 public static class OrdersPhone
 {
     public static string? Normalize(string? mobile)
-    {
-        if (string.IsNullOrWhiteSpace(mobile)) return null;
-        var trimmed = mobile.Trim();
-        if (trimmed.Length > 50) return null;
-
-        var hasPlus = false;
-        var digitSeen = false;
-        var digits = new System.Text.StringBuilder(trimmed.Length);
-        foreach (var c in trimmed)
-        {
-            if (c >= '0' && c <= '9') { digits.Append(c); digitSeen = true; continue; }
-            if (c == '+')
-            {
-                if (hasPlus || digitSeen) return null;
-                hasPlus = true;
-                continue;
-            }
-            if (c is ' ' or '-' or '(' or ')' or '.') continue;
-            return null;
-        }
-
-        var all = digits.ToString();
-        string? national = null;
-        if (all.Length == 12 && all.StartsWith("92", StringComparison.Ordinal))
-            national = all[2..];
-        else if (!hasPlus && all.Length == 11 && all[0] == '0')
-            national = all[1..];
-
-        if (national is null || national.Length != 10 || national[0] != '3') return null;
-        return "+92" + national;
-    }
+        => CoreKit.Shared.PhoneNumbers.Normalize(mobile);
 }

@@ -66,7 +66,7 @@ public sealed class OrdersDeliveryChannelTests : IDisposable
         var result = await s.Service.CreateStaffOrderAsync(DeliveryRequest(s, "wa-del-1", OrderChannel.WhatsApp));
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("orders.channel_not_eligible", result.Failure!.Code);
+        Assert.Equal("orders.channel_not_in_plan", result.Failure!.Code);
         // The Delivery legs really were consulted, not just WhatsApp's.
         Assert.Contains(_availability.EligibilityCalls, c => c.Channel == BranchChannel.Delivery);
         Assert.Contains(_availability.EligibilityCalls, c => c.Channel == BranchChannel.WhatsAppOrdering);

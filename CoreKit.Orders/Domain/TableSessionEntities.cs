@@ -56,8 +56,9 @@ public sealed class TableSession
     /// 12h) and snapshotted — a later settings change never moves a live
     /// session. Null on sessions opened before the field existed (no
     /// expiry). Expiry is LAZY: nothing sweeps in the background; the next
-    /// touch of a past-expiry live session auto-cancels it with the system
-    /// reason (see OrderService.TableSessions).</summary>
+    /// touch evaluates it — empty/settled sittings auto-cancel with the
+    /// system reason, live/unpaid sittings move to BillRequested for
+    /// staff to settle (Q-06; see OrderService.TableSessions).</summary>
     public DateTime? ExpiresAtUtc { get; set; }
     /// <summary>When the current waiter assignment was made (D-126, B-13 —
     /// the rider-assignment audit pattern from D-120).</summary>

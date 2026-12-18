@@ -1,4 +1,5 @@
 using CoreKit.Identity.Common;
+using CoreKit.Identity.Email;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Identity.Models;
@@ -16,7 +17,8 @@ public sealed class RegistrationService : IRegistrationService
 {
     private readonly IUserRepository _users;
     private readonly IPasswordHasher _hasher;
-    private readonly IIdentityBackgroundWork _work;
+    private readonly IEmailVerificationService _verifier;
+    private readonly IIdentityEmailQueue _queue;
     private readonly IdentityRegistrationOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RegistrationService> _logger;
@@ -33,7 +35,8 @@ public sealed class RegistrationService : IRegistrationService
     public RegistrationService(
         IUserRepository users,
         IPasswordHasher hasher,
-        IIdentityBackgroundWork work,
+        IEmailVerificationService verifier,
+        IIdentityEmailQueue queue,
         IOptions<IdentityRegistrationOptions> options,
         TimeProvider time,
         ILogger<RegistrationService> logger,
@@ -42,7 +45,8 @@ public sealed class RegistrationService : IRegistrationService
     {
         _users = users;
         _hasher = hasher;
-        _work = work;
+        _verifier = verifier;
+        _queue = queue;
         _options = options.Value;
         _time = time;
         _logger = logger;
@@ -57,7 +61,7 @@ public sealed class RegistrationService : IRegistrationService
 
         var validation = await _validator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return IdentityErrors.Validation(validation.Errors[0].ErrorMessage);
+            return IdentityErrors.Validation(validation);
 
         var email = request.Email.Trim();
         var normalizedMobile = MobileValidator.Normalize(request.Mobile)!;
@@ -84,19 +88,15 @@ public sealed class RegistrationService : IRegistrationService
             var existing = await _users.FindByNormalizedEmailAsync(normalizedEmail, ct);
             if (existing is { IsActive: true, EmailConfirmed: false })
             {
-                var existingId = existing.Id;
-                _work.TryEnqueue(async (sp, token) =>
-                {
-                    var verifier = sp.GetRequiredService<IEmailVerificationService>();
-                    if (verifier is EmailVerificationService svc)
-                        await svc.SendForResendAsync(existingId, token);
-                    else
-                        await verifier.SendAsync(existingId, token);
-                });
+                // CTO-06: resend through the cooldown-guarded path, which now
+                // persists to the durable queue inline; failures are logged
+                // inside and the answer stays silent success.
+                await _verifier.ResendByEmailAsync(
+                    new ResendVerificationRequest { Email = existing.Email }, ct);
             }
             else
             {
-                NotifyHolder(existing);
+                await NotifyHolderAsync(existing, ct);
             }
             return Common.IdentityResult.Success();
         }
@@ -109,7 +109,7 @@ public sealed class RegistrationService : IRegistrationService
             // registered mobiles (login identifiers). Only the explicit
             // RevealMobileConflict opt-in answers a distinct 409.
             _logger.LogInformation("Registration ignored: mobile already in use by a different account.");
-            NotifyHolder(await _users.FindByNormalizedMobileAsync(normalizedMobile, ct));
+            await NotifyHolderAsync(await _users.FindByNormalizedMobileAsync(normalizedMobile, ct), ct);
             return _options.RevealMobileConflict
                 ? IdentityErrors.Conflict(
                     "This mobile number is already registered. Sign in, or reset your password if you have forgotten it.")
@@ -133,43 +133,72 @@ public sealed class RegistrationService : IRegistrationService
         if (!await _users.CreateAsync(user, ct))
         {
             // Lost a race with a concurrent registration for the same email/mobile.
+            // Must-fix 5: decoy queue work so this branch's shape matches
+            // the fresh-registration branch's verification queueing.
             _logger.LogInformation("Registration ignored: concurrent duplicate.");
+            await _queue.PerformDecoyWorkAsync(ct);
             return Common.IdentityResult.Success();
         }
 
-        var userId = user.Id;
-        var queued = _work.TryEnqueue(async (sp, token) =>
+        // CTO-06: queue the verification mail durably before answering, so
+        // it survives shutdown/provider outage. A queue failure never fails
+        // the registration (the user can use resend-verification).
+        try
         {
-            var sent = await sp.GetRequiredService<IEmailVerificationService>().SendAsync(userId, token);
+            var sent = await _verifier.SendAsync(user.Id, ct);
             if (sent.IsFailure)
                 _logger.LogWarning(
-                    "Verification email for new user {UserId} was not sent: {Code}.", userId, sent.Error!.Code);
-        });
+                    "Verification email for new user {UserId} was not queued: {Code}.",
+                    user.Id, sent.Error!.Code);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex,
+                "Verification email for new user {UserId} could not be queued ({ErrorKind}); " +
+                "the user can use resend-verification.", user.Id, ex.GetType().Name);
+        }
 
-        if (!queued)
-            _logger.LogWarning(
-                "Verification email for new user {UserId} could not be queued; the user can use resend-verification.",
-                userId);
-
-        _logger.LogInformation("User {UserId} registered; waiting for email verification.", userId);
+        _logger.LogInformation("User {UserId} registered; waiting for email verification.", user.Id);
         return Common.IdentityResult.Success();
     }
 
-    /// <summary>Audit A-13: holder notification, off the request path so
-    /// timing cannot distinguish duplicate from fresh registration.</summary>
-    private void NotifyHolder(User? holder)
+    /// <summary>Audit A-13: holder notification, persisted to the durable
+    /// queue (CTO-06) so it cannot be lost on shutdown. A queue failure is
+    /// logged and swallowed: the duplicate-registration answer must stay
+    /// silent success either way.</summary>
+    private async Task NotifyHolderAsync(User? holder, CancellationToken ct)
     {
-        if (holder is null) return;
+        // Must-fix 5: branches that queue no notice (holder vanished in a
+        // race, or notice suppressed by cooldown) run decoy queue work so
+        // duplicate-registration timing matches the notice-queued branch
+        // and cannot reveal that the email/mobile is registered.
+        if (holder is null)
+        {
+            await _queue.PerformDecoyWorkAsync(ct);
+            return;
+        }
         // M-6 per-holder cooldown: first notice in the window sends,
         // repeats are silently dropped (response shape unchanged).
         if (_cache is not null)
         {
             var key = $"registration_holder_notice:{holder.Id:N}";
-            if (_cache.TryGetValue(key, out _)) return;
+            if (_cache.TryGetValue(key, out _))
+            {
+                await _queue.PerformDecoyWorkAsync(ct);
+                return;
+            }
             _cache.Set(key, true, HolderNoticeCooldown);
         }
-        _work.TryEnqueue(async (sp, token) =>
-            await sp.GetRequiredService<IIdentityEmailSender>()
-                .SendRegistrationAttemptNoticeAsync(holder.Id, holder.Email, holder.DisplayName, token));
+        try
+        {
+            await _queue.EnqueueRegistrationAttemptNoticeAsync(
+                holder.Id, holder.Email, holder.DisplayName, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex,
+                "Registration-attempt notice for user {UserId} could not be queued ({ErrorKind}).",
+                holder.Id, ex.GetType().Name);
+        }
     }
 }

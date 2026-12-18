@@ -250,7 +250,12 @@ public sealed class OrdersGuestBillE08Tests : IDisposable
         RegisterTokens(s);
         var session = await OpenAsync(s);
         Assert.NotNull(session.ExpiresAtUtc);
-        await AddAsync(s, session.Id, BurgerOrder(s, "e08-expiry-1"));
+        // Q-06: settled sitting (completed + paid, never closed) —
+        // expiry auto-cancels it; a live/unpaid sitting would move
+        // to BillRequested instead (pinned in OrdersQ05Q06Tests).
+        var settled = await AddAsync(s, session.Id, BurgerOrder(s, "e08-expiry-1"));
+        settled = await CompleteAsync(s, settled);
+        await PayAsync(s, settled, settled.Total, "e08-expiry-1-pay");
 
         _time.Now = new DateTimeOffset(
             session.ExpiresAtUtc!.Value.AddHours(4).AddMinutes(1), TimeSpan.Zero);

@@ -1,5 +1,7 @@
 using System.Security.Claims;
 using CoreKit.Identity.Contracts;
+using CoreKit.Identity.Email;
+using CoreKit.Identity.Interfaces;
 using Microsoft.AspNetCore.Http;
 
 /// <summary>Fixed clock so tests are deterministic.</summary>
@@ -95,4 +97,71 @@ public sealed class TestHttpContextAccessor : IHttpContextAccessor
     }
 
     public HttpContext? HttpContext { get; set; }
+}
+
+/// <summary>CTO-06: recording stand-in for the durable email queue. Counts
+/// enqueues per kind instead of persisting rows; the real queue/dispatcher
+/// are covered by IdentityEmailQueueTests.</summary>
+public sealed class FakeIdentityEmailQueue : IIdentityEmailQueue
+{
+    public int VerificationEnqueued { get; private set; }
+    public int PasswordResetEnqueued { get; private set; }
+    public int AttemptNoticesEnqueued { get; private set; }
+    public int DecoyWorkPerformed { get; private set; }
+    public EmailVerificationMessage? LastVerification { get; private set; }
+    public PasswordResetMessage? LastPasswordReset { get; private set; }
+
+    public Task EnqueueEmailVerificationAsync(EmailVerificationMessage message, CancellationToken ct = default)
+    {
+        VerificationEnqueued++;
+        LastVerification = message;
+        return Task.CompletedTask;
+    }
+
+    public Task EnqueuePasswordResetAsync(PasswordResetMessage message, CancellationToken ct = default)
+    {
+        PasswordResetEnqueued++;
+        LastPasswordReset = message;
+        return Task.CompletedTask;
+    }
+
+    public Task EnqueueRegistrationAttemptNoticeAsync(
+        Guid userId, string email, string? displayName, CancellationToken ct = default)
+    {
+        AttemptNoticesEnqueued++;
+        return Task.CompletedTask;
+    }
+
+    public Task PerformDecoyWorkAsync(CancellationToken ct = default)
+    {
+        DecoyWorkPerformed++;
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>Recording email-verification service for callers that only need
+/// "a verification mail was requested for this user" (registration, admin
+/// create). ResendByEmailAsync counts as a resend request.</summary>
+public sealed class FakeEmailVerificationService : IEmailVerificationService
+{
+    public List<Guid> SentTo { get; } = new();
+    public List<string> ResendsRequestedFor { get; } = new();
+
+    public Task<IdentityResult> SendAsync(Guid userId, CancellationToken ct = default)
+    {
+        SentTo.Add(userId);
+        return Task.FromResult(IdentityResult.Success());
+    }
+
+    public Task<IdentityResult> SendToCurrentUserAsync(CancellationToken ct = default)
+        => Task.FromResult(IdentityResult.Success());
+
+    public Task<IdentityResult> ResendByEmailAsync(ResendVerificationRequest request, CancellationToken ct = default)
+    {
+        ResendsRequestedFor.Add(request.Email);
+        return Task.FromResult(IdentityResult.Success());
+    }
+
+    public Task<IdentityResult> VerifyAsync(VerifyEmailRequest request, CancellationToken ct = default)
+        => Task.FromResult(IdentityResult.Success());
 }

@@ -108,7 +108,7 @@ public sealed class OrdersNotificationTests : IDisposable
     }
 
     [Fact]
-    public async Task Cancel_raises_OrderCancelled_but_reject_does_not_notify()
+    public async Task Cancel_raises_OrderCancelled_and_reject_raises_OrderRejected()
     {
         var s = Build();
         var cancelled = await OrdersSeed.CreatePendingAsync(s, "ntf-cancel");
@@ -118,12 +118,14 @@ public sealed class OrdersNotificationTests : IDisposable
         await OrdersSeed.TransitionAsync(s, rejected, OrderStatus.Rejected, "Kitchen closed");
 
         var rows = await _db.OrderNotifications.IgnoreQueryFilters().ToListAsync();
-        Assert.Equal(3, rows.Count);
+        // MVP-15: placement + terminal notification per order.
+        Assert.Equal(4, rows.Count);
         var cancelRow = Assert.Single(rows, r => r.Kind == OrderNotificationKind.OrderCancelled);
         Assert.Equal(cancelled.Id, cancelRow.OrderId);
         Assert.Equal(cancelled.Total, cancelRow.Total);
-        // The rejected order carries only its placement notification.
-        Assert.Single(rows, r => r.OrderId == rejected.Id);
+        var rejectRow = Assert.Single(rows, r => r.Kind == OrderNotificationKind.OrderRejected);
+        Assert.Equal(rejected.Id, rejectRow.OrderId);
+        Assert.Equal(2, rows.Count(r => r.OrderId == rejected.Id));
     }
 
     [Fact]

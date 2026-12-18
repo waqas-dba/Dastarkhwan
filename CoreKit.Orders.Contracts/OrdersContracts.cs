@@ -102,6 +102,14 @@ public enum OrderActorKind { Staff = 0, Customer = 1, System = 2 }
 /// </summary>
 public enum OrderDiscountType { None = 0, Percent = 1, FixedAmount = 2 }
 
+/// <summary>Q-03 (L12-05): the PRODUCT discount frozen onto an order
+/// line at placement, mirroring Catalog's discount kinds (same names/
+/// values; Orders.Contracts references no other Contracts project, so
+/// the set is declared here like CatalogChannel mirrors BranchChannel).
+/// Null on a line = no product discount was in effect (or a
+/// pre-snapshot order) — never recomputed from the live catalog.</summary>
+public enum ProductDiscountType { Percentage = 1, FixedAmount = 2 }
+
 // ---------------------------------------------------------------------------
 // Lines and creation
 // ---------------------------------------------------------------------------
@@ -232,7 +240,14 @@ public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
     // composition, so the kitchen queue and staff detail show what is
     // inside the bundle. Null/empty on a standard line.
     bool IsDeal = false,
-    IReadOnlyList<OrderItemDealComponentDto>? DealComponents = null);
+    IReadOnlyList<OrderItemDealComponentDto>? DealComponents = null,
+    // Q-03 (L12-05), appended: price history AS SOLD — undiscounted
+    // unit, product discount as frozen, deal saving per unit. Nulls
+    // on pre-snapshot orders (show nothing, never recompute).
+    decimal? OriginalUnitPrice = null,
+    ProductDiscountType? DiscountType = null,
+    decimal? DiscountValue = null,
+    decimal? SavingsAmount = null);
 
 /// <summary>Which stream an <see cref="OrderStatusHistoryDto"/> entry belongs
 /// to (D-124, B-05): Status entries record lifecycle transitions (the
@@ -241,7 +256,7 @@ public sealed record OrderItemDto(Guid Id, Guid MenuItemId, Guid? VariantId,
 /// the ONE ORD_OrderStatusHistory table and interleave by time on the
 /// detail read — staff read one timeline. String-stored like every Orders
 /// enum.</summary>
-public enum OrderHistoryKind { Status = 0, Fulfillment = 1 }
+public enum OrderHistoryKind { Status = 0, Fulfillment = 1, Amendment = 2 }
 
 /// <summary>One append-only status-history entry: every transition writes one,
 /// in the same transaction as the transition itself.</summary>
@@ -325,14 +340,29 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     // name) plus the dine-in verification outcome/policy snapshotted
     // at QR placement. Null on non-dine-in orders.
     string? TableName = null, string? SectionName = null,
-    string? DineInVerificationOutcome = null, string? DineInVerificationPolicy = null);
+    string? DineInVerificationOutcome = null, string? DineInVerificationPolicy = null,
+    // MVP-04 suspicious-order queue, appended: plain reason codes frozen at
+    // placement (SuspiciousOrderReasons), the matched earlier order for a
+    // duplicate, whether the order still waits in Needs check, and every
+    // recorded check (actor/time/outcome/note) — reviewed flags remain
+    // visible here after the queue clears. Flagging never blocks placement.
+    IReadOnlyList<string>? SuspiciousReasons = null,
+    Guid? SuspiciousMatchedOrderId = null, string? SuspiciousMatchedOrderNumber = null,
+    bool NeedsSuspiciousCheck = false,
+    IReadOnlyList<SuspiciousReviewDto>? SuspiciousReviews = null,
+    // MVP-16 actor visibility (names only, appended).
+    string? BranchName = null, string? AcceptedByName = null,
+    string? RiderName = null, string? WaiterName = null);
 
 /// <summary>Live order counts by status (PERF-04): one grouped query,
 /// explicit fields so the wire shape never depends on enum-key
 /// serialization. All statuses present, zero when none.</summary>
 public sealed record OrderStatusCountsDto(
     int PendingConfirmation, int Confirmed, int Preparing, int Ready,
-    int Completed, int Rejected, int Cancelled);
+    int Completed, int Rejected, int Cancelled,
+    // MVP-04: live Needs-check queue size (flagged, unreviewed,
+    // non-terminal) for the dashboard — same branch scoping as statuses.
+    int NeedsCheck = 0);
 
 /// <summary>The list projection: header fields only — items are never loaded for a list.</summary>
 public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
@@ -349,7 +379,15 @@ public sealed record OrderSummaryDto(Guid Id, string OrderNumber, Guid BranchId,
     DateTime? UpdatedAtUtc = null, Guid? ConcurrencyStamp = null,
     // Table snapshot (2026-12-16), appended: dine-in table name as
     // sold (legacy fallback: live name). Null otherwise.
-    string? TableName = null);
+    string? TableName = null,
+    // MVP-04, appended: suspicious reason codes + matched order + whether
+    // the order still waits in the Needs-check queue, so the list can
+    // badge it without opening the detail.
+    IReadOnlyList<string>? SuspiciousReasons = null,
+    string? SuspiciousMatchedOrderNumber = null,
+    bool NeedsSuspiciousCheck = false,
+    // MVP-16: branch label on list rows.
+    string? BranchName = null);
 
 /// <summary>Incremental order-changes feed for ~5s polling: summaries whose
 /// (UpdatedAtUtc ?? CreatedAtUtc, Id) is after the caller's cursor, oldest
@@ -367,7 +405,10 @@ public sealed record OrderListQuery(OrderStatus? Status = null, OrderChannel? Ch
     // is this list with PaymentStatus = Unpaid. The B-19 CSV export runs
     // over the same ApplyListFilters predicates, so it inherits the
     // filter unchanged.
-    PaymentStatus? PaymentStatus = null);
+    PaymentStatus? PaymentStatus = null,
+    // MVP-04: true = only the Needs-check queue (flagged, unreviewed,
+    // non-terminal). Null/false = no suspicious filtering.
+    bool? NeedsCheck = null);
 
 /// <summary>
 /// One kitchen-queue entry (design §10.4): item snapshots and the customer NAME
@@ -412,7 +453,11 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
     // ServiceChargeAmountTotal term is D-133, A-05).
     decimal SubtotalTotal = 0m, decimal DiscountAmountTotal = 0m,
     decimal TaxAmountTotal = 0m, decimal DeliveryChargeTotal = 0m,
-    decimal ServiceChargeAmountTotal = 0m);
+    decimal ServiceChargeAmountTotal = 0m,
+    // MVP-14: OutstandingAmount split — Due = finished (Completed) orders
+    // still owing; Unfinished = live orders not yet finished. The two sum
+    // to OutstandingAmount exactly.
+    decimal OutstandingDueAmount = 0m, decimal OutstandingUnfinishedAmount = 0m);
 
 // ---------------------------------------------------------------------------
 // Reporting (A-04, D-130 — PRD §12)
@@ -446,7 +491,13 @@ public sealed record BranchSalesDto(Guid BranchId, int TotalOrders,
 /// rows; Refunded sums Status=Refunded rows; Net = Collected − Refunded.
 /// Both enum members are always present (zero-filled).</summary>
 public sealed record PaymentMethodTotalDto(OrderPaymentMethod Method,
-    decimal CollectedAmount, decimal RefundedAmount, decimal NetAmount, string Currency);
+    decimal CollectedAmount, decimal RefundedAmount, decimal NetAmount, string Currency,
+    // MVP-14 reconciliation leg: of NetAmount, how much sits on
+    // cancelled/rejected orders (held, not yet refunded) — so the drawer
+    // total and the summary's collected figure can be tied together:
+    // summary collected (order-date, live only) vs payment net
+    // (money-moved date, all orders) differ by this leg plus timing.
+    decimal HeldOnCancelledAmount = 0m);
 
 /// <summary>One best-seller row over the order-item SNAPSHOTS (names and
 /// prices as sold — no Catalog read, D-006). Quantity is the ranking
@@ -473,7 +524,10 @@ public sealed record CustomerListItemDto(Guid Id, string DisplayName, string Nor
 
 /// <summary>One saved address in a customer's book (A-01, D-131).</summary>
 public sealed record CustomerAddressDto(Guid Id, string AddressText, string? DeliveryInstructions,
-    bool IsDefault, DateTime LastUsedAtUtc, Guid ConcurrencyStamp);
+    bool IsDefault, DateTime LastUsedAtUtc, Guid ConcurrencyStamp,
+    // MVP-10: the map pin for this address when one is known (staff-set,
+    // or the pin from the delivery order that saved the address).
+    decimal? Latitude = null, decimal? Longitude = null);
 
 /// <summary>The full staff customer read (A-01, D-131): the derived
 /// facts, the staff-owned Notes/Preferences, and the address book
@@ -490,7 +544,11 @@ public sealed record CustomerDetailDto(Guid Id, string DisplayName, string Norma
 /// exactly/prefix; otherwise it is matched as a raw phone-prefix AND
 /// a name substring (staff paste partial numbers constantly). Paging
 /// is bounded by the service.</summary>
-public sealed record CustomerListQuery(string? Search = null, int Page = 1, int PageSize = 20);
+public sealed record CustomerListQuery(string? Search = null, int Page = 1, int PageSize = 20,
+    // MVP-09: optional branch narrowing — only customers who ordered at
+    // that branch. Branch-scoped staff are always narrowed to their own
+    // branches server-side whether or not this is set.
+    Guid? BranchId = null);
 
 /// <summary>Staff-owned customer fields only (A-01, D-131).
 /// DisplayName is NOT here: it is a derived fact refreshed at
@@ -503,7 +561,28 @@ public sealed record UpdateCustomerRequest(string? Notes, string? Preferences,
 /// whether this address becomes the customer's default (clearing the
 /// previous default in the same save).</summary>
 public sealed record SaveCustomerAddressRequest(string AddressText, string? DeliveryInstructions = null,
-    bool IsDefault = false, Guid? ExpectedConcurrencyStamp = null);
+    bool IsDefault = false, Guid? ExpectedConcurrencyStamp = null,
+    // MVP-10: optional map pin saved with the address.
+    decimal? Latitude = null, decimal? Longitude = null);
+
+/// <summary>MVP-09: merge the source customer record into the survivor
+/// (the route id). Orders and addresses move to the survivor; order
+/// snapshots are never rewritten.</summary>
+public sealed record MergeCustomersRequest(Guid SourceCustomerId);
+
+/// <summary>MVP-09: correct a customer's phone number (any accepted
+/// Pakistani spelling; stored normalized). Refused when another customer
+/// already holds that number — merge those records instead.</summary>
+public sealed record CorrectCustomerPhoneRequest(string Phone);
+
+/// <summary>MVP-09: erase one customer's personal details. The confirm
+/// flag is mandatory; order money/history rows stay, anonymised.</summary>
+public sealed record EraseCustomerRequest(bool ConfirmIrreversible);
+
+/// <summary>MVP-09: everything held about one customer, for a privacy
+/// request: the record, its saved addresses and its order history.</summary>
+public sealed record CustomerExportDto(CustomerDetailDto Customer,
+    IReadOnlyList<OrderSummaryDto> Orders);
 
 /// <summary>The public status-lookup request body (D-115, N-20; S-01): the
 /// customer's phone AND the per-order access token travel in a POST body,
@@ -580,10 +659,15 @@ public sealed record PublicOrderReceiptItemDto(string ProductName, string? Varia
     // E-07/Q-03 ride-along, appended: a deal line's frozen composition
     // (name + quantity per deal, as sold) so the customer's receipt
     // shows what is inside the bundle, exactly like the cart did.
-    // IsDeal false / Components null on a standard line. No savings
-    // figure: none is snapshotted, and none is invented here.
+    // IsDeal false / Components null on a standard line.
     bool IsDeal = false,
-    IReadOnlyList<PublicOrderReceiptDealComponentDto>? Components = null);
+    IReadOnlyList<PublicOrderReceiptDealComponentDto>? Components = null,
+    // Q-03 (L12-05), appended: price history AS SOLD (see OrderItemDto).
+    // SavingsAmount is per unit; the receipt multiplies by quantity.
+    decimal? OriginalUnitPrice = null,
+    ProductDiscountType? DiscountType = null,
+    decimal? DiscountValue = null,
+    decimal? SavingsAmount = null);
 
 /// <summary>One deal component on a public receipt line (E-07): name
 /// and quantity per deal AS SOLD — no internal ids, the public
@@ -668,7 +752,25 @@ public sealed record PublicOrderReceiptRequest(string Phone, string? AccessToken
 /// deliberately NOT notified: rejection is itself a staff act on a pending
 /// order the staff member is already looking at, while a cancel can hit a
 /// confirmed/preparing order other staff are working.</summary>
-public enum OrderNotificationKind { NewOrder = 0, OrderCancelled = 1 }
+public enum OrderNotificationKind
+{
+    NewOrder = 0, OrderCancelled = 1,
+    // MVP-15: staff inbox completeness — rejected/ready from the order
+    // transition, rider-assigned from Delivery, COD-failed from Payments
+    // (the last two arrive through IOrderNotificationRaiser).
+    OrderRejected = 2, OrderReady = 3, RiderAssigned = 4, CodFailed = 5
+}
+
+/// <summary>MVP-15: trusted cross-module raise seam for inbox kinds whose
+/// event lives outside Orders (Delivery rider assignment, Payments COD
+/// failure). Integration bridges Delivery/Payments ports onto this;
+/// implementations must verify the order belongs to the named tenant and
+/// never throw into the caller's money/delivery path.</summary>
+public interface IOrderNotificationRaiser
+{
+    Task RaiseOrderNotificationAsync(Guid tenantId, Guid orderId,
+        OrderNotificationKind kind, CancellationToken ct = default);
+}
 
 /// <summary>One row of the staff order-notification inbox (D-119, F3): the
 /// Orders mirror of Subscription's TenantAlertDto (D-044). The facts are
@@ -685,7 +787,9 @@ public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, G
     // appended.
     bool IsPossibleDuplicate = false,
     // Table snapshot (2026-12-16), appended: dine-in table name.
-    string? TableName = null);
+    string? TableName = null,
+    // MVP-15: branch label on inbox rows (composed at read time).
+    string? BranchName = null);
 
 // ---------------------------------------------------------------------------
 // Dine-in table sessions (D-121, F5 — PRD §2.4/§6; amends D-004)
@@ -909,6 +1013,17 @@ public sealed record DineInLocationDto(decimal Latitude, decimal Longitude, deci
 public sealed record OrderTransitionRequest(OrderStatus TargetStatus, string? Reason = null,
     Guid? ExpectedConcurrencyStamp = null);
 
+/// <summary>MVP-17: one corrected line quantity (snapshot prices stand).</summary>
+public sealed record AmendOrderLineRequest(Guid ItemId, int Quantity);
+
+/// <summary>MVP-17 order correction: null fields keep current values;
+/// Reason is mandatory and lands in history with before/after.</summary>
+public sealed record AmendOrderRequest(string Reason,
+    string? CustomerName = null, string? CustomerPhone = null,
+    string? DeliveryAddress = null, string? DeliveryInstructions = null,
+    IReadOnlyList<AmendOrderLineRequest>? Lines = null,
+    Guid? ExpectedConcurrencyStamp = null);
+
 /// <summary>Advances fulfillment (design §8): legal only while the order is
 /// Ready, along the fulfillment chain for its type. Reason (D-124, B-05,
 /// appended optional) is recorded on the fulfillment history entry the
@@ -976,7 +1091,11 @@ public sealed class OrdersResult<T>
 /// permission in-layer (the D-030 pattern Catalog/Store follow). Error codes are
 /// orders.* (orders.not_found, orders.invalid_transition,
 /// orders.concurrency_conflict, orders.idempotency_conflict,
-/// orders.price_changed, orders.channel_not_eligible,
+/// orders.price_changed, orders.channel_not_eligible, orders.branch_closed,
+/// orders.channel_not_in_plan, orders.channel_switched_off (E-09: the
+/// staff plane names the failed eligibility leg; the public plane gets
+/// branch_closed distinctly and channel_not_eligible for the collapsed
+/// entitlement/configuration legs),
 /// orders.payment_method_not_eligible, orders.invalid_amount,
 /// orders.payment_already_collected, orders.forbidden, orders.tenant_suspended,
 /// orders.delivery_out_of_area, orders.rider_not_member, orders.validation,
@@ -1023,6 +1142,14 @@ public interface IOrderService
     /// kitchen.update (or orders.update). Every transition writes history in
     /// the same transaction.</summary>
     Task<OrdersResult<OrderDetailDto>> TransitionAsync(Guid orderId, OrderTransitionRequest request, CancellationToken ct = default);
+
+    /// <summary>MVP-17 smallest amendment path: staff correct contact/
+    /// address and line quantities before Ready, unpaid only, with a
+    /// reason; totals recalculated server-side from snapshot prices and
+    /// before/after written to history. Default body keeps fakes compiling.</summary>
+    Task<OrdersResult<OrderDetailDto>> AmendOrderAsync(Guid orderId, AmendOrderRequest request, CancellationToken ct = default)
+        => Task.FromResult(OrdersResult<OrderDetailDto>.Fail(
+            "orders.not_supported", "Order correction is not available.", 501));
 
     /// <summary>Advances fulfillment from Ready (orders.update).</summary>
     Task<OrdersResult<OrderDetailDto>> AdvanceFulfillmentAsync(Guid orderId, AdvanceFulfillmentRequest request, CancellationToken ct = default);
@@ -1091,7 +1218,7 @@ public interface IOrderService
 
     /// <summary>The unread staff-notification count (orders.view, D-119/F3):
     /// the badge figure for the in-portal inbox.</summary>
-    Task<OrdersResult<int>> GetUnreadNotificationCountAsync(CancellationToken ct = default);
+    Task<OrdersResult<int>> GetUnreadNotificationCountAsync(Guid? branchId = null, CancellationToken ct = default);
 
     /// <summary>Marks one staff notification read (orders.view, D-119/F3):
     /// idempotent — re-marking changes nothing. A foreign tenant's
@@ -1137,10 +1264,15 @@ public interface IPlatformOrderReadService
 }
 
 /// <summary>
-/// Orders CSV export (D-127, B-19): the tenant plane's list, exported. The
-/// export runs over the SAME <see cref="OrderListQuery"/> filters as
-/// <see cref="IOrderService.ListOrdersAsync"/> and is gated by the same
-/// orders.view permission (checked in-layer). The row cap is 10,000: a
+/// Orders CSV export (D-127, B-19; gate closed by MVP-06): the tenant
+/// plane's list, exported. The export runs over the SAME
+/// <see cref="OrderListQuery"/> filters as
+/// <see cref="IOrderService.ListOrdersAsync"/> and is gated like the
+/// sales reports — orders.view AND (billing.view OR
+/// tenants.members.read), checked in-layer — because the file
+/// bulk-carries customer names, phones and amounts, which orders.view
+/// alone (waiter/kitchen) must not reach. A stated date range may span
+/// at most 366 days (orders.validation beyond that). The row cap is 10,000: a
 /// filter set matching more rows fails with orders.export_limit_exceeded
 /// and exports NOTHING — a truncated file that looks complete is worse
 /// than a clear refusal; narrow the filters instead. The writer follows
@@ -1188,6 +1320,15 @@ public interface ITableSessionService
     /// Staff-only in MVP — PRD §2.4's customer bill request is served by
     /// the waiter in person (recorded in D-121).</summary>
     Task<OrdersResult<TableSessionDto>> RequestSessionBillAsync(Guid sessionId, CancellationToken ct = default);
+
+    /// <summary>Moves BillRequested → Open (orders.update, fresh; MVP-08):
+    /// the guests asked for the bill, then want another round — reopening
+    /// clears BillRequestedAtUtc and re-enables adds on both planes (the
+    /// guest page learns through its existing session polling). Only a
+    /// BillRequested session can reopen; Open/Closed/Cancelled (incl.
+    /// just-expired) answer orders.invalid_transition (409). The bill
+    /// itself is untouched — every order already on it stays on it.</summary>
+    Task<OrdersResult<TableSessionDto>> ReopenTableSessionAsync(Guid sessionId, CancellationToken ct = default);
 
     /// <summary>Closes a session (orders.update, fresh) from Open or
     /// BillRequested, only when every order is terminal and settled, else
@@ -1254,6 +1395,28 @@ public interface IOrderCustomerService
     /// customer's normalized phone. A missing customer answers an
     /// empty page (list semantics).</summary>
     Task<OrdersPage<OrderSummaryDto>> ListCustomerOrdersAsync(Guid customerId, int page, int pageSize, CancellationToken ct = default);
+
+    /// <summary>MVP-09: merge source into survivor (orders.update, fresh,
+    /// tenant-wide). Keeps all orders/addresses under the survivor.</summary>
+    Task<OrdersResult<CustomerDetailDto>> MergeCustomersAsync(Guid survivorId, MergeCustomersRequest request, CancellationToken ct = default);
+
+    /// <summary>MVP-09: correct the phone (orders.update, fresh,
+    /// tenant-wide). A number another customer holds is refused.</summary>
+    Task<OrdersResult<CustomerDetailDto>> CorrectCustomerPhoneAsync(Guid customerId, CorrectCustomerPhoneRequest request, CancellationToken ct = default);
+
+    /// <summary>MVP-09: delete the customer record and its address book
+    /// (orders.update, fresh, tenant-wide). Orders keep their snapshots
+    /// and lose only the link to this record.</summary>
+    Task<OrdersResult<bool>> DeleteCustomerAsync(Guid customerId, CancellationToken ct = default);
+
+    /// <summary>MVP-09: erase personal details (orders.update, fresh,
+    /// tenant-wide, confirm flag required): name/phone/notes/addresses
+    /// go, orders are anonymised, money rows remain.</summary>
+    Task<OrdersResult<bool>> EraseCustomerAsync(Guid customerId, EraseCustomerRequest request, CancellationToken ct = default);
+
+    /// <summary>MVP-09: export everything held about one customer
+    /// (orders.view + the Customers gate).</summary>
+    Task<OrdersResult<CustomerExportDto>> ExportCustomerAsync(Guid customerId, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -1378,7 +1541,11 @@ public sealed record OrderDeliveryFactsDto(Guid OrderId, Guid TenantId, Guid Bra
     string CustomerName, string CustomerPhone,
     string? DeliveryAddress, string? DeliveryInstructions,
     decimal? DeliveryLatitude, decimal? DeliveryLongitude,
-    decimal Total, string Currency, decimal DeliveryCharge, DateTime CreatedAtUtc);
+    decimal Total, string Currency, decimal DeliveryCharge, DateTime CreatedAtUtc,
+    // Q-14 (L6-06): the matched delivery-area name snapshotted at
+    // placement, so staff board/detail can show which area qualified
+    // the order even after the area is renamed or deleted.
+    string? DeliveryZoneName = null);
 
 /// <summary>Board facts with the truncation signal (audit D-04): the
 /// active set is capped oldest-first, TotalActive is the true active
@@ -1485,7 +1652,8 @@ public static class OrdersPermissionNames
     /// <summary>Tenant scope: record customer payments.</summary>
     public const string PaymentsConfirm = "payments.confirm";
     /// <summary>Tenant scope: view the customer book and sales reports.
-    /// One leg of the Customers/Reports gate — those surfaces require
+    /// One leg of the Customers/Reports gate (the orders CSV export
+    /// rides the same gate since MVP-06) — those surfaces require
     /// orders.view AND (billing.view OR tenants.members.read), enforced
     /// in-layer and at the endpoint filters so contract and UI agree
     /// (waiter/kitchen hold orders.view alone and are denied; cashier
@@ -1554,6 +1722,10 @@ public interface IOrdersTenantStatusChecker
 /// </summary>
 public sealed record EraseTenantCustomerDataRequest(Guid TenantId, bool ConfirmIrreversible, string? Reason = null);
 
+/// <summary>MVP-19: one erasure audit row, platform-readable.</summary>
+public sealed record OrderDataErasureLogDto(Guid Id, Guid TenantId, Guid? ActorUserId,
+    int OrdersAnonymised, int TableSessionsAnonymised, string? Reason, DateTime ErasedAtUtc);
+
 /// <summary>What an erasure did: how many orders and table sessions were
 /// anonymised, and when. Written to the module's erasure audit log in the
 /// same transaction as the anonymisation itself.</summary>
@@ -1572,6 +1744,12 @@ public interface IOrderDataErasureService
 {
     Task<OrdersResult<OrderDataErasureResultDto>> EraseTenantCustomerDataAsync(
         EraseTenantCustomerDataRequest request, CancellationToken ct = default);
+
+    /// <summary>MVP-19: erasure log read surface (platform only).</summary>
+    Task<OrdersResult<IReadOnlyList<OrderDataErasureLogDto>>> ListDataErasureLogAsync(
+        Guid? tenantId = null, CancellationToken ct = default)
+        => Task.FromResult(OrdersResult<IReadOnlyList<OrderDataErasureLogDto>>.Success(
+            Array.Empty<OrderDataErasureLogDto>()));
 }
 
 /// <summary>
@@ -1588,6 +1766,15 @@ public interface IOrderDataErasureService
 public interface IOrdersStaffMembershipChecker
 {
     Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default);
+
+    /// <summary>Q-06 (L5-09): waiter assignment is branch-true — the
+    /// user must be tenant staff AND serve this branch (a tenant-scope
+    /// role, which serves every branch, or a branch assignment for
+    /// exactly this branch). Default falls back to tenant membership
+    /// for fakes/partial compositions; the Integration bridge
+    /// overrides with the Access assignment truth. Fail-closed.</summary>
+    Task<bool> IsBranchStaffAsync(Guid tenantId, Guid branchId, Guid userId, CancellationToken ct = default)
+        => IsTenantMemberAsync(tenantId, userId, ct);
 }
 
 /// <summary>Audit F-04: permanent tenant deletion purge. Trusted system

@@ -47,7 +47,8 @@ internal static class OrdersSeed
         FakeDeliveryService? delivery = null,
         FakeOrderCodLifecyclePort? cod = null,
         CoreKit.Access.Contracts.IBranchAccessGuard? branchGuard = null,
-        bool actorless = false)
+        bool actorless = false,
+        Microsoft.Extensions.Logging.ILogger<OrderService>? logger = null)
     {
         return new OrderService(db, tenant,
             actorless ? new TestHttpContextAccessor() : new TestHttpContextAccessor(actor), time,
@@ -64,6 +65,7 @@ internal static class OrdersSeed
                 orderingSettings ?? new FakeBranchOrderingSettingsReader(),
                 membership ?? new FakeOrdersStaffMembershipChecker(), time, actor),
             cod: cod,
+            logger: logger,
             branchGuard: branchGuard);
     }
 
@@ -82,7 +84,8 @@ internal static class OrdersSeed
         FakeTableContextResolver? tableContexts = null,
         FakeCatalogPublicOrderResolver? publicResolver = null,
         FakeBranchTableResolver? tableNames = null,
-        FakeOrderCodLifecyclePort? cod = null)
+        FakeOrderCodLifecyclePort? cod = null,
+        Microsoft.Extensions.Logging.ILogger<OrderService>? logger = null)
     {
         var tenantId = Guid.NewGuid();
         tenant.Id = tenantId;
@@ -96,7 +99,7 @@ internal static class OrdersSeed
         var delivery = new FakeDeliveryService(orderingSettings, membership, time, actor);
         var service = Service(db, tenant, time, actor, stores, lookup, validator,
             availability, menuReader, permissions, tenantStatus, orderingSettings, membership, tableContexts,
-            publicResolver, tableNames: tableNames, delivery: delivery, cod: cod);
+            publicResolver, tableNames: tableNames, delivery: delivery, cod: cod, logger: logger);
 
         var burgerItemId = Guid.NewGuid();
         var friesItemId = Guid.NewGuid();

@@ -172,6 +172,70 @@ namespace CoreKit.Identity.Migrations
                     b.ToTable("Identity_AuditLogs", "identity");
                 });
 
+            modelBuilder.Entity("CoreKit.Identity.Entities.IdentityEmailOutboxMessage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("DeadLetteredAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Kind")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("LastAttemptAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("LastError")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTime?>("LeaseExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("LeaseOwner")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTime>("NextAttemptAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("PayloadCiphertext")
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<DateTime?>("SentAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("TokenExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreatedAt")
+                        .HasDatabaseName("IX_Identity_EmailOutboxMessages_CreatedAt");
+
+                    b.HasIndex("UserId")
+                        .HasDatabaseName("IX_Identity_EmailOutboxMessages_UserId");
+
+                    b.HasIndex("Status", "NextAttemptAt")
+                        .HasDatabaseName("IX_Identity_EmailOutboxMessages_Status_NextAttemptAt");
+
+                    b.ToTable("Identity_EmailOutboxMessages", "identity");
+                });
+
             modelBuilder.Entity("CoreKit.Identity.Entities.IdentityOutboxMessage", b =>
                 {
                     b.Property<Guid>("EventId")
@@ -435,6 +499,72 @@ namespace CoreKit.Identity.Migrations
                     b.ToTable("Identity_Users", "identity");
                 });
 
+            modelBuilder.Entity("CoreKit.Identity.Entities.UserTutorialProgress", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("TutorialKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("CurrentStep")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
+                    b.Property<DateTime>("LastViewedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("UserId", "TutorialKey");
+
+                    b.ToTable("Identity_UserTutorialProgress", "identity", t =>
+                        {
+                            t.HasCheckConstraint("CK_Identity_UserTutorialProgress_CurrentStep", "\"CurrentStep\" >= 0 AND \"CurrentStep\" <= 200");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Identity.Entities.UserTutorialState", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Language")
+                        .HasMaxLength(8)
+                        .HasColumnType("character varying(8)");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("WelcomeRemindAfterUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("WelcomeState")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasDefaultValue("unseen");
+
+                    b.Property<DateTime?>("WelcomeUpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("Identity_UserTutorialStates", "identity", t =>
+                        {
+                            t.HasCheckConstraint("CK_Identity_UserTutorialStates_Language", "\"Language\" IS NULL OR \"Language\" IN ('en', 'ur')");
+
+                            t.HasCheckConstraint("CK_Identity_UserTutorialStates_WelcomeState", "\"WelcomeState\" IN ('unseen', 'remind', 'dismissed')");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Identity.Entities.AccountActivationToken", b =>
                 {
                     b.HasOne("CoreKit.Identity.Entities.User", "User")
@@ -461,6 +591,28 @@ namespace CoreKit.Identity.Migrations
                 {
                     b.HasOne("CoreKit.Identity.Entities.User", "User")
                         .WithMany("RefreshTokens")
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("CoreKit.Identity.Entities.UserTutorialProgress", b =>
+                {
+                    b.HasOne("CoreKit.Identity.Entities.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("CoreKit.Identity.Entities.UserTutorialState", b =>
+                {
+                    b.HasOne("CoreKit.Identity.Entities.User", "User")
+                        .WithMany()
                         .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();

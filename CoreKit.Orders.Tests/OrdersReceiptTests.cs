@@ -257,6 +257,52 @@ public sealed class OrdersReceiptTests : IDisposable
     }
 
     [Fact]
+    public async Task Q03_receipt_snapshots_price_history_and_identity_survive_rename_and_reprice()
+    {
+        var s = Build();
+        _validator.DealComponents[s.BurgerItemId] = new[]
+        {
+            new CatalogDealComponentSnapshotDto("Chicken Burger", 1),
+            new CatalogDealComponentSnapshotDto("Fries", 1),
+        };
+        // Deal leg 900, 10% off -> unit 500 in this fake's price book is
+        // the charged leg; history says original 900 / save 250 a unit.
+        _validator.PriceHistory[s.BurgerItemId] =
+            (900m, CatalogDiscountType.Percentage, 10m, 250m);
+        var placed = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "rcpt-q03-1"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+
+        // Rename store + branch and reprice the deal AFTER placement:
+        // the receipt must keep the as-sold identity and figures.
+        _lookup.AddStore(s.TenantId, s.StoreId, OrdersSeed.Slug, "Renamed Shop");
+        _lookup.AddBranch(OrdersSeed.Slug, s.BranchId, OrdersSeed.BranchCode, "Renamed Branch");
+        _stores.AddBranchWithId(s.TenantId, s.StoreId, s.BranchId, OrdersSeed.BranchCode, "Renamed Branch");
+        _validator.UnitPrices[s.BurgerItemId] = 9999m;
+        _validator.PriceHistory[s.BurgerItemId] = (9999m, null, null, null);
+
+        var receipt = await s.Service.GetPublicReceiptAsync(
+            OrdersSeed.Slug, placed.Value!.OrderNumber, "03007654321", placed.Value.AccessToken);
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        Assert.Equal("Al Noor", receipt.Value!.StoreName);
+        Assert.Equal("Main Branch", receipt.Value.BranchName);
+        var line = Assert.Single(receipt.Value.Items);
+        Assert.Equal(900m, line.OriginalUnitPrice);
+        Assert.Equal(ProductDiscountType.Percentage, line.DiscountType);
+        Assert.Equal(10m, line.DiscountValue);
+        Assert.Equal(250m, line.SavingsAmount);
+        Assert.Equal(500m, line.UnitPrice);
+
+        // Staff detail carries the same frozen history.
+        var orderId = _db.Orders.IgnoreQueryFilters()
+            .Where(o => o.OrderNumber == placed.Value.OrderNumber).Select(o => o.Id).First();
+        var detail = await s.Service.GetOrderAsync(orderId);
+        var staffLine = Assert.Single(detail.Value!.Items);
+        Assert.Equal(900m, staffLine.OriginalUnitPrice);
+        Assert.Equal(250m, staffLine.SavingsAmount);
+    }
+
+    [Fact]
     public async Task P1_1_free_text_other_reason_is_never_projected_verbatim()
     {
         var s = Build();

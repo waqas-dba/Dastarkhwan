@@ -18,7 +18,7 @@ public sealed class OrderDeliveryFactsReader : IOrderDeliveryFactsReader
         o.Id, o.TenantId, o.BranchId, o.OrderNumber, o.OrderType, o.OrderStatus,
         o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions,
         o.DeliveryLatitude, o.DeliveryLongitude, o.Total, o.Currency,
-        o.DeliveryCharge, o.CreatedAtUtc);
+        o.DeliveryCharge, o.CreatedAtUtc, o.DeliveryZoneName);
 
     public async Task<OrderDeliveryFactsDto?> GetOrderFactsAsync(
         Guid tenantId, Guid orderId, CancellationToken ct = default)

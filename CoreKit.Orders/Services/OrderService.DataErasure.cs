@@ -47,6 +47,14 @@ public sealed partial class OrderService : IOrderDataErasureService
         // must be explicitly confirmed — without the flag nothing is touched.
         if (await FirstValidationErrorAsync(_eraseDataValidator, request, ct) is { } erasureValidation)
             return Fail<OrderDataErasureResultDto>("orders.validation", erasureValidation, 400);
+        // MVP-19: tenant must exist (a typo'd id must never write a
+        // fake erasure log row); the mandatory reason is the
+        // validator's rule above.
+        var tenantKnown = await _stores.GetStoreByTenantAsync(request.TenantId, ct) is not null
+            || await _db.Orders.IgnoreQueryFilters().AnyAsync(x => x.TenantId == request.TenantId, ct);
+        if (!tenantKnown)
+            return Fail<OrderDataErasureResultDto>("orders.not_found",
+                "That tenant was not found. Nothing was erased.", 404);
 
         var now = UtcNow;
         var strategy = _db.Database.CreateExecutionStrategy();
@@ -70,6 +78,11 @@ public sealed partial class OrderService : IOrderDataErasureService
                 order.DeliveryAddress = null;
                 order.DeliveryInstructions = null;
                 order.Notes = null;
+                // Free-text audit fields can carry the customer's name,
+                // phone or address verbatim (an amendment history row
+                // literally records "phone X -> Y"); they are scrubbed
+                // with the rest, in ScrubErasedOrderTracesAsync below.
+                order.DiscountReason = null;
                 // The geo snapshots are the customer's location: personal
                 // data, erased with the address. The computed DISTANCE is an
                 // operational aggregate (how far the rider travelled), not an
@@ -86,6 +99,9 @@ public sealed partial class OrderService : IOrderDataErasureService
             var sessionsAnonymised = 0;
             foreach (var session in sessions)
             {
+                // Free-text cancel reason: same scrub class as history
+                // reasons, and repaired even on an already-erased row.
+                session.CancelReason = null;
                 if (session.CustomerName is null && session.CustomerPhone is null) continue;
                 if (session.CustomerName == ErasedCustomerName && session.CustomerPhone is null) continue;
                 session.CustomerName = ErasedCustomerName;
@@ -129,13 +145,33 @@ public sealed partial class OrderService : IOrderDataErasureService
                 .ToListAsync(ct);
             foreach (var address in customerAddresses)
             {
+                // The saved pin is the customer's location: erased with
+                // the address text (the single-customer erase already
+                // did this; the tenant leg must not leave it behind),
+                // repaired even on an already-erased row.
+                var pinScrubbed = address.Latitude is not null || address.Longitude is not null;
+                address.Latitude = null;
+                address.Longitude = null;
                 if (address.AddressText == ErasedAddressText && address.DeliveryInstructions is null)
+                {
+                    if (pinScrubbed)
+                    {
+                        address.UpdatedAtUtc = now;
+                        address.ConcurrencyStamp = Guid.NewGuid();
+                    }
                     continue;
+                }
                 address.AddressText = ErasedAddressText;
                 address.DeliveryInstructions = null;
                 address.UpdatedAtUtc = now;
                 address.ConcurrencyStamp = Guid.NewGuid();
             }
+            // History reasons, suspicious-check notes and staff
+            // notifications for every order of the tenant — including
+            // orders an earlier erasure already anonymised, so a re-run
+            // repairs traces the older erasure left behind.
+            await ScrubErasedOrderTracesAsync(
+                orders.Select(x => x.Id).ToArray(), request.TenantId, ct);
             // The audit row commits or rolls back WITH the anonymisation.
             _db.DataErasureLogs.Add(new OrderDataErasureLog
             {
@@ -152,5 +188,70 @@ public sealed partial class OrderService : IOrderDataErasureService
             return OrdersResult<OrderDataErasureResultDto>.Success(
                 new OrderDataErasureResultDto(request.TenantId, anonymised, sessionsAnonymised, now));
         });
+    }
+
+    /// <summary>
+    /// Scrubs the personal-data traces that live OFF the order row for
+    /// the given orders, inside the caller's transaction/save:
+    /// status-history reasons (free text — an amendment row records the
+    /// old and new name/phone/address verbatim), line notes (the
+    /// customer's own words), suspicious-check notes (staff free text
+    /// about the customer) and staff notifications (deleted outright:
+    /// an inbox row pointing at an erased order serves nothing, and
+    /// its per-user read rows cascade with it). Money, statuses,
+    /// timestamps and reason CODES stay — the books and the timeline
+    /// shape remain reconcilable. Shared by the tenant erasure above
+    /// and the single-customer erase (CustomersAdmin), so the two
+    /// paths can never drift into different scrub sets. Queries name
+    /// their tenant/order ids explicitly and ignore query filters:
+    /// the tenant leg runs on the platform plane with no ambient
+    /// tenant, and the customer leg's orders are already resolved.
+    /// </summary>
+    private async Task ScrubErasedOrderTracesAsync(
+        IReadOnlyCollection<Guid> orderIds, Guid tenantId, CancellationToken ct)
+    {
+        if (orderIds.Count == 0) return;
+        var ids = orderIds.ToArray();
+        // Already-erased orders skip the anonymise loop above, so the
+        // discount free-text is (re-)scrubbed here for every order.
+        var discountReasons = await _db.Orders.IgnoreQueryFilters()
+            .Where(x => ids.Contains(x.Id) && x.DiscountReason != null)
+            .ToListAsync(ct);
+        foreach (var order in discountReasons) order.DiscountReason = null;
+        var history = await _db.OrderStatusHistory
+            .Where(x => ids.Contains(x.OrderId) && x.Reason != null)
+            .ToListAsync(ct);
+        foreach (var entry in history) entry.Reason = null;
+        var lineNotes = await _db.OrderItems
+            .Where(x => ids.Contains(x.OrderId) && x.Notes != null)
+            .ToListAsync(ct);
+        foreach (var item in lineNotes) item.Notes = null;
+        var suspiciousNotes = await _db.SuspiciousReviews.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && ids.Contains(x.OrderId) && x.Note != null)
+            .ToListAsync(ct);
+        foreach (var review in suspiciousNotes) review.Note = null;
+        var notifications = await _db.OrderNotifications.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && ids.Contains(x.OrderId))
+            .ToListAsync(ct);
+        _db.OrderNotifications.RemoveRange(notifications);
+    }
+
+    public async Task<OrdersResult<IReadOnlyList<OrderDataErasureLogDto>>> ListDataErasureLogAsync(
+        Guid? tenantId = null, CancellationToken ct = default)
+    {
+        if (!IsSystemCall)
+        {
+            if (ActorId is null
+                || !await _permissions.HasPlatformPermissionAsync(
+                    OrdersPermissionNames.PlatformDataErasure, ct))
+                return Fail<IReadOnlyList<OrderDataErasureLogDto>>(ForbiddenCode, ForbiddenMessage, 403);
+        }
+        var q = _db.DataErasureLogs.IgnoreQueryFilters().AsNoTracking().AsQueryable();
+        if (tenantId is { } tid) q = q.Where(x => x.TenantId == tid);
+        var rows = await q.OrderByDescending(x => x.ErasedAtUtc).Take(200)
+            .Select(x => new OrderDataErasureLogDto(x.Id, x.TenantId, x.ActorUserId,
+                x.OrdersAnonymised, x.TableSessionsAnonymised, x.Reason, x.ErasedAtUtc))
+            .ToListAsync(ct);
+        return OrdersResult<IReadOnlyList<OrderDataErasureLogDto>>.Success(rows);
     }
 }

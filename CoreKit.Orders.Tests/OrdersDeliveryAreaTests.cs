@@ -14,8 +14,12 @@ namespace CoreKit.Orders.Tests;
 /// marker (GeoDistance, CoreKit.Store.Contracts). Coordinates are Lahore
 /// (31.5204, 74.3587) for the branch, a point ≈ 1.11 km north for "inside",
 /// and Karachi (≈ 1033 km) for "outside". Same harness shape as
-/// OrdersMoneyCompositionTests.
-/// COMPILE-VERIFIED ONLY — first executed verdict is CI.
+/// OrdersMoneyCompositionTests. OB-06 (2026-12-17): there is no
+/// address-only/unlimited posture in the real module — delivery on with
+/// no area defined fails closed (quote no_delivery_area). The no-radius
+/// facts below run in the fake's explicit AreaConfigured harness posture
+/// (a configured area admitting the address); the no-area facts set
+/// AreaConfigured=false and pin the fail-closed refusal.
 /// </summary>
 public sealed class OrdersDeliveryAreaTests : IDisposable
 {
@@ -68,10 +72,10 @@ public sealed class OrdersDeliveryAreaTests : IDisposable
             DeliveryLongitude = lon
         };
 
-    // ------------------------------------------------------------ no radius
+    // ------------------------------------------- configured area, no radius
 
     [Fact]
-    public async Task No_radius_configured_accepts_a_delivery_order_without_coordinates()
+    public async Task Configured_area_without_radius_accepts_a_delivery_order_without_coordinates()
     {
         ConfigureRadius(null);
         var s = Build();
@@ -84,20 +88,74 @@ public sealed class OrdersDeliveryAreaTests : IDisposable
     }
 
     [Fact]
-    public async Task No_radius_configured_accepts_coordinates_anywhere_and_snapshots_the_distance()
+    public async Task Configured_area_without_radius_accepts_coordinates_and_snapshots_the_distance()
     {
         ConfigureRadius(null);
         var s = Build();
 
-        // Karachi is ~1033 km away: with no radius there is nothing to be
-        // outside OF — the order is accepted and the computed distance is
-        // still snapshotted as the placement evidence.
+        // Karachi is ~1033 km away: the harness area is configured and
+        // carries no radius restriction, so the order is accepted and the
+        // computed distance is still snapshotted as placement evidence.
+        // (A branch with NO area at all refuses — see the OB-06 facts.)
         var result = await s.Service.CreateStaffOrderAsync(Delivery(s, "area-none-2", lat: FarLat, lon: FarLon));
 
         Assert.True(result.IsSuccess, result.Failure?.Code);
         Assert.Equal(FarLat, result.Value!.DeliveryLatitude);
         Assert.Equal(FarLon, result.Value.DeliveryLongitude);
         Assert.Equal(1033.00m, result.Value.DeliveryDistanceKm);
+    }
+
+    // ------------------------------------------------- OB-06 no area at all
+
+    [Fact]
+    public async Task No_delivery_area_defined_fails_closed_on_the_staff_plane()
+    {
+        ConfigureRadius(null);
+        var s = Build();
+        s.Delivery.AreaConfigured = false;
+
+        var result = await s.Service.CreateStaffOrderAsync(Delivery(s, "area-unset-1", lat: NearLat, lon: NearLon));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.delivery_area_not_set", result.Failure!.Code);
+        Assert.Equal(409, result.Failure.HttpStatus);
+        Assert.Contains("has not set its delivery area", result.Failure.Message);
+    }
+
+    [Fact]
+    public async Task No_delivery_area_defined_fails_closed_without_coordinates_too()
+    {
+        ConfigureRadius(null);
+        var s = Build();
+        s.Delivery.AreaConfigured = false;
+
+        // Address-only is not a posture: a bare address never quotes.
+        var result = await s.Service.CreateStaffOrderAsync(Delivery(s, "area-unset-2"));
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.delivery_area_not_set", result.Failure!.Code);
+        Assert.Equal(409, result.Failure.HttpStatus);
+    }
+
+    [Fact]
+    public async Task No_delivery_area_defined_fails_closed_on_the_public_plane()
+    {
+        ConfigureRadius(null);
+        var s = Build();
+        s.Delivery.AreaConfigured = false;
+
+        var result = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "area-unset-pub") with
+            {
+                OrderType = OrderType.Delivery,
+                DeliveryAddress = "House 1, Street 2",
+                DeliveryLatitude = NearLat,
+                DeliveryLongitude = NearLon
+            });
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("orders.delivery_area_not_set", result.Failure!.Code);
+        Assert.Equal(409, result.Failure.HttpStatus);
     }
 
     // --------------------------------------------------------------- inside

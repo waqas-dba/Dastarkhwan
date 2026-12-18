@@ -133,7 +133,7 @@ public sealed class OrdersMoneyCompositionTests : IDisposable
         var result = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "no-settings"));
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("orders.channel_not_eligible", result.Failure!.Code);
+        Assert.Equal("orders.channel_not_in_plan", result.Failure!.Code);
         Assert.Equal(409, result.Failure.HttpStatus);
     }
 

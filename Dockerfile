@@ -17,7 +17,7 @@ RUN dotnet publish Dastarkhwan.Web/Dastarkhwan.Web.csproj \
       /p:UseAppHost=false
 
 # ---- Runtime stage ----
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 
 # curl is installed only so the container healthcheck can probe GET /health/live.

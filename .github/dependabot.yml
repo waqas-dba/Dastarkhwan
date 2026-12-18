@@ -1,0 +1,18 @@
+# CTO-08: dependency update process. Weekly grouped PRs; majors are
+# never auto-merged — each is its own owner-approved round (see
+# docs/DEPENDENCY-PROCESS.md). Workflow/config landing: web editor.
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 5
+    groups:
+      nuget-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }

@@ -3,6 +3,7 @@ using CoreKit.Identity.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
 using Dastarkhwan.Integration.Authorization;
+using Dastarkhwan.Integration.Onboarding;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -69,15 +70,19 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/alerts/read-all", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.MarkAllAlertsReadAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view").RequireRateLimiting("tenant.write");
+        // OB-05: plan request / renewal / plan-change / payment submit are
+        // onboarding-money writes — verified email required (403
+        // auth.email_not_confirmed). Exit paths (cancellation, withdraw)
+        // and every platform-provisioned route stay ungated.
         group.MapPost("/plans", async (TenantPlanRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RequestPlanAsync(request, ct)))
-            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireVerifiedEmail().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/renewals", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RenewAsync(ct)))
-            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireVerifiedEmail().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/plan-change", async (ChangePlanRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RequestChangeAsync(request, ct)))
-            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireVerifiedEmail().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
         // Plan & Bills escapes (B1/B2, owner-approved 2026-12-11): cancel a
         // scheduled plan change before it applies, and undo a scheduled
         // cancellation while it is still in the future. Neither takes a body
@@ -94,7 +99,7 @@ public static class SubscriptionEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/payments", async (SubmitManualPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.SubmitPaymentAsync(request, ct)))
-            .RequireAuthorization().RequireAccessPermission("subscription.payments.submit").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireVerifiedEmail().RequireAccessPermission("subscription.payments.submit").RequireRateLimiting("tenant.write");
         // B-05: bounded withdraw of a still-pending manual payment.
         group.MapPost("/payments/{paymentId:guid}/withdraw", async (Guid paymentId, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.WithdrawPaymentAsync(paymentId, ct)))
@@ -144,6 +149,19 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/known-entitlement-keys", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.ListKnownEntitlementKeysAsync(ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // MVP-01 / OB-13 launch-data checker: pass/fail list over the
+        // seeded catalogue (features, sellable plans and their
+        // entitlement values, placeholder prices, payment instructions).
+        group.MapGet("/launch-readiness", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetLaunchReadinessAsync(ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // MVP-01 acknowledgement path: platform admin confirms a plan's
+        // placeholder-seed prices are the real prices (audited); returns
+        // the fresh readiness list.
+        group.MapPost("/launch-readiness/plans/{planCode}/acknowledge-prices",
+            async (string planCode, ISubscriptionService service, CancellationToken ct) =>
+                ToHttp(await service.AcknowledgePlanPricesAsync(planCode, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/features/{key}", async (string key, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.GetFeatureAsync(key, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
@@ -190,6 +208,9 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/{tenantId:guid}/invoices", async (Guid tenantId, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListInvoicesAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/attention", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetPlatformAttentionAsync(ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/payments/pending", async (int? page, int? pageSize, ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
             Results.Ok(await TenantNameEnricher.EnrichAsync(
                 await service.ListPendingPaymentsAsync(page ?? 1, pageSize ?? 50, ct), tenants, ct)))
@@ -209,6 +230,31 @@ public static class SubscriptionEndpointExtensions
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/{tenantId:guid}/payments/record-cash", async (Guid tenantId, RecordCashPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RecordCashPaymentAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // MVP-05 money corrections (platform admin only, audited):
+        // void invoice/payment, credit, refund record, extend paid
+        // period, plus the correction + tenant-payment history reads
+        // the correction surface needs. No online payment anywhere.
+        group.MapPost("/{tenantId:guid}/invoices/{invoiceId:guid}/void", async (Guid tenantId, Guid invoiceId, VoidInvoiceRequest request, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
+            ToHttp(await service.VoidInvoiceAsync(tenantId, invoiceId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/payments/{paymentId:guid}/void", async (Guid paymentId, VoidPaymentRequest request, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
+            ToHttp(await service.VoidPaymentAsync(paymentId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/credit", async (Guid tenantId, GrantCreditRequest request, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
+            ToHttp(await service.GrantCreditAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/payments/{paymentId:guid}/refund", async (Guid paymentId, RecordRefundRequest request, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
+            ToHttp(await service.RecordRefundAsync(paymentId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/extend-paid-period", async (Guid tenantId, ExtendPaidPeriodRequest request, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
+            ToHttp(await service.ExtendPaidPeriodAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/{tenantId:guid}/corrections", async (Guid tenantId, int? page, int? pageSize, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListMoneyCorrectionsAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/{tenantId:guid}/payments", async (Guid tenantId, int? page, int? pageSize, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
+            Results.Ok(await service.ListTenantPaymentsForPlatformAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/payment-instructions", async (ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListPaymentInstructionsAsync(ct)))
@@ -268,6 +314,8 @@ public static class SubscriptionEndpointExtensions
     }
 
     private static IResult ToHttp<T>(SubscriptionResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
-            "subscription", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+        => result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : CanonicalProblem.Create(
+            "subscription", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus,
+            CanonicalProblem.ErrorsExtension(
+                result.Failure.FieldErrors?.Select(e => (e.Field, e.Message))));
 }

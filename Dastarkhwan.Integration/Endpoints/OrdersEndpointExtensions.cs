@@ -2,6 +2,7 @@ using System.Text.Json;
 using CoreKit.Access.Endpoints;
 using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
+using CoreKit.Subscription.Contracts;
 using Dastarkhwan.Integration.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -27,12 +28,12 @@ public static class OrdersEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("orders.create").RequireRateLimiting("tenant.write");
         group.MapGet("/", async (int? page, int? pageSize, OrderStatus? status, OrderChannel? channel,
                 OrderType? orderType, Guid? branchId, DateTime? fromUtc, DateTime? toUtc, string? search,
-                PaymentStatus? paymentStatus,
+                PaymentStatus? paymentStatus, bool? needsCheck,
                 IOrderService service, CancellationToken ct) =>
             Results.Ok(await service.ListOrdersAsync(
                 new OrderListQuery(Status: status, Channel: channel, OrderType: orderType, BranchId: branchId,
                     FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: page ?? 1, PageSize: pageSize ?? 20,
-                    PaymentStatus: paymentStatus), ct)))
+                    PaymentStatus: paymentStatus, NeedsCheck: needsCheck), ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
         group.MapGet("/summary", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
@@ -72,10 +73,14 @@ public static class OrdersEndpointExtensions
             ToHttp(await service.GetStaffActivityAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
             .RequireAccessPermissionAny("billing.view", "tenants.members.read");
-        // Orders CSV export (D-127, B-19): the list query's own filters,
-        // exported under the same orders.view read permission; the service
-        // enforces the 10,000-row cap (orders.export_limit_exceeded) and
-        // the Catalog formula-injection discipline. "export.csv" cannot
+        // Orders CSV export (D-127, B-19; gate closed by MVP-06): the list
+        // query's own filters, exported under the REPORTS gate —
+        // orders.view AND (billing.view OR tenants.members.read) — because
+        // the file bulk-carries customer names, phones and amounts;
+        // waiter/kitchen (orders.view alone) are refused. The service
+        // re-checks both legs in-layer and enforces the 366-day stated
+        // range cap, the 10,000-row cap (orders.export_limit_exceeded)
+        // and the Catalog formula-injection discipline. "export.csv" cannot
         // collide with /{orderId:guid} (not a Guid), and it is mapped with
         // the other literal routes above it for readability.
         group.MapGet("/export.csv", async (OrderStatus? status, OrderChannel? channel,
@@ -86,7 +91,8 @@ public static class OrdersEndpointExtensions
                 new OrderListQuery(Status: status, Channel: channel, OrderType: orderType, BranchId: branchId,
                     FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: 1, PageSize: 1,
                     PaymentStatus: paymentStatus), ct)))
-            .RequireAuthorization().RequireAccessPermission("orders.view");
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         // Staff order-notification inbox (D-119, F3): the Orders mirror of
         // the Subscription alert inbox routes — list and unread count are
         // orders.view reads; mark-read and mark-all-read are orders.view
@@ -108,8 +114,8 @@ public static class OrdersEndpointExtensions
                 IOrderService service, CancellationToken ct) =>
             Results.Ok(await service.ListOrderNotificationsAsync(page ?? 1, pageSize ?? 20, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
-        group.MapGet("/notifications/unread-count", async (IOrderService service, CancellationToken ct) =>
-            ToHttp(await service.GetUnreadNotificationCountAsync(ct)))
+        group.MapGet("/notifications/unread-count", async (Guid? branchId, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetUnreadNotificationCountAsync(branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
         group.MapPost("/notifications/read-all", async (Guid? branchId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.MarkAllOrderNotificationsReadAsync(branchId, ct)))
@@ -140,6 +146,11 @@ public static class OrdersEndpointExtensions
         group.MapPost("/table-sessions/{sessionId:guid}/request-bill", async (Guid sessionId, ITableSessionService service, CancellationToken ct) =>
             ToHttp(await service.RequestSessionBillAsync(sessionId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        // Reopen (MVP-08): BillRequested → Open so guests can add another
+        // round after asking for the bill; same orders.update write gate.
+        group.MapPost("/table-sessions/{sessionId:guid}/reopen", async (Guid sessionId, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.ReopenTableSessionAsync(sessionId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         // Waiter reassignment (D-126, B-13): assign / reassign / unassign
         // the session's waiter under orders.update (the service re-checks
         // fresh in-layer and validates tenant membership through the
@@ -165,10 +176,10 @@ public static class OrdersEndpointExtensions
         // for readability (the segment cannot collide with the :guid
         // constraint anyway). There is NO public-plane customer surface:
         // the record is staff-operational, never customer-facing.
-        group.MapGet("/customers", async (string? search, int? page, int? pageSize,
+        group.MapGet("/customers", async (string? search, int? page, int? pageSize, Guid? branchId,
                 IOrderCustomerService service, CancellationToken ct) =>
             Results.Ok(await service.ListCustomersAsync(
-                new CustomerListQuery(Search: search, Page: page ?? 1, PageSize: pageSize ?? 20), ct)))
+                new CustomerListQuery(Search: search, Page: page ?? 1, PageSize: pageSize ?? 20, BranchId: branchId), ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
             .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/customers/{customerId:guid}", async (Guid customerId, IOrderCustomerService service, CancellationToken ct) =>
@@ -196,6 +207,28 @@ public static class OrdersEndpointExtensions
             ToHttp(await service.DeleteCustomerAddressAsync(customerId, addressId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update")
             .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
+        // MVP-09: merge / correct phone / delete / erase / export.
+        // Writes are tenant-wide on the service (branch jobs read only).
+        group.MapPost("/customers/{customerId:guid}/merge", async (Guid customerId, MergeCustomersRequest request, IOrderCustomerService service, CancellationToken ct) =>
+            ToHttp(await service.MergeCustomersAsync(customerId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
+        group.MapPost("/customers/{customerId:guid}/correct-phone", async (Guid customerId, CorrectCustomerPhoneRequest request, IOrderCustomerService service, CancellationToken ct) =>
+            ToHttp(await service.CorrectCustomerPhoneAsync(customerId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
+        group.MapDelete("/customers/{customerId:guid}", async (Guid customerId, IOrderCustomerService service, CancellationToken ct) =>
+            ToHttp(await service.DeleteCustomerAsync(customerId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
+        group.MapPost("/customers/{customerId:guid}/erase", async (Guid customerId, EraseCustomerRequest request, IOrderCustomerService service, CancellationToken ct) =>
+            ToHttp(await service.EraseCustomerAsync(customerId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read").RequireRateLimiting("tenant.write");
+        group.MapGet("/customers/{customerId:guid}/export", async (Guid customerId, IOrderCustomerService service, CancellationToken ct) =>
+            ToHttp(await service.ExportCustomerAsync(customerId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/{orderId:guid}", async (Guid orderId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetOrderAsync(orderId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
@@ -238,6 +271,16 @@ public static class OrdersEndpointExtensions
         // Pickup fulfillment advance: HandedOver for Takeaway/WalkIn/DineIn,
         // legal only from Ready. Delivery fulfilment advances through the
         // Delivery module (/delivery/orders/{id}/transition).
+        // MVP-04: record a suspicious-order check (genuine / cancelled as
+        // duplicate / customer contacted). Never changes order status;
+        // the normal transition routes above remain the only way an
+        // order is accepted or cancelled.
+        group.MapPost("/{orderId:guid}/amend", async (Guid orderId, AmendOrderRequest request, IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.AmendOrderAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        group.MapPost("/{orderId:guid}/suspicious-review", async (Guid orderId, ReviewSuspiciousOrderRequest request, ISuspiciousOrderReviewService service, CancellationToken ct) =>
+            ToHttp(await service.ReviewSuspiciousOrderAsync(orderId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         group.MapPost("/{orderId:guid}/fulfillment", async (Guid orderId, AdvanceFulfillmentRequest request, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.AdvanceFulfillmentAsync(orderId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
@@ -272,6 +315,9 @@ public static class OrdersEndpointExtensions
         var group = app.MapGroup(prefix).WithTags("Platform.Orders");
         group.MapPost("/data-erasure", async (EraseTenantCustomerDataRequest request, IOrderDataErasureService service, CancellationToken ct) =>
             ToHttp(await service.EraseTenantCustomerDataAsync(request, ct)))
+            .RequirePlatformScopePermission("platform.orders.data_erasure");
+        group.MapGet("/data-erasure/log", async (Guid? tenantId, IOrderDataErasureService service, CancellationToken ct) =>
+            ToHttp(await service.ListDataErasureLogAsync(tenantId, ct)))
             .RequirePlatformScopePermission("platform.orders.data_erasure");
         return app;
     }
@@ -500,7 +546,8 @@ public static class OrdersEndpointExtensions
         // found" from "store unreachable on WhatsApp". The customer opens
         // the link and presses send themselves (D-044 manual share).
         app.MapPost("/s/{slug}/orders/{orderNumber}/whatsapp-link", async (string slug, string orderNumber,
-            HttpContext http, IOrderPublicService service, IStorePublicLookup lookup, CancellationToken ct) =>
+            HttpContext http, IOrderPublicService service, IStorePublicLookup lookup,
+            ISubscriptionEntitlementReader entitlements, CancellationToken ct) =>
         {
             NoStore(http);
             if (http.Request.ContentLength is > MaxPublicStatusRequestBytes) return NotFoundPublicOrder();
@@ -534,7 +581,22 @@ public static class OrdersEndpointExtensions
             var branch = receipt.Value!.BranchCode is { } code
                 ? identity.Branches.FirstOrDefault(b => string.Equals(b.Code, code, StringComparison.Ordinal))
                 : identity.Branches.FirstOrDefault(b => string.Equals(b.Name, receipt.Value.BranchName, StringComparison.Ordinal));
-            var storeWhatsApp = branch?.WhatsAppNumber ?? identity.WhatsAppNumber;
+            // Q-02 (L1-15, D-171): the handoff IS WhatsApp ordering —
+            // gated on the ordering.whatsapp entitlement AND the order
+            // branch's configured toggle, exactly the legs the public
+            // branch projection composes into whatsAppHandoffEnabled
+            // (minus open: a placed order's handoff survives closing).
+            // Contact discovery (profile phone/WhatsApp) stays public;
+            // only the order-carrying handoff is plan-gated. Every
+            // refusal is the same generic orders.not_found, so the
+            // surface never distinguishes plan/config from no number.
+            // An unmatched branch cannot prove its configured leg and
+            // fails closed the same way.
+            if (branch is null || !branch.WhatsAppOrderingEnabled
+                || !await entitlements.HasFeatureAsync(
+                    identity.TenantId, KnownEntitlementKeys.OrderingWhatsApp, ct))
+                return NotFoundPublicOrder();
+            var storeWhatsApp = branch.WhatsAppNumber ?? identity.WhatsAppNumber;
             var url = WhatsAppLinkComposer.BuildLink(storeWhatsApp,
                 WhatsAppLinkComposer.ComposeOrderMessage(receipt.Value!, identity.Name));
             return url is null ? NotFoundPublicOrder() : Results.Ok(new { url });
@@ -654,7 +716,7 @@ public static class OrdersEndpointExtensions
         "orders", "orders.not_found", "The store or branch could not be found.", StatusCodes.Status404NotFound);
 
     private static IResult ToHttp<T>(OrdersResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
+        => result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : CanonicalProblem.Create(
             "orders", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
 
     /// <summary>The Catalog export endpoint's ToFile shape (CAT-13/14):

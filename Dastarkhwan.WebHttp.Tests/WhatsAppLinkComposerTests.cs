@@ -229,4 +229,58 @@ public sealed class WhatsAppLinkComposerTests
         Assert.Contains("waiting for the shop to confirm", message);
         Assert.DoesNotContain("PendingConfirmation", message);
     }
+
+    [Fact]
+    public void Q03_deal_components_savings_and_discount_was_price_ride_both_messages()
+    {
+        // Public plane: deal line with composition + per-unit saving
+        // (line saving multiplies), discounted line with was-price.
+        var receipt = new PublicOrderReceiptDto(
+            "ORD-2001", "Main Branch", "Khan Foods", OrderType.Takeaway,
+            OrderStatus.Confirmed, PaymentStatus.Unpaid,
+            new[]
+            {
+                new PublicOrderReceiptItemDto("Family Deal", null, 2, 810m, 1620m, null,
+                    Array.Empty<PublicOrderReceiptModifierDto>(),
+                    IsDeal: true,
+                    Components: new[]
+                    {
+                        new PublicOrderReceiptDealComponentDto("Chicken Burger", 2),
+                        new PublicOrderReceiptDealComponentDto("Fries", 1),
+                    },
+                    OriginalUnitPrice: 900m,
+                    DiscountType: ProductDiscountType.Percentage, DiscountValue: 10m,
+                    SavingsAmount: 490m),
+                new PublicOrderReceiptItemDto("Karahi", null, 1, 800m, 800m, null,
+                    Array.Empty<PublicOrderReceiptModifierDto>(),
+                    OriginalUnitPrice: 1000m,
+                    DiscountType: ProductDiscountType.Percentage, DiscountValue: 20m),
+            },
+            2420m, 0m, 0m, 0m, 0m, 0m, 0m, 2420m, "PKR", 0m, 2420m, DateTime.UtcNow);
+        var message = WhatsAppLinkComposer.ComposeOrderMessage(receipt, "Khan Foods");
+        Assert.Contains("In this deal: Chicken Burger x2, Fries x1", message);
+        Assert.Contains("Save PKR 980.00", message); // 490 x 2 deals
+        Assert.Contains("Was PKR 1000.00", message);
+        // The deal's was-price is subsumed by the saving — one claim.
+        Assert.DoesNotContain("Was PKR 1800.00", message);
+
+        // Staff plane: same composition from the staff DTO.
+        var detail = Detail() with
+        {
+            Items = new[]
+            {
+                new OrderItemDto(Guid.NewGuid(), Guid.NewGuid(), null, "Family Deal", null,
+                    1, 810m, 810m, null, Array.Empty<OrderItemModifierDto>(),
+                    IsDeal: true,
+                    DealComponents: new[]
+                    {
+                        new OrderItemDealComponentDto("Chicken Burger", 2),
+                    },
+                    OriginalUnitPrice: 900m, SavingsAmount: 490m),
+            },
+        };
+        var staff = WhatsAppLinkComposer.ComposeOrderMessage(detail);
+        Assert.Contains("In this deal: Chicken Burger x2", staff);
+        Assert.Contains("Save PKR 490.00", staff);
+    }
 }

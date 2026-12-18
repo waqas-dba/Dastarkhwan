@@ -123,7 +123,7 @@ public sealed class TenantSettingsService : ITenantSettingsService
         var validation = await _setSettingsValidator.ValidateAsync(request, ct);
 
         if (!validation.IsValid)
-            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+            return TenantErrors.Validation(validation);
 
         // The validator has already proven every entry passes; this loop only
         // rebuilds the normalized key/value map the rest of the method uses.

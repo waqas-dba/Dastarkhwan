@@ -74,7 +74,7 @@ public sealed class SharePreviewTests
     }
 
     [Fact]
-    public async Task Branch_api_path_navigation_redirects_to_the_spa_branch_route_but_api_keeps_json()
+    public async Task Branch_api_path_navigation_redirects_to_the_spa_branch_route_and_api_is_gone()
     {
         // D-146B: printed branch QRs (and shared links) land on
         // /s/{slug}/branches/{code} — the JSON API path. A navigation must
@@ -91,13 +91,12 @@ public sealed class SharePreviewTests
         Assert.Equal($"/s/{WebHttpSeed.PublicSlug}/b/main",
             navResponse.Headers.Location?.OriginalString);
 
-        var (apiStatus, apiType, apiBody) = await GetAsync(
+        // Q-17 (L12-09): the single-branch JSON endpoint was removed
+        // (no FE consumer); an API client now gets a plain 404 while
+        // the navigation redirect above keeps printed QRs landing.
+        var (apiStatus, _, _) = await GetAsync(
             $"/s/{WebHttpSeed.PublicSlug}/branches/main", xhr: true);
-        Assert.Equal(HttpStatusCode.OK, apiStatus);
-        Assert.Equal("application/json", apiType);
-        // D-146B: the public branch profile projects accepted payment methods.
-        Assert.Contains("\"paymentMethods\"", apiBody);
-        Assert.Contains("\"cashAtCounter\"", apiBody);
+        Assert.Equal(HttpStatusCode.NotFound, apiStatus);
     }
 
     [Fact]

@@ -101,11 +101,52 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     /// e.g. the grace-extension codes). Business, database and authorization checks
     /// are never in validators and stay in the operations themselves.
     /// </summary>
-    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+    private async Task<ValidationFailure?> FirstValidationErrorAsync<TRequest>(
         IValidator<TRequest> validator, TRequest request, CancellationToken ct)
     {
         var validation = await validator.ValidateAsync(request, ct);
-        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
+        if (validation.IsValid) return null;
+        // OB-09: detail stays the FIRST message (existing clients and
+        // tests unchanged); every failure also rides along as a field
+        // error so a form can mark all bad fields in one round-trip.
+        // Identical field+message pairs are de-duplicated and the list
+        // is capped — a pathological payload cannot bloat the envelope.
+        var fieldErrors = validation.Errors
+            .Select(e => new SubscriptionFieldError(JsonFieldPath(e.PropertyName), e.ErrorMessage))
+            .Distinct()
+            .Take(50)
+            .ToArray();
+        return new ValidationFailure(validation.Errors[0].ErrorMessage, fieldErrors);
+    }
+
+    /// <summary>OB-09: FluentValidation property path ("Address.City",
+    /// "Items[0].Price") to the JSON field path the client sent
+    /// ("address.city", "items[0].price"). Only the caller's own input
+    /// field names are ever named — no internal/existence leakage.</summary>
+    /// <summary>OB-09: build the field-error failure from a validator
+    /// result validated outside FirstValidationErrorAsync (dedicated
+    /// error codes stay with the caller).</summary>
+    private static ValidationFailure ToValidationFailure(
+        FluentValidation.Results.ValidationResult validation)
+        => new(validation.Errors[0].ErrorMessage, validation.Errors
+            .Select(e => new SubscriptionFieldError(JsonFieldPath(e.PropertyName), e.ErrorMessage))
+            .Distinct().Take(50).ToArray());
+
+    private static string JsonFieldPath(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName)) return "";
+        var parts = propertyName.Split('.');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            var bracket = part.IndexOf('[');
+            var head = bracket >= 0 ? part[..bracket] : part;
+            var tail = bracket >= 0 ? part[bracket..] : "";
+            if (head.Length > 0)
+                head = char.ToLowerInvariant(head[0]) + head[1..];
+            parts[i] = head + tail;
+        }
+        return string.Join(".", parts);
     }
 
     // ---------------------------------------------------------------------------
@@ -159,6 +200,14 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
 
     private SubscriptionResult<T> Fail<T>(string code, string message, int status = 400)
         => SubscriptionResult<T>.Fail(code, message, status);
+
+    /// <summary>OB-09: validation failure with every field error; the
+    /// detail message remains the first error, exactly as before.</summary>
+    private SubscriptionResult<T> Fail<T>(string code, ValidationFailure failure, int status = 400)
+        => SubscriptionResult<T>.Fail(code, failure.Message, status, failure.FieldErrors);
+
+    private readonly record struct ValidationFailure(
+        string Message, IReadOnlyList<SubscriptionFieldError> FieldErrors);
 
     // ---------------------------------------------------------------------------
     // Service-layer authorization (D-030 + fail-closed hardening). The endpoints
@@ -470,6 +519,10 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         foreach (var invoice in open.Where(x => periodStartAtOrAfter is null
                      || x.PeriodStartUtc >= periodStartAtOrAfter.Value))
         {
+            // Applied overpayment credit on a voided bill returns to
+            // the tenant's credit balance, never stranded (must-fix 2).
+            await RestoreAppliedCreditAsync(invoice,
+                "Invoice voided; applied overpayment credit returned to the balance.", ct);
             invoice.Status = InvoiceStatus.Void; invoice.ConcurrencyStamp = Guid.NewGuid();
             var pendingPayments = await _db.Payments.IgnoreQueryFilters()
                 .Where(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview)
@@ -499,6 +552,32 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         foreach (var alert in alerts) alert.ReadAtUtc = UtcNow;
     }
 
+    /// <summary>OB-10: stamp plain display facts on a projected
+    /// entitlement. Catalogue words win when they are real words; a
+    /// blank name or the raw key typed as the name falls back to the
+    /// registry's plain name/unit/kind, so a plan card never has to
+    /// humanize a key client-side. Unknown keys keep whatever the
+    /// catalogue said (public surfaces already exclude them).</summary>
+    internal static EntitlementInput StampEntitlementDisplay(
+        EntitlementInput value, string? catalogueName, string? catalogueUnit,
+        EntitlementType? catalogueType)
+    {
+        KnownEntitlementKeys.TryGet(value.FeatureKey, out var known);
+        var name = !string.IsNullOrWhiteSpace(catalogueName)
+                && !string.Equals(catalogueName.Trim(), value.FeatureKey, StringComparison.OrdinalIgnoreCase)
+            ? catalogueName.Trim()
+            : known?.Name;
+        var unit = !string.IsNullOrWhiteSpace(catalogueUnit)
+            ? catalogueUnit.Trim()
+            : known?.Unit;
+        return value with
+        {
+            FeatureName = string.IsNullOrWhiteSpace(name) ? value.FeatureName : name,
+            Unit = unit,
+            Type = catalogueType ?? known?.Type,
+        };
+    }
+
     private async Task<List<EntitlementInput>> ReadEntitlementsAsync(Guid planVersionId, Guid? subscriptionId = null,
         CancellationToken ct = default)
     {
@@ -507,10 +586,11 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         // B5: only ACTIVE features project — the entitlement reader denies an
         // inactive feature outright, so the summary must not claim it is
         // included while the reader says the tenant does not have it.
-        var plan = await _db.PlanEntitlements.AsNoTracking()
+        var plan = (await _db.PlanEntitlements.AsNoTracking()
             .Where(x => x.PlanVersionId == planVersionId && x.Feature.Active)
             .Select(x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan,
-                x.Feature.Name)).ToListAsync(ct);
+                x.Feature.Name, x.Feature.Unit, x.Feature.Type)).ToListAsync(ct))
+            .Select(v => StampEntitlementDisplay(v, v.FeatureName, v.Unit, v.Type)).ToList();
         if (subscriptionId is null) return plan;
         var overrides = await _db.Overrides.AsNoTracking().Where(x => x.SubscriptionId == subscriptionId)
             .ToDictionaryAsync(x => x.FeatureKey, x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Override), ct);
@@ -519,12 +599,14 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         // the same reader-consistency reason as the plan leg above.
         if (overrides.Count > 0)
         {
-            var names = await _db.Features.AsNoTracking()
+            var display = await _db.Features.AsNoTracking()
                 .Where(x => overrides.Keys.Contains(x.Key) && x.Active)
-                .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
+                .ToDictionaryAsync(x => x.Key, x => new { x.Name, x.Unit, x.Type },
+                    StringComparer.Ordinal, ct);
             foreach (var key in overrides.Keys.ToList())
-                if (names.TryGetValue(key, out var name))
-                    overrides[key] = overrides[key] with { FeatureName = name };
+                if (display.TryGetValue(key, out var facts))
+                    overrides[key] = StampEntitlementDisplay(
+                        overrides[key], facts.Name, facts.Unit, facts.Type);
                 else
                     overrides.Remove(key);
         }
@@ -605,10 +687,15 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         var versionIds = rows.Select(x => x.PlanVersionId).Distinct().ToArray();
         var subscriptionIds = rows.Select(x => x.Id).ToArray();
         // B5: active features only, as in ReadEntitlementsAsync.
-        var planValues = await _db.PlanEntitlements.AsNoTracking()
+        var planValues = (await _db.PlanEntitlements.AsNoTracking()
             .Where(x => versionIds.Contains(x.PlanVersionId) && x.Feature.Active)
-            .Select(x => new { x.PlanVersionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan, x.Feature.Name) })
-            .ToListAsync(ct);
+            .Select(x => new { x.PlanVersionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan, x.Feature.Name, x.Feature.Unit, x.Feature.Type) })
+            .ToListAsync(ct))
+            .Select(x => new
+            {
+                x.PlanVersionId,
+                Value = StampEntitlementDisplay(x.Value, x.Value.FeatureName, x.Value.Unit, x.Value.Type),
+            }).ToList();
         var overrides = await _db.Overrides.AsNoTracking().Where(x => subscriptionIds.Contains(x.SubscriptionId))
             .Select(x => new { x.SubscriptionId, Value = new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Override) })
             .ToListAsync(ct);
@@ -623,12 +710,21 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         {
             // B5: overrides on inactive/missing features drop out, matching
             // the entitlement reader (see ReadEntitlementsAsync).
-            var overrideNames = await _db.Features.AsNoTracking()
+            var overrideDisplay = await _db.Features.AsNoTracking()
                 .Where(x => overrides.Select(o => o.Value.FeatureKey).Distinct().Contains(x.Key) && x.Active)
-                .ToDictionaryAsync(x => x.Key, x => x.Name, StringComparer.Ordinal, ct);
+                .ToDictionaryAsync(x => x.Key, x => new { x.Name, x.Unit, x.Type },
+                    StringComparer.Ordinal, ct);
             overrides = overrides
-                .Where(o => overrideNames.ContainsKey(o.Value.FeatureKey))
-                .Select(o => new { o.SubscriptionId, Value = o.Value with { FeatureName = overrideNames[o.Value.FeatureKey] } })
+                .Where(o => overrideDisplay.ContainsKey(o.Value.FeatureKey))
+                .Select(o =>
+                {
+                    var facts = overrideDisplay[o.Value.FeatureKey];
+                    return new
+                    {
+                        o.SubscriptionId,
+                        Value = StampEntitlementDisplay(o.Value, facts.Name, facts.Unit, facts.Type),
+                    };
+                })
                 .ToList();
         }
         // B3: trial markers for every tenant on the page, one query; a row's
@@ -683,9 +779,19 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             if (cur.Unlimited) return true;
             return cur.NumericValue is { } c && (next.NumericValue is null || next.NumericValue < c);
         }
+        // Q-02 (L1-11): digital_menu + customization join the guarded
+        // set — losing the online menu / published theme at renewal
+        // while they are live is the same stranded-usage shape as a
+        // channel loss. Employees/zones keep grandfathering by design
+        // (existing seats/areas keep working; only new ones block).
         var keys = new[] { KnownEntitlementKeys.StoreMaxBranches, KnownEntitlementKeys.OrderingDineIn,
             KnownEntitlementKeys.OrderingTakeaway, KnownEntitlementKeys.OrderingWhatsApp,
-            KnownEntitlementKeys.OrderingDelivery, KnownEntitlementKeys.StoreCustomDomain };
+            KnownEntitlementKeys.OrderingDelivery, KnownEntitlementKeys.StoreCustomDomain,
+            // MVP-19 + Q-02: employee/zone limits + digital-menu/storefront keys.
+            KnownEntitlementKeys.StoreMaxEmployeesPerBranch,
+            KnownEntitlementKeys.DeliveryMaxZonesPerBranch,
+            KnownEntitlementKeys.StoreDigitalMenu,
+            KnownEntitlementKeys.StorefrontCustomization };
         if (!keys.Any(Reduced)) return null;
         SubscriptionUsageDto? usage = null;
         if (_usage is not null)
@@ -711,6 +817,32 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         Channel(KnownEntitlementKeys.OrderingWhatsApp, usage.UsesWhatsApp, "WhatsApp ordering");
         Channel(KnownEntitlementKeys.OrderingDelivery, usage.UsesDelivery, "delivery ordering");
         Channel(KnownEntitlementKeys.StoreCustomDomain, usage.UsesCustomDomain, "your custom domain");
+        // Q-02 published truth OR MVP-19 coarse usage — either signal
+        // blocks the reduction (fail-closed superset).
+        Channel(KnownEntitlementKeys.StoreDigitalMenu,
+            usage.HasPublishedMenu || usage.UsesDigitalMenu,
+            "your online menu (it is published and customers can see it)");
+        Channel(KnownEntitlementKeys.StorefrontCustomization,
+            usage.HasPublishedTheme || usage.UsesStorefrontCustomization,
+            "your shop page colours and style (a theme is published)");
+        // MVP-19 numeric legs: zones known from Store; employees unknown
+        // (-1) fails closed on a reduction — force path remains explicit.
+        if (Reduced(KnownEntitlementKeys.DeliveryMaxZonesPerBranch))
+        {
+            var zoneLimit = target.TryGetValue(KnownEntitlementKeys.DeliveryMaxZonesPerBranch, out var zv)
+                && !zv.Unlimited ? zv.NumericValue : null;
+            if (usage.MaxZonesOnBranch > 0 && (zoneLimit is null || usage.MaxZonesOnBranch > zoneLimit))
+                problems.Add($"a branch has {usage.MaxZonesOnBranch} delivery area(s) but the new limit is {(zoneLimit is null ? "none" : $"{zoneLimit:0}")}");
+        }
+        if (Reduced(KnownEntitlementKeys.StoreMaxEmployeesPerBranch))
+        {
+            var employeeLimit = target.TryGetValue(KnownEntitlementKeys.StoreMaxEmployeesPerBranch, out var ev)
+                && !ev.Unlimited ? ev.NumericValue : null;
+            if (usage.MaxEmployeesOnBranch < 0)
+                problems.Add("staff per branch could not be checked against the new limit");
+            else if (usage.MaxEmployeesOnBranch > 0 && (employeeLimit is null || usage.MaxEmployeesOnBranch > employeeLimit))
+                problems.Add($"a branch has {usage.MaxEmployeesOnBranch} staff but the new limit is {(employeeLimit is null ? "none" : $"{employeeLimit:0}")}");
+        }
         return problems.Count == 0 ? null
             : "This downgrade cannot be scheduled yet: " + string.Join("; ", problems)
               + ". Reduce usage first, then try again. Nothing was changed.";
@@ -790,6 +922,13 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             Quantity = 1, UnitPrice = amount, Amount = amount
         });
         _db.Invoices.Add(invoice);
+        // Must-fix 2: unspent overpayment credit applies to this next
+        // invoice automatically (same currency, FIFO by source payment,
+        // ledger rows staged for the caller's save). A fully covered
+        // invoice is born Paid; activation is the caller's leg
+        // (CreateInitialInvoiceAsync / RenewAsync / lifecycle), exactly
+        // as the zero-price invoice's activation already is.
+        await ApplyCreditBalanceAsync(invoice, ct);
         if (existing.Count > 0)
             await AddAuditAsync(subscription.TenantId, "invoice.reissued", "invoice", invoice.Id,
                 $"Replaces voided invoice {existing[^1].Number} for the same billing period.", ct);

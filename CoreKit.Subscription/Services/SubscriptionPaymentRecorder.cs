@@ -85,7 +85,12 @@ internal sealed class SubscriptionPaymentRecorder
         // business checks below stay here under their existing codes.
         var validation = await _validator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return Fail<ManualPaymentDto>("subscription.validation", validation.Errors[0].ErrorMessage);
+            return SubscriptionResult<ManualPaymentDto>.Fail("subscription.validation",
+                validation.Errors[0].ErrorMessage, 400,
+                validation.Errors.Select(e => new SubscriptionFieldError(
+                    string.IsNullOrWhiteSpace(e.PropertyName) ? ""
+                        : char.ToLowerInvariant(e.PropertyName[0]) + e.PropertyName[1..],
+                    e.ErrorMessage)).Distinct().Take(50).ToArray());
         // R-25: the transaction must run inside the execution strategy — a bare
         // BeginTransactionAsync outside it throws under a retrying strategy
         // (EnableRetryOnFailure) and can never be replayed as one unit of work.
@@ -100,8 +105,9 @@ internal sealed class SubscriptionPaymentRecorder
             var outstanding = invoice.Total - invoice.Paid;
             if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
                 return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
-            if (request.Amount != outstanding)
-                return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; record the exact outstanding amount.");
+            // MVP-05: partial and overpayments are recorded truthfully —
+            // settlement allocates what is owed, keeps the rest owed
+            // (partial) or records the excess as tenant credit (over).
             // A payment the tenant already submitted must be verified or rejected first —
             // recording cash must never silently bypass the review queue.
             // Platform/system operation: cross-tenant by design (permission-guarded).
@@ -118,12 +124,19 @@ internal sealed class SubscriptionPaymentRecorder
                 // Deterministic per invoice: the (TenantId, IdempotencyKey) unique index turns
                 // an accidental second recording for the same invoice into a conflict, never
                 // a duplicate payment.
-                IdempotencyKey = $"platform-cash-{invoice.Id:N}",
+                // Exact full settlement keeps the deterministic key (one
+                // recording per invoice); partial/over recordings are
+                // legitimately repeatable, so they carry a unique key.
+                IdempotencyKey = request.Amount == outstanding
+                    ? $"platform-cash-{invoice.Id:N}"
+                    : $"platform-cash-{invoice.Id:N}-{Guid.NewGuid():N}",
                 Amount = request.Amount, Currency = invoice.Currency, Method = PaymentMethod.Cash.ToString(),
                 // The system receipt reference for cash: it embeds the unique invoice number,
                 // so the reference-uniqueness rule (SUB-04/D-027(c)) can never collide with a
                 // payment for another invoice.
-                Reference = $"CASH-{invoice.Number}",
+                Reference = request.Amount == outstanding
+                    ? $"CASH-{invoice.Number}"
+                    : $"CASH-{invoice.Number}-{Guid.NewGuid():N}"[..40],
                 PaidAtUtc = UtcNow, Remarks = note,
                 Status = ManualPaymentStatus.Approved, Source = PaymentSource.PlatformRecorded,
                 SubmittedAtUtc = UtcNow, SubmittedBy = ActorId,

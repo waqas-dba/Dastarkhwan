@@ -266,6 +266,64 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
         Assert.False(context.Items.ContainsKey(AccessScopeContextItemKeys.TenantId));
     }
 
+
+    [Theory]
+    [InlineData("/s/other-shop/menu")]
+    [InlineData("/s/other-shop/orders")]
+    [InlineData("/qr/some-token")]
+    [InlineData("/qr/table/validate")]
+    [InlineData("/domains/current")]
+    [InlineData("/subscription/plans")]
+    public async Task PublicRoute_AuthenticatedSuspendedTenantToken_DoesNotPoisonOrRefuse(string path)
+    {
+        // FA-BE-03: the caller's tenant is Suspended and they are not a
+        // member of the shop being previewed — on a public route neither
+        // fact may refuse the request or set tenant scope/RLS GUC.
+        var tenantId = Guid.NewGuid();
+        var setter = new TestTenantContextSetter();
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Suspended", TenantStatus.Suspended));
+        var nextCalled = false;
+        var middleware = new TenantResolutionMiddleware(
+            _ => { nextCalled = true; return Task.CompletedTask; },
+            Options.Create(new TenantOptions()),
+            NullLogger<TenantResolutionMiddleware>.Instance);
+        var context = new DefaultHttpContext();
+        context.Request.Path = path;
+        context.RequestServices = CreateTestServices();
+        context.User = Authenticated(Guid.NewGuid());
+        context.Items[AccessScopeContextItemKeys.TenantId] = tenantId;
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "claim")) };
+
+        await middleware.InvokeAsync(context, new FakeTenantMembershipReader(), strategies, provider, setter);
+
+        Assert.True(nextCalled);
+        Assert.Null(setter.TenantId);
+        Assert.False(context.Items.ContainsKey(AccessScopeContextItemKeys.TenantId));
+        Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task SubscriptionTenantRoute_IsNotExcludedByThePlansPrefix()
+    {
+        var tenantId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var setter = new TestTenantContextSetter();
+        var membership = new FakeTenantMembershipReader();
+        membership.Members[(tenantId, userId)] = new TenantMemberInfo(false);
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Active));
+        var middleware = new TenantResolutionMiddleware(
+            _ => Task.CompletedTask, Options.Create(new TenantOptions()),
+            NullLogger<TenantResolutionMiddleware>.Instance);
+        var context = new DefaultHttpContext();
+        context.Request.Path = "/subscription/current";
+        context.RequestServices = CreateTestServices();
+        context.User = Authenticated(userId);
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "claim")) };
+
+        await middleware.InvokeAsync(context, membership, strategies, provider, setter);
+        Assert.Equal(tenantId, setter.TenantId);
+    }
+
     private static ClaimsPrincipal Authenticated(Guid userId)
         => new(new ClaimsIdentity(new[] { new Claim("sub", userId.ToString()) }, "test"));
 

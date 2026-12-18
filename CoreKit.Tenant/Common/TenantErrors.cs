@@ -54,6 +54,33 @@ public static class TenantErrors
     public static TenantError Validation(string message)
         => new(TenantErrorKind.Validation, "validation.failed", message);
 
+    /// <summary>OB-09: validation failure from a FluentValidation result —
+    /// Message stays the first error (existing clients/tests unchanged),
+    /// every failure also rides as a field error for one-round-trip forms.</summary>
+    public static TenantError Validation(FluentValidation.Results.ValidationResult validation)
+        => new(TenantErrorKind.Validation, "validation.failed",
+            validation.Errors[0].ErrorMessage,
+            FieldErrors: validation.Errors
+                .Select(e => new TenantFieldError(JsonFieldPath(e.PropertyName), e.ErrorMessage))
+                .Distinct().Take(50).ToArray());
+
+    private static string JsonFieldPath(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName)) return "";
+        var parts = propertyName.Split('.');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            var bracket = part.IndexOf('[');
+            var head = bracket >= 0 ? part[..bracket] : part;
+            var tail = bracket >= 0 ? part[bracket..] : "";
+            if (head.Length > 0) head = char.ToLowerInvariant(head[0]) + head[1..];
+            parts[i] = head + tail;
+        }
+        return string.Join(".", parts);
+    }
+
+
     public static TenantError NotFound(string what)
         => new(TenantErrorKind.NotFound, "not_found", $"{what} was not found.");
 

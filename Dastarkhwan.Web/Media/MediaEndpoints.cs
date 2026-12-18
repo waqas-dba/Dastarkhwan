@@ -136,12 +136,28 @@ public static class MediaEndpoints
             var tenantScope = tenant.RequiredId.ToString("N");
             var key = $"{tenantScope}/{fileName}";
             await storage.SaveAsync(key, content, purpose, ct);
+            // Q-15a (L10-05): responsive WebP variants for PUBLIC images
+            // only (never payment proofs), stored beside the original
+            // under "{stem}-{width}.webp" with the same purpose sidecar.
+            // Best-effort: generation failure leaves the original
+            // serving and the variant route falls back to it.
+            var variants = new List<object>();
+            if (MediaFileValidator.IsPublicPurpose(purpose))
+            {
+                foreach (var (width, bytes) in MediaImageVariants.Generate(content))
+                {
+                    var variantName = MediaImageVariants.VariantFileName(fileName, width);
+                    await storage.SaveAsync($"{tenantScope}/{variantName}", bytes, purpose, ct);
+                    variants.Add(new { width, url = $"/media/files/{tenantScope}/{variantName}" });
+                }
+            }
             return Results.Ok(new
             {
                 url = $"/media/files/{key}",
                 fileName,
                 contentType = MediaFileValidator.ContentTypeOf(kind),
                 sizeBytes = (long)content.Length,
+                variants,
             });
         }).RequireAuthorization().RequireTenant().RequireRateLimiting("tenant.write").DisableAntiforgery();
 
@@ -156,6 +172,24 @@ public static class MediaEndpoints
             if (!IsHexScope(tenantScope) || !IsGuidFileName(fileName))
                 return Results.NotFound();
             var key = $"{tenantScope}/{fileName}";
+            // Q-15a (L10-05): a variant that was never generated (legacy
+            // upload, or an original narrower than the width) serves the
+            // ORIGINAL bytes instead of 404ing, so a storefront srcSet
+            // candidate is always safe. Purpose/privacy then follow the
+            // original file exactly.
+            if (MediaImageVariants.TryParseVariant(fileName, out var variantStem, out _)
+                && await storage.ReadAsync(key, ct) is null)
+            {
+                foreach (var ext in new[] { ".jpg", ".png", ".webp" })
+                {
+                    var originalKey = $"{tenantScope}/{variantStem}{ext}";
+                    if (await storage.ReadAsync(originalKey, ct) is not null)
+                    {
+                        key = originalKey;
+                        break;
+                    }
+                }
+            }
             var purpose = await storage.ReadPurposeAsync(key, ct);
             // C-A02/E-02 + review R3 (H-1): PRIVATE BY DEFAULT. Only a
             // file whose sidecar purpose is store-logo/store-cover/
@@ -205,6 +239,10 @@ public static class MediaEndpoints
                 || await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: true, ct);
             if (!allowed) return Results.Forbid();
             await storage.DeleteAsync($"{tenantScope}/{fileName}", ct);
+            // Q-15a: variants die with their original.
+            foreach (var width in MediaImageVariants.Widths)
+                await storage.DeleteAsync(
+                    $"{tenantScope}/{MediaImageVariants.VariantFileName(fileName, width)}", ct);
             return Results.NoContent();
         }).RequireAuthorization().RequireTenant();
 
@@ -216,6 +254,8 @@ public static class MediaEndpoints
 
     private static bool IsGuidFileName(string value)
     {
+        // Q-15a: variant names ("{guid}-320.webp") are servable shapes.
+        if (MediaImageVariants.TryParseVariant(value, out _, out _)) return true;
         var dot = value.LastIndexOf('.');
         if (dot <= 0) return false;
         var ext = value[dot..];

@@ -252,7 +252,10 @@ public static class PipelineComposition
             platform.MapPlatformSupport();
             platform.MapPlatformStoreDomains();
             platform.MapPlatformOperations();
-            platform.MapGroup("/users").UsePlatformScope().MapPlatformIdentityUsers("", "/platform/users");
+            // FA-DB-01: no pre-check platform scope here - each users
+            // endpoint's RequireIdentityAdminOperation filter establishes
+            // platform scope only after its operation check passes.
+            platform.MapGroup("/users").MapPlatformIdentityUsers("", "/platform/users");
             platform.MapPlatformAuth("/auth");
         }
 

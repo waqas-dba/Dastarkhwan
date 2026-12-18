@@ -22,6 +22,11 @@ public static class CatalogEndpointExtensions
         group.MapPost("/products", async (CreateCatalogProductRequest request, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.CreateProductAsync(request, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // OB-08: idempotent first-food composite (ensure group + create +
+        // place, one save; replay returns the same ids).
+        group.MapPost("/first-food", async (CreateCatalogFirstFoodRequest request, ICatalogFirstFoodService service, CancellationToken ct) =>
+            ToHttp(await service.CreateFirstFoodAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/products", async (int? page, int? pageSize, string? search, bool? isActive, string? sort, bool? isDeal, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.ListProductsAsync(page ?? 1, pageSize ?? 20, search, isActive, sort, isDeal, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
@@ -274,6 +279,18 @@ public static class CatalogEndpointExtensions
             ToHttp(await service.ClearBranchModifierPriceAsync(branchId, modifierId, concurrencyStamp, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
+        // Branch size prices (Q-09): branch-scoped catalog.manage on that
+        // branch suffices, like branch choice prices.
+        group.MapGet("/branches/{branchId:guid}/variant-overrides", async (Guid branchId, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ListBranchVariantOverridesAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapPut("/branches/{branchId:guid}/variants/{variantId:guid}/price", async (Guid branchId, Guid variantId, SetCatalogBranchVariantPriceRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.SetBranchVariantPriceAsync(branchId, variantId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapDelete("/branches/{branchId:guid}/variants/{variantId:guid}/price", async (Guid branchId, Guid variantId, Guid? concurrencyStamp, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ClearBranchVariantPriceAsync(branchId, variantId, concurrencyStamp, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+
         // Menu branch assignment: replace-set; empty = all branches (Phase 4).
         group.MapPut("/menus/{menuId:guid}/branches", async (Guid menuId, SetCatalogMenuBranchesRequest request, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.SetMenuBranchesAsync(menuId, request, ct)))
@@ -319,10 +336,22 @@ public static class CatalogEndpointExtensions
             .RequireRateLimiting("tenant.write").DisableAntiforgery();
         // Structured-rows import (D-100): rows the client parsed and mapped
         // itself arrive as JSON — the same staged session flow as the upload,
-        // with no file parsing on the server.
-        group.MapPost("/import/rows", async (StageCatalogImportRowsRequest request, ICatalogExcelService service, CancellationToken ct) =>
-            ToHttp(await service.StageImportRowsAsync(request, ct)))
-            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        // with no file parsing on the server. CTO-01: a full 10,000-row list
+        // is several MB as JSON, over the host's 1 MB request-body ceiling,
+        // so the client sends bounded parts — the first part stages the
+        // session here, later parts append below. Both routes read the body
+        // themselves (bounded) so an oversize part is answered with the real
+        // cause in plain words, never a generic transport failure.
+        group.MapPost("/import/rows", async (HttpContext http, ICatalogExcelService service, CancellationToken ct) =>
+        {
+            var (request, error) = await ReadImportRowsRequestAsync(http, ct);
+            return error ?? ToHttp(await service.StageImportRowsAsync(request!, ct));
+        }).RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/import/{sessionId:guid}/rows", async (Guid sessionId, HttpContext http, ICatalogExcelService service, CancellationToken ct) =>
+        {
+            var (request, error) = await ReadImportRowsRequestAsync(http, ct);
+            return error ?? ToHttp(await service.AppendImportRowsAsync(sessionId, request!, ct));
+        }).RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/import/{sessionId:guid}", async (Guid sessionId, ICatalogExcelService service, CancellationToken ct) =>
             ToHttp(await service.GetImportSessionAsync(sessionId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
@@ -365,6 +394,62 @@ public static class CatalogEndpointExtensions
     /// or empty body (every existing caller) reads as no stamp — the action
     /// stays backward-compatible. A present-but-malformed stamp is a
     /// validation refusal (E-09).</summary>
+    /// <summary>The per-part body bound for structured-rows import (CTO-01):
+    /// the host's global 1 MB Kestrel ceiling (Program.cs), named here so the
+    /// refusal can state it. The client keeps each part well under it.</summary>
+    private const long MaxImportRowsRequestBytes = 1_048_576;
+
+    private static IResult ImportPartTooLarge() => CanonicalProblem.Create(
+        "catalog", "catalog.import_too_large",
+        "This part of the list is too big to send at once (over 1 MB). "
+        + "Send the list in smaller parts — the import page does this for you — or split the file into smaller lists.",
+        StatusCodes.Status413PayloadTooLarge);
+
+    /// <summary>Reads one structured-rows import part with the body bound
+    /// enforced in the open: an oversize part (declared or streamed) and a
+    /// malformed body each get a plain, cause-naming refusal instead of the
+    /// framework's generic transport/binding failure.</summary>
+    private static async Task<(StageCatalogImportRowsRequest? Request, IResult? Error)>
+        ReadImportRowsRequestAsync(HttpContext http, CancellationToken ct)
+    {
+        if (http.Request.ContentLength is > MaxImportRowsRequestBytes)
+            return (null, ImportPartTooLarge());
+        try
+        {
+            using var buffer = new MemoryStream();
+            var chunk = new byte[81920];
+            int read;
+            while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+            {
+                buffer.Write(chunk, 0, read);
+                if (buffer.Length > MaxImportRowsRequestBytes)
+                    return (null, ImportPartTooLarge());
+            }
+            if (buffer.Length == 0)
+                return (null, CanonicalProblem.Create("catalog", "catalog.validation",
+                    "Import rows are required.", StatusCodes.Status400BadRequest));
+            buffer.Position = 0;
+            var request = await JsonSerializer.DeserializeAsync<StageCatalogImportRowsRequest>(
+                buffer, new JsonSerializerOptions(JsonSerializerDefaults.Web), ct);
+            return request is null
+                ? (null, CanonicalProblem.Create("catalog", "catalog.validation",
+                    "Import rows are required.", StatusCodes.Status400BadRequest))
+                : (request, null);
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            // Kestrel's own ceiling fired while streaming (no Content-Length
+            // to pre-check): same plain cause, not the generic envelope.
+            return (null, ImportPartTooLarge());
+        }
+        catch (JsonException)
+        {
+            return (null, CanonicalProblem.Create("catalog", "catalog.validation",
+                "The import rows could not be read. Please send the list again from the import page.",
+                StatusCodes.Status400BadRequest));
+        }
+    }
+
     private static IResult StampMalformed() => CanonicalProblem.Create(
         "catalog", "catalog.validation",
         "The concurrency stamp is not a valid identifier.", StatusCodes.Status400BadRequest);
@@ -396,7 +481,11 @@ public static class CatalogEndpointExtensions
         // D-146B: publish warnings are carried on CatalogMenuDto.Warnings by
         // the service, so the success body surfaces them (they were dropped
         // here before — the result-level Warnings never reached the wire).
-        if (result.IsSuccess) return Results.Ok(result.Value);
+        // Q-17 (L12-04): explicit JSON null, never an empty success body.
+        if (result.IsSuccess)
+            return result.Value is null
+                ? Results.Content("null", "application/json")
+                : Results.Ok(result.Value);
         var extensions = new Dictionary<string, object?>();
         // A-08 (D-132): a whole-batch failure names the offending ids in the
         // problem's extension data — ids only, nothing else about the rows
@@ -405,6 +494,11 @@ public static class CatalogEndpointExtensions
             extensions["itemIds"] = offending.Select(id => id.ToString("N")).ToArray();
         // P5/BE-05: structured publish problems ride the "problems"
         // extension; the detail message shape is unchanged.
+        // OB-09: field-level validation errors ride the "errors"
+        // extension; detail stays the first message.
+        if (result.Failure.FieldErrors is { Count: > 0 } fieldErrors)
+            extensions["errors"] = fieldErrors
+                .Select(e => new { field = e.Field, message = e.Message }).ToArray();
         if (result.Failure.Problems is { Count: > 0 } problems)
             // DTO serializes to the same {code,message,productName} wire
             // shape; the dictionary form tripped the D-059 extension-key scan.
@@ -418,5 +512,7 @@ public static class CatalogEndpointExtensions
         => result.IsSuccess
             ? Results.File(result.Value!.Content, result.Value.ContentType, result.Value.FileName)
             : CanonicalProblem.Create(
-                "catalog", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+                "catalog", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus,
+                CanonicalProblem.ErrorsExtension(
+                    result.Failure.FieldErrors?.Select(e => (e.Field, e.Message))));
 }

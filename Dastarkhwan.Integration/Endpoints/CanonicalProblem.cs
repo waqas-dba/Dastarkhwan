@@ -44,6 +44,66 @@ internal static class CanonicalProblem
             extensions: extensions);
     }
 
+    /// <summary>OB-09: the additive field-level validation extension —
+    /// <c>errors: [{field, message}]</c> with JSON camelCase field paths
+    /// of the caller's own input ("" = whole form). Returns null when
+    /// there are no field errors, so non-validation problems keep the
+    /// exact pre-OB-09 shape. detail/errorCode are never changed by
+    /// this: detail remains the first message.</summary>
+    public static IReadOnlyDictionary<string, object?>? ErrorsExtension(
+        IEnumerable<(string Field, string Message)>? fieldErrors)
+    {
+        if (fieldErrors is null) return null;
+        var errors = fieldErrors
+            .Select(e => new { field = e.Field, message = e.Message })
+            .ToArray();
+        return errors.Length == 0
+            ? null
+            : new Dictionary<string, object?> { ["errors"] = errors };
+    }
+
+    /// <summary>OB-09: merge field errors into a caller's existing
+    /// extension set (e.g. Access's used/limit facts, Catalog's
+    /// itemIds/problems) without dropping either.</summary>
+    public static IReadOnlyDictionary<string, object?>? WithFieldErrors(
+        IReadOnlyDictionary<string, object?>? existing,
+        IEnumerable<(string Field, string Message)>? fieldErrors)
+    {
+        var errors = ErrorsExtension(fieldErrors);
+        if (errors is null) return existing;
+        if (existing is null) return errors;
+        var merged = new Dictionary<string, object?>();
+        foreach (var pair in existing) merged[pair.Key] = pair.Value;
+        foreach (var pair in errors) merged[pair.Key] = pair.Value;
+        return merged;
+    }
+
+    /// <summary>OB-09: field errors straight from a FluentValidation
+    /// result at an endpoint that validates inline (employee/platform
+    /// staff/switch-tenant shapes). Property paths become the JSON
+    /// camelCase paths the client sent.</summary>
+    public static IReadOnlyDictionary<string, object?>? ErrorsExtension(
+        FluentValidation.Results.ValidationResult validation)
+        => ErrorsExtension(validation.Errors
+            .Select(e => (JsonFieldPath(e.PropertyName), e.ErrorMessage))
+            .Distinct().Take(50));
+
+    private static string JsonFieldPath(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName)) return "";
+        var parts = propertyName.Split('.');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            var bracket = part.IndexOf('[');
+            var head = bracket >= 0 ? part[..bracket] : part;
+            var tail = bracket >= 0 ? part[bracket..] : "";
+            if (head.Length > 0) head = char.ToLowerInvariant(head[0]) + head[1..];
+            parts[i] = head + tail;
+        }
+        return string.Join(".", parts);
+    }
+
     /// <summary>
     /// The degenerate case of a failure that carries no machine code at all:
     /// the canonical title and traceId still apply, but no type/errorCode can

@@ -123,7 +123,7 @@ public static class PlatformSupportEndpointExtensions
     }
 
     private static IResult ToOrdersHttp<T>(OrdersResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
+        => result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : CanonicalProblem.Create(
             "orders", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
 }
 

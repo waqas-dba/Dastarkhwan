@@ -112,7 +112,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         // authorization operand stayed verbatim in this service.
         var validation = await _addMemberValidator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+            return TenantErrors.Validation(validation);
         if (_ownerUserValidator is not null
             && !await _ownerUserValidator.ValidateOwnerUserAsync(request.UserId, ct))
             return TenantErrors.UserNotEligible;
@@ -406,7 +406,7 @@ public sealed class TenantMembershipService : ITenantMembershipService
         // the last-owner invariant are checked inside the lock below, verbatim.
         var validation = await _setOwnerValidator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+            return TenantErrors.Validation(validation);
 
         var changed = false;
         DateTime now = default;

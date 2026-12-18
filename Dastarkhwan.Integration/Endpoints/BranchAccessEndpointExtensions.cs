@@ -55,7 +55,8 @@ public static class BranchAccessEndpointExtensions
             AccessErrorKind.Unauthorized => StatusCodes.Status401Unauthorized,
             AccessErrorKind.Forbidden => StatusCodes.Status403Forbidden,
             _ => StatusCodes.Status400BadRequest
-        }, error.Extensions);
+        }, CanonicalProblem.WithFieldErrors(error.Extensions,
+            error.FieldErrors?.Select(e => (e.Field, e.Message))));
 
     public sealed record EmployeeUsageDto(
         Guid BranchId, int Used, int? Limit, bool IsUnlimited,
@@ -116,7 +117,7 @@ public static class BranchAccessEndpointExtensions
             if (!await guard.HasPermissionForBranchAsync(branchId, "access.assignments.read", fresh: false, ct))
                 return Denied();
             var result = await assignments.GetRolesInScopeAsync(AccessScope.ForBranch(branchId), userId, ct);
-            return result.IsSuccess ? Results.Ok(result.Value) : FromAccessError(result.Error!);
+            return result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : FromAccessError(result.Error!);
         });
 
         group.MapPut("/branches/{branchId:guid}/users/{userId:guid}/roles", async (
@@ -203,7 +204,7 @@ public static class BranchAccessEndpointExtensions
             var result = await assignments.SetRolesInScopeAsync(
                 AccessScope.ForBranch(branchId), actorId, effective, userId,
                 request ?? new SetAccessUserRolesRequest(), ct);
-            return result.IsSuccess ? Results.Ok(result.Value) : FromAccessError(result.Error!);
+            return result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : FromAccessError(result.Error!);
         }).RequireRateLimiting(AccessEndpointExtensions.AccessWritePolicy);
 
         group.MapGet("/branches/{branchId:guid}/staff", async (

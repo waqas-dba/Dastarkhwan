@@ -81,8 +81,9 @@ public sealed partial class SubscriptionService
                 // Audit B-12: allow-list — only Issued/Overdue bills are payable (Draft is not).
                 if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
                     return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
-                if (request.Amount != outstanding)
-                    return Fail<ManualPaymentDto>("subscription.payment_amount", "Partial and overpayments are not enabled; submit the exact outstanding amount.");
+                // MVP-05: partial and overpayments may be submitted —
+                // verification settles part / records the excess as
+                // credit, in plain words on the pending queue.
                 if (await _db.Payments.AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, innerCt))
                     return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review.", 409);
                 // One real-world payment (same method + reference) can pay for exactly one invoice, ever:
@@ -100,7 +101,7 @@ public sealed partial class SubscriptionService
                 // corrected resubmission. Keep this pair in step with the predicate of the
                 // UX_SUB_ManualPayments_Method_Reference index, which arbitrates the same rule.
                 if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn, innerCt))
+                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, innerCt))
                     return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
                 // Normalize the payment date to UTC without assuming server-local time for
                 // unspecified kinds (treat as UTC), and reject implausible dates.
@@ -153,7 +154,7 @@ public sealed partial class SubscriptionService
             // above had seen the winning row.
             if (await _db.Payments.IgnoreQueryFilters().AnyAsync(
                     x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != request.InvoiceId && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn, ct))
+                        && x.InvoiceId != request.InvoiceId && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, ct))
                 return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
             // (ii) The idempotency race: a truly concurrent retry of this very request won
             // the (TenantId, IdempotencyKey) index. Mirror the pre-insert idempotency
@@ -261,8 +262,24 @@ public sealed partial class SubscriptionService
             if (approve)
             {
                 var failure = await SettleApprovedPaymentAsync(payment, invoice, ct);
-                if (failure is not null) return failure;
+                if (failure is not null)
+                {
+                    // Refused settlement: the payment stays waiting.
+                    // Clear staged mutations so a later save on this
+                    // context can never commit the refused approval.
+                    _db.ChangeTracker.Clear();
+                    return failure;
+                }
             }
+            // MVP-15: decision reaches the tenant inbox in the same tx.
+            await StageInboxAlertAsync(payment.TenantId,
+                approve ? SubscriptionAlertKind.PaymentApproved : SubscriptionAlertKind.PaymentRejected,
+                await _db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
+                    .Where(x => x.Id == invoice.SubscriptionId)
+                    .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct) ?? string.Empty,
+                invoice.Id, invoice.Number,
+                payment.Amount, payment.Currency, invoice.PeriodStartUtc, invoice.PeriodEndUtc,
+                $"payment-decision:{payment.Id:N}", ct);
             await AddAuditAsync(payment.TenantId, approve ? "payment.approved" : "payment.rejected", "payment", payment.Id, request.Reason, ct);
             try
             {
@@ -340,31 +357,68 @@ public sealed partial class SubscriptionService
         ManualPayment payment, SubscriptionInvoice invoice, CancellationToken ct)
     {
         var outstanding = invoice.Total - invoice.Paid;
-        if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding != payment.Amount)
+        if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
         {
             _logger?.LogWarning(
                 "Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: invoice balance changed (status {InvoiceStatus}, outstanding {Outstanding}, payment amount {Amount}).",
                 payment.Id, invoice.Id, payment.TenantId, invoice.Status, outstanding, payment.Amount);
-            return Fail<ManualPaymentDto>("subscription.invoice_balance_changed", "Invoice balance changed and the payment cannot be allocated.", 409);
+            return Fail<ManualPaymentDto>("subscription.invoice_balance_changed",
+                "This bill has nothing still owed, so the payment cannot be added to it. Reject it with the reason, or void it.", 409);
         }
-        invoice.Paid += payment.Amount;
+        // MVP-05 partial/overpayment: exact-amount-only refusal is gone.
+        // A smaller payment settles part of the bill (subscription does
+        // NOT activate until the bill is fully settled); a larger one
+        // settles the bill and the excess is recorded as tenant credit
+        // on the correction ledger — never silently swallowed.
+        var allocated = Math.Min(payment.Amount, outstanding);
+        var excess = payment.Amount - allocated;
+        // Full settlement activates the subscription, so its state is
+        // checked BEFORE anything is mutated: a refusal here must leave
+        // payment and invoice exactly as they were (payment stays
+        // waiting), never half-settled in the caller's context.
+        TenantSubscription? subscription = null;
+        if (invoice.Paid + allocated >= invoice.Total)
+        {
+            // Platform/system operation: cross-tenant by design (permission-guarded).
+            subscription = await _db.Subscriptions.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
+            if (subscription is null)
+            {
+                _logger?.LogWarning("Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: the invoice's subscription was not found.",
+                    payment.Id, invoice.Id, payment.TenantId);
+                return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
+            }
+            if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
+            {
+                _logger?.LogWarning("Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: subscription {SubscriptionId} is {SubscriptionStatus}.",
+                    payment.Id, invoice.Id, payment.TenantId, subscription.Id, subscription.Status);
+                return Fail<ManualPaymentDto>("subscription.payment_not_allowed", "This subscription is suspended or cancelled, so the payment cannot activate it yet. Reactivate the subscription first — the payment stays waiting and can be verified after that.", 409);
+            }
+        }
+        invoice.Paid += allocated;
         invoice.Status = invoice.Paid == invoice.Total ? InvoiceStatus.Paid : InvoiceStatus.Issued;
         invoice.ConcurrencyStamp = Guid.NewGuid();
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        // Settlement only runs from platform actions (verify / record-cash) on another tenant's data.
-        var subscription = await _db.Subscriptions.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
-        if (subscription is null)
+        if (excess > 0m)
         {
-            _logger?.LogWarning("Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: the invoice's subscription was not found.",
-                payment.Id, invoice.Id, payment.TenantId);
-            return Fail<ManualPaymentDto>("subscription.subscription_not_found", "Invoice subscription was not found.", 409);
+            StageCorrection(payment.TenantId, invoice.SubscriptionId, invoice.Id, payment.Id,
+                MoneyCorrectionKind.OverpaymentCredit, excess, payment.Currency, 0,
+                "Overpayment: tenant paid more than the bill; the extra is held as credit for the next bill (or refundable).",
+                InvoiceFacts(invoice) + $" before this payment settled {allocated:0.00}",
+                InvoiceFacts(invoice) + $"; extra {excess:0.00} {payment.Currency} held as tenant credit for the next bill");
+            await AddAuditAsync(payment.TenantId, "payment.overpayment_credit", "payment", payment.Id,
+                "Excess over the invoice total recorded as tenant credit.", ct);
         }
-        if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
+        if (invoice.Paid < invoice.Total)
         {
-            _logger?.LogWarning("Payment {PaymentId} could not settle invoice {InvoiceId} for tenant {TenantId}: subscription {SubscriptionId} is {SubscriptionStatus}.",
-                payment.Id, invoice.Id, payment.TenantId, subscription.Id, subscription.Status);
-            return Fail<ManualPaymentDto>("subscription.payment_not_allowed", "A cancelled or suspended subscription cannot be activated by payment review.", 409);
+            await AddAuditAsync(payment.TenantId, "invoice.partially_paid", "invoice", invoice.Id,
+                $"Partial payment: {invoice.Paid:0.00} of {invoice.Total:0.00} {invoice.Currency} settled; "
+                + $"{invoice.Total - invoice.Paid:0.00} still owed. Subscription activates when the bill is fully settled.", ct);
+            _logger?.LogInformation(
+                "Payment {PaymentId} partially settled invoice {InvoiceId} for tenant {TenantId}: {Paid} of {Total} {Currency}; subscription not activated yet.",
+                payment.Id, invoice.Id, payment.TenantId, invoice.Paid, invoice.Total, invoice.Currency);
+            return null;
         }
+        // Subscription was loaded and state-checked above, before mutation.
+        subscription ??= await _db.Subscriptions.IgnoreQueryFilters().FirstAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
         // Approving a payment settles the invoice, but it must not rewrite history (IND-05):
         // an invoice whose period already ended before the current period started is stale —
         // it is marked paid and changes nothing about the subscription's current period.
@@ -475,6 +529,11 @@ public sealed partial class SubscriptionService
         // B5: paying the invoice resolves its portal alerts — the tenant no
         // longer owes what they announced, so they stop counting as unread.
         await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
+        // MVP-15: plan-active inbox row (deduped per invoice settlement).
+        await StageInboxAlertAsync(payment.TenantId, SubscriptionAlertKind.PlanActive,
+            subscription.PlanNameSnapshot, invoice.Id, invoice.Number, 0m, invoice.Currency,
+            invoice.PeriodStartUtc, invoice.PeriodEndUtc,
+            $"plan-active:{invoice.Id:N}", ct);
         await AddAuditAsync(payment.TenantId, "invoice.settled", "invoice", invoice.Id, null, ct);
         await AddAuditAsync(payment.TenantId, "subscription.payment_activated", "subscription", subscription.Id, null, ct);
         // The settlement record (D-060): ids, amount and the resulting subscription
@@ -504,7 +563,20 @@ public sealed partial class SubscriptionService
                            join s in _db.Subscriptions.IgnoreQueryFilters().AsNoTracking() on i.SubscriptionId equals s.Id
                            orderby p.SubmittedAtUtc
                            select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
-                               p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot, p.RejectionReason, p.ProofUrl))
+                               p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot, p.RejectionReason, p.ProofUrl,
+                               null, s.Status, i.Total, i.Total - i.Paid,
+                               (s.Status == SubscriptionStatus.Suspended || s.Status == SubscriptionStatus.Cancelled)
+                                   && p.Amount >= i.Total - i.Paid
+                                   ? "Subscription is suspended or cancelled — reactivate it first; this payment stays waiting and can be verified after that."
+                                   : (s.Status == SubscriptionStatus.Suspended || s.Status == SubscriptionStatus.Cancelled)
+                                       ? "Subscription is suspended or cancelled. This part payment can be verified, but activation needs reactivation and full settlement."
+                                   : i.Status == InvoiceStatus.Void
+                                       ? "This bill was cancelled — reject or void this payment with the reason."
+                                       : p.Amount < i.Total - i.Paid
+                                           ? "Part payment: verifying settles part of the bill; the rest stays owed and the subscription activates when fully settled."
+                                           : p.Amount > i.Total - i.Paid
+                                               ? "More than the bill: verifying settles the bill and records the extra as tenant credit for the next bill (or refundable)."
+                                               : null))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);

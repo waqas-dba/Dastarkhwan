@@ -8,6 +8,7 @@ using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
 using CoreKit.Tenant.Constants;
 using CoreKit.Tenant.Endpoints;
+using Dastarkhwan.Integration.Onboarding;
 using Dastarkhwan.Integration.Validation;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
@@ -86,6 +87,11 @@ public static class EmployeeEndpointExtensions
         $"{what} was not found.", StatusCodes.Status404NotFound);
     private static IResult Validation(string message) => Problem("employee", "validation.failed",
         message, StatusCodes.Status400BadRequest);
+    // OB-09: every field error in one round-trip; detail = first message.
+    private static IResult Validation(FluentValidation.Results.ValidationResult validation)
+        => Problem("employee", "validation.failed",
+            validation.Errors[0].ErrorMessage, StatusCodes.Status400BadRequest,
+            CanonicalProblem.ErrorsExtension(validation));
     private static IResult Conflict(string code, string message) => Problem("employee", code,
         message, StatusCodes.Status409Conflict);
 
@@ -97,7 +103,8 @@ public static class EmployeeEndpointExtensions
             AccessErrorKind.Unauthorized => StatusCodes.Status401Unauthorized,
             AccessErrorKind.Forbidden => StatusCodes.Status403Forbidden,
             _ => StatusCodes.Status400BadRequest
-        }, error.Extensions);
+        }, CanonicalProblem.WithFieldErrors(error.Extensions,
+            error.FieldErrors?.Select(e => (e.Field, e.Message))));
 
     private static IResult FromTenantError(TenantError error)
         => Problem("tenant", error.Code, error.Message, error.Kind switch
@@ -107,7 +114,8 @@ public static class EmployeeEndpointExtensions
             TenantErrorKind.Unauthorized => StatusCodes.Status401Unauthorized,
             TenantErrorKind.Forbidden => StatusCodes.Status403Forbidden,
             _ => StatusCodes.Status400BadRequest
-        });
+        }, CanonicalProblem.ErrorsExtension(
+            error.FieldErrors?.Select(e => (e.Field, e.Message))));
 
     public static IEndpointRouteBuilder MapEmployees(this IEndpointRouteBuilder app)
     {
@@ -116,7 +124,9 @@ public static class EmployeeEndpointExtensions
             .ScopeToRouteTenant("tenantId")
             .RequireAuthorization();
 
-        group.MapPost("/", CreateAsync).RequireRateLimiting(TenantEndpointExtensions.TenantWritePolicy);
+        // OB-05: inviting/creating an employee requires a verified email.
+        group.MapPost("/", CreateAsync).RequireVerifiedEmail()
+            .RequireRateLimiting(TenantEndpointExtensions.TenantWritePolicy);
         group.MapGet("/", ListAsync);
         group.MapPatch("/{userId:guid}", UpdateAsync)
             .RequireRateLimiting(TenantEndpointExtensions.TenantWritePolicy);
@@ -464,7 +474,7 @@ public static class EmployeeEndpointExtensions
         // provisioner re-checks authoritatively.
         var shape = await createValidator.ValidateAsync(request, ct);
         if (!shape.IsValid)
-            return Validation(shape.Errors[0].ErrorMessage);
+            return Validation(shape);
         var branchInfo = await validator.ValidateAsync(tenantId, request.BranchId, ct);
         if (branchInfo is null)
             return NotFound("Branch");
@@ -706,7 +716,7 @@ public static class EmployeeEndpointExtensions
             return Validation("Send a name or a mobile number to update.");
         var shape = await updateValidator.ValidateAsync(request, ct);
         if (!shape.IsValid)
-            return Validation(shape.Errors[0].ErrorMessage);
+            return Validation(shape);
         var member = (await members.ListEmployeeMembersAsync(tenantId, ct))
             .FirstOrDefault(m => m.UserId == userId);
         if (member is null)

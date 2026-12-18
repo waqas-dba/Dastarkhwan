@@ -45,12 +45,20 @@ public static class PlatformOperationsComposition
                 .CountAsync(x => x.Status == TenantOutboxStatus.Pending, ct);
             var tenantFailed = await tenant.OutboxMessages.IgnoreQueryFilters().AsNoTracking()
                 .CountAsync(x => x.Status == TenantOutboxStatus.DeadLettered, ct);
+            // CTO-06: durable identity email queue — pending includes
+            // retrying rows; failed = dead-lettered mail that needs the
+            // holder to request a fresh link. Counts only, as above.
+            var emailPending = await identity.EmailOutboxMessages.AsNoTracking()
+                .CountAsync(x => x.Status == IdentityEmailStatus.Pending, ct);
+            var emailFailed = await identity.EmailOutboxMessages.AsNoTracking()
+                .CountAsync(x => x.Status == IdentityEmailStatus.DeadLettered, ct);
 
             return Results.Ok(new PlatformOperationsHealthDto(
                 new[]
                 {
                     new OutboxHealthDto("identity", identityPending, identityFailed),
                     new OutboxHealthDto("tenant", tenantPending, tenantFailed),
+                    new OutboxHealthDto("identity-email", emailPending, emailFailed),
                 },
                 new LifecycleHealthDto(
                     lifecycle.LastSweepAtUtc, lifecycle.LastProcessedCount,

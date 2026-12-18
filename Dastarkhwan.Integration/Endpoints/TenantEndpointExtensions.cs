@@ -12,6 +12,7 @@ using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Endpoints;
 using CoreKit.Tenant.Models;
 using Dastarkhwan.Integration.Authorization;
+using Dastarkhwan.Integration.Onboarding;
 using Dastarkhwan.Integration.Validation;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
@@ -74,7 +75,8 @@ public static class TenantEndpointExtensions
                 ?? new SwitchTenantRequestValidator();
             var switchValidation = await switchValidator.ValidateAsync(request, ct);
             if (!switchValidation.IsValid)
-                return CanonicalProblem.Create("tenant", "tenant.validation", switchValidation.Errors[0].ErrorMessage, StatusCodes.Status400BadRequest);
+                return CanonicalProblem.Create("tenant", "tenant.validation", switchValidation.Errors[0].ErrorMessage, StatusCodes.Status400BadRequest,
+                    CanonicalProblem.ErrorsExtension(switchValidation));
             if (actor.UserId is not { } userId || userId == Guid.Empty)
                 return CanonicalProblem.Create("auth", "auth.not_authenticated", "You are not signed in.", StatusCodes.Status401Unauthorized);
 
@@ -307,8 +309,21 @@ public static class TenantEndpointExtensions
         // Tenant itself never reads Identity's tables (module boundary).
         // Before this the team page could only label people "Person {id}".
         members.MapGet("/", async (
-                Guid tenantId, ITenantMembershipService s, IUserContactReader contacts, CancellationToken ct) =>
+                Guid tenantId, ITenantMembershipService s, IUserContactReader contacts,
+                IBranchAccessGuard guard, CancellationToken ct) =>
             {
+                // FA-BE-01: the whole-tenant member list carries every
+                // member's email/mobile, so it is tenant-scope only. The
+                // route filter's branch fallback (tenants.members.read is
+                // branch-allowable for the branch staff list) must not
+                // unlock it: re-check the TENANT grant explicitly before
+                // listing or enriching contacts. Branch managers keep the
+                // contact-free branch staff / assignable-members surfaces.
+                if (!await guard.HasTenantPermissionAsync(
+                        TenantPermissionNames.MembersRead, fresh: false, ct))
+                    return CanonicalProblem.Create("access", "access.denied",
+                        "You do not have permission to do this.",
+                        StatusCodes.Status403Forbidden);
                 var result = await s.ListMembersAsync(tenantId, ct);
                 if (result.IsSuccess)
                     await EnrichMembersAsync(result.Value, contacts, ct);
@@ -357,6 +372,8 @@ public static class TenantEndpointExtensions
                     await EnrichMembersAsync(new[] { result.Value }, contacts, ct);
                 return result.ToHttpResult();
             })
+            // OB-05: inviting/adding a member requires a verified email.
+            .RequireVerifiedEmail()
             .RequireAccessPermission(TenantPermissionNames.MembersManage)
             .RequireRateLimiting(TenantWritePolicy);
 

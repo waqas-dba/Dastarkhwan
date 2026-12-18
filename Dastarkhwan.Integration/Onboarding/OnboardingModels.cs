@@ -9,8 +9,12 @@ public static class OnboardingStages
 
 public sealed record OnboardingTenant(Guid Id, string Name, string Status, bool IsOwner);
 
+/// <summary>Legacy stage fields are retained verbatim for compatibility;
+/// Readiness (OB-03, additive) is the truthful per-requirement verdict —
+/// stage "ready" alone never meant setup was complete.</summary>
 public sealed record OnboardingStatus(
     string Stage,
     bool EmailConfirmed,
     Guid? PreferredTenantId,
-    IReadOnlyList<OnboardingTenant> Tenants);
+    IReadOnlyList<OnboardingTenant> Tenants,
+    OnboardingReadiness? Readiness = null);

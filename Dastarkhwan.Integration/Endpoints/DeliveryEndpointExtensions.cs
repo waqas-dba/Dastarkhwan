@@ -24,7 +24,7 @@ public static class DeliveryEndpointExtensions
         group.MapPut("/branches/{branchId:guid}/settings",
                 async (Guid branchId, UpdateDeliverySettingsRequest request, IDeliveryService service, CancellationToken ct) =>
                     ToHttp(await service.UpdateSettingsAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireAuthorization().RequireAccessPermissionAny(DeliveryPermissionNames.SettingsManage, "branches.manage")
             .RequireRateLimiting("tenant.write");
         group.MapGet("/branches/{branchId:guid}/zones",
                 async (Guid branchId, IDeliveryService service, CancellationToken ct) =>
@@ -34,27 +34,27 @@ public static class DeliveryEndpointExtensions
         group.MapPost("/branches/{branchId:guid}/zones",
                 async (Guid branchId, CreateDeliveryZoneRequest request, IDeliveryService service, CancellationToken ct) =>
                     ToHttp(await service.CreateZoneAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireAuthorization().RequireAccessPermissionAny(DeliveryPermissionNames.SettingsManage, "branches.manage")
             .RequireRateLimiting("tenant.write");
         group.MapPut("/branches/{branchId:guid}/zones/{zoneId:guid}",
                 async (Guid branchId, Guid zoneId, UpdateDeliveryZoneRequest request, IDeliveryService service, CancellationToken ct) =>
                     ToHttp(await service.UpdateZoneAsync(branchId, zoneId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireAuthorization().RequireAccessPermissionAny(DeliveryPermissionNames.SettingsManage, "branches.manage")
             .RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/zones/{zoneId:guid}/activate",
                 async (Guid branchId, Guid zoneId, IDeliveryService service, CancellationToken ct) =>
                     ToHttp(await service.SetZoneActiveAsync(branchId, zoneId, true, ct)))
-            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireAuthorization().RequireAccessPermissionAny(DeliveryPermissionNames.SettingsManage, "branches.manage")
             .RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/zones/{zoneId:guid}/deactivate",
                 async (Guid branchId, Guid zoneId, IDeliveryService service, CancellationToken ct) =>
                     ToHttp(await service.SetZoneActiveAsync(branchId, zoneId, false, ct)))
-            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireAuthorization().RequireAccessPermissionAny(DeliveryPermissionNames.SettingsManage, "branches.manage")
             .RequireRateLimiting("tenant.write");
         group.MapDelete("/branches/{branchId:guid}/zones/{zoneId:guid}",
                 async (Guid branchId, Guid zoneId, IDeliveryService service, CancellationToken ct) =>
                     ToHttp(await service.DeleteZoneAsync(branchId, zoneId, ct)))
-            .RequireAuthorization().RequireAccessPermission(DeliveryPermissionNames.SettingsManage)
+            .RequireAuthorization().RequireAccessPermissionAny(DeliveryPermissionNames.SettingsManage, "branches.manage")
             .RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/check",
                 async (Guid branchId, DeliveryCheckRequest request, IDeliveryService service, CancellationToken ct) =>
@@ -92,6 +92,8 @@ public static class DeliveryEndpointExtensions
     }
 
     private static IResult ToHttp<T>(DeliveryResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
-            "delivery", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+        => result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : CanonicalProblem.Create(
+            "delivery", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus,
+            CanonicalProblem.ErrorsExtension(
+                result.Failure.FieldErrors?.Select(e => (e.Field, e.Message))));
 }

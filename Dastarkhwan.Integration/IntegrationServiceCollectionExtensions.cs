@@ -174,7 +174,9 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddScoped<IOrdersTenantStatusChecker>(sp =>
             new OrdersTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
         services.TryAddScoped<IOrdersStaffMembershipChecker>(sp =>
-            new OrdersStaffMembershipCheckerBridge(sp.GetRequiredService<ITenantMembershipReader>()));
+            new OrdersStaffMembershipCheckerBridge(
+                sp.GetRequiredService<ITenantMembershipReader>(),
+                sp.GetService<IAccessService>()));
         // Delivery module ports (extraction): permission/tenant-status
         // bridges in the same shape as Store/Orders, plus the branch,
         // order, membership and entitlement adapters over the owning
@@ -184,7 +186,9 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddScoped<IDeliveryTenantStatusChecker>(sp =>
             new DeliveryTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
         services.TryAddScoped<IDeliveryMembershipPort>(sp =>
-            new DeliveryMembershipBridge(sp.GetRequiredService<ITenantMembershipReader>()));
+            new DeliveryMembershipBridge(
+                sp.GetRequiredService<ITenantMembershipReader>(),
+                sp.GetService<IAccessService>()));
         services.TryAddScoped<IDeliveryBranchPort>(sp =>
             new DeliveryBranchBridge(sp.GetRequiredService<IStoreBranchFactsReader>()));
         services.TryAddScoped<IDeliveryOrderPort>(sp =>
@@ -203,8 +207,14 @@ public static class IntegrationServiceCollectionExtensions
         // M-1: Delivery's Delivered gate reads COD state from Payments.
         services.TryAddScoped<IDeliveryCodPort>(sp =>
             new DeliveryCodBridge(sp.GetService<IPaymentsService>()));
+        // MVP-15: Delivery/Payments inbox raises bridge onto Orders' raiser.
+        services.TryAddScoped<IDeliveryNotificationPort>(sp =>
+            new DeliveryNotificationBridge(sp.GetService<IOrderNotificationRaiser>()));
+        services.TryAddScoped<IPaymentsNotificationPort>(sp =>
+            new PaymentsNotificationBridge(sp.GetService<IOrderNotificationRaiser>()));
         services.TryAddScoped<ISubscriptionUsagePort>(sp =>
-            new SubscriptionUsageBridge(sp.GetService<IStoreUsageReader>()));
+            new SubscriptionUsageBridge(sp.GetService<IStoreUsageReader>(),
+                sp.GetService<ICatalogUsageReader>()));
         // H-2: Identity's revocation read/write enters RLS system scope
         // through this adapter (Identity cannot reference Access.Contracts).
         services.TryAddSingleton<IIdentitySystemScope>(sp =>
@@ -367,11 +377,36 @@ public static class IntegrationServiceCollectionExtensions
     private sealed class OrdersStaffMembershipCheckerBridge : IOrdersStaffMembershipChecker
     {
         private readonly ITenantMembershipReader _reader;
-        public OrdersStaffMembershipCheckerBridge(ITenantMembershipReader reader) => _reader = reader;
+        private readonly IAccessService? _access;
+        public OrdersStaffMembershipCheckerBridge(ITenantMembershipReader reader, IAccessService? access = null)
+        {
+            _reader = reader;
+            _access = access;
+        }
 
         public async Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
         {
             try { return await _reader.FindFreshAsync(tenantId, userId, ct) is not null; }
+            catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        }
+
+        // Q-06 (L5-09): waiter assignment is branch-true. Tenant staff
+        // who serve every branch (owner, or any tenant-scope role)
+        // pass; branch-only staff pass only for a branch they hold an
+        // assignment in (Access GetBranchAccessAsync, fresh). No
+        // Access composed = partial composition, tenant leg only.
+        public async Task<bool> IsBranchStaffAsync(Guid tenantId, Guid branchId, Guid userId, CancellationToken ct = default)
+        {
+            if (!await IsTenantMemberAsync(tenantId, userId, ct)) return false;
+            if (_access is null) return true;
+            try
+            {
+                var tenantAccess = await _access.GetFreshAccessAsync(
+                    userId, AccessScope.ForTenant(tenantId), ct);
+                if (tenantAccess.IsOwner || tenantAccess.Roles.Count > 0) return true;
+                var branches = await _access.GetBranchAccessAsync(userId, ct);
+                return branches.Any(b => b.BranchId == branchId);
+            }
             catch (Exception) when (!ct.IsCancellationRequested) { return false; }
         }
     }
@@ -417,10 +452,35 @@ public static class IntegrationServiceCollectionExtensions
     private sealed class DeliveryMembershipBridge : IDeliveryMembershipPort
     {
         private readonly ITenantMembershipReader _reader;
-        public DeliveryMembershipBridge(ITenantMembershipReader reader) => _reader = reader;
+        private readonly IAccessService? _access;
+        public DeliveryMembershipBridge(ITenantMembershipReader reader, IAccessService? access = null)
+        {
+            _reader = reader;
+            _access = access;
+        }
         public async Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
         {
             try { return await _reader.FindFreshAsync(tenantId, userId, ct) is not null; }
+            catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        }
+
+        // MVP-10: tenant-wide orders.view, or a branch assignment at this
+        // branch carrying orders.view. Fail closed on any doubt.
+        public async Task<bool> IsEligibleRiderAsync(
+            Guid tenantId, Guid branchId, Guid userId, CancellationToken ct = default)
+        {
+            try
+            {
+                if (!await IsTenantMemberAsync(tenantId, userId, ct)) return false;
+                if (_access is null) return false;
+                if (await _access.HasPermissionAsync(
+                        userId, new AccessScope(AccessScope.TenantType, tenantId),
+                        "orders.view", ct))
+                    return true;
+                var branches = await _access.GetBranchAccessAsync(userId, ct);
+                return branches.Any(b => b.BranchId == branchId
+                    && b.Permissions.Contains("orders.view"));
+            }
             catch (Exception) when (!ct.IsCancellationRequested) { return false; }
         }
     }
@@ -435,7 +495,7 @@ public static class IntegrationServiceCollectionExtensions
             return facts is null ? null : new DeliveryBranchFactsDto(
                 facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
                 facts.IsStoreClosed, facts.IsBranchClosed,
-                facts.CashOnDeliveryEnabled);
+                facts.IsBranchActive, facts.HasOtherChannel, facts.CashOnDeliveryEnabled);
         }
         public async Task<IReadOnlyList<DeliveryBranchFactsDto>> GetBranchesAsync(
             Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default)
@@ -443,7 +503,25 @@ public static class IntegrationServiceCollectionExtensions
                 .Select(facts => new DeliveryBranchFactsDto(
                     facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
                     facts.IsStoreClosed, facts.IsBranchClosed,
-                    facts.CashOnDeliveryEnabled)).ToArray();
+                    facts.IsBranchActive, facts.HasOtherChannel, facts.CashOnDeliveryEnabled)).ToArray();
+    }
+
+    private sealed class DeliveryNotificationBridge : IDeliveryNotificationPort
+    {
+        private readonly IOrderNotificationRaiser? _raiser;
+        public DeliveryNotificationBridge(IOrderNotificationRaiser? raiser) => _raiser = raiser;
+        public Task RiderAssignedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+            => _raiser?.RaiseOrderNotificationAsync(tenantId, orderId,
+                OrderNotificationKind.RiderAssigned, ct) ?? Task.CompletedTask;
+    }
+
+    private sealed class PaymentsNotificationBridge : IPaymentsNotificationPort
+    {
+        private readonly IOrderNotificationRaiser? _raiser;
+        public PaymentsNotificationBridge(IOrderNotificationRaiser? raiser) => _raiser = raiser;
+        public Task CodFailedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+            => _raiser?.RaiseOrderNotificationAsync(tenantId, orderId,
+                OrderNotificationKind.CodFailed, ct) ?? Task.CompletedTask;
     }
 
     private sealed class DeliveryOrderBridge : IDeliveryOrderPort
@@ -457,7 +535,7 @@ public static class IntegrationServiceCollectionExtensions
             o.OrderStatus is OrderStatus.Completed or OrderStatus.Rejected or OrderStatus.Cancelled,
             o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.DeliveryInstructions,
             o.DeliveryLatitude, o.DeliveryLongitude, o.Total, o.Currency,
-            o.DeliveryCharge, o.CreatedAtUtc);
+            o.DeliveryCharge, o.CreatedAtUtc, o.DeliveryZoneName);
 
         public async Task<DeliveryOrderFactsDto?> GetOrderAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
         {
@@ -605,11 +683,16 @@ public static class IntegrationServiceCollectionExtensions
         private readonly IPaymentsService? _payments;
         public DeliveryCodBridge(IPaymentsService? payments) => _payments = payments;
 
-        // Payments unwired = no COD lifecycle; answer collected so a
-        // partial composition is not bricked (the Orders gate precedent).
+        // Q-14 (L6-08): Payments unwired answers NOT collected — the
+        // same fail-closed answer OrderCodLifecycleBridge gives the
+        // Orders completion gate, so Delivered and Complete apply the
+        // same COD gate in every composition (previously Delivered
+        // passed while Complete could never pass in a Payments-less
+        // composition). The full composition wires Payments; a partial
+        // composition must compose it to settle COD orders.
         public Task<bool> IsCodCollectedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
             => _payments is null
-                ? Task.FromResult(true)
+                ? Task.FromResult(false)
                 : _payments.IsCollectedAsync(tenantId, orderId, ct);
     }
 
@@ -618,15 +701,32 @@ public static class IntegrationServiceCollectionExtensions
     private sealed class SubscriptionUsageBridge : ISubscriptionUsagePort
     {
         private readonly IStoreUsageReader? _reader;
-        public SubscriptionUsageBridge(IStoreUsageReader? reader) => _reader = reader;
+        private readonly ICatalogUsageReader? _catalog;
+        public SubscriptionUsageBridge(IStoreUsageReader? reader, ICatalogUsageReader? catalog = null)
+        {
+            _reader = reader;
+            _catalog = catalog;
+        }
 
         public async Task<SubscriptionUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default)
         {
             if (_reader is null) return null;
             var u = await _reader.GetUsageAsync(tenantId, ct);
-            return u is null ? null : new SubscriptionUsageDto(
+            if (u is null) return null;
+            // Q-02 (L1-11): published-menu usage is Catalog's fact. An
+            // unwired catalog reader answers "in use" (fail closed for
+            // a digital_menu reduction — the guard's posture), never a
+            // silent false that strands a live menu at renewal.
+            var hasPublishedMenu = _catalog is null
+                || await _catalog.HasPublishedMenuAsync(tenantId, ct);
+            return new SubscriptionUsageDto(
                 u.ActiveBranches, u.UsesDineIn, u.UsesTakeaway,
-                u.UsesWhatsApp, u.UsesDelivery, u.UsesCustomDomain);
+                u.UsesWhatsApp, u.UsesDelivery, u.UsesCustomDomain,
+                HasPublishedMenu: hasPublishedMenu,
+                HasPublishedTheme: u.HasPublishedTheme,
+                MaxZonesOnBranch: u.MaxZonesOnBranch,
+                UsesDigitalMenu: u.UsesDigitalMenu,
+                UsesStorefrontCustomization: u.UsesStorefrontCustomization);
         }
     }
 }

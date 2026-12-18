@@ -175,6 +175,17 @@ public static class StartupComposition
                         "identity.Identity_RefreshTokens",
                         "identity.Identity_EmailVerificationTokens",
                         "identity.Identity_OutboxMessages",
+                        // Email outbox (2026-12-17): global identity like
+                        // Identity_OutboxMessages — pre-auth mail, no tenant
+                        // GUC exists when it is written/drained; payload is
+                        // AES-GCM ciphertext at rest.
+                        "identity.Identity_EmailOutboxMessages",
+                        // Tutorial state (2026-12-18, bilingual tutorials
+                        // Phase B): per-account UX state like Identity_Users
+                        // — no tenant leg (readable pre-tenant and across
+                        // tenant switch); protection is sub-claim scoping.
+                        "identity.Identity_UserTutorialStates",
+                        "identity.Identity_UserTutorialProgress",
                         "identity.Identity_AuditLogs",
                         "identity.Identity_AccountDeletionRequests",
                         // Tenant registry: Id IS the tenant; resolved pre-context.
@@ -191,7 +202,7 @@ public static class StartupComposition
                     // creating migrations; + reusable add-on groups
                     // (2026-12-16): CAT_ProductModifierGroups +
                     // CAT_BranchModifierOverrides, likewise.
-                    const int expectedPolicedTables = 71; // + delivery zones + store boundary + branch dine-in verification (2026-12-16), policied in their creating migrations
+                    const int expectedPolicedTables = 75; // 71 + ORD_OrderSuspiciousReviews + SUB_MoneyCorrections + SUB_TenantAlertReads + CAT_BranchVariantOverrides (Q-09) (2026-12-17), policied in their creating migrations; Identity_EmailOutboxMessages is unpolicied-by-design above
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches
@@ -220,14 +231,31 @@ public static class StartupComposition
                                          AND p.qual LIKE '%STO_Branches%'
                                          AND p.qual LIKE '%''branch''%'
                                          AND p.with_check LIKE '%STO_Branches%'
-                                         AND p.with_check LIKE '%''branch''%') AS branch_leg
+                                         AND p.with_check LIKE '%''branch''%') AS branch_leg,
+                               -- FA-DB-02: policy CONTENT, not existence. A
+                               -- permissive policy whose qual/with_check is
+                               -- 'true' or carries no app.* GUC leg widens
+                               -- access (permissive policies OR together);
+                               -- coverage must span all four commands
+                               -- (FOR ALL, or the split SELECT/INSERT/
+                               -- UPDATE/DELETE shape Delivery/Payments use).
+                               EXISTS (SELECT 1 FROM pg_policies p
+                                       WHERE p.schemaname = n.nspname AND p.tablename = c.relname
+                                         AND p.permissive = 'PERMISSIVE'
+                                         AND (COALESCE(p.qual, p.with_check, '') NOT LIKE '%current_setting(''app.%'
+                                              OR COALESCE(p.qual, '') = 'true'
+                                              OR COALESCE(p.with_check, '') = 'true')) AS permissive_without_guc,
+                               (SELECT string_agg(DISTINCT p.cmd, ',') FROM pg_policies p
+                                       WHERE p.schemaname = n.nspname AND p.tablename = c.relname
+                                         AND p.permissive = 'PERMISSIVE') AS permissive_cmds,
+                               c.relkind
                         FROM pg_class c
                         JOIN pg_namespace n ON n.oid = c.relnamespace
                         -- 'p' = partitioned parent: inventory it too, or a
                         -- future partitioned table escapes classification
                         -- entirely (review R1-01). Its partitions are 'r'
                         -- rows and must be classified on their own.
-                        WHERE c.relkind IN ('r', 'p')
+                        WHERE c.relkind IN ('r', 'p', 'v', 'm')
                           AND n.nspname IN ('identity','tenant','access','subscription',
                                             'delivery','store','catalog','orders','payments')
                           AND c.relname NOT LIKE '\_\_%MigrationsHistory'
@@ -246,6 +274,18 @@ public static class StartupComposition
                             var hasPolicy = probeReader.GetBoolean(4);
                             var owned = probeReader.GetBoolean(5);
                             var branchLeg = probeReader.GetBoolean(6);
+                            var permissiveWithoutGuc = probeReader.GetBoolean(7);
+                            var permissiveCmds = probeReader.IsDBNull(8) ? "" : probeReader.GetString(8);
+                            var relKind = probeReader.GetChar(9);
+                            if (relKind is 'v' or 'm')
+                            {
+                                // FA-DB-02: views/materialized views in a
+                                // module schema are uninventoried surface
+                                // (none exist today); classify explicitly
+                                // (security_invoker etc.) before adding one.
+                                shortfalls.Add($"{qualified}: view/materialized view is not in the RLS inventory — classify it explicitly before startup");
+                                continue;
+                            }
                             if (unpoliciedByDesign.Contains(qualified))
                             {
                                 seenUnpolicied.Add(qualified);
@@ -258,6 +298,16 @@ public static class StartupComposition
                             if (!forced) shortfalls.Add($"{qualified}: FORCE ROW LEVEL SECURITY is off");
                             if (!hasPolicy) shortfalls.Add($"{qualified}: RLS enabled but no policy exists");
                             if (owned) shortfalls.Add($"{qualified}: owned by the runtime role");
+                            if (hasPolicy && permissiveWithoutGuc)
+                                shortfalls.Add($"{qualified}: a PERMISSIVE policy has no app.* GUC leg (or is USING/WITH CHECK (true)) — permissive policies OR together, so this widens row access");
+                            // FA-DB-01: a FOR ALL policy plus a narrower
+                            // SELECT-only policy (the Access platform_scope
+                            // leg) aggregates to "*,SELECT" — the "*" leg
+                            // already covers every command.
+                            if (hasPolicy && !permissiveCmds.Split(',').Contains("*")
+                                && !new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }
+                                    .All(cmd => permissiveCmds.Split(',').Contains(cmd)))
+                                shortfalls.Add($"{qualified}: permissive policies cover only [{permissiveCmds}], not all of SELECT/INSERT/UPDATE/DELETE");
                             if (branchLegTables.Contains(qualified) && !branchLeg)
                                 shortfalls.Add($"{qualified}: scope_isolation policy is missing the branch leg " +
                                     "(STO_Branches EXISTS in USING and WITH CHECK) — apply BOTH paired " +

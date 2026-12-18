@@ -79,6 +79,10 @@ public static class PlatformStaffEndpointExtensions
         => CanonicalProblem.Create("platform-staff", code, message, status, ext);
     private static IResult Validation(string message)
         => Problem("validation.failed", message, StatusCodes.Status400BadRequest);
+    // OB-09: every field error in one round-trip; detail = first message.
+    private static IResult Validation(FluentValidation.Results.ValidationResult validation)
+        => Problem("validation.failed", validation.Errors[0].ErrorMessage,
+            StatusCodes.Status400BadRequest, CanonicalProblem.ErrorsExtension(validation));
     private static IResult Conflict(string code, string message)
         => Problem(code, message, StatusCodes.Status409Conflict);
 
@@ -92,7 +96,8 @@ public static class PlatformStaffEndpointExtensions
                 AccessErrorKind.Unauthorized => StatusCodes.Status401Unauthorized,
                 AccessErrorKind.Forbidden => StatusCodes.Status403Forbidden,
                 _ => StatusCodes.Status400BadRequest
-            }, error.Extensions);
+            }, CanonicalProblem.WithFieldErrors(error.Extensions,
+                error.FieldErrors?.Select(e => (e.Field, e.Message))));
 
     private static IResult FromIdentityError(CoreKit.Identity.Common.IdentityError error)
         => CanonicalProblem.Create("identity", error.Code, error.Message,
@@ -103,7 +108,8 @@ public static class PlatformStaffEndpointExtensions
                 CoreKit.Identity.Common.IdentityErrorKind.Unauthorized => StatusCodes.Status401Unauthorized,
                 CoreKit.Identity.Common.IdentityErrorKind.Forbidden => StatusCodes.Status403Forbidden,
                 _ => StatusCodes.Status400BadRequest
-            });
+            }, CanonicalProblem.ErrorsExtension(
+                error.FieldErrors?.Select(e => (e.Field, e.Message))));
 
     public static IEndpointRouteBuilder MapPlatformStaff(this IEndpointRouteBuilder app)
     {
@@ -196,7 +202,7 @@ public static class PlatformStaffEndpointExtensions
             return Validation("Send the staff member's details.");
         var validation = await validator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return Validation(validation.Errors[0].ErrorMessage);
+            return Validation(validation);
 
         var email = request.Email.Trim();
         var normalizedMobile = MobileValidator.Normalize(request.Mobile.Trim());

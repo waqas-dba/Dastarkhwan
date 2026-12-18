@@ -9,7 +9,14 @@ public enum TenantErrorKind
     Forbidden
 }
 
-public sealed record TenantError(TenantErrorKind Kind, string Code, string Message);
+/// <summary>OB-09: one field-level validation failure (JSON camelCase
+/// field path of the caller's own input, "" = whole form, plus the plain
+/// message). Additive beside the error's first-message detail; endpoints
+/// map these into the canonical problem's "errors" extension.</summary>
+public sealed record TenantFieldError(string Field, string Message);
+
+public sealed record TenantError(TenantErrorKind Kind, string Code, string Message,
+    IReadOnlyList<TenantFieldError>? FieldErrors = null);
 
 /// <summary>
 /// The outcome of a tenant service call. Expected problems come back as a value, not as an exception.

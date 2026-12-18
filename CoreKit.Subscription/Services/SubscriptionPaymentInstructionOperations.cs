@@ -31,6 +31,9 @@ public sealed partial class SubscriptionService
             : request.Instructions.Trim()[..Math.Min(request.Instructions.Trim().Length, 2000)];
         var canonicalMethod = paymentMethod.ToString();
         var row = await _db.PaymentInstructions.FirstOrDefaultAsync(x => x.Method == canonicalMethod, ct);
+        // MVP-19: audit carries old -> new payout destination.
+        var oldFacts = row is null ? "(new)"
+            : $"{row.AccountTitle} / {row.AccountNumber} / active={row.Active}";
         if (row is null)
         {
             row = new PaymentInstruction { Id = Guid.NewGuid(), Method = canonicalMethod };
@@ -39,7 +42,9 @@ public sealed partial class SubscriptionService
         // The validator above guarantees both are present and within their limits.
         row.AccountTitle = accountTitle!; row.AccountNumber = accountNumber!;
         row.Instructions = instructions; row.Active = request.Active; row.UpdatedAtUtc = UtcNow;
-        await AddAuditAsync(null, "payment_instruction.upserted", "payment_instruction", row.Id, null, ct);
+        var auditReason = $"{canonicalMethod}: {oldFacts} -> {row.AccountTitle} / {row.AccountNumber} / active={row.Active}";
+        await AddAuditAsync(null, "payment_instruction.upserted", "payment_instruction", row.Id,
+            auditReason[..Math.Min(500, auditReason.Length)], ct);
         await _db.SaveChangesAsync(ct);
         return SubscriptionResult<PaymentInstructionDto>.Success(ToInstructionDto(row));
     }

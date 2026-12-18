@@ -45,6 +45,10 @@ public sealed class TenantResolutionMiddleware
         
         if (_options.ExcludedPathPrefixes.Any(prefix => IsExcludedPath(path, prefix)))
         {
+            // FA-BE-03: excluded (incl. anonymous public) routes carry NO
+            // tenant scope — clear any pre-existing item so the RLS GUC
+            // cannot be poisoned by an authenticated caller's tenant.
+            context.Items.Remove(TenantContextItemKeys.TenantId);
             _logger.LogDebug("Path {Path} is excluded from tenant resolution", path);
             await _next(context);
             return;

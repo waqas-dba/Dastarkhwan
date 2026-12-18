@@ -182,10 +182,11 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         Assert.Contains("Cash", body);
 
         // Tenant payment refusals the UI must mirror: cash is operator-only,
-        // the amount must be exact, CASH- references are reserved.
+        // amount must be positive (MVP-05: part/overpayments are accepted
+        // for review), CASH- references are reserved.
         (status, _) = await SubmitPayment(tenantA, invoiceId, "Cash", "REF-1", 1000m);
         Assert.Equal(HttpStatusCode.BadRequest, status);
-        (status, _) = await SubmitPayment(tenantA, invoiceId, "JazzCash", "REF-2", 999m);
+        (status, _) = await SubmitPayment(tenantA, invoiceId, "JazzCash", "REF-2", 0m);
         Assert.Equal(HttpStatusCode.BadRequest, status);
         (status, _) = await SubmitPayment(tenantA, invoiceId, "JazzCash", "CASH-9", 1000m);
         Assert.Equal(HttpStatusCode.BadRequest, status);

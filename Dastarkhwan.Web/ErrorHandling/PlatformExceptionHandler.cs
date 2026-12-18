@@ -16,11 +16,16 @@ public sealed class PlatformExceptionMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly ILogger<PlatformExceptionMiddleware> _logger;
+    private readonly IMonitoringExceptionReporter _monitoringReporter;
 
-    public PlatformExceptionMiddleware(RequestDelegate next, ILogger<PlatformExceptionMiddleware> logger)
+    public PlatformExceptionMiddleware(
+        RequestDelegate next,
+        ILogger<PlatformExceptionMiddleware> logger,
+        IMonitoringExceptionReporter monitoringReporter)
     {
         _next = next;
         _logger = logger;
+        _monitoringReporter = monitoringReporter;
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -54,6 +59,19 @@ public sealed class PlatformExceptionMiddleware
         _logger.Log(logLevel, exception,
             "Request failed {ErrorCode} at {Path} (TraceId: {TraceId})",
             errorCode, context.Request.Path, traceId);
+
+        // FA-MON-01: forward unhandled HTTP 500s to Dastarkhwan Monitoring
+        // (config-gated OFF by default, fire-and-forget, sanitized; never
+        // 4xx/validation/auth failures, never delays or fails the response).
+        // correlationId is the traceId, captured while Activity is current.
+        if (statusCode == StatusCodes.Status500InternalServerError)
+        {
+            var correlationId = Activity.Current?.TraceId.ToString();
+            if (string.IsNullOrEmpty(correlationId) || correlationId.All(c => c == '0'))
+                correlationId = context.TraceIdentifier;
+            _monitoringReporter.TryReport(
+                exception, context.Request.Path.Value, statusCode, correlationId);
+        }
 
         if (context.Response.HasStarted)
         {

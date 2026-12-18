@@ -66,7 +66,13 @@ public static class WhatsAppLinkComposer
         {
             lines.Add(LineText(item.ProductName, item.VariantName, item.Quantity,
                 item.Modifiers.Select(m => (m.ModifierName, m.PriceDelta)),
-                item.Notes, order.Currency, item.LineTotal));
+                item.Notes, order.Currency, item.LineTotal,
+                // Q-03: deal composition + price history as sold.
+                item.IsDeal
+                    ? (item.DealComponents ?? Array.Empty<OrderItemDealComponentDto>())
+                        .Select(c => (c.ComponentName, c.Quantity))
+                    : null,
+                item.OriginalUnitPrice, item.UnitPrice, item.SavingsAmount));
         }
         if (!string.IsNullOrWhiteSpace(order.Notes))
             lines.Add($"Order note: {Clean(order.Notes)}");
@@ -111,7 +117,12 @@ public static class WhatsAppLinkComposer
         {
             lines.Add(LineText(item.ProductName, item.VariantName, item.Quantity,
                 item.Modifiers.Select(m => (m.ModifierName, m.PriceDelta)),
-                item.Notes, receipt.Currency, item.LineTotal));
+                item.Notes, receipt.Currency, item.LineTotal,
+                item.IsDeal
+                    ? (item.Components ?? Array.Empty<PublicOrderReceiptDealComponentDto>())
+                        .Select(c => (c.Name, c.Quantity))
+                    : null,
+                item.OriginalUnitPrice, item.UnitPrice, item.SavingsAmount));
         }
         if (!string.IsNullOrWhiteSpace(receipt.Notes))
             lines.Add($"Order note: {Clean(receipt.Notes)}");
@@ -134,7 +145,10 @@ public static class WhatsAppLinkComposer
 
     private static string LineText(string productName, string? variantName, int quantity,
         IEnumerable<(string Name, decimal PriceDelta)> modifiers, string? notes,
-        string currency, decimal lineTotal)
+        string currency, decimal lineTotal,
+        IEnumerable<(string Name, int Quantity)>? dealComponents = null,
+        decimal? originalUnitPrice = null, decimal unitPrice = 0m,
+        decimal? savingsPerUnit = null)
     {
         var text = $"{Clean(productName)}";
         if (!string.IsNullOrWhiteSpace(variantName))
@@ -151,6 +165,17 @@ public static class WhatsAppLinkComposer
             .ToArray();
         if (mods.Length > 0)
             text += $"\n  + {string.Join(", ", mods)}";
+        // Q-03: what is inside the deal (per deal, as sold), the
+        // genuine saving, and a discounted line's was-price — all
+        // from placement snapshots, never recomputed. Savings are
+        // per unit on the snapshot, so the line saving multiplies.
+        var components = dealComponents?.ToArray() ?? Array.Empty<(string, int)>();
+        if (components.Length > 0)
+            text += $"\n  In this deal: {string.Join(", ", components.Select(c => $"{Clean(c.Name)} x{c.Quantity}"))}";
+        if (savingsPerUnit is { } saving && saving > 0)
+            text += $"\n  Save {Money(currency, saving * quantity)}";
+        else if (originalUnitPrice is { } original && original > unitPrice)
+            text += $"\n  Was {Money(currency, original * quantity)}";
         if (!string.IsNullOrWhiteSpace(notes))
             text += $"\n  Note: {Clean(notes)}";
         return text;

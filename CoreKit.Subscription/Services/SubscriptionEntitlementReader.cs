@@ -5,8 +5,73 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Subscription.Services;
 
-public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, TimeProvider time) : ISubscriptionEntitlementReader
+public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, TimeProvider time) : ISubscriptionEntitlementReader, ISubscriptionStateReader
 {
+    /// <summary>
+    /// OB-02: the tenant's subscription state in one explicit-tenant read.
+    /// Episode selection mirrors the module's own "current" definition
+    /// (Pending/Trialing/Active/PastDue/Suspended, newest first); when no
+    /// current episode exists the newest past episode still answers, so an
+    /// expired/cancelled tenant reads expired/cancelled — never "none",
+    /// which is reserved for a tenant that never had a subscription.
+    /// Effective status and the entitled verdict reuse the exact
+    /// computations the summary DTO and operations-entitled gate use
+    /// (SubscriptionService.EffectiveStatusOf), so readiness can never
+    /// call a tenant entitled while feature gates refuse. Billing flags
+    /// are scoped to the selected episode's invoices.
+    /// </summary>
+    public async Task<SubscriptionStateSummaryDto> GetStateSummaryAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        var now = time.GetUtcNow().UtcDateTime;
+        // Platform/system operation: cross-tenant by design, explicit
+        // TenantId predicate scopes the read (the reader precedent above).
+        var row = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .OrderByDescending(x => x.Status == SubscriptionStatus.Pending
+                || x.Status == SubscriptionStatus.Trialing
+                || x.Status == SubscriptionStatus.Active
+                || x.Status == SubscriptionStatus.PastDue
+                || x.Status == SubscriptionStatus.Suspended ? 1 : 0)
+            .ThenByDescending(x => x.StartsAtUtc)
+            .FirstOrDefaultAsync(ct);
+        if (row is null)
+            return new SubscriptionStateSummaryDto(
+                SubscriptionStates.None, false, null, false, false);
+
+        var invoiceOutstanding = await db.Invoices.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(x => x.TenantId == tenantId && x.SubscriptionId == row.Id
+                && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                && x.Total > x.Paid, ct);
+        var paymentPendingReview = await db.Payments.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(x => x.TenantId == tenantId
+                && x.Status == ManualPaymentStatus.PendingReview
+                && db.Invoices.IgnoreQueryFilters()
+                    .Any(i => i.Id == x.InvoiceId && i.SubscriptionId == row.Id), ct);
+
+        var effective = SubscriptionService.EffectiveStatusOf(row, now);
+        // The operations-entitled formula verbatim: PastDue is entitled
+        // only inside grace, which EffectiveStatusOf already encodes by
+        // mapping past-grace rows to Expired.
+        var entitled = effective is SubscriptionStatus.Active or SubscriptionStatus.Trialing
+                or SubscriptionStatus.PastDue
+            && row.StartsAtUtc <= now && (row.CancelAtUtc is null || row.CancelAtUtc > now);
+        var state = effective switch
+        {
+            SubscriptionStatus.Pending => paymentPendingReview
+                ? SubscriptionStates.PendingReview
+                : SubscriptionStates.PendingPayment,
+            SubscriptionStatus.Trialing => SubscriptionStates.Trialing,
+            SubscriptionStatus.Active => SubscriptionStates.Active,
+            SubscriptionStatus.PastDue => SubscriptionStates.PastDueGrace,
+            SubscriptionStatus.Suspended => SubscriptionStates.Suspended,
+            SubscriptionStatus.Cancelled => SubscriptionStates.Cancelled,
+            _ => SubscriptionStates.Expired,
+        };
+        return new SubscriptionStateSummaryDto(
+            state, entitled, effective, invoiceOutstanding, paymentPendingReview);
+    }
+
     public async Task<EffectiveEntitlementDto> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
     {
         var key = featureKey.Trim().ToLowerInvariant();
@@ -20,7 +85,7 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             .ThenByDescending(x => x.StartsAtUtc)
             .FirstOrDefaultAsync(ct);
         if (subscription is null || !IsEntitled(subscription, time.GetUtcNow().UtcDateTime))
-            return new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null);
+            return WithDisplay(new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null), null, null);
 
         // Plain single-table lookups only (D-036). D-031 originally projected the feature,
         // plan entitlement and override in ONE combined query via correlated FirstOrDefault()
@@ -35,11 +100,13 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
         // inactive feature yields the default DTO, an override wins over the plan
         // entitlement, and neither configured yields the unconfigured DTO carrying the
         // feature's type.
-        var featureType = await db.Features.AsNoTracking()
+        var feature = await db.Features.AsNoTracking()
             .Where(x => x.Key == key && x.Active)
-            .Select(x => (EntitlementType?)x.Type)
+            .Select(x => new { x.Type, x.Name, x.Unit })
             .FirstOrDefaultAsync(ct);
-        if (featureType is null) return new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null);
+        if (feature is null)
+            return WithDisplay(new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null), null, null);
+        var featureType = (EntitlementType?)feature.Type;
         var plan = await db.PlanEntitlements.AsNoTracking()
             .Where(p => p.PlanVersionId == subscription.PlanVersionId && p.FeatureKey == key)
             .Select(p => new { p.Unlimited, p.BooleanValue, p.NumericValue })
@@ -49,10 +116,25 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             .Select(o => new { o.Unlimited, o.BooleanValue, o.NumericValue })
             .FirstOrDefaultAsync(ct);
         if (over is not null)
-            return new EffectiveEntitlementDto(key, featureType.Value, true, over.Unlimited, over.BooleanValue, over.NumericValue, EntitlementSources.Override);
+            return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, true, over.Unlimited, over.BooleanValue, over.NumericValue, EntitlementSources.Override), feature.Name, feature.Unit);
         if (plan is not null)
-            return new EffectiveEntitlementDto(key, featureType.Value, true, plan.Unlimited, plan.BooleanValue, plan.NumericValue, EntitlementSources.Plan);
-        return new EffectiveEntitlementDto(key, featureType.Value, false, false, null, null);
+            return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, true, plan.Unlimited, plan.BooleanValue, plan.NumericValue, EntitlementSources.Plan), feature.Name, feature.Unit);
+        return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, false, false, null, null), feature.Name, feature.Unit);
+    }
+
+    /// <summary>OB-10: plain display name + unit on the effective
+    /// entitlement — catalogue words when real, registry words when the
+    /// catalogue name is blank or the raw key.</summary>
+    private static EffectiveEntitlementDto WithDisplay(
+        EffectiveEntitlementDto value, string? catalogueName, string? catalogueUnit)
+    {
+        KnownEntitlementKeys.TryGet(value.FeatureKey, out var known);
+        var name = !string.IsNullOrWhiteSpace(catalogueName)
+                && !string.Equals(catalogueName.Trim(), value.FeatureKey, StringComparison.OrdinalIgnoreCase)
+            ? catalogueName.Trim()
+            : known?.Name;
+        var unit = !string.IsNullOrWhiteSpace(catalogueUnit) ? catalogueUnit.Trim() : known?.Unit;
+        return value with { DisplayName = name, Unit = unit };
     }
 
     public async Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default)

@@ -112,6 +112,11 @@ public sealed class PlatformSupportHttpTests : IAsyncLifetime
         Assert.True(identityBox.GetProperty("failedCount").GetInt32() >= 1);
         var tenantBox = outboxes.EnumerateArray().Single(x => x.GetProperty("module").GetString() == "tenant");
         Assert.True(tenantBox.GetProperty("pendingCount").GetInt32() >= 1);
+        // CTO-06: the durable identity email queue reports depth/dead-letter
+        // counts on the same surface (counts only, never recipient/content).
+        var emailBox = outboxes.EnumerateArray().Single(x => x.GetProperty("module").GetString() == "identity-email");
+        Assert.True(emailBox.GetProperty("pendingCount").GetInt32() >= 0);
+        Assert.True(emailBox.GetProperty("failedCount").GetInt32() >= 0);
         // The lifecycle leg is present (values may be null until the first
         // sweep completes in this process — the shape is the pin).
         Assert.True(doc.RootElement.TryGetProperty("subscriptionLifecycle", out _));

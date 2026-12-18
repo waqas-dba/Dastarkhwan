@@ -53,6 +53,6 @@ public static class PaymentsEndpointExtensions
     }
 
     private static IResult ToHttp<T>(PaymentsResult<T> result)
-        => result.IsSuccess ? Results.Ok(result.Value) : CanonicalProblem.Create(
+        => result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : CanonicalProblem.Create(
             "payments", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
 }

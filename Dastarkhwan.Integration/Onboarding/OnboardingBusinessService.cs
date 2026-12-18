@@ -29,6 +29,9 @@ public sealed class OnboardingBusinessResult
     public string? Error { get; init; }
     public string? ErrorCode { get; init; }
     public int? StatusCode { get; init; }
+    /// <summary>OB-09: field-level validation errors (JSON field path +
+    /// plain message); Error stays the first message.</summary>
+    public IReadOnlyList<(string Field, string Message)>? FieldErrors { get; init; }
 }
 
 /// <summary>
@@ -168,7 +171,10 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                 IsSuccess = false,
                 Error = validation.Errors[0].ErrorMessage,
                 ErrorCode = "validation.failed",
-                StatusCode = 400
+                StatusCode = 400,
+                FieldErrors = validation.Errors
+                    .Select(e => (JsonFieldPath(e.PropertyName), e.ErrorMessage))
+                    .Distinct().Take(50).ToArray()
             };
         }
 
@@ -192,7 +198,9 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
                 IsSuccess = false,
                 Error = err.Message,
                 ErrorCode = err.Code,
-                StatusCode = MapStatusCode(err.Kind)
+                StatusCode = MapStatusCode(err.Kind),
+                FieldErrors = err.FieldErrors?
+                    .Select(e => (e.Field, e.Message)).ToArray()
             };
         }
 
@@ -244,6 +252,23 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             AccessToken = refreshedToken?.AccessToken,
             AccessTokenExpiresAt = refreshedToken?.AccessTokenExpiresAt
         };
+    }
+
+    // OB-09: FluentValidation property path -> JSON camelCase field path.
+    private static string JsonFieldPath(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName)) return "";
+        var parts = propertyName.Split('.');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            var bracket = part.IndexOf('[');
+            var head = bracket >= 0 ? part[..bracket] : part;
+            var tail = bracket >= 0 ? part[bracket..] : "";
+            if (head.Length > 0) head = char.ToLowerInvariant(head[0]) + head[1..];
+            parts[i] = head + tail;
+        }
+        return string.Join(".", parts);
     }
 
     private static int MapStatusCode(TenantErrorKind kind) => kind switch

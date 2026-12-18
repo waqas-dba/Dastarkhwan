@@ -7,6 +7,7 @@ using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Authorization;
+using Dastarkhwan.Integration.Onboarding;
 using Dastarkhwan.Integration.Validation;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
@@ -25,9 +26,11 @@ public static class StoreEndpointExtensions
     public static IEndpointRouteBuilder MapStore(this IEndpointRouteBuilder app, string prefix = "/store")
     {
         var group = app.MapGroup(prefix).WithTags("Store");
+        // OB-05: store creation is an onboarding write — verified email
+        // required (403 auth.email_not_confirmed), like business creation.
         group.MapPost("/", async (CreateStoreRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.CreateStoreAsync(request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireVerifiedEmail().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/", async (IStoreService service, CancellationToken ct) =>
             ToHttp(await service.GetCurrentStoreAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
@@ -165,13 +168,13 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapPut("/branches/{branchId:guid}", async (Guid branchId, UpdateBranchRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         group.MapPut("/branches/{branchId:guid}/address", async (Guid branchId, UpdateBranchAddressRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchAddressAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         group.MapPut("/branches/{branchId:guid}/location", async (Guid branchId, UpdateBranchLocationRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchLocationAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/set-main", async (Guid branchId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.SetMainBranchAsync(branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
@@ -187,6 +190,16 @@ public static class StoreEndpointExtensions
         group.MapPost("/branches/{branchId:guid}/close", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.CloseBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Manual branch pause (OB-14): temporary orders lever on an
+        // Active branch (auto-resume at pausedUntilUtc, or indefinite
+        // when null) — not a lifecycle transition. Same store.manage
+        // + tenant.write discipline as suspend.
+        group.MapPost("/branches/{branchId:guid}/pause", async (Guid branchId, PauseBranchRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.PauseBranchAsync(branchId, request ?? new PauseBranchRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/resume", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ResumeBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Branch hours (ST-06, STR-API-002): the weekly schedule and the
         // special-date override sets, same write discipline as every branch write.
         // The management read (overhaul 2026-12-10): GetBranchHoursAsync was
@@ -200,10 +213,13 @@ public static class StoreEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("store.view");
         group.MapPut("/branches/{branchId:guid}/hours", async (Guid branchId, UpdateBranchHoursRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchHoursAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         group.MapPut("/branches/{branchId:guid}/special-hours", async (Guid branchId, UpdateBranchSpecialHoursRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchSpecialHoursAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
+        group.MapPut("/branches/{branchId:guid}/special-hours/range", async (Guid branchId, UpdateBranchSpecialHoursRangeRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchSpecialHoursRangeAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         // Remove one special date (01 §4.7): the DELETE verb for the PUT
         // clear leg — same store.manage + tenant.write discipline, same
         // BranchHoursDto answer, idempotent when the date has no override.
@@ -217,7 +233,7 @@ public static class StoreEndpointExtensions
         // carries.
         group.MapPut("/branches/{branchId:guid}/channels", async (Guid branchId, UpdateBranchChannelsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchChannelsAsync(branchId, request, ct)))
-            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         // Branch payment methods (D-125, B-07): the dedicated operation for
         // the branch's accepted payment methods (cash at counter / COD only, D-149), same write discipline as every branch write.
         group.MapPut("/branches/{branchId:guid}/payment-methods", async (Guid branchId, UpdateBranchPaymentMethodsRequest request, IStoreService service, CancellationToken ct) =>
@@ -290,6 +306,10 @@ public static class StoreEndpointExtensions
             NoStore(http);
             return ToHttp(await service.IssueTableQrAsync(branchId, tableId, ct));
         })
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
+        // MVP-04 (L5-20): clear the failed-QR signal after a staff check.
+        group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/reset-failed-attempts", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ResetFailedQrAttemptsAsync(branchId, tableId, ct)))
             .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/revoke", async (Guid branchId, Guid tableId, RevokeBranchTableQrRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.RevokeTableQrAsync(branchId, tableId, request ?? new RevokeBranchTableQrRequest(), ct)))
@@ -485,13 +505,16 @@ public static class StoreEndpointExtensions
     /// reason, returns one identical 404 Problem (OD-10 ruling (a): no oracle,
     /// no 410, no reason field). The success body is a minimal projection of
     /// the resolved context: display names, the slug and the (already public)
-    /// branch code only — no ids, no status, no entitlement or availability
-    /// data (§D.10 / STR-SEC-010).
+    /// branch code only — no ids and no entitlement legs (§D.10 /
+    /// STR-SEC-010); E-09 adds coarse availability for the resolved
+    /// table (open/closed + next opening), which the token holder
+    /// experiences either way and placement now names honestly.
     /// </summary>
     public static IEndpointRouteBuilder MapStoreQrValidation(this IEndpointRouteBuilder app)
     {
         app.MapPost("/qr/table/validate", async (HttpContext http, ITableContextResolver resolver,
-            IOrderPublicService orders, IBranchOrderingSettingsReader settings, CancellationToken ct) =>
+            IOrderPublicService orders, IBranchOrderingSettingsReader settings,
+            IStoreAvailability availability, TimeProvider time, CancellationToken ct) =>
         {
             // SEC-7 (Deep Independent Review 2026-12-05): the same no-store
             // posture the /s routes carry (STR-NFR-004), set FIRST so it
@@ -547,6 +570,14 @@ public static class StoreEndpointExtensions
             // token context, never from request data. Rates are the same
             // ordering-settings values placement snapshots (display only).
             var sessionState = await orders.GetPublicTableSessionStateAsync(token, freshScan, ct);
+            // E-09: coarse guest-safe availability for the resolved table
+            // only (ids from the token context, never request data):
+            // open/closed + next opening in branch time + whether dine-in
+            // can take an order now. Entitlement/configuration legs stay
+            // collapsed inside DineInAvailable — no plan data travels.
+            var dineIn = await availability.GetBranchChannelEligibilityAsync(
+                context.TenantId, context.BranchId, BranchChannel.DineIn,
+                time.GetUtcNow().UtcDateTime, ct);
             var rates = await settings.GetBranchOrderingSettingsAsync(context.TenantId, context.BranchId, ct);
             var deliverySettings = http.RequestServices.GetService<IDeliveryService>() is { } deliveryService
                 ? await deliveryService.GetSettingsForBranchSystemAsync(context.TenantId, context.BranchId, ct)
@@ -573,7 +604,12 @@ public static class StoreEndpointExtensions
                 // (waiting-for-staff state). Not a secret: the token
                 // holder experiences the mode either way.
                 ActivationMode: context.Verification?.ActivationMode
-                    ?? DineInActivationModes.ScanAndOrder));
+                    ?? DineInActivationModes.ScanAndOrder,
+                // E-09 appended guest-safe availability (see above).
+                IsOpen: dineIn?.IsOpen,
+                NextOpeningUtc: dineIn?.NextOpeningUtc,
+                Timezone: dineIn?.Timezone,
+                DineInAvailable: dineIn?.IsEligible));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         // The table-token menu (2026-12-16): the same published-menu
         // payload the guest page previously fetched from the public
@@ -664,8 +700,11 @@ public static class StoreEndpointExtensions
     /// not be request data, and the slug IS request data). Every route
     /// carries the "store.public" rate-limit policy (STR-SEC-011; the
     /// generous 60/min/IP partition — the stricter partition is /qr-scoped).
-    /// No response caching (STR-NFR-004): the surface ships uncached, because
-    /// a stale open/suspended answer is a correctness bug. Every non-visible
+    /// No shared/stale caching (STR-NFR-004): a stale open/suspended
+    /// answer is a correctness bug, so successes are private + no-cache
+    /// with an ETag (Q-15d, L10-04) — the handler and its visibility
+    /// check run on EVERY request and only an identical body answers
+    /// 304; failures stay no-store. Every non-visible
     /// state — unknown or malformed slug, Draft, Suspended, Closed,
     /// non-public, suspended tenant, unknown or non-Active branch code —
     /// returns ONE identical 404 Problem (STR-FR-027: no existence oracle),
@@ -677,20 +716,21 @@ public static class StoreEndpointExtensions
         {
             NoStore(http);
             var result = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
-            return result is null ? StorefrontNotFound() : Results.Ok(result);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         app.MapGet("/s/{slug}/branches", async (string slug, HttpContext http, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
         {
             NoStore(http);
             var result = await profile.GetPublicBranchesAsync(slug, time.GetUtcNow().UtcDateTime, ct);
-            return result is null ? StorefrontNotFound() : Results.Ok(result);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
-        app.MapGet("/s/{slug}/branches/{code}", async (string slug, string code, HttpContext http, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
-        {
-            NoStore(http);
-            var result = await profile.GetPublicBranchAsync(slug, code, time.GetUtcNow().UtcDateTime, ct);
-            return result is null ? StorefrontNotFound() : Results.Ok(result);
-        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        // Q-17 (L12-09): GET /s/{slug}/branches/{code} (single-branch
+        // JSON) removed — no FE consumer (the profile embeds branches).
+        // Printed branch QRs / shared links to that path still land on
+        // the SPA branch route via the share-preview navigation
+        // redirect (D-146B); API clients get the plain routing 404,
+        // which reveals nothing about the slug. The service method
+        // stays for internal composition and its contract tests.
         // The published menu (Catalog CAT-09) rides the same storefront surface
         // and the same discipline: anonymous, store.public rate limit, no-store,
         // and the ONE identical 404 for every non-servable state — hidden store,
@@ -710,14 +750,14 @@ public static class StoreEndpointExtensions
             NoStore(http);
             if (!TryParseChannel(http, out var channel)) return StorefrontNotFound();
             var result = await menu.GetPublicMenuAsync(slug, channel, ct);
-            return result is null ? StorefrontNotFound() : Results.Ok(result);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         app.MapGet("/s/{slug}/branches/{code}/menu", async (string slug, string code, HttpContext http, ICatalogPublicMenu menu, CancellationToken ct) =>
         {
             NoStore(http);
             if (!TryParseChannel(http, out var channel)) return StorefrontNotFound();
             var result = await menu.GetPublicBranchMenuAsync(slug, code, channel, ct);
-            return result is null ? StorefrontNotFound() : Results.Ok(result);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
@@ -747,6 +787,33 @@ public static class StoreEndpointExtensions
     /// serving a store after suspension — a stale suspended answer is exactly
     /// the correctness bug the uncached rule exists to prevent.</summary>
     private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
+
+    private static readonly JsonSerializerOptions PublicJsonOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>Q-15d (L10-04): revalidation for public GET successes.
+    /// The handler has ALREADY run the visibility/suspension check for
+    /// this request; the ETag is a hash of the exact body it produced,
+    /// so a suspended store or a changed open verdict can never answer
+    /// 304 — only a byte-identical body does. Cache-Control is
+    /// private + no-cache: the customer's own browser may store the
+    /// body but must revalidate before every use, and no shared/CDN
+    /// cache may store it at all (the STR-NFR-004 suspension rule).
+    /// Failures never reach here and stay no-store.</summary>
+    private static IResult Revalidatable<T>(HttpContext http, T result)
+    {
+        var json = JsonSerializer.Serialize(result, PublicJsonOptions);
+        var hash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(json));
+        var etag = $"\"q15-{Convert.ToHexString(hash)[..32].ToLowerInvariant()}\"";
+        http.Response.Headers.CacheControl = "private, no-cache";
+        http.Response.Headers.ETag = etag;
+        var ifNoneMatch = http.Request.Headers.IfNoneMatch.ToString();
+        if (ifNoneMatch.Length > 0 && ifNoneMatch.Split(',')
+                .Select(v => v.Trim().TrimStart('W', '/').Trim())
+                .Any(v => v == "*" || string.Equals(v, etag, StringComparison.Ordinal)))
+            return Results.StatusCode(StatusCodes.Status304NotModified);
+        return Results.Content(json, "application/json");
+    }
 
     /// <summary>The one generic storefront failure: identical status, code,
     /// message and body shape for every non-visible state (STR-FR-027).</summary>
@@ -833,7 +900,12 @@ public static class StoreEndpointExtensions
     /// data the caller does not choose on this route, and resolution by
     /// query keeps the lookup explicit, testable and immune to
     /// host-header injection (the resolver additionally matches exactly,
-    /// after normalization — no suffix or wildcard matching). Same
+    /// after normalization — no suffix or wildcard matching).
+    /// Q-17 (L12-09): no FE consumer today; RETAINED deliberately
+    /// (D-150) as the host-integration seam (a reverse proxy / host
+    /// process resolving a presented hostname without the SPA boot
+    /// flow), oracle-free and rate-limited, pinned by contract tests.
+    /// Same
     /// store.public rate limit and no-store posture as the rest of the
     /// anonymous Store surface. Canonical rule (for the frontend/host):
     /// the /s/{slug} URL stays canonical UNLESS an Active primary custom
@@ -868,6 +940,9 @@ public static class StoreEndpointExtensions
                 : Results.Ok(new DomainResolveResponse(slug));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         // Storefront profile served by custom-domain host directly.
+        // Q-17 (L12-09): no FE consumer today (boot uses /domains/current
+        // then slug routes); RETAINED as the D-150 host-integration seam
+        // on the same terms as /domains/resolve above.
         app.MapGet("/domains/current/storefront", async (HttpContext http,
             IStoreDomainResolver resolver, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
         {
@@ -875,7 +950,7 @@ public static class StoreEndpointExtensions
             var slug = await resolver.ResolveSlugByHostAsync(http.Request.Host.Host, ct);
             if (slug is null) return StorefrontNotFound();
             var result = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
-            return result is null ? StorefrontNotFound() : Results.Ok(result);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
@@ -971,7 +1046,9 @@ public static class StoreEndpointExtensions
                 ? Results.Content("null", "application/json")
                 : Results.Ok(result.Value)
             : CanonicalProblem.Create(
-                "store", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+                "store", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus,
+                CanonicalProblem.ErrorsExtension(
+                    result.Failure.FieldErrors?.Select(e => (e.Field, e.Message))));
 }
 
 /// <summary>The validate request body SHAPE: the token, and nothing else — the
@@ -1001,7 +1078,14 @@ public sealed record TableQrValidationResponse(string StoreName, string BranchNa
     // Dine-in verification summary (2026-12-16), appended.
     TableQrVerificationSummary? Verification = null,
     // E-01 appended: scan_and_order (default) | waiter_activation.
-    string ActivationMode = DineInActivationModes.ScanAndOrder);
+    string ActivationMode = DineInActivationModes.ScanAndOrder,
+    // E-09 appended: coarse availability for THIS resolved table —
+    // IsOpen (hours verdict), NextOpeningUtc while closed, the branch
+    // Timezone that opening is read in, and DineInAvailable (the
+    // composed entitled ∧ configured ∧ open boolean; legs collapsed).
+    // Nulls only when the verdict itself is unavailable.
+    bool? IsOpen = null, DateTime? NextOpeningUtc = null,
+    string? Timezone = null, bool? DineInAvailable = null);
 
 /// <summary>What the guest page may know about dine-in verification
 /// (2026-12-16): the policy, the area mode and the accuracy ceiling

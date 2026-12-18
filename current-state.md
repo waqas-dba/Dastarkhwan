@@ -1,5 +1,17 @@
 # Current State — Dastarkhwan / CoreKit
 
+> **⚠ STALENESS BANNER (added 2026-12-17, MVP-22/OB-12 reconciliation):**
+> the snapshot recorded below is **2026-12-13 (`e12269f` / `bedd690`)** and
+> is **not current**. The tree this banner was added on stood at `9ef7cf7`
+> (2026-12-17) before parallel lanes' uncommitted work, and substantial
+> owner-approved work landed after the snapshot — including the Dec 13–17
+> rulings indexed in `docs/decisions/D-160-dec-13-17-rulings-retrospective-index.md`
+> (deals, permanent deletion, zones/boundary, mandatory city+branch,
+> scan-and-order default, D-155–D-159). Treat everything below as a dated
+> historical snapshot: verify any status claim against the code and the
+> decision records before citing it, and refresh this file's snapshot table
+> in the next docs pass rather than trusting the dates below.
+
 ## Purpose and evidence rules
 
 This file records implementation facts, not aspirations. Architecture and decisions documents describe the target unless code evidence confirms implementation.

@@ -11,6 +11,7 @@
     <File Path="iam-security-review_Skill.md" />
   </Folder>
   <Folder Name="/CoreKit/">
+    <Project Path="CoreKit.Shared/CoreKit.Shared.csproj" />
     <Project Path="CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" />
     <Project Path="CoreKit.Access/CoreKit.Access.csproj" Id="5a93a43f-cde6-41dc-a20e-d1650f7b8714" />
     <Project Path="CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj" />

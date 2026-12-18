@@ -126,7 +126,7 @@ public sealed class TenantService : ITenantService
         var validation = await _createValidator.ValidateAsync(request, ct);
 
         if (!validation.IsValid)
-            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+            return TenantErrors.Validation(validation);
 
         // Validate the owner user exists and is active (if validator is available)
         if (_ownerUserValidator is not null && request.OwnerUserId is { } ownerUserId)
@@ -288,7 +288,7 @@ public sealed class TenantService : ITenantService
         var validation = await _updateValidator.ValidateAsync(request, ct);
 
         if (!validation.IsValid)
-            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+            return TenantErrors.Validation(validation);
 
         // The validator has already proven the name passes; the helper is re-run
         // only to obtain the cleaned (trimmed) name the rest of the method uses.
@@ -364,7 +364,7 @@ public sealed class TenantService : ITenantService
         var validation = await _changeStatusValidator.ValidateAsync(request, ct);
 
         if (!validation.IsValid)
-            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+            return TenantErrors.Validation(validation);
 
         // The validator has already proven the reason passes; the helper is re-run
         // only to obtain the cleaned (trimmed) reason recorded in the audit detail.
@@ -419,7 +419,7 @@ public sealed class TenantService : ITenantService
             new ChangeTenantStatusRequest { Reason = reason }, ct);
 
         if (!validation.IsValid)
-            return TenantErrors.Validation(validation.Errors[0].ErrorMessage);
+            return TenantErrors.Validation(validation);
 
         // The validator has already proven the reason passes; the helper is re-run
         // only to obtain the cleaned (trimmed) reason the rest of the method uses.

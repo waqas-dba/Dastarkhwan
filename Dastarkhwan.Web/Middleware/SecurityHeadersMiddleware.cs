@@ -59,11 +59,16 @@ public sealed class SecurityHeadersMiddleware
         var isHtmlNavigation = HttpMethods.IsGet(context.Request.Method)
             && accept.Contains("text/html", StringComparison.OrdinalIgnoreCase)
             && !context.Request.Headers.ContainsKey("X-Requested-With");
+        // CTO-09: ONE shell CSP truth, byte-identical in Caddy
+        // (deploy/caddy/Caddyfile static handles) and the FE meta tag
+        // (vite.config.ts, minus frame-ancestors which meta cannot
+        // express). Captcha hosts are included unconditionally: the
+        // provider is runtime-configured (off/turnstile/hcaptcha/
+        // recaptcha) and a shell CSP missing them silently breaks
+        // sign-in when captcha is enabled. Verify with
+        // scripts/check-header-parity.sh after any edit.
         context.Response.Headers["Content-Security-Policy"] = isHtmlNavigation
-            ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-              + "img-src 'self' data: blob: https:; font-src 'self' data:; "
-              + "connect-src 'self' https: wss:; worker-src 'self' blob:; "
-              + "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            ? "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://js.hcaptcha.com https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src https://challenges.cloudflare.com https://*.hcaptcha.com https://www.google.com; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
             : "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
         // Token- and credential-bearing responses must never be stored by a browser or an

@@ -63,6 +63,10 @@ public sealed class JourneyHttpTests
                 customerPhone = "03001234567",
                 orderType = 2, // Delivery
                 deliveryAddress = "House 1, Main Street",
+                // E-04: delivery needs an active area + a pin inside it
+                // (the seeded 5 km radius around the branch marker).
+                deliveryLatitude = 31.52m,
+                deliveryLongitude = 74.36m,
                 paymentIntent = 1, // CashOnDelivery
                 expectedTotal = 1150m, // required on the public plane (price-changed guard)
                 idempotencyKey = "journey-guest-delivery-1",
@@ -282,6 +286,8 @@ public sealed class JourneyHttpTests
             Name = name, Code = code, IsMain = isMain,
             Status = StoreBranchStatus.Active, CreatedAtUtc = DateTime.UtcNow,
             TakeawayEnabled = true,
+            // Branch marker: the delivery radius is measured from here.
+            Latitude = 31.52m, Longitude = 74.36m,
         };
         store.Branches.Add(branch);
         // Open around the real clock (branch-local Asia/Karachi): the
@@ -435,7 +441,10 @@ public sealed class JourneyHttpTests
         db.BranchSettings.Add(new BranchDeliverySettings
         {
             Id = Guid.NewGuid(), TenantId = tenantId, BranchId = branchId,
-            Enabled = true, FeeAmount = 150m, RadiusKm = null,
+            // E-04 (2026-12-17): no delivery area = delivery fails
+            // closed (no address-only mode), so the seed carries a
+            // real legacy radius area around the branch marker.
+            Enabled = true, FeeAmount = 150m, RadiusKm = 5m,
             CreatedAtUtc = DateTime.UtcNow
         });
         await db.SaveChangesAsync();

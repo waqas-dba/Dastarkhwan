@@ -356,7 +356,7 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.ToTable("SUB_Invoices", "subscription", t =>
                         {
-                            t.HasCheckConstraint("CK_SUB_Invoices_Balance", "\"Total\" >= 0 AND \"Paid\" >= 0 AND \"Paid\" <= \"Total\"");
+                            t.HasCheckConstraint("CK_SUB_Invoices_Balance", "CAST(\"Total\" AS numeric) >= 0 AND CAST(\"Paid\" AS numeric) >= 0 AND CAST(\"Paid\" AS numeric) <= CAST(\"Total\" AS numeric)");
                         });
                 });
 
@@ -393,6 +393,76 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.ToTable("SUB_InvoiceLines", "subscription", t =>
                         {
                             t.HasCheckConstraint("CK_SUB_InvoiceLines_Amounts", "\"Quantity\" > 0 AND \"UnitPrice\" >= 0 AND \"Amount\" >= 0");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionMoneyCorrection", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActorId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("After")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<string>("Before")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<int>("Days")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("InvoiceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<Guid?>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid?>("SubscriptionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("InvoiceId");
+
+                    b.HasIndex("PaymentId");
+
+                    b.HasIndex("TenantId", "CreatedAtUtc");
+
+                    b.ToTable("SUB_MoneyCorrections", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_MoneyCorrections_Amounts", "\"Amount\" >= 0 AND \"Days\" >= 0");
                         });
                 });
 
@@ -580,6 +650,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<int?>("DaysRemaining")
                         .HasColumnType("integer");
 
+                    b.Property<string>("DedupeKey")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
                     b.Property<DateTime?>("GraceEndsAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -592,8 +666,8 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.Property<string>("Kind")
                         .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("character varying(16)");
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
 
                     b.Property<DateTime>("PeriodEndUtc")
                         .HasColumnType("timestamp with time zone");
@@ -614,11 +688,36 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("DedupeKey")
+                        .IsUnique()
+                        .HasFilter("\"DedupeKey\" IS NOT NULL");
+
                     b.HasIndex("TenantId", "CreatedAtUtc");
 
                     b.HasIndex("TenantId", "InvoiceId");
 
                     b.ToTable("SUB_TenantAlerts", "subscription");
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.TenantAlertRead", b =>
+                {
+                    b.Property<Guid>("AlertId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("ReadAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("AlertId", "UserId");
+
+                    b.HasIndex("TenantId", "UserId");
+
+                    b.ToTable("SUB_TenantAlertReads", "subscription");
                 });
 
             modelBuilder.Entity("CoreKit.Subscription.Domain.TenantSubscription", b =>
@@ -823,6 +922,15 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .HasForeignKey("TenantId", "InvoiceId")
                         .HasPrincipalKey("TenantId", "Id")
                         .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.TenantAlertRead", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.TenantAlert", null)
+                        .WithMany()
+                        .HasForeignKey("AlertId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("CoreKit.Subscription.Domain.TenantSubscription", b =>

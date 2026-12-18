@@ -63,8 +63,14 @@ public sealed partial class SubscriptionService
                 x.Status == SubscriptionStatus.PastDue && x.GraceEndsAtUtc != null
                 && x.GraceEndsAtUtc > now && x.GraceEndsAtUtc <= reminderCutoff)
             .OrderBy(x => x.GraceEndsAtUtc).Take(limit).ToListAsync(ct);
+        // MVP-15: trial-ending/expired inbox alerts are sweep work too.
+        var hasLifecycleAlerts = await _db.Subscriptions.IgnoreQueryFilters().AnyAsync(x =>
+            (x.Status == SubscriptionStatus.Trialing && x.CurrentPeriodEndsAtUtc != null
+                && x.CurrentPeriodEndsAtUtc > now && x.CurrentPeriodEndsAtUtc <= reminderCutoff)
+            || x.Status == SubscriptionStatus.Expired, ct);
         if (due.Count == 0 && overdueInvoices.Count == 0 && expiredPayments.Count == 0
-            && graceEnding.Count == 0 && slaWarningPayments.Count == 0) return 0;
+            && graceEnding.Count == 0 && slaWarningPayments.Count == 0
+            && !hasLifecycleAlerts) return 0;
 
         var pendingAlerts = new List<PendingAlert>();
         // Transition log lines are DEFERRED until after each transaction commits
@@ -292,7 +298,11 @@ public sealed partial class SubscriptionService
                             // renewal must not silently revoke a scheduled
                             // cancellation that falls inside the new period.
                             row.TrialEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
-                            if (row.AgreedPrice == 0m)
+                            // Zero price OR a renewal bill already fully
+                            // settled by applied overpayment credit
+                            // (must-fix 2) rolls over Active, never
+                            // PastDue for a bill that owes nothing.
+                            if (row.AgreedPrice == 0m || invoice.Paid >= invoice.Total)
                             {
                                 row.Status = SubscriptionStatus.Active; row.GraceEndsAtUtc = null;
                             }
@@ -374,6 +384,27 @@ public sealed partial class SubscriptionService
             if (await StageTenantAlertAsync(pending, invoice.Id, ct))
                 await _db.SaveChangesAsync(ct);
         }
+        // MVP-15: trial-ending + expired inbox alerts (deduped per episode).
+        var trialEnding = await _db.Subscriptions.IgnoreQueryFilters().AsNoTracking().Where(x =>
+                x.Status == SubscriptionStatus.Trialing && x.CurrentPeriodEndsAtUtc != null
+                && x.CurrentPeriodEndsAtUtc > now && x.CurrentPeriodEndsAtUtc <= reminderCutoff)
+            .OrderBy(x => x.CurrentPeriodEndsAtUtc).Take(limit).ToListAsync(ct);
+        var stagedLifecycle = false;
+        foreach (var row in trialEnding)
+            stagedLifecycle |= await StageInboxAlertAsync(row.TenantId,
+                SubscriptionAlertKind.TrialEnding, row.PlanNameSnapshot, null, null, 0m,
+                row.Currency, row.CurrentPeriodStartsAtUtc, row.CurrentPeriodEndsAtUtc!.Value,
+                $"trial-ending:{row.Id:N}:{row.CurrentPeriodEndsAtUtc.Value.Ticks}", ct,
+                DaysRemaining(row.CurrentPeriodEndsAtUtc.Value, now));
+        var expiredRows = await _db.Subscriptions.IgnoreQueryFilters().AsNoTracking().Where(x =>
+                x.Status == SubscriptionStatus.Expired && x.CurrentPeriodEndsAtUtc != null)
+            .OrderByDescending(x => x.CurrentPeriodEndsAtUtc).Take(limit).ToListAsync(ct);
+        foreach (var row in expiredRows)
+            stagedLifecycle |= await StageInboxAlertAsync(row.TenantId,
+                SubscriptionAlertKind.SubscriptionExpired, row.PlanNameSnapshot, null, null, 0m,
+                row.Currency, row.CurrentPeriodStartsAtUtc, row.CurrentPeriodEndsAtUtc!.Value,
+                $"expired:{row.Id:N}:{row.CurrentPeriodEndsAtUtc.Value.Ticks}", ct);
+        if (stagedLifecycle) await _db.SaveChangesAsync(ct);
         // Alerts fire only after the lifecycle transaction has committed (D-043):
         // billing never waits on — and never fails because of — an email.
         await DispatchAlertsAsync(pendingAlerts, ct);
@@ -449,7 +480,8 @@ public sealed partial class SubscriptionService
             Id = Guid.NewGuid(), TenantId = alert.TenantId, Kind = alert.Kind, PlanName = alert.PlanName,
             InvoiceId = invoiceId, InvoiceNumber = alert.InvoiceNumber, AmountDue = alert.AmountDue,
             Currency = alert.Currency, PeriodStartUtc = alert.PeriodStartUtc, PeriodEndUtc = alert.PeriodEndUtc,
-            GraceEndsAtUtc = alert.GraceEndsAtUtc, DaysRemaining = alert.DaysRemaining, CreatedAtUtc = UtcNow
+            GraceEndsAtUtc = alert.GraceEndsAtUtc, DaysRemaining = alert.DaysRemaining, CreatedAtUtc = UtcNow,
+            DedupeKey = $"{pending.Operation}:{pending.EntityId}"
         });
         return true;
     }

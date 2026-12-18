@@ -52,7 +52,8 @@ public static class OnboardingBusinessEndpointExtensions
             // borrowed from the owning module (Tenant/Identity) — is unchanged.
             var statusCode = result.StatusCode ?? StatusCodes.Status400BadRequest;
             return result.ErrorCode is not null
-                ? CanonicalProblem.Create("onboarding", result.ErrorCode, result.Error!, statusCode)
+                ? CanonicalProblem.Create("onboarding", result.ErrorCode, result.Error!, statusCode,
+                    CanonicalProblem.ErrorsExtension(result.FieldErrors))
                 : CanonicalProblem.CreateUncoded(result.Error!, statusCode);
         })
         .RequireAuthorization()

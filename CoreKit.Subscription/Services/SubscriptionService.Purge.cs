@@ -6,7 +6,7 @@ namespace CoreKit.Subscription.Services;
 public sealed partial class SubscriptionService : ITenantDataPurge
 {
     /// <summary>Audit F-04: subscription, overrides and alerts are purged.
-    /// Invoices, manual payments and audit logs are RETAINED as financial
+    /// Invoices, manual payments, money corrections (MVP-05) and audit logs are RETAINED as financial
     /// records (amounts/references, no customer PII) — the retention basis
     /// recorded in D-149. Invoice/payment FKs to the subscription are
     /// composite Restrict, so retained rows keep their subscription row:

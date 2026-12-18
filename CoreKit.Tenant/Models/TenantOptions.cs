@@ -36,6 +36,12 @@ public sealed class TenantResolutionOptions
 
     /// <summary>
     /// Path prefixes that should skip tenant resolution entirely (e.g., "/account", "/platform", "/health").
+    /// FA-BE-03: the anonymous public surface (/s storefront + public
+    /// orders, /qr, /domains, /subscription/plans) is excluded by default:
+    /// a signed-in (or suspended-tenant) caller's claim must never poison
+    /// a public route, refuse the preview, or set the RLS tenant GUC to
+    /// the caller instead of leaving public resolvers to their system
+    /// scope. Public handlers resolve slug/token/host themselves.
     /// </summary>
     public IReadOnlyList<string> ExcludedPathPrefixes { get; set; } = new[]
     {
@@ -45,6 +51,10 @@ public sealed class TenantResolutionOptions
         "/platform",
         "/health",
         "/favicon.ico",
-        "/.well-known"
+        "/.well-known",
+        "/s",
+        "/qr",
+        "/domains",
+        "/subscription/plans"
     };
 }

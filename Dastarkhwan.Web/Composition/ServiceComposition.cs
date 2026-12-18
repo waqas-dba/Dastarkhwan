@@ -30,6 +30,7 @@ using Dastarkhwan.Integration.Endpoints;
 using Dastarkhwan.Web.Configuration;
 using Dastarkhwan.Web.Deployment;
 using Dastarkhwan.Web.Email;
+using Dastarkhwan.Web.ErrorHandling;
 using Dastarkhwan.Web.Media;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.ResponseCompression;
@@ -160,6 +161,9 @@ public static class ServiceComposition
     public static WebApplicationBuilder AddCoreKitModules(this WebApplicationBuilder builder)
     {
         builder.Services.AddHttpClient();
+        // FA-MON-01: monitoring exception sender, OFF unless
+        // Monitoring__IngestUrl + Monitoring__IngestKey are configured.
+        builder.Services.AddMonitoringExceptionReporter(builder.Configuration);
         builder.Services.AddIdentity(builder.Configuration);
         builder.Services.AddIdentityRegistration(builder.Configuration);
 
@@ -368,6 +372,7 @@ public static class ServiceComposition
             p.Add("billing.view", "See customers and sales reports", AccessPermissionScope.TenantOnly);
             p.Add("discounts.approve", "Approve discounts above the standard limit", AccessPermissionScope.TenantOnly);
             p.Add("payments.confirm", "Confirm a payment was received", AccessPermissionScope.TenantOnly);
+            p.Add("branches.manage", "Change own branch basics, hours, channels and delivery", AccessPermissionScope.TenantOnly);
             p.AddRoleTemplate(
                 "Manager", "Runs the shop day to day",
                 "products.view", "products.manage",
@@ -385,7 +390,7 @@ public static class ServiceComposition
                 // tables.manage OR store.manage; store.manage deliberately
                 // NOT granted here — it also carries slug, lifecycle and
                 // domains).
-                "store.view", "catalog.view",
+                "store.view", "branches.manage", "catalog.view",
                 // Owner directive 2026-12-10 (lane D2): each branch manager
                 // handles the menu and other settings — the owner hires
                 // employees for that, it is not essential the owner does it.
@@ -486,7 +491,7 @@ public static class ServiceComposition
                 TenantPermissionNames.MembersRead, TenantPermissionNames.MembersManage,
                 TenantPermissionNames.AuditRead,
                 "subscription.view", "subscription.manage", "subscription.payments.submit",
-                "store.view", "store.manage",
+                "store.view", "store.manage", "branches.manage",
                 "catalog.view", "catalog.manage",
                 "billing.view", "payments.confirm",
                 "orders.view", "orders.create", "orders.update", "orders.discount",
@@ -506,7 +511,7 @@ public static class ServiceComposition
             p.AddRoleTemplateForScope("Branch Manager", "Runs one branch day to day", AccessScope.BranchType,
                 "orders.view", "orders.create", "orders.update", "orders.discount",
                 "payments.confirm", "tables.view", "tables.manage", "discounts.approve",
-                "store.view", "catalog.view", "catalog.manage",
+                "store.view", "branches.manage", "catalog.view", "catalog.manage",
                 "kitchen.view", "kitchen.update",
                 "tenants.members.read",
                 AccessPermissionNames.RolesRead, AccessPermissionNames.AssignmentsRead,

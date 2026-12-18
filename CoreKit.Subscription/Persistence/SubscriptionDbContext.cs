@@ -43,7 +43,9 @@ public sealed class SubscriptionDbContext : DbContext
     public DbSet<ManualPayment> Payments => Set<ManualPayment>();
     public DbSet<PaymentInstruction> PaymentInstructions => Set<PaymentInstruction>();
     public DbSet<TenantAlert> TenantAlerts => Set<TenantAlert>();
+    public DbSet<TenantAlertRead> TenantAlertReads => Set<TenantAlertRead>();
     public DbSet<SubscriptionAuditLog> AuditLogs => Set<SubscriptionAuditLog>();
+    public DbSet<SubscriptionMoneyCorrection> MoneyCorrections => Set<SubscriptionMoneyCorrection>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -110,7 +112,7 @@ public sealed class SubscriptionDbContext : DbContext
         b.Entity<SubscriptionInvoice>(e =>
         {
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("SUB_Invoices", t => t.HasCheckConstraint("CK_SUB_Invoices_Balance", "\"Total\" >= 0 AND \"Paid\" >= 0 AND \"Paid\" <= \"Total\"")); e.HasKey(x => x.Id); e.Property(x => x.Number).HasMaxLength(48).IsRequired();
+            e.ToTable("SUB_Invoices", t => t.HasCheckConstraint("CK_SUB_Invoices_Balance", "CAST(\"Total\" AS numeric) >= 0 AND CAST(\"Paid\" AS numeric) >= 0 AND CAST(\"Paid\" AS numeric) <= CAST(\"Total\" AS numeric)")); e.HasKey(x => x.Id); e.Property(x => x.Number).HasMaxLength(48).IsRequired();
             e.Property(x => x.OperationKey).HasMaxLength(160).IsRequired(); e.Property(x => x.Purpose).HasMaxLength(30).IsRequired();
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
@@ -181,14 +183,24 @@ public sealed class SubscriptionDbContext : DbContext
             // its invoice reference), though every current collection path sets it.
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
             e.ToTable("SUB_TenantAlerts"); e.HasKey(x => x.Id);
-            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(32);
             e.Property(x => x.PlanName).HasMaxLength(160).IsRequired();
             e.Property(x => x.InvoiceNumber).HasMaxLength(48);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.Property(x => x.AmountDue).HasPrecision(18, 2);
             e.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
+            e.Property(x => x.DedupeKey).HasMaxLength(160);
+            e.HasIndex(x => x.DedupeKey).IsUnique().HasFilter("\"DedupeKey\" IS NOT NULL");
             e.HasOne<SubscriptionInvoice>().WithMany().HasForeignKey(x => new { x.TenantId, x.InvoiceId })
                 .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<TenantAlertRead>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("SUB_TenantAlertReads"); e.HasKey(x => new { x.AlertId, x.UserId });
+            e.HasIndex(x => new { x.TenantId, x.UserId });
+            e.HasOne<TenantAlert>().WithMany().HasForeignKey(x => x.AlertId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<SubscriptionAuditLog>(e =>
         {
@@ -205,6 +217,26 @@ public sealed class SubscriptionDbContext : DbContext
             e.ToTable("SUB_AuditLogs"); e.HasKey(x => x.Id); e.Property(x => x.Operation).HasMaxLength(80).IsRequired();
             e.Property(x => x.EntityType).HasMaxLength(80).IsRequired(); e.Property(x => x.EntityId).HasMaxLength(80).IsRequired();
             e.Property(x => x.Reason).HasMaxLength(500); e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });
+        });
+        b.Entity<SubscriptionMoneyCorrection>(e =>
+        {
+            // MVP-05: append-only correction ledger, tenant-direct with
+            // the fail-closed filter; platform reads bypass explicitly
+            // behind platform.subscriptions.manage.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("SUB_MoneyCorrections", t => t.HasCheckConstraint(
+                "CK_SUB_MoneyCorrections_Amounts",
+                "\"Amount\" >= 0 AND \"Days\" >= 0"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.Amount).HasPrecision(18, 2);
+            e.Property(x => x.Reason).HasMaxLength(500).IsRequired();
+            e.Property(x => x.Before).HasMaxLength(500).IsRequired();
+            e.Property(x => x.After).HasMaxLength(500).IsRequired();
+            e.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
+            e.HasIndex(x => x.InvoiceId);
+            e.HasIndex(x => x.PaymentId);
         });
     }
 

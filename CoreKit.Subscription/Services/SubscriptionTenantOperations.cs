@@ -470,6 +470,15 @@ public sealed partial class SubscriptionService
             : status;
         row.GraceEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
         await AddAuditAsync(tenantId, status == SubscriptionStatus.Suspended ? "subscription.suspended" : "subscription.reactivated", "subscription", row.Id, reason, ct);
+        // MVP-15: suspended / plan-active inbox alert in the same save.
+        await StageInboxAlertAsync(tenantId,
+            status == SubscriptionStatus.Suspended
+                ? SubscriptionAlertKind.SubscriptionSuspended
+                : SubscriptionAlertKind.PlanActive,
+            row.PlanNameSnapshot, null, null, 0m, row.Currency,
+            row.CurrentPeriodStartsAtUtc,
+            row.CurrentPeriodEndsAtUtc ?? UtcNow,
+            $"{(status == SubscriptionStatus.Suspended ? "suspended" : "reactivated")}:{row.Id:N}:{UtcNow.Ticks}", ct);
         await _db.SaveChangesAsync(ct);
         NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
@@ -533,8 +542,8 @@ public sealed partial class SubscriptionService
         {
             var error = graceValidation.Errors[0];
             return error.PropertyName == nameof(ExtendGracePeriodRequest.AdditionalDays)
-                ? Fail<SubscriptionSummaryDto>("subscription.grace_extension_days_invalid", error.ErrorMessage)
-                : Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", error.ErrorMessage);
+                ? Fail<SubscriptionSummaryDto>("subscription.grace_extension_days_invalid", ToValidationFailure(graceValidation))
+                : Fail<SubscriptionSummaryDto>("subscription.grace_extension_reason_required", ToValidationFailure(graceValidation));
         }
         // Post-commit D-101 signal, as in ExtendTrialAsync: the wrapper commits
         // before a success result reaches this point.
@@ -657,6 +666,10 @@ public sealed partial class SubscriptionService
         var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
         var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct,
             billedPlanName: renewalPlanName, billedCycle: renewalCycle);
+        // Fully settled by applied overpayment credit at issuance:
+        // activate like a verified payment would (must-fix 2), else an
+        // Expired/PastDue tenant would owe nothing yet stay inactive.
+        var creditActivated = await ActivateForCreditSettledInvoiceAsync(subscription, invoice, ct);
         await AddAuditAsync(tenantId, "subscription.renewal_requested", "invoice", invoice.Id, null, ct);
         try { await _db.SaveChangesAsync(ct); }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
@@ -681,6 +694,7 @@ public sealed partial class SubscriptionService
             if (winner is null) throw;
             return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(winner));
         }
+        if (creditActivated) NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(invoice));
     }
 
@@ -947,8 +961,11 @@ public sealed partial class SubscriptionService
         // renewal path, which prices the first paid period when the trial ends.
         var end = AddCycle(row.StartsAtUtc, row.BillingCycle);
         var operation = $"initial:{row.Id:N}";
-        await CreateInvoiceAsync(row, "Initial", operation, row.StartsAtUtc, end, row.AgreedPrice, ct);
+        var invoice = await CreateInvoiceAsync(row, "Initial", operation, row.StartsAtUtc, end, row.AgreedPrice, ct);
         if (row.AgreedPrice == 0m) row.Status = SubscriptionStatus.Active;
+        // Fully settled by applied overpayment credit: activate now,
+        // there is no payment left to verify (must-fix 2).
+        else await ActivateForCreditSettledInvoiceAsync(row, invoice, ct);
     }
 
     private static InvoiceDto ToInvoiceDto(SubscriptionInvoice row)

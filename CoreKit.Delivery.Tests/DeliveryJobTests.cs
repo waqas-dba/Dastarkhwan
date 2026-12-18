@@ -72,6 +72,21 @@ public sealed class DeliveryJobTests
     }
 
     [Fact]
+    public async Task Assign_refuses_a_member_who_does_not_work_at_the_branch()
+    {
+        using var h = new DeliveryHarness();
+        var order = h.Orders.Add(h.TenantId, h.BranchId, status: "Confirmed");
+        await h.Service.EnsureJobAsync(h.TenantId, order.OrderId, h.BranchId);
+        var otherBranchStaff = Guid.NewGuid();
+        h.Membership.Members.Add((h.TenantId, otherBranchStaff));
+        h.Membership.IneligibleRiders.Add(otherBranchStaff);
+
+        var denied = await h.Service.AssignRiderAsync(order.OrderId,
+            new AssignDeliveryRiderRequest(otherBranchStaff));
+        Assert.Equal("delivery.rider_not_eligible", denied.Failure!.Code);
+    }
+
+    [Fact]
     public async Task Membership_failure_fails_closed()
     {
         using var h = new DeliveryHarness();
@@ -144,7 +159,7 @@ public sealed class DeliveryJobTests
     public async Task Board_and_detail_compose_order_facts()
     {
         using var h = new DeliveryHarness();
-        var first = h.Orders.Add(h.TenantId, h.BranchId);
+        var first = h.Orders.Add(h.TenantId, h.BranchId, deliveryZoneName: "City centre");
         var second = h.Orders.Add(h.TenantId, h.BranchId, status: "Confirmed");
         await h.Service.EnsureJobAsync(h.TenantId, first.OrderId, h.BranchId);
         await h.Service.TransitionAsync(first.OrderId,
@@ -156,6 +171,8 @@ public sealed class DeliveryJobTests
         var dispatched = Assert.Single(board.Value!.Items, i => i.OrderId == first.OrderId);
         Assert.Equal(DeliveryStatus.Dispatched, dispatched.DeliveryStatus);
         Assert.Equal("DK-MAIN-20261212-0001", dispatched.OrderNumber);
+        // Q-14 (L6-06): matched delivery-area snapshot reaches the board.
+        Assert.Equal("City centre", dispatched.DeliveryZoneName);
         Assert.Equal(150m, dispatched.DeliveryCharge);
         // Missing job synthesizes AwaitingDispatch on reads.
         var awaiting = Assert.Single(board.Value!.Items, i => i.OrderId == second.OrderId);

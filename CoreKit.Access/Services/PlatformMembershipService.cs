@@ -1,5 +1,5 @@
 using CoreKit.Access.Abstractions;
-using CoreKit.Access.Abstractions;
+using CoreKit.Access.Contracts;
 using CoreKit.Access.Constants;
 using CoreKit.Access.Entities;
 using CoreKit.Access.Persistence;
@@ -21,6 +21,7 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
     private readonly IAccessAssignmentRepository _assignments;
     private readonly IAccessUserDirectory? _users;
     private readonly IValidator<AddPlatformMemberRequest> _addMemberValidator;
+    private readonly IRlsSystemScope? _rls;
 
     public PlatformMembershipService(
         AccessDbContext db,
@@ -32,7 +33,8 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         AccessGuard guard,
         IAccessAssignmentRepository assignments,
         IAccessUserDirectory? users = null,
-        IValidator<AddPlatformMemberRequest>? addMemberValidator = null)
+        IValidator<AddPlatformMemberRequest>? addMemberValidator = null,
+        IRlsSystemScope? rls = null)
     {
         _db = db;
         _unitOfWork = unitOfWork;
@@ -46,6 +48,7 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         // Optional so hand-built instances (tools, tests) keep working; production
         // composition supplies the registered validator (AddAccess).
         _addMemberValidator = addMemberValidator ?? new AddPlatformMemberRequestValidator();
+        _rls = rls;
     }
 
     public Task<PlatformMemberResult> AddMemberAsync(Guid userId, CancellationToken ct = default)
@@ -66,11 +69,19 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         var validation = await _addMemberValidator.ValidateAsync(
             new AddPlatformMemberRequest { UserId = userId }, ct);
         if (!validation.IsValid)
-            return PlatformMemberResult.Fail(AccessErrorKind.Validation, "validation.failed", validation.Errors[0].ErrorMessage);
+            return new PlatformMemberResult(false, AccessErrors.Validation(validation));
         var guardResult = await _guard.RequirePlatformScopePermissionAsync(AccessPermissionNames.PlatformMembersManage, ct);
         if (guardResult.IsFailure)
             return PlatformMemberResult.Fail(guardResult.Error!.Kind, guardResult.Error!.Code, guardResult.Error!.Message);
 
+        // FA-DB-01 must-fix, members-manage leg: the Access tables'
+        // app.platform_scope policy leg is SELECT-only, so the member
+        // write below must not rely on it. platform.members.manage is
+        // proven above; enter system scope for the write (the endpoint
+        // filter already does this on the HTTP path — this keeps the
+        // service correct on any composition path). No-op while RLS is
+        // disabled.
+        using var system = _rls?.EnterSystem();
         if (_users is not null && !await _users.IsActiveUserAsync(userId, ct))
             return PlatformMemberResult.Fail(AccessErrorKind.Validation, "validation.failed", "The user does not exist or is not active.");
 
@@ -143,6 +154,10 @@ internal sealed class PlatformMembershipService : IPlatformMembershipService
         if (guardResult.IsFailure)
             return PlatformMemberResult.Fail(guardResult.Error!.Kind, guardResult.Error!.Code, guardResult.Error!.Message);
 
+        // FA-DB-01 must-fix, members-manage leg: see AddMemberCoreAsync —
+        // platform_scope is SELECT-only on the Access tables; the revoke
+        // write runs in system scope after members-manage is proven.
+        using var system = _rls?.EnterSystem();
         var nothingToRevoke = false;
         var lastAdministrator = false;
         var outcome = await _unitOfWork.SaveWithAdvisoryLockAsync(

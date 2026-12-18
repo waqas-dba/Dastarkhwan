@@ -28,6 +28,8 @@ public static class DeliveryAreaTypes
 public static class DeliveryPermissionNames
 {
     public const string SettingsManage = "store.manage";
+    /// <summary>MVP-18 branch-scoped delivery write reach.</summary>
+    public const string BranchManage = "branches.manage";
     public const string BoardView = "orders.view";
     public const string Update = "orders.update";
 }
@@ -124,10 +126,11 @@ public sealed record DeliveryCheckRequest(decimal? Latitude, decimal? Longitude)
 /// The serviceability + fee verdict. ReasonCode is a stable machine code:
 /// "available", "delivery_disabled", "delivery_not_entitled",
 /// "cash_on_delivery_off", "no_delivery_area", "pin_required",
-/// "out_of_area", "branch_not_found". Delivery fails closed (E-04):
-/// no active area (no zones and no legacy geometry, or zones saved but
-/// all off) is never address-only/unlimited, and cash-on-delivery off
-/// (E-03, the only delivery payment) makes delivery ineligible.
+/// "out_of_area", "branch_not_found". Delivery fails closed
+/// (E-04/OB-06): no active area (no zones and no legacy geometry,
+/// or zones saved but all off) is never address-only/unlimited,
+/// and cash-on-delivery off (E-03, the only delivery payment)
+/// makes delivery ineligible.
 /// PinRequired is true only when an ACTIVE area exists for a pin to
 /// match — it never asks for a pin no area could accept.
 /// DistanceKm is the rounded (2dp) branch→customer distance when both
@@ -185,7 +188,9 @@ public sealed record DeliveryBoardItemDto(Guid OrderId, string OrderNumber, Guid
     // D-03: the job stamp the board read — assign/transition send it back
     // as ExpectedConcurrencyStamp. Empty for a synthetic (missing) job.
     Guid ConcurrencyStamp = default,
-    bool IsSynthetic = false);
+    bool IsSynthetic = false,
+    // Q-14 (L6-06): matched delivery-area name as sold (snapshot).
+    string? DeliveryZoneName = null);
 
 /// <summary>Assigns (or, with null, unassigns) the rider. Membership only.
 /// ExpectedConcurrencyStamp (D-03) is the job stamp the caller read.</summary>
@@ -196,7 +201,16 @@ public sealed record AssignDeliveryRiderRequest(Guid? RiderUserId,
 public sealed record DeliveryTransitionRequest(DeliveryStatus TargetStatus,
     string? Reason = null, Guid? ExpectedConcurrencyStamp = null);
 
-public sealed record DeliveryFailure(string Code, string Message, int HttpStatus);
+/// <summary>OB-09: one field-level validation failure, additive beside the
+/// failure's first-message detail. Field is the JSON (camelCase) name of the
+/// caller's own input field ("" for a whole-form failure); Message is the
+/// validator's plain words. The endpoint maps these into the canonical
+/// problem's "errors" extension; existing clients reading only
+/// errorCode/detail are unaffected.</summary>
+public sealed record DeliveryFieldError(string Field, string Message);
+
+public sealed record DeliveryFailure(string Code, string Message, int HttpStatus,
+    IReadOnlyList<DeliveryFieldError>? FieldErrors = null);
 
 public sealed class DeliveryResult<T>
 {
@@ -207,6 +221,11 @@ public sealed class DeliveryResult<T>
     public static DeliveryResult<T> Success(T value) => new(value, null);
     public static DeliveryResult<T> Fail(string code, string message, int httpStatus = 400)
         => new(default, new DeliveryFailure(code, message, httpStatus));
+    /// <summary>OB-09: a validation failure carrying every field error;
+    /// message stays the first error (first-error compatibility).</summary>
+    public static DeliveryResult<T> Fail(string code, string message, int httpStatus,
+        IReadOnlyList<DeliveryFieldError> fieldErrors)
+        => new(default, new DeliveryFailure(code, message, httpStatus, fieldErrors));
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +241,12 @@ public sealed class DeliveryResult<T>
 /// branch not in this tenant (foreign ≡ missing).</summary>
 public sealed record DeliveryBranchFactsDto(Guid BranchId, string Name,
     decimal? Latitude, decimal? Longitude, bool IsStoreClosed, bool IsBranchClosed,
+    // OB-06/OB-07 keep-complete facts, appended: IsBranchActive gates
+    // the open-branch guards (Draft configuration stays unrestricted);
+    // HasOtherChannel = dine-in/takeaway/WhatsApp configured (delivery
+    // may not be switched off when it is the only way to order);
+    // CashOnDeliveryEnabled = the COD leg delivery orders need.
+    bool IsBranchActive = false, bool HasOtherChannel = false,
     bool CashOnDeliveryEnabled = true);
 
 public interface IDeliveryBranchPort
@@ -237,6 +262,13 @@ public interface IDeliveryBranchPort
 public interface IDeliveryMembershipPort
 {
     Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default);
+
+    /// <summary>MVP-10 rider scoping: eligible = tenant member who can
+    /// work delivery at THIS branch (tenant-wide orders.view, or a
+    /// branch assignment at this branch carrying orders.view). Default
+    /// keeps older fakes at membership-only; production overrides.</summary>
+    Task<bool> IsEligibleRiderAsync(Guid tenantId, Guid branchId, Guid userId, CancellationToken ct = default)
+        => IsTenantMemberAsync(tenantId, userId, ct);
 }
 
 /// <summary>The ordering.delivery boolean entitlement, fail-closed.</summary>
@@ -260,7 +292,8 @@ public sealed record DeliveryOrderFactsDto(Guid OrderId, Guid TenantId, Guid Bra
     string CustomerName, string CustomerPhone,
     string? DeliveryAddress, string? DeliveryInstructions,
     decimal? DeliveryLatitude, decimal? DeliveryLongitude,
-    decimal Total, string Currency, decimal DeliveryCharge, DateTime CreatedAtUtc);
+    decimal Total, string Currency, decimal DeliveryCharge, DateTime CreatedAtUtc,
+    string? DeliveryZoneName = null);
 
 /// <summary>Board order facts with truncation signal (audit D-04).</summary>
 public sealed record DeliveryBoardFactsDto(IReadOnlyList<DeliveryOrderFactsDto> Items,
@@ -271,6 +304,13 @@ public sealed record DeliveryBoardFactsDto(IReadOnlyList<DeliveryOrderFactsDto> 
 /// signal rides response headers.</summary>
 public sealed record DeliveryBoardDto(IReadOnlyList<DeliveryBoardItemDto> Items,
     int TotalActive, bool Truncated);
+
+/// <summary>MVP-15: staff-inbox raise seam (rider assigned). Optional;
+/// absent = no inbox row, assignment itself never depends on it.</summary>
+public interface IDeliveryNotificationPort
+{
+    Task RiderAssignedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+}
 
 public interface IDeliveryOrderPort
 {

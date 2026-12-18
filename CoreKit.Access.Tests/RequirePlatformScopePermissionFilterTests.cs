@@ -101,6 +101,140 @@ public sealed class RequirePlatformScopePermissionFilterTests
         Assert.Equal(false, http.Items[AccessScopeContextItemKeys.PlatformScope]);
     }
 
+    // FA-DB-01 must-fix: a subscriptions-manage-only staff member (no
+    // platform.members.manage, so never a DB-confirmed administrator)
+    // passes the specific permission and the handler must then run in
+    // RLS system scope — platform services are cross-tenant by design
+    // and the platform_scope GUC leg is SELECT-only on Access tables,
+    // so without this the authorized work sees/writes zero tenant rows
+    // under FORCE RLS. System scope exists only for the handler.
+    [Fact]
+    public async Task SubscriptionsManageOnlyStaff_EntersSystemScopeOnlyForTheHandler()
+    {
+        using var env = new TestEnv(catalog: b =>
+        {
+            TestEnv.DefaultCatalog(b);
+            b.Add("platform.subscriptions.manage", "Manage subscriptions",
+                AccessPermissionScope.PlatformOnly);
+        });
+        var role = env.AddRole(
+            "Subscriptions only", new[] { "platform.subscriptions.manage" }, Platform);
+        env.SignIn(env.AddMember(roles: new[] { role }, scope: Platform));
+
+        var rls = new RecordingSystemScope();
+        var filter = new RequirePlatformScopePermissionFilter(
+            "platform.subscriptions.manage", env.Guard, rls);
+        var http = new DefaultHttpContext();
+
+        bool? systemDuringHandler = null;
+        bool? platformScopeDuringHandler = null;
+        EndpointFilterDelegate next = _ =>
+        {
+            systemDuringHandler = rls.IsActive;
+            platformScopeDuringHandler =
+                http.Items.TryGetValue(AccessScopeContextItemKeys.PlatformScope, out var value)
+                && value is true;
+            return new ValueTask<object?>(Results.Ok("handler"));
+        };
+
+        await filter.InvokeAsync(new TestInvocationContext(http), next);
+
+        Assert.Equal(1, rls.EnterCount);
+        Assert.True(systemDuringHandler);
+        Assert.True(platformScopeDuringHandler);
+        Assert.False(rls.IsActive);
+        Assert.False(http.Items.ContainsKey(AccessScopeContextItemKeys.PlatformScope));
+    }
+
+    [Fact]
+    public async Task WhenTheCheckFails_SystemScopeIsNeverEntered()
+    {
+        using var env = new TestEnv();
+        env.SignIn(env.AddMember());
+
+        var rls = new RecordingSystemScope();
+        var filter = new RequirePlatformScopePermissionFilter(
+            "platform.subscriptions.manage", env.Guard, rls);
+        var http = new DefaultHttpContext();
+
+        var continued = false;
+        await filter.InvokeAsync(new TestInvocationContext(http), _ =>
+        {
+            continued = true;
+            return new ValueTask<object?>(Results.Ok("handler"));
+        });
+
+        Assert.False(continued);
+        Assert.Equal(0, rls.EnterCount);
+        Assert.False(rls.IsActive);
+    }
+
+    // The endpoint factory builds the filter via ActivatorUtilities
+    // against request services; with RLS disabled IRlsSystemScope is
+    // unregistered and the optional parameter must resolve to null
+    // (no-op), never fail construction.
+    [Fact]
+    public void Filter_ConstructsViaActivatorUtilities_WhenRlsUnregistered()
+    {
+        using var env = new TestEnv();
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var filter = ActivatorUtilities.CreateInstance<RequirePlatformScopePermissionFilter>(
+            provider, Permission, env.Guard);
+        Assert.NotNull(filter);
+    }
+
+    // FA-DB-01 residual guard: system scope may only be unlocked by one
+    // specific named permission. Empty/wildcard/undotted names are
+    // refused at construction (and at map time in the extension), so
+    // "any platform permission" can never be spelled "" or "*".
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("*")]
+    [InlineData("platform.*")]
+    [InlineData("platform")]
+    [InlineData(".platform.support.read")]
+    [InlineData("platform.support.read.")]
+    [InlineData("platform support read")]
+    public void NonSpecificPermission_IsRefusedBeforeAnyScope(string permission)
+    {
+        using var env = new TestEnv();
+        var rls = new RecordingSystemScope();
+        Assert.Throws<ArgumentException>(() =>
+            new RequirePlatformScopePermissionFilter(permission, env.Guard, rls));
+        Assert.Equal(0, rls.EnterCount);
+    }
+
+    [Theory]
+    [InlineData("platform.support.read")]
+    [InlineData("platform.subscriptions.manage")]
+    [InlineData("access.roles.read")]
+    [InlineData("identity.users.delete")]
+    [InlineData("tenants.manage_status")]
+    public void SpecificPermission_IsAccepted(string permission)
+    {
+        using var env = new TestEnv();
+        Assert.NotNull(new RequirePlatformScopePermissionFilter(permission, env.Guard));
+    }
+
+    private sealed class RecordingSystemScope : IRlsSystemScope
+    {
+        public int EnterCount { get; private set; }
+        public bool IsActive { get; private set; }
+
+        public IDisposable EnterSystem()
+        {
+            EnterCount++;
+            IsActive = true;
+            return new Scope(this);
+        }
+
+        private sealed class Scope(RecordingSystemScope owner) : IDisposable
+        {
+            public void Dispose() => owner.IsActive = false;
+        }
+    }
+
     /// <summary>Enough for Results.Json to execute; the filter itself resolves nothing from it.</summary>
     private static IServiceProvider EmptyProvider { get; } = new ServiceCollection()
         .AddLogging()

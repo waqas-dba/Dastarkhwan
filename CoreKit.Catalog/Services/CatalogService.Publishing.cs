@@ -251,7 +251,7 @@ public sealed partial class CatalogService
         if (menu.PublishedSnapshotId is not { } snapshotId
             || menu.Status != CatalogMenuStatus.Draft)
             return null;
-        var snapshot = await _db.PublishedMenus.AsNoTracking()
+        var snapshot = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
             .FirstOrDefaultAsync(x => x.Id == snapshotId
                 && x.TenantId == scope.TenantId && x.StoreId == scope.Store.StoreId, ct);
         if (snapshot is null || snapshot.MenuId != menu.Id) return null;
@@ -274,7 +274,7 @@ public sealed partial class CatalogService
         Scope scope, CancellationToken ct,
         IReadOnlyDictionary<Guid, (CatalogMenu Menu, IReadOnlyList<Guid> BranchIds)>? overrides = null)
     {
-        var candidates = await _db.Menus.AsNoTracking()
+        var candidates = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.StoreId == scope.Store.StoreId
                 && x.PublishedSnapshotId != null && x.Status == CatalogMenuStatus.Draft)
             .OrderByDescending(x => x.IsDefault).ThenBy(x => x.DisplayOrder)
@@ -288,7 +288,7 @@ public sealed partial class CatalogService
             .Select(x => x.PublishedSnapshotId!.Value).Distinct().ToArray();
         var snapshots = snapshotIds.Length == 0
             ? new Dictionary<Guid, CatalogPublishedMenu>()
-            : await _db.PublishedMenus.AsNoTracking()
+            : await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
                 .Where(x => snapshotIds.Contains(x.Id)
                     && x.TenantId == scope.TenantId && x.StoreId == scope.Store.StoreId)
                 .ToDictionaryAsync(x => x.Id, ct);
@@ -418,12 +418,17 @@ public sealed partial class CatalogService
     {
         var problems = new List<CatalogPublishProblemDto>();
         var warnings = new List<string>();
+        // OB-02: the tenant-filtered sets below (Products, ModifierGroups
+        // via GroupsByProductAsync) opt out of the ambient tenant filter —
+        // every predicate already scopes by this menu/store/product ids,
+        // and the explicit-tenant menu-summary read composes through here
+        // before any tenant claim exists. Ambient callers see no change.
         var sections = await _db.MenuSections.AsNoTracking().Where(x => x.MenuId == menu.Id)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
         var items = await _db.MenuItems.AsNoTracking().Where(x => x.MenuId == menu.Id)
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id).ToListAsync(ct);
         var productIds = items.Select(x => x.ProductId).Distinct().ToArray();
-        var products = await _db.Products.AsNoTracking()
+        var products = await _db.Products.IgnoreQueryFilters().AsNoTracking()
             .Where(x => productIds.Contains(x.Id) && x.StoreId == scope.Store.StoreId)
             .ToDictionaryAsync(x => x.Id, ct);
         var variants = await _db.ProductVariants.AsNoTracking()
@@ -448,6 +453,19 @@ public sealed partial class CatalogService
                     g => (IReadOnlyList<CatalogPublishedBranchPriceDelta>)g
                         .Select(x => new CatalogPublishedBranchPriceDelta(
                             x.BranchId, x.PriceDelta)).ToArray());
+        // Branch size prices freeze per size (Q-09): every branch override
+        // for the included sizes, one batched query.
+        var variantIds = variants.Select(v => v.Id).ToArray();
+        var branchVariantPrices = variantIds.Length == 0
+            ? new Dictionary<Guid, IReadOnlyList<CatalogPublishedBranchPrice>>()
+            : (await _db.BranchVariantOverrides.AsNoTracking()
+                .Where(x => variantIds.Contains(x.VariantId))
+                .OrderBy(x => x.BranchId).ToListAsync(ct))
+                .GroupBy(x => x.VariantId)
+                .ToDictionary(g => g.Key,
+                    g => (IReadOnlyList<CatalogPublishedBranchPrice>)g
+                        .Select(x => new CatalogPublishedBranchPrice(
+                            x.BranchId, x.Price)).ToArray());
         var itemIds = items.Select(x => x.Id).ToArray();
         var overrides = await _db.BranchItemOverrides.AsNoTracking()
             .Where(x => itemIds.Contains(x.MenuItemId)).ToListAsync(ct);
@@ -480,7 +498,7 @@ public sealed partial class CatalogService
         var componentIds = dealComponentRows.Select(x => x.ComponentProductId).Distinct().ToArray();
         var componentProducts = componentIds.Length == 0
             ? new Dictionary<Guid, CatalogProduct>()
-            : await _db.Products.AsNoTracking()
+            : await _db.Products.IgnoreQueryFilters().AsNoTracking()
                 .Where(x => componentIds.Contains(x.Id) && x.StoreId == scope.Store.StoreId)
                 .ToDictionaryAsync(x => x.Id, ct);
         var componentVariantPrices = componentIds.Length == 0
@@ -667,7 +685,8 @@ public sealed partial class CatalogService
                 product.IsDeal
                     ? Array.Empty<CatalogPublishedVariant>()
                     : productVariants.Select(v => new CatalogPublishedVariant(
-                        v.Id, v.Name, v.Price)).ToArray(),
+                        v.Id, v.Name, v.Price,
+                        branchVariantPrices.GetValueOrDefault(v.Id))).ToArray(),
                 product.IsDeal
                     ? Array.Empty<CatalogPublishedModifierGroup>()
                     : frozenGroups,

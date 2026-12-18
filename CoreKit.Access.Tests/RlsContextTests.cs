@@ -41,4 +41,40 @@ public sealed class RlsContextTests
             Assert.Equal(original, rls.Current);
         }
     }
+
+    [Fact]
+    public void PlatformScopeItem_NeverBecomesPlatformAdmin()
+    {
+        // FA-DB-01: the check-then-scope platform_scope item maps only to
+        // the narrower IsPlatformScope leg; IsPlatformAdmin stays exactly
+        // what RlsMiddleware DB-confirmed (false here).
+        var rls = new RlsContext();
+        var request = new DefaultHttpContext();
+        using (rls.EnterRequest(request, Guid.NewGuid(), isPlatformAdmin: false))
+        {
+            request.Items[AccessScopeContextItemKeys.PlatformScope] = true;
+            Assert.True(rls.Current.IsPlatformScope);
+            Assert.False(rls.Current.IsPlatformAdmin);
+        }
+    }
+
+    [Fact]
+    public void EnterTenant_NarrowsSystemScopeAndRestores_Q08()
+    {
+        var rls = new RlsContext();
+        var tenantId = Guid.NewGuid();
+        using (rls.EnterSystem())
+        {
+            Assert.True(rls.Current.IsSystem);
+            using (rls.EnterTenant(tenantId))
+            {
+                Assert.False(rls.Current.IsSystem);
+                Assert.False(rls.Current.IsPlatformAdmin);
+                Assert.Equal(tenantId, rls.Current.TenantId);
+                Assert.Null(rls.Current.UserId);
+            }
+            Assert.True(rls.Current.IsSystem);
+            Assert.Null(rls.Current.TenantId);
+        }
+    }
 }

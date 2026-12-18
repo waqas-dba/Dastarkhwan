@@ -343,6 +343,31 @@ public sealed class CatalogBranchModifierOverride
 }
 
 /// <summary>
+/// One branch's different price for one size/variant (Q-09, 2026-12-17):
+/// Price REPLACES the size's store price at that branch only — clearing
+/// the row returns the size to the one store price. Frozen into the
+/// published snapshot per size; public/staff/order pricing compose the
+/// branch price when a branch context is present (the branch add-on
+/// choice price pattern, for sizes). BranchId is a plain value validated
+/// through IBranchResolver at write time (no cross-schema FK).
+/// Grandchild row, reached through its variant and product; the RLS
+/// policy chains the same way.
+/// </summary>
+public sealed class CatalogBranchVariantOverride
+{
+    public Guid Id { get; set; }
+    public Guid VariantId { get; set; }
+    public CatalogProductVariant Variant { get; set; } = null!;
+    public Guid BranchId { get; set; }
+    public decimal Price { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime? UpdatedAtUtc { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
 /// A branch's override of one menu item (spec §8): a branch-specific price and/or
 /// a branch-specific availability flag. Price is the FIRST price fallback
 /// (D-076 decision 3) — null means "no price override", never "unavailable"; the
@@ -443,6 +468,12 @@ public sealed class CatalogImportSession
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? ConfirmedAtUtc { get; set; }
+    /// <summary>The client's idempotency key for the send that staged this
+    /// session (CTO-03): a retried first part carrying the same key answers
+    /// this session instead of staging a duplicate list. Null for sends
+    /// that carry no key (the server CSV upload, older clients). Unique per
+    /// store where present.</summary>
+    public string? ClientStageKey { get; set; }
     public ICollection<CatalogImportRow> Rows { get; set; } = new List<CatalogImportRow>();
 }
 
@@ -487,6 +518,18 @@ public sealed class CatalogImportRow
     /// <summary>Row-level validation error; a row carrying one cannot apply
     /// until the merchant edits it clean.</summary>
     public string? Error { get; set; }
+    /// <summary>What this row is (CTO-02 universal importer). Product rows
+    /// staged before the universal importer read Product — the column
+    /// default backfills them.</summary>
+    public CatalogImportEntityKind EntityKind { get; set; } = CatalogImportEntityKind.Product;
+    /// <summary>The kind-specific legs (CatalogImportEntityPayloadDto) as
+    /// JSON, in the ModifierGroupsJson pattern. Null for product rows.</summary>
+    public string? EntityPayloadJson { get; set; }
+    /// <summary>The append part that staged this row (CTO-03): the client's
+    /// idempotency key for that part, stamped on every row it carried, so
+    /// a retried append is recognised and answered as a no-op instead of
+    /// duplicating the part's rows. Null for first-part/CSV rows.</summary>
+    public string? AppendPartKey { get; set; }
 }
 
 /// <summary>Catalog audit entry, mirroring Store's audit shape. StoreId is carried

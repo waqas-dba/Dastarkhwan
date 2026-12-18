@@ -328,12 +328,16 @@ public sealed class DeliveryZonesReviewFixTests
         var settings = (await h.Service.GetSettingsAsync(h.BranchId)).Value!;
         Assert.Empty(settings.Zones!);
         Assert.Null(settings.DeliveryPolygon);
-        // E-04: deleting the last area stops delivery (fail closed),
-        // it never widens to address-only/unlimited.
-        var quote = await h.Service.QuoteAsync(h.TenantId, h.BranchId, 31.52m, 74.36m);
-        Assert.False(quote.IsAvailable);
-        Assert.Equal("no_delivery_area", quote.ReasonCode);
-        Assert.False(quote.PinRequired);
+        // E-04/OB-06: deleting the last area stops delivery (fail
+        // closed), it never widens to address-only/unlimited — with
+        // or without a pin inside the deleted polygon.
+        foreach (var (lat, lng) in new (decimal?, decimal?)[] { (null, null), (31.52m, 74.36m) })
+        {
+            var quote = await h.Service.QuoteAsync(h.TenantId, h.BranchId, lat, lng);
+            Assert.False(quote.IsAvailable);
+            Assert.Equal("no_delivery_area", quote.ReasonCode);
+            Assert.False(quote.PinRequired);
+        }
     }
 
     [Fact]

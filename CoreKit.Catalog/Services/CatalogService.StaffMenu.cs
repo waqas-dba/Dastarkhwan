@@ -139,14 +139,17 @@ public sealed partial class CatalogService
                         CatalogPublishedModifierPricing.EffectiveDelta(m, branchId)))));
             var originalDisplayPrice = CatalogPricing.ResolveDisplayPrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
-                item.Variants.Select(v => v.Price), mandatoryMinimum);
+                item.Variants.Select(v =>
+                    CatalogPublishedVariantPricing.EffectivePrice(v, branchId)),
+                mandatoryMinimum);
             var price = originalPrice is { } leg
                 ? CatalogPricing.ApplyDiscount(leg, item.DiscountEnabled,
                     item.DiscountType, item.DiscountValue)
                 : (decimal?)null;
             var displayPrice = CatalogPricing.ResolveDisplayPrice(
                 null, price, null,
-                item.Variants.Select(v => CatalogPricing.ApplyDiscount(v.Price,
+                item.Variants.Select(v => CatalogPricing.ApplyDiscount(
+                    CatalogPublishedVariantPricing.EffectivePrice(v, branchId),
                     item.DiscountEnabled, item.DiscountType, item.DiscountValue)),
                 mandatoryMinimum);
             return new CatalogStaffMenuItemDto(
@@ -158,9 +161,10 @@ public sealed partial class CatalogService
                 item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
                 item.Variants.Select(v => new CatalogStaffVariantDto(
                     v.VariantId, v.Name,
-                    CatalogPricing.ApplyDiscount(v.Price, item.DiscountEnabled,
-                        item.DiscountType, item.DiscountValue),
-                    OriginalPrice: v.Price)).ToArray(),
+                    CatalogPricing.ApplyDiscount(
+                        CatalogPublishedVariantPricing.EffectivePrice(v, branchId),
+                        item.DiscountEnabled, item.DiscountType, item.DiscountValue),
+                    OriginalPrice: CatalogPublishedVariantPricing.EffectivePrice(v, branchId))).ToArray(),
                 item.ModifierGroups.Select(g => new CatalogStaffModifierGroupDto(
                     g.GroupId, g.Name, g.IsRequired,
                     g.MinSelections, g.MaxSelections,

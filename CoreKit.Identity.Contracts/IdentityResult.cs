@@ -14,7 +14,14 @@ public enum IdentityErrorKind
     Forbidden
 }
 
-public sealed record IdentityError(IdentityErrorKind Kind, string Code, string Message);
+/// <summary>OB-09: one field-level validation failure (JSON camelCase
+/// field path of the caller's own input, "" = whole form, plus the plain
+/// message). Additive beside the error's first-message detail; endpoints
+/// map these into the canonical problem's "errors" extension.</summary>
+public sealed record IdentityFieldError(string Field, string Message);
+
+public sealed record IdentityError(IdentityErrorKind Kind, string Code, string Message,
+    IReadOnlyList<IdentityFieldError>? FieldErrors = null);
 
 /// <summary>
 /// The outcome of a service call. Expected problems (wrong password, duplicate email)

@@ -170,8 +170,7 @@ public sealed class CredentialVersionTests : IDisposable
             new UserRepository(db),
             new EmailVerificationTokenRepository(db),
             new FakeCurrentUserService(),
-            new NullIdentityEmailSender(NullLogger<NullIdentityEmailSender>.Instance),
-            new FakeIdentityBackgroundWork(),
+            new FakeIdentityEmailQueue(),
             Options.Create(new IdentityEmailVerificationOptions { RequireConfirmedEmail = false }),
             _env.Time,
             NullLogger<EmailVerificationService>.Instance,
@@ -904,8 +903,4 @@ public sealed class CredentialVersionTests : IDisposable
         Assert.Null(token.RevokedAt);
     }
 
-    private sealed class FakeIdentityBackgroundWork : IIdentityBackgroundWork
-    {
-        public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work) => true;
-    }
 }

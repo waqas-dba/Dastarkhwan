@@ -63,6 +63,17 @@ public sealed partial class CatalogService
             return NotPermutation(
                 "The reorder must list the unsectioned items of this menu; reload the menu and try again.");
 
+        // FA-BE-02: reorder is a write path like add/update — it must not
+        // unsection a grouped food (category-mandatory, owner 2026-12-16).
+        // A legacy already-unsectioned item may stay in the null entry and
+        // be reordered there; only grouped -> null is refused, with the
+        // same message the update path uses.
+        var reorderItemsById = items.ToDictionary(x => x.Id);
+        foreach (var entry in request.ItemsBySection.Where(e => e.SectionId is null))
+            if (entry.ItemIds.Any(id => reorderItemsById[id].SectionId is not null))
+                return Fail<CatalogMenuDetailDto>("catalog.validation",
+                    "Pick a group for this food, or make a new group.");
+
         // A move must not land a product twice in one section (the placement
         // duplicate rule the add/update paths enforce).
         var itemsById = items.ToDictionary(x => x.Id);

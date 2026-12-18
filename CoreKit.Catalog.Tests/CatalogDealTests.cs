@@ -300,6 +300,12 @@ public sealed class CatalogDealTests : IDisposable
         Assert.Equal(810m, line.UnitPrice);
         Assert.Equal(1620m, line.LineTotal);
         Assert.True(line.IsDeal);
+        // Q-03 (L12-05): price history rides the validated line —
+        // undiscounted deal leg, frozen discount, genuine saving.
+        Assert.Equal(900m, line.OriginalUnitPrice);
+        Assert.Equal(CatalogDiscountType.Percentage, line.DiscountType);
+        Assert.Equal(10m, line.DiscountValue);
+        Assert.Equal(490m, line.SavingsAmount);
         Assert.Equal(2, line.DealComponents!.Count);
         Assert.Contains(line.DealComponents, c => c.Name == "Family Burger" && c.Quantity == 2);
 

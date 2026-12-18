@@ -17,16 +17,6 @@ public sealed class PlatformStaffIdentityTests : IDisposable
 
     public void Dispose() => _env.Dispose();
 
-    private sealed class CapturingBackgroundWork : IIdentityBackgroundWork
-    {
-        public Func<IServiceProvider, CancellationToken, Task>? Queued { get; private set; }
-        public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work)
-        {
-            Queued = work;
-            return true;
-        }
-    }
-
     private sealed class RecordingVerificationService : IEmailVerificationService
     {
         public Guid? SentTo { get; private set; }
@@ -47,11 +37,11 @@ public sealed class PlatformStaffIdentityTests : IDisposable
     public async Task AdminCreate_QueuesVerificationEmail()
     {
         _env.SignInOwner();
-        var work = new CapturingBackgroundWork();
+        var verification = new RecordingVerificationService();
         var users = new UserService(
             _env.UserRepository, _env.Db, _env.Authorizer, _env.AdministratorGuard,
             _env.Hasher, _env.CurrentUser, _env.Time, _env.UserDeletionGuard,
-            _env.EventPublisher, work: work);
+            _env.EventPublisher, verifier: verification);
 
         var dto = ResultAssert.Ok(await users.CreateAsync(new CreateUserRequest
         {
@@ -64,13 +54,7 @@ public sealed class PlatformStaffIdentityTests : IDisposable
 
         Assert.False(dto.EmailConfirmed);
         Assert.True(dto.MustChangePassword);
-        Assert.NotNull(work.Queued);
-
-        var verification = new RecordingVerificationService();
-        var services = new ServiceCollection()
-            .AddSingleton<IEmailVerificationService>(verification)
-            .BuildServiceProvider();
-        await work.Queued!(services, CancellationToken.None);
+        // CTO-06: the verification mail is queued durably during create.
         Assert.Equal(dto.Id, verification.SentTo);
     }
 

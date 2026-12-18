@@ -995,6 +995,89 @@ public sealed class CatalogImportExportTests : IDisposable
         Assert.Equal(0, await _db.ImportSessions.IgnoreQueryFilters().CountAsync());
     }
 
+    // -------------------------------- chunked staging (CTO-01)
+
+    [Fact]
+    public async Task AppendImportRows_continues_row_numbers_matches_and_confirm_applies_all_parts()
+    {
+        // A large list arrives in bounded parts: part one stages the
+        // session, later parts append to it. Row numbers continue, name
+        // matching runs per part, and confirm applies every part's rows.
+        var tenantId = Guid.NewGuid();
+        var burger = await CreateProductAsync(tenantId, "Chicken Burger", 450m);
+        var service = Service(AllowAll);
+
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(
+            "menu.xlsx", new[] { JsonRow("Veggie Wrap", 250m, "Mains") }));
+        Assert.True(staged.IsSuccess);
+
+        var appended = await service.AppendImportRowsAsync(staged.Value!.Session.Id,
+            new StageCatalogImportRowsRequest("menu.xlsx",
+                new[] { JsonRow("Chicken Burger", 500m, "Mains"), JsonRow("Fries", 150m, "Sides") }));
+        Assert.True(appended.IsSuccess);
+        Assert.Equal(3, appended.Value!.RowCount);
+
+        var detail = await service.GetImportSessionAsync(staged.Value.Session.Id);
+        Assert.True(detail.IsSuccess);
+        Assert.Equal(new[] { 1, 2, 3 },
+            detail.Value!.Rows.OrderBy(r => r.RowNumber).Select(r => r.RowNumber).ToArray());
+        Assert.Equal(burger.Id,
+            detail.Value.Rows.Single(r => r.ProductName == "Chicken Burger").MatchedProductId);
+
+        var confirmed = await service.ConfirmImportAsync(
+            staged.Value.Session.Id, new ConfirmCatalogImportRequest());
+        Assert.True(confirmed.IsSuccess);
+        Assert.Equal(3, confirmed.Value!.Applied);
+    }
+
+    [Fact]
+    public async Task AppendImportRows_session_total_cap_cannot_be_bypassed_by_parts()
+    {
+        // The 10,000-row cap is on the session total: a part that would take
+        // the session past it is refused whole, naming both counts, and the
+        // already-staged rows are untouched.
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var first = Enumerable.Range(0, 9_999).Select(i => JsonRow($"Item {i}", 100m)).ToArray();
+        var staged = await service.StageImportRowsAsync(
+            new StageCatalogImportRowsRequest(null, first));
+        Assert.True(staged.IsSuccess);
+
+        var appended = await service.AppendImportRowsAsync(staged.Value!.Session.Id,
+            new StageCatalogImportRowsRequest(null,
+                new[] { JsonRow("One Too Many A", 100m), JsonRow("One Too Many B", 100m) }));
+
+        Assert.False(appended.IsSuccess);
+        Assert.Equal("catalog.import_too_large", appended.Failure!.Code);
+        Assert.Contains("9999", appended.Failure.Message);
+        var detail = await service.GetImportSessionAsync(staged.Value.Session.Id);
+        Assert.Equal(9_999, detail.Value!.Session.RowCount);
+    }
+
+    [Fact]
+    public async Task AppendImportRows_refuses_closed_and_unknown_sessions()
+    {
+        var tenantId = Guid.NewGuid();
+        SetupTenant(tenantId);
+        var service = Service(AllowAll);
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(
+            null, new[] { JsonRow("Fries", 150m) }));
+        Assert.True(staged.IsSuccess);
+        var discarded = await service.DiscardImportAsync(staged.Value!.Session.Id);
+        Assert.True(discarded.IsSuccess);
+
+        var closed = await service.AppendImportRowsAsync(staged.Value.Session.Id,
+            new StageCatalogImportRowsRequest(null, new[] { JsonRow("More", 100m) }));
+        Assert.False(closed.IsSuccess);
+        Assert.Equal("catalog.import_not_staged", closed.Failure!.Code);
+
+        var unknown = await service.AppendImportRowsAsync(Guid.NewGuid(),
+            new StageCatalogImportRowsRequest(null, new[] { JsonRow("More", 100m) }));
+        Assert.False(unknown.IsSuccess);
+        Assert.Equal("catalog.not_found", unknown.Failure!.Code);
+    }
+
     // -------------------------------- storage faithfulness (D-100 addendum)
 
     [Fact]

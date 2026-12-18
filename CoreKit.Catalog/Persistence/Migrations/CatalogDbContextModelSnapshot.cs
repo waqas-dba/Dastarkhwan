@@ -160,6 +160,51 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogBranchVariantOverride", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Price")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("UpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("VariantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId");
+
+                    b.HasIndex("VariantId", "BranchId")
+                        .IsUnique();
+
+                    b.ToTable("CAT_BranchVariantOverrides", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_BranchVariantOverrides_Price", "CAST(\"Price\" AS NUMERIC) >= 0");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogDealComponent", b =>
                 {
                     b.Property<Guid>("Id")
@@ -218,9 +263,23 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.Property<bool>("AcceptVariants")
                         .HasColumnType("boolean");
 
+                    b.Property<string>("AppendPartKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<string>("Description")
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
+
+                    b.Property<string>("EntityKind")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)")
+                        .HasDefaultValue("Product");
+
+                    b.Property<string>("EntityPayloadJson")
+                        .HasColumnType("text");
 
                     b.Property<string>("Error")
                         .HasMaxLength(500)
@@ -277,6 +336,8 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("SessionId", "AppendPartKey");
+
                     b.HasIndex("SessionId", "SheetName", "RowNumber");
 
                     b.ToTable("CAT_ImportRows", "catalog");
@@ -290,6 +351,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
 
                     b.Property<int>("AppliedCount")
                         .HasColumnType("integer");
+
+                    b.Property<string>("ClientStageKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
 
                     b.Property<Guid?>("ConfirmationKey")
                         .HasColumnType("uuid");
@@ -326,6 +391,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("StoreId", "ClientStageKey")
+                        .IsUnique()
+                        .HasFilter("\"ClientStageKey\" IS NOT NULL");
 
                     b.HasIndex("TenantId", "StoreId");
 
@@ -925,6 +994,17 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("Modifier");
+                });
+
+            modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogBranchVariantOverride", b =>
+                {
+                    b.HasOne("CoreKit.Catalog.Domain.CatalogProductVariant", "Variant")
+                        .WithMany()
+                        .HasForeignKey("VariantId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Variant");
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogDealComponent", b =>

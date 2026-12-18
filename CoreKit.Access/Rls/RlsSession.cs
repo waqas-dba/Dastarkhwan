@@ -37,7 +37,8 @@ internal static class RlsSession
             $"SELECT set_config('app.current_user_id', @u, {local}), " +
             $"       set_config('app.current_tenant_id', @t, {local}), " +
             $"       set_config('app.is_platform_admin', @a, {local}), " +
-            $"       set_config('app.is_system', @s, {local})";
+            $"       set_config('app.is_system', @s, {local}), " +
+            $"       set_config('app.platform_scope', @p, {local})";
     }
 
     /// <summary>
@@ -126,6 +127,7 @@ internal static class RlsSession
         Add(cmd, "t", state.TenantId?.ToString("D") ?? string.Empty);
         Add(cmd, "a", state.IsPlatformAdmin ? "true" : "false");
         Add(cmd, "s", state.IsSystem ? "true" : "false");
+        Add(cmd, "p", state.IsPlatformScope ? "true" : "false");
         return cmd;
     }
 

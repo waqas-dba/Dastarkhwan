@@ -20,7 +20,7 @@ public static class AccessScopePolicy
 {
     public static IReadOnlySet<string> BranchAllowablePermissions { get; } = new HashSet<string>(StringComparer.Ordinal)
     {
-        "store.view", "catalog.view", "catalog.manage",
+        "store.view", "branches.manage", "catalog.view", "catalog.manage",
         "orders.view", "orders.create", "orders.update", "orders.discount",
         "payments.confirm", "tables.view", "tables.manage",
         "kitchen.view", "kitchen.update", "discounts.approve",

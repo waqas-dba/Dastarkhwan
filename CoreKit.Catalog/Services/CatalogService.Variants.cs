@@ -544,6 +544,9 @@ public sealed partial class CatalogService
         var row = await VariantRowAsync(productId, variantId, ct);
         if (row is null)
             return Fail<bool>("catalog.not_found", "Variant was not found.", 404);
+        var branchSizePrices = await _db.BranchVariantOverrides
+            .Where(x => x.VariantId == row.Id).ToListAsync(ct);
+        _db.BranchVariantOverrides.RemoveRange(branchSizePrices);
         _db.ProductVariants.Remove(row);
         await BumpMenusContainingProductAsync(productId, ct);
         StageAudit(scope!.Store.StoreId, "catalog.variant_deleted", "variant", row.Id, row.Name);

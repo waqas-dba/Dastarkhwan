@@ -52,8 +52,13 @@ public static class CatalogServiceCollectionExtensions
         services.AddMemoryCache();
         services.AddKeyedSingleton<IMemoryCache>(
             PublishedMenuCacheKey, (_, _) => CreatePublishedMenuCache());
-        services.AddDbContext<CatalogDbContext>(options => options.UseNpgsql(connection, npgsql =>
-            npgsql.MigrationsHistoryTable(CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema)));
+        var pooledConnection = ApplyDatabaseOptions(connection, configuration, out var retryOnFailure, out var maxRetryAttempts);
+        services.AddDbContext<CatalogDbContext>(options => options.UseNpgsql(pooledConnection, npgsql =>
+        {
+            npgsql.MigrationsHistoryTable(CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema);
+            if (retryOnFailure)
+                npgsql.EnableRetryOnFailure(maxRetryCount: maxRetryAttempts, maxRetryDelay: TimeSpan.FromSeconds(5), errorCodesToAdd: null);
+        }));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
         // Request-shape validators (FluentValidation Stage 4), executed at the
         // service boundary by CatalogService — mirroring Identity's registration.
@@ -62,6 +67,11 @@ public static class CatalogServiceCollectionExtensions
         services.AddScoped<ICatalogService>(sp => sp.GetRequiredService<CatalogService>());
         services.AddScoped<CoreKit.Catalog.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<CatalogService>());
         services.AddScoped<ICatalogExcelService>(sp => sp.GetRequiredService<CatalogService>());
+        // OB-02: onboarding readiness reads the menu summary through its
+        // own narrow interface, forwarded to the same scoped service.
+        services.AddScoped<ICatalogMenuSummaryReader>(sp => sp.GetRequiredService<CatalogService>());
+        // OB-08: idempotent first-food composite, same scoped service.
+        services.AddScoped<ICatalogFirstFoodService>(sp => sp.GetRequiredService<CatalogService>());
         // Phase 4 resolver surface: the anonymous published menu and the Order
         // module's validation contract — one scoped resolver behind both
         // interfaces, registered under its own interfaces like Store's
@@ -71,7 +81,33 @@ public static class CatalogServiceCollectionExtensions
         services.AddScoped<ICatalogPublicMenu>(sp => sp.GetRequiredService<CatalogResolver>());
         services.AddScoped<ICatalogOrderValidator>(sp => sp.GetRequiredService<CatalogResolver>());
         services.AddScoped<ICatalogPublishedMenuReader>(sp => sp.GetRequiredService<CatalogResolver>());
+        services.AddScoped<ICatalogUsageReader>(sp => sp.GetRequiredService<CatalogResolver>());
         services.AddScoped<ICatalogPublicOrderResolver>(sp => sp.GetRequiredService<CatalogResolver>());
         return services;
     }
+    /// <summary>FA-DB-08: honours the shared "Database" options
+    /// (MaxPoolSize / CommandTimeoutSeconds / EnableRetryOnFailure) like
+    /// Identity/Tenant/Access always did — previously this context ignored
+    /// them and, with a differently-shaped connection string, opened its
+    /// own uncapped Npgsql pool. The rule is identical in all nine
+    /// contexts (explicit config wins, explicit non-default connection
+    /// string pool kept, otherwise cap 50 = half of PostgreSQL's default
+    /// max_connections, reserving the rest for backup/monitoring/admin),
+    /// so all nine share ONE bounded pool.</summary>
+    internal static string ApplyDatabaseOptions(string connection, IConfiguration configuration, out bool retry, out int retryAttempts)
+    {
+        var section = configuration.GetSection("Database");
+        var maxPool = section.GetValue<int?>("MaxPoolSize");
+        var commandTimeout = section.GetValue<int?>("CommandTimeoutSeconds");
+        if (maxPool is <= 0) throw new InvalidOperationException("Database:MaxPoolSize must be positive when set.");
+        if (commandTimeout is <= 0) throw new InvalidOperationException("Database:CommandTimeoutSeconds must be positive when set.");
+        retry = section.GetValue<bool>("EnableRetryOnFailure");
+        retryAttempts = section.GetValue<int?>("MaxRetryAttempts") ?? 6;
+        var builder = new Npgsql.NpgsqlConnectionStringBuilder(connection);
+        if (maxPool is > 0) builder.MaxPoolSize = maxPool.Value;
+        else if (builder.MaxPoolSize == 100) builder.MaxPoolSize = 50;
+        if (commandTimeout is > 0) builder.CommandTimeout = commandTimeout.Value;
+        return builder.ConnectionString;
+    }
+
 }

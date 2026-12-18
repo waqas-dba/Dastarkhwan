@@ -72,10 +72,11 @@ internal sealed class FakeBranches : IDeliveryBranchPort
     public DeliveryBranchFactsDto Add(Guid tenantId, Guid branchId,
         decimal? lat = 31.5204m, decimal? lng = 74.3587m,
         bool storeClosed = false, bool branchClosed = false,
+        bool branchActive = false, bool hasOtherChannel = false,
         bool cashOnDeliveryEnabled = true)
     {
         var facts = new DeliveryBranchFactsDto(branchId, "Main Branch", lat, lng, storeClosed, branchClosed,
-            cashOnDeliveryEnabled);
+            branchActive, hasOtherChannel, cashOnDeliveryEnabled);
         _branches[(tenantId, branchId)] = facts;
         return facts;
     }
@@ -94,7 +95,12 @@ internal sealed class FakeBranches : IDeliveryBranchPort
 internal sealed class FakeMembership : IDeliveryMembershipPort
 {
     public HashSet<(Guid, Guid)> Members { get; } = new();
+    /// <summary>MVP-10: members who do not work at the branch.</summary>
+    public HashSet<Guid> IneligibleRiders { get; } = new();
     public bool Throw { get; set; }
+    public Task<bool> IsEligibleRiderAsync(Guid tenantId, Guid branchId, Guid userId, CancellationToken ct = default)
+        => Throw ? throw new InvalidOperationException("membership unavailable")
+                 : Task.FromResult(Members.Contains((tenantId, userId)) && !IneligibleRiders.Contains(userId));
     public Task<bool> IsTenantMemberAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
         => Throw ? throw new InvalidOperationException("membership unavailable")
                  : Task.FromResult(Members.Contains((tenantId, userId)));
@@ -114,12 +120,14 @@ internal sealed class FakeOrders : IDeliveryOrderPort
 {
     private readonly Dictionary<Guid, DeliveryOrderFactsDto> _orders = new();
     public DeliveryOrderFactsDto Add(Guid tenantId, Guid branchId, string type = "Delivery",
-        string status = "Ready", bool terminal = false, Guid? orderId = null)
+        string status = "Ready", bool terminal = false, Guid? orderId = null,
+        string? deliveryZoneName = null)
     {
         var facts = new DeliveryOrderFactsDto(orderId ?? Guid.NewGuid(), tenantId, branchId,
             "DK-MAIN-20261212-0001", type, status, terminal,
             "Customer", "+923001234567", "House 1, Street 2", null,
-            31.52m, 74.36m, 700m, "PKR", 150m, new DateTime(2026, 12, 12, 8, 0, 0, DateTimeKind.Utc));
+            31.52m, 74.36m, 700m, "PKR", 150m, new DateTime(2026, 12, 12, 8, 0, 0, DateTimeKind.Utc),
+            deliveryZoneName);
         _orders[facts.OrderId] = facts;
         return facts;
     }

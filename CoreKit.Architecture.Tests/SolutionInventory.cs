@@ -23,6 +23,7 @@ internal static class SolutionInventory
     /// <summary>Production module project paths, solution-relative, forward-slash.</summary>
     public static readonly IReadOnlyList<string> ProductionModules = new[]
     {
+        "CoreKit.Shared/CoreKit.Shared.csproj",
         "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
         "CoreKit.Identity/CoreKit.Identity.csproj",
         "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",

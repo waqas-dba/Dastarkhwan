@@ -14,7 +14,7 @@ namespace CoreKit.Access.Tests;
 public sealed class RlsReadinessTests
 {
     [Fact]
-    public void SqlFor_TransactionAttached_IsTransactionLocalForAllFourGucs()
+    public void SqlFor_TransactionAttached_IsTransactionLocalForAllFiveGucs()
     {
         var sql = RlsSession.SqlFor(transactionLocal: true);
 
@@ -22,11 +22,12 @@ public sealed class RlsReadinessTests
         Assert.Contains("set_config('app.current_tenant_id', @t, true)", sql);
         Assert.Contains("set_config('app.is_platform_admin', @a, true)", sql);
         Assert.Contains("set_config('app.is_system', @s, true)", sql);
+        Assert.Contains("set_config('app.platform_scope', @p, true)", sql);
         Assert.DoesNotContain(", false)", sql);
     }
 
     [Fact]
-    public void SqlFor_BareConnection_StaysSessionLevelForAllFourGucs()
+    public void SqlFor_BareConnection_StaysSessionLevelForAllFiveGucs()
     {
         var sql = RlsSession.SqlFor(transactionLocal: false);
 
@@ -34,6 +35,7 @@ public sealed class RlsReadinessTests
         Assert.Contains("set_config('app.current_tenant_id', @t, false)", sql);
         Assert.Contains("set_config('app.is_platform_admin', @a, false)", sql);
         Assert.Contains("set_config('app.is_system', @s, false)", sql);
+        Assert.Contains("set_config('app.platform_scope', @p, false)", sql);
         Assert.DoesNotContain(", true)", sql);
     }
 

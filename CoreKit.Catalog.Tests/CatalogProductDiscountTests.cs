@@ -302,7 +302,15 @@ public sealed class CatalogProductDiscountTests : IDisposable
         Assert.True(validated.IsValid, validated.FailureCode);
         Assert.Equal(1300m, validated.Lines[0].UnitPrice);
         Assert.Equal(2600m, validated.Lines[0].LineTotal);
+        // Q-03 (L12-05): original = undiscounted variant leg + the
+        // same modifier delta (1500 + 100); discount frozen as entered.
+        Assert.Equal(1600m, validated.Lines[0].OriginalUnitPrice);
+        Assert.Equal(CatalogDiscountType.Percentage, validated.Lines[0].DiscountType);
+        Assert.Equal(20m, validated.Lines[0].DiscountValue);
+        Assert.Null(validated.Lines[0].SavingsAmount);
         Assert.Equal(0m, validated.Lines[1].UnitPrice);
+        Assert.Equal(200m, validated.Lines[1].OriginalUnitPrice);
+        Assert.Equal(CatalogDiscountType.FixedAmount, validated.Lines[1].DiscountType);
         Assert.Equal(2600m, validated.Total);
     }
 

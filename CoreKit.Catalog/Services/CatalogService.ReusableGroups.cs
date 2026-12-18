@@ -46,7 +46,7 @@ public sealed partial class CatalogService
             return new Dictionary<Guid, IReadOnlyList<CatalogModifierGroup>>();
         var ids = productIds.Distinct().ToArray();
 
-        var assignments = await _db.ProductModifierGroups.AsNoTracking()
+        var assignments = await _db.ProductModifierGroups.IgnoreQueryFilters().AsNoTracking()
             .Where(x => ids.Contains(x.ProductId))
             .Include(x => x.Group).ThenInclude(g => g.Modifiers)
             .ToListAsync(ct);
@@ -61,7 +61,7 @@ public sealed partial class CatalogService
 
         // Legacy fallback: a group with no assignment row still belongs to
         // its origin food's composition.
-        var legacy = await _db.ModifierGroups.AsNoTracking()
+        var legacy = await _db.ModifierGroups.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.ProductId != null && ids.Contains(x.ProductId.Value))
             .Include(x => x.Modifiers)
             .ToListAsync(ct);

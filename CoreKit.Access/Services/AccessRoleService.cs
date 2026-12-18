@@ -105,7 +105,7 @@ internal sealed class AccessRoleService : IAccessRoleService
         // would change which error surfaces first.
         var validation = await _createValidator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
+            return AccessErrors.Validation(validation);
 
         // The validator has already proven these pass; the helpers are re-run only
         // to obtain the cleaned (trimmed) values the rest of the method uses.
@@ -184,7 +184,7 @@ internal sealed class AccessRoleService : IAccessRoleService
         // when the property is present, with the same limits and messages.
         var validation = await _updateValidator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
+            return AccessErrors.Validation(validation);
 
         // The validator has already proven these pass; the helpers are re-run only
         // to obtain the cleaned (trimmed) values the rest of the method uses.
@@ -270,7 +270,7 @@ internal sealed class AccessRoleService : IAccessRoleService
         // concurrency-stamp check after the role load are retained verbatim.
         var validation = await _setPermissionsValidator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
+            return AccessErrors.Validation(validation);
 
         var permissionError = AccessValidation.ValidatePermissions(request.Permissions, _catalog, out var wanted, scope);
         if (permissionError is not null)

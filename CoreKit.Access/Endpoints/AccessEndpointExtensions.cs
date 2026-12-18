@@ -98,11 +98,13 @@ public static class AccessEndpointExtensions
         // must not see screens it cannot open. No specific permission is
         // required beyond platform sign-in: the answer describes only the
         // caller, and a revoked member simply gets IsMember=false with no
-        // permissions (fail-closed). UsePlatformScope is safe here because
-        // the service reads the caller's own access and nothing else.
+        // permissions (fail-closed). FA-DB-01 check-then-scope: platform
+        // scope is established only after the caller's own platform
+        // membership is DB-confirmed (RequirePlatformMembership); a
+        // revoked/non-member caller gets IsMember=false with no scope.
         platform.MapGet("/me", async (IAccessService s, CancellationToken ct) =>
             (await s.GetMyAccessAsync(ct)).ToHttpResult())
-            .UsePlatformScope();
+            .RequirePlatformMembership();
 
         platform.MapGet("/permissions", async (IAccessRoleService s, CancellationToken ct) =>
             (await s.ListPermissionsAsync(ct)).ToHttpResult())

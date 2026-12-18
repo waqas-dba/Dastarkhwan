@@ -299,6 +299,14 @@ public sealed record CatalogAuditDto(Guid Id, Guid TenantId, string Operation, s
 
 public sealed record CatalogPage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
+/// <summary>OB-09: one field-level validation failure, additive beside the
+/// failure's first-message detail. Field is the JSON (camelCase) name of the
+/// caller's own input field ("" for a whole-form failure); Message is the
+/// validator's plain words. The endpoint maps these into the canonical
+/// problem's "errors" extension; existing clients reading only
+/// errorCode/detail are unaffected.</summary>
+public sealed record CatalogFieldError(string Field, string Message);
+
 public sealed record CatalogFailure(string Code, string Message, int HttpStatus,
     // A-08 (D-132): the ids a whole-batch failure blames — the offending
     // item/product/branch ids ONLY (foreign ids are indistinguishable from
@@ -309,7 +317,10 @@ public sealed record CatalogFailure(string Code, string Message, int HttpStatus,
     // P5/BE-05: structured publish problems, mapped by the endpoint into the
     // problem's "problems" extension. Null for every other failure; the
     // Message/detail shape is unchanged for existing consumers.
-    IReadOnlyList<CatalogPublishProblemDto>? Problems = null);
+    IReadOnlyList<CatalogPublishProblemDto>? Problems = null,
+    // OB-09: every field-level validation failure; Message stays the
+    // first error. Null for non-validation failures.
+    IReadOnlyList<CatalogFieldError>? FieldErrors = null);
 
 public sealed class CatalogResult<T>
 {
@@ -332,6 +343,12 @@ public sealed class CatalogResult<T>
     public static CatalogResult<T> Success(T value, IReadOnlyList<string> warnings) => new(value, null, warnings);
     public static CatalogResult<T> Fail(string code, string message, int httpStatus = 400)
         => new(default, new CatalogFailure(code, message, httpStatus));
+
+    /// <summary>OB-09: a validation failure carrying every field error;
+    /// message stays the first error (first-error compatibility).</summary>
+    public static CatalogResult<T> Fail(string code, string message, int httpStatus,
+        IReadOnlyList<CatalogFieldError> fieldErrors)
+        => new(default, new CatalogFailure(code, message, httpStatus, FieldErrors: fieldErrors));
 
     /// <summary>A failure that names the offending ids (A-08 whole-batch
     /// validation, D-132): ids only, carried on the failure and mapped by
@@ -546,6 +563,18 @@ public interface ICatalogService
         Guid branchId, Guid modifierId, SetCatalogBranchModifierPriceRequest request, CancellationToken ct = default);
     Task<CatalogResult<bool>> ClearBranchModifierPriceAsync(
         Guid branchId, Guid modifierId, Guid? concurrencyStamp = null, CancellationToken ct = default);
+
+    // Branch size prices (Q-09, 2026-12-17) ----------------------------------
+    // One branch may charge a different absolute price for one size;
+    // clearing it returns the size to the one store price. Branch-scoped
+    // catalog.manage on that branch suffices, like branch choice prices.
+
+    Task<CatalogResult<IReadOnlyList<CatalogBranchVariantOverrideDto>>> ListBranchVariantOverridesAsync(
+        Guid branchId, CancellationToken ct = default);
+    Task<CatalogResult<CatalogBranchVariantOverrideDto>> SetBranchVariantPriceAsync(
+        Guid branchId, Guid variantId, SetCatalogBranchVariantPriceRequest request, CancellationToken ct = default);
+    Task<CatalogResult<bool>> ClearBranchVariantPriceAsync(
+        Guid branchId, Guid variantId, Guid? concurrencyStamp = null, CancellationToken ct = default);
 
     // Branch assignment (Phase 4) ----------------------------------------------
 
@@ -770,6 +799,18 @@ public sealed record CatalogBranchModifierOverrideDto(Guid Id, Guid ModifierId, 
 
 /// <summary>Sets (creates or replaces) one branch's price for one choice.</summary>
 public sealed record SetCatalogBranchModifierPriceRequest(decimal PriceDelta,
+    Guid? ConcurrencyStamp = null);
+
+/// <summary>One branch's different price for one size (Q-09): Price
+/// replaces the size's store price at that branch only. ProductId rides
+/// along so the Branch Pricing screen can group sizes under their food
+/// without a second read.</summary>
+public sealed record CatalogBranchVariantOverrideDto(Guid Id, Guid VariantId, Guid ProductId,
+    Guid BranchId, decimal Price, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
+    Guid? ConcurrencyStamp = null);
+
+/// <summary>Sets (creates or replaces) one branch's price for one size.</summary>
+public sealed record SetCatalogBranchVariantPriceRequest(decimal Price,
     Guid? ConcurrencyStamp = null);
 
 /// <summary>Full replace of a modifier group's editable fields (its modifiers are
@@ -1059,6 +1100,61 @@ public enum CatalogImportStatus { Staged, Confirmed, Discarded }
 /// overwritten — UpdateMatched is an explicit, visible resolution.</summary>
 public enum CatalogImportRowResolution { Undecided, AddNew, UpdateMatched, Skip }
 
+/// <summary>What one staged import row IS (CTO-02, universal importer
+/// 2026-12-17). Product is the original row — a food with its group, sizes
+/// and extras spec. The other kinds are the standalone entities a menu file
+/// can now carry on their own sheets (or a Type column): a category
+/// (section) by itself, a reusable add-on group by itself, one
+/// group-to-food assignment, a deal (bundle) naming its components by food
+/// name, a product discount, and one branch price/availability override.
+/// Every kind stages, reviews and confirms through the same session flow;
+/// confirm applies kinds in dependency order (categories, foods, groups,
+/// assignments, deals, discounts, branch overrides) inside the one atomic
+/// confirm transaction, so a file can define a food and then reference it
+/// by name from a later sheet. References are by NAME (the merchant's own
+/// words), resolved against this store only — a name that resolves to
+/// nothing this store owns refuses the confirm plainly before anything is
+/// written, never a silent skip.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CatalogImportEntityKind
+{
+    Product = 0,
+    Category = 1,
+    AddOnGroup = 2,
+    AddOnAssignment = 3,
+    Deal = 4,
+    Discount = 5,
+    BranchOverride = 6
+}
+
+/// <summary>One deal component as an import row names it: the component
+/// FOOD'S NAME (resolved in this store at confirm — the food may already
+/// exist or be defined by a product row in the same file) and how many of
+/// it the deal contains.</summary>
+public sealed record CatalogImportDealComponentSpecDto(string ProductName, int Quantity);
+
+/// <summary>The kind-specific legs of a non-product import row (CTO-02),
+/// appended optional everywhere it rides: a product row carries null and
+/// behaves exactly as before. Only the legs its kind uses are read —
+/// Category: DisplayOrder/IsActive (the name rides SectionName/ProductName);
+/// AddOnGroup: the spec rides the row's ModifierGroups (one group);
+/// AddOnAssignment: GroupName + the row's ProductName (the food);
+/// Deal: Components (name/price/group/description ride the row itself);
+/// Discount: DiscountEnabled/Type/Value on the row's ProductName food;
+/// BranchOverride: BranchCode and/or BranchName + IsAvailable, the price
+/// rides the row's Price (null = availability only).</summary>
+public sealed record CatalogImportEntityPayloadDto(
+    int? DisplayOrder = null,
+    bool? IsActive = null,
+    string? GroupName = null,
+    IReadOnlyList<CatalogImportDealComponentSpecDto>? Components = null,
+    bool? DiscountEnabled = null,
+    CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null,
+    string? BranchCode = null,
+    string? BranchName = null,
+    bool? IsAvailable = null);
+
 /// <summary>One extra price column found in a spreadsheet (a "Large" or "Family"
 /// column beside the main price): staged as a candidate variant for the row's
 /// product, created only when the merchant accepts variants for that row —
@@ -1085,7 +1181,11 @@ public sealed record CatalogImportRowDto(Guid Id, string SheetName, int RowNumbe
     // (duplicate variant candidates / modifier groups / modifiers that
     // confirm will skip and report). Null when the row carries none. These
     // never block confirm — unlike Error, which does.
-    IReadOnlyList<string>? Warnings = null);
+    IReadOnlyList<string>? Warnings = null,
+    // CTO-02: what this row is. Product (the default) reads exactly as
+    // before; the other kinds carry their legs in Entity.
+    CatalogImportEntityKind EntityKind = CatalogImportEntityKind.Product,
+    CatalogImportEntityPayloadDto? Entity = null);
 
 /// <summary>One modifier inside an import row's modifier-group spec (B-22,
 /// D-128): the product modifier contract's shape, simplified for the import
@@ -1117,7 +1217,15 @@ public sealed record UpdateCatalogImportRowRequest(string? SectionName, string P
     // full-replace fields above.
     string? ImageUrl = null,
     IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // CTO-02: the row's kind and its kind-specific legs. An edit that
+    // OMITS Entity keeps the staged legs (a name/price fix in review must
+    // never wipe a deal's components); an edit that supplies it replaces
+    // them whole, like every other full-replace field. EntityKind is
+    // read-only in review — a row cannot change what it is; delete it and
+    // stage the right kind instead.
+    CatalogImportEntityKind? EntityKind = null,
+    CatalogImportEntityPayloadDto? Entity = null);
 
 /// <summary>One client-mapped import row (D-100): a spreadsheet row the CLIENT
 /// parsed and column-mapped — in the future frontend's menu editor mapper —
@@ -1133,7 +1241,11 @@ public sealed record StageCatalogImportRowDto(string? SheetName, string? Section
     // reviews and confirms exactly as it did before this extension.
     string? ImageUrl = null,
     IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
-    string? PrepNotes = null);
+    string? PrepNotes = null,
+    // CTO-02: what this row is (default Product — every pre-universal
+    // client stages exactly as before) and its kind-specific legs.
+    CatalogImportEntityKind EntityKind = CatalogImportEntityKind.Product,
+    CatalogImportEntityPayloadDto? Entity = null);
 
 /// <summary>Stages client-mapped rows into an import session (D-100): the same
 /// stage → review → confirm flow as a CSV upload, entered with structured rows
@@ -1141,13 +1253,27 @@ public sealed record StageCatalogImportRowDto(string? SheetName, string? Section
 /// client's own file name); when absent the session is labelled
 /// "client-import".</summary>
 public sealed record StageCatalogImportRowsRequest(string? SourceLabel,
-    IReadOnlyList<StageCatalogImportRowDto> Rows);
+    IReadOnlyList<StageCatalogImportRowDto> Rows,
+    // CTO-03 idempotency: the client's own key for THIS send. On the
+    // first part it names the whole staged list — re-sending the first
+    // part with the same key (a lost response, a retry) answers the
+    // session already staged instead of staging a second copy. On an
+    // append part it names that part — re-appending with the same key
+    // is a no-op answering the session as it stands, so a retried part
+    // can never duplicate its rows. Omitted = the pre-CTO-03 behaviour.
+    string? PartKey = null);
 
 /// <summary>Confirms an import into a target menu (null = the store's default
 /// menu). Imports land in DRAFT only — publishing stays the explicit publish
 /// operation. Confirming an already-confirmed session is an idempotent no-op
 /// that reports the original outcome.</summary>
-public sealed record ConfirmCatalogImportRequest(Guid? TargetMenuId = null);
+/// <summary>MVP-11: OrderedRowIds is the owner's review order; when
+/// present it decides the order rows are applied in (within each kind).
+/// Absent, rows apply in file order (RowNumber is the global sequence,
+/// so sheet order is preserved — never alphabetical by sheet name).</summary>
+public sealed record ConfirmCatalogImportRequest(
+    Guid? TargetMenuId = null,
+    IReadOnlyList<Guid>? OrderedRowIds = null);
 
 /// <summary>What a successful confirm did: rows applied and rows skipped by
 /// resolution. Failed is always 0 on a returned result — confirm is atomic
@@ -1179,6 +1305,12 @@ public sealed record CatalogFileDto(byte[] Content, string FileName, string Cont
 /// parsed and column-mapped itself (the future frontend's menu editor mapper)
 /// stage into the identical flow — the server never receives the file, and
 /// the 10,000-row cap applies there as a request-level rejection.
+/// CTO-01 (2026-12-17): a full 10,000-row list is several MB as JSON — far
+/// over the host's 1 MB request-body ceiling — so the client sends it in
+/// bounded parts: the first part stages the session, later parts append to
+/// it (AppendImportRowsAsync). The 10,000-row cap is on the SESSION total
+/// across parts, enforced server-side; no single request needs a raised
+/// body limit and the spreadsheet itself still never reaches the server.
 /// </summary>
 public interface ICatalogExcelService
 {
@@ -1186,6 +1318,13 @@ public interface ICatalogExcelService
     /// <summary>Stages client-mapped rows (D-100) — the structured-rows entry
     /// to the same import-session flow, with no file parsing on the server.</summary>
     Task<CatalogResult<CatalogImportSessionDetailDto>> StageImportRowsAsync(StageCatalogImportRowsRequest request, CancellationToken ct = default);
+    /// <summary>Appends one bounded part of a chunked structured-rows import
+    /// (CTO-01) to a still-Staged session. Row numbers continue from the
+    /// session's existing rows; the 10,000-row cap applies to the session
+    /// total, so parts cannot be used to stage past it. Returns the session
+    /// summary only — the client reads the full review list once, after the
+    /// last part, instead of receiving it after every part.</summary>
+    Task<CatalogResult<CatalogImportSessionDto>> AppendImportRowsAsync(Guid sessionId, StageCatalogImportRowsRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogImportSessionDetailDto>> GetImportSessionAsync(Guid sessionId, CancellationToken ct = default);
     Task<CatalogResult<CatalogImportRowDto>> UpdateImportRowAsync(Guid sessionId, Guid rowId, UpdateCatalogImportRowRequest request, CancellationToken ct = default);
     Task<CatalogResult<CatalogImportConfirmResultDto>> ConfirmImportAsync(Guid sessionId, ConfirmCatalogImportRequest request, CancellationToken ct = default);
@@ -1389,7 +1528,17 @@ public sealed record CatalogValidatedLine(Guid MenuItemId, Guid? VariantId, deci
     // components so Orders can snapshot them onto the order line for the
     // kitchen — the same single-read rule as the names above.
     bool IsDeal = false,
-    IReadOnlyList<CatalogDealComponentSnapshotDto>? DealComponents = null);
+    IReadOnlyList<CatalogDealComponentSnapshotDto>? DealComponents = null,
+    // Q-03 (L12-05), appended optional: the price-history snapshot from
+    // THIS read — undiscounted unit (leg + deltas), the product discount
+    // as frozen, and a deal's genuine per-unit saving vs its components
+    // bought separately (null when unknown/not positive, never invented).
+    // Orders freezes these onto the line so receipts/WhatsApp can show
+    // was/Save after the menu changes; nulls on payload-less fakes.
+    decimal? OriginalUnitPrice = null,
+    CatalogDiscountType? DiscountType = null,
+    decimal? DiscountValue = null,
+    decimal? SavingsAmount = null);
 
 /// <summary>
 /// The outcome of order validation: either every line validated with
@@ -1543,6 +1692,16 @@ public interface ICatalogPublishedMenuReader
 {
     Task<CatalogPublishedMenuReadDto?> GetPublishedMenuAsync(Guid tenantId, Guid storeId, Guid? branchId,
         CancellationToken ct = default);
+}
+
+/// <summary>Q-02 (L1-11): published-menu usage for Subscription's
+/// downgrade guard, composed in Integration (Subscription never
+/// references Catalog). Trusted server callers naming the tenant
+/// explicitly; true iff any menu of the tenant has a published
+/// snapshot live.</summary>
+public interface ICatalogUsageReader
+{
+    Task<bool> HasPublishedMenuAsync(Guid tenantId, CancellationToken ct = default);
 }
 
 /// <summary>Audit F-04: permanent tenant deletion purge. Trusted system

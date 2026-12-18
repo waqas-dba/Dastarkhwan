@@ -320,6 +320,10 @@ public sealed partial class CatalogService
         }
         var variants = await _db.ProductVariants
             .Where(x => x.ProductId == productId).ToListAsync(ct);
+        var variantIds = variants.Select(v => v.Id).ToArray();
+        var branchSizePrices = await _db.BranchVariantOverrides
+            .Where(x => variantIds.Contains(x.VariantId)).ToListAsync(ct);
+        _db.BranchVariantOverrides.RemoveRange(branchSizePrices);
         _db.ProductVariants.RemoveRange(variants);
         var groupIds = (await AssignedGroupIdsForProductAsync(productId, ct)).ToArray();
         if (groupIds.Length > 0)

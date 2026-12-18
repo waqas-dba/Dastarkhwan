@@ -62,6 +62,7 @@ public sealed class CrossModuleDbContextSourceScanTests
     /// <summary>Every production project directory (modules + composition roots).</summary>
     private static readonly string[] ProductionProjectDirs =
     {
+        "CoreKit.Shared",
         "CoreKit.Identity", "CoreKit.Identity.Contracts",
         "CoreKit.Access", "CoreKit.Access.Contracts",
         "CoreKit.Tenant", "CoreKit.Tenant.Contracts",

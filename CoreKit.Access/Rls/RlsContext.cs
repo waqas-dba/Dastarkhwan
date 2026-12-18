@@ -41,7 +41,16 @@ public sealed class RlsContext : IRlsSystemScope
 
             var platformScope = request.Items.TryGetValue(AccessScopeContextItemKeys.PlatformScope, out var platformValue)
                 && platformValue is true;
-            return state with { TenantId = tenantId, IsPlatformAdmin = state.IsPlatformAdmin || platformScope };
+            // FA-DB-01: the platform_scope item (set by a check-then-scope
+            // endpoint filter AFTER its permission/membership check passed)
+            // must never become the DB-confirmed admin leg. It maps only to
+            // the narrower app.platform_scope GUC; IsPlatformAdmin stays
+            // exactly what RlsMiddleware confirmed against the database.
+            return state with
+            {
+                TenantId = tenantId,
+                IsPlatformScope = state.IsPlatformScope || platformScope
+            };
         }
     }
 
@@ -68,15 +77,23 @@ public sealed class RlsContext : IRlsSystemScope
     /// platform leg (is_platform_admin) is confirmed against the database
     /// by RlsMiddleware, never trusted from the token claim alone.</summary>
     public IDisposable Enter(
-        Guid? userId, Guid? tenantId, bool isPlatformAdmin, bool isSystem = false)
+        Guid? userId, Guid? tenantId, bool isPlatformAdmin, bool isSystem = false,
+        bool isPlatformScope = false)
     {
         var previous = _state.Value;
-        _state.Value = new RlsState(userId, tenantId, isPlatformAdmin, isSystem);
+        _state.Value = new RlsState(userId, tenantId, isPlatformAdmin, isSystem, isPlatformScope);
         return new Scope(() => _state.Value = previous);
     }
 
     public IDisposable EnterSystem() =>
         Enter(null, null, isPlatformAdmin: false, isSystem: true);
+
+    /// <summary>Q-08 (L4-04): tenant-narrowed scope — policies key
+    /// on this tenant only; system/platform legs stay off. Nested
+    /// inside EnterSystem it wins until disposed (F-10 explicit
+    /// scope), then the outer scope resumes.</summary>
+    public IDisposable EnterTenant(Guid tenantId) =>
+        Enter(null, tenantId, isPlatformAdmin: false, isSystem: false);
 
     private sealed class Scope : IDisposable
     {

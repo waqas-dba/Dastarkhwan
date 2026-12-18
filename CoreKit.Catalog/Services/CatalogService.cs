@@ -14,7 +14,7 @@ using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Catalog.Services;
 
-public sealed partial class CatalogService : ICatalogService, ICatalogExcelService
+public sealed partial class CatalogService : ICatalogService, ICatalogExcelService, ICatalogMenuSummaryReader, ICatalogFirstFoodService
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
 
@@ -159,6 +159,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private static CatalogResult<T> Fail<T>(string code, string message, int status = 400)
         => CatalogResult<T>.Fail(code, message, status);
 
+    /// <summary>OB-09: validation failure with every field error; the
+    /// detail message remains the first error, exactly as before.</summary>
+    private static CatalogResult<T> Fail<T>(string code, ValidationFailure failure, int status = 400)
+        => CatalogResult<T>.Fail(code, failure.Message, status, failure.FieldErrors);
+
+    private readonly record struct ValidationFailure(
+        string Message, IReadOnlyList<CatalogFieldError> FieldErrors);
+
     /// <summary>
     /// The one service-boundary validation execution point (FluentValidation
     /// Stage 4, plan §C.1): runs the request's validator and returns the FIRST
@@ -173,11 +181,52 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// themselves. Import ROW content is deliberately NOT validated here: it
     /// stays staged per-row by ValidateImportRow, by design.
     /// </summary>
-    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+    private async Task<ValidationFailure?> FirstValidationErrorAsync<TRequest>(
         IValidator<TRequest> validator, TRequest request, CancellationToken ct)
     {
         var validation = await validator.ValidateAsync(request, ct);
-        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
+        if (validation.IsValid) return null;
+        // OB-09: detail stays the FIRST message (existing clients and
+        // tests unchanged); every failure also rides along as a field
+        // error so a form can mark all bad fields in one round-trip.
+        // Identical field+message pairs are de-duplicated and the list
+        // is capped — a pathological payload cannot bloat the envelope.
+        var fieldErrors = validation.Errors
+            .Select(e => new CatalogFieldError(JsonFieldPath(e.PropertyName), e.ErrorMessage))
+            .Distinct()
+            .Take(50)
+            .ToArray();
+        return new ValidationFailure(validation.Errors[0].ErrorMessage, fieldErrors);
+    }
+
+    /// <summary>OB-09: FluentValidation property path ("Address.City",
+    /// "Items[0].Price") to the JSON field path the client sent
+    /// ("address.city", "items[0].price"). Only the caller's own input
+    /// field names are ever named — no internal/existence leakage.</summary>
+    /// <summary>OB-09: build the field-error failure from a validator
+    /// result validated outside FirstValidationErrorAsync (dedicated
+    /// error codes stay with the caller).</summary>
+    private static ValidationFailure ToValidationFailure(
+        FluentValidation.Results.ValidationResult validation)
+        => new(validation.Errors[0].ErrorMessage, validation.Errors
+            .Select(e => new CatalogFieldError(JsonFieldPath(e.PropertyName), e.ErrorMessage))
+            .Distinct().Take(50).ToArray());
+
+    private static string JsonFieldPath(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName)) return "";
+        var parts = propertyName.Split('.');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            var bracket = part.IndexOf('[');
+            var head = bracket >= 0 ? part[..bracket] : part;
+            var tail = bracket >= 0 ? part[bracket..] : "";
+            if (head.Length > 0)
+                head = char.ToLowerInvariant(head[0]) + head[1..];
+            parts[i] = head + tail;
+        }
+        return string.Join(".", parts);
     }
 
     // ---------------------------------------------------------------------------
@@ -1173,7 +1222,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return "The currency must be a three-letter currency code.";
         // The platform's supported set (the Store STR-FR-032 discipline): a
         // plausible but unsupported currency must not reach a public price.
-        if (!SupportedCurrencies.Contains(normalized)) return "That currency is not supported by the platform yet.";
+        if (!CoreKit.Shared.Currencies.IsSupported(normalized)) return "That currency is not supported by the platform yet.";
         return null;
     }
 
@@ -1221,10 +1270,10 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return null;
     }
 
-    private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal) { "PKR" };
 
+    // Q-16 (L10-10): one supported-currency registry (CoreKit.Shared).
     private static string NormalizeCurrency(string? currency)
-        => string.IsNullOrWhiteSpace(currency) ? "PKR" : currency.Trim().ToUpperInvariant();
+        => CoreKit.Shared.Currencies.Normalize(currency);
 
     // A product image is either an absolute http/https URL or one of this
     // API's own media URLs — the /media/upload result is a same-origin path

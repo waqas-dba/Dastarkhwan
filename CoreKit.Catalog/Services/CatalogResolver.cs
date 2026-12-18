@@ -26,7 +26,7 @@ namespace CoreKit.Catalog.Services;
 /// generic null, so the surface is no existence oracle (ST-09 discipline).
 /// </summary>
 public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator, ICatalogPublishedMenuReader,
-    ICatalogPublicOrderResolver
+    ICatalogPublicOrderResolver, ICatalogUsageReader
 {
     private readonly CatalogDbContext _db;
     private readonly IStorePublicLookup _lookup;
@@ -67,6 +67,17 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // R1-03/R3-02). Null = the pre-cache behaviour, never a
         // correctness change.
         _cache = cache;
+    }
+
+    /// <summary>Q-02 (L1-11): any live published snapshot for the
+    /// tenant — the store.digital_menu usage fact. Explicit tenant
+    /// predicate, query filters ignored (trusted system caller, the
+    /// resolver posture); RLS system scope like the other reads.</summary>
+    public async Task<bool> HasPublishedMenuAsync(Guid tenantId, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        return await _db.Menus.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(x => x.TenantId == tenantId && x.PublishedSnapshotId != null, ct);
     }
 
     // ---------------------------------------------------------------------------
@@ -413,14 +424,17 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                             CatalogPublishedModifierPricing.EffectiveDelta(m, branchId)))));
                 var originalDisplayPrice = CatalogPricing.ResolveDisplayPrice(
                     branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
-                    item.Variants.Select(v => v.Price), mandatoryMinimum);
+                    item.Variants.Select(v =>
+                        CatalogPublishedVariantPricing.EffectivePrice(v, branchId)),
+                    mandatoryMinimum);
                 var price = originalPrice is { } leg
                     ? CatalogPricing.ApplyDiscount(leg, item.DiscountEnabled,
                         item.DiscountType, item.DiscountValue)
                     : (decimal?)null;
                 var displayPrice = CatalogPricing.ResolveDisplayPrice(
                     null, price, null,
-                    item.Variants.Select(v => CatalogPricing.ApplyDiscount(v.Price,
+                    item.Variants.Select(v => CatalogPricing.ApplyDiscount(
+                        CatalogPublishedVariantPricing.EffectivePrice(v, branchId),
                         item.DiscountEnabled, item.DiscountType, item.DiscountValue)),
                     mandatoryMinimum);
                 // ProjectSections already applied the price leg: an item is
@@ -435,10 +449,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     price, displayPrice, item.Currency,
                     item.Variants.Select((v, variantIdx) => new CatalogPublicVariantDto(
                         v.Name,
-                        CatalogPricing.ApplyDiscount(v.Price, item.DiscountEnabled,
-                            item.DiscountType, item.DiscountValue),
+                        CatalogPricing.ApplyDiscount(
+                            CatalogPublishedVariantPricing.EffectivePrice(v, branchId),
+                            item.DiscountEnabled, item.DiscountType, item.DiscountValue),
                         VariantOrderCode(itemCode, variantIdx),
-                        OriginalPrice: v.Price)).ToArray(),
+                        OriginalPrice: CatalogPublishedVariantPricing.EffectivePrice(v, branchId))).ToArray(),
                     item.ModifierGroups.Select((g, groupIdx) => new CatalogPublicModifierGroupDto(
                         g.Name, g.IsRequired, g.MinSelections, g.MaxSelections,
                         g.Modifiers.Select((m, modifierIdx) => new CatalogPublicModifierDto(
@@ -569,7 +584,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             if (branchOverride is { IsAvailable: false }) continue;
             var price = CatalogPricing.ResolveDisplayPrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
-                item.Variants.Select(v => v.Price));
+                item.Variants.Select(v =>
+                    CatalogPublishedVariantPricing.EffectivePrice(v, branchId)));
             if (price is null) continue;
             result.Add(item);
         }
@@ -926,10 +942,28 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // displayed for this snapshot.
             var basePrice = CatalogPricing.ResolveBasePrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice);
-            var unit = CatalogPricing.ComposeUnitPrice(basePrice, variant?.Price, deltas,
+            // Q-09: the size leg is the branch's size price where set.
+            var variantPrice = variant is null
+                ? (decimal?)null
+                : CatalogPublishedVariantPricing.EffectivePrice(variant, request.BranchId);
+            var unit = CatalogPricing.ComposeUnitPrice(basePrice, variantPrice, deltas,
                 item.DiscountEnabled, item.DiscountType, item.DiscountValue);
             if (unit is null)
                 return CatalogOrderValidationResult.Invalid("catalog.price_missing");
+            // Q-03 (L12-05): price-history snapshot from this same read.
+            // Original = undiscounted leg + the same deltas (the twin of
+            // UnitPrice); deal savings use the public menu's exact
+            // formula against the final discounted deal leg (deals carry
+            // no modifiers, so the leg is the unit).
+            var originalUnit = CatalogPricing.ComposeUnitPrice(basePrice, variantPrice, deltas);
+            var discountedLeg = CatalogPricing.ApplyDiscount(
+                (variantPrice ?? basePrice)!.Value,
+                item.DiscountEnabled, item.DiscountType, item.DiscountValue);
+            var savings = item.IsDeal
+                ? CatalogPricing.DealSavings(
+                    (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
+                        .Select(c => (c.Quantity, c.UnitPrice)), discountedLeg)
+                : null;
             // Snapshot payload from THIS read, modifiers in the caller's
             // chosen order: names/deltas can never describe a different
             // published version than the unit price above.
@@ -948,7 +982,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     ? (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
                         .Select(c => new CatalogDealComponentSnapshotDto(c.Name, c.Quantity))
                         .ToArray()
-                    : null));
+                    : null,
+                OriginalUnitPrice: originalUnit,
+                DiscountType: item.DiscountEnabled ? item.DiscountType : null,
+                DiscountValue: item.DiscountEnabled ? item.DiscountValue : null,
+                SavingsAmount: savings));
         }
         return CatalogOrderValidationResult.Valid(lines, currency, menu.PublishedVersion);
     }

@@ -1,4 +1,5 @@
 using CoreKit.Access.Abstractions;
+using CoreKit.Identity.Endpoints;
 using CoreKit.Tenant.Resolution;
 using Xunit;
 
@@ -20,5 +21,16 @@ public sealed class ScopeContextItemKeyParityTests
     {
         Assert.Equal("tenant_id", TenantContextItemKeys.TenantId);
         Assert.Equal(TenantContextItemKeys.TenantId, AccessScopeContextItemKeys.TenantId);
+    }
+
+    [Fact]
+    public void PlatformScopeItemKey_IsTheSameLiteralInIdentityAndAccess()
+    {
+        // FA-DB-01: Identity's check-then-scope filter writes the item,
+        // Access's scope context / RLS context read it.
+        Assert.Equal("platform_scope", IdentityEndpointExtensions.PlatformScopeItemKey);
+        Assert.Equal(
+            IdentityEndpointExtensions.PlatformScopeItemKey,
+            AccessScopeContextItemKeys.PlatformScope);
     }
 }

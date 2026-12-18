@@ -36,6 +36,7 @@ public sealed partial class DeliveryService : IDeliveryService
     private readonly IDeliveryEntitlementPort? _entitlements;
     private readonly IDeliveryOrderPort? _orders;
     private readonly IDeliveryCodPort? _cod;
+    private readonly IDeliveryNotificationPort? _notify;
     private readonly IRlsSystemScope? _rls;
     private readonly ILogger<DeliveryService>? _logger;
     private readonly IValidator<UpdateDeliverySettingsRequest> _settingsValidator;
@@ -65,7 +66,8 @@ public sealed partial class DeliveryService : IDeliveryService
         IBranchAccessGuard? branchGuard = null,
         IOptions<DeliveryOptions>? options = null,
         IValidator<CreateDeliveryZoneRequest>? createZoneValidator = null,
-        IValidator<UpdateDeliveryZoneRequest>? updateZoneValidator = null)
+        IValidator<UpdateDeliveryZoneRequest>? updateZoneValidator = null,
+        IDeliveryNotificationPort? notify = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _permissions = permissions; _tenantStatus = tenantStatus;
@@ -80,6 +82,7 @@ public sealed partial class DeliveryService : IDeliveryService
         _options = options?.Value ?? new DeliveryOptions();
         _createZoneValidator = createZoneValidator ?? new CreateDeliveryZoneRequestValidator();
         _updateZoneValidator = updateZoneValidator ?? new UpdateDeliveryZoneRequestValidator();
+        _notify = notify;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -96,6 +99,14 @@ public sealed partial class DeliveryService : IDeliveryService
 
     private static DeliveryResult<T> Fail<T>(string code, string message, int status = 400)
         => DeliveryResult<T>.Fail(code, message, status);
+
+    /// <summary>OB-09: validation failure with every field error; the
+    /// detail message remains the first error, exactly as before.</summary>
+    private static DeliveryResult<T> Fail<T>(string code, ValidationFailure failure, int status = 400)
+        => DeliveryResult<T>.Fail(code, failure.Message, status, failure.FieldErrors);
+
+    private readonly record struct ValidationFailure(
+        string Message, IReadOnlyList<DeliveryFieldError> FieldErrors);
 
     private async Task<DeliveryResult<T>?> GuardAsync<T>(string permission, bool fresh, CancellationToken ct)
     {
@@ -115,13 +126,14 @@ public sealed partial class DeliveryService : IDeliveryService
 
     /// <summary>Any-of guard (settings read: store.manage OR orders.view).</summary>
     private async Task<DeliveryResult<T>?> GuardAnyAsync<T>(
-        string[] permissions, CancellationToken ct)
+        string[] permissions, CancellationToken ct, bool fresh = false)
     {
         if (ActorId is null || _permissions is null)
             return Fail<T>("delivery.forbidden", "The current user does not have permission to perform this delivery operation.", 403);
         foreach (var permission in permissions)
         {
-            if (await _permissions.HasPermissionAsync(permission, ct)) return null;
+            if (fresh ? await _permissions.HasFreshPermissionAsync(permission, ct)
+                      : await _permissions.HasPermissionAsync(permission, ct)) return null;
             if (_branchGuard is not null && AccessScopePolicy.IsBranchAllowable(permission))
             {
                 var branches = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
@@ -156,10 +168,19 @@ public sealed partial class DeliveryService : IDeliveryService
         return (tenantId, null);
     }
 
-    private async Task<(Guid TenantId, DeliveryResult<T>? Failure)> PreambleAnyAsync<T>(
-        string[] permissions, CancellationToken ct)
+    /// <summary>MVP-18: tenant store.manage or branches.manage on THIS branch.</summary>
+    private async Task<DeliveryResult<T>?> GuardBranchWriteAsync<T>(Guid branchId, CancellationToken ct)
     {
-        if (await GuardAnyAsync<T>(permissions, ct) is { } denied) return (Guid.Empty, denied);
+        if (_branchGuard is null) return null;
+        if (await _branchGuard.HasTenantPermissionAsync(
+                DeliveryPermissionNames.SettingsManage, fresh: true, ct)) return null;
+        return await GuardBranchAsync<T>(branchId, DeliveryPermissionNames.BranchManage, fresh: true, ct);
+    }
+
+    private async Task<(Guid TenantId, DeliveryResult<T>? Failure)> PreambleAnyAsync<T>(
+        string[] permissions, CancellationToken ct, bool fresh = false)
+    {
+        if (await GuardAnyAsync<T>(permissions, ct, fresh) is { } denied) return (Guid.Empty, denied);
         if (CurrentTenantId is not { } tenantId)
             return (Guid.Empty, Fail<T>("tenant.required", "A resolved tenant is required.", 400));
         if (!await IsTenantActiveAsync(tenantId, ct))
@@ -167,11 +188,43 @@ public sealed partial class DeliveryService : IDeliveryService
         return (tenantId, null);
     }
 
-    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+    private async Task<ValidationFailure?> FirstValidationErrorAsync<TRequest>(
         IValidator<TRequest> validator, TRequest request, CancellationToken ct)
     {
         var validation = await validator.ValidateAsync(request, ct);
-        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
+        if (validation.IsValid) return null;
+        // OB-09: detail stays the FIRST message (existing clients and
+        // tests unchanged); every failure also rides along as a field
+        // error so a form can mark all bad fields in one round-trip.
+        // Identical field+message pairs are de-duplicated and the list
+        // is capped — a pathological payload cannot bloat the envelope.
+        var fieldErrors = validation.Errors
+            .Select(e => new DeliveryFieldError(JsonFieldPath(e.PropertyName), e.ErrorMessage))
+            .Distinct()
+            .Take(50)
+            .ToArray();
+        return new ValidationFailure(validation.Errors[0].ErrorMessage, fieldErrors);
+    }
+
+    /// <summary>OB-09: FluentValidation property path ("Address.City",
+    /// "Items[0].Price") to the JSON field path the client sent
+    /// ("address.city", "items[0].price"). Only the caller's own input
+    /// field names are ever named — no internal/existence leakage.</summary>
+    private static string JsonFieldPath(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName)) return "";
+        var parts = propertyName.Split('.');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            var bracket = part.IndexOf('[');
+            var head = bracket >= 0 ? part[..bracket] : part;
+            var tail = bracket >= 0 ? part[bracket..] : "";
+            if (head.Length > 0)
+                head = char.ToLowerInvariant(head[0]) + head[1..];
+            parts[i] = head + tail;
+        }
+        return string.Join(".", parts);
     }
 
     private async Task<DeliveryResult<T>?> TrySaveAsync<T>(CancellationToken ct)
@@ -312,9 +365,11 @@ public sealed partial class DeliveryService : IDeliveryService
     public async Task<DeliveryResult<BranchDeliverySettingsDto>> UpdateSettingsAsync(
         Guid branchId, UpdateDeliverySettingsRequest request, CancellationToken ct = default)
     {
-        var (tenantId, failure) = await PreambleAsync<BranchDeliverySettingsDto>(
-            DeliveryPermissionNames.SettingsManage, fresh: true, ct);
+        var (tenantId, failure) = await PreambleAnyAsync<BranchDeliverySettingsDto>(
+            new[] { DeliveryPermissionNames.SettingsManage, DeliveryPermissionNames.BranchManage }, ct, fresh: true);
         if (failure is not null) return failure;
+        if (await GuardBranchWriteAsync<BranchDeliverySettingsDto>(branchId, ct) is { } writeGuard)
+            return writeGuard;
         if (request is null)
             return Fail<BranchDeliverySettingsDto>("delivery.validation", "Delivery settings are required.");
         var branch = _branches is null ? null : await _branches.GetBranchAsync(tenantId, branchId, ct);
@@ -429,6 +484,33 @@ public sealed partial class DeliveryService : IDeliveryService
                            && !geometryIsEcho;
         var geometryConfigured = areaType == DeliveryAreaTypes.Polygon
             || request.DeliveryRadiusKm is not null;
+        // OB-06/OB-07 keep-complete on an OPEN branch (Draft/Suspended
+        // configuration stays unrestricted; activation names the same
+        // legs): delivery may not be the last channel switched off,
+        // may not run without a turned-on delivery area, and needs
+        // cash on delivery. Suspend-first is the escape, mirroring
+        // the Store guards. Coverage is judged on the state AFTER
+        // this save: an active zone, or geometry this save sets (the
+        // legacy editor path), or stored legacy geometry when the
+        // branch has no zones at all.
+        if (branch.IsBranchActive && !request.Enabled && currentlyEnabled
+            && !branch.HasOtherChannel)
+            return Fail<BranchDeliverySettingsDto>("delivery.incomplete",
+                "Delivery is the only way customers can order from this open branch. Turn another way to order on first, or suspend the branch.", 409);
+        if (branch.IsBranchActive && request.Enabled)
+        {
+            if (!branch.CashOnDeliveryEnabled)
+                return Fail<BranchDeliverySettingsDto>("delivery.incomplete",
+                    "Turn cash on delivery on before delivery — delivery customers pay cash when the order arrives.", 409);
+            // Clearing the legacy geometry deletes the legacy zone in
+            // this same save, so it cannot count as coverage-after.
+            var coverageAfter = zones.Any(z => z.IsActive
+                    && !(syncGeometry && !geometryConfigured && z.IsLegacyOrigin))
+                || (geometryConfigured && (syncGeometry || zones.Count == 0));
+            if (!coverageAfter)
+                return Fail<BranchDeliverySettingsDto>("delivery.incomplete",
+                    "Set a delivery area and turn it on before delivery can run on this open branch — without an area, nobody can order delivery. Draw an area or set how far you deliver.", 409);
+        }
         // Radius cap (Delivery:MaxZoneRadiusMeters): the legacy settings
         // geometry writes the legacy-origin circle zone, so it obeys the
         // same cap as the zone endpoints — with the same grandfathering
@@ -689,11 +771,11 @@ public sealed partial class DeliveryService : IDeliveryService
         }
         else
         {
-            // E-04 fail closed: delivery enabled with no live area
-            // (never set up, the last zone deleted, or a malformed
-            // legacy polygon ring with only a stale radius behind it)
-            // must not silently become delivery everywhere at the
-            // flat fee.
+            // E-04/OB-06 fail closed: delivery enabled with no live
+            // area (never set up, the last zone deleted, or a
+            // malformed legacy polygon ring with only a stale radius
+            // behind it) must not silently become delivery
+            // everywhere at the flat fee.
             return new DeliveryQuoteDto(false, "no_delivery_area",
                 "This shop is not delivering right now — no delivery area is set up. Choose pickup or call the shop.",
                 settings.DeliveryFeeAmount, distanceKm, false);
@@ -818,6 +900,17 @@ public sealed partial class DeliveryService : IDeliveryService
                 return Fail<DeliveryJobDto>("delivery.rider_not_member",
                     "The assigned rider is not a member of this tenant's staff.", 400);
             }
+            // MVP-10: the rider must be able to work delivery at this
+            // branch — a kitchen-only job at another branch is refused.
+            var eligible = false;
+            try { eligible = await _membership!.IsEligibleRiderAsync(tenantId, order.BranchId, riderId, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { eligible = false; }
+            if (!eligible)
+            {
+                _db.ChangeTracker.Clear();
+                return Fail<DeliveryJobDto>("delivery.rider_not_eligible",
+                    "That person cannot deliver for this branch. Choose someone who works at this branch.", 400);
+            }
         }
         // D-02: every assignment change is append-only history.
         _db.AssignmentHistory.Add(new DeliveryAssignmentHistory
@@ -835,6 +928,12 @@ public sealed partial class DeliveryService : IDeliveryService
         StageAudit(tenantId, order.BranchId, "delivery.rider_assigned", "order", orderId,
             request.RiderUserId?.ToString("N"));
         if (await TrySaveAsync<DeliveryJobDto>(ct) is { } conflict) return conflict;
+        // MVP-15: rider-assigned staff inbox row (best-effort, post-commit).
+        if (request.RiderUserId is not null && _notify is not null)
+        {
+            try { await _notify.RiderAssignedAsync(tenantId, orderId, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { /* inbox never fails assignment */ }
+        }
         return DeliveryResult<DeliveryJobDto>.Success(ToJobDto(job));
     }
 
@@ -887,10 +986,11 @@ public sealed partial class DeliveryService : IDeliveryService
         // Review R3 (M-1): Delivered requires the COD cash collected
         // (zero-total/already-paid counts as collected via the port).
         // Collect first, then mark delivered — the rider flow's combined
-        // button already does this; the API now enforces it too. The gate
-        // applies when Payments is wired (full composition); a
-        // Delivery-only composition has no COD lifecycle to gate on,
-        // mirroring the Orders completion gate.
+        // button already does this; the API now enforces it too. Q-14
+        // (L6-08): the gate mirrors the Orders completion gate in every
+        // composition — with Payments unwired the port answers not
+        // collected (fail closed), exactly as the Orders bridge does,
+        // so neither Delivered nor Complete can bypass COD collection.
         if (request.TargetStatus == DeliveryStatus.Delivered && _cod is not null
             && !await _cod.IsCodCollectedAsync(tenantId, orderId, ct))
         {
@@ -1020,7 +1120,7 @@ public sealed partial class DeliveryService : IDeliveryService
                 order.Total, order.Currency, order.DeliveryCharge,
                 job.AssignedRiderUserId, job.AssignedRiderAtUtc,
                 job.DispatchedAtUtc, job.DeliveredAtUtc, order.CreatedAtUtc,
-                job.ConcurrencyStamp, job.IsSynthetic));
+                job.ConcurrencyStamp, job.IsSynthetic, order.DeliveryZoneName));
         }
         return DeliveryResult<DeliveryBoardDto>.Success(
             new DeliveryBoardDto(items, boardTotal, boardTruncated));

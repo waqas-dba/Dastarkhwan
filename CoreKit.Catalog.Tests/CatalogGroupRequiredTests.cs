@@ -112,4 +112,57 @@ public sealed class CatalogGroupRequiredTests : IDisposable
         var row = Assert.Single(staged.Value!.Rows);
         Assert.Equal("The group is missing. Write a group for this food.", row.Error);
     }
+
+    [Fact]
+    public async Task Reorder_cannot_unsection_a_grouped_food_but_legacy_unsectioned_reorders()
+    {
+        var (service, menuId, productId) = await SetupAsync();
+        var item = (await CatalogSeed.AddItemAsync(service, menuId,
+            new CreateCatalogMenuItemRequest(productId))).Value!;
+        var sectionId = item.SectionId!.Value;
+
+        // FA-BE-02: grouped -> sectionId:null via reorder is refused with
+        // the update path's message, and nothing moves.
+        var refused = await service.ReorderMenuAsync(menuId, new ReorderCatalogMenuRequest(
+            new[] { sectionId },
+            new[]
+            {
+                new ReorderCatalogMenuSectionItems(sectionId, Array.Empty<Guid>()),
+                new ReorderCatalogMenuSectionItems(null, new[] { item.Id }),
+            }));
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("catalog.validation", refused.Failure!.Code);
+        Assert.Equal("Pick a group for this food, or make a new group.", refused.Failure.Message);
+        var detail = (await service.GetMenuAsync(menuId)).Value!;
+        Assert.Equal(sectionId, Assert.Single(detail.Items).SectionId);
+
+        // Pure reorder inside the group still works.
+        var pure = await service.ReorderMenuAsync(menuId, new ReorderCatalogMenuRequest(
+            new[] { sectionId },
+            new[] { new ReorderCatalogMenuSectionItems(sectionId, new[] { item.Id }) }));
+        Assert.True(pure.IsSuccess, pure.Failure?.Message);
+    }
+
+    [Fact]
+    public async Task Reorder_legacy_unsectioned_food_staying_unsectioned_is_allowed()
+    {
+        var (service, menuId, productId) = await SetupAsync();
+        var row = new CatalogMenuItem
+        {
+            Id = Guid.NewGuid(), MenuId = menuId, SectionId = null, ProductId = productId,
+            Price = 400m, DisplayOrder = 5, CreatedAtUtc = _time.Now.UtcDateTime, CreatedBy = _actor
+        };
+        _db.MenuItems.Add(row);
+        await _db.SaveChangesAsync();
+        var detail = (await service.GetMenuAsync(menuId)).Value!;
+        var sectionIds = detail.Sections.Select(s => s.Id).ToArray();
+        var entries = sectionIds
+            .Select(id => new ReorderCatalogMenuSectionItems(id, Array.Empty<Guid>()))
+            .Append(new ReorderCatalogMenuSectionItems(null, new[] { row.Id })).ToArray();
+
+        var result = await service.ReorderMenuAsync(menuId,
+            new ReorderCatalogMenuRequest(sectionIds, entries));
+        Assert.True(result.IsSuccess, result.Failure?.Message);
+        Assert.Null(Assert.Single(result.Value!.Items).SectionId);
+    }
 }

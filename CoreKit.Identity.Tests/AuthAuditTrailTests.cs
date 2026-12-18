@@ -129,7 +129,7 @@ public sealed class AuthAuditTrailTests : IDisposable
             new UserLockoutRepository(_env.Db),
             _env.Hasher,
             protector,
-            new FakeIdentityBackgroundWork(),
+            new FakeIdentityEmailQueue(),
             new MemoryCache(Options.Create(new MemoryCacheOptions())),
             Options.Create(new IdentityPasswordResetOptions()),
             _env.Time,
@@ -252,8 +252,4 @@ public sealed class AuthAuditTrailTests : IDisposable
         public string HashRefreshToken(string rawToken) => "hash-" + rawToken;
     }
 
-    private sealed class FakeIdentityBackgroundWork : IIdentityBackgroundWork
-    {
-        public bool TryEnqueue(Func<IServiceProvider, CancellationToken, Task> work) => true;
-    }
 }

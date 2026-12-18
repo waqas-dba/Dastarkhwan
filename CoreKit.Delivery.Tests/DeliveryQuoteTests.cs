@@ -5,9 +5,10 @@ using Xunit;
 
 namespace CoreKit.Delivery.Tests;
 
-/// <summary>Serviceability/fee quote: exact former Orders placement
-/// semantics (pin required only when an area is configured, broken config
-/// fails closed, polygon boundary = inside, unrounded radius comparison).</summary>
+/// <summary>Serviceability/fee quote: pin required when an area is
+/// configured, broken config fails closed, polygon boundary = inside,
+/// unrounded radius comparison — and OB-06: no area defined at all
+/// fails closed (no_delivery_area), never silently unlimited.</summary>
 public sealed class DeliveryQuoteTests
 {
     private static readonly GeoPointDto[] Square =
@@ -45,6 +46,10 @@ public sealed class DeliveryQuoteTests
             Assert.Equal("no_delivery_area", quote.ReasonCode);
             Assert.False(quote.PinRequired);
         }
+        // OB-06 leg: the flat fee still rides the verdict; no pin, no distance.
+        var noPin = await h.Service.QuoteAsync(h.TenantId, h.BranchId, null, null);
+        Assert.Equal(150m, noPin.DeliveryFeeAmount);
+        Assert.Null(noPin.DistanceKm);
     }
 
     [Fact]

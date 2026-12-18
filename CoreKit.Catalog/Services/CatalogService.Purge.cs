@@ -41,6 +41,10 @@ public sealed partial class CatalogService : ITenantDataPurge
             .ExecuteDeleteAsync(ct);
         await _db.ModifierGroups.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        var variantIds = _db.ProductVariants.IgnoreQueryFilters()
+            .Where(x => productIds.Contains(x.ProductId)).Select(x => x.Id);
+        await _db.BranchVariantOverrides.IgnoreQueryFilters()
+            .Where(x => variantIds.Contains(x.VariantId)).ExecuteDeleteAsync(ct);
         await _db.Products.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.ImportSessions.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
     }

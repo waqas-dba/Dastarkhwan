@@ -40,6 +40,30 @@ public sealed partial class CatalogService
     internal const int MaxStagedRows = 10_000;
     private const string CsvContentType = "text/csv";
 
+    /// <summary>CTO-03 session cap: staged (not yet confirmed/discarded)
+    /// import lists per store. Each staged list holds up to 10,000 rows;
+    /// without a cap, abandoned lists accumulate unboundedly inside the
+    /// 24h retention window and two open lists can be confirmed over each
+    /// other. Five is generous for a merchant mid-setup (one list being
+    /// checked, a retry, a second sheet) and small enough to bound the
+    /// staged-row storage. Confirmed/discarded history never counts.</summary>
+    internal const int MaxStagedSessionsPerStore = 5;
+
+    // CTO-03 per-row caps: the counts one staged row may carry. Beyond
+    // these the row stages with a plain error the merchant fixes or skips
+    // in review (never a wholesale rejection, never a silent truncation).
+    // Generous for a real menu — a food with more than 20 sizes or an
+    // extras group with more than 50 choices is a data accident, not a
+    // menu — and they bound what one row can make confirm write.
+    internal const int MaxVariantCandidatesPerRow = 20;
+    internal const int MaxModifierGroupsPerRow = 20;
+    internal const int MaxModifiersPerGroup = 50;
+    internal const int MaxDealComponentsPerRow = 20;
+    /// <summary>Serialized-size cap for one row's entity payload (CTO-02):
+    /// the payload is a handful of names/numbers; anything larger is not
+    /// a menu row.</summary>
+    internal const int MaxEntityPayloadBytes = 32 * 1024;
+
     // ---------------------------------------------------------------------------
     // Staging
     // ---------------------------------------------------------------------------
@@ -115,11 +139,31 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             var first = envelope.Errors[0];
             return Fail<CatalogImportSessionDetailDto>(
                 string.IsNullOrWhiteSpace(first.ErrorCode) ? "catalog.validation" : first.ErrorCode,
-                first.ErrorMessage, 400);
+                ToValidationFailure(envelope));
         }
-        var input = request.Rows;
         var name = CleanText(request.SourceLabel) ?? "client-import";
+        if (CleanPartKey(request.PartKey) is { } keyError)
+            return Fail<CatalogImportSessionDetailDto>("catalog.validation", keyError);
+        var rows = MaterializeImportRows(request.Rows, rowNumberOffset: 0);
+        return await StageParsedRowsAsync(scope!, rows, name, ct,
+            stageKey: CleanText(request.PartKey));
+    }
 
+    /// <summary>CTO-03: an idempotency key, when supplied, must fit its
+    /// column — an over-long key is refused plainly instead of truncating
+    /// into a key that would never match its own retry.</summary>
+    private static string? CleanPartKey(string? partKey)
+        => CleanText(partKey) is { Length: > 64 }
+            ? "The import send key is too long. Please send the list again from the import page."
+            : null;
+
+    /// <summary>Materializes client-mapped rows into the parser's internal
+    /// row shape (shared by first-part staging and chunk append, CTO-01, so a
+    /// row stages identically whichever part it arrived in). Row numbers are
+    /// offset by the rows already in the session.</summary>
+    private static List<ParsedImportRow> MaterializeImportRows(
+        IReadOnlyList<StageCatalogImportRowDto> input, int rowNumberOffset)
+    {
         var rows = new List<ParsedImportRow>(input.Count);
         for (var i = 0; i < input.Count; i++)
         {
@@ -147,31 +191,222 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             // spec become the row's review error, never a confirm-time loss.
             var imageUrl = CleanText(row.ImageUrl);
             var prepNotes = CleanText(row.PrepNotes);
-            var error = ValidateImportRow(sectionName, productName, description,
-                    row.Price, candidates, imageUrl, prepNotes, row.ModifierGroups)
+            // CTO-02: the row's kind decides its validation. A product row
+            // takes the original rules; every other kind takes its own
+            // (ValidateEntityRow) — a category row has no price to check,
+            // a discount row must not be refused for a missing group.
+            var entity = CleanEntityPayload(row.Entity);
+            var error = (row.EntityKind == CatalogImportEntityKind.Product
+                    ? ValidateImportRow(sectionName, productName, description,
+                        row.Price, candidates, imageUrl, prepNotes, row.ModifierGroups)
+                      ?? (entity?.DiscountEnabled is { } discountEnabled
+                          ? ValidateDiscount(discountEnabled, entity.DiscountType, entity.DiscountValue)
+                          : null)
+                    : ValidateEntityRow(row.EntityKind, sectionName, productName, description,
+                        row.Price, imageUrl, prepNotes, row.ModifierGroups, entity))
                 ?? ValidateSheetName(sheetName);
             rows.Add(new ParsedImportRow(
-                sheetName, i + 1, sectionName, productName, description,
+                sheetName, rowNumberOffset + i + 1, sectionName, productName, description,
                 row.Price, row.PriceIsFormula, candidates, error,
-                imageUrl, row.ModifierGroups, prepNotes));
+                imageUrl, row.ModifierGroups, prepNotes,
+                row.EntityKind, entity));
         }
-        return await StageParsedRowsAsync(scope!, rows, name, ct);
+        return rows;
+    }
+
+    /// <summary>
+    /// Appends one bounded part of a chunked structured-rows import (CTO-01)
+    /// to a still-Staged session: the client sends a large list in parts that
+    /// each fit the host's 1 MB request-body ceiling instead of one body the
+    /// transport rejects. The session-total cap is the same 10,000 rows —
+    /// parts cannot stage past it — and row numbers continue where the
+    /// previous part stopped. The conditional session-row update inside the
+    /// transaction (the UpdateImportRowAsync BE-10 discipline) serializes
+    /// appends against each other and against a confirm claim, so the cap
+    /// check and the insert cannot interleave with either.
+    /// </summary>
+    public async Task<CatalogResult<CatalogImportSessionDto>> AppendImportRowsAsync(
+        Guid sessionId, StageCatalogImportRowsRequest request, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogImportSessionDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct);
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogImportSessionDto>("catalog.validation", "Import rows are required.");
+        var envelope = await _stageImportRowsValidator.ValidateAsync(request, ct);
+        if (!envelope.IsValid)
+        {
+            var first = envelope.Errors[0];
+            return Fail<CatalogImportSessionDto>(
+                string.IsNullOrWhiteSpace(first.ErrorCode) ? "catalog.validation" : first.ErrorCode,
+                ToValidationFailure(envelope));
+        }
+        if (CleanPartKey(request.PartKey) is { } keyError)
+            return Fail<CatalogImportSessionDto>("catalog.validation", keyError);
+        var partKey = CleanText(request.PartKey);
+        var session = await _db.ImportSessions.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == sessionId && x.StoreId == scope!.Store.StoreId, ct);
+        if (session is null)
+            return Fail<CatalogImportSessionDto>("catalog.not_found", "Import session was not found.", 404);
+        if (session.Status != CatalogImportStatus.Staged)
+            return Fail<CatalogImportSessionDto>("catalog.import_not_staged",
+                "Only a staged import can receive more rows; this session is already closed.", 409);
+        if (session.ConfirmationKey is not null)
+            return Fail<CatalogImportSessionDto>("catalog.import_confirm_in_progress",
+                "Another confirm of this import is already in progress.", 409);
+
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        var stillStaged = await _db.ImportSessions
+            .Where(x => x.Id == session.Id && x.StoreId == scope!.Store.StoreId
+                && x.Status == CatalogImportStatus.Staged && x.ConfirmationKey == null)
+            .ExecuteUpdateAsync(x => x.SetProperty(v => v.FileName, session.FileName), ct);
+        if (stillStaged != 1)
+        {
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<CatalogImportSessionDto>("catalog.import_confirm_in_progress",
+                "Another confirm of this import is already in progress.", 409);
+        }
+        var existingCount = await _db.ImportRows.CountAsync(x => x.SessionId == session.Id, ct);
+        // CTO-03 append idempotency: this part already landed (its rows
+        // carry the part key) — a retry after a lost response answers the
+        // session as it stands and adds nothing. Checked INSIDE the
+        // transaction under the session-row lock above, so two concurrent
+        // retries of the same part cannot both pass.
+        if (partKey is not null
+            && await _db.ImportRows.AnyAsync(
+                x => x.SessionId == session.Id && x.AppendPartKey == partKey, ct))
+        {
+            await tx.RollbackAsync(ct);
+            return CatalogResult<CatalogImportSessionDto>.Success(new CatalogImportSessionDto(
+                session.Id, session.FileName, session.Status, session.TargetMenuId,
+                existingCount, session.AppliedCount, session.CreatedAtUtc, session.ConfirmedAtUtc));
+        }
+        if (existingCount + request.Rows.Count > MaxStagedRows)
+        {
+            await tx.RollbackAsync(ct);
+            return Fail<CatalogImportSessionDto>("catalog.import_too_large",
+                $"The import exceeds the import limits (10,000 staged rows): this list already has {existingCount} rows and this part adds {request.Rows.Count}. Nothing from this part was added.", 400);
+        }
+        var maxRowNumber = existingCount == 0 ? 0
+            : await _db.ImportRows.Where(x => x.SessionId == session.Id).MaxAsync(x => x.RowNumber, ct);
+        var rows = MaterializeImportRows(request.Rows, maxRowNumber);
+        var byName = await ImportMatchMapAsync(scope!.Store.StoreId, ct);
+        foreach (var row in rows)
+            _db.ImportRows.Add(BuildImportRow(session.Id, row, byName, partKey));
+        StageAudit(scope!.Store.StoreId, "catalog.import_rows_appended", "import_session", session.Id,
+            $"{rows.Count} rows appended; {existingCount + rows.Count} staged in total");
+        if (await TrySaveAsync<CatalogImportSessionDto>(ct) is { } conflict)
+        {
+            await tx.RollbackAsync(ct);
+            return conflict;
+        }
+        await tx.CommitAsync(ct);
+        return CatalogResult<CatalogImportSessionDto>.Success(new CatalogImportSessionDto(
+            session.Id, session.FileName, session.Status, session.TargetMenuId,
+            existingCount + rows.Count, session.AppliedCount, session.CreatedAtUtc, session.ConfirmedAtUtc));
+    }
+
+    /// <summary>Name matching at staging time: a row whose product name
+    /// already exists in the store is SUGGESTED UpdateMatched — visible to
+    /// the merchant, never silently applied.</summary>
+    private async Task<Dictionary<string, Guid>> ImportMatchMapAsync(Guid storeId, CancellationToken ct)
+    {
+        var existing = await _db.Products.AsNoTracking()
+            .Where(x => x.StoreId == storeId)
+            .Select(x => new { x.Id, x.Name }).ToListAsync(ct);
+        return existing.GroupBy(x => NormalizeMatchKey(x.Name))
+            .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Builds one staged row entity in its storable shape — the one
+    /// construction first-part staging and chunk append share.</summary>
+    private static CatalogImportRow BuildImportRow(
+        Guid sessionId, ParsedImportRow row, IReadOnlyDictionary<string, Guid> byName,
+        string? appendPartKey = null)
+    {
+        // The tail is the last point every staged row passes before it is
+        // written, whatever entry built it: a sheet name over the column
+        // cap (120) is clamped for storage and flagged as the row's
+        // error, so no present or future entry point can turn it into a
+        // database failure on save.
+        var sheetName = ClampToColumn(row.SheetName, 120)!;
+        var error = row.Error ?? ValidateSheetName(row.SheetName);
+        // The merchant-entered fields are written in their STORABLE shape
+        // (ToStorableRowValues): ValidateImportRow has already flagged
+        // anything unfaithful as the row's error — the stored row must
+        // never carry a value its column cannot hold, or the session
+        // save itself fails on PostgreSQL (22003 / 22001, CI #225).
+        var storable = ToStorableRowValues(row.SectionName, row.ProductName,
+            row.Description, row.Price);
+        return new CatalogImportRow
+        {
+            Id = Guid.NewGuid(), SessionId = sessionId,
+            SheetName = sheetName, RowNumber = row.RowNumber,
+            SectionName = storable.SectionName, ProductName = storable.ProductName,
+            Description = storable.Description,
+            Price = storable.Price, PriceIsFormula = row.PriceIsFormula,
+            VariantCandidatesJson = row.VariantCandidates.Count == 0 ? null
+                : JsonSerializer.Serialize(row.VariantCandidates),
+            // B-22: the richer fields persist in their storable shape —
+            // strings clamped to their columns (the error is already
+            // staged), the modifier spec as JSON like the candidates.
+            ImageUrl = ClampToColumn(row.ImageUrl, 500),
+            ModifierGroupsJson = row.ModifierGroups is null || row.ModifierGroups.Count == 0
+                ? null : JsonSerializer.Serialize(row.ModifierGroups),
+            PrepNotes = ClampToColumn(row.PrepNotes, 1000),
+            // Only food-shaped rows (product/deal) carry a name match — the
+            // UpdateMatched target. A discount/assignment/branch row NAMES
+            // a food to act on; matching it here would invite the review
+            // screen to offer "update the item with this name" for a row
+            // that is not the item.
+            MatchedProductId = row.EntityKind is CatalogImportEntityKind.Product
+                    or CatalogImportEntityKind.Deal
+                && row.ProductName.Length > 0
+                && byName.TryGetValue(NormalizeMatchKey(row.ProductName), out var matched)
+                ? matched : null,
+            Error = error,
+            EntityKind = Enum.IsDefined(row.EntityKind)
+                ? row.EntityKind : CatalogImportEntityKind.Product,
+            EntityPayloadJson = row.Entity is null
+                ? null : JsonSerializer.Serialize(row.Entity),
+            AppendPartKey = appendPartKey
+        };
     }
 
     /// <summary>The staging tail both entry points share: name matching
-    /// against the store's products, lazy retention pruning, session and row
-    /// construction, audit, save.</summary>
+    /// against the store's products, lazy retention pruning, the CTO-03
+    /// staged-session cap and stage-key idempotency, session and row
+    /// construction, audit, save — in ONE transaction under a per-store
+    /// advisory lock (PostgreSQL; SQLite serializes writers itself), so
+    /// two concurrent stagings cannot both pass the cap check or both
+    /// stage the same keyed send.</summary>
     private async Task<CatalogResult<CatalogImportSessionDetailDto>> StageParsedRowsAsync(
-        Scope scope, IReadOnlyList<ParsedImportRow> rows, string name, CancellationToken ct)
+        Scope scope, IReadOnlyList<ParsedImportRow> rows, string name, CancellationToken ct,
+        string? stageKey = null)
     {
-        // Name matching at staging time: a row whose product name already
-        // exists in the store is SUGGESTED UpdateMatched — visible to the
-        // merchant, never silently applied.
-        var existing = await _db.Products.AsNoTracking()
-            .Where(x => x.StoreId == scope.Store.StoreId)
-            .Select(x => new { x.Id, x.Name }).ToListAsync(ct);
-        var byName = existing.GroupBy(x => NormalizeMatchKey(x.Name))
-            .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.OrdinalIgnoreCase);
+        var byName = await ImportMatchMapAsync(scope.Store.StoreId, ct);
+
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        await LockImportStoreAsync(scope.Store.StoreId, ct);
+
+        // CTO-03 stage idempotency: this send already staged (a retried
+        // first part after a lost response) — answer that session as it
+        // stands instead of staging a second copy of the list. Checked
+        // before the cap: a replay is not a new list and must not be
+        // refused by the cap its own original counts toward.
+        if (stageKey is not null)
+        {
+            var replay = await _db.ImportSessions.Include(x => x.Rows).AsNoTracking()
+                .FirstOrDefaultAsync(x => x.StoreId == scope.Store.StoreId
+                    && x.ClientStageKey == stageKey, ct);
+            if (replay is not null)
+            {
+                await tx.RollbackAsync(ct);
+                return CatalogResult<CatalogImportSessionDetailDto>.Success(
+                    ToSessionDetailDto(replay));
+            }
+        }
 
         // Lazy retention: prune this tenant's abandoned staged sessions (no
         // confirm claim, older than the retention window) before staging a new
@@ -184,56 +419,57 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 && x.CreatedAtUtc < pruneCutoff)
             .ExecuteDeleteAsync(ct);
 
+        // CTO-03 session cap: bounded staged lists per store, refused in
+        // plain words naming the way out. Counted after pruning, under
+        // the store lock, so the count cannot race another staging.
+        var stagedCount = await _db.ImportSessions.CountAsync(
+            x => x.StoreId == scope.Store.StoreId
+                && x.Status == CatalogImportStatus.Staged, ct);
+        if (stagedCount >= MaxStagedSessionsPerStore)
+        {
+            await tx.RollbackAsync(ct);
+            return Fail<CatalogImportSessionDetailDto>("catalog.import_too_many_sessions",
+                $"You already have {stagedCount} import lists waiting to be checked. "
+                + "Please finish one — add it to your menu or throw it away — "
+                + "before sending another list. Nothing from this list was saved.", 409);
+        }
+
         var session = new CatalogImportSession
         {
             Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
             FileName = name.Length <= 260 ? name : name[..260],
             Status = CatalogImportStatus.Staged,
-            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId,
+            ClientStageKey = stageKey
         };
         foreach (var row in rows)
-        {
-            // The tail is the last point every staged row passes before it is
-            // written, whatever entry built it: a sheet name over the column
-            // cap (120) is clamped for storage and flagged as the row's
-            // error, so no present or future entry point can turn it into a
-            // database failure on save.
-            var sheetName = ClampToColumn(row.SheetName, 120)!;
-            var error = row.Error ?? ValidateSheetName(row.SheetName);
-            // The merchant-entered fields are written in their STORABLE shape
-            // (ToStorableRowValues): ValidateImportRow has already flagged
-            // anything unfaithful as the row's error — the stored row must
-            // never carry a value its column cannot hold, or the session
-            // save itself fails on PostgreSQL (22003 / 22001, CI #225).
-            var storable = ToStorableRowValues(row.SectionName, row.ProductName,
-                row.Description, row.Price);
-            session.Rows.Add(new CatalogImportRow
-            {
-                Id = Guid.NewGuid(), SessionId = session.Id,
-                SheetName = sheetName, RowNumber = row.RowNumber,
-                SectionName = storable.SectionName, ProductName = storable.ProductName,
-                Description = storable.Description,
-                Price = storable.Price, PriceIsFormula = row.PriceIsFormula,
-                VariantCandidatesJson = row.VariantCandidates.Count == 0 ? null
-                    : JsonSerializer.Serialize(row.VariantCandidates),
-                // B-22: the richer fields persist in their storable shape —
-                // strings clamped to their columns (the error is already
-                // staged), the modifier spec as JSON like the candidates.
-                ImageUrl = ClampToColumn(row.ImageUrl, 500),
-                ModifierGroupsJson = row.ModifierGroups is null || row.ModifierGroups.Count == 0
-                    ? null : JsonSerializer.Serialize(row.ModifierGroups),
-                PrepNotes = ClampToColumn(row.PrepNotes, 1000),
-                MatchedProductId = row.ProductName.Length > 0
-                    && byName.TryGetValue(NormalizeMatchKey(row.ProductName), out var matched)
-                    ? matched : null,
-                Error = error
-            });
-        }
+            session.Rows.Add(BuildImportRow(session.Id, row, byName));
         _db.ImportSessions.Add(session);
         StageAudit(scope.Store.StoreId, "catalog.import_staged", "import_session", session.Id,
             $"{session.Rows.Count} rows from {name}");
-        if (await TrySaveAsync<CatalogImportSessionDetailDto>(ct) is { } conflict) return conflict;
+        if (await TrySaveAsync<CatalogImportSessionDetailDto>(ct) is { } conflict)
+        {
+            await tx.RollbackAsync(ct);
+            _db.ChangeTracker.Clear();
+            return conflict;
+        }
+        await tx.CommitAsync(ct);
         return CatalogResult<CatalogImportSessionDetailDto>.Success(ToSessionDetailDto(session));
+    }
+
+    /// <summary>Serializes import staging/confirming per store on
+    /// PostgreSQL (the EnsureDefaultMenu advisory-lock discipline): the
+    /// session-cap count, the stage-key check and confirm's fresh
+    /// duplicate re-match all read state another import transaction may
+    /// be changing, and the lock makes each read see the other's
+    /// committed outcome. A no-op on other providers (SQLite tests
+    /// serialize writers at the database level).</summary>
+    private async Task LockImportStoreAsync(Guid storeId, CancellationToken ct)
+    {
+        if (_db.Database.ProviderName != NpgsqlProviderName) return;
+        var lockKey = $"catalog:import:{storeId:N}";
+        await _db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
     }
 
     public async Task<CatalogResult<CatalogImportSessionDetailDto>> GetImportSessionAsync(
@@ -276,6 +512,12 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         var row = session.Rows.FirstOrDefault(x => x.Id == rowId);
         if (row is null)
             return Fail<CatalogImportRowDto>("catalog.not_found", "Import row was not found.", 404);
+        // CTO-02: a row cannot change what it is in review — the kind was
+        // decided by the sheet it came from. Delete and re-stage instead.
+        if (request.EntityKind is { } requestedKind && requestedKind != row.EntityKind)
+            return Fail<CatalogImportRowDto>("catalog.validation",
+                "This row cannot be changed into a different kind of row. "
+                + "Remove it and send the list again with the row on the right sheet.");
 
         var oldPrice = row.Price;
         var oldResolution = row.Resolution;
@@ -294,14 +536,24 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // exact-name-first chain could silently re-point a row at a DIFFERENT
         // product than the one staging matched when case/whitespace variants
         // of a name coexisted in the store).
-        row.MatchedProductId = productName.Length == 0 ? null
-            : await MatchByNormalizedNameAsync(scope!.Store.StoreId, productName, ct);
+        row.MatchedProductId = row.EntityKind is CatalogImportEntityKind.Product
+                or CatalogImportEntityKind.Deal && productName.Length > 0
+            ? await MatchByNormalizedNameAsync(scope!.Store.StoreId, productName, ct)
+            : null;
         // The merchant's edit re-validates the row: the error is recomputed
-        // from the edited values, so fixing the row clears it.
+        // from the edited values, so fixing the row clears it. CTO-02: an
+        // edit omitting Entity keeps the staged legs; supplying it
+        // replaces them whole. Validation follows the row's kind.
         var imageUrl = CleanText(request.ImageUrl);
         var prepNotes = CleanText(request.PrepNotes);
-        row.Error = ValidateImportRow(sectionName, productName, description, request.Price, ReadCandidates(row),
-            imageUrl, prepNotes, request.ModifierGroups);
+        var entity = request.Entity is null
+            ? ReadEntityPayload(row) : CleanEntityPayload(request.Entity);
+        row.Error = row.EntityKind == CatalogImportEntityKind.Product
+            ? ValidateImportRow(sectionName, productName, description, request.Price, ReadCandidates(row),
+                imageUrl, prepNotes, request.ModifierGroups)
+            : ValidateEntityRow(row.EntityKind, sectionName, productName, description, request.Price,
+                imageUrl, prepNotes, request.ModifierGroups, entity);
+        row.EntityPayloadJson = entity is null ? null : JsonSerializer.Serialize(entity);
         // What is WRITTEN is the storable shape of the edited values — the
         // same storage-faithfulness rule the staging tail applies
         // (ToStorableRowValues): an unfaithful price persists as null under
@@ -361,6 +613,43 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     /// NOTHING is applied and the session stays Staged for a retry.</summary>
     private sealed class ImportApplyFailedException : Exception { }
 
+    /// <summary>CTO-02: entity rows naming things this store does not have
+    /// (a deal component, an assignment's group, a branch…) — collected
+    /// BEFORE anything is applied inside the confirm transaction, so the
+    /// refusal names every problem row in plain words and applies
+    /// nothing, instead of a generic mid-apply failure.</summary>
+    private sealed class ImportRowsInvalidException(IReadOnlyList<string> problems)
+        : Exception
+    {
+        public IReadOnlyList<string> Problems { get; } = problems;
+    }
+
+    /// <summary>CTO-03: an explicit AddNew row whose food appeared after
+    /// staging (another list confirmed first) — confirming would silently
+    /// duplicate it. The confirm refuses; the merchant re-checks the list
+    /// (the row now shows its match) and chooses update or skip.</summary>
+    private sealed class ImportDuplicateConflictException(IReadOnlyList<string> names)
+        : Exception
+    {
+        public IReadOnlyList<string> Names { get; } = names;
+    }
+
+    /// <summary>Confirm application order by kind (CTO-02): categories
+    /// first, then the foods that sit in them, groups, assignments onto
+    /// those foods, deals built from them, discounts on them, and branch
+    /// overrides on their placements. Sheet/row order holds within a kind.</summary>
+    private static int EntityApplyRank(CatalogImportEntityKind kind) => kind switch
+    {
+        CatalogImportEntityKind.Category => 0,
+        CatalogImportEntityKind.Product => 1,
+        CatalogImportEntityKind.AddOnGroup => 2,
+        CatalogImportEntityKind.AddOnAssignment => 3,
+        CatalogImportEntityKind.Deal => 4,
+        CatalogImportEntityKind.Discount => 5,
+        CatalogImportEntityKind.BranchOverride => 6,
+        _ => 1
+    };
+
     public async Task<CatalogResult<CatalogImportConfirmResultDto>> ConfirmImportAsync(
         Guid sessionId, ConfirmCatalogImportRequest request, CancellationToken ct = default)
     {
@@ -384,7 +673,15 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // confirm is all-or-nothing (below), so a row already known to be
         // unapplyable is answered before anything is written, not discovered
         // halfway through.
-        var rows = session.Rows.OrderBy(x => x.SheetName, StringComparer.Ordinal)
+        // MVP-11: review order wins when sent; otherwise file order.
+        var reviewRank = request?.OrderedRowIds is { Count: > 0 } ordered
+            ? ordered.Select((id, i) => (id, i)).ToDictionary(x => x.id, x => x.i)
+            : null;
+        var rows = session.Rows
+            .OrderBy(x => EntityApplyRank(x.EntityKind))
+            .ThenBy(x => reviewRank is not null && reviewRank.TryGetValue(x.Id, out var rank)
+                ? rank
+                : int.MaxValue)
             .ThenBy(x => x.RowNumber).ToArray();
         if (rows.Any(row => !Enum.IsDefined(row.Resolution)))
             return Fail<CatalogImportConfirmResultDto>("catalog.validation",
@@ -395,6 +692,37 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             return Fail<CatalogImportConfirmResultDto>("catalog.import_rows_invalid",
                 $"{blocked} staged row{(blocked == 1 ? " has" : "s have")} errors; fix or skip "
                 + "them before confirming — nothing was imported and the session is still staged.", 422);
+
+        // CTO-03 concurrent-session guard, pre-transaction leg: a food row
+        // the merchant explicitly set to "add as new" when NO food with
+        // that name existed, whose name has since appeared (another list
+        // confirmed first, or the food was created by hand), would now
+        // silently duplicate it. Refuse before anything is written and
+        // stamp the fresh match onto those rows, so the review list shows
+        // the match and the merchant can choose update or skip. An
+        // Undecided row needs no refusal — confirm re-matches it and
+        // updates (inside the transaction below); an AddNew row that
+        // ALREADY matched at staging was the merchant's visible choice
+        // and is honoured.
+        var freshMatches = await ImportMatchMapAsync(scope!.Store.StoreId, ct);
+        var duplicateConflicts = rows.Where(row =>
+                row.EntityKind is CatalogImportEntityKind.Product or CatalogImportEntityKind.Deal
+                && row.Resolution == CatalogImportRowResolution.AddNew
+                && row.MatchedProductId is null
+                && freshMatches.ContainsKey(NormalizeMatchKey(row.ProductName)))
+            .ToArray();
+        if (duplicateConflicts.Length > 0)
+        {
+            foreach (var row in duplicateConflicts)
+            {
+                var tracked = await _db.ImportRows.FirstAsync(x => x.Id == row.Id, ct);
+                tracked.MatchedProductId = freshMatches[NormalizeMatchKey(row.ProductName)];
+            }
+            await _db.SaveChangesAsync(ct);
+            _db.ChangeTracker.Clear();
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_duplicate_conflict",
+                DuplicateConflictMessage(duplicateConflicts.Select(r => r.ProductName).ToArray()), 409);
+        }
 
         // Target menu: the named one, or the lazily ensured default. Draft only —
         // imports NEVER publish. Resolved BEFORE the confirm transaction:
@@ -444,6 +772,13 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 // in plain words, returned on the result instead of vanishing.
                 var details = new List<string>();
                 await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                // CTO-03: serialize confirms per store BEFORE the claim —
+                // the same lock order staging takes (advisory first), so a
+                // staging prune and a confirm claim can never deadlock.
+                // A second list confirming concurrently waits here, then
+                // re-matches against the first list's committed foods
+                // below instead of duplicating them.
+                await LockImportStoreAsync(scope!.Store.StoreId, ct);
                 var claimed = await _db.ImportSessions
                     .Where(x => x.Id == session.Id && x.StoreId == scope!.Store.StoreId
                         && x.Status == CatalogImportStatus.Staged && x.ConfirmationKey == null)
@@ -454,14 +789,54 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 // transaction — a row edit that committed just before the
                 // claim is what this confirm applies, never the stale copy
                 // loaded before it. A fresh error row aborts the confirm.
-                var freshRows = await _db.ImportRows.AsNoTracking()
+                var freshRows = (await _db.ImportRows.AsNoTracking()
                     .Where(x => x.SessionId == session.Id)
-                    .OrderBy(x => x.SheetName).ThenBy(x => x.RowNumber)
-                    .ToListAsync(ct);
+                    .ToListAsync(ct))
+                    .OrderBy(x => EntityApplyRank(x.EntityKind))
+                    .ThenBy(x => x.SheetName, StringComparer.Ordinal)
+                    .ThenBy(x => x.RowNumber)
+                    .ToList();
                 if (freshRows.Any(row => !Enum.IsDefined(row.Resolution)
                         || (row.Error is not null
                             && EffectiveResolution(row) != CatalogImportRowResolution.Skip)))
                     throw new ImportApplyFailedException();
+
+                // CTO-03 fresh re-match: staging matched names as they were
+                // THEN. A food/deal row still unmatched whose name exists
+                // NOW (another list confirmed first) must not duplicate
+                // it: Undecided ("decide for me") becomes an update of
+                // that food, reported in details; explicit AddNew refuses
+                // the whole confirm (the pre-transaction leg above stamps
+                // the match for review on the next attempt).
+                var confirmMatches = await ImportMatchMapAsync(scope!.Store.StoreId, ct);
+                var lateConflicts = new List<string>();
+                foreach (var row in freshRows)
+                {
+                    if (row.EntityKind is not (CatalogImportEntityKind.Product
+                            or CatalogImportEntityKind.Deal)
+                        || row.MatchedProductId is not null
+                        || row.Resolution == CatalogImportRowResolution.Skip
+                        || row.Resolution == CatalogImportRowResolution.UpdateMatched
+                        || !confirmMatches.TryGetValue(
+                            NormalizeMatchKey(row.ProductName), out var lateMatch))
+                        continue;
+                    if (row.Resolution == CatalogImportRowResolution.AddNew)
+                        lateConflicts.Add(row.ProductName);
+                    else
+                    {
+                        row.MatchedProductId = lateMatch;
+                        details.Add($"Row {row.RowNumber} '{row.ProductName}': a food with this name was added after this list was sent, so this row updated that food instead of adding a second one.");
+                    }
+                }
+                if (lateConflicts.Count > 0)
+                    throw new ImportDuplicateConflictException(lateConflicts);
+
+                // CTO-02: every entity reference resolves before anything
+                // is applied — problems refuse the confirm whole, named.
+                var problems = await ValidateEntityReferencesAsync(
+                    scope!, target, freshRows, confirmMatches, ct);
+                if (problems.Count > 0)
+                    throw new ImportRowsInvalidException(problems);
 
                 var sectionCache = new Dictionary<string, Guid?>(StringComparer.OrdinalIgnoreCase);
                 // Products created by THIS confirm, by normalized name: a second
@@ -473,15 +848,24 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 {
                     var resolution = EffectiveResolution(row);
                     if (resolution == CatalogImportRowResolution.Skip) { skipped++; continue; }
-                    if (resolution == CatalogImportRowResolution.AddNew
-                        && createdByName.TryGetValue(NormalizeMatchKey(row.ProductName), out var createdId))
+                    bool ok;
+                    if (row.EntityKind == CatalogImportEntityKind.Product)
                     {
-                        row.MatchedProductId = createdId;
-                        resolution = CatalogImportRowResolution.UpdateMatched;
+                        if (resolution == CatalogImportRowResolution.AddNew
+                            && createdByName.TryGetValue(NormalizeMatchKey(row.ProductName), out var createdId))
+                        {
+                            row.MatchedProductId = createdId;
+                            resolution = CatalogImportRowResolution.UpdateMatched;
+                        }
+                        ok = resolution == CatalogImportRowResolution.UpdateMatched
+                            ? await ApplyUpdateMatchedAsync(scope!, target, row, sectionCache, details, ct)
+                            : await ApplyAddNewAsync(scope!, target, row, sectionCache, createdByName, details, ct);
                     }
-                    var ok = resolution == CatalogImportRowResolution.UpdateMatched
-                        ? await ApplyUpdateMatchedAsync(scope!, target, row, sectionCache, details, ct)
-                        : await ApplyAddNewAsync(scope!, target, row, sectionCache, createdByName, details, ct);
+                    else
+                    {
+                        ok = await ApplyEntityRowAsync(scope!, target, row, resolution,
+                            sectionCache, createdByName, details, ct);
+                    }
                     if (!ok) throw new ImportApplyFailedException();
                     applied++;
                 }
@@ -526,6 +910,21 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             return Fail<CatalogImportConfirmResultDto>("catalog.import_confirm_in_progress",
                 "Another confirm of this import is already in progress.", 409);
         }
+        catch (ImportDuplicateConflictException ex)
+        {
+            _db.ChangeTracker.Clear();
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_duplicate_conflict",
+                DuplicateConflictMessage(ex.Names), 409);
+        }
+        catch (ImportRowsInvalidException ex)
+        {
+            _db.ChangeTracker.Clear();
+            var shown = string.Join(" ", ex.Problems.Take(5));
+            var more = ex.Problems.Count > 5
+                ? $" And {ex.Problems.Count - 5} more problem(s) like these." : string.Empty;
+            return Fail<CatalogImportConfirmResultDto>("catalog.import_rows_invalid",
+                $"Nothing was imported — please fix these rows and confirm again. {shown}{more}", 422);
+        }
         catch (ImportApplyFailedException)
         {
             _db.ChangeTracker.Clear();
@@ -560,10 +959,16 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         List<string> details, CancellationToken ct)
     {
         // B-22: the row's image URL and prep notes land on the new product
-        // through the same create path every product takes.
+        // through the same create path every product takes. CTO-02: a
+        // product row may also carry discount legs in its entity payload
+        // (the export's discount columns) — they land on the new food.
+        var payload = ReadEntityPayload(row);
         var created = await CreateProductCoreAsync(scope, new CreateCatalogProductRequest(
             row.ProductName, row.Description, row.ImageUrl, row.Price,
-            PrepNotes: row.PrepNotes), ct);
+            PrepNotes: row.PrepNotes,
+            DiscountEnabled: payload?.DiscountEnabled ?? false,
+            DiscountType: payload?.DiscountType,
+            DiscountValue: payload?.DiscountValue), ct);
         if (!created.IsSuccess) return false;
         var product = created.Value!;
         createdByName[NormalizeMatchKey(row.ProductName)] = product.Id;
@@ -589,11 +994,15 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             row.ImageUrl ?? current.ImageUrl,
             row.Price ?? current.BasePrice, current.Currency,
             row.PrepNotes ?? current.PrepNotes,
-            // Import carries no discount columns: the product's own
-            // discount rides the full replace unchanged, never wiped.
-            DiscountEnabled: current.DiscountEnabled,
-            DiscountType: current.DiscountType,
-            DiscountValue: current.DiscountValue,
+            // CTO-02: discount legs in the row's entity payload (the
+            // export's discount columns) replace the product's discount;
+            // a row carrying none keeps the product's own, never wiped.
+            DiscountEnabled: ReadEntityPayload(row)?.DiscountEnabled
+                ?? current.DiscountEnabled,
+            DiscountType: ReadEntityPayload(row)?.DiscountEnabled is null
+                ? current.DiscountType : ReadEntityPayload(row)?.DiscountType,
+            DiscountValue: ReadEntityPayload(row)?.DiscountEnabled is null
+                ? current.DiscountValue : ReadEntityPayload(row)?.DiscountValue,
             // Import carries no deal columns either: a matched deal keeps
             // its composition through the full replace, never silently
             // converted back to a regular food.
@@ -620,6 +1029,554 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         }
         return await PlaceOnMenuAsync(scope, target, productId, row, sectionCache,
             updatePlacementPrice: true, ct);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Universal importer entity rows (CTO-02)
+    // ---------------------------------------------------------------------------
+
+    private static string DuplicateConflictMessage(IReadOnlyList<string> names)
+    {
+        var shown = string.Join(", ", names.Take(5).Select(n => $"'{n}'"));
+        var more = names.Count > 5 ? $" and {names.Count - 5} more" : string.Empty;
+        return $"Nothing was imported. {shown}{more} already exist(s) on your menu now — "
+            + "they were added after this list was sent, so adding them again would make duplicates. "
+            + "Check the list again: those rows now show the food they match. "
+            + "Choose “Update the item with this name” or “Skip this row” for them, then add the list again.";
+    }
+
+    /// <summary>Names of foods this confirm will create or update (product
+    /// and deal rows not skipped) — the set entity references may resolve
+    /// against in addition to foods already in the store.</summary>
+    private static HashSet<string> ImportedFoodNames(IReadOnlyList<CatalogImportRow> rows)
+        => rows.Where(r => r.EntityKind is CatalogImportEntityKind.Product
+                or CatalogImportEntityKind.Deal
+                && EffectiveResolution(r) != CatalogImportRowResolution.Skip)
+            .Select(r => NormalizeMatchKey(r.ProductName))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// CTO-02 reference pre-check, inside the confirm transaction before
+    /// anything is applied: every name an entity row references — a deal's
+    /// components, an assignment's group and food, a discount's food, a
+    /// branch override's branch/food/placement — must resolve in THIS
+    /// store or in this file. Problems are collected whole (never
+    /// fail-fast on the first) so one refusal names every row to fix.
+    /// </summary>
+    private async Task<List<string>> ValidateEntityReferencesAsync(
+        Scope scope, CatalogMenu target, IReadOnlyList<CatalogImportRow> rows,
+        IReadOnlyDictionary<string, Guid> existingByName, CancellationToken ct)
+    {
+        var problems = new List<string>();
+        var entityRows = rows.Where(r => r.EntityKind != CatalogImportEntityKind.Product
+            && EffectiveResolution(r) != CatalogImportRowResolution.Skip).ToArray();
+        if (entityRows.Length == 0) return problems;
+
+        var importedFoods = ImportedFoodNames(rows);
+        bool FoodResolves(string name)
+            => existingByName.ContainsKey(NormalizeMatchKey(name))
+               || importedFoods.Contains(NormalizeMatchKey(name));
+
+        var existingProducts = await _db.Products.AsNoTracking()
+            .Where(x => x.StoreId == scope.Store.StoreId)
+            .Select(x => new { x.Id, x.Name, x.IsDeal }).ToListAsync(ct);
+        var dealNames = existingProducts.Where(p => p.IsDeal)
+            .Select(p => NormalizeMatchKey(p.Name))
+            .Concat(rows.Where(r => r.EntityKind == CatalogImportEntityKind.Deal
+                    && EffectiveResolution(r) != CatalogImportRowResolution.Skip)
+                .Select(r => NormalizeMatchKey(r.ProductName)))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var groupNames = (await _db.ModifierGroups.AsNoTracking()
+                .Where(x => x.StoreId == scope.Store.StoreId)
+                .Select(x => x.Name).ToListAsync(ct))
+            .Select(NormalizeMatchKey)
+            .Concat(rows.Where(r => r.EntityKind == CatalogImportEntityKind.AddOnGroup
+                    && EffectiveResolution(r) != CatalogImportRowResolution.Skip)
+                .Select(r => NormalizeMatchKey(r.ProductName)))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var branches = _branches is null
+            ? Array.Empty<CoreKit.Store.Contracts.StoreBranchSummary>()
+            : (await _branches.ListBranchesAsync(scope.TenantId, ct))
+                .Where(b => b.StoreId == scope.Store.StoreId).ToArray();
+
+        // Placements on the target menu now, plus foods this file places.
+        var placedProductIds = (await _db.MenuItems.AsNoTracking()
+            .Where(x => x.MenuId == target.Id).Select(x => x.ProductId).ToListAsync(ct))
+            .ToHashSet();
+        var placedNames = existingProducts.Where(p => placedProductIds.Contains(p.Id))
+            .Select(p => NormalizeMatchKey(p.Name))
+            .Concat(importedFoods)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var row in entityRows)
+        {
+            var payload = ReadEntityPayload(row);
+            switch (row.EntityKind)
+            {
+                case CatalogImportEntityKind.Deal:
+                    foreach (var component in payload?.Components
+                                 ?? Array.Empty<CatalogImportDealComponentSpecDto>())
+                    {
+                        var componentName = CleanText(component.ProductName) ?? string.Empty;
+                        if (!FoodResolves(componentName))
+                            problems.Add($"Row {row.RowNumber} '{row.ProductName}': the deal includes '{componentName}', but no food with that name is on your menu or in this file.");
+                        else if (dealNames.Contains(NormalizeMatchKey(componentName)))
+                            problems.Add($"Row {row.RowNumber} '{row.ProductName}': '{componentName}' is itself a deal, and a deal cannot contain another deal.");
+                    }
+                    break;
+                case CatalogImportEntityKind.AddOnAssignment:
+                    if (!groupNames.Contains(NormalizeMatchKey(payload?.GroupName ?? string.Empty)))
+                        problems.Add($"Row {row.RowNumber}: extras group '{payload?.GroupName}' was not found — it is not set up in your shop or on the extras sheet of this file.");
+                    if (!FoodResolves(row.ProductName))
+                        problems.Add($"Row {row.RowNumber}: no food named '{row.ProductName}' is on your menu or in this file, so the extras cannot be added to it.");
+                    else if (dealNames.Contains(NormalizeMatchKey(row.ProductName)))
+                        problems.Add($"Row {row.RowNumber}: '{row.ProductName}' is a deal, and deals do not take extras groups.");
+                    break;
+                case CatalogImportEntityKind.Discount:
+                    if (!FoodResolves(row.ProductName))
+                        problems.Add($"Row {row.RowNumber}: no food named '{row.ProductName}' is on your menu or in this file, so its discount cannot be set.");
+                    break;
+                case CatalogImportEntityKind.BranchOverride:
+                {
+                    var branch = ResolveImportBranch(branches, payload);
+                    if (branch is null)
+                        problems.Add($"Row {row.RowNumber} '{row.ProductName}': branch '{payload?.BranchName ?? payload?.BranchCode}' was not found in your shop. Write the branch name or code exactly as it is in branch settings.");
+                    else if (_branchGuard is not null && !IsSystemCall
+                             && !await _branchGuard.HasPermissionForBranchAsync(
+                                 branch.BranchId, CatalogPermissionNames.Manage, fresh: true, ct))
+                        problems.Add($"Row {row.RowNumber} '{row.ProductName}': you do not manage branch '{branch.Name}', so its price cannot be changed from this list.");
+                    if (!FoodResolves(row.ProductName))
+                        problems.Add($"Row {row.RowNumber}: no food named '{row.ProductName}' is on your menu or in this file, so its branch price cannot be set.");
+                    else if (!placedNames.Contains(NormalizeMatchKey(row.ProductName)))
+                        problems.Add($"Row {row.RowNumber} '{row.ProductName}': this food is not on the chosen menu, so a branch price has nothing to attach to. Add the food to the menu first, or include it in this file.");
+                    else if (row.Price is not null)
+                    {
+                        // Mirror SetBranchOverrideAsync: a sized food has no
+                        // single branch price leg.
+                        var productId = existingByName.GetValueOrDefault(
+                            NormalizeMatchKey(row.ProductName));
+                        if (productId != Guid.Empty
+                            && await _db.ProductVariants.AnyAsync(
+                                x => x.ProductId == productId && x.IsActive, ct))
+                            problems.Add($"Row {row.RowNumber} '{row.ProductName}': this food has sizes, and each size keeps its own price at every branch — a branch price cannot be set for it. You can still set whether the branch sells it (leave the price empty).");
+                    }
+                    break;
+                }
+            }
+        }
+        return problems;
+    }
+
+    private static CoreKit.Store.Contracts.StoreBranchSummary? ResolveImportBranch(
+        IReadOnlyList<CoreKit.Store.Contracts.StoreBranchSummary> branches,
+        CatalogImportEntityPayloadDto? payload)
+    {
+        if (payload is null) return null;
+        var code = CleanText(payload.BranchCode);
+        if (code is not null)
+        {
+            var byCode = branches.FirstOrDefault(b =>
+                string.Equals(b.Code, code, StringComparison.OrdinalIgnoreCase));
+            if (byCode is not null) return byCode;
+        }
+        var name = CleanText(payload.BranchName);
+        return name is null ? null : branches.FirstOrDefault(b =>
+            string.Equals(b.Name, name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Applies one non-product entity row (CTO-02) inside the
+    /// confirm transaction. False aborts the whole confirm (atomicity is
+    /// unchanged); reference problems were already refused whole by
+    /// <see cref="ValidateEntityReferencesAsync"/>, so a false here is a
+    /// core-operation refusal, never an unresolved name.</summary>
+    private async Task<bool> ApplyEntityRowAsync(
+        Scope scope, CatalogMenu target, CatalogImportRow row,
+        CatalogImportRowResolution resolution,
+        Dictionary<string, Guid?> sectionCache, Dictionary<string, Guid> createdByName,
+        List<string> details, CancellationToken ct)
+    {
+        var payload = ReadEntityPayload(row);
+        return row.EntityKind switch
+        {
+            CatalogImportEntityKind.Category =>
+                await ApplyCategoryRowAsync(scope, target, row, payload, sectionCache, details, ct),
+            CatalogImportEntityKind.AddOnGroup =>
+                await ApplyAddOnGroupRowAsync(scope, row, details, ct),
+            CatalogImportEntityKind.AddOnAssignment =>
+                await ApplyAssignmentRowAsync(scope, row, payload, createdByName, details, ct),
+            CatalogImportEntityKind.Deal =>
+                await ApplyDealRowAsync(scope, target, row, resolution, payload,
+                    sectionCache, createdByName, details, ct),
+            CatalogImportEntityKind.Discount =>
+                await ApplyDiscountRowAsync(scope, row, payload, createdByName, details, ct),
+            CatalogImportEntityKind.BranchOverride =>
+                await ApplyBranchOverrideRowAsync(scope, target, row, payload, createdByName, details, ct),
+            _ => false
+        };
+    }
+
+    /// <summary>Resolves a food by name at apply time: created earlier in
+    /// this confirm first, then the store's products (fresh query, so rows
+    /// applied above are visible inside the transaction).</summary>
+    private async Task<Guid?> ResolveImportFoodIdAsync(
+        Scope scope, string productName, Dictionary<string, Guid> createdByName,
+        CancellationToken ct)
+    {
+        if (createdByName.TryGetValue(NormalizeMatchKey(productName), out var createdId))
+            return createdId;
+        return await MatchByNormalizedNameAsync(scope.Store.StoreId, productName, ct);
+    }
+
+    private async Task<bool> ApplyCategoryRowAsync(
+        Scope scope, CatalogMenu target, CatalogImportRow row,
+        CatalogImportEntityPayloadDto? payload,
+        Dictionary<string, Guid?> sectionCache, List<string> details, CancellationToken ct)
+    {
+        var name = CleanText(row.SectionName) ?? CleanText(row.ProductName);
+        if (name is null) return false;
+        var sections = await _db.MenuSections
+            .Where(x => x.MenuId == target.Id).ToListAsync(ct);
+        var existing = sections.FirstOrDefault(x =>
+            string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+        {
+            var created = await CreateSectionCoreAsync(scope, target.Id,
+                new CreateCatalogMenuSectionRequest(name, payload?.DisplayOrder ?? 0), ct);
+            if (!created.IsSuccess) return false;
+            sectionCache[name] = created.Value!.Id;
+            if (payload?.IsActive == false)
+            {
+                var createdRow = await _db.MenuSections.FirstAsync(
+                    x => x.Id == created.Value.Id, ct);
+                createdRow.IsActive = false;
+                Touch(createdRow);
+                TouchMenu(target);
+                await _db.SaveChangesAsync(ct);
+                details.Add($"Row {row.RowNumber}: group '{name}' was added turned off — foods in it will not show until you turn it on.");
+            }
+            return true;
+        }
+        sectionCache[name] = existing.Id;
+        var changed = false;
+        if (payload?.DisplayOrder is { } order && existing.DisplayOrder != order)
+        {
+            existing.DisplayOrder = order;
+            changed = true;
+        }
+        if (payload?.IsActive is { } active && existing.IsActive != active)
+        {
+            existing.IsActive = active;
+            changed = true;
+            details.Add(active
+                ? $"Row {row.RowNumber}: group '{name}' was turned on."
+                : $"Row {row.RowNumber}: group '{name}' was turned off — foods in it will not show until you turn it on.");
+        }
+        if (!changed)
+        {
+            details.Add($"Row {row.RowNumber}: group '{name}' already exists and was left as it is.");
+            return true;
+        }
+        Touch(existing);
+        TouchMenu(target);
+        StageAudit(scope.Store.StoreId, "catalog.import_category_updated",
+            "menu_section", existing.Id, name);
+        await _db.SaveChangesAsync(ct);
+        return true;
+    }
+
+    private async Task<bool> ApplyAddOnGroupRowAsync(
+        Scope scope, CatalogImportRow row, List<string> details, CancellationToken ct)
+    {
+        var spec = ReadModifierGroups(row).FirstOrDefault();
+        if (spec is null) return false;
+        var name = CleanText(row.ProductName) ?? CleanText(spec.Name);
+        if (name is null) return false;
+        var storeGroups = await _db.ModifierGroups
+            .Where(x => x.StoreId == scope.Store.StoreId)
+            .Include(x => x.Modifiers).ToListAsync(ct);
+        var existing = storeGroups
+            .Where(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(x => x.IsActive).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .FirstOrDefault();
+        if (existing is not null)
+        {
+            // Shared-group discipline: an existing group is never silently
+            // overwritten — missing choices are added, every other
+            // difference is reported, and the merchant is told the group
+            // is shared (editing it changes every food that uses it).
+            var assignedCount = await _db.ProductModifierGroups
+                .CountAsync(x => x.GroupId == existing.Id, ct);
+            var addedChoices = 0;
+            foreach (var modifier in spec.Modifiers ?? Array.Empty<CatalogImportModifierSpecDto>())
+            {
+                var modifierName = CleanText(modifier.Name);
+                if (modifierName is null
+                    || existing.Modifiers.Any(m => string.Equals(
+                        m.Name, modifierName, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                _db.Modifiers.Add(new CatalogModifier
+                {
+                    Id = Guid.NewGuid(), GroupId = existing.Id, Name = modifierName,
+                    PriceDelta = modifier.PriceDelta, DisplayOrder = modifier.DisplayOrder,
+                    IsActive = true, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                });
+                addedChoices++;
+            }
+            details.Add($"Row {row.RowNumber}: extras group '{name}' already exists"
+                + (assignedCount > 0
+                    ? $" and is shared by {assignedCount} food(s) — editing it changes every food that uses it."
+                    : ".")
+                + (addedChoices > 0
+                    ? $" {addedChoices} missing choice(s) were added; existing choices and rules were not changed."
+                    : " It was left as it is."));
+            ReportImportedGroupDifferences(details, row, name, existing, spec,
+                groupInactiveAlreadyReported: false);
+            if (addedChoices > 0)
+            {
+                StageAudit(scope.Store.StoreId, "catalog.import_group_updated",
+                    "modifier_group", existing.Id, $"{addedChoices} choice(s) added");
+                await _db.SaveChangesAsync(ct);
+            }
+            return true;
+        }
+        var groupRow = new CatalogModifierGroup
+        {
+            Id = Guid.NewGuid(), TenantId = scope.TenantId, StoreId = scope.Store.StoreId,
+            ProductId = null, Name = name, IsRequired = spec.IsRequired,
+            MinSelections = spec.MinSelections, MaxSelections = spec.MaxSelections,
+            DisplayOrder = spec.DisplayOrder, IsActive = true,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.ModifierGroups.Add(groupRow);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var modifier in spec.Modifiers ?? Array.Empty<CatalogImportModifierSpecDto>())
+        {
+            var modifierName = CleanText(modifier.Name);
+            if (modifierName is null || !seen.Add(modifierName)) continue;
+            _db.Modifiers.Add(new CatalogModifier
+            {
+                Id = Guid.NewGuid(), GroupId = groupRow.Id, Name = modifierName,
+                PriceDelta = modifier.PriceDelta, DisplayOrder = modifier.DisplayOrder,
+                IsActive = true, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            });
+        }
+        StageAudit(scope.Store.StoreId, "catalog.import_group_created",
+            "modifier_group", groupRow.Id, name);
+        await _db.SaveChangesAsync(ct);
+        return true;
+    }
+
+    private async Task<bool> ApplyAssignmentRowAsync(
+        Scope scope, CatalogImportRow row, CatalogImportEntityPayloadDto? payload,
+        Dictionary<string, Guid> createdByName, List<string> details, CancellationToken ct)
+    {
+        var groupName = CleanText(payload?.GroupName);
+        if (groupName is null) return false;
+        var productId = await ResolveImportFoodIdAsync(scope, row.ProductName, createdByName, ct);
+        if (productId is null) return false;
+        var group = (await _db.ModifierGroups.AsNoTracking()
+                .Where(x => x.StoreId == scope.Store.StoreId).ToListAsync(ct))
+            .Where(x => string.Equals(x.Name, groupName, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(x => x.IsActive).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .FirstOrDefault();
+        if (group is null) return false;
+        var already = await _db.ProductModifierGroups.AnyAsync(
+            x => x.ProductId == productId.Value && x.GroupId == group.Id, ct);
+        if (already)
+        {
+            details.Add($"Row {row.RowNumber}: '{row.ProductName}' already has extras group '{groupName}' — left as it is.");
+            return true;
+        }
+        var nextOrder = await _db.ProductModifierGroups
+            .Where(x => x.ProductId == productId.Value)
+            .Select(x => (int?)x.DisplayOrder).MaxAsync(ct) ?? -1;
+        _db.ProductModifierGroups.Add(new CatalogProductModifierGroup
+        {
+            Id = Guid.NewGuid(), ProductId = productId.Value, GroupId = group.Id,
+            DisplayOrder = nextOrder + 1, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        });
+        await BumpMenusContainingProductAsync(productId.Value, ct);
+        StageAudit(scope.Store.StoreId, "catalog.import_group_assigned",
+            "modifier_group", group.Id, row.ProductName);
+        await _db.SaveChangesAsync(ct);
+        var sharedCount = await _db.ProductModifierGroups
+            .CountAsync(x => x.GroupId == group.Id, ct);
+        if (sharedCount > 1)
+            details.Add($"Row {row.RowNumber}: extras group '{groupName}' is now shared by {sharedCount} foods — editing it changes every food that uses it.");
+        if (!group.IsActive)
+            details.Add($"Row {row.RowNumber}: extras group '{groupName}' is turned off; it was added to '{row.ProductName}' and stays off until turned on.");
+        return true;
+    }
+
+    private async Task<bool> ApplyDealRowAsync(
+        Scope scope, CatalogMenu target, CatalogImportRow row,
+        CatalogImportRowResolution resolution, CatalogImportEntityPayloadDto? payload,
+        Dictionary<string, Guid?> sectionCache, Dictionary<string, Guid> createdByName,
+        List<string> details, CancellationToken ct)
+    {
+        var components = new List<CatalogDealComponentRequest>();
+        foreach (var component in payload?.Components
+                     ?? Array.Empty<CatalogImportDealComponentSpecDto>())
+        {
+            var componentId = await ResolveImportFoodIdAsync(
+                scope, component.ProductName, createdByName, ct);
+            if (componentId is null) return false;
+            components.Add(new CatalogDealComponentRequest(componentId.Value, component.Quantity));
+        }
+        if (components.Count == 0) return false;
+
+        // A second deal row with the same name updates the first, exactly
+        // like product rows (createdByName) — never a duplicate deal.
+        if (resolution == CatalogImportRowResolution.AddNew
+            && createdByName.TryGetValue(NormalizeMatchKey(row.ProductName), out var createdId))
+        {
+            row.MatchedProductId = createdId;
+            resolution = CatalogImportRowResolution.UpdateMatched;
+        }
+
+        Guid dealId;
+        if (resolution == CatalogImportRowResolution.UpdateMatched
+            && row.MatchedProductId is { } matchedId)
+        {
+            var current = await ProductRowAsync(scope, matchedId, ct);
+            if (current is null) return false;
+            var updated = await UpdateProductCoreAsync(scope, matchedId,
+                new UpdateCatalogProductRequest(
+                    row.ProductName,
+                    row.Description ?? current.Description,
+                    row.ImageUrl ?? current.ImageUrl,
+                    row.Price ?? current.BasePrice, current.Currency,
+                    row.PrepNotes ?? current.PrepNotes,
+                    DiscountEnabled: payload?.DiscountEnabled ?? current.DiscountEnabled,
+                    DiscountType: payload?.DiscountEnabled is null
+                        ? current.DiscountType : payload.DiscountType,
+                    DiscountValue: payload?.DiscountEnabled is null
+                        ? current.DiscountValue : payload.DiscountValue,
+                    IsDeal: true, DealComponents: components), ct);
+            if (!updated.IsSuccess)
+            {
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': the deal could not be updated — {updated.Failure!.Message}");
+                return false;
+            }
+            dealId = matchedId;
+        }
+        else
+        {
+            var created = await CreateProductCoreAsync(scope, new CreateCatalogProductRequest(
+                row.ProductName, row.Description, row.ImageUrl, row.Price,
+                PrepNotes: row.PrepNotes,
+                DiscountEnabled: payload?.DiscountEnabled ?? false,
+                DiscountType: payload?.DiscountType,
+                DiscountValue: payload?.DiscountValue,
+                IsDeal: true, DealComponents: components), ct);
+            if (!created.IsSuccess)
+            {
+                details.Add($"Row {row.RowNumber} '{row.ProductName}': the deal could not be added — {created.Failure!.Message}");
+                return false;
+            }
+            dealId = created.Value!.Id;
+            createdByName[NormalizeMatchKey(row.ProductName)] = dealId;
+        }
+        if (ReadCandidates(row).Count > 0 || ReadModifierGroups(row).Count > 0)
+            details.Add($"Row {row.RowNumber} '{row.ProductName}': this is a deal, so its imported sizes/add-on groups were skipped — deals have none.");
+        return await PlaceOnMenuAsync(scope, target, dealId, row, sectionCache,
+            updatePlacementPrice: resolution == CatalogImportRowResolution.UpdateMatched, ct);
+    }
+
+    private async Task<bool> ApplyDiscountRowAsync(
+        Scope scope, CatalogImportRow row, CatalogImportEntityPayloadDto? payload,
+        Dictionary<string, Guid> createdByName, List<string> details, CancellationToken ct)
+    {
+        var productId = await ResolveImportFoodIdAsync(scope, row.ProductName, createdByName, ct);
+        if (productId is null) return false;
+        var current = await ProductRowAsync(scope, productId.Value, ct);
+        if (current is null) return false;
+        var enabled = payload?.DiscountEnabled ?? true;
+        var updated = await UpdateProductCoreAsync(scope, productId.Value,
+            new UpdateCatalogProductRequest(
+                current.Name, current.Description, current.ImageUrl,
+                current.BasePrice, current.Currency, current.PrepNotes,
+                DiscountEnabled: enabled,
+                DiscountType: enabled ? payload?.DiscountType : payload?.DiscountType,
+                DiscountValue: enabled ? payload?.DiscountValue : payload?.DiscountValue,
+                IsDeal: current.IsDeal,
+                DealComponents: current.IsDeal
+                    ? (await DealComponentDtosAsync(new[] { productId.Value }, ct))
+                        .GetValueOrDefault(productId.Value)?
+                        .Select(c => new CatalogDealComponentRequest(c.ComponentProductId, c.Quantity))
+                        .ToArray()
+                    : null), ct);
+        if (!updated.IsSuccess)
+        {
+            details.Add($"Row {row.RowNumber} '{row.ProductName}': the discount could not be set — {updated.Failure!.Message}");
+            return false;
+        }
+        details.Add(enabled
+            ? $"Row {row.RowNumber}: discount set on '{row.ProductName}'."
+            : $"Row {row.RowNumber}: discount turned off on '{row.ProductName}'.");
+        return true;
+    }
+
+    private async Task<bool> ApplyBranchOverrideRowAsync(
+        Scope scope, CatalogMenu target, CatalogImportRow row,
+        CatalogImportEntityPayloadDto? payload,
+        Dictionary<string, Guid> createdByName, List<string> details, CancellationToken ct)
+    {
+        if (_branches is null) return false;
+        var branches = (await _branches.ListBranchesAsync(scope.TenantId, ct))
+            .Where(b => b.StoreId == scope.Store.StoreId).ToArray();
+        var branch = ResolveImportBranch(branches, payload);
+        if (branch is null) return false;
+        var productId = await ResolveImportFoodIdAsync(scope, row.ProductName, createdByName, ct);
+        if (productId is null) return false;
+        var placements = await _db.MenuItems.AsNoTracking()
+            .Where(x => x.MenuId == target.Id && x.ProductId == productId.Value)
+            .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Id).ToListAsync(ct);
+        var placement = placements.FirstOrDefault();
+        if (CleanText(row.SectionName) is { } sectionName)
+        {
+            var sectionIds = await _db.MenuSections.AsNoTracking()
+                .Where(x => x.MenuId == target.Id).ToListAsync(ct);
+            var section = sectionIds.FirstOrDefault(x =>
+                string.Equals(x.Name, sectionName, StringComparison.OrdinalIgnoreCase));
+            placement = placements.FirstOrDefault(x => x.SectionId == section?.Id) ?? placement;
+        }
+        if (placement is null) return false;
+
+        var isAvailable = payload?.IsAvailable ?? true;
+        var existing = await _db.BranchItemOverrides.FirstOrDefaultAsync(
+            x => x.MenuItemId == placement.Id && x.BranchId == branch.BranchId, ct);
+        if (existing is not null
+            && existing.Price == row.Price && existing.IsAvailable == isAvailable)
+        {
+            details.Add($"Row {row.RowNumber}: '{row.ProductName}' at branch '{branch.Name}' already has these settings — left as it is.");
+            return true;
+        }
+        if (existing is null)
+        {
+            existing = new CatalogBranchItemOverride
+            {
+                Id = Guid.NewGuid(), MenuItemId = placement.Id, BranchId = branch.BranchId,
+                CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            };
+            _db.BranchItemOverrides.Add(existing);
+        }
+        else
+        {
+            existing.UpdatedAtUtc = UtcNow;
+            existing.UpdatedBy = ActorId;
+            existing.ConcurrencyStamp = Guid.NewGuid();
+        }
+        existing.Price = row.Price;
+        existing.IsAvailable = isAvailable;
+        TouchMenu(target);
+        StageAudit(scope.Store.StoreId, "catalog.import_branch_override_set",
+            "branch_item_override", existing.Id,
+            $"{row.ProductName} @ {branch.Name}");
+        await _db.SaveChangesAsync(ct);
+        return true;
     }
 
     /// <summary>The row's modifier-group spec (B-22) becomes the product's
@@ -1269,6 +2226,12 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
         if (prepNotes is not null && prepNotes.Trim().Length > 1000)
             return "The prep notes are longer than 1000 characters.";
+        // CTO-03 per-row caps, as row errors: counts beyond these stage
+        // visibly wrong instead of making confirm write unbounded rows.
+        if (candidates is { Count: > MaxVariantCandidatesPerRow })
+            return $"This row has {candidates.Count} size columns; at most {MaxVariantCandidatesPerRow} sizes can be brought in for one food. Please remove the extra size columns.";
+        if (modifierGroups is { Count: > MaxModifierGroupsPerRow })
+            return $"This row has {modifierGroups.Count} extras groups; at most {MaxModifierGroupsPerRow} can be brought in for one food.";
         if (modifierGroups is not null)
         {
             foreach (var group in modifierGroups)
@@ -1278,6 +2241,8 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                         group.MinSelections, group.MaxSelections) is { } groupError)
                     return groupError;
                 if (group.Modifiers is null) continue;
+                if (group.Modifiers.Count > MaxModifiersPerGroup)
+                    return $"Extras group '{group.Name}' has {group.Modifiers.Count} choices; at most {MaxModifiersPerGroup} choices can be brought in for one group.";
                 foreach (var modifier in group.Modifiers)
                 {
                     if (modifier is null) return "A modifier in the row is missing.";
@@ -1326,6 +2291,185 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             }
         }
         return null;
+    }
+
+    /// <summary>CTO-02: the storable shape of an entity payload — names
+    /// cleaned (formula prefix reversed like every imported text cell),
+    /// blank legs dropped to null. Validation flags anything unfaithful;
+    /// this only normalizes what is written.</summary>
+    private static CatalogImportEntityPayloadDto? CleanEntityPayload(
+        CatalogImportEntityPayloadDto? payload)
+    {
+        if (payload is null) return null;
+        string? Clean(string? value)
+            => CleanText(value) is { } text
+                ? DenormalizeSpreadsheetFormula(text) : null;
+        return payload with
+        {
+            GroupName = Clean(payload.GroupName),
+            BranchCode = Clean(payload.BranchCode),
+            BranchName = Clean(payload.BranchName),
+            Components = payload.Components?.Select(c => c is null
+                ? new CatalogImportDealComponentSpecDto(string.Empty, 0)
+                : new CatalogImportDealComponentSpecDto(
+                    Clean(c.ProductName) ?? string.Empty, c.Quantity)).ToArray()
+        };
+    }
+
+    /// <summary>Reads a staged row's entity payload back (the
+    /// ReadModifierGroups discipline: malformed JSON reads as no payload,
+    /// never an exception on a review read).</summary>
+    private static CatalogImportEntityPayloadDto? ReadEntityPayload(CatalogImportRow row)
+    {
+        if (string.IsNullOrWhiteSpace(row.EntityPayloadJson)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<CatalogImportEntityPayloadDto>(row.EntityPayloadJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// CTO-02 staging validation for non-product rows: the same discipline
+    /// as <see cref="ValidateImportRow"/> — a bad row stages with a plain
+    /// error the merchant fixes or skips, never a wholesale rejection and
+    /// never a silent loss at confirm. Reference existence (does that
+    /// food/group/branch exist?) is NOT checked here: the referenced food
+    /// may be defined by another row of the same file, so references are
+    /// resolved whole at confirm (ValidateEntityReferencesAsync).
+    /// Category-mandatory holds for deals exactly as for foods.
+    /// </summary>
+    private static string? ValidateEntityRow(
+        CatalogImportEntityKind kind, string? sectionName, string productName,
+        string? description, decimal? price, string? imageUrl, string? prepNotes,
+        IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups,
+        CatalogImportEntityPayloadDto? payload)
+    {
+        if (!Enum.IsDefined(kind))
+            return "This row's kind is not recognised. Please send the list again from the import page.";
+        if (payload is not null
+            && JsonSerializer.Serialize(payload).Length > MaxEntityPayloadBytes)
+            return "This row carries too much detail to bring in. Please shorten it and send the list again.";
+        if (description is not null && description.Trim().Length > 100)
+            return "The description is longer than 100 characters.";
+        if (prepNotes is not null && prepNotes.Trim().Length > 1000)
+            return "The prep notes are longer than 1000 characters.";
+        if (!IsAcceptableImageUrl(imageUrl))
+            return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
+
+        string? MoneyError(string label)
+        {
+            if (price is < 0) return $"The {label} is negative.";
+            if (price is > MaxMoney) return $"The {label} is larger than the supported maximum.";
+            if (price is { } value && decimal.Round(value, 2) != value)
+                return $"The {label} must have at most two decimal places.";
+            return null;
+        }
+
+        switch (kind)
+        {
+            case CatalogImportEntityKind.Category:
+            {
+                var name = CleanText(sectionName) ?? CleanText(productName);
+                if (name is null) return "The group name is missing.";
+                if (name.Length > 120) return "The group name is longer than 120 characters.";
+                if (payload?.DisplayOrder is < 0)
+                    return "The group order cannot be negative.";
+                return null;
+            }
+            case CatalogImportEntityKind.AddOnGroup:
+            {
+                var name = CleanText(productName);
+                if (name is null) return "The extras group name is missing.";
+                if (name.Length > 160) return "The extras group name is longer than 160 characters.";
+                var spec = modifierGroups?.FirstOrDefault();
+                if (spec is null)
+                    return "This extras group has no choices. Write at least one choice with its price.";
+                if (modifierGroups is { Count: > 1 })
+                    return "One row brings in one extras group. Please put each extras group on its own row.";
+                if (ValidateGroup(spec.Name, spec.IsRequired,
+                        spec.MinSelections, spec.MaxSelections) is { } groupError)
+                    return groupError;
+                if (spec.Modifiers is null || spec.Modifiers.Count == 0)
+                    return "This extras group has no choices. Write at least one choice with its price.";
+                if (spec.Modifiers.Count > MaxModifiersPerGroup)
+                    return $"This extras group has {spec.Modifiers.Count} choices; at most {MaxModifiersPerGroup} choices can be brought in for one group.";
+                foreach (var modifier in spec.Modifiers)
+                {
+                    if (modifier is null) return "A choice in the row is missing.";
+                    if (ValidateNamedPrice(modifier.Name, modifier.PriceDelta) is { } modifierError)
+                        return modifierError;
+                }
+                return null;
+            }
+            case CatalogImportEntityKind.AddOnAssignment:
+                if (CleanText(payload?.GroupName) is null)
+                    return "The extras group name is missing.";
+                if (CleanText(productName) is null)
+                    return "The food name is missing — write which food gets these extras.";
+                return null;
+            case CatalogImportEntityKind.Deal:
+            {
+                // Owner rule 2026-12-16 holds for deals too: no group, no deal.
+                if (string.IsNullOrWhiteSpace(sectionName))
+                    return "The group is missing. Write a group for this deal.";
+                if (sectionName.Trim().Length > 120)
+                    return "The section name is longer than 120 characters.";
+                if (CleanText(productName) is null) return "The deal name is missing.";
+                if (productName.Trim().Length > 160)
+                    return "The deal name is longer than 160 characters.";
+                if (MoneyError("deal price") is { } dealPriceError) return dealPriceError;
+                var components = payload?.Components;
+                if (components is null || components.Count == 0)
+                    return "This deal has nothing in it. Write the foods inside the deal, like “2 x Chicken Burger”.";
+                if (components.Count > MaxDealComponentsPerRow)
+                    return $"This deal lists {components.Count} foods; at most {MaxDealComponentsPerRow} different foods can be brought in for one deal.";
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var total = 0;
+                foreach (var component in components)
+                {
+                    var componentName = CleanText(component?.ProductName);
+                    if (componentName is null)
+                        return "One food inside this deal has no name.";
+                    if (componentName.Length > 160)
+                        return "A food name inside this deal is longer than 160 characters.";
+                    if (string.Equals(componentName, CleanText(productName),
+                            StringComparison.OrdinalIgnoreCase))
+                        return "A deal cannot contain itself.";
+                    if (!seen.Add(componentName))
+                        return $"'{componentName}' is listed twice in this deal. Write it once with its full quantity.";
+                    if (component!.Quantity is < 1 or > 20)
+                        return $"The quantity of '{componentName}' in this deal must be between 1 and 20.";
+                    total += component.Quantity;
+                }
+                if (total < 2)
+                    return "A deal must contain at least 2 items in total.";
+                return null;
+            }
+            case CatalogImportEntityKind.Discount:
+            {
+                if (CleanText(productName) is null)
+                    return "The food name is missing — write which food gets this discount.";
+                var enabled = payload?.DiscountEnabled ?? true;
+                return ValidateDiscount(enabled, payload?.DiscountType, payload?.DiscountValue);
+            }
+            case CatalogImportEntityKind.BranchOverride:
+            {
+                if (CleanText(productName) is null)
+                    return "The food name is missing — write which food this branch price is for.";
+                if (CleanText(payload?.BranchCode) is null
+                    && CleanText(payload?.BranchName) is null)
+                    return "The branch is missing. Write the branch name or code.";
+                if (price is null && payload?.IsAvailable is null)
+                    return "This row sets nothing — write a branch price, or whether the branch sells this food.";
+                return MoneyError("branch price");
+            }
+            default:
+                return "This row's kind is not recognised. Please send the list again from the import page.";
+        }
     }
 
     private static IReadOnlyList<CatalogImportVariantCandidateDto> ReadCandidates(CatalogImportRow row)
@@ -1391,7 +2535,8 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             row.Id, row.SheetName, row.RowNumber, row.SectionName, row.ProductName, row.Description, row.Price, row.PriceIsFormula, candidates, row.Resolution,
             row.MatchedProductId, row.AcceptVariants, row.Error,
             row.ImageUrl, groups, row.PrepNotes,
-            warnings.Count > 0 ? warnings.ToArray() : null);
+            warnings.Count > 0 ? warnings.ToArray() : null,
+            row.EntityKind, ReadEntityPayload(row));
     }
 
     // ---------------------------------------------------------------------------
@@ -1407,7 +2552,10 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // the CSV parser leaves them null (it has no source columns for them).
         string? ImageUrl = null,
         IReadOnlyList<CatalogImportModifierGroupSpecDto>? ModifierGroups = null,
-        string? PrepNotes = null);
+        string? PrepNotes = null,
+        // CTO-02: the row's kind + legs; the CSV parser stages Product.
+        CatalogImportEntityKind EntityKind = CatalogImportEntityKind.Product,
+        CatalogImportEntityPayloadDto? Entity = null);
 
     /// <summary>The parse outcome: rows, or the failure code that rejects the file.</summary>
     internal sealed record ParsedWorkbook(IReadOnlyList<ParsedImportRow>? Rows, string? FailureCode);

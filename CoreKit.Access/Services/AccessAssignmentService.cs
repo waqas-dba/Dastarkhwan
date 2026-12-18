@@ -106,7 +106,7 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
         // are authorization/state and are retained verbatim.
         var validation = await _setRolesValidator.ValidateAsync(request, ct);
         if (!validation.IsValid)
-            return AccessErrors.Validation(validation.Errors[0].ErrorMessage);
+            return AccessErrors.Validation(validation);
         if (userId == Guid.Empty)
             return AccessErrors.Validation("A user id is required.");
         var member = await _membership.FindAsync(scope, userId, ct);

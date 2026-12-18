@@ -92,19 +92,19 @@ public sealed partial class CatalogService
         if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
             return Fail<CatalogBranchItemOverrideDto>(
                 "catalog.not_found", "Branch was not found.", 404);
-        // B6: a branch override carries ONE price, but a sized item charges
-        // the chosen variant's absolute price at every branch — an override
-        // price leg could only display a price checkout never charges. The
-        // data model has no per-variant branch price, so the price leg is
-        // refused for sized items with the reason named; the availability
-        // leg (Price null) stays available, exactly as the menu editor
-        // already presents it.
+        // B6/Q-09: a branch override carries ONE price, but a sized item
+        // charges the chosen size's price — the store size price, or that
+        // size's branch price (CatalogBranchVariantOverride) where set. An
+        // item-level override price leg could only display a price
+        // checkout never charges, so it is refused for sized items with
+        // the size-price path named; the availability leg (Price null)
+        // stays available.
         if (request.Price is not null
             && await _db.ProductVariants.AnyAsync(
                 x => x.ProductId == item.ProductId && x.IsActive, ct))
             return Fail<CatalogBranchItemOverrideDto>(
                 "catalog.validation",
-                "A branch price cannot be set for an item with sizes: each size keeps its own price at every branch. You can still set whether this branch sells it.");
+                "A single branch price cannot be set for an item with sizes: set each size's price at this branch instead. You can still set whether this branch sells it.");
 
         var row = await _db.BranchItemOverrides.FirstOrDefaultAsync(
             x => x.MenuItemId == item.Id && x.BranchId == branchId, ct);
@@ -243,6 +243,156 @@ public sealed partial class CatalogService
         if (await TrySaveAsync<CatalogMenuDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
     }
+
+
+    // ---------------------------------------------------------------------------
+    // Branch size prices (Q-09): one branch's different absolute price for
+    // one size. The branch choice-price pattern applied to variants: the
+    // row replaces the size's store price at that branch only, frozen at
+    // publish; clearing returns the size to the one store price.
+    // ---------------------------------------------------------------------------
+
+    public async Task<CatalogResult<IReadOnlyList<CatalogBranchVariantOverrideDto>>>
+        ListBranchVariantOverridesAsync(Guid branchId, CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<IReadOnlyList<CatalogBranchVariantOverrideDto>>(
+            CatalogPermissionNames.View, fresh: false, ct);
+        if (failure is not null) return failure;
+        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+            return Fail<IReadOnlyList<CatalogBranchVariantOverrideDto>>(
+                "catalog.not_found", "Branch was not found.", 404);
+        // D-153: a branch-only viewer reads only their branch's prices.
+        if (_branchGuard is not null && !IsSystemCall
+            && !await _branchGuard.HasPermissionForBranchAsync(
+                branchId, CatalogPermissionNames.View, fresh: false, ct))
+            return Fail<IReadOnlyList<CatalogBranchVariantOverrideDto>>(
+                ForbiddenCode, ForbiddenMessage, 403);
+        var rows = await _db.BranchVariantOverrides.AsNoTracking()
+            .Where(x => x.BranchId == branchId
+                && x.Variant.Product.StoreId == scope!.Store.StoreId)
+            .Include(x => x.Variant)
+            .OrderBy(x => x.Variant.ProductId).ThenBy(x => x.Variant.DisplayOrder)
+            .ThenBy(x => x.VariantId)
+            .ToListAsync(ct);
+        return CatalogResult<IReadOnlyList<CatalogBranchVariantOverrideDto>>.Success(
+            rows.Select(row => ToBranchVariantOverrideDto(row)).ToArray());
+    }
+
+    public async Task<CatalogResult<CatalogBranchVariantOverrideDto>> SetBranchVariantPriceAsync(
+        Guid branchId, Guid variantId, SetCatalogBranchVariantPriceRequest request,
+        CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<CatalogBranchVariantOverrideDto>(
+            CatalogPermissionNames.Manage, fresh: true, ct, branchIds: new[] { branchId });
+        if (failure is not null) return failure;
+        if (request is null)
+            return Fail<CatalogBranchVariantOverrideDto>(
+                "catalog.validation", "Branch size price details are required.");
+        if (ValidateMoney(request.Price, "price") is { } moneyError)
+            return Fail<CatalogBranchVariantOverrideDto>("catalog.validation", moneyError);
+        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+            return Fail<CatalogBranchVariantOverrideDto>(
+                "catalog.not_found", "Branch was not found.", 404);
+        var variant = await _db.ProductVariants
+            .Include(x => x.Product)
+            .FirstOrDefaultAsync(x => x.Id == variantId
+                && x.Product.StoreId == scope!.Store.StoreId, ct);
+        if (variant is null)
+            return Fail<CatalogBranchVariantOverrideDto>(
+                "catalog.not_found", "Size was not found.", 404);
+
+        var row = await _db.BranchVariantOverrides.FirstOrDefaultAsync(
+            x => x.VariantId == variantId && x.BranchId == branchId, ct);
+        if (request.ConcurrencyStamp is { } suppliedStamp
+            && (row is null || suppliedStamp != row.ConcurrencyStamp))
+            return ConcurrencyConflict<CatalogBranchVariantOverrideDto>();
+        // BE-15: identical replace — no revision bump, no audit.
+        if (row is not null && row.Price == request.Price)
+            return CatalogResult<CatalogBranchVariantOverrideDto>.Success(
+                ToBranchVariantOverrideDto(row, variant.ProductId));
+        var priceChanged = row is not null;
+        var oldPrice = row?.Price;
+        var isNew = row is null;
+        if (isNew)
+        {
+            row = new CatalogBranchVariantOverride
+            {
+                Id = Guid.NewGuid(), VariantId = variantId, BranchId = branchId,
+                CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            };
+            _db.BranchVariantOverrides.Add(row);
+        }
+        row!.Price = request.Price;
+        if (!isNew) Touch(row);
+        await BumpMenusContainingProductsAsync(new[] { variant.ProductId }, ct);
+        StageAudit(scope!.Store.StoreId,
+            priceChanged ? "catalog.branch_variant_price_changed" : "catalog.branch_variant_price_set",
+            "branch_variant_override", row.Id,
+            priceChanged
+                ? $"price {FormatNullableMoney(oldPrice)} -> {FormatMoney(request.Price)}"
+                : null);
+        try
+        {
+            if (await TrySaveAsync<CatalogBranchVariantOverrideDto>(ct) is { } conflict)
+                return conflict;
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // A concurrent set won the (VariantId, BranchId) unique index;
+            // the caller's intent is an upsert, so answer with the winning row.
+            _db.ChangeTracker.Clear();
+            var winner = await _db.BranchVariantOverrides.AsNoTracking()
+                .Include(x => x.Variant)
+                .SingleAsync(x => x.VariantId == variantId && x.BranchId == branchId, ct);
+            return CatalogResult<CatalogBranchVariantOverrideDto>.Success(
+                ToBranchVariantOverrideDto(winner));
+        }
+        return CatalogResult<CatalogBranchVariantOverrideDto>.Success(
+            ToBranchVariantOverrideDto(row, variant.ProductId));
+    }
+
+    public async Task<CatalogResult<bool>> ClearBranchVariantPriceAsync(
+        Guid branchId, Guid variantId, Guid? concurrencyStamp = null,
+        CancellationToken ct = default)
+    {
+        var (failure, scope) = await ResolveScopeAsync<bool>(
+            CatalogPermissionNames.Manage, fresh: true, ct, branchIds: new[] { branchId });
+        if (failure is not null) return failure;
+        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+            return Fail<bool>("catalog.not_found", "Branch was not found.", 404);
+        var variant = await _db.ProductVariants
+            .Include(x => x.Product)
+            .FirstOrDefaultAsync(x => x.Id == variantId
+                && x.Product.StoreId == scope!.Store.StoreId, ct);
+        if (variant is null)
+            return Fail<bool>("catalog.not_found", "Size was not found.", 404);
+
+        var row = await _db.BranchVariantOverrides.FirstOrDefaultAsync(
+            x => x.VariantId == variantId && x.BranchId == branchId, ct);
+        if (row is not null && CheckStamp<bool>(concurrencyStamp, row.ConcurrencyStamp) is { } stale)
+            return stale;
+        // Clearing a price that does not exist is an idempotent no-op: the
+        // size already charges the one store price at this branch.
+        if (row is null) return CatalogResult<bool>.Success(false);
+        _db.BranchVariantOverrides.Remove(row);
+        await BumpMenusContainingProductsAsync(new[] { variant.ProductId }, ct);
+        StageAudit(scope!.Store.StoreId, "catalog.branch_variant_price_cleared",
+            "branch_variant_override", row.Id, null);
+        if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
+        return CatalogResult<bool>.Success(true);
+    }
+
+    private void Touch(CatalogBranchVariantOverride row)
+    {
+        row.UpdatedAtUtc = UtcNow;
+        row.UpdatedBy = ActorId;
+        row.ConcurrencyStamp = Guid.NewGuid();
+    }
+
+    private static CatalogBranchVariantOverrideDto ToBranchVariantOverrideDto(
+        CatalogBranchVariantOverride row, Guid? productId = null) => new(
+        row.Id, row.VariantId, productId ?? row.Variant.ProductId, row.BranchId,
+        row.Price, row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
 
     /// <summary>
     /// Resolves a branch through Store's resolver contract and confirms it belongs

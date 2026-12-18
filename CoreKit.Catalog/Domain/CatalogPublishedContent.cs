@@ -64,8 +64,29 @@ public sealed record CatalogPublishedItem(
 public sealed record CatalogPublishedDealComponent(
     Guid ProductId, string Name, int Quantity, decimal? UnitPrice);
 
-/// <summary>One frozen variant: id (order lines reference it), display identity, absolute price.</summary>
-public sealed record CatalogPublishedVariant(Guid VariantId, string Name, decimal Price);
+/// <summary>One frozen variant: id (order lines reference it), display identity, absolute price.
+/// BranchPrices (Q-09) freezes each branch's different price for this
+/// size; appended optional so older snapshots deserialize as one store
+/// price everywhere.</summary>
+public sealed record CatalogPublishedVariant(Guid VariantId, string Name, decimal Price,
+    IReadOnlyList<CatalogPublishedBranchPrice>? BranchPrices = null);
+
+/// <summary>One frozen branch size price: at this branch the size costs
+/// Price instead of the store size price.</summary>
+public sealed record CatalogPublishedBranchPrice(Guid BranchId, decimal Price);
+
+/// <summary>The one effective-size-price rule every surface composes: a
+/// branch context with a frozen branch size price charges that; every
+/// other context charges the store size price. Public menu, staff menu
+/// and order validation all route through here so display == charge.</summary>
+public static class CatalogPublishedVariantPricing
+{
+    public static decimal EffectivePrice(CatalogPublishedVariant variant, Guid? branchId)
+        => branchId is { } id
+            ? variant.BranchPrices?.FirstOrDefault(x => x.BranchId == id)?.Price
+                ?? variant.Price
+            : variant.Price;
+}
 
 /// <summary>One frozen modifier group with its selection rules and active modifiers.</summary>
 public sealed record CatalogPublishedModifierGroup(
@@ -149,7 +170,8 @@ public static class CatalogPublishedContentSerializer
             => item is not null && item.Name is not null && item.Currency is not null
                 && item.Variants is not null && item.ModifierGroups is not null
                 && item.BranchOverrides is not null
-                && item.Variants.All(v => v is not null && v.Name is not null)
+                && item.Variants.All(v => v is not null && v.Name is not null
+                    && (v.BranchPrices is null || v.BranchPrices.All(b => b is not null)))
                 && item.BranchOverrides.All(o => o is not null)
                 && item.ModifierGroups.All(g => g is not null && g.Name is not null
                     && g.Modifiers is not null

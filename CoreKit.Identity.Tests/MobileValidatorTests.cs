@@ -136,3 +136,33 @@ public sealed class MobileValidatorTests
         Assert.Null(MobileValidator.Normalize("030012345٦٧"));
     }
 }
+
+/// <summary>
+/// Q-16 (L10-14/L10-10): the shared kernel behind Identity/Orders/Store
+/// phone normalization and the Store/Catalog currency registry.
+/// Behaviour pinned identical to the copies it replaced.
+/// </summary>
+public sealed class SharedKernelTests
+{
+    [Theory]
+    [InlineData("03001234567", "+923001234567")]
+    [InlineData("923001234567", "+923001234567")]
+    [InlineData("+92 300 1234567", "+923001234567")]
+    [InlineData("04235781234", null)] // landline
+    [InlineData("+14155552671", null)] // foreign
+    [InlineData("+03001234567", null)] // plus with local trunk
+    [InlineData(null, null)]
+    public void PhoneNumbers_normalizes_pakistani_mobiles_only(string? input, string? expected)
+        => Assert.Equal(expected, CoreKit.Shared.PhoneNumbers.Normalize(input));
+
+    [Fact]
+    public void Currencies_registry_is_pkr_only_with_two_minor_digits()
+    {
+        Assert.True(CoreKit.Shared.Currencies.IsSupported("PKR"));
+        Assert.False(CoreKit.Shared.Currencies.IsSupported("USD"));
+        Assert.False(CoreKit.Shared.Currencies.IsSupported(null));
+        Assert.Equal("PKR", CoreKit.Shared.Currencies.Normalize(null));
+        Assert.Equal("PKR", CoreKit.Shared.Currencies.Normalize(" pkr "));
+        Assert.Equal(2, CoreKit.Shared.Currencies.MinorUnitDigits("PKR"));
+    }
+}

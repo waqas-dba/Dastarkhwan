@@ -46,7 +46,7 @@ public sealed class DeliveryOptions
 /// inside ANY active zone = eligible (edge counts inside); zones exist
 /// but none active = fail closed; no zones at all = the legacy
 /// radius/polygon area if one is configured, else fail closed —
-/// never address-only/unlimited (E-04).
+/// never address-only/unlimited (E-04/OB-06).
 /// </summary>
 public sealed partial class DeliveryService
 {
@@ -126,6 +126,27 @@ public sealed partial class DeliveryService
         return (branch, null);
     }
 
+    /// <summary>OB-06 keep-complete: on an OPEN branch with delivery
+    /// on, the last turned-on delivery area may not be deleted or
+    /// switched off — delivery would show yet refuse every address.
+    /// Turn another area on, turn delivery off, or suspend first.
+    /// Draft/Suspended branches and delivery-off branches are
+    /// unrestricted.</summary>
+    private async Task<DeliveryResult<T>?> LastActiveAreaFailureAsync<T>(
+        Guid tenantId, DeliveryBranchFactsDto branch, Guid zoneId, CancellationToken ct)
+    {
+        if (!branch.IsBranchActive) return null;
+        var settings = await SettingsRowAsync(tenantId, branch.BranchId, tracking: false, ct);
+        if (settings?.Enabled != true) return null;
+        var otherActive = await _db.Zones.IgnoreQueryFilters().AnyAsync(
+            x => x.TenantId == tenantId && x.BranchId == branch.BranchId
+                 && x.IsActive && x.Id != zoneId, ct);
+        return otherActive
+            ? null
+            : Fail<T>("delivery.incomplete",
+                "This is the only delivery area turned on, and delivery is on for this open branch. Turn another area on first, turn delivery off, or suspend the branch.", 409);
+    }
+
     private static DeliveryResult<T>? ZoneClosedFailure<T>(DeliveryBranchFactsDto branch)
         => branch.IsStoreClosed
             ? Fail<T>("delivery.invalid_transition",
@@ -158,9 +179,10 @@ public sealed partial class DeliveryService
     public async Task<DeliveryResult<DeliveryZoneDto>> CreateZoneAsync(
         Guid branchId, CreateDeliveryZoneRequest request, CancellationToken ct = default)
     {
-        var (tenantId, failure) = await PreambleAsync<DeliveryZoneDto>(
-            DeliveryPermissionNames.SettingsManage, fresh: true, ct);
+        var (tenantId, failure) = await PreambleAnyAsync<DeliveryZoneDto>(
+            new[] { DeliveryPermissionNames.SettingsManage, DeliveryPermissionNames.BranchManage }, ct, fresh: true);
         if (failure is not null) return failure;
+        if (await GuardBranchWriteAsync<DeliveryZoneDto>(branchId, ct) is { } writeGuard) return writeGuard;
         if (request is null)
             return Fail<DeliveryZoneDto>("delivery.validation", "Delivery area details are required.");
         if (await FirstValidationErrorAsync(_createZoneValidator, request, ct) is { } validation)
@@ -222,9 +244,10 @@ public sealed partial class DeliveryService
     public async Task<DeliveryResult<DeliveryZoneDto>> UpdateZoneAsync(
         Guid branchId, Guid zoneId, UpdateDeliveryZoneRequest request, CancellationToken ct = default)
     {
-        var (tenantId, failure) = await PreambleAsync<DeliveryZoneDto>(
-            DeliveryPermissionNames.SettingsManage, fresh: true, ct);
+        var (tenantId, failure) = await PreambleAnyAsync<DeliveryZoneDto>(
+            new[] { DeliveryPermissionNames.SettingsManage, DeliveryPermissionNames.BranchManage }, ct, fresh: true);
         if (failure is not null) return failure;
+        if (await GuardBranchWriteAsync<DeliveryZoneDto>(branchId, ct) is { } writeGuard) return writeGuard;
         if (request is null)
             return Fail<DeliveryZoneDto>("delivery.validation", "Delivery area details are required.");
         if (await FirstValidationErrorAsync(_updateZoneValidator, request, ct) is { } validation)
@@ -246,6 +269,9 @@ public sealed partial class DeliveryService
                 grandfatheredDistinct: storedDistinct,
                 grandfatheredRadiusKm: zone.RadiusKm ?? 0m) is { } shapeProblem)
             return Fail<DeliveryZoneDto>("delivery.validation", shapeProblem);
+        if (zone.IsActive && !request.IsActive
+            && await LastActiveAreaFailureAsync<DeliveryZoneDto>(tenantId, branch!, zoneId, ct) is { } lastArea)
+            return lastArea;
         zone.Name = request.Name.Trim();
         zone.ShapeType = shape;
         zone.PolygonJson = shape == DeliveryZoneShapeTypes.Polygon
@@ -263,9 +289,10 @@ public sealed partial class DeliveryService
     public async Task<DeliveryResult<DeliveryZoneDto>> SetZoneActiveAsync(
         Guid branchId, Guid zoneId, bool isActive, CancellationToken ct = default)
     {
-        var (tenantId, failure) = await PreambleAsync<DeliveryZoneDto>(
-            DeliveryPermissionNames.SettingsManage, fresh: true, ct);
+        var (tenantId, failure) = await PreambleAnyAsync<DeliveryZoneDto>(
+            new[] { DeliveryPermissionNames.SettingsManage, DeliveryPermissionNames.BranchManage }, ct, fresh: true);
         if (failure is not null) return failure;
+        if (await GuardBranchWriteAsync<DeliveryZoneDto>(branchId, ct) is { } writeGuard) return writeGuard;
         var (branch, branchFailure) = await ZoneBranchAsync<DeliveryZoneDto>(tenantId, branchId, ct);
         if (branchFailure is not null) return branchFailure;
         if (ZoneClosedFailure<DeliveryZoneDto>(branch!) is { } closed) return closed;
@@ -286,6 +313,9 @@ public sealed partial class DeliveryService
             if (problem is not null)
                 return Fail<DeliveryZoneDto>("delivery.validation", problem);
         }
+        if (zone.IsActive && !isActive
+            && await LastActiveAreaFailureAsync<DeliveryZoneDto>(tenantId, branch!, zoneId, ct) is { } lastArea)
+            return lastArea;
         if (zone.IsActive != isActive)
         {
             zone.IsActive = isActive;
@@ -303,9 +333,10 @@ public sealed partial class DeliveryService
     public async Task<DeliveryResult<bool>> DeleteZoneAsync(
         Guid branchId, Guid zoneId, CancellationToken ct = default)
     {
-        var (tenantId, failure) = await PreambleAsync<bool>(
-            DeliveryPermissionNames.SettingsManage, fresh: true, ct);
+        var (tenantId, failure) = await PreambleAnyAsync<bool>(
+            new[] { DeliveryPermissionNames.SettingsManage, DeliveryPermissionNames.BranchManage }, ct, fresh: true);
         if (failure is not null) return failure;
+        if (await GuardBranchWriteAsync<bool>(branchId, ct) is { } writeGuard) return writeGuard;
         var (branch, branchFailure) = await ZoneBranchAsync<bool>(tenantId, branchId, ct);
         if (branchFailure is not null) return branchFailure;
         if (ZoneClosedFailure<bool>(branch!) is { } closed) return closed;
@@ -313,12 +344,16 @@ public sealed partial class DeliveryService
             x => x.Id == zoneId && x.TenantId == tenantId && x.BranchId == branchId, ct);
         if (zone is null)
             return Fail<bool>("delivery.not_found", "Delivery area was not found.", 404);
+        if (zone.IsActive
+            && await LastActiveAreaFailureAsync<bool>(tenantId, branch!, zoneId, ct) is { } lastArea)
+            return lastArea;
         // Safe delete: orders snapshot zone id+name by value (no FK), so
         // history is untouched. Deleting the LAST zone also clears the
         // frozen legacy geometry columns: otherwise eligibility would
         // resurrect the deleted area from the pre-migration record. The
-        // With no area left the quote fails closed (E-04) — deleting
-        // the last area stops delivery, it never widens it.
+        // With no area left the quote fails closed (E-04/OB-06,
+        // no_delivery_area) — deleting the last area stops delivery,
+        // it never widens it, until a new area is set.
         var remaining = await _db.Zones.IgnoreQueryFilters()
             .CountAsync(x => x.TenantId == tenantId && x.BranchId == branchId && x.Id != zoneId, ct);
         _db.Zones.Remove(zone);

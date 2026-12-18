@@ -1,3 +1,4 @@
+using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
 using CoreKit.Tenant.Abstractions;
 using Microsoft.EntityFrameworkCore;
@@ -41,6 +42,7 @@ public sealed class CatalogDbContext : DbContext
     public DbSet<CatalogProductModifierGroup> ProductModifierGroups => Set<CatalogProductModifierGroup>();
     public DbSet<CatalogModifier> Modifiers => Set<CatalogModifier>();
     public DbSet<CatalogBranchModifierOverride> BranchModifierOverrides => Set<CatalogBranchModifierOverride>();
+    public DbSet<CatalogBranchVariantOverride> BranchVariantOverrides => Set<CatalogBranchVariantOverride>();
     public DbSet<CatalogBranchItemOverride> BranchItemOverrides => Set<CatalogBranchItemOverride>();
     public DbSet<CatalogMenuBranch> MenuBranches => Set<CatalogMenuBranch>();
     public DbSet<CatalogPublishedMenu> PublishedMenus => Set<CatalogPublishedMenu>();
@@ -267,6 +269,22 @@ public sealed class CatalogDbContext : DbContext
             e.HasIndex(x => x.BranchId);
             e.HasOne(x => x.Modifier).WithMany().HasForeignKey(x => x.ModifierId).OnDelete(DeleteBehavior.Cascade);
         });
+        b.Entity<CatalogBranchVariantOverride>(e =>
+        {
+            // No tenant filter — grandchild discipline, reached through the
+            // variant's tenant-filtered product. BranchId is a plain value
+            // (Store-owned; no cross-schema FK), validated through
+            // IBranchResolver at write time.
+            e.ToTable("CAT_BranchVariantOverrides", t =>
+                t.HasCheckConstraint("CK_CAT_BranchVariantOverrides_Price",
+                    "CAST(\"Price\" AS NUMERIC) >= 0"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Price).HasPrecision(18, 2);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.VariantId, x.BranchId }).IsUnique();
+            e.HasIndex(x => x.BranchId);
+            e.HasOne(x => x.Variant).WithMany().HasForeignKey(x => x.VariantId).OnDelete(DeleteBehavior.Cascade);
+        });
         b.Entity<CatalogBranchItemOverride>(e =>
         {
             // No tenant filter — grandchild discipline, reached through the
@@ -303,6 +321,18 @@ public sealed class CatalogDbContext : DbContext
             // Applied via migration SQL check on octet_length(Content::text).
             e.HasIndex(x => new { x.TenantId, x.StoreId });
             e.HasIndex(x => new { x.MenuId, x.PublishedVersion }).IsUnique();
+            // Q-17 (L12-06, selective): MenuId/StoreId/TenantId stay
+            // plain values (no composite FK — that programme is
+            // excluded); integrity is enforced at the real
+            // cross-aggregate writes and re-verified at every read:
+            // publish writes snapshot+pointer atomically in one
+            // transaction (CatalogService.Publishing), the public
+            // resolver predicates Id+MenuId+TenantId+StoreId
+            // (CatalogResolver.LoadSnapshotContentAsync), and the
+            // admin projection treats a foreign snapshot as
+            // unpublished (CatalogService.ToDto). Deal components are
+            // likewise store-scoped at write
+            // (ResolveDealComponentsAsync).
         });
         b.Entity<CatalogImportSession>(e =>
         {
@@ -310,6 +340,11 @@ public sealed class CatalogDbContext : DbContext
             e.ToTable("CAT_ImportSessions"); e.HasKey(x => x.Id);
             e.Property(x => x.FileName).HasMaxLength(260).IsRequired();
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            // CTO-03: the client's stage idempotency key, unique per store
+            // where present — the race backstop behind the service check.
+            e.Property(x => x.ClientStageKey).HasMaxLength(64);
+            e.HasIndex(x => new { x.StoreId, x.ClientStageKey }).IsUnique()
+                .HasFilter("\"ClientStageKey\" IS NOT NULL");
             e.HasIndex(x => new { x.TenantId, x.StoreId });
             e.HasMany(x => x.Rows).WithOne(x => x.Session).HasForeignKey(x => x.SessionId).OnDelete(DeleteBehavior.Cascade);
         });
@@ -327,7 +362,14 @@ public sealed class CatalogDbContext : DbContext
             e.Property(x => x.PrepNotes).HasMaxLength(1000);
             e.Property(x => x.Resolution).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Error).HasMaxLength(500);
+            // CTO-02/CTO-03: row kind (string like Resolution; the default
+            // backfills pre-universal rows as Product) + the append part
+            // idempotency stamp, indexed for the retried-append check.
+            e.Property(x => x.EntityKind).HasConversion<string>().HasMaxLength(24)
+                .HasDefaultValue(CatalogImportEntityKind.Product);
+            e.Property(x => x.AppendPartKey).HasMaxLength(64);
             e.HasIndex(x => new { x.SessionId, x.SheetName, x.RowNumber });
+            e.HasIndex(x => new { x.SessionId, x.AppendPartKey });
         });
         b.Entity<CatalogAuditLog>(e =>
         {

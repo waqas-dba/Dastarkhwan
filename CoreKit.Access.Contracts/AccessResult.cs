@@ -9,8 +9,15 @@ public enum AccessErrorKind
     Forbidden
 }
 
+/// <summary>OB-09: one field-level validation failure (JSON camelCase
+/// field path of the caller's own input, "" = whole form, plus the plain
+/// message). Additive beside the error's first-message detail; endpoints
+/// map these into the canonical problem's "errors" extension.</summary>
+public sealed record AccessFieldError(string Field, string Message);
+
 public sealed record AccessError(AccessErrorKind Kind, string Code, string Message,
-    IReadOnlyDictionary<string, object?>? Extensions = null);
+    IReadOnlyDictionary<string, object?>? Extensions = null,
+    IReadOnlyList<AccessFieldError>? FieldErrors = null);
 
 /// <summary>The outcome of an Access call. Expected problems come back as a value, not as an exception.</summary>
 public class AccessResult

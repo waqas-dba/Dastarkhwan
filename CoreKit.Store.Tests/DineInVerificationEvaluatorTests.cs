@@ -163,4 +163,23 @@ public sealed class DineInVerificationEvaluatorTests
             Radius(DineInVerificationPolicies.Check), 31.5204m, 74.3587m, 20.6m, "granted");
         Assert.Equal(21, verdict.AccuracyMeters);
     }
+
+    [Fact]
+    public void Unknown_policy_or_area_fails_closed_Q07()
+    {
+        // L5-06: unknown words must never fall through as `check`.
+        var badPolicy = DineInVerificationEvaluator.Evaluate(
+            Radius("confirm_presence"), 31.5204m, 74.3587m, 20m, "granted");
+        Assert.False(badPolicy.Allowed);
+        var badArea = DineInVerificationEvaluator.Evaluate(
+            Radius(DineInVerificationPolicies.Check) with { AreaMode = "circle-ish" },
+            31.5204m, 74.3587m, 20m, "granted");
+        Assert.False(badArea.Allowed);
+        // Denied under check still orders with the honest outcome —
+        // check warns honest guests, it does not prove presence.
+        var denied = DineInVerificationEvaluator.Evaluate(
+            Radius(DineInVerificationPolicies.Check), null, null, null, "denied");
+        Assert.True(denied.Allowed);
+        Assert.Equal(DineInVerificationOutcomes.Denied, denied.Outcome);
+    }
 }

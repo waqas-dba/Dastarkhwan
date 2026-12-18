@@ -168,8 +168,7 @@ public sealed class StoreBranch
     /// <summary>Whether the branch accepts cash on delivery (D-125, B-07).
     /// See <see cref="CashAtCounterEnabled"/>.</summary>
     public bool CashOnDeliveryEnabled { get; set; } = true;
-    /// <summary>Whether the branch accepts manual bank transfer (D-125,
-    /// B-07). See <see cref="CashAtCounterEnabled"/>.</summary>
+    // Q-17 (L12-10): manual-bank-transfer column dropped (D-149 COD-only); orphan doc removed.
     /// <summary>The branch's dine-in table-session lifetime in hours (D-126,
     /// B-14): how long an Open/BillRequested table session may live before
     /// Orders treats it as expired on next touch. Written only through the
@@ -177,6 +176,17 @@ public sealed class StoreBranch
     /// IBranchOrderingSettingsReader at session open and snapshots the
     /// resulting ExpiresAtUtc onto the session. Default 12.</summary>
     public int TableSessionLifetimeHours { get; set; } = 12;
+    /// <summary>Manual pause (OB-14): when the owner paused orders on
+    /// this branch, or null when not paused. A pause is an availability
+    /// lever on an Active branch only — Status never changes — and any
+    /// lifecycle transition clears both pause columns. Written only
+    /// through the dedicated pause/resume operations.</summary>
+    public DateTime? PausedAtUtc { get; set; }
+    /// <summary>Auto-resume instant for the pause (OB-14): null with
+    /// <see cref="PausedAtUtc"/> set means paused until the owner
+    /// resumes by hand. Expiry needs no job — every verdict evaluates
+    /// the pair at its own instant (BranchPause.IsPausedAt).</summary>
+    public DateTime? PausedUntilUtc { get; set; }
     public StoreBranchStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
@@ -457,6 +467,17 @@ public sealed class StoreDomain
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? VerifiedAtUtc { get; set; }
+    /// <summary>Q-08 (L4-07): last time DNS ownership was re-proven
+    /// (the TXT proof seen again). Null on rows verified before
+    /// revalidation existed — those read as due for a check, never
+    /// as failed. Set at first verification too.</summary>
+    public DateTime? LastOwnershipCheckAtUtc { get; set; }
+    /// <summary>Q-08 (L4-07): when a revalidation first found the
+    /// proof ABSENT (DNS answered; an unreachable resolver never
+    /// stamps this). Starts the grace window: serving continues
+    /// inside it with an owner warning, stops after it, and a
+    /// re-proven check clears it.</summary>
+    public DateTime? OwnershipCheckFailedSinceUtc { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }
     public Guid? UpdatedBy { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();

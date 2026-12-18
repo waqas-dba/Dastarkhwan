@@ -5,6 +5,13 @@ namespace CoreKit.Payments.Contracts;
 /// Dastarkhwan; takeaway/walk-in/dine-in settle at the counter through the
 /// existing Orders payment-recording path. Subscription billing is a
 /// different money flow (platform to tenant) and stays in Subscription.</summary>
+/// <summary>MVP-15: staff-inbox raise seam (COD collection failed).
+/// Optional; absent = no inbox row, the COD act never depends on it.</summary>
+public interface IPaymentsNotificationPort
+{
+    Task CodFailedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+}
+
 public enum CodPaymentStatus { Pending = 0, Collected = 1, Failed = 2, Cancelled = 3 }
 
 public static class PaymentsPermissionNames

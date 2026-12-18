@@ -135,8 +135,9 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("NOTIFYTRIAL", trialDays: 5);
         _tenant.Id = Guid.NewGuid();
+        // MVP-18: trial is opt-in — request it explicitly.
         var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            plan.PublishedVersionId!.Value, BillingCycle.Monthly));
+            plan.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
         Assert.True(requested.IsSuccess);
         Assert.Equal(SubscriptionStatus.Trialing, requested.Value!.Status);
         _notifier.Clear();

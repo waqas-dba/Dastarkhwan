@@ -6,10 +6,8 @@ namespace CoreKit.Store.Contracts;
 /// E.164 stored form as Identity's MobileValidator (D-044) and Orders'
 /// OrdersPhone — local 03XXXXXXXXX, 923XXXXXXXXX and +923XXXXXXXXX, with
 /// spaces/dashes/parentheses/dots as separators, all normalize to +92
-/// plus the ten-digit national number. Store carries its own copy
-/// because module boundaries forbid referencing Identity's or Orders'
-/// implementation; the rule is small, stable and pinned identically in
-/// each place.
+/// plus the ten-digit national number. Q-16 (L10-14): one shared
+/// implementation (CoreKit.Shared.PhoneNumbers) behind all three.
 ///
 /// Why WhatsApp numbers specifically: the number is not only display
 /// data — it is the recipient of the customer's wa.me order handoff
@@ -35,37 +33,9 @@ public static class StoreWhatsAppNumber
     /// in any accepted spelling. Callers that must distinguish "blank"
     /// from "unusable" check blankness themselves first, exactly as
     /// the profile/branch validators do.
+    /// Q-16 (L10-14): delegates to the one shared implementation
+    /// (CoreKit.Shared.PhoneNumbers); behaviour unchanged.
     /// </summary>
     public static string? Normalize(string? mobile)
-    {
-        if (string.IsNullOrWhiteSpace(mobile)) return null;
-        var trimmed = mobile.Trim();
-        if (trimmed.Length > 50) return null;
-
-        var hasPlus = false;
-        var digitSeen = false;
-        var digits = new System.Text.StringBuilder(trimmed.Length);
-        foreach (var c in trimmed)
-        {
-            if (c >= '0' && c <= '9') { digits.Append(c); digitSeen = true; continue; }
-            if (c == '+')
-            {
-                if (hasPlus || digitSeen) return null;
-                hasPlus = true;
-                continue;
-            }
-            if (c is ' ' or '-' or '(' or ')' or '.') continue;
-            return null;
-        }
-
-        var all = digits.ToString();
-        string? national = null;
-        if (all.Length == 12 && all.StartsWith("92", StringComparison.Ordinal))
-            national = all[2..];
-        else if (!hasPlus && all.Length == 11 && all[0] == '0')
-            national = all[1..];
-
-        if (national is null || national.Length != 10 || national[0] != '3') return null;
-        return "+92" + national;
-    }
+        => CoreKit.Shared.PhoneNumbers.Normalize(mobile);
 }

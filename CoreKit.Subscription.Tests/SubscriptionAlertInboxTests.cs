@@ -1,9 +1,12 @@
 using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Abstractions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Npgsql;
 using Xunit;
 using CoreKit.Subscription.Tests.Support;
 
@@ -27,11 +30,13 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
     private readonly TestTime _time = new() { Now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero) };
     private readonly SubscriptionService _service;
     private readonly Guid _actor = Guid.NewGuid();
+    private readonly SaveHookInterceptor _saveHook = new();
 
     public SubscriptionAlertInboxTests()
     {
         _connection.Open();
-        _db = new SubscriptionDbContext(_testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
+        _db = new SubscriptionDbContext(
+            _testDb.Builder<SubscriptionDbContext>(_connection).AddInterceptors(_saveHook).Options, _tenant);
         _db.Database.EnsureCreated();
         var accessor = new TestHttpContextAccessor(_actor);
         // No alert sender: the inbox is the channel (D-044), so these tests also
@@ -54,7 +59,8 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
         Assert.True(await _service.ProcessDueAsync(50) > 0);
 
         var renewal = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Purpose == "Renewal");
-        var row = Assert.Single(await _db.TenantAlerts.IgnoreQueryFilters().ToListAsync());
+        var row = Assert.Single(await _db.TenantAlerts.IgnoreQueryFilters()
+            .Where(x => x.Kind == SubscriptionAlertKind.PaymentDue).ToListAsync());
         Assert.Equal(tenantId, row.TenantId);
         Assert.Equal(SubscriptionAlertKind.PaymentDue, row.Kind);
         Assert.Equal(renewal.Id, row.InvoiceId);
@@ -114,20 +120,23 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
 
         _time.Now = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero); // both periods end
         Assert.True(await _service.ProcessDueAsync(50) > 0);
-        Assert.Equal(2, await _db.TenantAlerts.IgnoreQueryFilters().CountAsync());
+        // MVP-15: each tenant also has PaymentApproved + PlanActive rows
+        // from activation; the payment-due row is one per tenant.
+        Assert.Equal(2, await _db.TenantAlerts.IgnoreQueryFilters()
+            .CountAsync(x => x.Kind == SubscriptionAlertKind.PaymentDue));
 
         _tenant.Id = tenantA;
         var pageA = await _service.ListTenantAlertsAsync(1, 10);
-        var alertA = Assert.Single(pageA.Items);
-        Assert.Equal(1, pageA.TotalCount);
+        var alertA = Assert.Single(pageA.Items, x => x.Kind == SubscriptionAlertKind.PaymentDue);
+        Assert.Equal(3, pageA.TotalCount);
         Assert.False(alertA.IsRead);
-        Assert.Equal(1, (await _service.GetUnreadAlertCountAsync()).Value);
+        Assert.Equal(3, (await _service.GetUnreadAlertCountAsync()).Value);
 
         _tenant.Id = tenantB;
         var pageB = await _service.ListTenantAlertsAsync(1, 10);
-        var alertB = Assert.Single(pageB.Items);
+        var alertB = Assert.Single(pageB.Items, x => x.Kind == SubscriptionAlertKind.PaymentDue);
         Assert.NotEqual(alertA.Id, alertB.Id);
-        Assert.Equal(1, (await _service.GetUnreadAlertCountAsync()).Value);
+        Assert.Equal(3, (await _service.GetUnreadAlertCountAsync()).Value);
     }
 
     [Fact]
@@ -142,12 +151,14 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
         Assert.True(await _service.ProcessDueAsync(50) > 0);
 
         _tenant.Id = tenantId;
-        var alert = Assert.Single((await _service.ListTenantAlertsAsync(1, 10)).Items);
+        var alert = Assert.Single((await _service.ListTenantAlertsAsync(1, 10)).Items,
+            x => x.Kind == SubscriptionAlertKind.PaymentDue);
         var marked = await _service.MarkAlertReadAsync(alert.Id);
         Assert.True(marked.IsSuccess);
         Assert.True(marked.Value!.IsRead);
         Assert.NotNull(marked.Value.ReadAtUtc);
-        Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
+        // The PaymentApproved/PlanActive rows remain unread (per-alert).
+        Assert.Equal(2, (await _service.GetUnreadAlertCountAsync()).Value);
 
         var again = await _service.MarkAlertReadAsync(alert.Id);
         Assert.True(again.IsSuccess);
@@ -169,13 +180,13 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
         _tenant.Id = tenantA;
         var marked = await _service.MarkAllAlertsReadAsync();
         Assert.True(marked.IsSuccess);
-        Assert.Equal(1, marked.Value);
+        Assert.Equal(3, marked.Value); // PaymentDue + PaymentApproved + PlanActive
         Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
         // Idempotent repeat: nothing newly marked.
         Assert.Equal(0, (await _service.MarkAllAlertsReadAsync()).Value);
         // The other tenant's alert is untouched.
         _tenant.Id = tenantB;
-        Assert.Equal(1, (await _service.GetUnreadAlertCountAsync()).Value);
+        Assert.Equal(3, (await _service.GetUnreadAlertCountAsync()).Value);
     }
 
     [Fact]
@@ -192,15 +203,110 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
         Assert.True(await _service.ProcessDueAsync(50) > 0);
 
         _tenant.Id = tenantA;
-        var foreignId = (await _db.TenantAlerts.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantB)).Id;
+        var foreignId = (await _db.TenantAlerts.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantB && x.Kind == SubscriptionAlertKind.PaymentDue)).Id;
         var result = await _service.MarkAlertReadAsync(foreignId);
         Assert.False(result.IsSuccess);
         Assert.Equal("subscription.alert_not_found", result.Failure!.Code);
         Assert.Equal(404, result.Failure.HttpStatus);
 
         // The other tenant's alert is untouched.
-        var foreign = await _db.TenantAlerts.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantB);
+        var foreign = await _db.TenantAlerts.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantB && x.Kind == SubscriptionAlertKind.PaymentDue);
         Assert.Null(foreign.ReadAtUtc);
+    }
+
+    // ---- Must-fix 7: mark-all loops, truthful count, duplicate-only swallow ----
+
+    private async Task<List<Guid>> SeedAlertsAsync(Guid tenantId, int count)
+    {
+        var now = _time.Now.UtcDateTime;
+        var ids = new List<Guid>();
+        for (var i = 0; i < count; i++)
+        {
+            var id = Guid.NewGuid();
+            ids.Add(id);
+            _db.TenantAlerts.Add(new TenantAlert
+            {
+                Id = id, TenantId = tenantId, Kind = SubscriptionAlertKind.PaymentDue,
+                PlanName = "Plan", AmountDue = 1000m, Currency = "PKR",
+                PeriodStartUtc = now, PeriodEndUtc = now.AddMonths(1),
+                CreatedAtUtc = now.AddSeconds(i),
+            });
+        }
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+        return ids;
+    }
+
+    [Fact]
+    public async Task Mark_all_read_loops_past_one_batch_until_none_remain()
+    {
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        await SeedAlertsAsync(tenantId, 1005);
+        Assert.Equal(1005, (await _service.GetUnreadAlertCountAsync()).Value);
+
+        var marked = await _service.MarkAllAlertsReadAsync();
+        Assert.True(marked.IsSuccess, marked.Failure?.Code);
+        Assert.Equal(1005, marked.Value);
+        Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
+        Assert.Equal(0, (await _service.MarkAllAlertsReadAsync()).Value);
+    }
+
+    [Fact]
+    public async Task Mark_all_read_surfaces_non_duplicate_database_failure()
+    {
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        await SeedAlertsAsync(tenantId, 3);
+        _saveHook.OnSave = () => throw new DbUpdateException("Save failed.",
+            new PostgresException("foreign key violation", "ERROR", "ERROR", "23503"));
+
+        await Assert.ThrowsAsync<DbUpdateException>(() => _service.MarkAllAlertsReadAsync());
+        _db.ChangeTracker.Clear();
+        Assert.Equal(3, (await _service.GetUnreadAlertCountAsync()).Value);
+    }
+
+    [Fact]
+    public async Task Mark_all_read_retries_only_the_duplicate_race_and_counts_own_marks()
+    {
+        var tenantId = Guid.NewGuid();
+        _tenant.Id = tenantId;
+        var ids = await SeedAlertsAsync(tenantId, 3);
+        // A concurrent mark by the same user wins one row between the
+        // select and the insert; the batch loses with a unique violation.
+        _saveHook.OnSave = () =>
+        {
+            _saveHook.OnSave = null;
+            using var other = new SubscriptionDbContext(
+                _testDb.Builder<SubscriptionDbContext>(_connection).Options, _tenant);
+            other.TenantAlertReads.Add(new TenantAlertRead
+            {
+                AlertId = ids[0], TenantId = tenantId, UserId = _actor,
+                ReadAtUtc = _time.Now.UtcDateTime,
+            });
+            other.SaveChanges();
+            throw new DbUpdateException("Save failed.",
+                new PostgresException("duplicate key value violates unique constraint", "ERROR", "ERROR", "23505"));
+        };
+
+        var marked = await _service.MarkAllAlertsReadAsync();
+        Assert.True(marked.IsSuccess, marked.Failure?.Code);
+        Assert.Equal(2, marked.Value); // only this call's own marks
+        Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
+    }
+
+    /// <summary>Runs a hook on the next save while armed (race/failure injection).</summary>
+    private sealed class SaveHookInterceptor : SaveChangesInterceptor
+    {
+        public Action? OnSave { get; set; }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            OnSave?.Invoke();
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
     }
 
     private async Task PayInvoiceAsync(Guid invoiceId, decimal total, string key)

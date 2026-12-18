@@ -7,4 +7,8 @@
   <ItemGroup>
     <ProjectReference Include="..\CoreKit.Delivery.Contracts\CoreKit.Delivery.Contracts.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CoreKit.Shared\CoreKit.Shared.csproj" />
+  </ItemGroup>
+
 </Project>

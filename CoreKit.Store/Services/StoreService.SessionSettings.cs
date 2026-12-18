@@ -17,8 +17,10 @@ namespace CoreKit.Store.Services;
 /// T-3 → store resolution (a Closed store freezes branch writes) → branch
 /// resolution (foreign ≡ missing, 404) → validation → the Closed-branch
 /// freeze → no-change shortcut → audit row → save. Validation: a whole
-/// number of hours between 1 and 720 (30 days) — a session shorter than an
-/// hour cannot serve a sitting, and a month is beyond any sitting's life.
+/// number of hours between 1 and 24 (Q-06: sitting-scale cap — a
+/// session shorter than an hour cannot serve a sitting, and a day is
+/// beyond any sitting's life; longer windows only extend how long a
+/// photographed QR stays useful against one sitting).
 /// </summary>
 public sealed partial class StoreService
 {

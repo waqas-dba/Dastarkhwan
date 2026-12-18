@@ -1,4 +1,5 @@
 using CoreKit.Store.Contracts;
+using CoreKit.Subscription.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
 using Microsoft.AspNetCore.Http;
@@ -569,6 +570,9 @@ public sealed class StoreHoursServiceTests : IDisposable
         Assert.True((await service.UpdateBranchHoursAsync(branch.Id,
             Week(Day(DayOfWeek.Monday, Iv(9, 0, 17, 0))))).IsSuccess);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        // OB-07: dine-in on an open branch needs an active table first.
+        Assert.True((await service.CreateTableAsync(branch.Id,
+            new CreateBranchTableRequest("T1"))).IsSuccess);
         var enabled = await service.UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, false, false));
         Assert.True(enabled.IsSuccess, enabled.Failure?.Message);
@@ -793,5 +797,38 @@ public sealed class StoreHoursServiceTests : IDisposable
         Assert.True(whatsApp!.IsEntitled);
         Assert.False(whatsApp.IsConfigured);
         Assert.False(whatsApp.IsEligible);
+    }
+
+    // ------------------------------------------------------------------ Q-11 owner status
+
+    [Fact]
+    public async Task Hours_read_carries_backend_status_with_plan_leg()
+    {
+        var (_, branch) = await SetupAsync();
+        var service = Service();
+        // Test clock: Sat 2026-12-05 09:00 UTC = 14:00 Asia/Karachi.
+        var put = await service.UpdateBranchHoursAsync(branch.Id,
+            Week(Day(DayOfWeek.Saturday, Iv(10, 0, 23, 0))));
+        Assert.True(put.IsSuccess, put.Failure?.Message);
+        var status = put.Value!.Status;
+        Assert.NotNull(status);
+        Assert.True(status!.WithinHours);
+        Assert.Equal(false, status.PlanPaused); // max_branches scripted entitled
+        Assert.NotNull(status.NextClosingUtc);
+        Assert.Null(status.NextOpeningUtc);
+
+        // Not-entitled reader shape: plan leg true, schedule leg unchanged.
+        _entitlements.Script(new EffectiveEntitlementDto(
+            "store.max_branches", EntitlementType.Boolean, false, false, false, null));
+        var paused = await Service().GetBranchHoursAsync(branch.Id);
+        Assert.True(paused.IsSuccess, paused.Failure?.Message);
+        Assert.Equal(true, paused.Value!.Status!.PlanPaused);
+        Assert.True(paused.Value.Status.WithinHours);
+
+        // Reader down: plan leg unknown (null), never assumed.
+        _entitlements.ThrowOnRead = true;
+        var unknown = await Service().GetBranchHoursAsync(branch.Id);
+        Assert.True(unknown.IsSuccess, unknown.Failure?.Message);
+        Assert.Null(unknown.Value!.Status!.PlanPaused);
     }
 }

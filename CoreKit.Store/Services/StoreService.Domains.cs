@@ -35,6 +35,15 @@ namespace CoreKit.Store.Services;
 ///    (store.domain_not_verified 409, state unchanged) from "DNS could
 ///    not be asked" (store.domain_dns_unreachable 502, state
 ///    unchanged): a resolver outage must never read as a failed proof.
+///  - Q-08 (L4-07): ownership is RE-proven over time. Verify on a
+///    Verified/Active domain re-checks DNS (no longer idempotent
+///    success); List re-checks due/failed domains (bounded, ≤5);
+///    SetPrimary re-checks when due/failed. Proof absent stamps
+///    OwnershipCheckFailedSinceUtc and starts the 7-day grace
+///    (serving continues, owner warned via the DTO); past grace an
+///    Active primary demotes to Verified/not-primary and the
+///    resolver refuses it even before demotion lands. DNS
+///    unreachable changes nothing. Re-proving clears the failure.
 ///  - SetPrimary is the Verified → Active transition: it promotes the
 ///    domain and demotes the previous primary to Verified in the same
 ///    save (the partial unique index makes a second primary
@@ -101,10 +110,22 @@ public sealed partial class StoreService
         var (store, storeFailure) = await StoreStoreAsync<IReadOnlyList<StoreDomainDto>>(tenantId, ct);
         if (storeFailure is not null) return storeFailure;
         await PruneExpiredPendingDomainsAsync(store!.Id, ct);
-        var rows = await _db.StoreDomains.AsNoTracking()
+        var rows = await _db.StoreDomains
             .Where(x => x.StoreId == store!.Id)
             .OrderByDescending(x => x.IsPrimary).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .ToListAsync(ct);
+        // Q-08 triggered revalidation: the owner's own list is a
+        // check point (≤5 domains, DNS only when due or a failure
+        // stands). Unreachable DNS leaves state untouched.
+        var rechecked = false;
+        foreach (var row in rows.Where(r => r.Status is StoreDomainStatus.Verified or StoreDomainStatus.Active
+                     && (r.OwnershipCheckFailedSinceUtc is not null
+                         || StoreDomainRevalidation.IsDue(r.LastOwnershipCheckAtUtc, r.VerifiedAtUtc, UtcNow))))
+        {
+            if (await ApplyOwnershipCheckAsync(store!, row, ct) != OwnershipCheck.Unreachable)
+                rechecked = true;
+        }
+        if (rechecked) await _db.SaveChangesAsync(ct);
         var serving = await ServingContextAsync(tenantId, store!, ct);
         return StoreResult<IReadOnlyList<StoreDomainDto>>.Success(
             rows.Select(row => ToDomainDto(row, serving)).ToArray());
@@ -202,15 +223,58 @@ public sealed partial class StoreService
         }
         if (row.Status == StoreDomainStatus.Pending && !await HasCustomDomainEntitlementAsync(tenantId, ct))
             return Fail<StoreDomainDto>("store.domain_not_entitled", "Your plan does not include a custom domain.", 403);
-        // Already proven: verify is idempotent — an Active or Verified
-        // domain answers success without another DNS round-trip.
-        if (row.Status is StoreDomainStatus.Verified or StoreDomainStatus.Active)
-            return StoreResult<StoreDomainDto>.Success(
-                ToDomainDto(row, await ServingContextAsync(tenantId, store, ct)));
 
-        if (_txtResolver is null)
+        // Q-08 (L4-07): EVERY verify asks DNS — including Verified/
+        // Active, which formerly answered idempotent success with no
+        // round-trip (ownership proven once, never re-validated).
+        var check = await CheckOwnershipAsync(row, ct);
+        if (check == OwnershipCheck.Unreachable)
             return Fail<StoreDomainDto>("store.domain_dns_unreachable",
-                "Domain verification is unavailable right now; try again later.", 502);
+                "The domain's DNS records could not be checked right now; try again later.", 502);
+        if (check == OwnershipCheck.Absent)
+        {
+            if (row.Status == StoreDomainStatus.Pending)
+                return Fail<StoreDomainDto>("store.domain_not_verified",
+                    "The verification TXT record was not found yet; DNS changes can take a while to propagate.", 409);
+            // Proven before, absent now: stamp the failure (grace
+            // starts), demote past grace, and say it plainly.
+            await ApplyOwnershipCheckAsync(store!, row, ct, check);
+            await _db.SaveChangesAsync(ct);
+            var lapsed = StoreDomainRevalidation.IsLapsed(row.OwnershipCheckFailedSinceUtc, UtcNow);
+            return Fail<StoreDomainDto>(
+                lapsed ? "store.domain_ownership_lapsed" : "store.domain_ownership_at_risk",
+                lapsed
+                    ? "We can no longer find the proof line for this address, so it has stopped opening your shop. Add the proof line again where you bought the address, then press Check now."
+                    : "We can no longer find the proof line for this address. It will keep opening your shop for a few days — add the proof line again where you bought the address, then press Check now.",
+                409);
+        }
+
+        var firstProof = row.Status == StoreDomainStatus.Pending;
+        if (firstProof)
+        {
+            row.Status = StoreDomainStatus.Verified;
+            row.VerifiedAtUtc = UtcNow;
+        }
+        await ApplyOwnershipCheckAsync(store!, row, ct, check);
+        Touch(row);
+        if (firstProof)
+            StageAudit(store!, "store.domain_verified", $"Domain '{row.Host}' verified.");
+        if (await TrySaveAsync<StoreDomainDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation("Custom domain {Host} ownership proven for store {StoreId} of tenant {TenantId}.",
+            row.Host, store!.Id, tenantId);
+        return StoreResult<StoreDomainDto>.Success(
+            ToDomainDto(row, await ServingContextAsync(tenantId, store, ct)));
+    }
+
+    private enum OwnershipCheck { Proven, Absent, Unreachable }
+
+    /// <summary>One DNS ownership probe: hash comparison, exact
+    /// match only (the registration doctrine). Unreachable (no
+    /// resolver wired, DNS transport failure) is NOT absent — an
+    /// outage must never start the lapse clock.</summary>
+    private async Task<OwnershipCheck> CheckOwnershipAsync(StoreDomain row, CancellationToken ct)
+    {
+        if (_txtResolver is null) return OwnershipCheck.Unreachable;
         IReadOnlyList<string> records;
         try
         {
@@ -220,27 +284,42 @@ public sealed partial class StoreService
         {
             _logger?.LogWarning("DNS TXT lookup failed for domain {DomainId} (host {Host}): {Error}",
                 row.Id, row.Host, ex.GetType().Name);
-            return Fail<StoreDomainDto>("store.domain_dns_unreachable",
-                "The domain's DNS records could not be checked right now; try again later.", 502);
+            return OwnershipCheck.Unreachable;
         }
+        return records.Any(record => TableQrToken.Hash(record.Trim()) == row.VerificationTokenHash)
+            ? OwnershipCheck.Proven
+            : OwnershipCheck.Absent;
+    }
 
-        // Hash comparison: the raw token is never stored, so each
-        // published string is hashed and compared against the stored
-        // hash. Exact match only.
-        var proven = records.Any(record => TableQrToken.Hash(record.Trim()) == row.VerificationTokenHash);
-        if (!proven)
-            return Fail<StoreDomainDto>("store.domain_not_verified",
-                "The verification TXT record was not found yet; DNS changes can take a while to propagate.", 409);
-
-        row.Status = StoreDomainStatus.Verified;
-        row.VerifiedAtUtc = UtcNow;
-        Touch(row);
-        StageAudit(store!, "store.domain_verified", $"Domain '{row.Host}' verified.");
-        if (await TrySaveAsync<StoreDomainDto>(ct) is { } conflict) return conflict;
-        _logger?.LogInformation("Custom domain {Host} verified for store {StoreId} of tenant {TenantId}.",
-            row.Host, store!.Id, tenantId);
-        return StoreResult<StoreDomainDto>.Success(
-            ToDomainDto(row, await ServingContextAsync(tenantId, store, ct)));
+    /// <summary>Applies a probe verdict to the row (caller saves):
+    /// proven stamps the check and clears any failure; absent stamps
+    /// the failure start once and, past the grace window, demotes an
+    /// Active primary to Verified/not-primary with an audit row so
+    /// serving stops. Returns the verdict for caller branching.</summary>
+    private async Task<OwnershipCheck> ApplyOwnershipCheckAsync(
+        Domain.Store store, StoreDomain row, CancellationToken ct, OwnershipCheck? known = null)
+    {
+        var check = known ?? await CheckOwnershipAsync(row, ct);
+        if (check == OwnershipCheck.Proven)
+        {
+            row.LastOwnershipCheckAtUtc = UtcNow;
+            row.OwnershipCheckFailedSinceUtc = null;
+            Touch(row);
+        }
+        else if (check == OwnershipCheck.Absent)
+        {
+            row.OwnershipCheckFailedSinceUtc ??= UtcNow;
+            if (StoreDomainRevalidation.IsLapsed(row.OwnershipCheckFailedSinceUtc, UtcNow)
+                && row.Status == StoreDomainStatus.Active)
+            {
+                row.Status = StoreDomainStatus.Verified;
+                row.IsPrimary = false;
+                StageAudit(store, "store.domain_ownership_lapsed",
+                    $"Domain '{row.Host}' stopped serving: ownership proof absent past the grace window.");
+            }
+            Touch(row);
+        }
+        return check;
     }
 
     public async Task<StoreResult<StoreDomainDto>> SetPrimaryDomainAsync(Guid domainId, CancellationToken ct = default)
@@ -259,6 +338,22 @@ public sealed partial class StoreService
         if (row.Status == StoreDomainStatus.Pending)
             return Fail<StoreDomainDto>("store.invalid_transition",
                 "Verify the domain before making it primary.", 409);
+        // Q-08: promotion re-proves ownership when the last check is
+        // due or a failure stands — a lapsed domain cannot be made
+        // (or kept) primary on an old proof.
+        if (row.OwnershipCheckFailedSinceUtc is not null
+            || StoreDomainRevalidation.IsDue(row.LastOwnershipCheckAtUtc, row.VerifiedAtUtc, UtcNow))
+        {
+            var check = await ApplyOwnershipCheckAsync(store!, row, ct);
+            if (check == OwnershipCheck.Unreachable)
+                return Fail<StoreDomainDto>("store.domain_dns_unreachable",
+                    "The domain's DNS records could not be checked right now; try again later.", 502);
+            await _db.SaveChangesAsync(ct);
+            if (check == OwnershipCheck.Absent)
+                return Fail<StoreDomainDto>("store.domain_ownership_at_risk",
+                    "We can no longer find the proof line for this address, so it cannot be your main address. Add the proof line again where you bought the address, then press Check now.",
+                    409);
+        }
         if (row.IsPrimary && row.Status == StoreDomainStatus.Active)
             return StoreResult<StoreDomainDto>.Success(
                 ToDomainDto(row, await ServingContextAsync(tenantId, store, ct))); // no change
@@ -374,6 +469,7 @@ public sealed partial class StoreService
     {
         string? reason =
             row.Status == StoreDomainStatus.Pending ? "pending_verification"
+            : StoreDomainRevalidation.IsLapsed(row.OwnershipCheckFailedSinceUtc, UtcNow) ? "ownership_lapsed"
             : row.Status != StoreDomainStatus.Active || !row.IsPrimary ? "not_primary"
             : serving.StoreStatus != StoreStatus.Active ? "store_not_active"
             : !serving.StoreIsPublic ? "store_not_public"
@@ -383,6 +479,8 @@ public sealed partial class StoreService
         return new StoreDomainDto(
             row.Id, row.Host, row.Status, row.IsPrimary, row.CreatedAtUtc, row.VerifiedAtUtc,
             row.Status == StoreDomainStatus.Pending ? row.CreatedAtUtc + PendingDomainTtl : null,
-            IsServing: reason is null, NotServingReason: reason);
+            IsServing: reason is null, NotServingReason: reason,
+            LastOwnershipCheckAtUtc: row.LastOwnershipCheckAtUtc,
+            OwnershipCheckFailedSinceUtc: row.OwnershipCheckFailedSinceUtc);
     }
 }

@@ -124,6 +124,25 @@ public sealed class StoreEntitlementGate : IStoreEmployeeLimitReader
         _generations = generations;
     }
 
+    /// <summary>
+    /// Q-11 plan leg for the owner status verdict: true = no entitled
+    /// plan, false = entitled, null = could not be read (reader unwired
+    /// or unavailable; unknown, never assumed). Resolved through the
+    /// one fenced reader call (STR-INT-002: GetEntitlementAsync only)
+    /// on <see cref="StoreFeatureKeys.MaxBranches"/>: the reader answers
+    /// a not-entitled tenant with the unconfigured shape carrying
+    /// BooleanValue=false, while an entitled tenant whose plan simply
+    /// does not configure the key gets the feature's own type with a
+    /// null BooleanValue; that shape difference is the entitled signal.
+    /// No billing facts leave this method.
+    /// </summary>
+    public async Task<bool?> GetPlanPausedAsync(Guid tenantId, CancellationToken ct = default)
+    {
+        var (dto, _) = await GetEntitlementAsync(tenantId, StoreFeatureKeys.MaxBranches, ct);
+        if (dto is null) return null;
+        return !dto.Configured && dto.BooleanValue == false;
+    }
+
     /// <summary>Resolves the tenant's <see cref="StoreFeatureKeys.MaxBranches"/> limit.</summary>
     public async Task<StoreBranchLimit> GetBranchLimitAsync(Guid tenantId, CancellationToken ct = default)
     {

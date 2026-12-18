@@ -194,11 +194,17 @@ public sealed partial class StoreService
         // table's QR rows (current and rotated/revoked alike — probing a
         // dead code is exactly what staff need to see), in ONE grouped
         // query for the whole list.
-        var failedByTable = await _db.BranchTableQrs
+        var failedRows = await _db.BranchTableQrs
             .Where(x => x.BranchId == branch.Id && x.FailedAttemptCount > 0)
             .GroupBy(x => x.TableId)
-            .Select(g => new { TableId = g.Key, Count = g.Sum(x => x.FailedAttemptCount) })
-            .ToDictionaryAsync(x => x.TableId, x => x.Count, ct);
+            .Select(g => new
+            {
+                TableId = g.Key,
+                Count = g.Sum(x => x.FailedAttemptCount),
+                LastAtUtc = g.Max(x => x.LastFailedAttemptAtUtc),
+            })
+            .ToListAsync(ct);
+        var failedByTable = failedRows.ToDictionary(x => x.TableId, x => (x.Count, x.LastAtUtc));
         // Unsectioned tables lead (they are the default floor), then sections in
         // display order, tables by name inside each group — a stable, explainable
         // order for the owner's phone screen.
@@ -208,7 +214,8 @@ public sealed partial class StoreService
             .ThenBy(x => x.Name).ThenBy(x => x.Id);
         return StoreResult<IReadOnlyList<BranchTableDto>>.Success(
             ordered.Select(x => ToTableDto(x, liveSet.Contains(x.Id),
-                failedByTable.TryGetValue(x.Id, out var failed) ? failed : 0)).ToArray());
+                failedByTable.TryGetValue(x.Id, out var failed) ? failed.Count : 0,
+                failedByTable.TryGetValue(x.Id, out var last) ? last.LastAtUtc : null)).ToArray());
     }
 
     public async Task<StoreResult<BranchTableDto>> CreateTableAsync(
@@ -329,6 +336,14 @@ public sealed partial class StoreService
             row.Section = await LoadSectionAsync(row.SectionId, ct);
             return StoreResult<BranchTableDto>.Success(ToTableDto(row, await HasActiveQrAsync(row.Id, ct)));
         }
+        // OB-07 keep-complete: an open branch with dine-in on must keep
+        // at least one active table, or dine-in shows with nowhere to
+        // sit/order from. Turn dine-in off (or suspend) first.
+        if (branch.Status == StoreBranchStatus.Active && branch.DineInEnabled
+            && !await _db.BranchTables.AnyAsync(
+                x => x.BranchId == branch.Id && x.IsActive && x.Id != row.Id, ct))
+            return Fail<BranchTableDto>("store.incomplete",
+                "This is the only table left and dine-in is on for this open branch. Turn dine-in off first, or suspend the branch.", 409);
 
         // Deactivation belongs to the QR lifecycle's serialization domain: it
         // runs under the same per-table advisory lock as issue and revoke, so a
@@ -427,6 +442,37 @@ public sealed partial class StoreService
     // ---------------------------------------------------------------------------
     // Table QR codes — issue/rotate/revoke (STR-FR-022)
     // ---------------------------------------------------------------------------
+
+    /// <summary>MVP-04 (L5-20): staff checked the failed-QR signal and
+    /// clear it. Zeroes the counter + last-try time on every QR row of
+    /// the table (current and rotated alike, matching the summed read)
+    /// and audits the reset. The QR codes themselves are untouched.</summary>
+    public async Task<StoreResult<BranchTableDto>> ResetFailedQrAttemptsAsync(
+        Guid branchId, Guid tableId, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<BranchTableDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var branch = await BranchRowAsync(store!, branchId, ct);
+        if (branch is null) return BranchNotFound<BranchTableDto>();
+        if (await GuardTablesBranchAsync<BranchTableDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
+        var row = await TableRowAsync(branch, tableId, ct);
+        if (row is null) return TableNotFound<BranchTableDto>();
+        var qrRows = await _db.BranchTableQrs
+            .Where(x => x.TableId == row.Id && x.FailedAttemptCount > 0)
+            .ToListAsync(ct);
+        foreach (var qr in qrRows)
+        {
+            qr.FailedAttemptCount = 0;
+            qr.LastFailedAttemptAtUtc = null;
+        }
+        StageBranchChildAudit(store!, branch, "table.failed_qr_reset", "table", row.Id,
+            qrRows.Count == 0 ? "No failed QR tries to clear." : "Failed QR tries cleared after staff check.");
+        if (await TrySaveTablesAsync<BranchTableDto>(ct) is { } saveFailure) return saveFailure;
+        row.Section = await LoadSectionAsync(row.SectionId, ct);
+        return StoreResult<BranchTableDto>.Success(ToTableDto(row, await HasActiveQrAsync(row.Id, ct)));
+    }
 
     public async Task<StoreResult<BranchTableQrDto?>> GetTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
     {
@@ -755,9 +801,11 @@ public sealed partial class StoreService
     private static BranchSectionDto ToSectionDto(BranchSection row) => new(
         row.Id, row.BranchId, row.Name, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
 
-    private static BranchTableDto ToTableDto(BranchTable row, bool hasActiveQr, int failedQrAttemptCount = 0) => new(
+    private static BranchTableDto ToTableDto(BranchTable row, bool hasActiveQr,
+        int failedQrAttemptCount = 0, DateTime? lastFailedQrAttemptAtUtc = null) => new(
         row.Id, row.BranchId, row.SectionId, row.Section?.Name, row.Name, row.Capacity, row.Notes,
-        row.IsActive, hasActiveQr, row.CreatedAtUtc, row.UpdatedAtUtc, failedQrAttemptCount);
+        row.IsActive, hasActiveQr, row.CreatedAtUtc, row.UpdatedAtUtc, failedQrAttemptCount,
+        lastFailedQrAttemptAtUtc);
 
     private static BranchTableQrDto ToQrDto(BranchTableQr row) => new(
         row.Id, row.TableId, row.Status, row.CreatedAtUtc, row.RevokedAtUtc, row.RevocationReason);

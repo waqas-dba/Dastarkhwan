@@ -87,7 +87,9 @@ public sealed class StorePublicArchitectureTests
             "PaymentMethods", "Phone",
             // GloriaFood mission 2026-12-13: the regular weekly hours
             // table joins the allow-list.
-            "WeeklyHours", "WhatsAppNumber"
+            "WeeklyHours",
+            // Q-02 (D-171): composed WhatsApp handoff eligibility.
+            "WhatsAppHandoffEnabled", "WhatsAppNumber"
         }, PropertyNames(typeof(StorePublicBranchDto)));
 
         Assert.Equal(new[]
@@ -112,8 +114,17 @@ public sealed class StorePublicArchitectureTests
 
         Assert.Equal(new[]
         {
-            "IsOpen", "NextClosingUtc", "NextOpeningUtc", "TodayIntervals"
+            // E-10 special/spill/upcoming + OB-14 pause projection.
+            "CurrentInterval", "IsOpen", "IsPaused", "NextClosingUtc", "NextOpeningUtc",
+            "OpenFromPreviousDay", "PausedUntilUtc", "TodayHasSpecialHours",
+            "TodayIntervals", "UpcomingSpecial"
         }, PropertyNames(typeof(StorePublicAvailabilityDto)));
+
+        Assert.Equal(new[]
+        {
+            // E-10: no Reason — operator free text never travels.
+            "Date", "Intervals", "IsClosed"
+        }, PropertyNames(typeof(StorePublicSpecialDateDto)));
 
         Assert.Equal(new[]
         {
@@ -223,6 +234,8 @@ public sealed class StorePublicArchitectureTests
             // Integration lane 2026-12-10: the service-charge rate joins
             // the allow-list on the tax rate's precedent.
             "serviceChargeRatePercent",
+            // Q-16 (L10-10): store currency display seam.
+            "currency",
             // Completion program (A5a): the published theme config joins
             // the allow-list — the theme object itself plus its eight
             // allow-listed fields (never the draft: it is not serialized
@@ -238,10 +251,15 @@ public sealed class StorePublicArchitectureTests
             "deliveryZones", "shapeType", "polygon", "radiusKm",
             // address
             "country", "province", "district", "city", "locality", "street", "building", "landmark", "postalCode",
-            // availability + interval
+            // availability + interval (E-10 special/spill/upcoming keys,
+            // OB-14 pause joins the allow-list)
             "isOpen", "todayIntervals", "nextOpeningUtc", "nextClosingUtc", "opensAt", "closesAt",
+            "todayHasSpecialHours", "openFromPreviousDay", "currentInterval", "upcomingSpecial", "date",
+            "isPaused", "pausedUntilUtc",
             // channels
             "dineIn", "takeaway", "whatsAppOrdering", "delivery",
+            // Q-02 (D-171): composed handoff eligibility boolean.
+            "whatsAppHandoffEnabled",
             // D-146B payment methods
             "paymentMethods", "cashAtCounter", "cashOnDelivery", "manualTransfer",
             // GloriaFood mission 2026-12-13 weekly hours table

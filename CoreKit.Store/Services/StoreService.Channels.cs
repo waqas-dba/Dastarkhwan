@@ -1,5 +1,6 @@
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
@@ -52,13 +53,14 @@ public sealed partial class StoreService
     public async Task<StoreResult<StoreBranchDto>> UpdateBranchChannelsAsync(
         Guid branchId, UpdateBranchChannelsRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<StoreBranchDto>(fresh: true, ct, StorePermissionNames.Manage, StorePermissionNames.BranchManage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<StoreBranchDto>("store.validation", "Channel configuration is required.");
         var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (await GuardBranchWriteAsync<StoreBranchDto>(branchId, ct) is { } branchWriteGuard) return branchWriteGuard;
 
         // Shape validation (FluentValidation Stage 4): UpdateBranchChannelsRequestValidator
         // is deliberately rule-free (three booleans, every combination a legal desired
@@ -104,6 +106,22 @@ public sealed partial class StoreService
                 && (await _delivery.GetSettingsForBranchSystemAsync(tenantId, branchId, ct))?.Enabled == true;
             if (!deliveryEnabled)
                 return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep at least one way for customers to order. Suspend the branch first if you need to turn every channel off.", 409);
+        }
+        // OB-07 keep-complete: on an open branch every channel left ON
+        // must keep its prerequisite, or customers see a channel that
+        // refuses every order. Draft/Suspended configuration stays
+        // unrestricted — the activation gate names the same legs.
+        if (row.Status == StoreBranchStatus.Active)
+        {
+            if (request.WhatsAppOrderingEnabled
+                && string.IsNullOrWhiteSpace(row.WhatsAppNumber))
+                return Fail<StoreBranchDto>("store.incomplete", "Add this branch's WhatsApp number before turning WhatsApp ordering on — customers send their order to that number.", 409);
+            if ((request.TakeawayEnabled || request.DineInEnabled)
+                && !row.CashAtCounterEnabled)
+                return Fail<StoreBranchDto>("store.incomplete", "Turn cash at the counter on before takeaway or dine-in — those customers pay at the counter.", 409);
+            if (request.DineInEnabled
+                && !await _db.BranchTables.AnyAsync(x => x.BranchId == row.Id && x.IsActive, ct))
+                return Fail<StoreBranchDto>("store.incomplete", "Add at least one table before turning dine-in on — dine-in customers order from their table.", 409);
         }
 
         // No transitions: a pure re-statement of the current configuration —

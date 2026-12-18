@@ -8,7 +8,7 @@ namespace CoreKit.Store.Tests.Validation;
 // (FluentValidation Stage 4). The limits asserted here are the ones lifted
 // verbatim from StoreService and its partials (name 160, slug 3–80,
 // description 300/2000, tax/service-charge/discount 0–100 at 2dp, radius
-// positive to 20,000, session lifetime 1–720, capacity 1–100, notes 500) —
+// positive to 20,000, session lifetime 1–24, capacity 1–100, notes 500) —
 // never invented.
 public sealed class StoreRequestValidatorTests
 {
@@ -189,7 +189,7 @@ public sealed class StoreRequestValidatorTests
     {
         var result = _createBranch.Validate(new CreateBranchRequest("Main Branch", Code: "ab"));
         Assert.False(result.IsValid);
-        Assert.Equal("The branch code must be 3-80 characters of letters, digits and hyphens; supply an explicit code if the name does not produce one.",
+        Assert.Equal("The branch code must be 3-80 characters of letters, digits and hyphens.",
             result.Errors[0].ErrorMessage);
     }
 
@@ -357,18 +357,19 @@ public sealed class StoreRequestValidatorTests
     [Theory]
     [InlineData(1)]
     [InlineData(12)]
-    [InlineData(720)]
+    [InlineData(24)]
     public void Session_Valid_Passes(int hours)
         => Assert.True(_session.Validate(new UpdateBranchSessionSettingsRequest(hours)).IsValid);
 
     [Theory]
     [InlineData(0)]
-    [InlineData(721)]
+    [InlineData(25)]
+    [InlineData(720)]
     public void Session_OutOfRange_Fails(int hours)
     {
         var result = _session.Validate(new UpdateBranchSessionSettingsRequest(hours));
         Assert.False(result.IsValid);
-        Assert.Equal("The table-session lifetime must be between 1 and 720 hours.", result.Errors[0].ErrorMessage);
+        Assert.Equal("The table-session lifetime must be between 1 and 24 hours.", result.Errors[0].ErrorMessage);
     }
 
     // --- Sections and tables -------------------------------------------------------------------

@@ -135,13 +135,16 @@ public sealed class StoreBranchServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Codes_derived_from_equal_names_collide_the_same_way()
+    public async Task Codes_derived_from_equal_names_suffix_instead_of_colliding()
     {
+        // OB-11: a derived code never blocks creation — the second
+        // "Clifton" branch is clifton-2. Explicit duplicate codes still
+        // refuse (Code_is_normalized_and_unique_within_the_store).
         await SetupAsync();
         await CreateBranchAsync("Clifton");
         var duplicate = await Service().CreateBranchAsync(Branch("Clifton"));
-        Assert.False(duplicate.IsSuccess);
-        Assert.Equal("store.branch_code_taken", duplicate.Failure!.Code);
+        Assert.True(duplicate.IsSuccess, duplicate.Failure?.Message);
+        Assert.Equal("clifton-2", duplicate.Value!.Code);
     }
 
     [Fact]

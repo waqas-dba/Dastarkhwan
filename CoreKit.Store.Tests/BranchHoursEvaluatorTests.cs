@@ -9,7 +9,7 @@ namespace CoreKit.Store.Tests;
 /// special-date overrides in both directions (closed-over-open and
 /// open-over-closed), a special-closed yesterday producing no spill, timezone
 /// evaluation in branch-local time, open-inclusive / close-exclusive boundaries,
-/// the A2 seven-day next-opening scan, and the fail-closed edges (unresolvable
+/// the MVP-20 thirty-one-day next-opening scan, and the fail-closed edges (unresolvable
 /// timezone, zero-length interval). All instants are Asia/Karachi (UTC+5, no
 /// DST): December 2026 — the 7th is a Monday, the 11th a Friday.
 /// </summary>
@@ -267,12 +267,40 @@ public sealed class BranchHoursEvaluatorTests
     }
 
     [Fact]
-    public void An_opening_on_day_seven_is_outside_the_scan_window()
+    public void An_opening_on_day_seven_is_inside_the_scan_window()
     {
         // Wednesday-only hours, evaluated Wednesday after close: the next
-        // opening is exactly 7 days out — outside today + 6, so null (A2).
+        // opening is exactly 7 days out. The former A2 window (today + 6)
+        // reported null; MVP-20 widened the scan to today + 30 so a
+        // month-long special-date closure still reports its reopening, so
+        // day seven now reports the following Wednesday 09:00 PKT.
         var hours = Hours(new[] { Day(DayOfWeek.Wednesday, Iv(9, 0, 17, 0)) });
         var verdict = BranchHoursEvaluator.Evaluate(BranchId, hours, Utc(9, 13)); // Wed 18:00 PKT
+        Assert.False(verdict.IsOpen);
+        Assert.Equal(Utc(16, 4), verdict.NextOpeningUtc); // Wed 16th 09:00 PKT
+    }
+
+    [Fact]
+    public void An_opening_beyond_day_thirty_is_outside_the_scan_window()
+    {
+        // The MVP-20 boundary itself: Wednesday-only hours with the next
+        // four Wednesdays special-closed — the reopening (Wed 2027-01-13)
+        // is 35 days after Wed 2026-12-09, past today + 30, so null.
+        // With only three Wednesdays closed the reopening is day 28 and
+        // IS reported (the month-closure case MVP-20 exists for).
+        var weekly = new[] { Day(DayOfWeek.Wednesday, Iv(9, 0, 17, 0)) };
+        BranchSpecialDateHoursDto ClosedWed(int month, int day) =>
+            new(new DateOnly(2026, month, day), true, Array.Empty<BranchHoursIntervalDto>(), "Closed");
+        var threeClosed = Hours(weekly, ClosedWed(12, 16), ClosedWed(12, 23), ClosedWed(12, 30));
+        var reopening = BranchHoursEvaluator.Evaluate(BranchId, threeClosed, Utc(9, 13));
+        Assert.False(reopening.IsOpen);
+        Assert.Equal(new DateTime(2027, 1, 6, 4, 0, 0, DateTimeKind.Utc), reopening.NextOpeningUtc);
+
+        var fourClosed = Hours(weekly,
+            ClosedWed(12, 16), ClosedWed(12, 23), ClosedWed(12, 30),
+            new BranchSpecialDateHoursDto(new DateOnly(2027, 1, 6), true,
+                Array.Empty<BranchHoursIntervalDto>(), "Closed"));
+        var verdict = BranchHoursEvaluator.Evaluate(BranchId, fourClosed, Utc(9, 13));
         Assert.False(verdict.IsOpen);
         Assert.Null(verdict.NextOpeningUtc);
     }
@@ -296,11 +324,12 @@ public sealed class BranchHoursEvaluatorTests
         var hours = new BranchHoursDto("America/New_York",
             new[] { Day(DayOfWeek.Sunday, Iv(2, 30, 5, 0)) }, Array.Empty<BranchSpecialDateHoursDto>());
         // Sunday 01:30 EST (06:30 UTC) on gap day: closed, no exception, and no
-        // phantom opening inside the gap — the following Sunday's opening is
-        // 7 days out, outside the A2 scan window, so no next opening is reported.
+        // phantom opening inside the gap — the next opening is the following
+        // Sunday's ordinary 02:30 EDT (06:30 UTC), inside the MVP-20
+        // thirty-one-day scan window.
         var gapDay = BranchHoursEvaluator.Evaluate(BranchId, hours, new DateTime(2027, 3, 14, 6, 30, 0, DateTimeKind.Utc));
         Assert.False(gapDay.IsOpen);
-        Assert.Null(gapDay.NextOpeningUtc);
+        Assert.Equal(new DateTime(2027, 3, 21, 6, 30, 0, DateTimeKind.Utc), gapDay.NextOpeningUtc);
         // The interval itself is not dropped: on the following (ordinary)
         // Sunday it opens at 02:30 EDT = 06:30 UTC as usual.
         var nextWeek = BranchHoursEvaluator.Evaluate(BranchId, hours, new DateTime(2027, 3, 21, 6, 0, 0, DateTimeKind.Utc));
@@ -347,5 +376,60 @@ public sealed class BranchHoursEvaluatorTests
         var verdict = BranchHoursEvaluator.Evaluate(BranchId, hours, Utc(7, 5));
         Assert.False(verdict.IsOpen);
         Assert.Null(verdict.NextOpeningUtc);
+    }
+    [Fact]
+    public void E10_special_date_today_is_flagged_and_effective_intervals_travel()
+    {
+        // Monday 2026-12-07 special-closed (Eid) over a 9-5 week:
+        // verdict closed, today set empty, special flag set.
+        var closed = Hours(WeekdaysNineToFive,
+            new BranchSpecialDateHoursDto(new DateOnly(2026, 12, 7), true,
+                Array.Empty<BranchHoursIntervalDto>(), "Eid"));
+        var verdict = BranchHoursEvaluator.Evaluate(BranchId, closed, Utc(7, 5)); // 10:00 PKT
+        Assert.False(verdict.IsOpen);
+        Assert.True(verdict.TodayHasSpecialHours);
+        Assert.Empty(verdict.TodayIntervals);
+        Assert.Equal(Utc(8, 4), verdict.NextOpeningUtc); // Tue 09:00 PKT
+
+        // Special replacement hours 17:00-23:00: effective set travels.
+        var special = Hours(WeekdaysNineToFive,
+            new BranchSpecialDateHoursDto(new DateOnly(2026, 12, 7), false,
+                new[] { Iv(17, 0, 23, 0) }, "Ramadan"));
+        var evening = BranchHoursEvaluator.Evaluate(BranchId, special, Utc(7, 13)); // 18:00 PKT
+        Assert.True(evening.IsOpen);
+        Assert.True(evening.TodayHasSpecialHours);
+        Assert.False(evening.OpenFromPreviousDay);
+        Assert.Equal(Iv(17, 0, 23, 0), Assert.Single(evening.TodayIntervals));
+        Assert.Equal(Iv(17, 0, 23, 0), evening.CurrentInterval);
+
+        // Holiday tomorrow is visible today, reason stripped.
+        var upcoming = Hours(WeekdaysNineToFive,
+            new BranchSpecialDateHoursDto(new DateOnly(2026, 12, 8), true,
+                Array.Empty<BranchHoursIntervalDto>(), "Eid"));
+        var before = BranchHoursEvaluator.Evaluate(BranchId, upcoming, Utc(7, 5));
+        Assert.NotNull(before.UpcomingSpecial);
+        Assert.Equal(new DateOnly(2026, 12, 8), before.UpcomingSpecial!.Date);
+        Assert.True(before.UpcomingSpecial.IsClosed);
+        Assert.Null(before.UpcomingSpecial.Reason);
+
+        // Ordinary day: no special flag.
+        var plain = BranchHoursEvaluator.Evaluate(BranchId, Hours(WeekdaysNineToFive), Utc(7, 5));
+        Assert.True(plain.IsOpen);
+        Assert.False(plain.TodayHasSpecialHours);
+    }
+
+    [Fact]
+    public void E10_overnight_spill_into_a_closed_today_is_named()
+    {
+        // Friday 18:00-02:00, Saturday has no hours: Saturday 01:30 PKT
+        // (Friday 20:30 UTC) is open on yesterday's stint while today's
+        // effective set is empty — spill fields must say so.
+        var hours = Hours(new[] { Day(DayOfWeek.Friday, Iv(18, 0, 2, 0)) });
+        var spill = BranchHoursEvaluator.Evaluate(BranchId, hours, Utc(11, 20, 30));
+        Assert.True(spill.IsOpen);
+        Assert.True(spill.OpenFromPreviousDay);
+        Assert.Empty(spill.TodayIntervals);
+        Assert.Equal(Iv(18, 0, 2, 0), spill.CurrentInterval);
+        Assert.Equal(Utc(11, 21), spill.NextClosingUtc);
     }
 }

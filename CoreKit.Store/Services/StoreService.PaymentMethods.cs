@@ -50,6 +50,16 @@ public sealed partial class StoreService
         if (row.Status == StoreBranchStatus.Active
             && !request.CashAtCounterEnabled && !request.CashOnDeliveryEnabled)
             return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep at least one way for customers to pay. Suspend the branch first if you need to turn both off.", 409);
+        // OB-07 keep-complete: each open channel keeps its payment leg.
+        if (row.Status == StoreBranchStatus.Active
+            && !request.CashAtCounterEnabled
+            && (row.TakeawayEnabled || row.DineInEnabled))
+            return Fail<StoreBranchDto>("store.incomplete", "Takeaway or dine-in is on for this open branch, so cash at the counter must stay on. Turn those channels off first, or suspend the branch.", 409);
+        if (row.Status == StoreBranchStatus.Active
+            && !request.CashOnDeliveryEnabled
+            && _delivery is not null
+            && (await _delivery.GetSettingsForBranchSystemAsync(tenantId, branchId, ct))?.Enabled == true)
+            return Fail<StoreBranchDto>("store.incomplete", "Delivery is on for this open branch, so cash on delivery must stay on. Turn delivery off first, or suspend the branch.", 409);
         // No change requested: success with no save and no audit row.
         if (request.CashAtCounterEnabled == row.CashAtCounterEnabled
             && request.CashOnDeliveryEnabled == row.CashOnDeliveryEnabled)

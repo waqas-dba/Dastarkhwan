@@ -73,7 +73,12 @@ public sealed class StoreTableArchitectureTests
             Path.Combine("Persistence", "StoreDbContext.cs"),
             Path.Combine("Services", "StoreService.Tables.cs"),
             Path.Combine("Services", "StoreResolver.cs"),
-            Path.Combine("Services", "StoreService.Purge.cs") // F-04 tenant purge
+            Path.Combine("Services", "StoreService.Purge.cs"), // F-04 tenant purge
+            // OB-07 (2026-12-17 gaps stack): same StoreService partial class,
+            // branch-scoped AnyAsync existence checks only (dine-in needs an
+            // active table) on a branch already resolved in tenant scope.
+            Path.Combine("Services", "StoreService.Channels.cs"),
+            Path.Combine("Services", "StoreService.Completeness.cs")
         };
         var offenders = ProductionFiles(storeDir)
             .Where(path => patterns.Any(p => File.ReadAllText(path).Contains(p, StringComparison.Ordinal)))

@@ -58,6 +58,19 @@ public static class DineInVerificationEvaluator
             return new DineInVerificationVerdict(
                 true, DineInVerificationOutcomes.NotRequired, null, null);
 
+        // Q-07 (L5-06): fail CLOSED on unknown policy/area words.
+        // DB check constraints make these unreachable today, but the
+        // evaluator itself must never fall through as `check`
+        // (allow-with-outcome) on a word it does not understand —
+        // a future/corrupt value refuses plainly instead. Honesty:
+        // `check` only refuses a certainly-outside honest fix; it
+        // does not prove presence (denied/unavailable/uncertain and
+        // spoofed fixes still order, outcome recorded for staff).
+        if (policy is not (DineInVerificationPolicies.Check or DineInVerificationPolicies.Strict)
+            || areaMode is not (DineInVerificationAreaModes.Radius or DineInVerificationAreaModes.Polygon))
+            return new DineInVerificationVerdict(false,
+                DineInVerificationOutcomes.Uncertain, AccuracyTooLowCode, null);
+
         var strict = policy == DineInVerificationPolicies.Strict;
         var maxAccuracy = config.MaxAccuracyMeters;
         var (state, accuracy) = ClassifyFix(latitude, longitude, accuracyMeters, locationStatus);

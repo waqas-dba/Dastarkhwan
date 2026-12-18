@@ -27,8 +27,9 @@ namespace CoreKit.Store.Contracts;
 ///  - While open, the verdict carries the current stint's closing instant and no
 ///    next opening (the field would be ambiguous). While closed, the next
 ///    opening is the first interval start found scanning the branch-local today
-///    plus the following six days (addendum A2 — a three-day Eid closure must
-///    still report its reopening), or null when nothing opens within 7 days.
+///    plus the following thirty days (MVP-20: a month-long closure entered as a
+///    special-date range must still report its reopening), or null when
+///    nothing opens within 31 days.
 ///  - An unresolvable timezone id fails CLOSED (no open verdict, no throw): the
 ///    DTO is constructible by any consumer, so its timezone cannot be trusted.
 ///  - An interval boundary falling in a spring-forward DST gap (a local time
@@ -50,6 +51,17 @@ public static class BranchHoursEvaluator
         var today = DateOnly.FromDateTime(local);
         var now = TimeOnly.FromDateTime(local);
         var todayIntervals = EffectiveSet(hours, today);
+        // E-10: a special override governing today is display truth the
+        // verdict carries (its Reason never travels).
+        var todaySpecial = hours.SpecialDates?.Any(x => x.Date == today) == true;
+        // E-10: next special date after today (Reason stripped — operator
+        // free text never travels publicly).
+        var upcomingSpecial = hours.SpecialDates?
+            .Where(x => x.Date > today)
+            .OrderBy(x => x.Date)
+            .Select(x => new BranchSpecialDateHoursDto(x.Date, x.IsClosed,
+                x.IsClosed ? Array.Empty<BranchHoursIntervalDto>() : Valid(x.Intervals)))
+            .FirstOrDefault();
 
         // Open? Today's own intervals first (same-day leg, or the evening leg of
         // an overnight interval that closes tomorrow), then yesterday's overnight
@@ -58,16 +70,22 @@ public static class BranchHoursEvaluator
         // overlapping intervals (impossible from stored data — the write path
         // forbids them) yields a deterministic verdict.
         DateTime? closingUtc = null;
+        BranchHoursIntervalDto? currentInterval = null;
+        var openFromPreviousDay = false;
         foreach (var interval in Sorted(todayIntervals))
         {
             if (interval.ClosesAt > interval.OpensAt)
             {
                 if (now >= interval.OpensAt && now < interval.ClosesAt)
+                {
                     closingUtc = LocalToUtc(zone, today, interval.ClosesAt);
+                    if (closingUtc is not null) currentInterval = interval;
+                }
             }
             else if (interval.ClosesAt < interval.OpensAt && now >= interval.OpensAt)
             {
                 closingUtc = LocalToUtc(zone, today.AddDays(1), interval.ClosesAt);
+                if (closingUtc is not null) currentInterval = interval;
             }
             if (closingUtc is not null) break;
         }
@@ -78,28 +96,39 @@ public static class BranchHoursEvaluator
                 if (interval.ClosesAt < interval.OpensAt && now < interval.ClosesAt)
                 {
                     closingUtc = LocalToUtc(zone, today, interval.ClosesAt);
-                    if (closingUtc is not null) break;
+                    if (closingUtc is not null)
+                    {
+                        // E-10 spill semantics: still serving yesterday's
+                        // stint even when today's effective set is empty
+                        // (closed/special-closed today).
+                        currentInterval = interval;
+                        openFromPreviousDay = true;
+                        break;
+                    }
                 }
             }
         }
         if (closingUtc is not null)
-            return new BranchAvailabilityDto(branchId, true, Sorted(todayIntervals), null, closingUtc);
+            return new BranchAvailabilityDto(branchId, true, Sorted(todayIntervals), null, closingUtc,
+                todaySpecial, openFromPreviousDay, currentInterval, upcomingSpecial);
 
         // Closed: the next opening is the first interval start strictly after the
-        // evaluated instant within the 7-day forward scan (today + 6). An interval
+        // evaluated instant within the 31-day forward scan (today + 30). An interval
         // starting exactly at the instant would have evaluated open above, so a
         // strict comparison cannot skip a real opening.
-        for (var offset = 0; offset < 7; offset++)
+        for (var offset = 0; offset < 31; offset++)
         {
             var date = today.AddDays(offset);
             foreach (var interval in EffectiveSet(hours, date).OrderBy(x => x.OpensAt))
             {
                 var openingUtc = LocalToUtc(zone, date, interval.OpensAt);
                 if (openingUtc is { } opening && opening > utc)
-                    return new BranchAvailabilityDto(branchId, false, Sorted(todayIntervals), opening, null);
+                    return new BranchAvailabilityDto(branchId, false, Sorted(todayIntervals), opening, null,
+                        todaySpecial, UpcomingSpecial: upcomingSpecial);
             }
         }
-        return new BranchAvailabilityDto(branchId, false, Sorted(todayIntervals), null, null);
+        return new BranchAvailabilityDto(branchId, false, Sorted(todayIntervals), null, null,
+            todaySpecial, UpcomingSpecial: upcomingSpecial);
     }
 
     /// <summary>The effective interval set for one branch-local date: the date's

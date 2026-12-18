@@ -176,6 +176,14 @@ public sealed partial class StoreService : IStoreService
     private static StoreResult<T> Fail<T>(string code, string message, int status = 400)
         => StoreResult<T>.Fail(code, message, status);
 
+    /// <summary>OB-09: validation failure with every field error; the
+    /// detail message remains the first error, exactly as before.</summary>
+    private static StoreResult<T> Fail<T>(string code, ValidationFailure failure, int status = 400)
+        => StoreResult<T>.Fail(code, failure.Message, status, failure.FieldErrors);
+
+    private readonly record struct ValidationFailure(
+        string Message, IReadOnlyList<StoreFieldError> FieldErrors);
+
     /// <summary>
     /// The one service-boundary validation execution point (FluentValidation Stage 4,
     /// plan §C.1): runs the request's validator and returns the FIRST failure message,
@@ -188,11 +196,43 @@ public sealed partial class StoreService : IStoreService
     /// store.slug_invalid). Business, database and authorization checks are never in
     /// validators and stay in the operations themselves.
     /// </summary>
-    private async Task<string?> FirstValidationErrorAsync<TRequest>(
+    private async Task<ValidationFailure?> FirstValidationErrorAsync<TRequest>(
         IValidator<TRequest> validator, TRequest request, CancellationToken ct)
     {
         var validation = await validator.ValidateAsync(request, ct);
-        return validation.IsValid ? null : validation.Errors[0].ErrorMessage;
+        if (validation.IsValid) return null;
+        // OB-09: detail stays the FIRST message (existing clients and
+        // tests unchanged); every failure also rides along as a field
+        // error so a form can mark all bad fields in one round-trip.
+        // Identical field+message pairs are de-duplicated and the list
+        // is capped — a pathological payload cannot bloat the envelope.
+        var fieldErrors = validation.Errors
+            .Select(e => new StoreFieldError(JsonFieldPath(e.PropertyName), e.ErrorMessage))
+            .Distinct()
+            .Take(50)
+            .ToArray();
+        return new ValidationFailure(validation.Errors[0].ErrorMessage, fieldErrors);
+    }
+
+    /// <summary>OB-09: FluentValidation property path ("Address.City",
+    /// "Items[0].Price") to the JSON field path the client sent
+    /// ("address.city", "items[0].price"). Only the caller's own input
+    /// field names are ever named — no internal/existence leakage.</summary>
+    private static string JsonFieldPath(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName)) return "";
+        var parts = propertyName.Split('.');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            var bracket = part.IndexOf('[');
+            var head = bracket >= 0 ? part[..bracket] : part;
+            var tail = bracket >= 0 ? part[bracket..] : "";
+            if (head.Length > 0)
+                head = char.ToLowerInvariant(head[0]) + head[1..];
+            parts[i] = head + tail;
+        }
+        return string.Join(".", parts);
     }
 
     // ---------------------------------------------------------------------------
@@ -241,6 +281,19 @@ public sealed partial class StoreService : IStoreService
                branchId, StorePermissionNames.View, fresh: false, ct)
             ? null
             : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+
+    /// <summary>MVP-18: branch write reach — tenant store.manage, or
+    /// branches.manage held for THIS branch. Other branches refuse.</summary>
+    private async Task<StoreResult<T>?> GuardBranchWriteAsync<T>(Guid branchId, CancellationToken ct)
+    {
+        if (IsSystemCall || _branchGuard is null) return null;
+        if (await _branchGuard.HasTenantPermissionAsync(StorePermissionNames.Manage, fresh: true, ct))
+            return null;
+        if (await _branchGuard.HasPermissionForBranchAsync(
+                branchId, StorePermissionNames.BranchManage, fresh: true, ct))
+            return null;
+        return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
 
     /// <summary>D-153 tables surface: tenant store.* or branch tables.*.</summary>
     private async Task<StoreResult<T>?> GuardTablesBranchAsync<T>(
@@ -385,12 +438,26 @@ public sealed partial class StoreService : IStoreService
         if (await FirstValidationErrorAsync(_createStoreValidator, request, ct) is { } validation)
             return Fail<StoreDto>("store.validation", validation);
         var name = CleanText(request.Name)!;
-        var slug = NormalizeSlug(request.Slug ?? name);
-        if (slug is null)
-            return Fail<StoreDto>("store.slug_invalid",
-                "The slug must be 3-80 characters of letters, digits and hyphens; supply an explicit slug if the name does not produce one.");
-        if (ReservedSlugs.Contains(slug))
-            return Fail<StoreDto>("store.slug_reserved", "That slug is reserved for the platform and cannot be used for a store.");
+        // OB-11: an EXPLICIT slug stays strict (invalid/reserved refused with
+        // their dedicated codes). A slug DERIVED from the name never blocks
+        // creation: long names truncate at a hyphen boundary, short or
+        // non-Latin names fall back to a plain base, and a reserved derived
+        // word is suffixed instead of refused.
+        string slug;
+        if (CleanText(request.Slug) is { } explicitSlug)
+        {
+            var normalized = NormalizeSlug(explicitSlug);
+            if (normalized is null)
+                return Fail<StoreDto>("store.slug_invalid",
+                    "The slug must be 3-80 characters of letters, digits and hyphens.");
+            if (ReservedSlugs.Contains(normalized))
+                return Fail<StoreDto>("store.slug_reserved", "That slug is reserved for the platform and cannot be used for a store.");
+            slug = normalized;
+        }
+        else
+        {
+            slug = DeriveSlug(name, "shop");
+        }
 
         var strategy = _db.Database.CreateExecutionStrategy();
         try
@@ -409,7 +476,7 @@ public sealed partial class StoreService : IStoreService
                 if (await _db.Stores.AsPlatformAdmin().AnyAsync(x => x.TenantId == tenantId, ct))
                     return Fail<StoreDto>("store.already_exists", "This tenant already has a store; a tenant owns exactly one store.", 409);
                 if (await SlugTakenAsync(slug, excludingStoreId: null, ct))
-                    return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+                    return await SlugTakenFailureAsync(slug, excludingStoreId: null, ct);
 
                 var row = new Domain.Store
                 {
@@ -440,7 +507,7 @@ public sealed partial class StoreService : IStoreService
             _db.ChangeTracker.Clear();
             if (await _db.Stores.AsPlatformAdmin().AnyAsync(x => x.TenantId == tenantId, ct))
                 return Fail<StoreDto>("store.already_exists", "This tenant already has a store; a tenant owns exactly one store.", 409);
-            return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+            return await SlugTakenFailureAsync(slug, excludingStoreId: null, ct);
         }
     }
 
@@ -482,6 +549,8 @@ public sealed partial class StoreService : IStoreService
         // ValidateProfile call ran: UpdateStoreProfileRequestValidator delegates
         // to that same lifted helper, so the checks and messages are unchanged.
         if (ClosedStoreFreeze<StoreDto>(row) is { } closed) return closed;
+        if (request.ExpectedConcurrencyStamp is { } expectedStamp && expectedStamp != row.ConcurrencyStamp)
+            return ConcurrencyConflict<StoreDto>();
         if (await FirstValidationErrorAsync(_updateProfileValidator, request, ct) is { } error)
             return Fail<StoreDto>("store.validation", error);
         if (row.Status == StoreStatus.Active
@@ -557,7 +626,7 @@ public sealed partial class StoreService : IStoreService
         if (ReservedSlugs.Contains(slug)) return Fail<StoreDto>("store.slug_reserved", "That slug is reserved for the platform and cannot be used for a store.");
         if (slug == row.Slug) return StoreResult<StoreDto>.Success(ToDto(row)); // no change requested
         if (await SlugTakenAsync(slug, row.Id, ct))
-            return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+            return await SlugTakenFailureAsync(slug, row.Id, ct);
 
         var oldSlug = row.Slug;
         // Changing back to one of the store's own previous slugs consumes that alias:
@@ -580,7 +649,7 @@ public sealed partial class StoreService : IStoreService
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
         {
             _db.ChangeTracker.Clear();
-            return Fail<StoreDto>("store.slug_taken", "That slug is already in use by another store.", 409);
+            return await SlugTakenFailureAsync(slug, row.Id, ct);
         }
         return StoreResult<StoreDto>.Success(ToDto(row));
     }
@@ -712,7 +781,7 @@ public sealed partial class StoreService : IStoreService
         row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
         row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType, row.TaxRatePercent,
         row.DiscountApprovalThresholdPercent, row.ServiceChargeRatePercent,
-        row.Latitude, row.Longitude);
+        row.Latitude, row.Longitude, row.ConcurrencyStamp);
 
     /// <summary>
     /// The D-100 money rule (reject, never round) for Store's own money
@@ -762,13 +831,12 @@ public sealed partial class StoreService : IStoreService
         // but unsupported currency must not reach a public page. The sets are the
         // extension point: a currency joins when a plan first sells in it, a locale
         // when its UI translation ships.
-        if (!SupportedCurrencies.Contains(currency)) return "The default currency is not supported by the platform yet.";
+        if (!CoreKit.Shared.Currencies.IsSupported(currency)) return "The default currency is not supported by the platform yet.";
         if (CleanText(request.DefaultLocale) is { } locale && !SupportedLocales.Contains(locale))
             return "The default locale is not supported by the platform yet.";
         return null;
     }
 
-    private static readonly HashSet<string> SupportedCurrencies = new(StringComparer.Ordinal) { "PKR" };
 
     private static readonly HashSet<string> SupportedLocales = new(StringComparer.OrdinalIgnoreCase) { "en-PK" };
 
@@ -894,6 +962,80 @@ public sealed partial class StoreService : IStoreService
         return slug.Length is >= 3 and <= 80 ? slug : null;
     }
 
+    /// <summary>OB-11 derivation for a name the owner did NOT type a slug/code
+    /// for: same normalization as <see cref="NormalizeSlug"/> but never
+    /// failing — over-long results truncate to 80 at a hyphen boundary (a
+    /// single over-long word hard-truncates), a result under 3 characters
+    /// (short or non-Latin-only name) falls back to <paramref name="fallback"/>
+    /// (keeping any usable fragment as a suffix, e.g. "ab" → "shop-ab"), and a
+    /// reserved derived word is suffixed ("admin" → "admin-shop") instead of
+    /// refused. Explicit slugs/codes never pass through here.</summary>
+    internal static string DeriveSlug(string? name, string fallback)
+    {
+        var raw = NormalizeSlugUnbounded(name);
+        string derived;
+        if (raw is null || raw.Length < 3)
+            derived = raw is null ? fallback : $"{fallback}-{raw}";
+        else
+            derived = TruncateSlug(raw, 80);
+        if (ReservedSlugs.Contains(derived))
+            derived = TruncateSlug($"{derived}-{fallback}", 80);
+        return derived;
+    }
+
+    private static string? NormalizeSlugUnbounded(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var lowered = raw.Trim().ToLowerInvariant();
+        var builder = new StringBuilder(lowered.Length);
+        var lastWasDash = false;
+        foreach (var ch in lowered)
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+            {
+                builder.Append(ch);
+                lastWasDash = false;
+            }
+            else if (!lastWasDash && builder.Length > 0)
+            {
+                builder.Append('-');
+                lastWasDash = true;
+            }
+        }
+        var slug = builder.ToString().TrimEnd('-');
+        return slug.Length == 0 ? null : slug;
+    }
+
+    /// <summary>Truncates to at most <paramref name="maxLength"/> characters,
+    /// preferring the last hyphen boundary inside the limit so no word is
+    /// cut in half when a boundary exists.</summary>
+    internal static string TruncateSlug(string slug, int maxLength)
+    {
+        if (slug.Length <= maxLength) return slug;
+        var cut = slug[..maxLength];
+        var boundary = cut.LastIndexOf('-');
+        return (boundary >= 3 ? cut[..boundary] : cut).TrimEnd('-');
+    }
+
+    /// <summary>OB-11: the slug_taken refusal names a suggested available
+    /// slug (base-2, base-3, … checked against live slugs AND aliases) so
+    /// the owner can accept it in one tap instead of guessing.</summary>
+    private async Task<StoreResult<StoreDto>> SlugTakenFailureAsync(
+        string slug, Guid? excludingStoreId, CancellationToken ct)
+    {
+        for (var n = 2; n <= 999; n++)
+        {
+            var suffix = $"-{n}";
+            var candidate = TruncateSlug(slug, 80 - suffix.Length) + suffix;
+            if (ReservedSlugs.Contains(candidate)) continue;
+            if (!await SlugTakenAsync(candidate, excludingStoreId, ct))
+                return Fail<StoreDto>("store.slug_taken",
+                    $"That slug is already in use by another store. Try '{candidate}'.", 409);
+        }
+        return Fail<StoreDto>("store.slug_taken",
+            "That slug is already in use by another store.", 409);
+    }
+
     private static readonly HashSet<string> ReservedSlugs = new(StringComparer.Ordinal)
     {
         "account", "admin", "api", "app", "assets", "dashboard", "health", "help", "login",
@@ -902,8 +1044,9 @@ public sealed partial class StoreService : IStoreService
         "tenants", "users", "www"
     };
 
+    // Q-16 (L10-10): one supported-currency registry (CoreKit.Shared).
     private static string NormalizeCurrency(string? currency)
-        => string.IsNullOrWhiteSpace(currency) ? "PKR" : currency.Trim().ToUpperInvariant();
+        => CoreKit.Shared.Currencies.Normalize(currency);
 
     private static string? CleanText(string? value)
     {

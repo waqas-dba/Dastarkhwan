@@ -42,13 +42,14 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<BranchHoursDto>> UpdateBranchHoursAsync(Guid branchId, UpdateBranchHoursRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchHoursDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchHoursDto>(fresh: true, ct, StorePermissionNames.Manage, StorePermissionNames.BranchManage);
         if (preambleFailure is not null) return preambleFailure;
         if (request?.Days is null) return Fail<BranchHoursDto>("store.validation", "The weekly hours are required.");
         var (store, storeFailure) = await BranchStoreAsync<BranchHoursDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<BranchHoursDto>();
+        if (await GuardBranchWriteAsync<BranchHoursDto>(branchId, ct) is { } branchWriteGuard) return branchWriteGuard;
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<BranchHoursDto>("store.invalid_transition", "A Closed branch's hours can no longer be changed.", 409);
         // Shape validation (FluentValidation Stage 4) at the position the former
@@ -97,13 +98,14 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursAsync(Guid branchId, UpdateBranchSpecialHoursRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchHoursDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchHoursDto>(fresh: true, ct, StorePermissionNames.Manage, StorePermissionNames.BranchManage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<BranchHoursDto>("store.validation", "The special-date hours are required.");
         var (store, storeFailure) = await BranchStoreAsync<BranchHoursDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<BranchHoursDto>();
+        if (await GuardBranchWriteAsync<BranchHoursDto>(branchId, ct) is { } branchWriteGuard) return branchWriteGuard;
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<BranchHoursDto>("store.invalid_transition", "A Closed branch's hours can no longer be changed.", 409);
         // Shape validation (FluentValidation Stage 4) at the position the former
@@ -177,6 +179,25 @@ public sealed partial class StoreService
     /// (date never had an override) can never diverge between the PUT
     /// clear and this verb. The date therefore obeys the same window as
     /// a PUT: yesterday through 366 days ahead, branch-local.</summary>
+    public async Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursRangeAsync(
+        Guid branchId, UpdateBranchSpecialHoursRangeRequest request, CancellationToken ct = default)
+    {
+        if (request is null)
+            return Fail<BranchHoursDto>("store.validation", "The special-date range is required.");
+        if (request.EndDate < request.StartDate)
+            return Fail<BranchHoursDto>("store.validation", "The end date must be on or after the start date.");
+        if (request.EndDate.DayNumber - request.StartDate.DayNumber > 30)
+            return Fail<BranchHoursDto>("store.validation", "A range can cover at most 31 days at a time.");
+        StoreResult<BranchHoursDto>? last = null;
+        for (var date = request.StartDate; date <= request.EndDate; date = date.AddDays(1))
+        {
+            last = await UpdateBranchSpecialHoursAsync(branchId,
+                new UpdateBranchSpecialHoursRequest(date, request.IsClosed, request.Intervals, request.Reason), ct);
+            if (!last.IsSuccess) return last;
+        }
+        return last!;
+    }
+
     public Task<StoreResult<BranchHoursDto>> DeleteBranchSpecialHoursAsync(
         Guid branchId, DateOnly date, CancellationToken ct = default)
         => UpdateBranchSpecialHoursAsync(branchId,
@@ -327,7 +348,21 @@ public sealed partial class StoreService
     {
         var weekly = await _db.BranchHours.AsNoTracking().Where(x => x.BranchId == branch.Id).ToListAsync(ct);
         var specials = await _db.BranchSpecialHours.AsNoTracking().Where(x => x.BranchId == branch.Id).ToListAsync(ct);
-        return BranchHoursComposition.Compose(branch.Timezone, weekly, specials);
+        var hours = BranchHoursComposition.Compose(branch.Timezone, weekly, specials);
+        // Q-11: every owner hours read (and write read-back) carries the
+        // backend status verdict: schedule leg on the server clock plus
+        // the plan leg, so owner surfaces never recompute open/closed
+        // from the device clock or miss the plan leg.
+        var now = UtcNow;
+        var verdict = BranchHoursEvaluator.Evaluate(branch.Id, hours, now);
+        var planPaused = await _entitlements.GetPlanPausedAsync(branch.TenantId, ct);
+        return hours with
+        {
+            Status = new BranchOwnerStatusDto(verdict.IsOpen, planPaused,
+                verdict.IsOpen ? null : verdict.NextOpeningUtc,
+                verdict.IsOpen ? verdict.NextClosingUtc : null,
+                now),
+        };
     }
 
     // ---------------------------------------------------------------------------

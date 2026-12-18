@@ -31,6 +31,7 @@ public sealed partial class PaymentsService : IPaymentsService
     private readonly IValidator<CollectCodRequest> _collectValidator;
     private readonly IValidator<FailCodRequest> _failValidator;
     private readonly IBranchAccessGuard? _branchGuard;
+    private readonly IPaymentsNotificationPort? _notify;
 
     public PaymentsService(PaymentsDbContext db, ICurrentTenant tenant, IHttpContextAccessor http,
         TimeProvider time,
@@ -41,7 +42,8 @@ public sealed partial class PaymentsService : IPaymentsService
         ILogger<PaymentsService>? logger = null,
         IValidator<CollectCodRequest>? collectValidator = null,
         IValidator<FailCodRequest>? failValidator = null,
-        IBranchAccessGuard? branchGuard = null)
+        IBranchAccessGuard? branchGuard = null,
+        IPaymentsNotificationPort? notify = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _permissions = permissions; _tenantStatus = tenantStatus;
@@ -49,6 +51,7 @@ public sealed partial class PaymentsService : IPaymentsService
         _collectValidator = collectValidator ?? new CollectCodRequestValidator();
         _failValidator = failValidator ?? new FailCodRequestValidator();
         _branchGuard = branchGuard;
+        _notify = notify;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -565,6 +568,12 @@ public sealed partial class PaymentsService : IPaymentsService
         StageHistory(row, from, null, row.FailureReason, ActorId);
         StageAudit(tenantId, row.BranchId, "payments.cod_failed", row.Id, row.FailureReason);
         if (await TrySaveAsync<CodPaymentDto>(ct) is { } conflict) return conflict;
+        // MVP-15: COD-failed staff inbox row (best-effort, post-commit).
+        if (_notify is not null)
+        {
+            try { await _notify.CodFailedAsync(tenantId, orderId, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { /* inbox never fails COD */ }
+        }
         return PaymentsResult<CodPaymentDto>.Success(ToDto(row));
     }
 

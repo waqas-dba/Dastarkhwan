@@ -30,5 +30,18 @@ public sealed class SaveCustomerAddressRequestValidator : AbstractValidator<Save
         RuleFor(request => request.DeliveryInstructions)
             .Must(instructions => (instructions?.Trim().Length ?? 0) <= 1000)
             .WithMessage("The delivery instructions must be at most 1000 characters.");
+
+        // Saved pin (MVP-10): the placement coordinate rule, verbatim —
+        // both or neither, latitude in [-90, 90], longitude in
+        // [-180, 180], never the (0, 0) placeholder. A pin saved
+        // outside that shape would poison every later delivery-area
+        // check that trusts it (and a one-sided pin silently kept the
+        // old coordinate on the update path).
+        RuleFor(request => request)
+            .Must(request => !((request.Latitude is null) != (request.Longitude is null)
+                || request.Latitude is < -90m or > 90m
+                || request.Longitude is < -180m or > 180m
+                || (request.Latitude == 0m && request.Longitude == 0m)))
+            .WithMessage("The saved pin latitude and longitude must be supplied together, in range, and not both zero.");
     }
 }

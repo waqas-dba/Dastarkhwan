@@ -14,7 +14,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTableResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader, IStoreUsageReader
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTableResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader, IStoreUsageReader, IStoreReadinessReader
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -23,9 +23,12 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     private readonly IDeliveryService? _delivery;
     private readonly ILogger<StoreResolver>? _logger;
 
+    private readonly TimeProvider _time;
+
     public StoreResolver(StoreDbContext db, IStoreTenantStatusChecker? tenantStatus = null,
         StoreEntitlementGate? entitlements = null, IRlsSystemScope? rls = null,
-        IDeliveryService? delivery = null, ILogger<StoreResolver>? logger = null)
+        IDeliveryService? delivery = null, ILogger<StoreResolver>? logger = null,
+        TimeProvider? time = null)
     {
         _db = db;
         _tenantStatus = tenantStatus;
@@ -33,6 +36,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         _rls = rls;
         _delivery = delivery;
         _logger = logger;
+        _time = time ?? TimeProvider.System;
     }
 
     /// <summary>S-03 failed-resolve audit: one structured log line
@@ -52,7 +56,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     public async Task<StoreSummary?> GetStoreByTenantAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId)
-            .Select(x => new StoreSummary(x.Id, x.TenantId, x.Slug, x.Status, x.IsPublic))
+            .Select(x => new StoreSummary(x.Id, x.TenantId, x.Slug, x.Status, x.IsPublic, x.Name))
             .FirstOrDefaultAsync(ct);
 
     public async Task<StoreStatus?> GetStoreStatusAsync(Guid tenantId, CancellationToken ct = default)
@@ -95,6 +99,28 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                   join branch in _db.Branches.AsPlatformAdmin().AsNoTracking() on table.BranchId equals branch.Id
                   where table.Id == tableId && table.BranchId == branchId && branch.TenantId == tenantId
                   select table.Name)
+            .FirstOrDefaultAsync(ct);
+
+    /// <summary>Q-06 (L5-09): opening leg — IsActive IS a leg here,
+    /// so a deactivated table cannot be opened by staff (its QR is
+    /// already revoked for guests). Same tenant-through-branch
+    /// predicate; inactive/foreign/missing all answer null.</summary>
+    public async Task<string?> GetActiveTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+        => await (from table in _db.BranchTables.AsNoTracking()
+                  join branch in _db.Branches.AsPlatformAdmin().AsNoTracking() on table.BranchId equals branch.Id
+                  where table.Id == tableId && table.BranchId == branchId && branch.TenantId == tenantId
+                      && table.IsActive
+                  select table.Name)
+            .FirstOrDefaultAsync(ct);
+
+    /// <summary>Q-06 (L5-09): section name for the staff session-add
+    /// snapshot, same predicate discipline; no section = null.</summary>
+    public async Task<string?> GetTableSectionNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+        => await (from table in _db.BranchTables.AsNoTracking()
+                  join branch in _db.Branches.AsPlatformAdmin().AsNoTracking() on table.BranchId equals branch.Id
+                  join section in _db.BranchSections.AsNoTracking() on table.SectionId equals section.Id
+                  where table.Id == tableId && table.BranchId == branchId && branch.TenantId == tenantId
+                  select section.Name)
             .FirstOrDefaultAsync(ct);
 
     /// <summary>Batch twin (table-name snapshot fallback): one query
@@ -157,10 +183,29 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         }
         var usesDomain = await _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId && x.Status == StoreDomainStatus.Active && x.IsPrimary, ct);
+        // MVP-19: zones per branch (max), digital menu (a live store),
+        // storefront customization (a saved config row). Q-02: published
+        // theme (PublishedJson) as the stricter customization signal.
+        var maxZones = 0;
+        if (_delivery is not null && branches.Count > 0)
+        {
+            var settings = await _delivery.GetSettingsForBranchesSystemAsync(
+                tenantId, branches.Select(x => x.Id).ToArray(), ct);
+            maxZones = settings.Values.Select(v => v.Zones?.Count ?? 0).DefaultIfEmpty(0).Max();
+        }
+        var store = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .Select(x => new { x.Id, x.Status }).FirstOrDefaultAsync(ct);
+        var usesStorefront = store is not null && await _db.StorefrontConfigs
+            .AsPlatformAdmin().AsNoTracking().AnyAsync(x => x.StoreId == store.Id, ct);
+        var hasPublishedTheme = await _db.StorefrontConfigs.AsPlatformAdmin().AsNoTracking()
+            .AnyAsync(x => x.TenantId == tenantId && x.PublishedJson != null, ct);
         return new StoreUsageDto(
             branches.Count(x => x.Status == StoreBranchStatus.Active),
             branches.Any(x => x.DineInEnabled), branches.Any(x => x.TakeawayEnabled),
-            branches.Any(x => x.WhatsAppOrderingEnabled), usesDelivery, usesDomain);
+            branches.Any(x => x.WhatsAppOrderingEnabled), usesDelivery, usesDomain,
+            maxZones, store is not null && store.Status != StoreStatus.Closed,
+            usesStorefront, hasPublishedTheme);
     }
 
     public async Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default)
@@ -169,6 +214,82 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
             .ToListAsync(ct);
+
+    // Readiness (OB-01): the store + per-branch completeness picture for
+    // onboarding composition, on the resolver terms (explicit tenant,
+    // trusted callers, no store = null). Missing legs come from the SAME
+    // StoreCompleteness evaluation the activation gate refuses with, so
+    // readiness and the gate can never disagree. Hours existence and
+    // Delivery settings load batched (one query / one batch read for all
+    // branches — no per-branch N+1 on the resume path). The main branch
+    // additionally carries its availability + per-channel eligibility
+    // verdicts at the caller's instant, computed by the very methods
+    // below. Read-only: nothing here creates or touches a row.
+    public async Task<StoreReadinessDto?> GetReadinessAsync(
+        Guid tenantId, DateTime utcInstant, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var store = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .FirstOrDefaultAsync(ct);
+        if (store is null) return null;
+
+        var branches = await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.StoreId == store.Id)
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        var branchIds = branches.Select(x => x.Id).ToArray();
+        var branchesWithHours = branchIds.Length == 0
+            ? new HashSet<Guid>()
+            : (await _db.BranchHours.AsNoTracking()
+                .Where(x => branchIds.Contains(x.BranchId))
+                .Select(x => x.BranchId).Distinct().ToListAsync(ct)).ToHashSet();
+        var deliverySettings = _delivery is null || branchIds.Length == 0
+            ? new Dictionary<Guid, BranchDeliverySettingsDto>()
+            : await _delivery.GetSettingsForBranchesSystemAsync(tenantId, branchIds, ct);
+        // OB-07 dine-in table leg, batched like hours.
+        var branchesWithTables = branchIds.Length == 0
+            ? new HashSet<Guid>()
+            : (await _db.BranchTables.AsNoTracking()
+                .Where(x => branchIds.Contains(x.BranchId) && x.IsActive)
+                .Select(x => x.BranchId).Distinct().ToListAsync(ct)).ToHashSet();
+
+        var branchDtos = branches.Select(branch =>
+        {
+            var delivery = deliverySettings.GetValueOrDefault(branch.Id);
+            var paused = BranchPause.IsPausedAt(branch.PausedAtUtc, branch.PausedUntilUtc, utcInstant);
+            return new StoreBranchReadinessDto(
+                branch.Id, branch.Name, branch.Code, branch.IsMain, branch.Status,
+                StoreCompleteness.BranchMissing(branch, branchesWithHours.Contains(branch.Id), delivery,
+                    branchesWithTables.Contains(branch.Id)),
+                branch.DineInEnabled, branch.TakeawayEnabled, branch.WhatsAppOrderingEnabled,
+                delivery?.Enabled ?? false,
+                branch.CashAtCounterEnabled, branch.CashOnDeliveryEnabled,
+                paused, paused ? branch.PausedUntilUtc : null);
+        }).ToArray();
+
+        var main = branches.FirstOrDefault(x => x.IsMain && x.Status != StoreBranchStatus.Closed)
+            ?? branches.FirstOrDefault(x => x.IsMain);
+        BranchAvailabilityDto? availability = null;
+        IReadOnlyList<BranchChannelEligibilityDto> channels = Array.Empty<BranchChannelEligibilityDto>();
+        if (main is not null)
+        {
+            availability = await GetBranchAvailabilityAsync(tenantId, main.Id, utcInstant, ct);
+            var verdicts = new List<BranchChannelEligibilityDto>(4);
+            foreach (var channel in Enum.GetValues<BranchChannel>())
+            {
+                var verdict = await GetBranchChannelEligibilityAsync(tenantId, main.Id, channel, utcInstant, ct);
+                if (verdict is not null) verdicts.Add(verdict);
+            }
+            channels = verdicts;
+        }
+
+        return new StoreReadinessDto(
+            store.Id, store.TenantId, store.Slug, store.Status, store.IsPublic,
+            !string.IsNullOrWhiteSpace(store.LogoUrl),
+            StoreCompleteness.StoreMissing(store),
+            branchDtos, main?.Id, availability, channels);
+    }
 
     // Channel eligibility (ST-07, STR-FR-016/STR-SEC-013): the four concepts
     // composed as independent legs over the same resolver terms. The entitlement
@@ -187,7 +308,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new { x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled })
+            .Select(x => new { x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled, x.Timezone })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
 
@@ -214,7 +335,9 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         var verdict = await GetBranchAvailabilityAsync(tenantId, branchId, utcInstant, ct);
         var isOpen = verdict?.IsOpen ?? false;
         return new BranchChannelEligibilityDto(branchId, channel, entitled, configured, isOpen,
-            entitled && configured && isOpen);
+            entitled && configured && isOpen,
+            // E-09: closed-leg refusal data (next opening in branch time).
+            verdict?.NextOpeningUtc, branch.Timezone);
     }
 
     // Availability (ST-06, STR-FR-019): the verdict composes LIFECYCLE first and
@@ -232,7 +355,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new { x.Id, x.StoreId, x.Status, x.Timezone })
+            .Select(x => new { x.Id, x.StoreId, x.Status, x.Timezone, x.PausedAtUtc, x.PausedUntilUtc })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
 
@@ -261,7 +384,23 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Where(x => x.BranchId == branchId && x.Date >= windowStart && x.Date <= windowEnd)
             .ToListAsync(ct);
         var hours = BranchHoursComposition.Compose(branch.Timezone, weekly, specials);
-        return BranchHoursEvaluator.Evaluate(branchId, hours, utcInstant);
+        var verdict = BranchHoursEvaluator.Evaluate(branchId, hours, utcInstant);
+        // OB-14 manual pause overlays the hours verdict: closed-paused
+        // even inside an open interval (overnight spill included —
+        // the evaluator already resolved spill into IsOpen), today's
+        // intervals stay for display, and the resume instant is the
+        // next opening when one is stated. Eligibility composes this
+        // verdict, so pause stops every channel at once.
+        if (!BranchPause.IsPausedAt(branch.PausedAtUtc, branch.PausedUntilUtc, utcInstant))
+            return verdict;
+        return verdict with
+        {
+            IsOpen = false,
+            NextOpeningUtc = branch.PausedUntilUtc ?? verdict.NextOpeningUtc,
+            NextClosingUtc = null,
+            IsPaused = true,
+            PausedUntilUtc = branch.PausedUntilUtc
+        };
     }
 
     // Table-context resolution (ST-08, STR-FR-022 / STR-SEC-003/007): the one
@@ -530,7 +669,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             // same value Orders snapshot at placement.
             store.TaxRatePercent,
             StoreService.ParseThemeConfig(publishedThemeJson),
-            store.ServiceChargeRatePercent);
+            store.ServiceChargeRatePercent,
+            store.DefaultCurrency);
     }
 
     public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)
@@ -606,6 +746,32 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .FirstOrDefaultAsync(ct);
     }
 
+    // FA-RW-08: all Active branch identities under the same visibility
+    // gate, for the main-branch route's eligible-branch count. Channel
+    // legs are CONFIGURED legs (closed branches stay selectable at the
+    // gate, so open-now is not a leg here): dine-in/takeaway from the
+    // branch row, delivery from the Delivery module's settings — the
+    // same source the public channels projection composes from.
+    public async Task<IReadOnlyList<StorePublicBranchIdentity>?> GetPublicBranchIdentitiesAsync(string? slug, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        var branches = await _db.Branches.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.StoreId == store.Id && x.Status == StoreBranchStatus.Active)
+            .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        var deliverySettings = _delivery is null || branches.Count == 0
+            ? new Dictionary<Guid, BranchDeliverySettingsDto>()
+            : await _delivery.GetSettingsForBranchesSystemAsync(
+                store.TenantId, branches.Select(x => x.Id).ToArray(), ct);
+        return branches.Select(x => new StorePublicBranchIdentity(
+            x.Id, x.Code, x.Name, x.IsMain, x.Timezone,
+            x.DineInEnabled, x.TakeawayEnabled,
+            deliverySettings.TryGetValue(x.Id, out var delivery) && delivery.Enabled))
+            .ToArray();
+    }
+
     // B9: receipt-only identity — slug/alias resolution WITHOUT the
     // STR-FR-027 visibility gate, so a placed order's receipt survives the
     // store going unpublic. Disclosure is gated by Orders' order-number +
@@ -631,7 +797,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Where(x => x.StoreId == store.Id && x.TenantId == store.TenantId)
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
             .Select(x => new StoreReceiptBranchIdentity(x.Id, x.Code, x.Name,
-                x.WhatsAppNumber))
+                x.WhatsAppNumber, x.WhatsAppOrderingEnabled))
             .ToListAsync(ct);
         return new StoreReceiptIdentity(store.Id, store.TenantId, store.Slug, store.Name,
             store.WhatsAppNumber, branches);
@@ -659,8 +825,14 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 on new { domain.StoreId, domain.TenantId } equals new { StoreId = store.Id, store.TenantId }
             where domain.Host == normalized && domain.Status == StoreDomainStatus.Active
                 && domain.IsPrimary && store.Status == StoreStatus.Active && store.IsPublic
-            select new { store.Slug, store.TenantId }).FirstOrDefaultAsync(ct);
+            select new { store.Slug, store.TenantId, domain.OwnershipCheckFailedSinceUtc }).FirstOrDefaultAsync(ct);
         if (row is null) return null;
+        // Q-08 (L4-07): ownership proof absent past the grace window
+        // stops serving here too, even if no owner touch has demoted
+        // the row yet — same null as unknown/unverified. Inside the
+        // grace window serving continues while the owner is warned.
+        if (StoreDomainRevalidation.IsLapsed(row.OwnershipCheckFailedSinceUtc, _time.GetUtcNow().UtcDateTime))
+            return null;
         // C-A11/D-150: tenant-active + custom-domain entitlement legs; every
         // failure answers the same null as unknown/unverified.
         if (_tenantStatus is null || _entitlements is null) return null;
@@ -784,6 +956,18 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 weekly.Where(x => x.BranchId == branch.Id),
                 specials.Where(x => x.BranchId == branch.Id));
             var verdict = BranchHoursEvaluator.Evaluate(branch.Id, hours, utcInstant);
+            // OB-14: the same pause overlay as the availability
+            // verdict — public channels read false and the projection
+            // says paused + resume time, never a bare closed.
+            if (BranchPause.IsPausedAt(branch.PausedAtUtc, branch.PausedUntilUtc, utcInstant))
+                verdict = verdict with
+                {
+                    IsOpen = false,
+                    NextOpeningUtc = branch.PausedUntilUtc ?? verdict.NextOpeningUtc,
+                    NextClosingUtc = null,
+                    IsPaused = true,
+                    PausedUntilUtc = branch.PausedUntilUtc
+                };
             var delivery = deliverySettings.TryGetValue(branch.Id, out var found) ? found : null;
             var channels = new StorePublicChannelsDto(
                 entitled[BranchChannel.DineIn] && branch.DineInEnabled && verdict.IsOpen,
@@ -807,7 +991,15 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 // Branch's OWN contacts only (C-A07): per-level copies, no fallback.
                 branch.Phone, branch.WhatsAppNumber,
                 new StorePublicAvailabilityDto(verdict.IsOpen, verdict.TodayIntervals,
-                    verdict.NextOpeningUtc, verdict.NextClosingUtc),
+                    verdict.NextOpeningUtc, verdict.NextClosingUtc,
+                    // E-10: special-date effect + overnight spill truth.
+                    verdict.TodayHasSpecialHours, verdict.OpenFromPreviousDay,
+                    verdict.CurrentInterval,
+                    verdict.UpcomingSpecial is { } upcoming
+                        ? new StorePublicSpecialDateDto(upcoming.Date, upcoming.IsClosed,
+                            upcoming.Intervals)
+                        : null,
+                    verdict.IsPaused, verdict.PausedUntilUtc),
                 channels,
                 // B-08 (D-125): the branch's delivery fee + radius, from the
                 // SAME columns the ordering-settings reader charges from —
@@ -836,10 +1028,14 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 // GloriaFood mission 2026-12-13: the regular weekly hours
                 // table, composed from the SAME weekly rows the verdict
                 // above evaluated (already loaded for the whole branch set
-                // — no extra query). Special-date overrides stay
-                // unprojected; the Availability verdict remains the
-                // authority for today.
-                ProjectWeeklyHours(hours)));
+                // — no extra query). Special-date rows stay unprojected;
+                // the Availability verdict (today's effective intervals +
+                // special effect, E-10) remains the authority for today.
+                ProjectWeeklyHours(hours),
+                // Q-02 (D-171): handoff = entitled + configured, no
+                // open leg (see the DTO comment).
+                WhatsAppHandoffEnabled: entitled[BranchChannel.WhatsAppOrdering]
+                    && branch.WhatsAppOrderingEnabled));
         }
         return result;
     }

@@ -7,9 +7,10 @@ namespace CoreKit.Store.Validation;
 /// <summary>
 /// Validates the shape of a branch-creation request. Rules lifted verbatim
 /// from StoreService.CreateBranchAsync, in the order the service checks them:
-/// the cleaned name required, at most 160; the code — the supplied code, or
-/// one derived from the cleaned name — must normalize to a 3–80 character
-/// slug (StoreService.NormalizeSlug); the contact phone plausible and the
+/// the cleaned name required, at most 160; an EXPLICIT code must normalize
+/// to a 3–80 character slug (StoreService.NormalizeSlug) — no code supplied
+/// always passes, because OB-11 derivation from the name (truncate /
+/// fallback / suffix) never fails; the contact phone plausible and the
 /// WhatsApp copy (when supplied) a Pakistani mobile normalizable to +92…
 /// (StoreService.ValidateBranchContacts, delegated); an asserted address
 /// valid (StoreBranchAddressDtoValidator); the location marker valid
@@ -29,8 +30,8 @@ public sealed class CreateBranchRequestValidator : AbstractValidator<CreateBranc
             .WithMessage("A branch name of at most 160 characters is required.");
 
         RuleFor(request => request.Code)
-            .Must((request, code) => StoreService.NormalizeSlug(code ?? request.Name?.Trim()) is not null)
-            .WithMessage("The branch code must be 3-80 characters of letters, digits and hyphens; supply an explicit code if the name does not produce one.");
+            .Must(code => string.IsNullOrWhiteSpace(code) || StoreService.NormalizeSlug(code) is not null)
+            .WithMessage("The branch code must be 3-80 characters of letters, digits and hyphens.");
 
         RuleFor(request => request)
             .Must(request => StoreService.ValidateBranchContacts(request.Phone, request.WhatsAppNumber, request.Email) is null)

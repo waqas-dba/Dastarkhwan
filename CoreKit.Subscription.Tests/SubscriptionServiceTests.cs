@@ -148,7 +148,11 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("TRIAL", trialDays: 2);
         _tenant.Id = Guid.NewGuid();
 
-        var result = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        // MVP-18: trial is opt-in (StartTrial defaults false, D-146F) —
+        // trial tests request it explicitly, including the second requests
+        // in the trial-once tests below, so "no second trial" proves the
+        // trial-once rule rather than passing trivially from the default.
+        var result = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
 
         Assert.True(result.IsSuccess);
         Assert.Equal(SubscriptionStatus.Trialing, result.Value!.Status);
@@ -949,14 +953,14 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("ONETRIAL", trialDays: 5);
         _tenant.Id = Guid.NewGuid();
 
-        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
 
         var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
         Assert.True(cancelled.IsSuccess);
         Assert.Equal(SubscriptionStatus.Cancelled, cancelled.Value!.Status);
 
-        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
         Assert.True(second.IsSuccess);
         Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
         Assert.Null(second.Value.TrialEndsAtUtc);
@@ -977,7 +981,7 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         // Conversion cleared TrialEndsAtUtc, but the durable marker still suppresses a
         // second plan-default trial (F-01).
-        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly));
+        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
         Assert.True(second.IsSuccess);
         Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
         Assert.Null(second.Value.TrialEndsAtUtc);
@@ -989,7 +993,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("ROLLOVER", trialDays: 5);
         _tenant.Id = Guid.NewGuid();
-        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
+        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
 
         // The lifecycle worker rolls the trial into the first paid period, which also
@@ -1003,7 +1007,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
         Assert.True(cancelled.IsSuccess);
 
-        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly));
+        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
         Assert.True(second.IsSuccess);
         Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
         Assert.Null(second.Value.TrialEndsAtUtc);
@@ -1029,7 +1033,7 @@ public sealed class SubscriptionServiceTests : IDisposable
 
     private async Task ConvertTrialViaPaymentAsync(Guid planVersionId)
     {
-        var first = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly));
+        var first = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: true));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
         // A trialing subscription has no invoice yet — by design nothing is charged during a
         // free trial. The conversion path is RenewAsync: it issues the first paid period's
@@ -1501,7 +1505,7 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Admin_recorded_cash_payment_must_equal_the_outstanding_amount()
+    public async Task Admin_recorded_cash_part_payment_settles_part_and_keeps_rest_owed()
     {
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("CASHAMT", trialDays: 0);
@@ -1510,10 +1514,14 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
 
+        // MVP-05: exact-amount-only refusal is gone — 999 of 1000 is a
+        // recorded part payment; 1 stays owed and nothing activates yet.
         var recorded = await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 999m));
 
-        Assert.False(recorded.IsSuccess);
-        Assert.Equal("subscription.payment_amount", recorded.Failure!.Code);
+        Assert.True(recorded.IsSuccess, recorded.Failure?.Code);
+        var after = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.Equal(999m, after.Paid);
+        Assert.Equal(1m, after.Outstanding);
         Assert.Equal(SubscriptionStatus.Pending, await _entitlements.GetStatusAsync(tenantId));
     }
 

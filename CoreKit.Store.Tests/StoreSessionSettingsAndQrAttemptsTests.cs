@@ -79,6 +79,9 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
             StoreBusinessType.Restaurant))).IsSuccess);
         await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Value!.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        // OB-07: dine-in on an open branch needs an active table first.
+        Assert.True((await Service().CreateTableAsync(branch.Value.Id,
+            new CreateBranchTableRequest("T-0"))).IsSuccess);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Value.Id,
             new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         return (tenantId, branch.Value);
@@ -155,10 +158,24 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
         Assert.Equal(2, row.FailedAttemptCount);
         Assert.NotNull(row.LastFailedAttemptAtUtc);
 
-        // Staff-visible on the table read.
+        // Staff-visible on the table read, with the last-try time
+        // (MVP-04), and clearable after a staff check — the QR itself
+        // is untouched by the reset.
         var tables = await Service().ListTablesAsync(branch.Id);
         Assert.True(tables.IsSuccess, tables.Failure?.Message);
-        Assert.Equal(2, Assert.Single(tables.Value!).FailedQrAttemptCount);
+        var listed = Assert.Single(tables.Value!, x => x.Id == table.Id); // setup table T-0 also exists (OB-07)
+        Assert.Equal(2, listed.FailedQrAttemptCount);
+        Assert.Equal(row.LastFailedAttemptAtUtc, listed.LastFailedQrAttemptAtUtc);
+
+        var reset = await Service().ResetFailedQrAttemptsAsync(branch.Id, table.Id);
+        Assert.True(reset.IsSuccess, reset.Failure?.Message);
+        Assert.Equal(0, reset.Value!.FailedQrAttemptCount);
+        Assert.Null(reset.Value.LastFailedQrAttemptAtUtc);
+        var after = await _db.BranchTableQrs.AsNoTracking().SingleAsync(x => x.TableId == table.Id);
+        Assert.Equal(0, after.FailedAttemptCount);
+        Assert.Null(after.LastFailedAttemptAtUtc);
+        Assert.True(await _db.AuditLogs.IgnoreQueryFilters()
+            .AnyAsync(x => x.Operation == "table.failed_qr_reset"));
     }
 
     [Fact]
@@ -176,7 +193,7 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
         var row = await _db.BranchTableQrs.AsNoTracking().SingleAsync(x => x.TableId == table.Id);
         Assert.Equal(0, row.FailedAttemptCount);
         var tables = await Service().ListTablesAsync(branch.Id);
-        Assert.Equal(0, Assert.Single(tables.Value!).FailedQrAttemptCount);
+        Assert.Equal(0, Assert.Single(tables.Value!, x => x.Id == table.Id).FailedQrAttemptCount);
     }
 
     [Fact]

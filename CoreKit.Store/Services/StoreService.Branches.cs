@@ -111,8 +111,15 @@ public sealed partial class StoreService
         if (await FirstValidationErrorAsync(_createBranchValidator, request, ct) is { } validation)
             return Fail<StoreBranchDto>("store.validation", validation);
         var name = CleanText(request.Name)!;
-        var code = NormalizeSlug(request.Code ?? name)!;
-        if (ReservedSlugs.Contains(code))
+        // OB-11: an EXPLICIT code stays strict (validator-proven shape,
+        // reserved refused); a DERIVED code never blocks creation — long
+        // names truncate, short/non-Latin names fall back, reserved words
+        // suffix, and a collision suffixes inside the lock below.
+        var explicitCode = CleanText(request.Code);
+        var code = explicitCode is not null
+            ? NormalizeSlug(explicitCode)!
+            : DeriveSlug(name, "branch");
+        if (explicitCode is not null && ReservedSlugs.Contains(code))
             return Fail<StoreBranchDto>("store.branch_code_reserved",
                 "That branch code is reserved for the platform and cannot be used for a branch.");
         var timezone = NormalizeBranchTimezone(request.Timezone)!;
@@ -149,9 +156,26 @@ public sealed partial class StoreService
                     return Fail<StoreBranchDto>("store.branch_limit_reached",
                         $"The plan allows {limit.Limit} branch(es) and the store already has {count}; close a branch or upgrade the plan.", 409);
                 }
-                if (await _db.Branches.AnyAsync(x => x.StoreId == store.Id && x.Code.ToLower() == code.ToLower(), ct))
-                    return Fail<StoreBranchDto>("store.branch_code_taken",
-                        "That branch code is already in use within this store.", 409);
+                var existingCodes = await _db.Branches.AsNoTracking()
+                    .Where(x => x.StoreId == store.Id).Select(x => x.Code).ToListAsync(ct);
+                if (existingCodes.Any(c => string.Equals(c, code, StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (explicitCode is not null)
+                        return Fail<StoreBranchDto>("store.branch_code_taken",
+                            "That branch code is already in use within this store.", 409);
+                    // OB-11 derived collision: suffix -2, -3, … (truncating
+                    // the base to fit 80) instead of refusing the branch.
+                    for (var n = 2; ; n++)
+                    {
+                        var suffix = $"-{n}";
+                        var candidate = TruncateSlug(code, 80 - suffix.Length) + suffix;
+                        if (existingCodes.All(c => !string.Equals(c, candidate, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            code = candidate;
+                            break;
+                        }
+                    }
+                }
 
                 var row = new StoreBranch
                 {
@@ -281,13 +305,16 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<StoreBranchDto>> UpdateBranchAsync(Guid branchId, UpdateBranchRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<StoreBranchDto>(fresh: true, ct, StorePermissionNames.Manage, StorePermissionNames.BranchManage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<StoreBranchDto>("store.validation", "Branch details are required.");
         var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (await GuardBranchWriteAsync<StoreBranchDto>(branchId, ct) is { } branchWriteGuard) return branchWriteGuard;
+        if (request.ExpectedConcurrencyStamp is { } expectedStamp && expectedStamp != row.ConcurrencyStamp)
+            return ConcurrencyConflict<StoreBranchDto>();
 
         // Shape validation (FluentValidation Stage 4) at the position the former
         // inline checks ran: UpdateBranchRequestValidator lifts the name, contacts
@@ -301,6 +328,11 @@ public sealed partial class StoreService
             && CleanText(request.Phone) is null
             && StoreWhatsAppNumber.Normalize(request.WhatsAppNumber) is null)
             return Fail<StoreBranchDto>("store.incomplete", "An open branch must keep a phone or WhatsApp number customers can reach. Suspend the branch first if you need to remove it.", 409);
+        // OB-07 keep-complete: WhatsApp ordering hands off to this
+        // number — an open branch with that channel on must keep it.
+        if (row.Status == StoreBranchStatus.Active && row.WhatsAppOrderingEnabled
+            && StoreWhatsAppNumber.Normalize(request.WhatsAppNumber) is null)
+            return Fail<StoreBranchDto>("store.incomplete", "WhatsApp ordering is on for this open branch, so it must keep its WhatsApp number. Turn WhatsApp ordering off first, or suspend the branch.", 409);
         var name = CleanText(request.Name)!;
         var timezone = NormalizeBranchTimezone(request.Timezone)!;
 
@@ -320,7 +352,7 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<StoreBranchDto>> UpdateBranchAddressAsync(Guid branchId, UpdateBranchAddressRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<StoreBranchDto>(fresh: true, ct, StorePermissionNames.Manage, StorePermissionNames.BranchManage);
         if (preambleFailure is not null) return preambleFailure;
         // D-146A: a null (or all-empty) address is the explicit clear —
         // full-replace PUT semantics, back to the bare-Draft no-address
@@ -330,6 +362,9 @@ public sealed partial class StoreService
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (await GuardBranchWriteAsync<StoreBranchDto>(branchId, ct) is { } branchWriteGuard) return branchWriteGuard;
+        if (request?.ExpectedConcurrencyStamp is { } expectedStamp && expectedStamp != row.ConcurrencyStamp)
+            return ConcurrencyConflict<StoreBranchDto>();
         // Shape validation (FluentValidation Stage 4) at the position the former
         // ValidateAddress call ran: UpdateBranchAddressRequestValidator carries
         // the address through StoreBranchAddressDtoValidator, which delegates to
@@ -351,13 +386,14 @@ public sealed partial class StoreService
 
     public async Task<StoreResult<StoreBranchDto>> UpdateBranchLocationAsync(Guid branchId, UpdateBranchLocationRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreBranchDto>(StorePermissionNames.Manage, fresh: true, ct);
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<StoreBranchDto>(fresh: true, ct, StorePermissionNames.Manage, StorePermissionNames.BranchManage);
         if (preambleFailure is not null) return preambleFailure;
         if (request is null) return Fail<StoreBranchDto>("store.validation", "Branch location details are required.");
         var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await BranchRowAsync(store!, branchId, ct);
         if (row is null) return BranchNotFound<StoreBranchDto>();
+        if (await GuardBranchWriteAsync<StoreBranchDto>(branchId, ct) is { } branchWriteGuard) return branchWriteGuard;
         // Shape validation (FluentValidation Stage 4): UpdateBranchLocationRequestValidator
         // delegates to the lifted ValidateLocation helper verbatim.
         if (await FirstValidationErrorAsync(_updateBranchLocationValidator, request, ct) is { } locationError)
@@ -500,6 +536,10 @@ public sealed partial class StoreService
                     IncompleteMessage("This branch", missing), 409);
             var fromStatus = row.Status;
             row.Status = target;
+            // OB-14: a lifecycle move lands unpaused (pause is an
+            // Active-branch lever only).
+            row.PausedAtUtc = null;
+            row.PausedUntilUtc = null;
             Touch(row);
             StageBranchAudit(store!, row, operation, request?.Reason);
             if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
@@ -526,6 +566,9 @@ public sealed partial class StoreService
 
                 var fromStatus = row.Status;
                 row.Status = target;
+                // OB-14: suspend/close clear any manual pause.
+                row.PausedAtUtc = null;
+                row.PausedUntilUtc = null;
                 if (target == StoreBranchStatus.Closed) row.IsMain = false;
                 Touch(row);
                 // A-02 lifecycle hook (D-134): Close kills the branch's
@@ -586,7 +629,8 @@ public sealed partial class StoreService
         row.Latitude, row.Longitude, row.Timezone,
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
-        row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.TableSessionLifetimeHours);
+        row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.TableSessionLifetimeHours,
+        row.PausedAtUtc, row.PausedUntilUtc, row.ConcurrencyStamp);
 
     // Internal since FluentValidation Stage 4: the branch validators delegate to it verbatim.
     internal static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)

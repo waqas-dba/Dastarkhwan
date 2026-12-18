@@ -6,7 +6,7 @@ public enum PlanStatus { Draft, Published, Inactive, Archived }
 public enum PlanVisibility { Public, Private }
 public enum EntitlementType { Boolean, Numeric }
 public enum InvoiceStatus { Draft, Issued, Paid, Overdue, Void }
-public enum ManualPaymentStatus { PendingReview, Approved, Rejected, Expired, Withdrawn }
+public enum ManualPaymentStatus { PendingReview, Approved, Rejected, Expired, Withdrawn, Voided }
 /// <summary>The controlled vocabulary of payment methods (D-037). Tenants may submit
 /// BankTransfer, JazzCash and Easypaisa; Cash is operator-only — it is recorded by the
 /// platform admin through RecordCashPaymentAsync and can never be tenant-submitted.
@@ -30,7 +30,13 @@ public sealed record EntitlementInput(string FeatureKey, bool? BooleanValue = nu
     // projections from the feature catalogue so pricing/tenant screens can
     // show the words the owner typed on the Features page instead of
     // deriving a label from the key. Ignored on input, like Source.
-    string? FeatureName = null);
+    // OB-10: when the catalogue name is blank or is the raw key itself,
+    // projections stamp the registry's plain name instead, and Unit/Type
+    // ride along (catalogue first, registry fallback) so plan cards
+    // render plain words with NO client-side key mapping.
+    string? FeatureName = null,
+    string? Unit = null,
+    EntitlementType? Type = null);
 
 /// <summary>The Source vocabulary for <see cref="EntitlementInput"/> and
 /// <see cref="EffectiveEntitlementDto"/> (D-146C).</summary>
@@ -224,7 +230,15 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     SubscriptionStatus? EffectiveStatus = null,
     // Plan & Bills follow-ups (2026-12-16, additive): see the summary above.
     Guid? PendingPlanId = null, string? CancellationReason = null);
-public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = true);
+// MVP-18 recorded default: trial is OPT-IN (D-146F no auto-trial);
+// an untouched choice never starts a trial.
+/// <summary>MVP-19: platform attention counts (pending/ageing payments,
+/// overdue dues, trial/grace ending in 7 days, active renewals due in
+/// 7 days, suspended).</summary>
+public sealed record PlatformAttentionDto(int PendingPayments, int AgeingPendingPayments,
+    int OverdueDues, int TrialOrGraceEndingSoon, int ActiveRenewalsDueSoon, int Suspended);
+
+public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = false);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
     IReadOnlyList<EntitlementInput>? Overrides = null);
@@ -301,7 +315,14 @@ public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, s
     string? ProofUrl = null,
     // D-146C: composed by the Integration endpoint layer from Tenant's
     // contract on operator-facing views; null elsewhere.
-    string? TenantName = null);
+    string? TenantName = null,
+    // MVP-05 pending-queue truth, appended: the subscription's status,
+    // the invoice total/still-owed (so partial and overpayments are
+    // plain before verifying), and the named next step when approval
+    // cannot settle yet — a payment never sits pending unexplained.
+    SubscriptionStatus? SubscriptionStatus = null,
+    decimal? InvoiceTotal = null, decimal? InvoiceOutstanding = null,
+    string? NextStep = null);
 /// <summary>Platform-maintained instructions telling tenants how to pay by a given method
 /// (account title/number for a transfer, wallet number for JazzCash/Easypaisa). One row
 /// per method; Method carries the canonical PaymentMethod name (D-037).</summary>
@@ -309,11 +330,37 @@ public sealed record PaymentInstructionDto(Guid Id, string Method, string Accoun
     string? Instructions, bool Active, DateTime UpdatedAtUtc);
 public sealed record UpsertPaymentInstructionRequest(string Method, string AccountTitle, string AccountNumber,
     string? Instructions, bool Active = true);
+
+/// <summary>One plain pass/fail line of the launch-data readiness check
+/// (MVP-01 / OB-13 checker): Code is stable for clients/tests, Title and
+/// Detail are plain words for the platform admin — Detail names exactly
+/// what is missing or still placeholder, never a guessed value.
+/// Warning=true marks a non-blocking line (Passed stays false — the
+/// thing really is missing — but Ready ignores it: e.g. a second payment
+/// method switched off while another is active). AcknowledgePlanCode is
+/// set only on an unacknowledged placeholder-price line: the platform
+/// admin may confirm those seed prices ARE the real prices via
+/// AcknowledgePlanPricesAsync instead of publishing a different price.</summary>
+public sealed record LaunchCheckDto(string Code, string Title, bool Passed, string Detail,
+    bool Warning = false, string? AcknowledgePlanCode = null);
+
+/// <summary>Launch-data completeness verdict (MVP-01 / OB-13):
+/// whether the seeded catalogue a fresh tenant would buy is actually
+/// usable — features, published public plans with every known entitlement
+/// key explicitly set, prices confirmed real (not unacknowledged
+/// placeholders), and at least one active payment method (further
+/// methods are warnings). Ready is true when every non-warning check
+/// passed. Support contacts live in the frontend site config, so the
+/// client appends that leg; this DTO covers the backend-owned data only.</summary>
+public sealed record LaunchReadinessDto(bool Ready, IReadOnlyList<LaunchCheckDto> Checks, DateTime CheckedAtUtc);
 /// <summary>Source (D-146C) marks where the effective value came from:
 /// EntitlementSources.Override when a tenant override supplied it, Plan when
 /// the plan version did, null when nothing is configured.</summary>
 public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType Type, bool Configured,
-    bool Unlimited, bool? BooleanValue, decimal? NumericValue, string? Source = null);
+    bool Unlimited, bool? BooleanValue, decimal? NumericValue, string? Source = null,
+    // OB-10: plain display name + unit (catalogue first, registry
+    // fallback) so current-entitlement screens need no key mapping.
+    string? DisplayName = null, string? Unit = null);
 /// <summary>Non-billing operations gate (G-08): enough for staff/manager
 /// surfaces to pre-gate plan-dependent work without subscription.view and
 /// without exposing price, invoice or payment facts.</summary>
@@ -324,7 +371,15 @@ public sealed record OperationsEntitledDto(bool IsEntitled, SubscriptionStatus? 
 /// Implemented in Integration over Store contracts; Subscription itself
 /// never references Store. Null/unavailable fails closed for a reduction.</summary>
 public sealed record SubscriptionUsageDto(int ActiveBranches, bool UsesDineIn, bool UsesTakeaway,
-    bool UsesWhatsApp, bool UsesDelivery, bool UsesCustomDomain);
+    bool UsesWhatsApp, bool UsesDelivery, bool UsesCustomDomain,
+    // Q-02 (L1-11): published menu / published theme usages, kept in
+    // their original positional slots. MVP-19 appended after them:
+    // MaxEmployeesOnBranch -1 = unknown (fail closed on reduction
+    // unless forced); zones/menu/storefront coarse usages from Store.
+    // The downgrade guard ORs coarse + published signals.
+    bool HasPublishedMenu = false, bool HasPublishedTheme = false,
+    int MaxEmployeesOnBranch = -1, int MaxZonesOnBranch = 0,
+    bool UsesDigitalMenu = false, bool UsesStorefrontCustomization = false);
 public interface ISubscriptionUsagePort
 {
     Task<SubscriptionUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default);
@@ -347,7 +402,16 @@ public sealed record SubscriptionAuditDto(Guid Id, Guid? TenantId, string Operat
 public sealed record TenantSubscriptionAuditDto(Guid Id, string Operation, string EntityType,
     string EntityId, string? Reason, DateTime OccurredAtUtc);
 
-public sealed record SubscriptionFailure(string Code, string Message, int HttpStatus);
+/// <summary>OB-09: one field-level validation failure, additive beside the
+/// failure's first-message detail. Field is the JSON (camelCase) name of the
+/// caller's own input field ("" for a whole-form failure); Message is the
+/// validator's plain words. The endpoint maps these into the canonical
+/// problem's "errors" extension; existing clients reading only
+/// errorCode/detail are unaffected.</summary>
+public sealed record SubscriptionFieldError(string Field, string Message);
+
+public sealed record SubscriptionFailure(string Code, string Message, int HttpStatus,
+    IReadOnlyList<SubscriptionFieldError>? FieldErrors = null);
 
 public sealed class SubscriptionResult<T>
 {
@@ -358,6 +422,11 @@ public sealed class SubscriptionResult<T>
     public static SubscriptionResult<T> Success(T value) => new(value, null);
     public static SubscriptionResult<T> Fail(string code, string message, int httpStatus = 400)
         => new(default, new SubscriptionFailure(code, message, httpStatus));
+    /// <summary>OB-09: a validation failure carrying every field error;
+    /// message stays the first error (first-error compatibility).</summary>
+    public static SubscriptionResult<T> Fail(string code, string message, int httpStatus,
+        IReadOnlyList<SubscriptionFieldError> fieldErrors)
+        => new(default, new SubscriptionFailure(code, message, httpStatus, fieldErrors));
 }
 
 /// <summary>
@@ -433,6 +502,11 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
+    /// <summary>MVP-19 platform attention summary: counts only, no
+    /// fetch-all. Default body keeps fakes compiling.</summary>
+    Task<SubscriptionResult<PlatformAttentionDto>> GetPlatformAttentionAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<PlatformAttentionDto>.Success(
+            new PlatformAttentionDto(0, 0, 0, 0, 0, 0)));
     Task<SubscriptionPage<DuePaymentDto>> ListDuePaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(UpsertPaymentInstructionRequest request, CancellationToken ct = default);
     /// <summary>Deletes one payment instruction outright (D-146C) — distinct
@@ -440,6 +514,21 @@ public interface IPlatformSubscriptionService
     /// audited like the upsert; 404 when the row does not exist.</summary>
     Task<SubscriptionResult<bool>> DeletePaymentInstructionAsync(Guid id, CancellationToken ct = default);
     Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default);
+    /// <summary>Launch-data readiness check (MVP-01 / OB-13), read-only and
+    /// platform-guarded. Default body keeps test fakes compiling;
+    /// SubscriptionService implements the real check.</summary>
+    Task<SubscriptionResult<LaunchReadinessDto>> GetLaunchReadinessAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<LaunchReadinessDto>.Fail(
+            "subscription.not_found", "Launch readiness is not available.", 404));
+    /// <summary>Platform admin confirms a sellable plan's prices — still
+    /// equal to the launch-pack placeholder seed pair — are the real,
+    /// intended prices (MVP-01). Recorded in the audit log against the
+    /// effective plan version; the price check then passes naming the
+    /// acknowledgement. Idempotent. Returns the fresh readiness list.
+    /// Default body keeps test fakes compiling.</summary>
+    Task<SubscriptionResult<LaunchReadinessDto>> AcknowledgePlanPricesAsync(string planCode, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<LaunchReadinessDto>.Fail(
+            "subscription.not_found", "Launch readiness is not available.", 404));
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
     /// <summary>B9 (UX-048): exact-operation filter. Default body keeps
@@ -592,7 +681,15 @@ public enum SubscriptionAlertKind
     PaymentDue,
 
     /// <summary>A PastDue subscription's grace window closes within the reminder lead window, still unpaid.</summary>
-    GraceEnding
+    GraceEnding,
+
+    // MVP-15 inbox completeness (appended; stored as strings).
+    PaymentApproved,
+    PaymentRejected,
+    TrialEnding,
+    PlanActive,
+    SubscriptionExpired,
+    SubscriptionSuspended
 }
 
 /// <summary>

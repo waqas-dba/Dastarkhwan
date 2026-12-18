@@ -58,7 +58,9 @@ public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
     // Map editor (2026-12-16): the store's ONE primary location marker,
     // appended at the end. Both null = not placed yet; both set = the
     // main store pin. Written only through PUT /store/location.
-    decimal? Latitude = null, decimal? Longitude = null);
+    decimal? Latitude = null, decimal? Longitude = null,
+    // MVP-20 write-safety stamp (appended).
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>Creates the tenant's one store (D-048). Slug is optional: when omitted it is
 /// derived from the name; when supplied it is normalized the same way. The store starts
@@ -71,7 +73,10 @@ public sealed record CreateStoreRequest(string Name, string? Slug = null);
 /// contact-number model, D-048).</summary>
 public sealed record UpdateStoreProfileRequest(string Name, string? DescriptionShort, string? DescriptionFull,
     string? Phone, string? WhatsAppNumber, string? Email, string? WebsiteUrl,
-    string? DefaultCurrency, string? DefaultLocale, bool IsPublic, StoreBusinessType? BusinessType = null);
+    string? DefaultCurrency, string? DefaultLocale, bool IsPublic, StoreBusinessType? BusinessType = null,
+    // MVP-20: when supplied, a stale editor gets 409 instead of wiping
+    // fields another tab just saved.
+    Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>Branding replace: logo/cover are URL references — either an absolute
 /// https URL or one of the platform's own uploaded media URLs
@@ -126,7 +131,40 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     bool CashAtCounterEnabled = true, bool CashOnDeliveryEnabled = true,
     // D-126 (B-14): the branch's dine-in table-session lifetime in hours,
     // appended — written by the dedicated session-settings operation.
-    int TableSessionLifetimeHours = 12);
+    int TableSessionLifetimeHours = 12,
+    // OB-14 manual pause, appended: PausedAtUtc set = the owner paused
+    // orders on this (Active) branch; PausedUntilUtc null with a pause
+    // set = paused until the owner resumes, a future instant = auto-
+    // resume then. Lifecycle Status is untouched by a pause.
+    DateTime? PausedAtUtc = null, DateTime? PausedUntilUtc = null,
+    Guid? ConcurrencyStamp = null)
+{
+    /// <summary>True while the manual pause is in force right now
+    /// (OB-14). Derived from the two instants — never stored — so an
+    /// expired pause reads resumed with no background job.</summary>
+    public bool IsPaused => BranchPause.IsPausedAt(PausedAtUtc, PausedUntilUtc, DateTime.UtcNow);
+}
+
+/// <summary>
+/// The ONE manual-pause evaluation (OB-14), shared by the branch DTO,
+/// the availability verdict and the public projection so they can never
+/// disagree: paused iff a pause was set and its resume instant (when
+/// given) is still ahead of the evaluated instant. The resume instant
+/// itself is open (auto-resume AT PausedUntilUtc).
+/// </summary>
+public static class BranchPause
+{
+    public static bool IsPausedAt(DateTime? pausedAtUtc, DateTime? pausedUntilUtc, DateTime utcInstant)
+        => pausedAtUtc is not null
+           && (pausedUntilUtc is null || utcInstant < pausedUntilUtc.Value);
+}
+
+/// <summary>
+/// Pauses orders on an Active branch (OB-14): PausedUntilUtc null =
+/// paused until the owner resumes by hand; a future instant = orders
+/// resume automatically then. Reason rides the audit row only.
+/// </summary>
+public sealed record PauseBranchRequest(DateTime? PausedUntilUtc = null, string? Reason = null);
 
 /// <summary>
 /// Creates a branch under the tenant's one store. Code is optional: when omitted it
@@ -147,7 +185,8 @@ public sealed record CreateBranchRequest(string Name, string? Code = null, strin
 /// status and capability flags are NOT in this record: they change only through
 /// their dedicated operations (STR-SEC-008).
 /// </summary>
-public sealed record UpdateBranchRequest(string Name, string? Phone, string? WhatsAppNumber, string? Email, string? Timezone);
+public sealed record UpdateBranchRequest(string Name, string? Phone, string? WhatsAppNumber, string? Email, string? Timezone,
+    Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>Full replace of the branch's address block; the required set of
 /// STR-FR-010 applies (country, province, district, city, street) to an
@@ -155,7 +194,8 @@ public sealed record UpdateBranchRequest(string Name, string? Phone, string? Wha
 /// CLEARS the saved address back to the bare-Draft state (D-146A): the
 /// address is optional at branch creation, so it must be removable too.
 /// A partially-filled address is still refused by the required set.</summary>
-public sealed record UpdateBranchAddressRequest(StoreBranchAddressDto? Address);
+public sealed record UpdateBranchAddressRequest(StoreBranchAddressDto? Address,
+    Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>Sets or clears the branch's location marker: both coordinates set, or
 /// both null to clear. A lone coordinate and the (0,0) placeholder are rejected
@@ -411,7 +451,28 @@ public sealed record BranchSpecialDateHoursDto(DateOnly Date, bool IsClosed,
 /// (STR-FR-019).
 /// </summary>
 public sealed record BranchHoursDto(string Timezone, IReadOnlyList<BranchDayHoursDto> Weekly,
-    IReadOnlyList<BranchSpecialDateHoursDto> SpecialDates);
+    IReadOnlyList<BranchSpecialDateHoursDto> SpecialDates,
+    // Q-11: the backend owner-status verdict, appended at the end so older
+    // constructions stay valid. Null on compositions that are evaluator
+    // input only (public availability carries its own verdict).
+    BranchOwnerStatusDto? Status = null);
+
+/// <summary>
+/// Q-11: the single backend open/closed truth for owner surfaces — the
+/// schedule leg evaluated on the SERVER clock in the branch timezone
+/// (never the owner's device clock) plus the plan leg. Lifecycle
+/// (branch/store status) travels on the branch/store reads the owner
+/// surface already holds; the words compose lifecycle, then plan, then
+/// hours. NextOpeningUtc is set only while closed and NextClosingUtc
+/// only while open, mirroring the public availability verdict; the
+/// shape deliberately does not foreclose wider next-opening or
+/// split-shift detail later (L7-08 seam, not built). PlanPaused: true
+/// = no entitled plan (ordering paused), false = entitled, null =
+/// could not be read — unknown is never assumed either way. No billing
+/// facts travel.
+/// </summary>
+public sealed record BranchOwnerStatusDto(bool WithinHours, bool? PlanPaused,
+    DateTime? NextOpeningUtc, DateTime? NextClosingUtc, DateTime EvaluatedAtUtc);
 
 /// <summary>Full replace (PUT semantics) of a branch's WEEKLY schedule: the request
 /// carries the whole week; days omitted from the list become closed days. At most
@@ -429,6 +490,13 @@ public sealed record UpdateBranchHoursRequest(IReadOnlyList<BranchDayHoursDto> D
 public sealed record UpdateBranchSpecialHoursRequest(DateOnly Date, bool IsClosed,
     IReadOnlyList<BranchHoursIntervalDto> Intervals, string? Reason = null);
 
+/// <summary>MVP-20 range entry (Eid/Ramadan closures): the same override
+/// applied to every date from StartDate to EndDate inclusive, at most 31
+/// days, through the one-date operation so window/spill/audit rules are
+/// identical per date.</summary>
+public sealed record UpdateBranchSpecialHoursRangeRequest(DateOnly StartDate, DateOnly EndDate,
+    bool IsClosed, IReadOnlyList<BranchHoursIntervalDto> Intervals, string? Reason = null);
+
 /// <summary>
 /// The availability VERDICT (STR-FR-019): a computed answer, never raw rule rows,
 /// so no consumer can re-implement timezone/overnight/special-date logic and
@@ -437,9 +505,30 @@ public sealed record UpdateBranchSpecialHoursRequest(DateOnly Date, bool IsClose
 /// NextClosingUtc is set only while open. Both are UTC instants. A branch whose
 /// lifecycle is not Active, or whose store is not Active, verdicts closed with no
 /// intervals and no next opening — closed, never an error.
+/// E-10 additive display truth: TodayHasSpecialHours says a special-date
+/// override (closed marker or replacement intervals) governs branch-local
+/// today, so a timetable can annotate/replace its Today row instead of
+/// contradicting the verdict — the operator's free-text Reason is NOT
+/// projected (it may hold private notes). OpenFromPreviousDay +
+/// CurrentInterval describe a live overnight stint that opened yesterday:
+/// TodayIntervals stays today's effective set (possibly empty on a
+/// special-closed today) while the branch is still serving last night's
+/// interval, and consumers must say so rather than reading empty as closed.
 /// </summary>
 public sealed record BranchAvailabilityDto(Guid BranchId, bool IsOpen,
-    IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc);
+    IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc,
+    bool TodayHasSpecialHours = false, bool OpenFromPreviousDay = false,
+    BranchHoursIntervalDto? CurrentInterval = null,
+    // E-10: the next special date after today inside the evaluated
+    // window (holiday tomorrow must be visible before it bites), with
+    // the operator Reason stripped. Null when none is scheduled.
+    BranchSpecialDateHoursDto? UpcomingSpecial = null,
+    // OB-14 manual pause, appended: IsPaused distinguishes "owner
+    // paused orders" from closed-by-hours/lifecycle; PausedUntilUtc is
+    // the auto-resume instant (null while paused = until resumed by
+    // hand; null while not paused = no pause). While paused IsOpen is
+    // false and NextOpeningUtc carries the resume instant when known.
+    bool IsPaused = false, DateTime? PausedUntilUtc = null);
 
 /// <summary>
 /// The channel ELIGIBILITY verdict (ST-07, STR-FR-016/STR-SEC-013): the four
@@ -461,7 +550,12 @@ public sealed record BranchAvailabilityDto(Guid BranchId, bool IsOpen,
 /// enforcement at placement time.
 /// </summary>
 public sealed record BranchChannelEligibilityDto(Guid BranchId, BranchChannel Channel,
-    bool IsEntitled, bool IsConfigured, bool IsOpen, bool IsEligible);
+    bool IsEntitled, bool IsConfigured, bool IsOpen, bool IsEligible,
+    // E-09 additive: the closed leg's next opening + the branch zone it is
+    // read in, so a refusal can name "closed — opens …" in branch time
+    // instead of a remedy-blind generic sentence. Trusted-internal like
+    // the legs themselves; public surfaces project only the plain refusal.
+    DateTime? NextOpeningUtc = null, string? Timezone = null);
 
 /// <summary>
 /// Server-side availability verdicts for other modules (ST-06), on the same terms
@@ -531,7 +625,10 @@ public sealed record BranchTableDto(Guid Id, Guid BranchId, Guid? SectionId, str
     // D-126 (B-15): failed QR validation attempts recorded against this
     // table's issued tokens (summed over its QR rows), appended — staff can
     // see a table code being probed without any public-surface change.
-    int FailedQrAttemptCount = 0);
+    int FailedQrAttemptCount = 0,
+    // MVP-04 (L5-20): when the most recent failed QR try happened, so
+    // staff can tell fresh probing from an old incident. Null = none.
+    DateTime? LastFailedQrAttemptAtUtc = null);
 
 /// <summary>Creates a table under a branch. SectionId, when supplied, must name a
 /// section OF THE SAME BRANCH — a foreign section answers exactly like a missing
@@ -715,8 +812,25 @@ public interface ITableContextResolver
 /// instant, today's branch-local intervals for display, NextOpeningUtc only
 /// while closed, NextClosingUtc only while open.
 /// </summary>
+/// <summary>E-10: one upcoming special date on the public surface —
+/// date, closed marker or replacement intervals. Deliberately NOT
+/// BranchSpecialDateHoursDto: that shape carries the operator Reason,
+/// which must never travel publicly, not even as a null key.</summary>
+public sealed record StorePublicSpecialDateDto(DateOnly Date, bool IsClosed,
+    IReadOnlyList<BranchHoursIntervalDto> Intervals);
+
 public sealed record StorePublicAvailabilityDto(bool IsOpen,
-    IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc);
+    IReadOnlyList<BranchHoursIntervalDto> TodayIntervals, DateTime? NextOpeningUtc, DateTime? NextClosingUtc,
+    // E-10 additive, mirroring BranchAvailabilityDto: special-date effect
+    // on today (never the operator Reason) + live overnight spill, so the
+    // public timetable/status can tell the same truth as the verdict.
+    bool TodayHasSpecialHours = false, bool OpenFromPreviousDay = false,
+    BranchHoursIntervalDto? CurrentInterval = null,
+    StorePublicSpecialDateDto? UpcomingSpecial = null,
+    // OB-14, appended: the branch is manually paused (owner lever) —
+    // customers see "paused, back at …" instead of a bare closed.
+    // PausedUntilUtc null while paused = no stated resume time.
+    bool IsPaused = false, DateTime? PausedUntilUtc = null);
 
 /// <summary>
 /// One weekday of a branch's REGULAR weekly schedule on the public surface
@@ -739,11 +853,13 @@ public sealed record StorePublicDayHoursDto(DayOfWeek Day, bool IsClosed,
 /// the zone every wall time in Days (and in Availability.TodayIntervals)
 /// is read in, projected as stored, never converted — and exactly seven
 /// day entries, Monday first. This is the REGULAR week only: special-date
-/// overrides (holidays, Ramadan hours) are deliberately not projected;
-/// whether the branch is open right now, today's effective intervals and
-/// the next opening/closing remain the Availability verdict's alone, and
-/// a special date can make today differ from this table. Display only —
-/// ordering eligibility is re-composed server-side at placement.
+/// override rows (holidays, Ramadan hours) are not projected as rows;
+/// whether the branch is open right now, today's effective intervals,
+/// today's special-date effect and the next opening/closing remain the
+/// Availability verdict's alone, and a special date can make today differ
+/// from this table (consumers replace/annotate the Today row from the
+/// verdict — E-10). Display only — ordering eligibility is re-composed
+/// server-side at placement.
 /// </summary>
 public sealed record StorePublicWeeklyHoursDto(string Timezone,
     IReadOnlyList<StorePublicDayHoursDto> Days);
@@ -777,10 +893,13 @@ public sealed record StorePublicDeliveryZoneDto(string Name, string ShapeType,
 /// One branch on the public surface (ST-09, §D.10 allow-list): name, public
 /// code (the branch's identity under the store slug, D-049 — a code, not an
 /// id), main flag, the structured public address, the location marker, the
-/// RESOLVED public contacts (the branch's own copies, falling back to the
-/// store's — the D-048 read-time resolution, so a customer always reaches the
-/// best published number; the override-vs-inherited distinction itself is not
-/// projected), the availability projection and the channel eligibility
+/// branch's OWN public contacts (Q-10e: Phone/WhatsAppNumber are the
+/// branch's published copies only, null when the branch has none; there
+/// is NO store fallback in this projection, the store's numbers travel
+/// separately on the profile. A surface that wants to offer the shop
+/// number for a branch without one must fall back to the profile's store
+/// contacts itself and label it as the shop's), the availability
+/// projection and the channel eligibility
 /// projection. There is deliberately NO Guid anywhere in this record: no
 /// branch id, no store id, no tenant id.
 /// </summary>
@@ -819,7 +938,14 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // table, appended at the end (the delivery-economics precedent). Null
     // only on constructions that predate the projection; the resolver
     // always populates it (seven days, closed days explicit).
-    StorePublicWeeklyHoursDto? WeeklyHours = null);
+    StorePublicWeeklyHoursDto? WeeklyHours = null,
+    // Q-02 (L1-15/D-171): WhatsApp HANDOFF eligibility for a placed
+    // order — entitled (ordering.whatsapp) + branch configured,
+    // deliberately WITHOUT the open leg Channels.WhatsAppOrdering
+    // carries: a customer who ordered before closing still sends
+    // the handoff after closing. One composed boolean, legs never
+    // travel (the Channels discipline). Default false fail-closed.
+    bool WhatsAppHandoffEnabled = false);
 
 /// <summary>
 /// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by
@@ -830,9 +956,11 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
 /// store answers to now), the digital-menu entitlement projected as one
 /// visibility boolean, and the public branch list (Active branches only,
 /// main first). The allow-list is literal: even fields that are public in
-/// spirit — the store's email, its default currency/locale — are NOT in
+/// spirit — the store's email, its default locale — are NOT in
 /// §D.10's enumeration and are not projected; adding one means amending the
-/// allow-list and its field-set test together. Never present: tenant/store/
+/// allow-list and its field-set test together. Q-16 (L10-10) amended the
+/// allow-list for the store currency alone (display seam: prices must be
+/// statable before a menu exists; still PKR-only). Never present: tenant/store/
 /// branch Guids, lifecycle state, audit or actor data, entitlement legs or
 /// plan data, token material, the owner's login/billing mobile (the numbers
 /// here are the store's own PUBLIC copies, published deliberately via
@@ -862,7 +990,12 @@ public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusine
     // it, so the storefront checkout estimate omitted it and every
     // placement from a service-charging shop was refused
     // orders.price_changed. Display only; placement stays server-priced.
-    decimal ServiceChargeRatePercent = 0m);
+    decimal ServiceChargeRatePercent = 0m,
+    // Q-16 (L10-10): the store's currency, appended — the display seam
+    // so the storefront states prices in the store's currency (still
+    // PKR-only) instead of assuming it. Default keeps older
+    // constructions honest.
+    string Currency = "PKR");
 
 /// <summary>
 /// The public profile surface (ST-09, STR-INT-006): the ONE Store contract an
@@ -920,7 +1053,15 @@ public sealed record StorePublicIdentity(Guid StoreId, Guid TenantId, string Slu
 
 /// <summary>The internal identity of one Active branch of a publicly visible
 /// store, addressed by its public code under the store's slug.</summary>
-public sealed record StorePublicBranchIdentity(Guid BranchId, string Code, string Name, bool IsMain, string Timezone);
+public sealed record StorePublicBranchIdentity(Guid BranchId, string Code, string Name, bool IsMain, string Timezone,
+    // FA-RW-08: configured channel legs, appended so the main-branch
+    // placement route can count branches eligible for the requested
+    // order type. Trusted server code only, like the rest of this
+    // identity; defaults keep older constructions compiling (a branch
+    // with no legs stated is eligible for nothing — fail closed).
+    // Populated by GetPublicBranchIdentitiesAsync, the one read that
+    // needs them; single-branch identities leave them false.
+    bool DineInEnabled = false, bool TakeawayEnabled = false, bool DeliveryEnabled = false);
 
 /// <summary>
 /// The composition lookup beside <see cref="IStorePublicProfile"/> (Catalog
@@ -936,7 +1077,12 @@ public sealed record StorePublicBranchIdentity(Guid BranchId, string Code, strin
 /// <summary>One branch on the receipt identity below: internal id + public
 /// code + resolved public WhatsApp number. Trusted server code only.</summary>
 public sealed record StoreReceiptBranchIdentity(Guid BranchId, string Code, string Name,
-    string? WhatsAppNumber);
+    string? WhatsAppNumber,
+    // Q-02 (L1-15/D-171): the branch's WhatsApp-ordering CONFIGURED
+    // leg, appended so the handoff endpoint can gate on
+    // configured + ordering.whatsapp entitlement. Default false:
+    // an identity that does not state it mints no handoff.
+    bool WhatsAppOrderingEnabled = false);
 
 /// <summary>
 /// B9: the store identity behind a slug for RECEIPT access only. Unlike the
@@ -968,6 +1114,16 @@ public interface IStorePublicLookup
     /// no Active main branch — the caller (Orders' default-branch route)
     /// answers its one generic refusal either way.</summary>
     Task<StorePublicBranchIdentity?> GetPublicMainBranchIdentityAsync(string? slug, CancellationToken ct = default);
+
+    /// <summary>FA-RW-08: every Active branch identity of the publicly
+    /// visible store (same visibility gate), so the main-branch placement
+    /// route can refuse to guess a branch when more than one branch is
+    /// eligible for the order type — mandatory city/branch selection
+    /// (D-159) must not be bypassable through the short route. Null for
+    /// a non-visible store; default null so compositions that do not
+    /// implement it fail closed on that route.</summary>
+    Task<IReadOnlyList<StorePublicBranchIdentity>?> GetPublicBranchIdentitiesAsync(string? slug, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<StorePublicBranchIdentity>?>(null);
 
     /// <summary>B9 receipt-only identity (see StoreReceiptIdentity): slug or
     /// alias resolves regardless of IsPublic; null only for an unknown or
@@ -1094,8 +1250,42 @@ public sealed record StoreDomainDto(Guid Id, string Host, StoreDomainStatus Stat
     // store.custom_domain entitlement. IsServing is the ONLY "Live"
     // signal; NotServingReason is a stable code when it is false:
     // pending_verification | not_primary | store_not_active |
-    // store_not_public | tenant_not_active | not_entitled.
-    bool IsServing = false, string? NotServingReason = null);
+    // store_not_public | tenant_not_active | not_entitled |
+    // ownership_lapsed (Q-08: proof absent past the grace window).
+    bool IsServing = false, string? NotServingReason = null,
+    // Q-08 (L4-07) ownership revalidation truth, additive:
+    // last proven check, and when the proof was first found absent
+    // (null = no failure standing). Inside the grace window the
+    // domain still serves but OwnershipCheckFailedSinceUtc warns.
+    DateTime? LastOwnershipCheckAtUtc = null,
+    DateTime? OwnershipCheckFailedSinceUtc = null);
+
+/// <summary>Q-08 (L4-07): custom-domain ownership is re-proven over
+/// time, not once forever. A domain whose DNS proof lapses (domain
+/// expired/transferred, TXT removed) keeps serving only inside the
+/// grace window while the owner is warned; after it, resolution
+/// stops (fail closed) until the proof is seen again. Checks are
+/// triggered (owner Verify/List/SetPrimary when due) — there is no
+/// background DNS worker; a stale-but-never-failed check never
+/// stops serving by itself, only a proven-absent proof past grace
+/// does. One definition shared by StoreService and the resolver.</summary>
+public static class StoreDomainRevalidation
+{
+    /// <summary>How long serving continues after the proof is first
+    /// found absent, while the owner fixes DNS.</summary>
+    public static readonly TimeSpan Grace = TimeSpan.FromDays(7);
+    /// <summary>Age after which a proven check is due again.</summary>
+    public static readonly TimeSpan RecheckInterval = TimeSpan.FromDays(30);
+
+    public static bool IsLapsed(DateTime? failedSinceUtc, DateTime nowUtc)
+        => failedSinceUtc is { } since && since + Grace <= nowUtc;
+
+    public static bool IsDue(DateTime? lastCheckUtc, DateTime? verifiedAtUtc, DateTime nowUtc)
+    {
+        var last = lastCheckUtc ?? verifiedAtUtc;
+        return last is null || last.Value + RecheckInterval <= nowUtc;
+    }
+}
 
 /// <summary>Registers a custom domain for the tenant's store. The host is
 /// normalized server-side (lowercase, no scheme/port/path, no trailing
@@ -1221,7 +1411,16 @@ public static class StoreDomainHostRules
 
 public sealed record StorePage<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
 
-public sealed record StoreFailure(string Code, string Message, int HttpStatus);
+/// <summary>OB-09: one field-level validation failure, additive beside the
+/// failure's first-message detail. Field is the JSON (camelCase) name of the
+/// caller's own input field ("" for a whole-form failure); Message is the
+/// validator's plain words. The endpoint maps these into the canonical
+/// problem's "errors" extension; existing clients reading only
+/// errorCode/detail are unaffected.</summary>
+public sealed record StoreFieldError(string Field, string Message);
+
+public sealed record StoreFailure(string Code, string Message, int HttpStatus,
+    IReadOnlyList<StoreFieldError>? FieldErrors = null);
 
 public sealed class StoreResult<T>
 {
@@ -1232,6 +1431,11 @@ public sealed class StoreResult<T>
     public static StoreResult<T> Success(T value) => new(value, null);
     public static StoreResult<T> Fail(string code, string message, int httpStatus = 400)
         => new(default, new StoreFailure(code, message, httpStatus));
+    /// <summary>OB-09: a validation failure carrying every field error;
+    /// message stays the first error (first-error compatibility).</summary>
+    public static StoreResult<T> Fail(string code, string message, int httpStatus,
+        IReadOnlyList<StoreFieldError> fieldErrors)
+        => new(default, new StoreFailure(code, message, httpStatus, fieldErrors));
 }
 
 /// <summary>
@@ -1279,6 +1483,19 @@ public interface IStoreService
     Task<StoreResult<StoreBranchDto>> ReactivateBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
     Task<StoreResult<StoreBranchDto>> CloseBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default);
 
+    // Manual branch pause (OB-14): an availability lever on an Active
+    // branch, NOT a lifecycle transition — status, main flag and
+    // configuration are untouched, eligibility stops immediately, and
+    // a stated resume instant auto-resumes with no job. Fresh
+    // store.manage, branch-guarded like every branch write; one audit
+    // row per pause/resume. Default bodies keep older fakes compiling.
+    Task<StoreResult<StoreBranchDto>> PauseBranchAsync(Guid branchId, PauseBranchRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreBranchDto>.Fail(
+            "store.not_found", "Branch was not found.", 404));
+    Task<StoreResult<StoreBranchDto>> ResumeBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreBranchDto>.Fail(
+            "store.not_found", "Branch was not found.", 404));
+
     // Branch hours (ST-06, STR-FR-018): the weekly schedule and the special-date
     // override sets. Writes are full replaces inside the caller's own store, on the
     // same guard discipline as every branch write; the read returns the complete
@@ -1287,6 +1504,8 @@ public interface IStoreService
     Task<StoreResult<BranchHoursDto>> GetBranchHoursAsync(Guid branchId, CancellationToken ct = default);
     Task<StoreResult<BranchHoursDto>> UpdateBranchHoursAsync(Guid branchId, UpdateBranchHoursRequest request, CancellationToken ct = default);
     Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursAsync(Guid branchId, UpdateBranchSpecialHoursRequest request, CancellationToken ct = default);
+    Task<StoreResult<BranchHoursDto>> UpdateBranchSpecialHoursRangeAsync(Guid branchId, UpdateBranchSpecialHoursRangeRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<BranchHoursDto>.Fail("store.not_implemented", "Not implemented.", 501));
 
     /// <summary>Removes ONE special date's override, reverting it to the
     /// weekly schedule — the DELETE verb for the clear leg of
@@ -1389,6 +1608,12 @@ public interface IStoreService
     Task<StoreResult<BranchTableQrDto?>> GetTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
     Task<StoreResult<IssueBranchTableQrResult>> IssueTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
     Task<StoreResult<BranchTableQrDto>> RevokeTableQrAsync(Guid branchId, Guid tableId, RevokeBranchTableQrRequest request, CancellationToken ct = default);
+    /// <summary>MVP-04 (L5-20): clears the failed-QR counter + last-try
+    /// time for one table after staff have checked it (setup surface
+    /// only — never a suspicious-queue item). Default body keeps test
+    /// fakes compiling; StoreService implements it.</summary>
+    Task<StoreResult<BranchTableDto>> ResetFailedQrAttemptsAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<BranchTableDto>.Fail("store.not_found", "Table was not found.", 404));
 
     // Store/branch QR codes (A-02, PRD §2.2, D-134): the permanent printed
     // identity of the store and of each branch, on the ST-08 discipline —
@@ -1435,7 +1660,10 @@ public interface IStoreService
 /// <summary>The cross-module read view of a tenant's store: identity and lifecycle only,
 /// no profile or contact fields — consuming modules (Catalog, Order, the future public
 /// surface) resolve a tenant's store through this, never through Store's DbContext.</summary>
-public sealed record StoreSummary(Guid StoreId, Guid TenantId, string Slug, StoreStatus Status, bool IsPublic);
+public sealed record StoreSummary(Guid StoreId, Guid TenantId, string Slug, StoreStatus Status, bool IsPublic,
+    // Q-03 (L12-11): display name appended so Orders can snapshot the
+    // store identity as sold at placement. Null from older fakes.
+    string? Name = null);
 
 /// <summary>
 /// Server-side store resolution for other modules. Takes the tenant id explicitly and
@@ -1494,6 +1722,23 @@ public interface IBranchTableResolver
 {
     Task<string?> GetTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default);
 
+    /// <summary>Q-06 (L5-09): the OPENING leg — same tenant/branch
+    /// predicate, but a DEACTIVATED table answers null exactly like a
+    /// missing one, so staff cannot open a session on a dead table.
+    /// Default falls back to the name read for fakes/partial
+    /// compositions; the real resolver overrides with the IsActive
+    /// leg. Historical name reads keep using GetTableNameAsync.</summary>
+    Task<string?> GetActiveTableNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+        => GetTableNameAsync(tenantId, branchId, tableId, ct);
+
+    /// <summary>Q-06 (L5-09): the table's section name as it stands,
+    /// for the staff session-add order snapshot (the QR path already
+    /// snapshots it from the resolved context). Null when the table
+    /// has no section, is foreign/missing, or the composition cannot
+    /// answer — enrichment, never a gate.</summary>
+    Task<string?> GetTableSectionNameAsync(Guid tenantId, Guid branchId, Guid tableId, CancellationToken ct = default)
+        => Task.FromResult<string?>(null);
+
     /// <summary>Batch twin for list projections (table-name snapshot
     /// fallback): table id -> current name for every id that belongs
     /// to the tenant, in ONE query — never an N+1 of the single read.
@@ -1537,6 +1782,12 @@ public interface IBranchOrderingSettingsReader
 /// the Closed-freeze verdicts. Explicit tenant; missing = null.</summary>
 public sealed record StoreBranchFactsDto(Guid BranchId, string Name,
     decimal? Latitude, decimal? Longitude, bool IsStoreClosed, bool IsBranchClosed,
+    // OB-06/OB-07 keep-complete facts, appended: Delivery's guards need
+    // the branch lifecycle and the OTHER channels/payment leg to refuse
+    // removing the last way to order / last delivery area on an open
+    // branch. Defaults keep older constructions compiling; the facts
+    // reader always populates them.
+    bool IsBranchActive = false, bool HasOtherChannel = false,
     bool CashOnDeliveryEnabled = true);
 
 public interface IStoreBranchFactsReader
@@ -1588,7 +1839,13 @@ public interface IStoreEmployeeLimitReader
 /// channel flags mean at least one non-Closed branch has it configured;
 /// UsesCustomDomain means an Active primary domain exists.</summary>
 public sealed record StoreUsageDto(int ActiveBranches, bool UsesDineIn, bool UsesTakeaway,
-    bool UsesWhatsApp, bool UsesDelivery, bool UsesCustomDomain);
+    bool UsesWhatsApp, bool UsesDelivery, bool UsesCustomDomain,
+    // MVP-19 downgrade-guard usage (appended) + Q-02 published-theme
+    // truth: HasPublishedTheme (PublishedJson present) is the stricter
+    // storefront.customization signal; UsesStorefrontCustomization (any
+    // saved config row) kept — the guard ORs both, fail-closed.
+    int MaxZonesOnBranch = 0, bool UsesDigitalMenu = false,
+    bool UsesStorefrontCustomization = false, bool HasPublishedTheme = false);
 public interface IStoreUsageReader
 {
     Task<StoreUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default);
@@ -1603,6 +1860,10 @@ public static class StorePermissionNames
     public const string View = "store.view";
     /// <summary>Tenant scope: create the store and change its profile, branding, slug and lifecycle.</summary>
     public const string Manage = "store.manage";
+    /// <summary>MVP-18: branch-scoped write reach (branch basics/hours/
+    /// channels/delivery settings for OWN branch only). Never store-level:
+    /// slug/lifecycle/domains/theme stay store.manage tenant-only.</summary>
+    public const string BranchManage = "branches.manage";
     /// <summary>Tenant scope: see branch sections/tables and table QR metadata (D-146A).
     /// Table reads accept this OR <see cref="View"/>; table writes accept
     /// <see cref="TablesManage"/> OR <see cref="Manage"/> — the broader store

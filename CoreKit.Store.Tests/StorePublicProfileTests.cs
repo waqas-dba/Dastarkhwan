@@ -664,6 +664,9 @@ public sealed class StorePublicProfileTests : IDisposable
         // WhatsApp deliberately unscripted (unentitled, and left unconfigured
         // below — an unentitled enable is impossible by design, ST-07);
         // delivery is entitled but deliberately NOT configured below.
+        // OB-07: dine-in on an open branch needs an active table.
+        Assert.True((await Service().CreateTableAsync(branch.Id,
+            new CreateBranchTableRequest("T1"))).IsSuccess);
         var channels = await Service().UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, true, false));
         Assert.True(channels.IsSuccess, channels.Failure?.Message);
@@ -749,6 +752,9 @@ public sealed class StorePublicProfileTests : IDisposable
         var (_, slug) = await SetupStoreAsync();
         var branch = await AddBranchAsync("Main Branch"); // no hours: closed at the instant
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        // OB-07: dine-in on an open branch needs an active table.
+        Assert.True((await Service().CreateTableAsync(branch.Id,
+            new CreateBranchTableRequest("T1"))).IsSuccess);
         var channels = await Service().UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, false, false));
         Assert.True(channels.IsSuccess, channels.Failure?.Message);
@@ -767,6 +773,9 @@ public sealed class StorePublicProfileTests : IDisposable
         var branch = await AddBranchAsync("Main Branch");
         await SetSaturdayHoursAsync(branch.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        // OB-07: dine-in on an open branch needs an active table.
+        Assert.True((await Service().CreateTableAsync(branch.Id,
+            new CreateBranchTableRequest("T1"))).IsSuccess);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         // Downgrade: the plan loses dine-in AFTER configuration (config kept).
@@ -974,6 +983,9 @@ public sealed class StorePublicProfileTests : IDisposable
         var branch = await AddBranchAsync("Main Branch");
         await SetSaturdayHoursAsync(branch.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        // OB-07: dine-in on an open branch needs an active table.
+        Assert.True((await Service().CreateTableAsync(branch.Id,
+            new CreateBranchTableRequest("T1"))).IsSuccess);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
 
@@ -1008,6 +1020,9 @@ public sealed class StorePublicProfileTests : IDisposable
         await SetSaturdayHoursAsync(branchA.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
         _entitlements.ScriptBoolean(StoreFeatureKeys.Takeaway, true);
+        // OB-07: dine-in on an open branch needs an active table.
+        Assert.True((await Service().CreateTableAsync(branchA.Id,
+            new CreateBranchTableRequest("T1"))).IsSuccess);
         Assert.True((await Service().UpdateBranchChannelsAsync(branchA.Id,
             new UpdateBranchChannelsRequest(true, true, false))).IsSuccess);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, false); // the downgrade

@@ -87,6 +87,9 @@ public sealed class StoreQrServiceTests : IDisposable
             StoreBusinessType.Restaurant))).IsSuccess);
         await CompletenessSeed.OpenShopAsync(Service(), _entitlements, branch.Id);
         _entitlements.ScriptBoolean(StoreFeatureKeys.DineIn, true);
+        // OB-07: dine-in on an open branch needs an active table first.
+        Assert.True((await Service().CreateTableAsync(branch.Id,
+            new CreateBranchTableRequest("T-0"))).IsSuccess);
         Assert.True((await Service().UpdateBranchChannelsAsync(branch.Id,
             new UpdateBranchChannelsRequest(true, false, false))).IsSuccess);
         return (tenantId, branch);

@@ -73,7 +73,7 @@ public sealed class StoreDomainTests : IDisposable
         new FakeStorePermissionChecker(allowAll: true),
         new StoreEntitlementGate(_entitlements), _tenantStatus, txtResolver: _dns);
 
-    private StoreResolver Resolver() => new(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
+    private StoreResolver Resolver() => new(_db, _tenantStatus, new StoreEntitlementGate(_entitlements), time: _time);
 
     /// <summary>Creates a store for a fresh tenant; ambient tenant left
     /// on it. Returns the store slug.</summary>
@@ -376,5 +376,76 @@ public sealed class StoreDomainTests : IDisposable
         Assert.DoesNotContain("theirs.example.com", remaining);
         Assert.Contains("fresh.example.com", remaining);
         _ = mine; _ = theirs; _ = myTenant;
+    }
+
+    [Fact]
+    public async Task Ownership_revalidation_grace_then_lapse_Q08()
+    {
+        var slug = await SetupAsync();
+        var created = await RegisterVerifiedAsync("shop.example.com");
+        Assert.True((await Service().SetPrimaryDomainAsync(created.Domain.Id)).IsSuccess);
+        Assert.Equal(slug, await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+
+        // Proof disappears: verify now re-checks DNS (no idempotent
+        // success), stamps the failure, warns — serving continues
+        // inside the grace window.
+        _dns.Records.Remove(created.Verification.RecordName);
+        var atRisk = await Service().VerifyDomainAsync(created.Domain.Id);
+        Assert.False(atRisk.IsSuccess);
+        Assert.Equal("store.domain_ownership_at_risk", atRisk.Failure!.Code);
+        var list = await Service().ListDomainsAsync();
+        var dto = Assert.Single(list.Value!);
+        Assert.NotNull(dto.OwnershipCheckFailedSinceUtc);
+        Assert.True(dto.IsServing);
+        Assert.Equal(slug, await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+
+        // Past grace: verify demotes and resolution stops.
+        var row = await _db.StoreDomains.IgnoreQueryFilters().SingleAsync();
+        row.OwnershipCheckFailedSinceUtc = _time.Now.UtcDateTime.AddDays(-8);
+        await _db.SaveChangesAsync(); _db.ChangeTracker.Clear();
+        var lapsed = await Service().VerifyDomainAsync(created.Domain.Id);
+        Assert.Equal("store.domain_ownership_lapsed", lapsed.Failure!.Code);
+        list = await Service().ListDomainsAsync();
+        dto = Assert.Single(list.Value!);
+        Assert.Equal(StoreDomainStatus.Verified, dto.Status);
+        Assert.False(dto.IsPrimary);
+        Assert.False(dto.IsServing);
+        Assert.Null(await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+
+        // Proof returns: re-verify clears the failure, owner can
+        // promote again.
+        _dns.Records[created.Verification.RecordName] = new[] { created.Verification.RecordValue };
+        var reproven = await Service().VerifyDomainAsync(created.Domain.Id);
+        Assert.True(reproven.IsSuccess, reproven.Failure?.Message);
+        Assert.Null(reproven.Value!.OwnershipCheckFailedSinceUtc);
+        Assert.NotNull(reproven.Value.LastOwnershipCheckAtUtc);
+        Assert.True((await Service().SetPrimaryDomainAsync(created.Domain.Id)).IsSuccess);
+        Assert.Equal(slug, await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+    }
+
+    [Fact]
+    public async Task Resolver_refuses_lapsed_domain_even_before_demotion_Q08()
+    {
+        await SetupAsync();
+        var created = await RegisterVerifiedAsync("shop.example.com");
+        Assert.True((await Service().SetPrimaryDomainAsync(created.Domain.Id)).IsSuccess);
+        var row = await _db.StoreDomains.IgnoreQueryFilters().SingleAsync();
+        row.OwnershipCheckFailedSinceUtc = _time.Now.UtcDateTime.AddDays(-8);
+        await _db.SaveChangesAsync(); _db.ChangeTracker.Clear();
+        Assert.Null(await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+    }
+
+    [Fact]
+    public async Task Dns_outage_never_starts_the_lapse_clock_Q08()
+    {
+        await SetupAsync();
+        var created = await RegisterVerifiedAsync("shop.example.com");
+        Assert.True((await Service().SetPrimaryDomainAsync(created.Domain.Id)).IsSuccess);
+        _dns.ThrowOnLookup = true;
+        var result = await Service().VerifyDomainAsync(created.Domain.Id);
+        Assert.Equal("store.domain_dns_unreachable", result.Failure!.Code);
+        var row = await _db.StoreDomains.IgnoreQueryFilters().AsNoTracking().SingleAsync();
+        Assert.Null(row.OwnershipCheckFailedSinceUtc);
+        Assert.Equal(StoreDomainStatus.Active, row.Status);
     }
 }

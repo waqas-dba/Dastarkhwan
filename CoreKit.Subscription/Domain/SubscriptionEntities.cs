@@ -237,7 +237,22 @@ public sealed class TenantAlert
     public DateTime? GraceEndsAtUtc { get; set; }
     public int? DaysRemaining { get; set; }
     public DateTime CreatedAtUtc { get; set; }
+    /// <summary>Legacy tenant-wide read stamp; superseded by per-user
+    /// TenantAlertRead rows (MVP-15), kept for schema history.</summary>
     public DateTime? ReadAtUtc { get; set; }
+    /// <summary>MVP-15 dedupe identity (unique when set): one lifecycle
+    /// alert per episode can never insert twice, even racing sweeps.</summary>
+    public string? DedupeKey { get; set; }
+}
+
+/// <summary>MVP-15: one user's read of one tenant alert — reading a
+/// billing alert must not clear it for the owner/other staff.</summary>
+public sealed class TenantAlertRead
+{
+    public Guid AlertId { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid UserId { get; set; }
+    public DateTime ReadAtUtc { get; set; }
 }
 
 public sealed class SubscriptionAuditLog
@@ -250,4 +265,29 @@ public sealed class SubscriptionAuditLog
     public Guid? ActorId { get; set; }
     public string? Reason { get; set; }
     public DateTime OccurredAtUtc { get; set; }
+}
+
+/// <summary>
+/// One append-only money correction (MVP-05): void invoice/payment,
+/// credit, refund record, overpayment credit, paid-period extension.
+/// Rows are never edited or deleted; Before/After carry the plain facts
+/// an operator needs to reconstruct what changed. Tenant-direct with
+/// the fail-closed filter, like invoices/payments.
+/// </summary>
+public sealed class SubscriptionMoneyCorrection
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid? SubscriptionId { get; set; }
+    public Guid? InvoiceId { get; set; }
+    public Guid? PaymentId { get; set; }
+    public MoneyCorrectionKind Kind { get; set; }
+    public decimal Amount { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public int Days { get; set; }
+    public string Reason { get; set; } = null!;
+    public string Before { get; set; } = null!;
+    public string After { get; set; } = null!;
+    public Guid? ActorId { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
 }

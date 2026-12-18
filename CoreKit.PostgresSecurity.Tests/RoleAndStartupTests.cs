@@ -37,8 +37,13 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
                 bySchema[reader.GetString(0)] = reader.GetInt64(1);
 
             Assert.Equal(4, bySchema["tenant"]);
-            Assert.Equal(6, bySchema["access"]);
-            Assert.Equal(7, bySchema["subscription"]);
+            // FA-DB-01 must-fix: each of the 6 Access tables carries its
+            // FOR ALL scope/platform policy plus a SELECT-only
+            // *_platform_select policy (platform_scope leg) = 12.
+            Assert.Equal(12, bySchema["access"]);
+            // MVP-05: SUB_MoneyCorrections (tenant-direct) takes subscription 7 → 8.
+            // MVP-15: SUB_TenantAlertReads (tenant-direct) takes it 8 → 9.
+            Assert.Equal(9, bySchema["subscription"]);
             // D-134 (A-02): STO_StoreQrs (child-via-parent over STO_Stores)
             // takes store 9 → 10.
             // Completion program (A5a/A5b): STO_StorefrontConfigs and
@@ -61,7 +66,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // (child-via-parent) take orders 10 → 12.
             // Deals (2026-12-15): ORD_OrderItemDealComponents (two-hop
             // child) takes orders 12 -> 13.
-            Assert.Equal(13, bySchema["orders"]);
+            // MVP-04: ORD_OrderSuspiciousReviews (tenant-direct) takes orders 13 → 14.
+            Assert.Equal(14, bySchema["orders"]);
             // D-148: Delivery tables; R2 added assignment history and R3
             // (M-5) split both history tables into SELECT/INSERT/UPDATE/
             // DELETE policies: settings 1 + jobs 1 + history 4 +
@@ -90,9 +96,15 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // = 68, + delivery zones DEL_DeliveryZones, store boundary
         // STO_StoreBoundaries and branch dine-in verification
         // STO_BranchDineInVerifications (2026-12-16) = 71 (all nine
-        // schemas; 83 tables, 12 unpolicied by design —
+        // schemas; 88 tables, 13 unpolicied by design —
         // see StartupComposition probe inventory).
-        Assert.Equal(71L, (long)(await forced.ExecuteScalarAsync())!);
+        // MVP-04 + MVP-05 + MVP-15 tenant-direct tables + Q-09 branch
+        // size prices CAT_BranchVariantOverrides = 75 policied of 90
+        // tables; Identity_EmailOutboxMessages (2026-12-17) is the 13th
+        // unpolicied-by-design table (global identity) and the tutorial
+        // tables Identity_UserTutorialStates/Progress (2026-12-18) are the
+        // 14th/15th (per-account UX state, sub-claim scoped).
+        Assert.Equal(75L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

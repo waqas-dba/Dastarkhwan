@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 71 — not a curated subset.
+        // fact covers every policy the migrations created — all 75 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -91,8 +91,14 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // reusable add-on groups CAT_ProductModifierGroups/
         // CAT_BranchModifierOverrides = 68, + DEL_DeliveryZones,
         // STO_StoreBoundaries and STO_BranchDineInVerifications
-        // (2026-12-16) = 71 distinct policied tables.
-        Assert.Equal(71, tables.Count);
+        // (2026-12-16) = 71, + ORD_OrderSuspiciousReviews (MVP-04),
+        // SUB_MoneyCorrections (MVP-05), SUB_TenantAlertReads (MVP-15)
+        // and CAT_BranchVariantOverrides (Q-09) (2026-12-17) = 75
+        // distinct policied tables. Identity_EmailOutboxMessages is
+        // the 13th unpolicied-by-design table (global identity,
+        // StartupComposition); the tutorial tables (2026-12-18) are the
+        // 14th/15th (per-account UX state, sub-claim scoped).
+        Assert.Equal(75, tables.Count);
 
         foreach (var (schema, table) in tables)
         {
@@ -100,6 +106,77 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
                 $"SELECT count(*) FROM \"{schema}\".\"{table}\""));
             Assert.True(count == 0, $"{schema}.{table} returned {count} rows with no session context (must fail closed)");
         }
+    }
+
+
+    [Fact]
+    public async Task EveryPolicyTable_PolicyContentIsGucBoundAndCoversAllCommands()
+    {
+        if (!Available) return;
+
+        // FA-DB-03: the zero-row fact above is vacuous for tables the
+        // fixture does not seed (~half). This fact makes it non-vacuous
+        // for ALL 75: every PERMISSIVE policy must carry an app.* GUC leg
+        // in qual/with_check (never 'true'), and permissive coverage must
+        // span SELECT/INSERT/UPDATE/DELETE (FOR ALL or the split shape).
+        // Breaking any table's policy to USING(true) turns this red even
+        // when that table has no seeded row. Seeded coverage is asserted
+        // separately below so the row-level proof cannot silently shrink.
+        var violations = await AsAppAsync(async (c, t) =>
+        {
+            var list = new List<string>();
+            await using var command = new NpgsqlCommand("""
+                SELECT schemaname, tablename, policyname, cmd,
+                       COALESCE(qual, ''), COALESCE(with_check, '')
+                FROM pg_policies WHERE permissive = 'PERMISSIVE'
+                ORDER BY 1, 2, 3
+                """, c, t);
+            var coverage = new Dictionary<string, HashSet<string>>();
+            await using var reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                var table = $"{reader.GetString(0)}.{reader.GetString(1)}";
+                var policy = reader.GetString(2);
+                var cmd = reader.GetString(3);
+                var qual = reader.GetString(4);
+                var check = reader.GetString(5);
+                var legs = qual.Length > 0 ? qual : check;
+                if (!legs.Contains("current_setting('app.", StringComparison.Ordinal)
+                    || qual == "true" || check == "true")
+                    list.Add($"{table} policy {policy} ({cmd}) has no app.* GUC leg: qual={qual} with_check={check}");
+                if (!coverage.TryGetValue(table, out var cmds))
+                    coverage[table] = cmds = new HashSet<string>();
+                if (cmd == "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
+                else cmds.Add(cmd);
+            }
+            Assert.Equal(75, coverage.Count); // +MVP-04/MVP-05/MVP-15 +CAT_BranchVariantOverrides (Q-09), matching the 75 above
+            foreach (var (table, cmds) in coverage)
+                if (!new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }.All(cmds.Contains))
+                    list.Add($"{table} permissive coverage is only [{string.Join(",", cmds)}]");
+            return list;
+        });
+        Assert.True(violations.Count == 0, string.Join("\n", violations));
+
+        // Seeded-row coverage floor: count policied tables holding at
+        // least one row (owner view). If a future change guts the
+        // fixture, this floor fails instead of the zero-row fact
+        // silently proving less. Floor is below today's seeded count;
+        // raise it when seeding more tables.
+        await using var owner = await Db!.OpenOwnerAsync();
+        var tables = new List<(string, string)>();
+        await using (var cmd = new NpgsqlCommand(
+            "SELECT DISTINCT schemaname, tablename FROM pg_policies ORDER BY 1,2", owner))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+            while (await reader.ReadAsync()) tables.Add((reader.GetString(0), reader.GetString(1)));
+        var seeded = 0;
+        foreach (var (schema, table) in tables)
+        {
+            await using var cmd = new NpgsqlCommand(
+                $"SELECT count(*) FROM \"{schema}\".\"{table}\"", owner);
+            if ((long)(await cmd.ExecuteScalarAsync())! > 0) seeded++;
+        }
+        Assert.True(seeded >= 30,
+            $"only {seeded}/75 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
     }
 
     [Fact]

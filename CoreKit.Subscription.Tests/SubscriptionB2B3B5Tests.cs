@@ -332,6 +332,14 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         var tenantId = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(tenantId, plan.Value!.PublishedVersionId!.Value, "alertpay");
 
+        // MVP-15 inbox completeness: the initial activation itself left
+        // PaymentApproved + PlanActive alerts unread. Clear the baseline
+        // so the counts below measure only the renewal episode.
+        _tenant.Id = tenantId;
+        Assert.Equal(2, (await _service.GetUnreadAlertCountAsync()).Value);
+        Assert.True((await _service.MarkAllAlertsReadAsync()).IsSuccess);
+        Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
+
         _time.Now = _time.Now.AddDays(31); // period ended; sweep issues renewal + alert
         Assert.True(await _service.ProcessDueAsync(50) > 0);
         _tenant.Id = tenantId;
@@ -340,9 +348,20 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
 
         await PayInvoiceAsync(renewal.Id, renewal.Total, "alertpay-renewal");
 
-        Assert.Equal(0, (await _service.GetUnreadAlertCountAsync()).Value);
-        var alert = await _db.TenantAlerts.IgnoreQueryFilters().SingleAsync();
-        Assert.NotNull(alert.ReadAtUtc);
+        // B5: the renewal's PaymentDue alert is resolved by payment. The
+        // only unread rows left are MVP-15's new-information alerts for
+        // this settlement (payment approved, plan active) — those are
+        // staged after resolution precisely so they still reach the tenant.
+        var dueAlert = await _db.TenantAlerts.IgnoreQueryFilters()
+            .SingleAsync(x => x.InvoiceId == renewal.Id && x.Kind == SubscriptionAlertKind.PaymentDue);
+        Assert.NotNull(dueAlert.ReadAtUtc);
+        Assert.Equal(2, (await _service.GetUnreadAlertCountAsync()).Value);
+        var unreadKinds = await _db.TenantAlerts.IgnoreQueryFilters()
+            .Where(x => x.InvoiceId == renewal.Id && x.ReadAtUtc == null)
+            .Select(x => x.Kind).ToListAsync();
+        Assert.Equal(
+            new[] { SubscriptionAlertKind.PaymentApproved, SubscriptionAlertKind.PlanActive }.OrderBy(x => x),
+            unreadKinds.OrderBy(x => x));
     }
 
     [Fact]

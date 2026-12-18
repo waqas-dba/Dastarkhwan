@@ -46,6 +46,23 @@
 # /platform/login or /onboarding hit the API and never load the portal
 # (review R3-01). /s/* + /t/* need no such leg: the share-preview
 # middleware already answers navigations with the shell.
+
+# CTO-09: edge parity for the SPA shell Caddy serves itself. Imported
+# ONLY inside the static handles below — proxied API responses keep the
+# API's own headers (deny-all CSP for JSON), never overwritten here.
+# CSP is byte-identical to SecurityHeadersMiddleware's shell policy and
+# the FE meta tag (minus frame-ancestors, inexpressible in meta).
+# Verify: scripts/check-header-parity.sh
+(spa_security_headers) {
+	header {
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(self), payment=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://js.hcaptcha.com https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src https://challenges.cloudflare.com https://*.hcaptcha.com https://www.google.com; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	}
+}
+
 (dastarkhwan) {
 	encode zstd gzip
 
@@ -86,6 +103,7 @@
 		header Accept *text/html*
 	}
 	handle @spaPage {
+		import spa_security_headers
 		root * /srv/spa
 		header Cache-Control "no-cache"
 		try_files {path} /index.html
@@ -114,6 +132,7 @@
 	# SPA static hosting with history fallback. Hashed build assets are
 	# immutable; index.html must revalidate so deploys take effect.
 	handle {
+		import spa_security_headers
 		root * /srv/spa
 		@assets path /assets/*
 		header @assets Cache-Control "public, max-age=31536000, immutable"

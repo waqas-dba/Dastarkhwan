@@ -3,4 +3,7 @@
 # The user must be able to run docker compose against the stack.
 # 02:30 host time nightly; output appends to the backup log as well as
 # the script's own BACKUP_DIR/backup.log.
-30 2 * * * dastarkhwan . /etc/dastarkhwan/backup.env && /srv/dastarkhwan/deploy/backup/backup.sh >> /var/log/dastarkhwan-backup.log 2>&1
+# set -a exports the env file's plain assignments to backup.sh; a bare
+# ". backup.env" would set shell variables only and the script would
+# run with no configuration.
+30 2 * * * dastarkhwan set -a; . /etc/dastarkhwan/backup.env && set +a && /srv/dastarkhwan/deploy/backup/backup.sh >> /var/log/dastarkhwan-backup.log 2>&1

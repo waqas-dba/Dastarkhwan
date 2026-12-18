@@ -3,10 +3,20 @@
 Where decisions live, in order of authority for their range:
 
 - Root `decisions.md` — D-001…D-102, then D-152…D-154 (full text). Append-only historical log.
-- This folder, one file per decision — D-115…D-151 and D-155…D-164 (Dec 14–17 binding rules, recorded 2026-12-17). D-152…D-154 have pointer files here; their full text stays in root `decisions.md`.
+- This folder, one file per decision — D-115…D-151 and D-155…D-171 (Dec 14–17 binding rules, recorded 2026-12-17). D-152…D-154 have pointer files here; their full text stays in root `decisions.md`.
 - `docs/decisions/decisions.md` — duplicate historical copy. Do not read it for current truth; do not add to it.
 
-Known holes, stated honestly: **D-103…D-114 were never minted** — they do not exist in root `decisions.md` or anywhere else; the numbering jumps D-102 → D-152 in root and D-102 → D-115 across logs. Do not cite them. D-146 has lettered parts A/B/C/F (D/E were never minted). Next free number: **D-165**.
+Known holes, stated honestly: **D-103…D-114 were never minted** — they do not exist in root `decisions.md` or anywhere else; the numbering jumps D-102 → D-152 in root and D-102 → D-115 across logs. Do not cite them. D-146 has lettered parts A/B/C/F (D/E were never minted).
+
+D-165–D-170 are the 2026-12-17 owner-ruling capture / docs reconciliation
+(MVP-22 + OB-12), minted in a parallel tree as D-155–D-160 and renumbered
+at integration because the storefront E-16 reset landed D-155…D-164 first:
+delivery zones circle+polygon and no-zones fail-closed (D-165), View Hours
+popup / no timetable page + mandatory city/branch (D-166, hours leg amended
+2026-12-17 20:03 PKT), WhatsApp persist-first (D-167), permissive activation
++ truthful readiness and D-146F supersedes D-026 (D-168), lightweight
+suspicious-order queue (D-169), and the Dec 13–17 retrospective ruling index
+(D-170). D-171 (WhatsApp handoff entitlement + receipt snapshots, Q-02/Q-03) was minted in the storefront tree as D-165 and renumbered at final integration. Next free number: **D-172**.
 
 - [D-115-orders-verification-and-money-path](D-115-orders-verification-and-money-path.md)
 - [D-116-cross-cutting-fixes](D-116-cross-cutting-fixes.md)
@@ -61,3 +71,10 @@ Known holes, stated honestly: **D-103…D-114 were never minted** — they do no
 - [D-162-ui-density-standards](D-162-ui-density-standards.md)
 - [D-163-separate-production-monitoring](D-163-separate-production-monitoring.md)
 - [D-164-public-order-token-anti-spam](D-164-public-order-token-anti-spam.md)
+- [D-165-delivery-zones-circle-polygon-no-zones-fail-closed](D-165-delivery-zones-circle-polygon-no-zones-fail-closed.md)
+- [D-166-storefront-view-hours-popup-mandatory-city-branch](D-166-storefront-view-hours-popup-mandatory-city-branch.md)
+- [D-167-whatsapp-persist-first-handoff](D-167-whatsapp-persist-first-handoff.md)
+- [D-168-activation-permissive-readiness-truthful-d146f-supersedes-d026](D-168-activation-permissive-readiness-truthful-d146f-supersedes-d026.md)
+- [D-169-suspicious-order-queue-lightweight](D-169-suspicious-order-queue-lightweight.md)
+- [D-170-dec-13-17-rulings-retrospective-index](D-170-dec-13-17-rulings-retrospective-index.md)
+- [D-171-whatsapp-handoff-entitlement-and-receipt-snapshots](D-171-whatsapp-handoff-entitlement-and-receipt-snapshots.md)

@@ -48,6 +48,9 @@ services:
           memory: 1G
 
   web:
+    # CTO-10: tagged pair image (scripts/deploy-pair.sh); rollback
+    # re-points this tag + FE_DIST_PATH at the previous release.
+    image: dastarkhwan-web:${DK_RELEASE_TAG:-latest}
     build:
       context: .
       dockerfile: Dockerfile

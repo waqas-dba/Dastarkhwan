@@ -343,8 +343,13 @@ deploy/backup/backup.sh        # manual set (also before every deploy/migration)
 
 Schedule it nightly (cron or systemd examples in `deploy/backup/`),
 configure encryption + an off-host destination in the backup env file
-(outside git — `deploy/backup/backup.env.example`), and watch
-`backups/last-success.txt` / the failure webhook. Policy: **RPO** up
+(outside git — `deploy/backup/backup.env.example`), and schedule the
+CTO-05 watchers so a stopped scheduler or an unrestorable set alerts
+instead of failing silently: hourly
+`scripts/backup-freshness-check.sh`, weekly `scripts/restore-test.sh`,
+and `scripts/backup-freshness-check.sh --go-live-gate` before go-live
+(refuses unencrypted/no-off-host without a recorded owner waiver) —
+runbook `docs/deployment/BACKUP-RESTORE-TEST-RUNBOOK.md`. Policy: **RPO** up
 to 24 h (nightly cadence, accepted trade-off), **RTO** under an hour
 including checks. Also keep `.env` in the secrets manager — a restore
 without the matching `TOTP_ENCRYPTION_KEY` loses platform MFA.
@@ -376,13 +381,21 @@ secrets manager, `docker compose up -d db`, restore the newest
 off-host set, then `docker compose up -d` (migrations are already in
 the dump; do not re-run §3 unless the dump predates the code).
 
-## 7. Restore drill (before go-live, then quarterly)
+## 7. Restore drill (automated weekly; manual before go-live, then quarterly)
 
-Restore the newest set into a throwaway target (direct mode, see
+`scripts/restore-test.sh` runs the drill automatically on a schedule:
+newest set → checksum/decrypt verification → restore into a scratch
+database (`dastarkhwan_restore_test`, production names refused) →
+nine-schema, migrations-history, row-count and media integrity
+checks → recorded result + failure alert (runbook:
+`docs/deployment/BACKUP-RESTORE-TEST-RUNBOOK.md`). Before go-live and
+quarterly, additionally do the manual pass the automation cannot:
+restore into a throwaway target (direct mode, see
 `deploy/backup/README.md`), verify `/health/ready`, a known tenant
-sign-in, plan/invoice counts against the source, and a known media
-file (logo + a payment proof). Record date, set, who, result in the
-operations log. A failed drill is a P1 against the backup policy.
+sign-in, plan/invoice counts against the source, a known media file
+(logo + a payment proof), and one set fetched back from the off-host
+destination. Record date, set, who, result in the operations log. A
+failed drill is a P1 against the backup policy.
 
 ## 8. Known limits of this minimum stack
 

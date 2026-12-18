@@ -48,7 +48,8 @@ constructor removed).
 **Objective:** make PostgreSQL itself refuse cross-tenant rows, so that a tenant-isolation
 failure requires an application bug **and** a policy failure at the same time. Policies are
 driven by the session variables the existing plumbing already sets on every connection:
-`app.current_user_id`, `app.current_tenant_id`, `app.is_platform_admin`, `app.is_system`.
+`app.current_user_id`, `app.current_tenant_id`, `app.is_platform_admin`, `app.is_system`,
+`app.platform_scope` (FA-DB-01 narrower check-then-scope leg, platform-plane rows only).
 
 The gate (D-033) is passed when **all** of the following are observed, not assumed:
 
@@ -97,11 +98,25 @@ the one deliberate exception: `appsettings.Development.json` sets the flag
 `true` for local parity per §4, because a policy-bearing local database with
 the flag off is the unsupported combination.)
 
-One interaction to be aware of: `RlsContext.Current` also derives `IsPlatformAdmin`
-from the `PlatformScope` request item set for platform-host requests, so platform routes
-get the admin branch even when the token carries no platform-admin claim. (Whether
-`PlatformAdminClaimsContributor` should be registered is a separate open owner decision
-recorded in D-032; this plan does not depend on it.)
+FA-DB-01 split (2026-12-17): the `PlatformScope` request item no longer
+derives `IsPlatformAdmin`. It maps only to the narrower `app.platform_scope`
+GUC, established check-then-scope (after a platform permission/membership
+check passes; the pre-check `UsePlatformScope` is retired), and policies
+admit it only on platform-plane rows (`ScopeType='platform'` Access rows,
+platform members), SELECT-only (`*_platform_select` policies; the FOR ALL
+policies carry no platform_scope leg, so writes never ride it) — never
+tenant rows. `app.is_platform_admin` is set only from `RlsMiddleware`'s
+database confirmation. Must-fix (same day): platform services are
+cross-tenant by design, so once a SPECIFIC platform permission passes,
+the endpoint filter (and the members-manage service leg) enters RLS
+system scope (`app.is_system`) for the handler — subscriptions incl.
+money corrections, tenants, orders erasure/support, access/staff,
+identity users, operations. A limited role (e.g. subscriptions-manage
+only) therefore works under FORCE RLS without becoming a DB-confirmed
+administrator, while a failed check enters nothing and the
+membership-only self read stays on the SELECT leg. Authorization remains
+the specific permission check; system scope is its post-check execution
+posture, audit-logged per module as before.
 
 ### 2.2 The E-8 question — RESOLVED (DBA-2, landed inert 2026-12-05)
 
@@ -478,12 +493,33 @@ Consequences to state plainly:
 
 ## 5. Platform & system paths
 
-**Platform requests.** Platform-host routing marks the request as platform scope, and
-`RlsContext.Current` folds that into `IsPlatformAdmin`; where the token carries the
-platform-admin claim, `RlsMiddleware` additionally confirms it against the database
-before trusting it (§2.1). Platform operations — the operator payment queue, payment
-verification and cash recording (D-029), tenant administration — then take the
-`app.is_platform_admin` branch of every policy.
+**Platform requests.** A platform endpoint filter establishes platform
+scope only after its permission/membership check passes (check-then-scope,
+FA-DB-01), which sets `app.platform_scope` — admitted only on
+platform-plane Access rows, SELECT-only. After a specific platform
+permission passes, the filter/service additionally enters system scope
+for the handler (cross-tenant platform work: subscriptions incl. money
+corrections, tenants, orders, access/staff incl. members-manage,
+identity users); the membership-only self read does not. Where the token
+carries the platform-admin claim,
+`RlsMiddleware` confirms it against the database before trusting it
+(§2.1); only that confirmation sets `app.is_platform_admin`, the branch
+of every policy that platform operations — the operator payment queue,
+payment verification and cash recording (D-029), tenant administration —
+take when run by a DB-confirmed administrator.
+
+*FA-DB-01 residual, recorded precisely (2026-12-18):* after a specific
+platform permission passes its DB check, the handler runs in the FULL
+system leg (`app.is_system` admits all 75 policied tables), broader than
+the one permission names. Per-permission narrowing would require a new
+GUC leg in every policy plus per-handler table allowlists — a migration
+program, not done. Enforced instead: the unlocking permission must be
+one specific dotted name (empty/wildcard refused at map time,
+`RequireAccess.ValidateSpecificPlatformPermission`), DB-checked for the
+caller before any scope is entered, scope removed on handler return,
+every platform endpoint names its own permission, and the only
+permission-free platform surface (membership-confirmed self read) never
+enters system scope.
 
 *Accepted trade-off, recorded:* the flag is set by the application, so RLS cannot
 distinguish a genuine platform request from a compromised application asserting the

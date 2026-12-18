@@ -65,9 +65,27 @@ additionally re-verify the app role's grants and the RLS policies
 Secrets are **not** in the set: keep `.env` in the secrets manager. A
 restore without the matching `TOTP_ENCRYPTION_KEY` loses platform MFA.
 
-## Drill (before go-live, then quarterly)
+## Freshness watch + automated drill (CTO-05)
 
-Restore the newest set into a throwaway database/media directory in
-direct mode, verify row counts and a known media file, and record the
-drill (date, set, who, result) in the operations log. A failed drill
-is a P1 against the backup policy, not a footnote.
+Two scheduled watchers close the "nobody notices" gap — full runbook:
+`docs/deployment/BACKUP-RESTORE-TEST-RUNBOOK.md`.
+
+```bash
+scripts/backup-freshness-check.sh            # hourly: alert if last success >26h old
+scripts/restore-test.sh                      # weekly: restore newest set into a
+                                             # scratch DB + integrity checks, recorded
+scripts/backup-freshness-check.sh --go-live-gate
+                                             # refuses unencrypted / no-off-host
+                                             # unless a recorded owner waiver exists
+scripts/backup-freshness-check.sh --force-fail
+                                             # prove the alert path (email via the
+                                             # existing SMTP_* config, webhook, or hook)
+```
+
+The drill never touches the production database or media (scratch
+name `dastarkhwan_restore_test` is enforced; production names are
+refused), records every result in `$BACKUP_DIR/restore-test-results.log`,
+and alerts on failure. A failed drill is a P1 against the backup
+policy, not a footnote. The manual quarterly drill (known tenant
+sign-in, known media file, off-host set spot-check) still applies —
+see DEPLOYMENT.md §7.

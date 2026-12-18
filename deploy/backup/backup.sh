@@ -59,14 +59,18 @@ mkdir -p "$WORK_DIR/$SET_NAME"
 log "Backup started: mode=$MODE set=$SET_NAME"
 
 # --- 1. Database dump (custom format: compressed, selective restore) ---
+# FA-DB-05: --no-privileges so the dump carries no ACLs referencing
+# dastarkhwan_app (absent on a fresh cluster, where those GRANTs abort
+# pg_restore mid-restore). restore.sh re-grants least-privilege access
+# after restoring; ownership is likewise normalised there (--no-owner).
 if [ "$MODE" = "compose" ]; then
   docker compose -f "$COMPOSE_FILE" exec -T db \
-    pg_dump -U dastarkhwan -d dastarkhwan_db -Fc \
+    pg_dump -U dastarkhwan -d dastarkhwan_db -Fc --no-privileges \
     > "$WORK_DIR/$SET_NAME/database.dump" \
     || fail "pg_dump (compose) failed"
 elif [ "$MODE" = "direct" ]; then
   pg_dump -h "${PGHOST:-localhost}" -p "${PGPORT:-5432}" \
-    -U "${PGUSER:-dastarkhwan}" -d "${PGDATABASE:-dastarkhwan_db}" -Fc \
+    -U "${PGUSER:-dastarkhwan}" -d "${PGDATABASE:-dastarkhwan_db}" -Fc --no-privileges \
     > "$WORK_DIR/$SET_NAME/database.dump" \
     || fail "pg_dump (direct) failed"
 else

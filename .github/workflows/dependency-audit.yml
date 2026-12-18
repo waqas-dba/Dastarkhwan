@@ -1,18 +1,25 @@
-# CTO-08: dependency update process. Weekly grouped PRs; majors are
-# never auto-merged — each is its own owner-approved round (see
-# docs/DEPENDENCY-PROCESS.md). Workflow/config landing: web editor.
-version: 2
-updates:
-  - package-ecosystem: nuget
-    directory: /
-    schedule: { interval: weekly }
-    open-pull-requests-limit: 5
-    groups:
-      nuget-minor-patch:
-        update-types: [minor, patch]
-  - package-ecosystem: github-actions
-    directory: /
-    schedule: { interval: weekly }
-  - package-ecosystem: docker
-    directory: /
-    schedule: { interval: weekly }
+# CTO-08: vulnerability audit in CI (separate from ci.yml so it lands
+# independently via the GitHub web editor). Fails on any known
+# vulnerable NuGet package, transitive included.
+name: Dependency audit
+on:
+  push: { branches: [master] }
+  pull_request: { branches: [master] }
+  schedule: [{ cron: "17 3 * * 1" }]
+  workflow_dispatch:
+permissions: { contents: read }
+jobs:
+  nuget-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+      - run: dotnet restore Dastarkhwan.slnx
+      - name: Fail on vulnerable packages (incl. transitive)
+        run: |
+          dotnet list Dastarkhwan.slnx package --vulnerable --include-transitive | tee audit.txt
+          if grep -qE '^\s*> ' audit.txt; then echo "::error::Vulnerable NuGet packages found"; exit 1; fi
+          echo "No known vulnerable packages."

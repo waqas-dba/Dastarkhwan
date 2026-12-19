@@ -58,13 +58,54 @@ internal static class RlsSession
         if (c is not null && Table.TryGetValue(c, out var a)) a.Has = false;
     }
 
+    /// <summary>Bound for one session sync. The statement is five
+    /// <c>set_config</c> calls on an already-open connection (milliseconds
+    /// normally); the bound only stops a hung database from pinning the
+    /// connection-open/command path indefinitely.</summary>
+    internal static readonly TimeSpan SyncTimeout = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Runs the sync statement decoupled from the caller's cancellation
+    /// token. The token EF hands the interceptors is the caller's — usually
+    /// <c>HttpContext.RequestAborted</c>, or a short probe timeout — so a
+    /// client disconnect, a frontend abort, or a health-probe deadline used
+    /// to cancel the sync mid-flight and surface as an
+    /// <see cref="OperationCanceledException"/> stack out of connection-open
+    /// (owner console, 2026-12-19), even though no command had run and no
+    /// data was at risk. Session sync is connection hygiene: it must either
+    /// complete atomically or fail honestly, never half-apply. Caller
+    /// cancellation is still honoured where it belongs — the main command
+    /// that follows runs on the caller's token and cancels there, and the
+    /// exception handler maps that to a quiet 499. A sync that itself
+    /// exceeds <see cref="SyncTimeout"/> (or otherwise fails) still throws:
+    /// real database failures are not masked, and the applied state is left
+    /// unmarked so the next open/command re-syncs.
+    /// </summary>
+    internal static async Task ExecuteBoundedAsync(
+        Func<CancellationToken, Task> execute, TimeSpan timeout)
+    {
+        using var bound = new CancellationTokenSource(timeout);
+        await execute(bound.Token);
+    }
+
     public static async Task SyncAsync(DbConnection? c, RlsState desired, CancellationToken ct, DbTransaction? transaction = null)
     {
         if (c is null || !IsNpgsql(c) || c.State != ConnectionState.Open) return;
         var applied = Table.GetOrCreateValue(c);
         if (ShouldSkip(applied.Has, applied.State, applied.Local, desired, transaction is not null)) return;
         await using var cmd = Build(c, desired, transaction);
-        await cmd.ExecuteNonQueryAsync(ct);
+        // Deliberately not `ct`: see ExecuteBoundedAsync. The caller's token
+        // governs the main command, not this hygiene statement.
+        _ = ct;
+        try
+        {
+            await ExecuteBoundedAsync(token => cmd.ExecuteNonQueryAsync(token), SyncTimeout);
+        }
+        catch
+        {
+            Invalidate(c);
+            throw;
+        }
         applied.State = desired;
         applied.Has = true;
         applied.Local = transaction is not null;

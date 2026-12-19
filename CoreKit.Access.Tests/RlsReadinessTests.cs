@@ -61,6 +61,48 @@ public sealed class RlsReadinessTests
     }
 
     [Fact]
+    public async Task ExecuteBoundedAsync_RunsOnItsOwnToken_NotTheCallers()
+    {
+        // Owner console 2026-12-19: a client abort (RequestAborted) cancelled
+        // the set_config sync inside ConnectionOpenedAsync and surfaced as an
+        // OperationCanceledException stack. The sync must run on its own
+        // bounded token so caller cancellation cannot half-apply it; the main
+        // command that follows still cancels on the caller's token.
+        var callerCancelled = new CancellationToken(canceled: true);
+        var executed = false;
+
+        await RlsSession.ExecuteBoundedAsync(async token =>
+        {
+            Assert.False(token.IsCancellationRequested);
+            Assert.True(callerCancelled.IsCancellationRequested);
+            await Task.Yield();
+            executed = true;
+        }, RlsSession.SyncTimeout);
+
+        Assert.True(executed);
+    }
+
+    [Fact]
+    public async Task ExecuteBoundedAsync_HungSync_StillCancelsAtTheBound()
+    {
+        // Decoupling must not mask a hung database: the sync's own bound
+        // cancels it and the failure propagates honestly.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RlsSession.ExecuteBoundedAsync(
+                token => Task.Delay(Timeout.InfiniteTimeSpan, token),
+                TimeSpan.FromMilliseconds(50)));
+    }
+
+    [Fact]
+    public async Task ExecuteBoundedAsync_SyncFailure_Propagates()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RlsSession.ExecuteBoundedAsync(
+                _ => throw new InvalidOperationException("db down"),
+                RlsSession.SyncTimeout));
+    }
+
+    [Fact]
     public void RlsContext_EnterSystem_ViaContractsInterface_SetsAndRestoresSystemFlag()
     {
         var rls = new RlsContext();

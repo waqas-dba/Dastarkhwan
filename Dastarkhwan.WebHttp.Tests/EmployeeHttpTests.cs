@@ -602,6 +602,67 @@ public sealed class EmployeeHttpTests
         Assert.Equal(HttpStatusCode.OK, status);
     }
 
+    /// <summary>A-M1: a plain member cannot change their own login
+    /// mobile through the employee update endpoint (self was excepted
+    /// from every peer/manager check), but may edit their display
+    /// name and resubmit their current number; a manager (owner, and
+    /// a Branch Manager for themself) can still change a mobile.</summary>
+    [Fact]
+    public async Task Self_update_is_name_only_mobile_needs_a_manager()
+    {
+        await using var host = await WebHttpHost.StartAsync();
+        var ownerToken = await RegisterOwnerAsync(host);
+        var (tenantId, storeId) = await CreateStoreAsync(host, ownerToken);
+        var branchId = await SeedBranchAsync(host, tenantId, storeId, "Main", "main", isMain: true);
+        await SeedEntitlementAsync(host, tenantId, limit: 20);
+        var roles = await GetJsonAsync(host, $"/access/branches/{branchId}/roles", ownerToken);
+        var cashierRole = RoleId(roles, "Cashier");
+        var branchManagerRole = RoleId(roles, "Branch Manager");
+
+        var (cashierId, cashierToken, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, cashierRole,
+            "Cashier Self", "cashier-self@example.com", "03003330001");
+        await ActivateAsync(host, cashierToken!, "CashierSelf123!");
+        var cashier = await LoginAsync(host, "cashier-self@example.com", "CashierSelf123!");
+
+        // Self mobile change: denied, coded, and the number is unchanged.
+        var (status, body) = await SendAsync(host, HttpMethod.Patch,
+            $"/tenants/{tenantId}/employees/{cashierId}", cashier,
+            new { displayName = (string?)null, mobile = "03003330099" });
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+        Assert.Contains("employee.mobile_manager_only", body, StringComparison.Ordinal);
+        var ownerList = await GetJsonAsync(host, $"/tenants/{tenantId}/employees", ownerToken);
+        var row = ownerList.RootElement.EnumerateArray()
+            .Single(e => e.GetProperty("userId").GetGuid() == cashierId);
+        Assert.Equal("03003330001", row.GetProperty("mobile").GetString());
+
+        // Self display-name edit still works, as does resubmitting the
+        // current number in international spelling (not a change).
+        (status, body) = await SendAsync(host, HttpMethod.Patch,
+            $"/tenants/{tenantId}/employees/{cashierId}", cashier,
+            new { displayName = "Cashier Renamed", mobile = "+923003330001" });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Contains("Cashier Renamed", body, StringComparison.Ordinal);
+
+        // Owner (manager authority) changes the cashier's mobile.
+        (status, body) = await SendAsync(host, HttpMethod.Patch,
+            $"/tenants/{tenantId}/employees/{cashierId}", ownerToken,
+            new { displayName = (string?)null, mobile = "03003330002" });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Contains("03003330002", body, StringComparison.Ordinal);
+
+        // A Branch Manager holds manager authority for their own mobile.
+        var (bmId, bmToken, _) = await CreateEmployeeAsync(
+            host, ownerToken, tenantId, branchId, branchManagerRole,
+            "Manager Self", "manager-self@example.com", "03003330003");
+        await ActivateAsync(host, bmToken!, "ManagerSelf123!");
+        var bm = await LoginAsync(host, "manager-self@example.com", "ManagerSelf123!");
+        (status, _) = await SendAsync(host, HttpMethod.Patch,
+            $"/tenants/{tenantId}/employees/{bmId}", bm,
+            new { displayName = (string?)null, mobile = "03003330004" });
+        Assert.Equal(HttpStatusCode.OK, status);
+    }
+
     private static async Task<(Guid UserId, string? Token, string? CacheControl)>
         CreateEmployeeAsync(
             WebHttpHost host, string actorToken, Guid tenantId, Guid branchId,

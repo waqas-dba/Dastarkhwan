@@ -196,7 +196,9 @@ public sealed class DeliveryZonesTests
             await h.Service.SetZoneActiveAsync(h.BranchId, z.Id, false);
         var closed = await h.Service.QuoteAsync(h.TenantId, h.BranchId, 31.52m, 74.36m);
         Assert.False(closed.IsAvailable);
-        Assert.Equal("out_of_area", closed.ReasonCode);
+        // Q-14: zones exist but none is active, so this is a configuration
+        // state (no_delivery_area), not a customer-location failure.
+        Assert.Equal("no_delivery_area", closed.ReasonCode);
     }
 
     [Fact]

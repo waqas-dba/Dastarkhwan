@@ -73,8 +73,11 @@ public static class OrdersServiceCollectionExtensions
         services.AddScoped<IOrderCustomerService>(sp => sp.GetRequiredService<OrderService>());
         // MVP-04: suspicious-order review queue, same scoped service.
         services.AddScoped<ISuspiciousOrderReviewService>(sp => sp.GetRequiredService<OrderService>());
-        // MVP-15: cross-module inbox raise seam, same scoped service.
-        services.AddScoped<IOrderNotificationRaiser>(sp => sp.GetRequiredService<OrderService>());
+        // MVP-15: cross-module inbox raise seam. Narrow raiser, NOT
+        // OrderService: Delivery/Payments consume this seam while
+        // OrderService composes Delivery/Payments, so the full service
+        // here would close a DI cycle and hang host resolution.
+        services.AddScoped<IOrderNotificationRaiser, OrderNotificationRaiser>();
         return services;
     }
     /// <summary>FA-DB-08: honours the shared "Database" options

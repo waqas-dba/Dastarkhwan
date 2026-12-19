@@ -118,6 +118,8 @@ internal static class SolutionInventory
             ["CoreKit.Delivery/CoreKit.Delivery.csproj"] = "CoreKit.Delivery",
             ["CoreKit.Payments.Contracts/CoreKit.Payments.Contracts.csproj"] = "CoreKit.Payments.Contracts",
             ["CoreKit.Payments/CoreKit.Payments.csproj"] = "CoreKit.Payments",
+            // Q-16: shared phone-number kernel used by Identity/Orders/Store.
+            ["CoreKit.Shared/CoreKit.Shared.csproj"] = "CoreKit.Shared",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",
         };
 

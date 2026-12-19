@@ -1,10 +1,11 @@
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
+using CoreKit.Orders.Persistence;
 using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Orders.Services;
 
-public sealed partial class OrderService : IOrderNotificationRaiser
+public sealed partial class OrderService
 {
     // The staff order-notification inbox (D-119, F3 — PRD §14): the Orders
     // mirror of Subscription's TenantAlert inbox (D-044), shape for shape.
@@ -33,41 +34,7 @@ public sealed partial class OrderService : IOrderNotificationRaiser
     /// the row commits with the event it reports. The facts are snapshots:
     /// a later order edit never rewrites the notification.</summary>
     private void StageNotification(Order order, OrderNotificationKind kind)
-    {
-        _db.OrderNotifications.Add(new OrderNotification
-        {
-            Id = Guid.NewGuid(),
-            TenantId = order.TenantId,
-            Kind = kind,
-            OrderId = order.Id,
-            OrderNumber = order.OrderNumber,
-            BranchId = order.BranchId,
-            Channel = order.Channel,
-            OrderType = order.OrderType,
-            Total = order.Total,
-            Currency = order.Currency,
-            // D-126 (B-15): the duplicate flag rides the notification.
-            IsPossibleDuplicate = order.IsPossibleDuplicate,
-            TableNameSnapshot = order.TableNameSnapshot,
-            CreatedAtUtc = UtcNow,
-            ReadAtUtc = null,
-        });
-    }
-
-    /// <summary>MVP-15: cross-module raise (rider assigned / COD failed).
-    /// Trusted internal seam — the caller module already authorized its
-    /// own act; here we only verify tenant ownership of the order.
-    /// Best-effort by contract: a missing order is a no-op, never an
-    /// exception into Delivery/Payments.</summary>
-    public async Task RaiseOrderNotificationAsync(Guid tenantId, Guid orderId,
-        OrderNotificationKind kind, CancellationToken ct = default)
-    {
-        var order = await _db.Orders.IgnoreQueryFilters().AsNoTracking()
-            .FirstOrDefaultAsync(x => x.Id == orderId && x.TenantId == tenantId, ct);
-        if (order is null) return;
-        StageNotification(order, kind);
-        await _db.SaveChangesAsync(ct);
-    }
+        => OrderNotificationStaging.Stage(_db, order, kind, UtcNow);
 
     public async Task<OrdersPage<OrderNotificationDto>> ListOrderNotificationsAsync(
         int page, int pageSize, Guid? branchId = null, CancellationToken ct = default)
@@ -302,4 +269,34 @@ public sealed partial class OrderService : IOrderNotificationRaiser
             row.OrderType, row.Total, row.Currency, row.CreatedAtUtc,
             callerRead is not null, callerRead?.ReadAtUtc, row.IsPossibleDuplicate,
             tableName, branchName);
+}
+
+/// <summary>Shared staging shape for order notifications. OrderService
+/// stages inside placement/cancel transactions; the narrow
+/// OrderNotificationRaiser stages cross-module raises. Keeping the row
+/// construction here prevents the two paths drifting.</summary>
+internal static class OrderNotificationStaging
+{
+    public static void Stage(
+        OrdersDbContext db, Order order, OrderNotificationKind kind, DateTime createdAtUtc)
+    {
+        db.OrderNotifications.Add(new OrderNotification
+        {
+            Id = Guid.NewGuid(),
+            TenantId = order.TenantId,
+            Kind = kind,
+            OrderId = order.Id,
+            OrderNumber = order.OrderNumber,
+            BranchId = order.BranchId,
+            Channel = order.Channel,
+            OrderType = order.OrderType,
+            Total = order.Total,
+            Currency = order.Currency,
+            // D-126 (B-15): the duplicate flag rides the notification.
+            IsPossibleDuplicate = order.IsPossibleDuplicate,
+            TableNameSnapshot = order.TableNameSnapshot,
+            CreatedAtUtc = createdAtUtc,
+            ReadAtUtc = null,
+        });
+    }
 }

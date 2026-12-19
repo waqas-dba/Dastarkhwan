@@ -59,9 +59,10 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
         var result = await service.PlacePublicOrderAsync("store-a", "main", TakeawayRequest("b1-noscope"));
 
         Assert.False(result.IsSuccess);
-        // Oracle-free resolver: without scope the store itself is invisible,
-        // so the refusal surfaces as not_found (R3 scratch-PG finding).
-        Assert.Equal("orders.not_found", result.Failure!.Code);
+        // Without scope the store/menu cannot be resolved and placement
+        // still fails closed. E-09 surfaces that eligibility/composition
+        // refusal truthfully as channel_not_eligible without naming a leg.
+        Assert.Equal("orders.channel_not_eligible", result.Failure!.Code);
     }
 
     [Fact]

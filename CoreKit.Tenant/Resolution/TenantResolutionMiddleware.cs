@@ -43,7 +43,8 @@ public sealed class TenantResolutionMiddleware
         var path = context.Request.Path.Value ?? string.Empty;
         _logger.LogDebug("TenantResolutionMiddleware invoked for path: {Path}", path);
         
-        if (_options.ExcludedPathPrefixes.Any(prefix => IsExcludedPath(path, prefix)))
+        if (_options.ExcludedPathPrefixes.Any(prefix => IsExcludedPath(path, prefix))
+            && !IsTenantPlanRequest(context.Request))
         {
             // FA-BE-03: excluded (incl. anonymous public) routes carry NO
             // tenant scope — clear any pre-existing item so the RLS GUC
@@ -225,6 +226,16 @@ public sealed class TenantResolutionMiddleware
         TenantErrorKind.Conflict => (StatusCodes.Status409Conflict, "Conflict"),
         _ => (StatusCodes.Status500InternalServerError, "Internal server error")
     };
+
+    /// <summary>/subscription/plans is dual-use: GET is the anonymous
+    /// catalogue (FA-BE-03 exclusion), POST is the authenticated tenant
+    /// plan request and must resolve tenant scope like every other
+    /// subscription write. Excluding by path alone made POST fail with
+    /// access.scope_required before authorization could run.</summary>
+    private static bool IsTenantPlanRequest(HttpRequest request)
+        => string.Equals(request.Path.Value?.TrimEnd('/'), "/subscription/plans",
+               StringComparison.OrdinalIgnoreCase)
+           && HttpMethods.IsPost(request.Method);
 
     private static bool IsExcludedPath(string path, string prefix)
     {

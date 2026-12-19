@@ -9,6 +9,7 @@ using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using CoreKit.Orders.Persistence;
 using CoreKit.Orders.Validation;
+using CoreKit.Shared;
 using CoreKit.Store.Contracts;
 using CoreKit.Tenant.Abstractions;
 using FluentValidation;
@@ -912,9 +913,9 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // must fail cheap, before the validator does any work. The branch
         // was already resolved, so a null answer here is a composition
         // failure: fail closed with the same placement-refusal code
-        // eligibility uses (on the public plane the caller collapses it to
-        // orders.not_found like every eligibility failure — no oracle
-        // difference).
+        // eligibility uses. E-09 keeps this composition failure as
+        // orders.channel_not_eligible; it is not an entitlement leg and
+        // must not be reported as channel_not_in_plan.
         var settings = await _orderingSettings.GetBranchOrderingSettingsAsync(
             input.TenantId, input.BranchId, ct);
         if (settings is null)
@@ -1925,8 +1926,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (!string.IsNullOrWhiteSpace(query.Search))
         {
             var search = query.Search.Trim();
+            // Customer phones are stored normalized to E.164 (D-044/Q-16),
+            // while staff naturally search the local spelling. When the
+            // whole search term is a valid mobile, match both spellings;
+            // otherwise phoneSearch falls back to the raw term.
+            var phoneSearch = PhoneNumbers.Normalize(search) ?? search;
             // MVP-16: search by customer name and table too.
             q = q.Where(x => x.OrderNumber.Contains(search) || x.CustomerPhone.Contains(search)
+                || x.CustomerPhone.Contains(phoneSearch)
                 || x.CustomerName.Contains(search)
                 || (x.TableNameSnapshot != null && x.TableNameSnapshot.Contains(search)));
         }

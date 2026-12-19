@@ -65,7 +65,9 @@ public sealed class StorePublicArchitectureTests
             // Ordinal order (the CI #171 fix): "Branches" sorts before
             // "BusinessType" ('r' < 'u') under any comparer — the list as
             // originally written had the pair swapped and could never match.
-            "Branches", "BusinessType", "CoverUrl", "DescriptionFull", "DescriptionShort",
+            "Branches", "BusinessType", "CoverUrl",
+            // Q-16: public currency code (for example PKR); non-sensitive.
+            "Currency", "DescriptionFull", "DescriptionShort",
             "DigitalMenuEnabled", "LogoUrl", "Name", "Phone",
             // Integration lane 2026-12-10: service-charge rate (tax precedent).
             "ServiceChargeRatePercent", "Slug",
@@ -367,11 +369,12 @@ public sealed class StorePublicArchitectureTests
         Assert.DoesNotContain("ITableContextResolver", region, StringComparison.Ordinal);
         // Anonymous is opted into per endpoint, the public rate-limit policy
         // rides every route, and no authorization requirement sneaks in.
-        // (Five routes since Catalog CAT-09: the three ST-09 profile routes
-        // plus the two published-menu routes, which ride the same discipline
-        // and are handed only ICatalogPublicMenu.)
-        Assert.Equal(5, region.Split(".AllowAnonymous()").Length - 1);
-        Assert.Equal(5, region.Split("RequireRateLimiting(StorePublicPolicy)").Length - 1);
+        // Q-17 removed the single-branch JSON route, leaving four routes:
+        // profile, branch list, and the two published-menu routes. The menu
+        // routes ride the same discipline and are handed only
+        // ICatalogPublicMenu.
+        Assert.Equal(4, region.Split(".AllowAnonymous()").Length - 1);
+        Assert.Equal(4, region.Split("RequireRateLimiting(StorePublicPolicy)").Length - 1);
         Assert.DoesNotContain("RequireAuthorization", region, StringComparison.Ordinal);
         Assert.DoesNotContain("RequireAccessPermission", region, StringComparison.Ordinal);
         // The no-store cache posture is pinned on this surface (STR-NFR-004).

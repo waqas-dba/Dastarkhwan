@@ -119,9 +119,12 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // for ALL 75: every PERMISSIVE policy must carry an app.* GUC leg
         // in qual/with_check (never 'true'), and permissive coverage must
         // span SELECT/INSERT/UPDATE/DELETE (FOR ALL or the split shape).
-        // Breaking any table's policy to USING(true) turns this red even
-        // when that table has no seeded row. Seeded coverage is asserted
-        // separately below so the row-level proof cannot silently shrink.
+        // The sole exact exception is payments.PAY_PaymentsAuditLogs:
+        // retained through tenant purge, so it deliberately has no DELETE
+        // policy at all (fail closed) and UPDATE is system-only. Breaking
+        // any table's policy to USING(true) turns this red even when that
+        // table has no seeded row. Seeded coverage is asserted separately
+        // below so the row-level proof cannot silently shrink.
         var violations = await AsAppAsync(async (c, t) =>
         {
             var list = new List<string>();
@@ -140,19 +143,35 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
                 var cmd = reader.GetString(3);
                 var qual = reader.GetString(4);
                 var check = reader.GetString(5);
-                var legs = qual.Length > 0 ? qual : check;
-                if (!legs.Contains("current_setting('app.", StringComparison.Ordinal)
-                    || qual == "true" || check == "true")
+                // M-1 mirror of the startup probe: EACH non-empty
+                // leg must carry the GUC — checking only qual (or
+                // only the first non-empty leg) lets an unbound
+                // WITH CHECK widen writes behind a bound USING.
+                static bool LegBound(string leg)
+                    => leg.Length == 0
+                       || (leg != "true"
+                           && leg.Contains("current_setting('app.", StringComparison.Ordinal));
+                if ((qual.Length == 0 && check.Length == 0)
+                    || !LegBound(qual) || !LegBound(check))
                     list.Add($"{table} policy {policy} ({cmd}) has no app.* GUC leg: qual={qual} with_check={check}");
                 if (!coverage.TryGetValue(table, out var cmds))
                     coverage[table] = cmds = new HashSet<string>();
-                if (cmd == "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
+                // pg_policies reports FOR ALL policies as cmd = 'ALL'
+                // (not '*'); that shape covers every command.
+                if (cmd is "ALL" or "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
                 else cmds.Add(cmd);
             }
             Assert.Equal(75, coverage.Count); // +MVP-04/MVP-05/MVP-15 +CAT_BranchVariantOverrides (Q-09), matching the 75 above
             foreach (var (table, cmds) in coverage)
-                if (!new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }.All(cmds.Contains))
+            {
+                // Exact append-only/retained-audit shape: DELETE must stay
+                // absent, not merely be allowed to be absent.
+                var expected = table == "payments.PAY_PaymentsAuditLogs"
+                    ? new[] { "SELECT", "INSERT", "UPDATE" }
+                    : new[] { "SELECT", "INSERT", "UPDATE", "DELETE" };
+                if (!expected.All(cmds.Contains) || cmds.Count != expected.Length)
                     list.Add($"{table} permissive coverage is only [{string.Join(",", cmds)}]");
+            }
             return list;
         });
         Assert.True(violations.Count == 0, string.Join("\n", violations));

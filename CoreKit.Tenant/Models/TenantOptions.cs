@@ -37,7 +37,8 @@ public sealed class TenantResolutionOptions
     /// <summary>
     /// Path prefixes that should skip tenant resolution entirely (e.g., "/account", "/platform", "/health").
     /// FA-BE-03: the anonymous public surface (/s storefront + public
-    /// orders, /qr, /domains, /subscription/plans) is excluded by default:
+    /// orders, /qr, /domains, GET /subscription/plans) is excluded by
+    /// default (POST /subscription/plans is a tenant write and resolves):
     /// a signed-in (or suspended-tenant) caller's claim must never poison
     /// a public route, refuse the preview, or set the RLS tenant GUC to
     /// the caller instead of leaving public resolvers to their system

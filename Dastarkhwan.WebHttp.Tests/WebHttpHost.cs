@@ -86,6 +86,14 @@ public sealed class WebHttpHost : IAsyncDisposable
             ContentRootPath = FindWebProjectDirectory(),
             ApplicationName = "Dastarkhwan.Web",
         });
+        // H-2: same DI validation Program.cs pins in Development, so
+        // this host (Development) fails at Build on captive/unresolvable
+        // registrations exactly as the owner's Development run does.
+        builder.Host.UseDefaultServiceProvider(options =>
+        {
+            options.ValidateScopes = true;
+            options.ValidateOnBuild = true;
+        });
         builder.Configuration.AddEnvironmentVariableExpansion();
         var configuration = TestConfiguration(directory);
         if (configurationOverrides is not null)

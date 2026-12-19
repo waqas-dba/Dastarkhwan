@@ -182,7 +182,10 @@ public sealed class OrdersScanAndOrderTests : IDisposable
         Assert.Null(await s.Service.GetPublicTableSessionStateAsync(Token));
         var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "scan-closed-1"));
         Assert.False(placed.IsSuccess);
-        Assert.Equal("orders.table_not_open", placed.Failure!.Code);
+        // E-09: eligibility refusal passes through table-session placement
+        // as channel_not_eligible; table_not_open remains the waiter-mode
+        // refusal when the branch itself is eligible.
+        Assert.Equal("orders.channel_not_eligible", placed.Failure!.Code);
         Assert.Equal(0, await SessionCountAsync());
         Assert.Equal(0, await OrderCountAsync());
         Assert.Contains(_availability.EligibilityCalls,

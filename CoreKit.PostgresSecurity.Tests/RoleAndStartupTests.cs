@@ -56,8 +56,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // Deals (2026-12-15): CAT_DealComponents (child-via-parent)
             // takes catalog 13 -> 14. Reusable add-on groups (2026-12-16):
             // CAT_ProductModifierGroups + CAT_BranchModifierOverrides
-            // (both child-via-parent) take catalog 14 -> 16.
-            Assert.Equal(16, bySchema["catalog"]);
+            // (both child-via-parent) take catalog 14 -> 16. Q-09 branch
+            // size prices: CAT_BranchVariantOverrides takes catalog 16 -> 17.
+            Assert.Equal(17, bySchema["catalog"]);
             // D-119: ORD_OrderNotifications (tenant-direct) takes orders 6 → 7.
             // D-121: ORD_TableSessions (tenant-direct) takes orders 7 → 8.
             // D-124 (B-06): ORD_OrderNotificationReads (child-via-parent) takes orders 8 → 9.

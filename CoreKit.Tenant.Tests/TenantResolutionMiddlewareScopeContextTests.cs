@@ -303,6 +303,34 @@ public sealed class TenantResolutionMiddlewareScopeContextTests
     }
 
     [Fact]
+    public async Task SubscriptionPlanRequest_Post_ResolvesTenantScope()
+    {
+        // Dual-use route: GET /subscription/plans is the anonymous
+        // catalogue above, but POST is the tenant plan request. The
+        // path-only FA-BE-03 exclusion must not strip its tenant scope.
+        var tenantId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var setter = new TestTenantContextSetter();
+        var membership = new FakeTenantMembershipReader();
+        membership.Members[(tenantId, userId)] = new TenantMemberInfo(false);
+        var provider = new FakeTenantInfoProvider(new TenantInfo(tenantId, "Acme", TenantStatus.Active));
+        var middleware = new TenantResolutionMiddleware(
+            _ => Task.CompletedTask, Options.Create(new TenantOptions()),
+            NullLogger<TenantResolutionMiddleware>.Instance);
+        var context = new DefaultHttpContext();
+        context.Request.Method = HttpMethods.Post;
+        context.Request.Path = "/subscription/plans";
+        context.RequestServices = CreateTestServices();
+        context.User = Authenticated(userId);
+        var strategies = new ITenantResolutionStrategy[] { new FixedStrategy(new TenantIdentifier(tenantId, "claim")) };
+
+        await middleware.InvokeAsync(context, membership, strategies, provider, setter);
+
+        Assert.Equal(tenantId, setter.TenantId);
+        Assert.Equal(tenantId, context.Items[AccessScopeContextItemKeys.TenantId]);
+    }
+
+    [Fact]
     public async Task SubscriptionTenantRoute_IsNotExcludedByThePlansPrefix()
     {
         var tenantId = Guid.NewGuid();

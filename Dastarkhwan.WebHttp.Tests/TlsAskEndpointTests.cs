@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Web.Deployment;
 using Microsoft.AspNetCore.Builder;
@@ -31,7 +32,18 @@ public sealed class TlsAskEndpointTests
         {
             EnvironmentName = Environments.Development,
         });
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        // Bind both loopback families on a reserved port and address the
+        // host as "localhost" (the WebHttpHost shape): some sandboxed /
+        // proxied environments intercept raw 127.0.0.1 TCP but allow
+        // localhost, and Kestrel cannot bind a dynamic port to localhost.
+        var port = ReserveLoopbackPort();
+        // H-2: Development DI validation, as in Program.cs/WebHttpHost.
+        builder.Host.UseDefaultServiceProvider(options =>
+        {
+            options.ValidateScopes = true;
+            options.ValidateOnBuild = true;
+        });
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}", $"http://[::1]:{port}");
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Platform:Host"] = "platform.example.com",
@@ -42,8 +54,21 @@ public sealed class TlsAskEndpointTests
         app.UseRateLimiter();
         app.MapTlsAsk();
         await app.StartAsync();
-        var address = app.Urls.Single();
-        return (app, new HttpClient { BaseAddress = new Uri(address) });
+        // Loopback-only test host: never route through an ambient
+        // HTTP_PROXY (proxied CI/dev environments otherwise intercept
+        // the request and the ask endpoint is never reached).
+        return (app, new HttpClient(new SocketsHttpHandler { UseProxy = false })
+        {
+            BaseAddress = new Uri($"http://localhost:{port}"),
+        });
+    }
+
+    private static int ReserveLoopbackPort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try { return ((IPEndPoint)listener.LocalEndpoint).Port; }
+        finally { listener.Stop(); }
     }
 
     [Fact]

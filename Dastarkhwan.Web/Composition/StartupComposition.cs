@@ -29,6 +29,20 @@ public static class StartupComposition
     /// </summary>
     public static async Task ValidateDatabaseAsync(this WebApplication app)
     {
+        // Owner console 2026-12-19 (connection refused on :5000): the
+        // ValidateOnStart options (JWT signing key, captcha, cookie
+        // session, email, media) were only validated by the host at
+        // app.Run() — AFTER every Development migration, the seed and
+        // role reconciliation. A bad key/config therefore meant the
+        // port never opened for minutes and then the process exited,
+        // indistinguishable from a dead backend in the browser. Run
+        // the same startup validators first so invalid configuration
+        // fails in seconds, before any database work, with the exact
+        // option named. The host re-runs them at Run(); validation is
+        // pure configuration checking, so running it twice is harmless.
+        foreach (var validator in app.Services.GetServices<IStartupValidator>())
+            validator.Validate();
+
         // AUTH-PL-03: platform security posture guard + posture log line,
         // before any database work so a weakened production config fails
         // fast with the exact shortfall named.
@@ -50,21 +64,49 @@ public static class StartupComposition
 
         if (app.Environment.IsDevelopment())
         {
+            // The port opens only after this block (Program.cs order),
+            // so name each context as it migrates and name the failing
+            // one on exit: a migration failure is otherwise just
+            // "connection refused" in the browser with no module named
+            // in the console (owner console 2026-12-19).
             using var scope = app.Services.CreateScope();
-            await scope.ServiceProvider.GetRequiredService<IdentityDbContext>().Database.MigrateAsync();
-            await scope.ServiceProvider.GetRequiredService<TenantDbContext>().Database.MigrateAsync();
-            await scope.ServiceProvider.GetRequiredService<AccessDbContext>().Database.MigrateAsync();
-            await scope.ServiceProvider.GetRequiredService<SubscriptionDbContext>().Database.MigrateAsync();
-            // Delivery BEFORE Store/Orders: its Initial migration backfills
-            // from the old Store/Orders delivery columns, which the later
-            // Store/Orders migrations then drop.
-            await scope.ServiceProvider.GetRequiredService<DeliveryDbContext>().Database.MigrateAsync();
-            await scope.ServiceProvider.GetRequiredService<StoreDbContext>().Database.MigrateAsync();
-            await scope.ServiceProvider.GetRequiredService<CatalogDbContext>().Database.MigrateAsync();
-            await scope.ServiceProvider.GetRequiredService<OrdersDbContext>().Database.MigrateAsync();
-            // Payments LAST: its initial migration backfills COD rows from
-            // existing delivery orders (D-149).
-            await scope.ServiceProvider.GetRequiredService<PaymentsDbContext>().Database.MigrateAsync();
+            var migrating = "Identity";
+            try
+            {
+                postureLogger.LogInformation(
+                    "Development startup: applying pending migrations (the API port opens after migrations, seed and role reconciliation).");
+                await scope.ServiceProvider.GetRequiredService<IdentityDbContext>().Database.MigrateAsync();
+                migrating = "Tenant";
+                await scope.ServiceProvider.GetRequiredService<TenantDbContext>().Database.MigrateAsync();
+                migrating = "Access";
+                await scope.ServiceProvider.GetRequiredService<AccessDbContext>().Database.MigrateAsync();
+                migrating = "Subscription";
+                await scope.ServiceProvider.GetRequiredService<SubscriptionDbContext>().Database.MigrateAsync();
+                // Delivery BEFORE Store/Orders: its Initial migration backfills
+                // from the old Store/Orders delivery columns, which the later
+                // Store/Orders migrations then drop.
+                migrating = "Delivery";
+                await scope.ServiceProvider.GetRequiredService<DeliveryDbContext>().Database.MigrateAsync();
+                migrating = "Store";
+                await scope.ServiceProvider.GetRequiredService<StoreDbContext>().Database.MigrateAsync();
+                migrating = "Catalog";
+                await scope.ServiceProvider.GetRequiredService<CatalogDbContext>().Database.MigrateAsync();
+                migrating = "Orders";
+                await scope.ServiceProvider.GetRequiredService<OrdersDbContext>().Database.MigrateAsync();
+                // Payments LAST: its initial migration backfills COD rows from
+                // existing delivery orders (D-149).
+                migrating = "Payments";
+                await scope.ServiceProvider.GetRequiredService<PaymentsDbContext>().Database.MigrateAsync();
+                postureLogger.LogInformation("Development startup: migrations applied for all nine contexts.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                postureLogger.LogCritical(ex,
+                    "Development startup FAILED while migrating the {Context} database; the API port will not open. " +
+                    "Fix the database error above (connection, permissions, or the named migration) and restart.",
+                    migrating);
+                throw;
+            }
         }
         else
         {
@@ -239,12 +281,19 @@ public static class StartupComposition
                                -- coverage must span all four commands
                                -- (FOR ALL, or the split SELECT/INSERT/
                                -- UPDATE/DELETE shape Delivery/Payments use).
+                               -- M-1: EACH non-null leg must carry the
+                               -- GUC. The old COALESCE(qual, with_check)
+                               -- let a GUC-bound USING hide an unbound
+                               -- WITH CHECK (write-side widening).
                                EXISTS (SELECT 1 FROM pg_policies p
                                        WHERE p.schemaname = n.nspname AND p.tablename = c.relname
                                          AND p.permissive = 'PERMISSIVE'
-                                         AND (COALESCE(p.qual, p.with_check, '') NOT LIKE '%current_setting(''app.%'
-                                              OR COALESCE(p.qual, '') = 'true'
-                                              OR COALESCE(p.with_check, '') = 'true')) AS permissive_without_guc,
+                                         AND ((p.qual IS NOT NULL
+                                               AND (p.qual = 'true'
+                                                    OR p.qual NOT LIKE '%current_setting(''app.%'))
+                                              OR (p.with_check IS NOT NULL
+                                               AND (p.with_check = 'true'
+                                                    OR p.with_check NOT LIKE '%current_setting(''app.%')))) AS permissive_without_guc,
                                (SELECT string_agg(DISTINCT p.cmd, ',') FROM pg_policies p
                                        WHERE p.schemaname = n.nspname AND p.tablename = c.relname
                                          AND p.permissive = 'PERMISSIVE') AS permissive_cmds,
@@ -300,13 +349,35 @@ public static class StartupComposition
                             if (owned) shortfalls.Add($"{qualified}: owned by the runtime role");
                             if (hasPolicy && permissiveWithoutGuc)
                                 shortfalls.Add($"{qualified}: a PERMISSIVE policy has no app.* GUC leg (or is USING/WITH CHECK (true)) — permissive policies OR together, so this widens row access");
-                            // FA-DB-01: a FOR ALL policy plus a narrower
-                            // SELECT-only policy (the Access platform_scope
-                            // leg) aggregates to "*,SELECT" — the "*" leg
-                            // already covers every command.
-                            if (hasPolicy && !permissiveCmds.Split(',').Contains("*")
+                            // C-1: pg_policies reports FOR ALL as
+                            // cmd = 'ALL', never '*' (the old probe
+                            // therefore failed every FOR ALL table at
+                            // RLS activation). Accept 'ALL', keep '*'
+                            // defensively. A FOR ALL policy plus a
+                            // narrower SELECT-only policy (the Access
+                            // platform_scope leg) aggregates to
+                            // "ALL,SELECT" — the ALL leg already covers
+                            // every command.
+                            // Sole exact exception, mirroring
+                            // TenantIsolationTests: payments audit log
+                            // is retained through tenant purge, so it
+                            // deliberately has NO DELETE policy (fail
+                            // closed) and UPDATE is system-only;
+                            // coverage must be exactly
+                            // SELECT/INSERT/UPDATE — a DELETE or
+                            // FOR ALL policy appearing there is a
+                            // shortfall, not a pass.
+                            var cmds = permissiveCmds.Split(',', StringSplitOptions.RemoveEmptyEntries);
+                            var coversAll = cmds.Contains("ALL") || cmds.Contains("*");
+                            if (hasPolicy && qualified == "payments.PAY_PaymentsAuditLogs")
+                            {
+                                if (coversAll || cmds.Contains("DELETE")
+                                    || !new[] { "SELECT", "INSERT", "UPDATE" }.All(cmds.Contains))
+                                    shortfalls.Add($"{qualified}: permissive policies cover [{permissiveCmds}], expected exactly SELECT/INSERT/UPDATE with no DELETE (retained append-only audit log)");
+                            }
+                            else if (hasPolicy && !coversAll
                                 && !new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }
-                                    .All(cmd => permissiveCmds.Split(',').Contains(cmd)))
+                                    .All(cmds.Contains))
                                 shortfalls.Add($"{qualified}: permissive policies cover only [{permissiveCmds}], not all of SELECT/INSERT/UPDATE/DELETE");
                             if (branchLegTables.Contains(qualified) && !branchLeg)
                                 shortfalls.Add($"{qualified}: scope_isolation policy is missing the branch leg " +

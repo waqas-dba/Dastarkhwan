@@ -802,14 +802,22 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         if (usage is null)
             return "This change reduces plan features, but current usage could not be checked. Please try again or contact support.";
         var problems = new List<string>();
-        if (target.TryGetValue(KnownEntitlementKeys.StoreMaxBranches, out var branches)
+        // Only keys this change actually reduces can block it. A feature
+        // already absent from the current effective set (for example a
+        // published menu on a plan that never included digital_menu) is
+        // pre-existing state, not a loss caused by this change; letting
+        // it block an unrelated override edit strands platform support.
+        if (Reduced(KnownEntitlementKeys.StoreMaxBranches)
+            && target.TryGetValue(KnownEntitlementKeys.StoreMaxBranches, out var branches)
             && !branches.Unlimited && branches.NumericValue is { } limit && usage.ActiveBranches > limit)
             problems.Add($"you have {usage.ActiveBranches} active branch(es) but the new limit is {limit:0}");
-        if (!target.TryGetValue(KnownEntitlementKeys.StoreMaxBranches, out _) && usage.ActiveBranches > 0)
+        if (Reduced(KnownEntitlementKeys.StoreMaxBranches)
+            && !target.TryGetValue(KnownEntitlementKeys.StoreMaxBranches, out _) && usage.ActiveBranches > 0)
             problems.Add("the new plan has no branch allowance");
         void Channel(string key, bool uses, string label)
         {
-            if (uses && (!target.TryGetValue(key, out var v) || v.BooleanValue != true))
+            if (Reduced(key) && uses
+                && (!target.TryGetValue(key, out var v) || v.BooleanValue != true))
                 problems.Add($"{label} is in use but is not included");
         }
         Channel(KnownEntitlementKeys.OrderingDineIn, usage.UsesDineIn, "dine-in ordering");

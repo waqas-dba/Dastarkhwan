@@ -112,8 +112,13 @@ public sealed class BranchNarrowingMatrixTests
         ["CoreKit.Access/Endpoints/AccessEndpointExtensions.cs|access.assignments.manage"] = 1,
         ["CoreKit.Access/Endpoints/AccessEndpointExtensions.cs|access.assignments.read"] = 1,
         ["CoreKit.Access/Endpoints/AccessEndpointExtensions.cs|access.roles.read"] = 3,
-        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 64,
-        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.view"] = 16,
+        // Q-09/Q-14/Q-16 catalog additions classified 2026-12-19:
+        // tenant-wide catalog.manage operations resolve through
+        // CatalogService.ResolveScopeAsync (tenant permission only), while
+        // branch variant-price writes use HasPermissionForBranchAsync and
+        // branch variant-override reads use AuthorizedBranchIdsAsync.
+        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 66,
+        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.view"] = 17,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.create"] = 1,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.update"] = 1,
         ["Dastarkhwan.Integration/Endpoints/DeliveryEndpointExtensions.cs|orders.update"] = 2,

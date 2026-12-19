@@ -12,9 +12,11 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// canonical D-059 envelope — 400, <c>type</c> =
 /// <c>urn:corekit:{module}:error:{code}</c>, generic title, the validator's
 /// first message as <c>detail</c>, <c>errorCode</c> and <c>traceId</c>
-/// extensions, and NO <c>errors</c> dictionary, NO <c>code</c> key, NO
-/// <c>instance</c> (the master prompt's field-dictionary shape was NOT
-/// adopted; D-059 stands, owner decision 2026-12-09). One representative
+/// extensions, the OB-09 additive <c>errors: [{field, message}]</c>
+/// array, and NO <c>code</c> key, NO <c>instance</c> (the master
+/// prompt's field-dictionary shape was NOT adopted; D-059 stands,
+/// owner decision 2026-12-09, with OB-09's field array on top).
+/// One representative
 /// route per module family: Identity registration, a Subscription tenant
 /// route and a Store settings route. Each case also proves the valid
 /// request proceeds past validation and that a failed request changes no
@@ -42,7 +44,7 @@ public sealed class ValidationEnvelopeHttpTests
         Assert.Equal(HttpStatusCode.BadRequest, status);
         AssertCanonicalValidationProblem(body,
             "urn:corekit:identity:error:validation.failed", "validation.failed",
-            "A valid mobile number is required.");
+            "A valid mobile number is required.", "mobile");
 
         // No state change: the same email registers cleanly once the shape
         // is fixed — and the verification token that only a real creation
@@ -78,7 +80,7 @@ public sealed class ValidationEnvelopeHttpTests
         Assert.Equal(HttpStatusCode.BadRequest, status);
         AssertCanonicalValidationProblem(body,
             "urn:corekit:subscription:error:subscription.validation", "subscription.validation",
-            "Plan version is required.");
+            "Plan version is required.", "planVersionId");
     }
 
     [Fact]
@@ -111,7 +113,8 @@ public sealed class ValidationEnvelopeHttpTests
         Assert.Equal(HttpStatusCode.BadRequest, status);
         AssertCanonicalValidationProblem(body,
             "urn:corekit:store:error:store.validation", "store.validation",
-            "The tax rate must be a percentage between 0 and 100 with at most two decimal places.");
+            "The tax rate must be a percentage between 0 and 100 with at most two decimal places.",
+            "taxRatePercent");
 
         // No state change on validation failure: the stored rate is untouched.
         (status, body) = await _fx.SendAsync(HttpMethod.Get, "/store/", _fx.TenantAToken);
@@ -138,11 +141,12 @@ public sealed class ValidationEnvelopeHttpTests
     }
 
     /// <summary>The D-059 envelope, asserted field by field: the canonical
-    /// members are present with the expected values, and the three
-    /// forbidden members (the <c>errors</c> dictionary, the old <c>code</c>
-    /// extension key, <c>instance</c>) are absent.</summary>
+    /// members are present with the expected values, OB-09's errors array
+    /// names exactly the offending field, and the forbidden members (the
+    /// old <c>code</c> extension key, <c>instance</c>) are absent.</summary>
     private static void AssertCanonicalValidationProblem(
-        string body, string expectedType, string expectedErrorCode, string expectedDetail)
+        string body, string expectedType, string expectedErrorCode, string expectedDetail,
+        string expectedField)
     {
         using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
@@ -152,8 +156,11 @@ public sealed class ValidationEnvelopeHttpTests
         Assert.Equal(400, root.GetProperty("status").GetInt32());
         Assert.Equal(expectedErrorCode, root.GetProperty("errorCode").GetString());
         Assert.False(string.IsNullOrWhiteSpace(root.GetProperty("traceId").GetString()));
-        Assert.False(root.TryGetProperty("errors", out _),
-            "The D-059 envelope carries no errors dictionary.");
+        var errors = root.GetProperty("errors");
+        Assert.Equal(JsonValueKind.Array, errors.ValueKind);
+        var error = Assert.Single(errors.EnumerateArray());
+        Assert.Equal(expectedField, error.GetProperty("field").GetString());
+        Assert.Equal(expectedDetail, error.GetProperty("message").GetString());
         Assert.False(root.TryGetProperty("code", out _),
             "The D-059 envelope carries no code key (errorCode is the extension).");
         Assert.False(root.TryGetProperty("instance", out _),

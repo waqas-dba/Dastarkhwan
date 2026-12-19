@@ -35,6 +35,8 @@ namespace Dastarkhwan.Integration.Endpoints;
 /// Every lifecycle endpoint (create, update, deactivate, reactivate,
 /// remove, remove-from-branch, activation reissue) resolves tenant
 /// level as that same pair — never one permission alone (audit F-01).
+/// Self-update is display-name only: changing one's own login mobile
+/// requires manager authority (A-M1, see UpdateAsync).
 /// Seat limit (store.max_employees_per_branch) is pre-checked here and
 /// enforced atomically in Access assignment core.
 /// </summary>
@@ -725,6 +727,37 @@ public static class EmployeeEndpointExtensions
         if (!await CanManageTargetAsync(d, tenantId, actorId, member, tenantLevel, ct))
             return Denied();
 
+        // A-M1: CanManageTargetAsync excepts self from peer checks, so
+        // without this leg ANY member (e.g. a Cashier) could change
+        // their own login mobile through this manager endpoint. The
+        // mobile is a sign-in identity: changing it requires manager
+        // authority (tenant level, owner, or branch manager of every
+        // branch the actor belongs to — the same sole-branch rule
+        // branch managers are held to for others). Self may still
+        // edit their display name (the FE edit dialog is manager-page
+        // only and omits an unchanged/withheld mobile, so no existing
+        // journey needs self-mobile here). Resubmitting the current
+        // number is not a change and is dropped, not denied.
+        var mobile = request.Mobile;
+        if (actorId == userId && mobile is not null)
+        {
+            var current = await contacts.GetContactAsync(userId, ct);
+            if (SameMobile(current?.PhoneNumber, mobile))
+                mobile = null;
+            else if (!tenantLevel
+                     && !await ActorIsOwnerAsync(d, tenantId, actorId, ct)
+                     && !await BranchManagerSoleAsync(d, tenantId, actorId, member, ct))
+                return Problem("employee", "employee.mobile_manager_only",
+                    "Your mobile number is used to sign in, so only the owner or a manager can change it. Ask them to update it for you.",
+                    StatusCodes.Status403Forbidden);
+            if (mobile is null && request.DisplayName is null)
+            {
+                var unchanged = await BuildEmployeeAsync(
+                    d, tenantId, actorId, userId, showContacts: tenantLevel, ct);
+                return Results.Ok(unchanged);
+            }
+        }
+
         // Shared-account guard: name/mobile are global identity facts.
         // Only pending employees or people whose sole active membership
         // is this tenant may be edited here.
@@ -738,7 +771,7 @@ public static class EmployeeEndpointExtensions
                     "This person also belongs to another business, so their name and mobile cannot be changed here.");
         }
         var updated = await provisioner.UpdateDetailsAsync(
-            userId, request.DisplayName, request.Mobile, actorId, ct);
+            userId, request.DisplayName, mobile, actorId, ct);
         if (updated.IsFailure)
         {
             var e = updated.Error!;
@@ -751,6 +784,26 @@ public static class EmployeeEndpointExtensions
         }
         var employee = await BuildEmployeeAsync(d, tenantId, actorId, userId, showContacts: tenantLevel, ct);
         return Results.Ok(employee);
+    }
+
+    /// <summary>A-M1: PK mobile equality across the spellings the
+    /// validator accepts (03…, +92 3…, 0092 3…), so resubmitting the
+    /// current number is recognised as no change. Stored mobiles are
+    /// already normalized by Identity; this only canonicalises for
+    /// comparison, never for storage.</summary>
+    private static bool SameMobile(string? current, string candidate)
+    {
+        static string Canonical(string? value)
+        {
+            var digits = new string((value ?? string.Empty).Where(char.IsDigit).ToArray());
+            if (digits.StartsWith("0092", StringComparison.Ordinal))
+                return "0" + digits[4..];
+            if (digits.Length == 12 && digits.StartsWith("92", StringComparison.Ordinal))
+                return "0" + digits[2..];
+            return digits;
+        }
+        var a = Canonical(current);
+        return a.Length > 0 && a == Canonical(candidate);
     }
 
     // ---- deactivate / reactivate / remove ----

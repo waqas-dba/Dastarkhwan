@@ -95,8 +95,13 @@ $$;");
             // CAST keeps the balance check numeric on every provider
             // (SQLite test stores decimals as text, where '400' <= '1000'
             // is false lexicographically).
+            // IF EXISTS (owner console 2026-12-19): a database whose
+            // constraint was already dropped/renamed by hand must not
+            // fail startup migration — the ADD below restates it.
+            // Same idempotency precedent as the DROP INDEX IF EXISTS
+            // above and AddBranchPause's ADD COLUMN IF NOT EXISTS.
             migrationBuilder.Sql(
-                "ALTER TABLE subscription.\"SUB_Invoices\" DROP CONSTRAINT \"CK_SUB_Invoices_Balance\";");
+                "ALTER TABLE subscription.\"SUB_Invoices\" DROP CONSTRAINT IF EXISTS \"CK_SUB_Invoices_Balance\";");
             migrationBuilder.Sql(
                 "ALTER TABLE subscription.\"SUB_Invoices\" ADD CONSTRAINT \"CK_SUB_Invoices_Balance\" " +
                 "CHECK (CAST(\"Total\" AS numeric) >= 0 AND CAST(\"Paid\" AS numeric) >= 0 " +

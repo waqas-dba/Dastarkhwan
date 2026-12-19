@@ -115,9 +115,10 @@ public sealed class OrdersDeliveryChannelTests : IDisposable
         var result = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode, request);
 
         Assert.False(result.IsSuccess);
-        // Public plane: channel ineligibility collapses into the one generic
-        // not-found (no existence oracle) — and the Delivery legs were asked.
-        Assert.Equal("orders.not_found", result.Failure!.Code);
+        // E-09 public plane: entitlement/configuration legs collapse into
+        // the truthful channel_not_eligible code without naming the failed
+        // leg or leaking plan state — and the Delivery legs were asked.
+        Assert.Equal("orders.channel_not_eligible", result.Failure!.Code);
         Assert.Contains(_availability.EligibilityCalls, c => c.Channel == BranchChannel.Delivery);
     }
 

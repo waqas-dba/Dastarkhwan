@@ -8,6 +8,18 @@ using Dastarkhwan.Web.Deployment;
 // Order is load-bearing at every step — registrations, startup gates, middleware and
 // endpoint mapping all run in exactly the order written here.
 var builder = WebApplication.CreateBuilder(args);
+// H-2: pin DI validation in Development (captive scoped-from-singleton
+// and unresolvable registrations fail at Build, not on first request).
+// Explicit rather than relying on host defaults; Production unchanged
+// (validation cost/behaviour there is a deliberate non-change).
+builder.Host.UseDefaultServiceProvider((context, options) =>
+{
+    if (context.HostingEnvironment.IsDevelopment())
+    {
+        options.ValidateScopes = true;
+        options.ValidateOnBuild = true;
+    }
+});
 // API-6 (D-066): a global 1 MB request-size ceiling for JSON endpoints.
 // Upload routes that intentionally allow larger payloads (e.g. POST /catalog/import
 // with a 5 MB workbook cap) raise the per-request limit before reading the form.

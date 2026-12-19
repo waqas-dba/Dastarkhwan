@@ -9,9 +9,10 @@ namespace CoreKit.Store.Tests;
 /// branch row resolved inside the caller's tenant scope. These scans pin that
 /// discipline to the two files allowed to touch the hours DbSets — the service
 /// (after BranchRowAsync) and the resolver (after its explicit-tenant branch
-/// resolution) — and pin that no Integration endpoint consumes
-/// IStoreAvailability yet: STR-SEC-017's grep-audit, brought forward because
-/// ST-09 is the surface most likely to misuse the verdict contract.
+/// resolution) — and pin that only the sanctioned QR-validation endpoint file
+/// consumes IStoreAvailability in Integration: STR-SEC-017's grep-audit,
+/// brought forward because ST-09 is the surface most likely to misuse the
+/// verdict contract.
 /// </summary>
 public sealed class StoreHoursArchitectureTests
 {
@@ -58,7 +59,7 @@ public sealed class StoreHoursArchitectureTests
     }
 
     [Fact]
-    public void No_integration_code_consumes_the_availability_contract_yet()
+    public void Only_the_qr_validation_endpoint_consumes_the_availability_contract()
     {
         var integrationDir = Path.Combine(RepoRoot().FullName, "Dastarkhwan.Integration");
         var consumers = Directory
@@ -67,8 +68,15 @@ public sealed class StoreHoursArchitectureTests
                            && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
             .Where(path => File.ReadAllText(path).Contains("IStoreAvailability", StringComparison.Ordinal))
             .Select(path => Path.GetRelativePath(integrationDir, path))
+            .OrderBy(path => path, StringComparer.Ordinal)
             .ToArray();
-        Assert.True(consumers.Length == 0,
-            $"IStoreAvailability must stay a trusted server-side contract until ST-09 wires it deliberately (STR-SEC-017): {string.Join(", ", consumers)}");
+        // E-09 deliberate consumer: MapStoreQrValidation passes only the
+        // tenant/branch ids from the resolved table-token context (never
+        // request data) and returns coarse open/closed + next opening.
+        // Any additional Integration consumer must be reviewed and pinned
+        // here explicitly (STR-SEC-017).
+        Assert.Equal(
+            new[] { Path.Combine("Endpoints", "StoreEndpointExtensions.cs") },
+            consumers);
     }
 }

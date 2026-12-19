@@ -370,7 +370,7 @@ public sealed partial class StoreService
         // the address through StoreBranchAddressDtoValidator, which delegates to
         // that same lifted helper. (The request?.Address null guard above stays:
         // it answers before store resolution, exactly as before.)
-        if (await FirstValidationErrorAsync(_updateBranchAddressValidator, request, ct) is { } addressError)
+        if (await FirstValidationErrorAsync(_updateBranchAddressValidator, request ?? new UpdateBranchAddressRequest(null), ct) is { } addressError)
             return Fail<StoreBranchDto>("store.validation", addressError);
         if (row.Status == StoreBranchStatus.Closed)
             return Fail<StoreBranchDto>("store.invalid_transition", "A Closed branch can no longer be changed.", 409);

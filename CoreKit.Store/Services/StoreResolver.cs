@@ -849,8 +849,12 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     // with its owning store's slug — trusted platform-plane composition
     // only (the endpoint gates on the platform permission).
 
-    public async Task<StorePage<PlatformStoreDomainDto>> ListAllDomainsAsync(
+    public Task<StorePage<PlatformStoreDomainDto>> ListAllDomainsAsync(
         int page = 1, int pageSize = 50, CancellationToken ct = default)
+        => ListAllDomainsAsync(null, page, pageSize, ct);
+
+    public async Task<StorePage<PlatformStoreDomainDto>> ListAllDomainsAsync(
+        Guid? tenantId, int page = 1, int pageSize = 50, CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();
         // Bounded page (B8), house NormalizePage clamps (page >= 1,
@@ -862,6 +866,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             join store in _db.Stores.AsPlatformAdmin().AsNoTracking()
                 on domain.StoreId equals store.Id
             select new { domain, store.Slug };
+        if (tenantId is { } tid)
+            query = query.Where(x => x.domain.TenantId == tid);
         var total = await query.CountAsync(ct);
         var rows = await query
             .OrderByDescending(x => x.domain.CreatedAtUtc).ThenBy(x => x.domain.Id)

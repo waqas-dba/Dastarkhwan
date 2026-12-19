@@ -322,6 +322,11 @@ public sealed class StoreDomainTests : IDisposable
         Assert.Equal(1, clamped.Page);
         Assert.Equal(100, clamped.PageSize);
         Assert.Equal(2, clamped.Items.Count);
+
+        // G-1: optional tenantId filter returns only that business's domains.
+        var onlyFirst = await Resolver().ListAllDomainsAsync(tenantId: mine.TenantId, page: 1, pageSize: 50);
+        Assert.Equal(1, onlyFirst.TotalCount);
+        Assert.Equal(mine.Host, Assert.Single(onlyFirst.Items).Host);
     }
 
     // ---- Review R3 C-2/H-4/M-3 ----

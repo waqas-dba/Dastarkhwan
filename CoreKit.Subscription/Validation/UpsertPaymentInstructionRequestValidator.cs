@@ -20,11 +20,18 @@ public sealed class UpsertPaymentInstructionRequestValidator : AbstractValidator
     public UpsertPaymentInstructionRequestValidator()
     {
         RuleFor(request => request.AccountTitle)
-            .Must(title => !string.IsNullOrWhiteSpace(title) && title.Trim().Length <= 160)
+            .Must((request, title) => IsCash(request)
+                ? title is null || title.Trim().Length <= 160
+                : !string.IsNullOrWhiteSpace(title) && title.Trim().Length <= 160)
             .WithMessage(CombinedMessage);
 
         RuleFor(request => request.AccountNumber)
-            .Must(number => !string.IsNullOrWhiteSpace(number) && number.Trim().Length <= 64)
+            .Must((request, number) => IsCash(request)
+                ? number is null || number.Trim().Length <= 64
+                : !string.IsNullOrWhiteSpace(number) && number.Trim().Length <= 64)
             .WithMessage(CombinedMessage);
     }
+
+    private static bool IsCash(UpsertPaymentInstructionRequest request)
+        => string.Equals(request.Method?.Trim(), nameof(PaymentMethod.Cash), StringComparison.OrdinalIgnoreCase);
 }

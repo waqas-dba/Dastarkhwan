@@ -1308,7 +1308,8 @@ public sealed record CreateStoreDomainResult(StoreDomainDto Domain, StoreDomainV
 /// needs. Platform-plane only — never projected to tenants or anonymous
 /// callers.</summary>
 public sealed record PlatformStoreDomainDto(Guid Id, Guid TenantId, Guid StoreId, string StoreSlug,
-    string Host, StoreDomainStatus Status, bool IsPrimary, DateTime CreatedAtUtc, DateTime? VerifiedAtUtc);
+    string Host, StoreDomainStatus Status, bool IsPrimary, DateTime CreatedAtUtc, DateTime? VerifiedAtUtc,
+    string? TenantName = null);
 
 /// <summary>
 /// Custom-domain resolution for the anonymous surface (A5b): given a
@@ -1343,6 +1344,13 @@ public interface IPlatformStoreDomainReader
     /// honestly instead of receiving an unbounded list.</summary>
     Task<StorePage<PlatformStoreDomainDto>> ListAllDomainsAsync(
         int page = 1, int pageSize = 50, CancellationToken ct = default);
+
+    /// <summary>Optional tenant filter (G-1): narrows cross-tenant oversight
+    /// to one business without fetching every tenant's domains. Default body
+    /// keeps test fakes compiling.</summary>
+    Task<StorePage<PlatformStoreDomainDto>> ListAllDomainsAsync(
+        Guid? tenantId, int page = 1, int pageSize = 50, CancellationToken ct = default)
+        => ListAllDomainsAsync(page, pageSize, ct);
 }
 
 /// <summary>

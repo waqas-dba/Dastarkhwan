@@ -1,3 +1,4 @@
+using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
 
@@ -14,6 +15,19 @@ namespace Dastarkhwan.Integration.Endpoints;
 /// </summary>
 public static class TenantNameEnricher
 {
+    public static async Task<StorePage<PlatformStoreDomainDto>> EnrichAsync(
+        StorePage<PlatformStoreDomainDto> page, ITenantService tenants, CancellationToken ct = default)
+    {
+        if (page.Items.Count == 0) return page;
+        var names = await ResolveAsync(page.Items.Select(x => x.TenantId), tenants, ct);
+        return page with
+        {
+            Items = page.Items.Select(row => names.TryGetValue(row.TenantId, out var name)
+                ? row with { TenantName = name }
+                : row).ToList()
+        };
+    }
+
     public static async Task<SubscriptionPage<SubscriptionSummaryDto>> EnrichAsync(
         SubscriptionPage<SubscriptionSummaryDto> page, ITenantService tenants, CancellationToken ct = default)
     {

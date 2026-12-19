@@ -142,6 +142,17 @@ public sealed class PaymentRequestValidatorTests
     }
 
     [Fact]
+    public void Instruction_CashBlankTitleAndNumber_Passes()
+        => Assert.True(_instruction.Validate(new UpsertPaymentInstructionRequest("Cash", "", "", "Pay at office.")).IsValid);
+
+    [Fact]
+    public void Instruction_CashOverLength_Fails()
+    {
+        Assert.False(_instruction.Validate(new UpsertPaymentInstructionRequest("Cash", new string('T', 161), "", null)).IsValid);
+        Assert.False(_instruction.Validate(new UpsertPaymentInstructionRequest("Cash", "", new string('9', 65), null)).IsValid);
+    }
+
+    [Fact]
     public void Verify_AnyReason_Passes_ShapeIsRuleFreeByDesign()
         => Assert.True(new VerifyManualPaymentRequestValidator().Validate(
             new VerifyManualPaymentRequest(new string('r', 5000))).IsValid);

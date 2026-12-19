@@ -39,8 +39,9 @@ public sealed partial class SubscriptionService
             row = new PaymentInstruction { Id = Guid.NewGuid(), Method = canonicalMethod };
             _db.PaymentInstructions.Add(row);
         }
-        // The validator above guarantees both are present and within their limits.
-        row.AccountTitle = accountTitle!; row.AccountNumber = accountNumber!;
+        // The validator above guarantees non-Cash rows have both fields present and
+        // all rows stay within their column limits. Cash may omit them (stored as "").
+        row.AccountTitle = accountTitle ?? ""; row.AccountNumber = accountNumber ?? "";
         row.Instructions = instructions; row.Active = request.Active; row.UpdatedAtUtc = UtcNow;
         var auditReason = $"{canonicalMethod}: {oldFacts} -> {row.AccountTitle} / {row.AccountNumber} / active={row.Active}";
         await AddAuditAsync(null, "payment_instruction.upserted", "payment_instruction", row.Id,

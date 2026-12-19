@@ -201,9 +201,9 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/{tenantId:guid}/grace-extension", async (Guid tenantId, ExtendGracePeriodRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.ExtendGracePeriodAsync(tenantId, request, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
-        group.MapGet("/", async (Guid? tenantId, SubscriptionStatus? status, int? page, int? pageSize, ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
+        group.MapGet("/", async (Guid? tenantId, SubscriptionStatus? status, int? page, int? pageSize, string? sort, ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
             Results.Ok(await TenantNameEnricher.EnrichAsync(
-                await service.ListSubscriptionsAsync(tenantId, status, page ?? 1, pageSize ?? 50, ct), tenants, ct)))
+                await service.ListSubscriptionsAsync(tenantId, status, page ?? 1, pageSize ?? 50, sort, ct), tenants, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/{tenantId:guid}/invoices", async (Guid tenantId, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListInvoicesAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))

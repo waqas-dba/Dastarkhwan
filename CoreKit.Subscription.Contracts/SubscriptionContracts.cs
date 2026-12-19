@@ -530,6 +530,10 @@ public interface IPlatformSubscriptionService
         => Task.FromResult(SubscriptionResult<LaunchReadinessDto>.Fail(
             "subscription.not_found", "Launch readiness is not available.", 404));
     Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default);
+    /// <summary>G-2: optional server-side sort ("endingSoon" orders by earliest
+    /// trial/period end across all tenants). Default body keeps test fakes compiling.</summary>
+    Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, string? sort, CancellationToken ct = default)
+        => ListSubscriptionsAsync(tenantId, status, page, pageSize, ct);
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
     /// <summary>B9 (UX-048): exact-operation filter. Default body keeps
     /// test fakes compiling; SubscriptionService implements the filter.</summary>

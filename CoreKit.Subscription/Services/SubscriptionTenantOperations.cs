@@ -737,8 +737,12 @@ public sealed partial class SubscriptionService
         return Page(rows.Select(ToInvoiceDto).ToList(), page, pageSize, total);
     }
 
-    public async Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status,
+    public Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status,
         int page, int pageSize, CancellationToken ct = default)
+        => ListSubscriptionsAsync(tenantId, status, page, pageSize, null, ct);
+
+    public async Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status,
+        int page, int pageSize, string? sort, CancellationToken ct = default)
     {
         if (!await GuardPlatformListAsync(SubscriptionPermissionNames.PlatformManage, ct))
             return Page(Array.Empty<SubscriptionSummaryDto>(), Math.Max(1, page), Math.Clamp(pageSize, 1, 100), 0);
@@ -748,7 +752,13 @@ public sealed partial class SubscriptionService
         if (tenantId.HasValue) query = query.Where(x => x.TenantId == tenantId.Value);
         if (status.HasValue) query = query.Where(x => x.Status == status.Value);
         var total = await query.CountAsync(ct);
-        var rows = await query.OrderByDescending(x => x.StartsAtUtc).Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+        var ordered = string.Equals(sort?.Trim(), "endingSoon", StringComparison.OrdinalIgnoreCase)
+            ? query
+                .OrderBy(x => (x.TrialEndsAtUtc ?? x.CurrentPeriodEndsAtUtc) == null)
+                .ThenBy(x => x.TrialEndsAtUtc ?? x.CurrentPeriodEndsAtUtc)
+                .ThenBy(x => x.Id)
+            : query.OrderByDescending(x => x.StartsAtUtc);
+        var rows = await ordered.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
         var items = await ToSummariesAsync(rows, ct);
         return Page(items, page, pageSize, total);
     }

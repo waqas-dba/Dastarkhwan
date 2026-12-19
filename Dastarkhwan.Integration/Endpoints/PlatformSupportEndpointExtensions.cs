@@ -104,8 +104,10 @@ public static class PlatformSupportEndpointExtensions
     /// </summary>
     public static IEndpointRouteBuilder MapPlatformStoreDomains(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/domains", async (int? page, int? pageSize, IPlatformStoreDomainReader domains, CancellationToken ct) =>
-            Results.Ok(await domains.ListAllDomainsAsync(page ?? 1, pageSize ?? 50, ct)))
+        app.MapGet("/domains", async (Guid? tenantId, int? page, int? pageSize,
+                IPlatformStoreDomainReader domains, ITenantService tenants, CancellationToken ct) =>
+            Results.Ok(await TenantNameEnricher.EnrichAsync(
+                await domains.ListAllDomainsAsync(tenantId, page ?? 1, pageSize ?? 50, ct), tenants, ct)))
             .WithTags("Platform.Support")
             .RequirePlatformScopePermission(SupportReadPermission);
         return app;

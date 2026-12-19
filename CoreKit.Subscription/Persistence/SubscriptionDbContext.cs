@@ -149,7 +149,7 @@ public sealed class SubscriptionDbContext : DbContext
             // by PaymentReferenceIndexPinTests in CoreKit.Subscription.Tests; do not
             // "fix" the apparent omission by adding a modelled index.
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("SUB_ManualPayments", t => t.HasCheckConstraint("CK_SUB_ManualPayments_Amount", "\"Amount\" > 0")); e.HasKey(x => x.Id); e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
+            e.ToTable("SUB_ManualPayments", t => t.HasCheckConstraint("CK_SUB_ManualPayments_Amount", "\"Amount\" > 0")); e.HasKey(x => x.Id); e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired(); e.Property(x => x.IdempotencyFingerprint).HasMaxLength(64);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired(); e.Property(x => x.Method).HasMaxLength(40).IsRequired();
             e.Property(x => x.Reference).HasMaxLength(120).IsRequired(); e.Property(x => x.Remarks).HasMaxLength(1000);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20); e.Property(x => x.VerificationReason).HasMaxLength(500);

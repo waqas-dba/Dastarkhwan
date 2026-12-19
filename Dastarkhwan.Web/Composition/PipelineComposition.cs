@@ -117,6 +117,9 @@ public static class PipelineComposition
         // The exception handler must be the outermost middleware: anywhere later and failures
         // from authentication, rate limiting, tenant resolution or the RLS interceptors escape
         // the canonical Problem Details envelope (verified defect: it sat after HttpsRedirection).
+        // OPS-02: correlation scope wraps everything, including the
+        // exception handler's own log lines.
+        app.UseMiddleware<CorrelationIdMiddleware>();
         app.UsePlatformExceptionHandler();
         // PERF-01: compress as early as possible so every downstream
         // response (public menu, staff lists) benefits; registration in
@@ -202,6 +205,8 @@ public static class PipelineComposition
         app.UseRateLimiter();
         app.UseAuthorization();
         app.UseTenant();
+        // OPS-02: tenant-id log scope for the endpoint leg (ids only).
+        app.UseMiddleware<TenantLogScopeMiddleware>();
         // FIX H1: a no-op unless Access:Rls:Enabled is true. Must run after UseTenant so it sees the shop.
         app.UseRls();
 

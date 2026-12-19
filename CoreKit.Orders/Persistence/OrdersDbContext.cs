@@ -260,6 +260,7 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.Amount).HasPrecision(18, 2);
             e.Property(x => x.Reference).HasMaxLength(120);
             e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
+            e.Property(x => x.IdempotencyFingerprint).HasMaxLength(64);
             // Payment idempotency (§14): one payment per (order, key).
             e.HasIndex(x => new { x.OrderId, x.IdempotencyKey }).IsUnique();
             e.HasIndex(x => x.OrderId);

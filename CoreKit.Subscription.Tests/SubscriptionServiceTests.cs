@@ -190,6 +190,33 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Payment_key_replay_is_payload_bound_including_paid_at_and_remarks()
+    {
+        // P1: same key + identical payload replays the original; same
+        // key with a changed paid-at or remarks (previously outside the
+        // comparison) conflicts.
+        await AddFeaturesAsync();
+        var plan = await CreatePublishedPlanAsync("IDEM", trialDays: 0);
+        _tenant.Id = Guid.NewGuid();
+        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        var request = new SubmitManualPaymentRequest(invoice.Id,
+            "BankTransfer", "TXN-IDEM-1", _time.Now.UtcDateTime, 1000m, "Paid", "idem-1");
+        var submitted = await _service.SubmitPaymentAsync(request);
+        Assert.True(submitted.IsSuccess, submitted.Failure?.Code);
+        var replay = await _service.SubmitPaymentAsync(request);
+        Assert.True(replay.IsSuccess, replay.Failure?.Code);
+        Assert.Equal(submitted.Value!.Id, replay.Value!.Id);
+        var changedDate = await _service.SubmitPaymentAsync(request with { PaidAtUtc = _time.Now.UtcDateTime.AddHours(-2) });
+        Assert.False(changedDate.IsSuccess);
+        Assert.Equal("subscription.idempotency_conflict", changedDate.Failure!.Code);
+        var changedRemarks = await _service.SubmitPaymentAsync(request with { Remarks = "Different" });
+        Assert.False(changedRemarks.IsSuccess);
+        Assert.Equal("subscription.idempotency_conflict", changedRemarks.Failure!.Code);
+        Assert.Single(await _db.Payments.ToListAsync());
+    }
+
+    [Fact]
     public async Task Tenant_cannot_submit_a_reference_in_the_reserved_cash_namespace()
     {
         // D-035: CASH-<invoice number> is the operator recorder's reference shape (D-029).

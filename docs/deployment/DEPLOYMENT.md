@@ -147,6 +147,25 @@ destructive operation requiring explicit Project Owner approval** —
 prefer rolling the app back only, after confirming the older build
 tolerates the newer schema.
 
+Preferred path (OPS-04): `scripts/deploy-pair.sh deploy` takes the
+pre-deploy backup itself (refusing to deploy if it fails;
+`SKIP_BACKUP=1` only for a first install), health-gates the BE+FE
+pair, and rolls both back together. Build artifacts off-host where
+possible: `DK_IMAGE=<registry/image:tag> FE_DIST_PREBUILT=<dist-dir>
+scripts/deploy-pair.sh deploy` pulls/adopts them instead of compiling
+on the production host (registry choice is the owner's). After
+applying a release's migrations run `scripts/deploy-pair.sh
+mark-migrated` (or declare up front with
+`MIGRATIONS_APPLIED=1 scripts/deploy-pair.sh deploy`, which records
+the marker on the new release before the health gate); rollback —
+including the health-gate auto-rollback, which judges the pending
+new release's marker, not the old pair's — then refuses until the
+operator confirms schema compatibility
+(`ROLLBACK_CONFIRM=schema-compatible`) or restores the pre-deploy
+backup — the script never downgrades a migration. Each release
+manifest records the pre-deploy backup set and the image id/digest
+(digest `unavailable` for local builds).
+
 ### First platform administrator (one-time ceremony)
 
 MFA is required before platform sign-in in Production, and enrollment

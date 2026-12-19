@@ -321,6 +321,10 @@ public sealed class OrderPayment
     public Guid? RecordedByUserId { get; set; }
     public string? Reference { get; set; }
     public string IdempotencyKey { get; set; } = null!;
+    // P1 payload binding: SHA-256 of the canonical payment payload
+    // (tenant, order, kind, amount, method, reference). Null on rows
+    // recorded before the binding shipped (legacy field compare).
+    public string? IdempotencyFingerprint { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Order Order { get; set; } = null!;
 }

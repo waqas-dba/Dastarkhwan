@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using CoreKit.Access.Contracts;
 using CoreKit.Payments.Contracts;
+using CoreKit.Shared;
 using CoreKit.Payments.Domain;
 using CoreKit.Payments.Persistence;
 using CoreKit.Payments.Validation;
@@ -211,6 +212,16 @@ public sealed partial class PaymentsService : IPaymentsService
         StageAudit(row.TenantId, row.BranchId, "payments.cod_healed_collected", row.Id, reason);
     }
 
+    /// <summary>P1: canonical COD-collection payload fingerprint —
+    /// tenant, order, amount and normalized reference. The concurrency
+    /// stamp is deliberately excluded (it is a guard, not payload).</summary>
+    private static string CollectionFingerprint(
+        Guid tenantId, Guid orderId, CollectCodRequest request)
+        => IdempotencyFingerprint.Compute(
+            "cod-collect", tenantId.ToString("N"), orderId.ToString("N"),
+            IdempotencyFingerprint.Amount(request.Amount),
+            string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim());
+
     private Task<CodPayment?> RowAsync(Guid tenantId, Guid orderId, bool tracking, CancellationToken ct)
     {
         var q = _db.CodPayments.IgnoreQueryFilters();
@@ -401,15 +412,31 @@ public sealed partial class PaymentsService : IPaymentsService
             if (reopened && await TrySaveAsync<CodPaymentDto>(ct) is { } reopenConflict)
                 return reopenConflict;
         }
-        // Idempotent replay: same key + same details returns the collected
-        // record; same key + different details conflicts (money §14 rule).
+        // P1 payload binding: the key is tenant-scoped (unique index
+        // (TenantId, CollectIdempotencyKey)), so reuse on a DIFFERENT
+        // order conflicts here, before any ledger row is written —
+        // previously it surfaced only as a generic save conflict after
+        // Orders had already ledgered the cash.
+        var fingerprint = CollectionFingerprint(tenantId, orderId, request);
+        var keyOwner = await _db.CodPayments.IgnoreQueryFilters().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId
+                && x.CollectIdempotencyKey == request.IdempotencyKey, ct);
+        if (keyOwner is not null && keyOwner.OrderId != orderId)
+            return Fail<CodPaymentDto>("payments.idempotency_conflict",
+                "Idempotency key was already used with different collection details.", 409);
+        // Idempotent replay: same key + same payload fingerprint returns
+        // the collected record; same key + different payload conflicts
+        // (money §14 rule). Rows collected before the fingerprint shipped
+        // (null) fall back to the legacy field comparison.
         if (row is not null && row.CollectIdempotencyKey == request.IdempotencyKey)
         {
             var same = row.Status == CodPaymentStatus.Collected
-                && row.CollectedAmount == request.Amount
-                && string.Equals(row.CollectReference,
-                    string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
-                    StringComparison.Ordinal);
+                && (row.CollectIdempotencyFingerprint is not null
+                    ? row.CollectIdempotencyFingerprint == fingerprint
+                    : row.CollectedAmount == request.Amount
+                        && string.Equals(row.CollectReference,
+                            string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
+                            StringComparison.Ordinal));
             return same
                 ? PaymentsResult<CodPaymentDto>.Success(ToDto(row))
                 : Fail<CodPaymentDto>("payments.idempotency_conflict",
@@ -478,6 +505,7 @@ public sealed partial class PaymentsService : IPaymentsService
         row.ExpectedAmount = order.Outstanding; // M-2: expected = amount this collection had to collect
         row.CollectedAmount = request.Amount;
         row.CollectIdempotencyKey = request.IdempotencyKey;
+        row.CollectIdempotencyFingerprint = fingerprint;
         row.CollectReference = string.IsNullOrWhiteSpace(request.Reference)
             ? null : request.Reference.Trim();
         row.CollectedByUserId = ActorId;
@@ -492,6 +520,8 @@ public sealed partial class PaymentsService : IPaymentsService
             var winner = await RowAsync(tenantId, orderId, tracking: false, ct);
             if (winner is not null && winner.Status == CodPaymentStatus.Collected
                 && winner.CollectIdempotencyKey == request.IdempotencyKey
+                && (winner.CollectIdempotencyFingerprint is null
+                    || winner.CollectIdempotencyFingerprint == fingerprint)
                 && winner.CollectedAmount == request.Amount)
                 return PaymentsResult<CodPaymentDto>.Success(ToDto(winner));
             return conflict;

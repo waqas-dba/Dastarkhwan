@@ -65,6 +65,26 @@ public sealed class OrdersPaymentTests : IDisposable
     }
 
     [Fact]
+    public async Task Payment_key_reused_on_another_order_conflicts_and_records_nothing()
+    {
+        // P1 payload binding: keys are tenant-scoped, so the same key on
+        // a second order is a different payload (409), not a second
+        // silent payment; the identical replay still succeeds.
+        var s = Build(new FakeOrdersPermissionChecker(allowAll: true));
+        var first = await OrdersSeed.CreateConfirmedAsync(s, "pay-x1");
+        var second = await OrdersSeed.CreateConfirmedAsync(s, "pay-x2");
+        Assert.True((await s.Service.RecordPaymentAsync(first.Id, Payment(first.Total, "shared-key"))).IsSuccess);
+        var replay = await s.Service.RecordPaymentAsync(first.Id, Payment(first.Total, "shared-key"));
+        Assert.True(replay.IsSuccess, replay.Failure?.Code);
+        var reuse = await s.Service.RecordPaymentAsync(second.Id, Payment(second.Total, "shared-key"));
+        Assert.False(reuse.IsSuccess);
+        Assert.Equal("orders.idempotency_conflict", reuse.Failure!.Code);
+        var after = await s.Service.GetOrderAsync(second.Id);
+        Assert.Equal(PaymentStatus.Unpaid, after.Value!.PaymentStatus);
+        Assert.Empty(after.Value.Payments);
+    }
+
+    [Fact]
     public async Task A_duplicate_full_collection_is_rejected()
     {
         var s = Build(new FakeOrdersPermissionChecker(allowAll: true));

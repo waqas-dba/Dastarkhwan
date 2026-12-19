@@ -40,6 +40,7 @@ public sealed class PaymentsDbContext : DbContext
             e.Property(x => x.CollectedAmount).HasPrecision(18, 2);
             e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.Property(x => x.CollectIdempotencyKey).HasMaxLength(120);
+            e.Property(x => x.CollectIdempotencyFingerprint).HasMaxLength(64);
             e.Property(x => x.CollectReference).HasMaxLength(120);
             e.Property(x => x.FailureReason).HasMaxLength(500);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();

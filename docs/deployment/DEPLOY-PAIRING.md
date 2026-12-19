@@ -16,8 +16,13 @@ old API is the contract-drift failure this prevents).
 - `scripts/check-env-example.sh` — env example covers every compose
   `${VAR}` (run after compose edits).
 
-Boundaries: migrations still apply by API restart and are **not**
-rolled back by this script — a release whose migration is not
-backward-compatible needs the backup/restore runbook, not pair
-rollback. Production use remains an owner act (A8); secrets stay in
-the operator `.env`, never in manifests.
+Boundaries: production migrations apply as an operator deployment
+step (the API refuses to start with pending migrations outside
+Development) and are **not** rolled back by this script — declare
+them with `MIGRATIONS_APPLIED=1 ... deploy` or `mark-migrated` so
+rollback (auto or manual) refuses until schema compatibility is
+confirmed; a release whose migration is not backward-compatible
+needs the backup/restore runbook, not pair rollback. The manifest
+records tag, both SHAs, the pre-deploy backup set, and the image
+id/digest when available. Production use remains an owner act (A8);
+secrets stay in the operator `.env`, never in manifests.

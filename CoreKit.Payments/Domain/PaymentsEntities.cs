@@ -18,6 +18,10 @@ public sealed class CodPayment
     public decimal? CollectedAmount { get; set; }
     public string Currency { get; set; } = "PKR";
     public string? CollectIdempotencyKey { get; set; }
+    // P1 payload binding: SHA-256 of the canonical collection payload
+    // (tenant, order, amount, reference) stored beside the key. Null on
+    // rows collected before the binding shipped (legacy field compare).
+    public string? CollectIdempotencyFingerprint { get; set; }
     public string? CollectReference { get; set; }
     public Guid? CollectedByUserId { get; set; }
     public DateTime? CollectedAtUtc { get; set; }

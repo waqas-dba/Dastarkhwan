@@ -26,6 +26,14 @@ services:
     # under the old layout, migrate it deliberately before recreating.
     image: postgres:18.1
     restart: unless-stopped
+    # Connection budget (P1 pool verification): all nine DbContexts
+    # transform the SAME ConnectionStrings__Default identically
+    # (FA-DB-08), so Npgsql keeps ONE shared pool capped by
+    # Database__MaxPoolSize (default 50) for the whole app — not
+    # 9 x 50. max_connections=100 (the PostgreSQL default, now explicit)
+    # leaves the other half for backup, monitoring and admin access
+    # during an incident. Raise both together, never one alone.
+    command: ["postgres", "-c", "max_connections=${PG_MAX_CONNECTIONS:-100}"]
     environment:
       POSTGRES_DB: dastarkhwan_db
       POSTGRES_USER: dastarkhwan
@@ -72,6 +80,11 @@ services:
       # together to dastarkhwan_app / POSTGRES_APP_PASSWORD and
       # RLS_ENABLED=true — the owner's §9 act, never a flag flip alone.
       ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=${DB_RUNTIME_USER:-dastarkhwan};Password=${DB_RUNTIME_PASSWORD:?Set DB_RUNTIME_PASSWORD - see docker-compose.env.example}"
+      # Shared-pool cap for all nine contexts (see db service note).
+      # Forwarded explicitly: unforwarded, the appsettings default (50)
+      # silently wins and the operator cannot tune the budget.
+      Database__MaxPoolSize: ${DATABASE_MAX_POOL_SIZE:-50}
+      Database__CommandTimeoutSeconds: ${DATABASE_COMMAND_TIMEOUT_SECONDS:-30}
       # --- Identity: JWT + cookies + platform MFA ---
       Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docker-compose.env.example}
       # Required outside Development (startup refuses without it, IDN-01):
@@ -147,6 +160,16 @@ services:
       # the activation checklist and sets RLS_ENABLED=true instead.
       Access__Rls__Enabled: ${RLS_ENABLED:-false}
       Access__Rls__RequireInProduction: ${RLS_REQUIRE_IN_PRODUCTION:-true}
+      # --- Monitoring sender (OPS-01; config-gated OFF by default) ---
+      # Forwarded so the separate Monitoring service can be wired by
+      # .env alone. Blank URL or key = sender disabled (code default);
+      # the key is a secret and lives only in the uncommitted .env.
+      # Outside Development the URL must be https or the sender stays
+      # off. See docs/deployment/DEPLOYMENT.md.
+      Monitoring__IngestUrl: ${MONITORING_INGEST_URL:-}
+      Monitoring__IngestKey: ${MONITORING_INGEST_KEY:-}
+      Monitoring__Environment: ${MONITORING_ENVIRONMENT:-Production}
+      Monitoring__Service: ${MONITORING_SERVICE:-api}
       # --- Logging: keep security/audit Information in Production ---
       Logging__LogLevel__Default: ${LOG_LEVEL:-Information}
       Logging__LogLevel__Microsoft.AspNetCore: Warning

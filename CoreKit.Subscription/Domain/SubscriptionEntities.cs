@@ -166,6 +166,11 @@ public sealed class ManualPayment
     public Guid TenantId { get; set; }
     public Guid InvoiceId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
+    // P1 payload binding: SHA-256 of the canonical submission payload
+    // (tenant, invoice, amount, method, reference, proof, paid-at,
+    // remarks). Null on rows submitted before the binding shipped and
+    // on platform-recorded rows whose keys are server-minted.
+    public string? IdempotencyFingerprint { get; set; }
     public decimal Amount { get; set; }
     public string Currency { get; set; } = "PKR";
     public string Method { get; set; } = null!;

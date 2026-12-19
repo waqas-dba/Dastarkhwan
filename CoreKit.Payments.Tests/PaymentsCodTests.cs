@@ -100,6 +100,26 @@ public sealed class PaymentsCodTests : IDisposable
         var r = await _svc.CollectAsync(id, new CollectCodRequest(900m, "k1"));
         Assert.False(r.IsSuccess); Assert.Equal("payments.idempotency_conflict", r.Failure!.Code);
     }
+    [Fact] public async Task Collect_SameKeyOnDifferentOrder_ConflictsBeforeLedger()
+    {
+        // P1 payload binding: the key is tenant-scoped. Reuse on another
+        // order conflicts and no second ledger row is written.
+        var first = AddOrder(); var second = AddOrder();
+        Assert.True((await _svc.CollectAsync(first, new CollectCodRequest(1000m, "k1"))).IsSuccess);
+        var r = await _svc.CollectAsync(second, new CollectCodRequest(1000m, "k1"));
+        Assert.False(r.IsSuccess); Assert.Equal("payments.idempotency_conflict", r.Failure!.Code);
+        Assert.Single(_orders.Ledger);
+    }
+    [Fact] public async Task Collect_SameKeyDifferentReference_Conflicts()
+    {
+        var id = AddOrder();
+        Assert.True((await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1", Reference: "rider-a"))).IsSuccess);
+        var replay = await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1", Reference: "rider-a"));
+        Assert.True(replay.IsSuccess);
+        var changed = await _svc.CollectAsync(id, new CollectCodRequest(1000m, "k1", Reference: "rider-b"));
+        Assert.False(changed.IsSuccess); Assert.Equal("payments.idempotency_conflict", changed.Failure!.Code);
+        Assert.Single(_orders.Ledger);
+    }
     [Fact] public async Task Collect_PartialOrOver_Refused()
     {
         var id = AddOrder();

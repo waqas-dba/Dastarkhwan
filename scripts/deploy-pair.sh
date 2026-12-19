@@ -8,6 +8,32 @@
 #   scripts/deploy-pair.sh status
 #   DRY_RUN=1 scripts/deploy-pair.sh deploy  # print, change nothing
 #
+# P1 deploy hardening (OPS-04):
+#   * Pre-deploy backup: deploy runs deploy/backup/backup.sh first and
+#     refuses to continue if it fails. SKIP_BACKUP=1 overrides with a
+#     loud warning (first install on an empty host only).
+#   * Off-host artifact: set DK_IMAGE=<registry/image:tag> (built and
+#     pushed elsewhere) and FE_DIST_PREBUILT=<dir> to pull/adopt
+#     artifacts instead of building on the production host. Without
+#     them the script builds locally as before.
+#   * Migration-aware rollback: after applying migrations for a
+#     release run `scripts/deploy-pair.sh mark-migrated`, or declare
+#     them up front: MIGRATIONS_APPLIED=1 scripts/deploy-pair.sh deploy
+#     records the marker on the NEW release before the health gate.
+#     Deploy records the new tag in .releases/pending before applying
+#     it, so the health-gate auto-rollback checks the NEW release's
+#     marker (current still names the old pair until the gate passes
+#     — checking it bypassed the guard). mark-migrated likewise marks
+#     the pending release when one exists. Rollback (auto or manual)
+#     refuses while the marker stands until the operator confirms the
+#     older build tolerates the newer schema (or restores the
+#     pre-deploy backup):
+#     ROLLBACK_CONFIRM=schema-compatible scripts/deploy-pair.sh rollback
+#     A migration downgrade is never run by this script.
+#   * Manifest: each release records the pre-deploy backup set and
+#     the image id/digest (when the registry provides one) beside the
+#     tag and SHAs, so a rollback can name its restore floor exactly.
+#
 # Release state: .releases/<tag>/{manifest.json,fe-dist/} + .releases/current
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,28 +51,107 @@ apply() { # $1=tag $2=fe_dist_path
 }
 case "${1:-}" in
 deploy)
-  be_sha=$(git rev-parse --short HEAD); fe_sha=$(git -C "$FE_DIR" rev-parse --short HEAD)
+  be_sha=$(git rev-parse --short HEAD); fe_sha=$(git -C "$FE_DIR" rev-parse --short HEAD 2>/dev/null || echo prebuilt)
   tag="$(date +%Y%m%d%H%M%S)-be${be_sha}-fe${fe_sha}"
   echo "Release pair: $tag"
-  run docker build -t "dastarkhwan-web:$tag" .
-  run npm --prefix "$FE_DIR" ci; run npm --prefix "$FE_DIR" run build
-  run mkdir -p "$REL/$tag"; run cp -r "$FE_DIR/dist" "$REL/$tag/fe-dist"
+  # Pre-deploy backup gate: no backup, no deploy (OPS-04). The backup
+  # set (DB + media, checksummed) is the rollback floor if the new
+  # release's migrations must be undone by restore.
+  backup_set=skipped
+  if [ "${SKIP_BACKUP:-}" = 1 ]; then
+    echo "WARNING: SKIP_BACKUP=1 — deploying WITHOUT a pre-deploy backup." >&2
+  elif [ "${DRY_RUN:-}" = 1 ]; then
+    echo "DRY: deploy/backup/backup.sh"; backup_set=dry-run
+  else
+    echo "Taking pre-deploy backup (deploy/backup/backup.sh)..."
+    backup_log=$(mktemp)
+    deploy/backup/backup.sh 2>&1 | tee "$backup_log" \
+      || { echo "FAIL: pre-deploy backup failed; deploy aborted." >&2; rm -f "$backup_log"; exit 1; }
+    backup_set=$(sed -n 's/.*Backup set written: \([^ ]*\).*/\1/p' "$backup_log" | tail -1)
+    rm -f "$backup_log"
+    backup_set=$(basename "${backup_set:-unknown}")
+    echo "Pre-deploy backup set: $backup_set"
+  fi
+  if [ -n "${DK_IMAGE:-}" ]; then
+    # Off-host artifact: pull the image built elsewhere, adopt it
+    # under the release tag; nothing compiles on this host.
+    echo "Using prebuilt image $DK_IMAGE (off-host artifact)."
+    run docker pull "$DK_IMAGE"
+    run docker tag "$DK_IMAGE" "dastarkhwan-web:$tag"
+  else
+    run docker build -t "dastarkhwan-web:$tag" .
+  fi
+  run mkdir -p "$REL/$tag"
+  if [ -n "${FE_DIST_PREBUILT:-}" ]; then
+    [ -f "$FE_DIST_PREBUILT/index.html" ] || { echo "FAIL: FE_DIST_PREBUILT=$FE_DIST_PREBUILT has no index.html" >&2; exit 1; }
+    run cp -r "$FE_DIST_PREBUILT" "$REL/$tag/fe-dist"
+  else
+    run npm --prefix "$FE_DIR" ci; run npm --prefix "$FE_DIR" run build
+    run cp -r "$FE_DIR/dist" "$REL/$tag/fe-dist"
+  fi
   if [ "${DRY_RUN:-}" != 1 ]; then
-    printf '{"tag":"%s","be":"%s","fe":"%s","at":"%s"}\n' "$tag" "$be_sha" "$fe_sha" "$(date -Is)" > "$REL/$tag/manifest.json"
+    # Image identity for the manifest: the local image id always, the
+    # registry digest when the image was pulled (local builds have
+    # none — recorded as unavailable, never invented).
+    image_id=$(docker image inspect -f '{{.Id}}' "dastarkhwan-web:$tag" 2>/dev/null || echo unknown)
+    image_digest=$(docker image inspect -f '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "dastarkhwan-web:$tag" 2>/dev/null || true)
+    [ -n "$image_digest" ] || image_digest=unavailable
+    clean() { printf '%s' "$1" | tr -d '"\\'; }
+    printf '{"tag":"%s","be":"%s","fe":"%s","at":"%s","backup_set":"%s","image_id":"%s","image_digest":"%s"}\n' \
+      "$tag" "$be_sha" "$fe_sha" "$(date -Is)" "$(clean "$backup_set")" \
+      "$(clean "$image_id")" "$(clean "$image_digest")" > "$REL/$tag/manifest.json"
     [ -f "$REL/current" ] && cp "$REL/current" "$REL/previous" || true
+    # Record the pending release (and its migration marker, when the
+    # operator declares migrations applied) BEFORE the health gate:
+    # if the gate fails, auto-rollback must judge the NEW release,
+    # while .releases/current still names the old pair.
+    echo "$tag" > "$REL/pending"
+    if [ "${MIGRATIONS_APPLIED:-}" = 1 ]; then
+      touch "$REL/$tag/migrations-applied"
+      echo "Migrations declared applied for $tag; auto-rollback will need ROLLBACK_CONFIRM=schema-compatible."
+    fi
   fi
   apply "$tag" "./$REL/$tag/fe-dist" || { echo "Health gate failed; rolling back" >&2; "$0" rollback; exit 1; }
-  [ "${DRY_RUN:-}" = 1 ] || echo "$tag" > "$REL/current"
+  [ "${DRY_RUN:-}" = 1 ] || { echo "$tag" > "$REL/current"; rm -f "$REL/pending"; }
   [ "${DRY_RUN:-}" = 1 ] && echo "DRY RUN complete: nothing changed" || echo "Deployed pair $tag (health green)";;
+mark-migrated)
+  # The pending release when a deploy is in flight / health-failed,
+  # else the current one — never the old pair by accident.
+  if [ -f "$REL/pending" ]; then cur=$(cat "$REL/pending");
+  elif [ -f "$REL/current" ]; then cur=$(cat "$REL/current");
+  else echo "No current or pending release recorded" >&2; exit 1; fi
+  run touch "$REL/$cur/migrations-applied"
+  echo "Release $cur marked as migration-applied; rollback now needs ROLLBACK_CONFIRM=schema-compatible.";;
 rollback)
   [ -f "$REL/previous" ] || { echo "No previous release recorded" >&2; exit 1; }
+  # Migration-aware guard: rolling the app back over a schema the
+  # older build does not tolerate corrupts quietly. If migrations were
+  # applied for the current release, the operator must confirm schema
+  # compatibility (additive-only migrations) or restore the pre-deploy
+  # backup first (deploy/backup/restore.sh, owner approval). This
+  # script never downgrades a migration.
+  # The release being rolled back FROM: the pending (health-failed)
+  # new release when one is recorded, else current. Checking current
+  # alone let the health-gate auto-rollback bypass this guard.
+  from=""
+  [ -f "$REL/pending" ] && from=$(cat "$REL/pending")
+  [ -z "$from" ] && [ -f "$REL/current" ] && from=$(cat "$REL/current")
+  if [ -n "$from" ] && [ -f "$REL/$from/migrations-applied" ] \
+     && [ "${ROLLBACK_CONFIRM:-}" != "schema-compatible" ]; then
+    echo "REFUSED: migrations were applied for release $from." >&2
+    echo "Confirm the previous build tolerates the current schema, then re-run:" >&2
+    echo "  ROLLBACK_CONFIRM=schema-compatible $0 rollback" >&2
+    echo "Otherwise restore the pre-deploy backup (deploy/backup/README.md) with owner approval." >&2
+    exit 1
+  fi
   tag=$(cat "$REL/previous"); echo "Rolling back pair to $tag"
   apply "$tag" "./$REL/$tag/fe-dist"
-  [ "${DRY_RUN:-}" = 1 ] || { cp "$REL/current" "$REL/rolled-back-from" 2>/dev/null || true; echo "$tag" > "$REL/current"; }
+  [ "${DRY_RUN:-}" = 1 ] || { [ -n "$from" ] && echo "$from" > "$REL/rolled-back-from"; echo "$tag" > "$REL/current"; rm -f "$REL/pending"; }
   echo "Rolled back to $tag (BE image + FE dist together)";;
 status)
   echo "current:  $(cat "$REL/current" 2>/dev/null || echo none)"
   echo "previous: $(cat "$REL/previous" 2>/dev/null || echo none)"
+  echo "pending:  $(cat "$REL/pending" 2>/dev/null || echo none)"
   cat "$REL/$(cat "$REL/current" 2>/dev/null)/manifest.json" 2>/dev/null || true;;
-*) echo "usage: $0 deploy|rollback|status" >&2; exit 2;;
+*) echo "usage: $0 deploy|rollback|status|mark-migrated" >&2; exit 2;;
 esac

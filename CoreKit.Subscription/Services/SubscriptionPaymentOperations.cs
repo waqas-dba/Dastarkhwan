@@ -1,3 +1,4 @@
+using CoreKit.Shared;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -46,6 +47,32 @@ public sealed partial class SubscriptionService
             return Fail<ManualPaymentDto>("subscription.payment_method_not_allowed", "Payments can be submitted by bank transfer, JazzCash or Easypaisa; cash is recorded by the platform operator.");
         var canonicalMethod = paymentMethod.ToString();
         var methodKey = canonicalMethod.ToUpperInvariant(); var referenceKey = reference!.ToUpperInvariant();
+        // Normalize the payment date to UTC without assuming server-local
+        // time for unspecified kinds (treat as UTC). Done before the
+        // idempotency check so the payload fingerprint binds the exact
+        // stored value.
+        var paidAt = request.PaidAtUtc.Kind == DateTimeKind.Utc
+            ? request.PaidAtUtc
+            : request.PaidAtUtc.Kind == DateTimeKind.Local
+                ? request.PaidAtUtc.ToUniversalTime()
+                : DateTime.SpecifyKind(request.PaidAtUtc, DateTimeKind.Utc);
+        var remarks = request.Remarks is null ? null
+            : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)];
+        // P1 payload binding: tenant, invoice, amount, canonical method,
+        // reference, proof, paid-at and remarks. Previously PaidAtUtc and
+        // Remarks were outside the replay comparison, so a same-key
+        // resubmission could silently change them.
+        var fingerprint = IdempotencyFingerprint.Compute(
+            "subscription-payment", tenantId.ToString("N"),
+            request.InvoiceId.ToString("N"),
+            IdempotencyFingerprint.Amount(request.Amount), canonicalMethod,
+            reference, proofUrl, IdempotencyFingerprint.Utc(paidAt), remarks);
+        bool SamePayload(ManualPayment stored) => stored.IdempotencyFingerprint is not null
+            ? stored.IdempotencyFingerprint == fingerprint
+            : stored.InvoiceId == request.InvoiceId && stored.Amount == request.Amount
+                && stored.Reference == reference && stored.Method == canonicalMethod
+                && stored.ProofUrl == proofUrl && stored.PaidAtUtc == paidAt
+                && stored.Remarks == remarks;
         // Phase 6 review (2026-12-11): the read-check-insert sequence runs
         // under the per-tenant advisory lock CancelPendingPlanChangeAsync
         // also takes. Without it, a submission could pass the invoice-open
@@ -66,12 +93,11 @@ public sealed partial class SubscriptionService
                 var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, innerCt);
                 if (existing is not null)
                 {
-                    // BL-5 (D-066): the replay comparison covers Method too — the same key
-                    // resubmitted through a different payment method is a different
-                    // payment, not a replay. Stored methods are canonical (parsed enum
-                    // names), so the comparison is exact against the canonical spelling.
-                    if (existing.InvoiceId != request.InvoiceId || existing.Amount != request.Amount || existing.Reference != reference
-                        || existing.Method != canonicalMethod || existing.ProofUrl != proofUrl)
+                    // BL-5 (D-066) + P1: the replay comparison is the stored
+                    // payload fingerprint (method, paid-at and remarks
+                    // included); legacy rows without one compare field by
+                    // field over the same payload.
+                    if (!SamePayload(existing))
                         return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
                     return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing));
                 }
@@ -103,22 +129,17 @@ public sealed partial class SubscriptionService
                 if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
                         && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, innerCt))
                     return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
-                // Normalize the payment date to UTC without assuming server-local time for
-                // unspecified kinds (treat as UTC), and reject implausible dates.
-                var paidAt = request.PaidAtUtc.Kind == DateTimeKind.Utc
-                    ? request.PaidAtUtc
-                    : request.PaidAtUtc.Kind == DateTimeKind.Local
-                        ? request.PaidAtUtc.ToUniversalTime()
-                        : DateTime.SpecifyKind(request.PaidAtUtc, DateTimeKind.Utc);
+                // Reject implausible payment dates (paidAt normalized above).
                 var now = UtcNow;
                 if (paidAt > now.AddDays(1) || paidAt < now.AddYears(-1))
                     return Fail<ManualPaymentDto>("subscription.payment_date_invalid", "The payment date must be within the last year and no more than one day in the future.", 400);
                 var payment = new ManualPayment
                 {
                     Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id, IdempotencyKey = key!,
+                    IdempotencyFingerprint = fingerprint,
                     Amount = request.Amount, Currency = invoice.Currency, Method = canonicalMethod, Reference = reference!,
                     PaidAtUtc = paidAt,
-                    Remarks = request.Remarks is null ? null : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)],
+                    Remarks = remarks,
                     ProofUrl = proofUrl,
                     Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
                     SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
@@ -165,10 +186,9 @@ public sealed partial class SubscriptionService
             var raced = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, ct);
             if (raced is not null)
             {
-                // BL-5 (D-066): the race replay mirrors the pre-insert branch
-                // exactly, Method included.
-                if (raced.InvoiceId != request.InvoiceId || raced.Amount != request.Amount || raced.Reference != reference
-                    || raced.Method != canonicalMethod || raced.ProofUrl != proofUrl)
+                // BL-5 (D-066) + P1: the race replay mirrors the pre-insert
+                // branch exactly, fingerprint included.
+                if (!SamePayload(raced))
                     return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
                 return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(raced));
             }

@@ -2311,73 +2311,96 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<OrderDetailDto>("orders.cod_collection_required",
                 "Collect this delivery order's cash through the cash-on-delivery collection.", 409);
 
-        // Idempotent replay (§14, payments): same key + same details returns
-        // the existing recording; same key + different details conflicts.
-        var existingPayment = await _db.OrderPayments.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
-        if (existingPayment is not null)
-            return existingPayment.Status == PaymentStatus.Paid && SamePaymentDetails(existingPayment, request)
-                ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct))
-                : Fail<OrderDetailDto>("orders.idempotency_conflict",
-                    "Idempotency key was already used with different payment details.", 409);
-
-        if (order.PaymentStatus == PaymentStatus.Paid && order.AmountPaid - order.AmountRefunded >= order.Total)
-            return Fail<OrderDetailDto>("orders.payment_already_collected",
-                "This order has already been paid in full.", 409);
-        if (order.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected)
-            return Fail<OrderDetailDto>("orders.invalid_transition",
-                "A payment cannot be recorded against a cancelled or rejected order.", 409);
-
-        // Outstanding is NET of refunds: money handed back on a live order
-        // becomes collectable again (review M-1 follow-up, D-115).
-        var outstanding = order.Total - (order.AmountPaid - order.AmountRefunded);
-        if (request.Amount > outstanding)
-            return Fail<OrderDetailDto>("orders.invalid_amount",
-                "The amount exceeds the order's outstanding balance.", 400);
-        if (request.Amount < outstanding)
-            return Fail<OrderDetailDto>("orders.invalid_amount",
-                "Partial payments are not supported; record the full outstanding balance.", 400);
-
-        _db.OrderPayments.Add(new OrderPayment
+        var paymentCommit = false;
+        return await OrderPaymentIdempotency.RunTenantKeyLockedAsync(
+            _db, order.TenantId, request.IdempotencyKey, async () =>
         {
-            Id = Guid.NewGuid(),
-            OrderId = order.Id,
-            Method = request.Method,
-            Amount = request.Amount,
-            Status = PaymentStatus.Paid,
-            RecordedByUserId = ActorId,
-            Reference = string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
-            IdempotencyKey = request.IdempotencyKey,
-            CreatedAtUtc = UtcNow,
-        });
-        order.AmountPaid += request.Amount;
-        order.PaymentStatus = PaymentStatus.Paid;
-        order.UpdatedAtUtc = UtcNow;
-        order.ConcurrencyStamp = Guid.NewGuid();
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            _db.ChangeTracker.Clear();
-            return Fail<OrderDetailDto>("orders.concurrency_conflict",
-                "The order was changed by someone else; reload and retry.", 409);
-        }
-        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
-        {
-            // Lost the payment insert race: re-read and mirror the replay rule.
-            _db.ChangeTracker.Clear();
-            var winner = await _db.OrderPayments.AsNoTracking()
-                .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
-            if (winner is not null)
-                return winner.Status == PaymentStatus.Paid && SamePaymentDetails(winner, request)
-                    ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct))
+            paymentCommit = false;
+            // Idempotent replay (§14, payments): same key + same payload
+            // fingerprint returns the existing recording; same key +
+            // different payload conflicts. P1: the key is tenant-scoped —
+            // reuse on a different order of this tenant is a different
+            // payload, never a second silent payment.
+            var paymentFingerprint = OrderPaymentIdempotency.Fingerprint(
+                order.TenantId, orderId, OrderPaymentIdempotency.PaymentKind,
+                request.Amount, request.Method, request.Reference);
+            var existingPayment = await FindPaymentByTenantKeyAsync(
+                order.TenantId, request.IdempotencyKey, ct);
+            if (existingPayment is not null)
+                return existingPayment.OrderId == orderId
+                    && existingPayment.Status == PaymentStatus.Paid
+                    && OrderPaymentIdempotency.Matches(existingPayment, paymentFingerprint,
+                        () => SamePaymentDetails(existingPayment, request))
+                    ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct))
                     : Fail<OrderDetailDto>("orders.idempotency_conflict",
                         "Idempotency key was already used with different payment details.", 409);
-            throw;
-        }
-        return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+
+            if (order.PaymentStatus == PaymentStatus.Paid && order.AmountPaid - order.AmountRefunded >= order.Total)
+                return Fail<OrderDetailDto>("orders.payment_already_collected",
+                    "This order has already been paid in full.", 409);
+            if (order.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected)
+                return Fail<OrderDetailDto>("orders.invalid_transition",
+                    "A payment cannot be recorded against a cancelled or rejected order.", 409);
+
+            // Outstanding is NET of refunds: money handed back on a live order
+            // becomes collectable again (review M-1 follow-up, D-115).
+            var outstanding = order.Total - (order.AmountPaid - order.AmountRefunded);
+            if (request.Amount > outstanding)
+                return Fail<OrderDetailDto>("orders.invalid_amount",
+                    "The amount exceeds the order's outstanding balance.", 400);
+            if (request.Amount < outstanding)
+                return Fail<OrderDetailDto>("orders.invalid_amount",
+                    "Partial payments are not supported; record the full outstanding balance.", 400);
+
+            _db.OrderPayments.Add(new OrderPayment
+            {
+                Id = Guid.NewGuid(),
+                OrderId = order.Id,
+                Method = request.Method,
+                Amount = request.Amount,
+                Status = PaymentStatus.Paid,
+                RecordedByUserId = ActorId,
+                Reference = string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
+                IdempotencyKey = request.IdempotencyKey,
+                IdempotencyFingerprint = paymentFingerprint,
+                CreatedAtUtc = UtcNow,
+            });
+            order.AmountPaid += request.Amount;
+            order.PaymentStatus = PaymentStatus.Paid;
+            order.UpdatedAtUtc = UtcNow;
+            order.ConcurrencyStamp = Guid.NewGuid();
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+                paymentCommit = true;
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                _db.ChangeTracker.Clear();
+                return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                    "The order was changed by someone else; reload and retry.", 409);
+            }
+            catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+            {
+                // Lost the payment insert race: roll the aborted
+                // transaction back, then re-read tenant-scoped and
+                // mirror the replay rule.
+                _db.ChangeTracker.Clear();
+                await OrderPaymentIdempotency.RollbackCurrentAsync(_db, ct);
+                var winner = await FindPaymentByTenantKeyAsync(
+                    order.TenantId, request.IdempotencyKey, ct);
+                if (winner is not null)
+                    return winner.OrderId == orderId
+                        && winner.Status == PaymentStatus.Paid
+                        && OrderPaymentIdempotency.Matches(winner, paymentFingerprint,
+                            () => SamePaymentDetails(winner, request))
+                        ? OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct))
+                        : Fail<OrderDetailDto>("orders.idempotency_conflict",
+                            "Idempotency key was already used with different payment details.", 409);
+                throw;
+            }
+            return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+        }, () => paymentCommit, ct);
     }
 
     /// <summary>
@@ -2419,127 +2442,150 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 : Fail<OrderDetailDto>("orders.validation", first.ErrorMessage, 400);
         }
 
-        // Idempotent replay (§14, refunds): the (order, key) unique index
-        // spans collections and refunds alike, so any existing row with this
-        // key decides — a matching REFUND row replays; anything else is a
-        // key reuse with different details.
-        var existing = await _db.OrderPayments.AsNoTracking()
-            .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
-        if (existing is not null)
+        var refundCommit = false;
+        var refundHookNeeded = false;
+        var refundResult = await OrderPaymentIdempotency.RunTenantKeyLockedAsync(
+            _db, order.TenantId, request.IdempotencyKey, async () =>
         {
-            if (existing.Status != PaymentStatus.Refunded || !SameRefundDetails(existing, request))
-                return Fail<OrderDetailDto>("orders.idempotency_conflict",
-                    "Idempotency key was already used with different payment details.", 409);
-            // Replay also re-offers the COD reopen (L4 F-1): a first refund
-            // whose hook was missed heals here instead of stranding the row.
-            if (order.OrderType == OrderType.Delivery)
-                await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
-            return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
-        }
-
-        var refundable = order.AmountPaid - order.AmountRefunded;
-        if (refundable <= 0)
-            return Fail<OrderDetailDto>("orders.nothing_to_refund",
-                "This order has no collected amount left to refund.", 409);
-        if (request.Amount > refundable)
-            return Fail<OrderDetailDto>("orders.invalid_amount",
-                "The refund exceeds the collected amount that has not already been refunded.", 400);
-
-        // Q-06 review: resolve the closed-session reopen BEFORE any
-        // mutation. If a new live sitting already occupies the
-        // table, reopening the old one to BillRequested would hit
-        // the one-live-session-per-table unique index and roll the
-        // whole refund back as a 500. Refuse plainly instead —
-        // nothing recorded, staff close the new sitting first and
-        // then record the refund (which reopens the old sitting).
-        TableSession? refundSession = null;
-        var reopeningClosedSession = false;
-        if (order.TableSessionId is { } sessionId
-            && order.Total - (order.AmountPaid - (order.AmountRefunded + request.Amount)) > 0)
-        {
-            refundSession = await _db.TableSessions.IgnoreQueryFilters()
-                .FirstOrDefaultAsync(x => x.TenantId == order.TenantId && x.Id == sessionId, ct);
-            if (refundSession is { Status: TableSessionStatus.Closed })
+            refundCommit = false;
+            refundHookNeeded = false;
+            // Idempotent replay (§14, refunds): the (order, key) unique index
+            // spans collections and refunds alike, so any existing row with this
+            // key decides — a matching REFUND row replays; anything else is a
+            // key reuse with different details.
+            var refundFingerprint = OrderPaymentIdempotency.Fingerprint(
+                order.TenantId, orderId, OrderPaymentIdempotency.RefundKind,
+                request.Amount, request.Method, request.Reference);
+            var existing = await FindPaymentByTenantKeyAsync(
+                order.TenantId, request.IdempotencyKey, ct);
+            if (existing is not null)
             {
-                reopeningClosedSession = true;
-                if (await LiveSessionOccupiesTableAsync(order.TenantId, refundSession.TableId, refundSession.Id, ct))
-                    return RefundTableOccupiedFail();
-            }
-        }
-
-        _db.OrderPayments.Add(new OrderPayment
-        {
-            Id = Guid.NewGuid(),
-            OrderId = order.Id,
-            Method = request.Method,
-            Amount = request.Amount,
-            Status = PaymentStatus.Refunded,
-            RecordedByUserId = ActorId,
-            Reference = string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
-            IdempotencyKey = request.IdempotencyKey,
-            CreatedAtUtc = UtcNow,
-        });
-        order.AmountRefunded += request.Amount;
-        if (order.AmountRefunded >= order.AmountPaid && order.AmountPaid > 0)
-            order.PaymentStatus = PaymentStatus.Refunded;
-        // Q-06 (L5-09): a refund that reopens a balance on a CLOSED
-        // table session must not strand it invisibly — the sitting
-        // returns to BillRequested (staff-visible, bill readable, no
-        // new orders) until staff re-collect and close it again.
-        // Same save as the refund, so the two never diverge. (The
-        // occupied-table refusal above already ran; the save-race
-        // leg is in the DbUpdateException catch below.)
-        if (reopeningClosedSession && refundSession is not null)
-        {
-            refundSession.Status = TableSessionStatus.BillRequested;
-            refundSession.BillRequestedAtUtc = UtcNow;
-            refundSession.ClosedAtUtc = null;
-            refundSession.ClosedByUserId = null;
-            refundSession.UpdatedAtUtc = UtcNow;
-            refundSession.ConcurrencyStamp = Guid.NewGuid();
-        }
-        order.UpdatedAtUtc = UtcNow;
-        order.ConcurrencyStamp = Guid.NewGuid();
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            _db.ChangeTracker.Clear();
-            return Fail<OrderDetailDto>("orders.concurrency_conflict",
-                "The order was changed by someone else; reload and retry.", 409);
-        }
-        catch (DbUpdateException)
-        {
-            // Two known races land here: the idempotency-key insert
-            // race (a winner refund row exists) and — Q-06 review —
-            // a new sitting opening on the table between the
-            // occupied pre-check and this save, so reopening the
-            // closed sitting hits the one-live-session index. Both
-            // answer plainly; anything else rethrows untouched.
-            var tenantId = order.TenantId;
-            var orderType = order.OrderType;
-            _db.ChangeTracker.Clear();
-            var winner = await _db.OrderPayments.AsNoTracking()
-                .FirstOrDefaultAsync(x => x.OrderId == orderId && x.IdempotencyKey == request.IdempotencyKey, ct);
-            if (winner is not null)
-            {
-                if (winner.Status != PaymentStatus.Refunded || !SameRefundDetails(winner, request))
+                if (existing.OrderId != orderId
+                    || existing.Status != PaymentStatus.Refunded
+                    || !OrderPaymentIdempotency.Matches(existing, refundFingerprint,
+                        () => SameRefundDetails(existing, request)))
                     return Fail<OrderDetailDto>("orders.idempotency_conflict",
                         "Idempotency key was already used with different payment details.", 409);
-                if (orderType == OrderType.Delivery)
-                    await OnOrderRefundedNonFatalAsync(tenantId, orderId, ct);
-                return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct));
+                // Replay also re-offers the COD reopen (L4 F-1): a first refund
+                // whose hook was missed heals here instead of stranding the row.
+                // Flagged, not run: the hook fires after the locked
+                // transaction commits/rolls back, never inside it.
+                refundHookNeeded = order.OrderType == OrderType.Delivery;
+                return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
             }
-            if (reopeningClosedSession && refundSession is not null
-                && await LiveSessionOccupiesTableAsync(tenantId, refundSession.TableId, refundSession.Id, ct))
-                return RefundTableOccupiedFail();
-            throw;
-        }
+
+            var refundable = order.AmountPaid - order.AmountRefunded;
+            if (refundable <= 0)
+                return Fail<OrderDetailDto>("orders.nothing_to_refund",
+                    "This order has no collected amount left to refund.", 409);
+            if (request.Amount > refundable)
+                return Fail<OrderDetailDto>("orders.invalid_amount",
+                    "The refund exceeds the collected amount that has not already been refunded.", 400);
+
+            // Q-06 review: resolve the closed-session reopen BEFORE any
+            // mutation. If a new live sitting already occupies the
+            // table, reopening the old one to BillRequested would hit
+            // the one-live-session-per-table unique index and roll the
+            // whole refund back as a 500. Refuse plainly instead —
+            // nothing recorded, staff close the new sitting first and
+            // then record the refund (which reopens the old sitting).
+            TableSession? refundSession = null;
+            var reopeningClosedSession = false;
+            if (order.TableSessionId is { } sessionId
+                && order.Total - (order.AmountPaid - (order.AmountRefunded + request.Amount)) > 0)
+            {
+                refundSession = await _db.TableSessions.IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(x => x.TenantId == order.TenantId && x.Id == sessionId, ct);
+                if (refundSession is { Status: TableSessionStatus.Closed })
+                {
+                    reopeningClosedSession = true;
+                    if (await LiveSessionOccupiesTableAsync(order.TenantId, refundSession.TableId, refundSession.Id, ct))
+                        return RefundTableOccupiedFail();
+                }
+            }
+
+            _db.OrderPayments.Add(new OrderPayment
+            {
+                Id = Guid.NewGuid(),
+                OrderId = order.Id,
+                Method = request.Method,
+                Amount = request.Amount,
+                Status = PaymentStatus.Refunded,
+                RecordedByUserId = ActorId,
+                Reference = string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim(),
+                IdempotencyKey = request.IdempotencyKey,
+                IdempotencyFingerprint = refundFingerprint,
+                CreatedAtUtc = UtcNow,
+            });
+            order.AmountRefunded += request.Amount;
+            if (order.AmountRefunded >= order.AmountPaid && order.AmountPaid > 0)
+                order.PaymentStatus = PaymentStatus.Refunded;
+            // Q-06 (L5-09): a refund that reopens a balance on a CLOSED
+            // table session must not strand it invisibly — the sitting
+            // returns to BillRequested (staff-visible, bill readable, no
+            // new orders) until staff re-collect and close it again.
+            // Same save as the refund, so the two never diverge. (The
+            // occupied-table refusal above already ran; the save-race
+            // leg is in the DbUpdateException catch below.)
+            if (reopeningClosedSession && refundSession is not null)
+            {
+                refundSession.Status = TableSessionStatus.BillRequested;
+                refundSession.BillRequestedAtUtc = UtcNow;
+                refundSession.ClosedAtUtc = null;
+                refundSession.ClosedByUserId = null;
+                refundSession.UpdatedAtUtc = UtcNow;
+                refundSession.ConcurrencyStamp = Guid.NewGuid();
+            }
+            order.UpdatedAtUtc = UtcNow;
+            order.ConcurrencyStamp = Guid.NewGuid();
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                _db.ChangeTracker.Clear();
+                return Fail<OrderDetailDto>("orders.concurrency_conflict",
+                    "The order was changed by someone else; reload and retry.", 409);
+            }
+            catch (DbUpdateException)
+            {
+                // Two known races land here: the idempotency-key insert
+                // race (a winner refund row exists) and — Q-06 review —
+                // a new sitting opening on the table between the
+                // occupied pre-check and this save, so reopening the
+                // closed sitting hits the one-live-session index. Both
+                // answer plainly; anything else rethrows untouched.
+                var tenantId = order.TenantId;
+                var orderType = order.OrderType;
+                _db.ChangeTracker.Clear();
+                await OrderPaymentIdempotency.RollbackCurrentAsync(_db, ct);
+                var winner = await FindPaymentByTenantKeyAsync(
+                    tenantId, request.IdempotencyKey, ct);
+                if (winner is not null)
+                {
+                    if (winner.OrderId != orderId
+                        || winner.Status != PaymentStatus.Refunded
+                        || !OrderPaymentIdempotency.Matches(winner, refundFingerprint,
+                            () => SameRefundDetails(winner, request)))
+                        return Fail<OrderDetailDto>("orders.idempotency_conflict",
+                            "Idempotency key was already used with different payment details.", 409);
+                    refundHookNeeded = orderType == OrderType.Delivery;
+                    return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct));
+                }
+                if (reopeningClosedSession && refundSession is not null
+                    && await LiveSessionOccupiesTableAsync(tenantId, refundSession.TableId, refundSession.Id, ct))
+                    return RefundTableOccupiedFail();
+                throw;
+            }
+            refundCommit = true;
+            refundHookNeeded = order.OrderType == OrderType.Delivery;
+            return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
+        }, () => refundCommit, ct);
+        if (!refundResult.IsSuccess) return refundResult;
         // L4 F-1: the refund committed — reopen the COD lifecycle so the
         // Delivered/Complete gates refuse until the cash is re-collected.
-        if (order.OrderType == OrderType.Delivery)
+        if (refundHookNeeded)
             await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
@@ -2560,6 +2606,22 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         Fail<OrderDetailDto>("orders.refund_table_occupied",
             "This refund cannot be recorded yet: the order's table sitting is closed and a new sitting is using the table now. Close the new sitting first, then record the refund.",
             409);
+
+    /// <summary>P1: the tenant-scoped idempotency lookup for order
+    /// money rows. OrderPayment carries no TenantId (child via parent),
+    /// so the tenant predicate rides the order join; a key recorded
+    /// against any other order of this tenant is found and conflicts
+    /// instead of silently recording a second payment. Explicit tenant
+    /// predicate + IgnoreQueryFilters: correct under any RLS session
+    /// scope the caller already holds for this order.</summary>
+    private async Task<OrderPayment?> FindPaymentByTenantKeyAsync(
+        Guid tenantId, string idempotencyKey, CancellationToken ct)
+        => await (from payment in _db.OrderPayments.AsNoTracking()
+                  join parent in _db.Orders.IgnoreQueryFilters().AsNoTracking()
+                      on payment.OrderId equals parent.Id
+                  where parent.TenantId == tenantId
+                      && payment.IdempotencyKey == idempotencyKey
+                  select payment).FirstOrDefaultAsync(ct);
 
     /// <summary>Whether a stored REFUND row is the same recording a replayed
     /// refund request describes (§14): amount, method and reference, with the

@@ -32,6 +32,10 @@ namespace CoreKit.Payments.Persistence.Migrations
                     b.Property<Guid>("BranchId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("CollectIdempotencyFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<string>("CollectIdempotencyKey")
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");

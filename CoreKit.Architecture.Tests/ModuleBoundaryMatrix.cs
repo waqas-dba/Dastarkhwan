@@ -38,11 +38,11 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts", "CoreKit.Shared" },
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
             ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
-            ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
             ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Delivery.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             ["CoreKit.Delivery"] = new[] { "CoreKit.Delivery.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
             // D-149: Payments owns COD lifecycle; contracts-only outward.
-            ["CoreKit.Payments"] = new[] { "CoreKit.Payments.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Payments"] = new[] { "CoreKit.Payments.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
             ["CoreKit.Catalog"] = new[] { "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             // Orders (design §7): consumes the other modules' CONTRACTS only —
             // Catalog (validator + published-menu reader), Store (availability /
@@ -111,7 +111,9 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
                 // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope.
-                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                // P1: shared IdempotencyFingerprint kernel.
+                "CoreKit.Shared/CoreKit.Shared.csproj"
             },
             ["CoreKit.Store/CoreKit.Store.csproj"] = new[]
             {
@@ -135,7 +137,9 @@ internal static class ModuleBoundaryMatrix
             {
                 "CoreKit.Payments.Contracts/CoreKit.Payments.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
-                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                // P1: shared IdempotencyFingerprint kernel.
+                "CoreKit.Shared/CoreKit.Shared.csproj"
             },
             ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = new[]
             {

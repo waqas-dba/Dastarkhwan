@@ -634,7 +634,10 @@ public sealed class EmployeeHttpTests
         var ownerList = await GetJsonAsync(host, $"/tenants/{tenantId}/employees", ownerToken);
         var row = ownerList.RootElement.EnumerateArray()
             .Single(e => e.GetProperty("userId").GetGuid() == cashierId);
-        Assert.Equal("03003330001", row.GetProperty("mobile").GetString());
+        // Mobiles are stored normalized to E.164 (+92…) — see
+        // CoreKit.Identity MobileValidator — so the list row carries the
+        // canonical form of the 0300… number the employee was created with.
+        Assert.Equal("+923003330001", row.GetProperty("mobile").GetString());
 
         // Self display-name edit still works, as does resubmitting the
         // current number in international spelling (not a change).
@@ -649,7 +652,7 @@ public sealed class EmployeeHttpTests
             $"/tenants/{tenantId}/employees/{cashierId}", ownerToken,
             new { displayName = (string?)null, mobile = "03003330002" });
         Assert.Equal(HttpStatusCode.OK, status);
-        Assert.Contains("03003330002", body, StringComparison.Ordinal);
+        Assert.Contains("+923003330002", body, StringComparison.Ordinal);
 
         // A Branch Manager holds manager authority for their own mobile.
         var (bmId, bmToken, _) = await CreateEmployeeAsync(

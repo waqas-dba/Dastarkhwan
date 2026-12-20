@@ -1,5 +1,6 @@
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Persistence;
+using CoreKit.Store.Contracts;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;

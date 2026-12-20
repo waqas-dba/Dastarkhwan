@@ -199,6 +199,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
             availability: storeResolver, publicLookup: storeResolver,
             validator: catalogResolver, menuReader: catalogResolver,
             orderingSettings: storeResolver,
+            orderingTerms: storeResolver,
             membership: new NoMembership(), tableContexts: storeResolver,
             publicResolver: catalogResolver,
             rls: withSystemScope ? rls : null);

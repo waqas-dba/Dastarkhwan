@@ -753,6 +753,14 @@ public sealed partial class OrderService
                 }
             }
         }
+        var publishedTerms = await _orderingTerms.GetPublishedOrderingTermsAsync(context.TenantId, context.StoreId, ct);
+        if (publishedTerms is not null && !string.Equals(request.AcceptedTermsContentSha256,
+                publishedTerms.ContentSha256, StringComparison.OrdinalIgnoreCase))
+            return Fail<PublicOrderPlacementDto>("orders.terms_changed",
+                "The Ordering Terms changed. Review the current terms and agree again.", 409);
+        if (publishedTerms is not null && !request.AcceptOrderingTerms)
+            return Fail<PublicOrderPlacementDto>("orders.terms_acceptance_required",
+                "Please agree to the store's current Ordering Terms before placing your order.", 400);
         // Activation mode (E-01): waiter_activation keeps the old
         // control — the customer can only ADD to a session staff
         // already opened. scan_and_order (default) defers the open
@@ -899,7 +907,8 @@ public sealed partial class OrderService
                 // E-02: name/mobile optional on this plane only.
                 GuestIdentityOptional: true,
                 BranchNameSnapshot: context.BranchName,
-                StoreNameSnapshot: context.StoreName), ct);
+                StoreNameSnapshot: context.StoreName,
+                AcceptedOrderingTerms: publishedTerms), ct);
         }
         catch
         {

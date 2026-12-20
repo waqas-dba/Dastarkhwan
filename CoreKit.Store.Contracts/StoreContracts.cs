@@ -997,7 +997,22 @@ public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusine
     // so the storefront states prices in the store's currency (still
     // PKR-only) instead of assuming it. Default keeps older
     // constructions honest.
-    string Currency = "PKR");
+    string Currency = "PKR",
+    bool HasPublishedPrivacyPolicy = false,
+    bool HasPublishedOrderingTerms = false);
+
+public enum CustomerPolicyKind { PrivacyPolicy = 0, OrderingTerms = 1 }
+
+public sealed record PublishedCustomerPolicyDto(Guid VersionId, CustomerPolicyKind Kind,
+    int Version, string Content, string ContentSha256, DateTime PublishedAtUtc);
+
+public sealed record CustomerPolicyDocumentDto(CustomerPolicyKind Kind, string? DraftContent,
+    DateTime? DraftUpdatedAtUtc, PublishedCustomerPolicyDto? Published);
+
+public sealed record CustomerPoliciesManagementDto(CustomerPolicyDocumentDto PrivacyPolicy,
+    CustomerPolicyDocumentDto OrderingTerms);
+
+public sealed record SaveCustomerPolicyDraftRequest(string Content);
 
 /// <summary>
 /// The public profile surface (ST-09, STR-INT-006): the ONE Store contract an
@@ -1039,6 +1054,17 @@ public interface IStorePublicProfile
     /// its public code: null for a non-visible store, an unknown code, a
     /// malformed code, or a branch that is not Active — indistinguishably.</summary>
     Task<StorePublicBranchDto?> GetPublicBranchAsync(string? slug, string? branchCode, DateTime utcInstant, CancellationToken ct = default);
+
+    Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyAsync(string? slug,
+        CustomerPolicyKind kind, DateTime utcInstant, CancellationToken ct = default);
+}
+
+/// <summary>Trusted internal reader used by Orders to resolve the current
+/// published Ordering Terms for a store; no client-selected version is accepted.</summary>
+public interface IStorePublishedOrderingTermsReader
+{
+    Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId, Guid storeId,
+        CancellationToken ct = default);
 }
 
 /// <summary>
@@ -1651,6 +1677,11 @@ public interface IStoreService
     Task<StoreResult<StorefrontConfigDto>> GetStorefrontConfigAsync(CancellationToken ct = default);
     Task<StoreResult<StorefrontConfigDto>> SaveStorefrontConfigDraftAsync(SaveStorefrontConfigDraftRequest request, CancellationToken ct = default);
     Task<StoreResult<StorefrontConfigDto>> PublishStorefrontConfigAsync(CancellationToken ct = default);
+    Task<StoreResult<CustomerPoliciesManagementDto>> GetCustomerPoliciesAsync(CancellationToken ct = default);
+    Task<StoreResult<CustomerPolicyDocumentDto>> SaveCustomerPolicyDraftAsync(CustomerPolicyKind kind,
+        SaveCustomerPolicyDraftRequest request, CancellationToken ct = default);
+    Task<StoreResult<PublishedCustomerPolicyDto>> PublishCustomerPolicyAsync(CustomerPolicyKind kind,
+        CancellationToken ct = default);
 
     // Custom domains (completion program, A5b): the store's own public
     // hostnames. Every id resolves strictly inside the caller's own

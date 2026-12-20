@@ -88,6 +88,42 @@ public sealed class OrdersIdempotencyTests : IDisposable
     }
 
     [Fact]
+    public async Task Published_terms_require_current_hash_acceptance_and_are_snapshotted_on_public_order()
+    {
+        var s = Build();
+        const string content = "Orders are paid in cash on delivery.";
+        const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        s.OrderingTerms!.Current = new PublishedCustomerPolicyDto(Guid.NewGuid(),
+            CustomerPolicyKind.OrderingTerms, 3, content, hash, _time.Now.UtcDateTime);
+
+        var refused = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "terms-no-accept") with { AcceptedTermsContentSha256 = hash });
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("orders.terms_acceptance_required", refused.Failure!.Code);
+        Assert.Equal(0, await _db.Orders.CountAsync());
+
+        var appearedAfterCheckout = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "terms-appeared"));
+        Assert.False(appearedAfterCheckout.IsSuccess);
+        Assert.Equal("orders.terms_changed", appearedAfterCheckout.Failure!.Code);
+
+        var stale = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "terms-stale") with { AcceptOrderingTerms = true, AcceptedTermsContentSha256 = new string('b', 64) });
+        Assert.False(stale.IsSuccess);
+        Assert.Equal("orders.terms_changed", stale.Failure!.Code);
+
+        var placed = await s.Service.PlacePublicOrderAsync(OrdersSeed.Slug, OrdersSeed.BranchCode,
+            OrdersSeed.PublicRequest(s, "terms-accepted") with { AcceptOrderingTerms = true, AcceptedTermsContentSha256 = hash });
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        var order = await _db.Orders.SingleAsync();
+        Assert.Equal(s.OrderingTerms.Current.VersionId, order.AcceptedOrderingTermsVersionId);
+        Assert.Equal(3, order.AcceptedOrderingTermsVersion);
+        Assert.Equal(hash, order.AcceptedOrderingTermsContentSha256);
+        Assert.Equal(content, order.AcceptedOrderingTermsContent);
+        Assert.NotNull(order.AcceptedOrderingTermsAtUtc);
+    }
+
+    [Fact]
     public async Task The_same_public_key_with_different_details_is_an_idempotency_conflict()
     {
         var s = Build();

@@ -436,6 +436,39 @@ public sealed class StorefrontConfig
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
 }
 
+/// <summary>Mutable customer-policy draft state, one row per store and kind.
+/// Published versions live separately and are immutable.</summary>
+public sealed class StoreCustomerPolicy
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Store Store { get; set; } = null!;
+    public CoreKit.Store.Contracts.CustomerPolicyKind Kind { get; set; }
+    public string? DraftContent { get; set; }
+    public DateTime? DraftUpdatedAtUtc { get; set; }
+    public Guid? DraftUpdatedBy { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+    public ICollection<StoreCustomerPolicyVersion> Versions { get; set; } = new List<StoreCustomerPolicyVersion>();
+}
+
+/// <summary>Immutable published customer-policy content. A higher version
+/// number supersedes it publicly; older versions remain for order evidence.</summary>
+public sealed class StoreCustomerPolicyVersion
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Guid PolicyId { get; set; }
+    public StoreCustomerPolicy Policy { get; set; } = null!;
+    public CoreKit.Store.Contracts.CustomerPolicyKind Kind { get; set; }
+    public int Version { get; set; }
+    public string Content { get; set; } = null!;
+    public string ContentSha256 { get; set; } = null!;
+    public DateTime PublishedAtUtc { get; set; }
+    public Guid? PublishedBy { get; set; }
+}
+
 /// <summary>
 /// One custom domain of a store (completion program, A5b): a hostname
 /// the tenant owns elsewhere, pointed at this store. Host is stored

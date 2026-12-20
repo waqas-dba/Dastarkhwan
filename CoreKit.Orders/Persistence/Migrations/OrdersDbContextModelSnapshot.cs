@@ -137,6 +137,23 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<DateTime?>("AcceptedOrderingTermsAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("AcceptedOrderingTermsContent")
+                        .HasMaxLength(40000)
+                        .HasColumnType("character varying(40000)");
+
+                    b.Property<string>("AcceptedOrderingTermsContentSha256")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int?>("AcceptedOrderingTermsVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("AcceptedOrderingTermsVersionId")
+                        .HasColumnType("uuid");
+
                     b.Property<decimal>("AmountPaid")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
@@ -409,6 +426,8 @@ namespace CoreKit.Orders.Persistence.Migrations
                             t.HasCheckConstraint("CK_ORD_Orders_OrderStatus", "\"OrderStatus\" IN ('PendingConfirmation','Confirmed','Preparing','Ready','Completed','Rejected','Cancelled')");
 
                             t.HasCheckConstraint("CK_ORD_Orders_OrderType", "\"OrderType\" IN ('Takeaway','WalkIn','Delivery','DineIn')");
+
+                            t.HasCheckConstraint("CK_ORD_Orders_OrderingTermsSnapshot", "(\"AcceptedOrderingTermsVersionId\" IS NULL AND \"AcceptedOrderingTermsVersion\" IS NULL AND \"AcceptedOrderingTermsContentSha256\" IS NULL AND \"AcceptedOrderingTermsContent\" IS NULL AND \"AcceptedOrderingTermsAtUtc\" IS NULL) OR (\"AcceptedOrderingTermsVersionId\" IS NOT NULL AND \"AcceptedOrderingTermsVersion\" IS NOT NULL AND \"AcceptedOrderingTermsContentSha256\" IS NOT NULL AND \"AcceptedOrderingTermsContent\" IS NOT NULL AND \"AcceptedOrderingTermsAtUtc\" IS NOT NULL)");
 
                             t.HasCheckConstraint("CK_ORD_Orders_PaymentStatus", "\"PaymentStatus\" IN ('Unpaid','Pending','Paid','Failed','Refunded')");
 

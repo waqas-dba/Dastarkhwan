@@ -316,6 +316,13 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
     }
 }
 
+public sealed class FakeStorePublishedOrderingTermsReader : IStorePublishedOrderingTermsReader
+{
+    public PublishedCustomerPolicyDto? Current { get; set; }
+    public Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId, Guid storeId,
+        CancellationToken ct = default) => Task.FromResult(Current);
+}
+
 /// <summary>
 /// Test double for the Orders staff-membership port (D-120, F4): membership
 /// is an explicit (tenant, user) set, so a test can register a rider under

@@ -109,6 +109,20 @@ public static class StoreEndpointExtensions
         group.MapPost("/storefront-config/publish", async (IStoreService service, CancellationToken ct) =>
             ToHttp(await service.PublishStorefrontConfigAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapGet("/customer-policies", async (IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetCustomerPoliciesAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("store.view");
+        group.MapPut("/customer-policies/{kind}/draft", async (string kind, SaveCustomerPolicyDraftRequest request,
+            IStoreService service, CancellationToken ct) =>
+            Enum.TryParse<CustomerPolicyKind>(kind, true, out var parsed) && Enum.IsDefined(parsed)
+                ? ToHttp(await service.SaveCustomerPolicyDraftAsync(parsed, request, ct))
+                : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/customer-policies/{kind}/publish", async (string kind, IStoreService service, CancellationToken ct) =>
+            Enum.TryParse<CustomerPolicyKind>(kind, true, out var parsed) && Enum.IsDefined(parsed)
+                ? ToHttp(await service.PublishCustomerPolicyAsync(parsed, ct))
+                : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         // Custom domains (completion program, A5b): the store's own
         // public hostnames. Same discipline — reads store.view, writes
         // store.manage fresh + tenant.write; the registration response
@@ -716,6 +730,20 @@ public static class StoreEndpointExtensions
         {
             NoStore(http);
             var result = await profile.GetPublicProfileAsync(slug, time.GetUtcNow().UtcDateTime, ct);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        app.MapGet("/s/{slug}/policies/{kind}", async (string slug, string kind, HttpContext http,
+            IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var parsed = kind.ToLowerInvariant() switch
+            {
+                "privacy" => CustomerPolicyKind.PrivacyPolicy,
+                "terms" => CustomerPolicyKind.OrderingTerms,
+                _ => (CustomerPolicyKind?)null,
+            };
+            if (parsed is null) return StorefrontNotFound();
+            var result = await profile.GetPublishedCustomerPolicyAsync(slug, parsed.Value, time.GetUtcNow().UtcDateTime, ct);
             return result is null ? StorefrontNotFound() : Revalidatable(http, result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         app.MapGet("/s/{slug}/branches", async (string slug, HttpContext http, IStorePublicProfile profile, TimeProvider time, CancellationToken ct) =>

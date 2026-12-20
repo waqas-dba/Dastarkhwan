@@ -262,7 +262,7 @@ public static class StartupComposition
                     // creating migrations; + reusable add-on groups
                     // (2026-12-16): CAT_ProductModifierGroups +
                     // CAT_BranchModifierOverrides, likewise.
-                    const int expectedPolicedTables = 80; // 77 + FLG_Features + FLG_TenantOverrides + FLG_AuditLogs (VER-02 FeatureFlags), policied in their creating migration; Identity_EmailOutboxMessages is unpolicied-by-design above
+                    const int expectedPolicedTables = 82; // 77 base + 3 FeatureFlags + 2 Store customer-policy tables; Identity_EmailOutboxMessages is unpolicied-by-design above
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches

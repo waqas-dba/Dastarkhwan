@@ -77,6 +77,8 @@ public sealed class OrdersDbContext : DbContext
                 // never a plaintext token, never a truncated hash.
                 t.HasCheckConstraint("CK_ORD_Orders_PublicAccessTokenHashLength",
                     "\"PublicAccessTokenHash\" IS NULL OR length(\"PublicAccessTokenHash\") = 64");
+                t.HasCheckConstraint("CK_ORD_Orders_OrderingTermsSnapshot",
+                    "(\"AcceptedOrderingTermsVersionId\" IS NULL AND \"AcceptedOrderingTermsVersion\" IS NULL AND \"AcceptedOrderingTermsContentSha256\" IS NULL AND \"AcceptedOrderingTermsContent\" IS NULL AND \"AcceptedOrderingTermsAtUtc\" IS NULL) OR (\"AcceptedOrderingTermsVersionId\" IS NOT NULL AND \"AcceptedOrderingTermsVersion\" IS NOT NULL AND \"AcceptedOrderingTermsContentSha256\" IS NOT NULL AND \"AcceptedOrderingTermsContent\" IS NOT NULL AND \"AcceptedOrderingTermsAtUtc\" IS NOT NULL)");
             });
             e.HasKey(x => x.Id);
             e.HasAlternateKey(x => new { x.TenantId, x.Id });
@@ -145,6 +147,8 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.StoreNameSnapshot).HasMaxLength(160);
             e.Property(x => x.DineInVerificationOutcome).HasMaxLength(16);
             e.Property(x => x.DineInVerificationPolicy).HasMaxLength(16);
+            e.Property(x => x.AcceptedOrderingTermsContentSha256).HasMaxLength(64);
+            e.Property(x => x.AcceptedOrderingTermsContent).HasMaxLength(40000);
             e.Property(x => x.Total).HasPrecision(18, 2);
             e.Property(x => x.AmountPaid).HasPrecision(18, 2);
             e.Property(x => x.AmountRefunded).HasPrecision(18, 2);

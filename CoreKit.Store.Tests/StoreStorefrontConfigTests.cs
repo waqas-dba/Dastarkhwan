@@ -95,6 +95,50 @@ public sealed class StoreStorefrontConfigTests : IDisposable
     }
 
     [Fact]
+    public async Task Customer_policy_draft_is_private_and_publication_is_immutable_and_hashed()
+    {
+        var slug = await SetupAsync();
+        var firstText = "Ordering Terms\nOrders are paid in cash on delivery.";
+        var saved = await Service().SaveCustomerPolicyDraftAsync(CustomerPolicyKind.OrderingTerms,
+            new SaveCustomerPolicyDraftRequest(firstText));
+        Assert.True(saved.IsSuccess, saved.Failure?.Message);
+        Assert.Null(await Public().GetPublishedCustomerPolicyAsync(slug, CustomerPolicyKind.OrderingTerms, Instant));
+        var beforePublish = await Public().GetPublicProfileAsync(slug, Instant);
+        Assert.False(beforePublish!.HasPublishedOrderingTerms);
+
+        var published = await Service().PublishCustomerPolicyAsync(CustomerPolicyKind.OrderingTerms);
+        Assert.True(published.IsSuccess, published.Failure?.Message);
+        Assert.Equal(1, published.Value!.Version);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(firstText))).ToLowerInvariant(), published.Value.ContentSha256);
+        var publicDoc = await Public().GetPublishedCustomerPolicyAsync(slug, CustomerPolicyKind.OrderingTerms, Instant);
+        Assert.Equal(firstText, publicDoc!.Content);
+        Assert.True((await Public().GetPublicProfileAsync(slug, Instant))!.HasPublishedOrderingTerms);
+
+        var secondText = "Ordering Terms\nOrders are paid in cash at the counter.";
+        Assert.True((await Service().SaveCustomerPolicyDraftAsync(CustomerPolicyKind.OrderingTerms,
+            new SaveCustomerPolicyDraftRequest(secondText))).IsSuccess);
+        Assert.Equal(firstText, (await Public().GetPublishedCustomerPolicyAsync(slug,
+            CustomerPolicyKind.OrderingTerms, Instant))!.Content);
+        var second = await Service().PublishCustomerPolicyAsync(CustomerPolicyKind.OrderingTerms);
+        Assert.True(second.IsSuccess, second.Failure?.Message);
+        Assert.Equal(2, second.Value!.Version);
+        Assert.Equal(2, await _db.CustomerPolicyVersions.CountAsync());
+    }
+
+    [Fact]
+    public async Task Customer_policy_does_not_publish_html_or_blank_text()
+    {
+        await SetupAsync();
+        var html = await Service().SaveCustomerPolicyDraftAsync(CustomerPolicyKind.PrivacyPolicy,
+            new SaveCustomerPolicyDraftRequest("<script>alert(1)</script>"));
+        Assert.False(html.IsSuccess);
+        Assert.Equal(400, html.Failure!.HttpStatus);
+        var blank = await Service().PublishCustomerPolicyAsync(CustomerPolicyKind.PrivacyPolicy);
+        Assert.False(blank.IsSuccess);
+    }
+
+    [Fact]
     public async Task Saving_a_valid_draft_succeeds_and_normalizes_spelling()
     {
         await SetupAsync();

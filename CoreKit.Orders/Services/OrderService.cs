@@ -57,6 +57,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly ICatalogPublicOrderResolver _publicResolver;
     private readonly ICatalogPublishedMenuReader _menuReader;
     private readonly IBranchOrderingSettingsReader _orderingSettings;
+    private readonly IStorePublishedOrderingTermsReader _orderingTerms;
     private readonly IOrdersStaffMembershipChecker _membership;
     private readonly ITableContextResolver _tableContexts;
     private readonly IValidator<CreateStaffOrderRequest> _createStaffOrderValidator;
@@ -96,6 +97,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         IStoreAvailability availability, IStorePublicLookup publicLookup,
         ICatalogOrderValidator validator, ICatalogPublishedMenuReader menuReader,
         IBranchOrderingSettingsReader orderingSettings,
+        IStorePublishedOrderingTermsReader orderingTerms,
         IOrdersStaffMembershipChecker membership,
         ITableContextResolver tableContexts,
         ICatalogPublicOrderResolver publicResolver,
@@ -167,6 +169,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _validator = validator ?? throw new ArgumentNullException(nameof(validator));
         _menuReader = menuReader ?? throw new ArgumentNullException(nameof(menuReader));
         _orderingSettings = orderingSettings ?? throw new ArgumentNullException(nameof(orderingSettings));
+        _orderingTerms = orderingTerms ?? throw new ArgumentNullException(nameof(orderingTerms));
         _membership = membership ?? throw new ArgumentNullException(nameof(membership));
         _tableContexts = tableContexts ?? throw new ArgumentNullException(nameof(tableContexts));
         _publicResolver = publicResolver ?? throw new ArgumentNullException(nameof(publicResolver));
@@ -520,7 +523,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // from whichever plane resolved them; null only from a caller
         // that cannot name them (receipt then falls back live).
         string? BranchNameSnapshot = null,
-        string? StoreNameSnapshot = null);
+        string? StoreNameSnapshot = null,
+        PublishedCustomerPolicyDto? AcceptedOrderingTerms = null);
 
     /// <summary>What the creation funnel returns: the order id, plus —
     /// public placements only — the access-token PLAINTEXT for the
@@ -643,6 +647,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (branch is null)
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         using var tenantScope = EnterPublicTenantScope(store.TenantId);
+        var publishedTerms = await _orderingTerms.GetPublishedOrderingTermsAsync(store.TenantId, store.StoreId, ct);
+        if (publishedTerms is not null && !string.Equals(request.AcceptedTermsContentSha256,
+                publishedTerms.ContentSha256, StringComparison.OrdinalIgnoreCase))
+            return Fail<PublicOrderPlacementDto>("orders.terms_changed",
+                "The Ordering Terms changed. Review the current terms and agree again.", 409);
+        if (publishedTerms is not null && !request.AcceptOrderingTerms)
+            return Fail<PublicOrderPlacementDto>("orders.terms_acceptance_required",
+                "Please agree to the store's current Ordering Terms before placing your order.", 400);
 
         // D-123 (B-01): order-code lines are resolved to Guids BEFORE the
         // one creation funnel — everything downstream (eligibility, the
@@ -686,7 +698,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 DeliveryLatitude: request.DeliveryLatitude, DeliveryLongitude: request.DeliveryLongitude,
                 PaymentIntent: request.PaymentIntent,
                 IssuePublicAccessToken: true,
-                BranchNameSnapshot: branch.Name, StoreNameSnapshot: store.Name), ct);
+                BranchNameSnapshot: branch.Name, StoreNameSnapshot: store.Name,
+                AcceptedOrderingTerms: publishedTerms), ct);
         }
         catch
         {
@@ -1255,6 +1268,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             PublicAccessTokenHash = publicAccessToken is null
                 ? null
                 : PublicOrderAccessToken.Hash(publicAccessToken),
+            AcceptedOrderingTermsVersionId = input.AcceptedOrderingTerms?.VersionId,
+            AcceptedOrderingTermsVersion = input.AcceptedOrderingTerms?.Version,
+            AcceptedOrderingTermsContentSha256 = input.AcceptedOrderingTerms?.ContentSha256,
+            AcceptedOrderingTermsContent = input.AcceptedOrderingTerms?.Content,
+            AcceptedOrderingTermsAtUtc = input.AcceptedOrderingTerms is null ? null : now,
             IdempotencyKey = input.IdempotencyKey,
             IdempotencyFingerprint = fingerprint,
             ConcurrencyStamp = Guid.NewGuid(),

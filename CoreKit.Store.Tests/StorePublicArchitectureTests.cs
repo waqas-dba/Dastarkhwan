@@ -68,7 +68,7 @@ public sealed class StorePublicArchitectureTests
             "Branches", "BusinessType", "CoverUrl",
             // Q-16: public currency code (for example PKR); non-sensitive.
             "Currency", "DescriptionFull", "DescriptionShort",
-            "DigitalMenuEnabled", "LogoUrl", "Name", "Phone",
+            "DigitalMenuEnabled", "HasPublishedOrderingTerms", "HasPublishedPrivacyPolicy", "LogoUrl", "Name", "Phone",
             // Integration lane 2026-12-10: service-charge rate (tax precedent).
             "ServiceChargeRatePercent", "Slug",
             // D-125 (B-08): the store-wide tax rate joins the allow-list.
@@ -231,6 +231,7 @@ public sealed class StorePublicArchitectureTests
             // profile
             "slug", "name", "businessType", "descriptionShort", "descriptionFull", "logoUrl", "coverUrl",
             "phone", "whatsAppNumber", "websiteUrl", "digitalMenuEnabled", "branches",
+            "hasPublishedPrivacyPolicy", "hasPublishedOrderingTerms",
             // D-125 (B-08): the store-wide tax rate joins the allow-list.
             "taxRatePercent",
             // Integration lane 2026-12-10: the service-charge rate joins
@@ -369,12 +370,12 @@ public sealed class StorePublicArchitectureTests
         Assert.DoesNotContain("ITableContextResolver", region, StringComparison.Ordinal);
         // Anonymous is opted into per endpoint, the public rate-limit policy
         // rides every route, and no authorization requirement sneaks in.
-        // Q-17 removed the single-branch JSON route, leaving four routes:
-        // profile, branch list, and the two published-menu routes. The menu
+        // Customer policies add one published policy route to the four
+        // established profile, branch-list and menu routes.
         // routes ride the same discipline and are handed only
         // ICatalogPublicMenu.
-        Assert.Equal(4, region.Split(".AllowAnonymous()").Length - 1);
-        Assert.Equal(4, region.Split("RequireRateLimiting(StorePublicPolicy)").Length - 1);
+        Assert.Equal(5, region.Split(".AllowAnonymous()").Length - 1);
+        Assert.Equal(5, region.Split("RequireRateLimiting(StorePublicPolicy)").Length - 1);
         Assert.DoesNotContain("RequireAuthorization", region, StringComparison.Ordinal);
         Assert.DoesNotContain("RequireAccessPermission", region, StringComparison.Ordinal);
         // The no-store cache posture is pinned on this surface (STR-NFR-004).

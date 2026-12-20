@@ -110,8 +110,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // PRN_BranchPrintSettings + PRN_PrintingAuditLogs (D-173,
         // tenth schema) = 77 policied.
         // VER-02: + FLG_Features/FLG_TenantOverrides/FLG_AuditLogs
-        // (eleventh schema, flags) = 80 policied.
-        Assert.Equal(80L, (long)(await forced.ExecuteScalarAsync())!);
+        // (eleventh schema, flags) = 80; Store customer policies add two = 82.
+        Assert.Equal(82L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

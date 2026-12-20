@@ -67,6 +67,7 @@ public static class StoreServiceCollectionExtensions
         // may be handed (its inputs are the public slug/code, its outputs are
         // the §D.10 allow-listed DTOs).
         services.AddScoped<IStorePublicProfile>(sp => sp.GetRequiredService<StoreResolver>());
+        services.AddScoped<IStorePublishedOrderingTermsReader>(sp => sp.GetRequiredService<StoreResolver>());
         // Catalog Phase 4: the composition lookup beside the public profile —
         // same visibility gate, internal identities for trusted composition
         // code (never projected into an anonymous response).

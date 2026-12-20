@@ -19,7 +19,8 @@ internal sealed record OrdersScenario(
     Guid BurgerItemId, Guid FriesItemId, Guid LargeVariantId, Guid CheeseId, Guid ColaId,
     OrderService Service, FakeDeliveryService Delivery,
     OrdersDbContext Db = null!, Guid Actor = default,
-    FakeOrderCodLifecyclePort? Cod = null);
+    FakeOrderCodLifecyclePort? Cod = null,
+    FakeStorePublishedOrderingTermsReader? OrderingTerms = null);
 
 internal static class OrdersSeed
 {
@@ -48,7 +49,8 @@ internal static class OrdersSeed
         FakeOrderCodLifecyclePort? cod = null,
         CoreKit.Access.Contracts.IBranchAccessGuard? branchGuard = null,
         bool actorless = false,
-        Microsoft.Extensions.Logging.ILogger<OrderService>? logger = null)
+        Microsoft.Extensions.Logging.ILogger<OrderService>? logger = null,
+        FakeStorePublishedOrderingTermsReader? termsReader = null)
     {
         return new OrderService(db, tenant,
             actorless ? new TestHttpContextAccessor() : new TestHttpContextAccessor(actor), time,
@@ -56,6 +58,7 @@ internal static class OrdersSeed
             stores: stores, branches: stores, availability: availability,
             publicLookup: lookup, validator: validator, menuReader: menuReader,
             orderingSettings: orderingSettings ?? new FakeBranchOrderingSettingsReader(),
+            orderingTerms: termsReader ?? new FakeStorePublishedOrderingTermsReader(),
             membership: membership ?? new FakeOrdersStaffMembershipChecker(),
             tableContexts: tableContexts ?? new FakeTableContextResolver(),
             publicResolver: publicResolver ?? new FakeCatalogPublicOrderResolver(),
@@ -96,10 +99,11 @@ internal static class OrdersSeed
 
         orderingSettings ??= new FakeBranchOrderingSettingsReader();
         membership ??= new FakeOrdersStaffMembershipChecker();
+        var termsReader = new FakeStorePublishedOrderingTermsReader();
         var delivery = new FakeDeliveryService(orderingSettings, membership, time, actor);
         var service = Service(db, tenant, time, actor, stores, lookup, validator,
             availability, menuReader, permissions, tenantStatus, orderingSettings, membership, tableContexts,
-            publicResolver, tableNames: tableNames, delivery: delivery, cod: cod, logger: logger);
+            publicResolver, tableNames: tableNames, delivery: delivery, cod: cod, logger: logger, termsReader: termsReader);
 
         var burgerItemId = Guid.NewGuid();
         var friesItemId = Guid.NewGuid();
@@ -116,7 +120,7 @@ internal static class OrdersSeed
         menuReader.AddItem(friesItemId, "Fries");
 
         return new OrdersScenario(tenantId, store.StoreId, branch.BranchId, BranchCode,
-            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery, db, actor, cod);
+            burgerItemId, friesItemId, largeVariantId, cheeseId, colaId, service, delivery, db, actor, cod, termsReader);
     }
 
     /// <summary>S-06: placement keys need ≥16 chars (entropy floor);

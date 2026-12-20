@@ -193,6 +193,14 @@ public sealed class Order
     /// the public placement (same key + same fingerprint), which returns
     /// the fresh plaintext and invalidates the previous one.</summary>
     public string? PublicAccessTokenHash { get; set; }
+    /// <summary>Immutable proof of the Ordering Terms accepted at public
+    /// placement. Null as a set for staff orders and orders placed before
+    /// terms were published. No cross-module FK by design.</summary>
+    public Guid? AcceptedOrderingTermsVersionId { get; set; }
+    public int? AcceptedOrderingTermsVersion { get; set; }
+    public string? AcceptedOrderingTermsContentSha256 { get; set; }
+    public string? AcceptedOrderingTermsContent { get; set; }
+    public DateTime? AcceptedOrderingTermsAtUtc { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     /// <summary>

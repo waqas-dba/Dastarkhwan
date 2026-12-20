@@ -41,6 +41,8 @@ public sealed class StoreDbContext : DbContext
     public DbSet<BranchTableQr> BranchTableQrs => Set<BranchTableQr>();
     public DbSet<StoreQr> StoreQrs => Set<StoreQr>();
     public DbSet<StorefrontConfig> StorefrontConfigs => Set<StorefrontConfig>();
+    public DbSet<StoreCustomerPolicy> CustomerPolicies => Set<StoreCustomerPolicy>();
+    public DbSet<StoreCustomerPolicyVersion> CustomerPolicyVersions => Set<StoreCustomerPolicyVersion>();
     public DbSet<StoreDomain> StoreDomains => Set<StoreDomain>();
     public DbSet<StoreSlugAlias> SlugAliases => Set<StoreSlugAlias>();
     public DbSet<StoreAuditLog> AuditLogs => Set<StoreAuditLog>();
@@ -385,6 +387,38 @@ public sealed class StoreDbContext : DbContext
                 .HasForeignKey(x => new { x.TenantId, x.StoreId })
                 .HasPrincipalKey(x => new { x.TenantId, x.Id })
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<StoreCustomerPolicy>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("STO_CustomerPolicies", t => t.HasCheckConstraint("CK_STO_CustomerPolicies_DraftLength",
+                "\"DraftContent\" IS NULL OR length(\"DraftContent\") <= 40000"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(24).IsRequired();
+            e.Property(x => x.DraftContent).HasMaxLength(40000);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasIndex(x => new { x.StoreId, x.Kind }).IsUnique();
+            e.HasIndex(x => x.TenantId);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
+            e.HasOne(x => x.Store).WithMany().HasForeignKey(x => new { x.TenantId, x.StoreId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<StoreCustomerPolicyVersion>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("STO_CustomerPolicyVersions", t => t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_ContentLength",
+                "length(\"Content\") BETWEEN 1 AND 40000"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(24).IsRequired();
+            e.Property(x => x.Content).HasMaxLength(40000).IsRequired();
+            e.Property(x => x.ContentSha256).HasMaxLength(64).IsRequired();
+            e.HasIndex(x => new { x.StoreId, x.Kind, x.Version }).IsUnique();
+            e.HasIndex(x => x.TenantId);
+            e.HasOne(x => x.Policy).WithMany(x => x.Versions)
+                .HasForeignKey(x => new { x.TenantId, x.PolicyId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Restrict);
+            e.HasOne<Domain.Store>().WithMany().HasForeignKey(x => new { x.TenantId, x.StoreId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<StoreDomain>(e =>
         {

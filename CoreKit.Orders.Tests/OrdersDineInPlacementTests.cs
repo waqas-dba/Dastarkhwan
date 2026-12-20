@@ -132,6 +132,29 @@ public sealed class OrdersDineInPlacementTests : IDisposable
     }
 
     [Fact]
+    public async Task QrOrder_RequiresCurrentTermsAcceptanceAndSnapshotsIt()
+    {
+        var s = Build();
+        var session = await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+        const string hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        s.OrderingTerms!.Current = new PublishedCustomerPolicyDto(Guid.NewGuid(),
+            CustomerPolicyKind.OrderingTerms, 1, "Table orders are paid in cash.", hash, _time.Now.UtcDateTime);
+
+        var missing = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-no"));
+        Assert.False(missing.IsSuccess);
+        Assert.Equal("orders.terms_acceptance_required", missing.Failure!.Code);
+        Assert.Empty((await s.Service.GetTableSessionAsync(session.Id)).Value!.Bill.Orders);
+
+        var accepted = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-yes") with
+        { AcceptOrderingTerms = true, AcceptedTermsContentSha256 = hash });
+        Assert.True(accepted.IsSuccess, accepted.Failure?.Code);
+        var row = await _db.Orders.SingleAsync();
+        Assert.Equal(s.OrderingTerms.Current.VersionId, row.AcceptedOrderingTermsVersionId);
+        Assert.Equal(hash, row.AcceptedOrderingTermsContentSha256);
+    }
+
+    [Fact]
     public async Task QrOrder_NoOpenSession_FailsTableNotOpen()
     {
         var s = Build();

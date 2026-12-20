@@ -895,11 +895,12 @@ public sealed class StorePublicProfileTests : IDisposable
         // special hours batched (1) = 4 Store queries for any branch count.
         // A5a (completion program) adds exactly ONE more constant probe —
         // the published theme config by UNIQUE(StoreId) — for a total of
-        // 5, still independent of branch count (the budget's purpose: no
+        // 6 after the policy-publication capability probe, still independent
+        // of branch count (the budget's purpose: no
         // per-branch N+1). The tenant-status check and the entitlement
         // reader calls (5 keys, one per key per scope) run on OTHER
         // modules' contexts and are deliberately outside this count.
-        Assert.Equal(5, counter.Commands);
+        Assert.Equal(6, counter.Commands);
     }
 
     [Fact]

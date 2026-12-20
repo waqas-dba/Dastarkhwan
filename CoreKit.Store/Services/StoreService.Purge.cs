@@ -35,6 +35,14 @@ public sealed partial class StoreService : ITenantDataPurge
             .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.BranchDineInVerifications.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        // Tenant deletion removes policy drafts and publication history.
+        // Orders retain their independent placement-time terms snapshots.
+        // Delete versions first because ordinary policy-version writes are
+        // immutable and the FK to their policy row is restrictive.
+        await _db.CustomerPolicyVersions.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await _db.CustomerPolicies.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         // Domains/configs/aliases cascade from the store row.
         await _db.Stores.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);

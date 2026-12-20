@@ -757,6 +757,108 @@ namespace CoreKit.Store.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreCustomerPolicy", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("DraftContent")
+                        .HasMaxLength(40000)
+                        .HasColumnType("character varying(40000)");
+
+                    b.Property<DateTime?>("DraftUpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DraftUpdatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<Guid>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId");
+
+                    b.HasIndex("StoreId", "Kind")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId", "StoreId");
+
+                    b.ToTable("STO_CustomerPolicies", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_CustomerPolicies_DraftLength", "\"DraftContent\" IS NULL OR length(\"DraftContent\") <= 40000");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreCustomerPolicyVersion", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Content")
+                        .IsRequired()
+                        .HasMaxLength(40000)
+                        .HasColumnType("character varying(40000)");
+
+                    b.Property<string>("ContentSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<Guid>("PolicyId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("PublishedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("PublishedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Version")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId");
+
+                    b.HasIndex("TenantId", "PolicyId");
+
+                    b.HasIndex("TenantId", "StoreId");
+
+                    b.HasIndex("StoreId", "Kind", "Version")
+                        .IsUnique();
+
+                    b.ToTable("STO_CustomerPolicyVersions", "store", t =>
+                        {
+                            t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_ContentLength", "length(\"Content\") BETWEEN 1 AND 40000");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.StoreDomain", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1051,6 +1153,37 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Navigation("Store");
                 });
 
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreCustomerPolicy", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.Store", "Store")
+                        .WithMany()
+                        .HasForeignKey("TenantId", "StoreId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Store");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreCustomerPolicyVersion", b =>
+                {
+                    b.HasOne("CoreKit.Store.Domain.StoreCustomerPolicy", "Policy")
+                        .WithMany("Versions")
+                        .HasForeignKey("TenantId", "PolicyId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("CoreKit.Store.Domain.Store", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "StoreId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Policy");
+                });
+
             modelBuilder.Entity("CoreKit.Store.Domain.StoreDomain", b =>
                 {
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
@@ -1131,6 +1264,11 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Navigation("SpecialHours");
 
                     b.Navigation("Tables");
+                });
+
+            modelBuilder.Entity("CoreKit.Store.Domain.StoreCustomerPolicy", b =>
+                {
+                    b.Navigation("Versions");
                 });
 #pragma warning restore 612, 618
         }

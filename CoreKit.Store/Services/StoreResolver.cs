@@ -14,7 +14,7 @@ namespace CoreKit.Store.Services;
 /// missing store answers null, and no permission guard applies because callers are
 /// composition-internal, never request-driven.
 /// </summary>
-public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTableResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStoreDomainResolver, IPlatformStoreDomainReader, IStoreUsageReader, IStoreReadinessReader
+public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTableResolver, IStoreAvailability, ITableContextResolver, IStoreQrResolver, IStorePublicProfile, IStorePublicLookup, IBranchOrderingSettingsReader, IStorePublishedOrderingTermsReader, IStoreDomainResolver, IPlatformStoreDomainReader, IStoreUsageReader, IStoreReadinessReader
 {
     private readonly StoreDbContext _db;
     private readonly IStoreTenantStatusChecker? _tenantStatus;
@@ -714,6 +714,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Where(x => x.StoreId == store.Id)
             .Select(x => x.PublishedJson)
             .FirstOrDefaultAsync(ct);
+        var publishedKinds = await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.StoreId == store.Id).Select(x => x.Kind).Distinct().ToArrayAsync(ct);
         return new StorePublicProfileDto(store.Slug, store.Name, store.BusinessType,
             store.DescriptionShort, store.DescriptionFull, store.LogoUrl, store.CoverUrl,
             store.Phone, store.WhatsAppNumber, store.WebsiteUrl,
@@ -723,7 +725,34 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             store.TaxRatePercent,
             StoreService.ParseThemeConfig(publishedThemeJson),
             store.ServiceChargeRatePercent,
-            store.DefaultCurrency);
+            store.DefaultCurrency,
+            publishedKinds.Contains(CustomerPolicyKind.PrivacyPolicy),
+            publishedKinds.Contains(CustomerPolicyKind.OrderingTerms));
+    }
+
+    public async Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyAsync(string? slug,
+        CustomerPolicyKind kind, DateTime utcInstant, CancellationToken ct = default)
+    {
+        if (!Enum.IsDefined(kind)) return null;
+        using var scope = _rls?.EnterSystem();
+        var store = await ResolvePublicStoreAsync(slug, ct);
+        if (store is null) return null;
+        var row = await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.StoreId == store.Id && x.Kind == kind)
+            .OrderByDescending(x => x.Version).FirstOrDefaultAsync(ct);
+        return row is null ? null : new PublishedCustomerPolicyDto(
+            row.Id, row.Kind, row.Version, row.Content, row.ContentSha256, row.PublishedAtUtc);
+    }
+
+    public async Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId,
+        Guid storeId, CancellationToken ct = default)
+    {
+        using var scope = _rls?.EnterSystem();
+        var row = await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.StoreId == storeId && x.Kind == CustomerPolicyKind.OrderingTerms)
+            .OrderByDescending(x => x.Version).FirstOrDefaultAsync(ct);
+        return row is null ? null : new PublishedCustomerPolicyDto(
+            row.Id, row.Kind, row.Version, row.Content, row.ContentSha256, row.PublishedAtUtc);
     }
 
     public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)

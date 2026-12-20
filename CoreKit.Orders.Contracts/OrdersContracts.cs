@@ -184,7 +184,9 @@ public sealed record PublicOrderRequest(IReadOnlyList<OrderLineRequest> Lines,
     // answers orders.payment_method_not_eligible and likewise does NOT
     // collapse to orders.not_found: the branch's accepted methods are
     // customer-facing configuration, not an existence signal.
-    OrderPaymentIntent? PaymentIntent = null);
+    OrderPaymentIntent? PaymentIntent = null,
+    bool AcceptOrderingTerms = false,
+    string? AcceptedTermsContentSha256 = null);
 
 /// <summary>What a public placement returns: the speakable order number, its
 /// status, and — S-01 (L4-01) — the per-order public access token, the
@@ -1014,7 +1016,9 @@ public sealed record PublicDineInOrderRequest(string Token, IReadOnlyList<OrderL
     // (granted | denied | unavailable | unsupported). Evaluated
     // only after token + session validate; raw coordinates are
     // never stored — outcome/policy/rounded accuracy snapshot.
-    DineInLocationDto? Location = null, string? LocationStatus = null);
+    DineInLocationDto? Location = null, string? LocationStatus = null,
+    bool AcceptOrderingTerms = false,
+    string? AcceptedTermsContentSha256 = null);
 
 /// <summary>One browser geolocation fix as the guest page reports
 /// it: coordinates in decimal degrees and the accuracy radius in

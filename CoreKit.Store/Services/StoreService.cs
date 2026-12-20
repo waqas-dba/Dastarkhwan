@@ -58,6 +58,7 @@ public sealed partial class StoreService : IStoreService
     private readonly IValidator<SaveStoreBoundaryRequest> _saveBoundaryValidator;
     private readonly IValidator<UpdateStoreLocationRequest> _updateStoreLocationValidator;
     private readonly IValidator<SaveBranchDineInVerificationRequest> _saveDineInVerificationValidator;
+    private readonly IValidator<UpdateBranchPrintSettingsRequest> _updatePrintSettingsValidator;
     private readonly IDomainTxtResolver? _txtResolver;
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
@@ -99,7 +100,8 @@ public sealed partial class StoreService : IStoreService
         IValidator<SaveStoreBoundaryRequest>? saveBoundaryValidator = null,
         IValidator<UpdateStoreLocationRequest>? updateStoreLocationValidator = null,
         IConfiguration? configuration = null,
-        IValidator<SaveBranchDineInVerificationRequest>? saveDineInVerificationValidator = null)
+        IValidator<SaveBranchDineInVerificationRequest>? saveDineInVerificationValidator = null,
+        IValidator<UpdateBranchPrintSettingsRequest>? updatePrintSettingsValidator = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         // An unwired gate is not an error: the gate with no reader behind it resolves
@@ -139,6 +141,7 @@ public sealed partial class StoreService : IStoreService
         _saveBoundaryValidator = saveBoundaryValidator ?? new SaveStoreBoundaryRequestValidator();
         _updateStoreLocationValidator = updateStoreLocationValidator ?? new UpdateStoreLocationRequestValidator();
         _saveDineInVerificationValidator = saveDineInVerificationValidator ?? new SaveBranchDineInVerificationRequestValidator();
+        _updatePrintSettingsValidator = updatePrintSettingsValidator ?? new UpdateBranchPrintSettingsRequestValidator();
         // A5b: the DNS TXT port — optional so hand-built instances keep
         // working; an unwired resolver makes Verify answer the retryable
         // dns_unreachable failure, never a false "not verified".

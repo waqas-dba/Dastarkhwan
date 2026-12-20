@@ -77,7 +77,7 @@ public sealed class CatalogPublishedCacheTests : IDisposable
         // The item names a REAL product, as publish writes it: since
         // permanent deletion (2026-12-16) a snapshot item whose product
         // no longer exists reads as deleted and leaves the display.
-        var zinger = (await scenario.Service.CreateProductAsync(
+        var zinger = (await CatalogSeed.CreateProductAsync(scenario.Service,
             new CreateCatalogProductRequest("Zinger Burger", BasePrice: 550m))).Value!;
         var content = new CatalogPublishedContent(2,
             Array.Empty<CatalogPublishedSection>(),

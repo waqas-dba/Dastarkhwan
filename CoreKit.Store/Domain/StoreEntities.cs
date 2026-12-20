@@ -187,6 +187,25 @@ public sealed class StoreBranch
     /// resumes by hand. Expiry needs no job — every verdict evaluates
     /// the pair at its own instant (BranchPause.IsPausedAt).</summary>
     public DateTime? PausedUntilUtc { get; set; }
+    /// <summary>Branch print policy (printer module MVP, 2026-12-19):
+    /// whether the customer receipt may be printed for this branch.
+    /// Default TRUE — before the printer module every branch could
+    /// print its bill, so an existing branch must wake up unchanged.
+    /// Written only through the dedicated print-settings operation;
+    /// the print actions honour it, order placement never consults
+    /// it (printing is presentation, not a trading capability).</summary>
+    public bool ReceiptPrintingEnabled { get; set; } = true;
+    /// <summary>Whether the kitchen ticket may be printed for this
+    /// branch. See <see cref="ReceiptPrintingEnabled"/>.</summary>
+    public bool KitchenPrintingEnabled { get; set; } = true;
+    /// <summary>Whether the store logo prints at the top of the
+    /// customer receipt. See <see cref="ReceiptPrintingEnabled"/>.</summary>
+    public bool ShowLogoOnReceipt { get; set; } = true;
+    /// <summary>Optional footer line printed at the bottom of the
+    /// customer receipt (≤120 characters). Null (the default) prints
+    /// the built-in thank-you line. See
+    /// <see cref="ReceiptPrintingEnabled"/>.</summary>
+    public string? ReceiptFooterText { get; set; }
     public StoreBranchStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }

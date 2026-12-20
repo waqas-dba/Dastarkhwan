@@ -93,7 +93,13 @@ public sealed record CatalogProductDto(Guid Id, Guid TenantId, Guid StoreId, str
     bool IsDeal = false,
     IReadOnlyList<CatalogDealComponentDto>? DealComponents = null);
 
-/// <summary>Creates a product in the tenant's store. The description is at most
+/// <summary>Creates a product in the tenant's store AND places it in
+/// SectionId's group on that section's menu, in one save (owner rule
+/// 2026-12-16: without a category/group, a food is not created — there is
+/// no uncategorised create and no "No group" path; F-01). SectionId is
+/// therefore required in effect: omitting it is refused with
+/// catalog.validation, and a section outside the caller's store answers
+/// catalog.not_found like a missing one. The description is at most
 /// 100 characters (owner ruling 2026-12-15). Currency defaults to PKR (the
 /// platform's one supported currency today, the Store STR-FR-032 set).</summary>
 public sealed record CreateCatalogProductRequest(string Name, string? Description = null,
@@ -109,7 +115,12 @@ public sealed record CreateCatalogProductRequest(string Name, string? Descriptio
     // this store, 1..20 each, at least 2 items total); a standard product
     // must not carry components. A deal has no sizes/add-on groups.
     bool IsDeal = false,
-    IReadOnlyList<CatalogDealComponentRequest>? DealComponents = null);
+    IReadOnlyList<CatalogDealComponentRequest>? DealComponents = null,
+    // Category/group placement (2026-12-16, F-01), appended optional in
+    // shape only so older payloads still bind: the service refuses a
+    // create without it. The placement lands on the section's menu with
+    // default availability/channels; price stays the product base price.
+    Guid? SectionId = null);
 
 /// <summary>Full profile replace (PUT semantics). The active flag is NOT in this
 /// record: it flips only through the dedicated activate/deactivate operations

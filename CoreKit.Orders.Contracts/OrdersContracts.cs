@@ -618,10 +618,13 @@ public sealed record PublicOrderCancelRequest(string Phone, string? Reason = nul
 /// + DeliveryCharge (the service-charge term is D-133, A-05), and
 /// OutstandingAmount == Total − (AmountPaid − AmountRefunded) — a negative
 /// outstanding would be change due, which the payment path's
-/// exact-balance rule makes unreachable in practice. BranchName and
-/// StoreSlug are display identity resolved through Store's contracts;
-/// the staff plane carries no store NAME (the staff UI already knows its
-/// store) — the public receipt below composes it at the endpoint.
+/// exact-balance rule makes unreachable in practice. StoreName and
+/// BranchName are SNAPSHOT-first (printer module MVP): the names as
+/// sold at placement, so a reprint after a store/branch rename
+/// matches the original; the live names through Store's contracts
+/// are only the fallback for orders placed before the snapshots
+/// existed. StoreSlug is live display identity through Store's
+/// contracts.
 /// </summary>
 public sealed record OrderReceiptDto(Guid OrderId, string OrderNumber, Guid BranchId, string BranchName,
     string StoreSlug, OrderChannel Channel, OrderType OrderType, OrderStatus Status,
@@ -642,7 +645,25 @@ public sealed record OrderReceiptDto(Guid OrderId, string OrderNumber, Guid Bran
     // delivery). Null when the placement stated no intent.
     OrderPaymentIntent? PaymentIntent = null,
     // Table snapshot (2026-12-16), appended.
-    string? TableName = null);
+    string? TableName = null,
+    // Printer module MVP (2026-12-19), appended: everything the
+    // printed customer receipt / kitchen ticket needs beyond the
+    // figures above, so printing renders from this one authorised
+    // payload. StoreName/SectionName/DeliveryInstructions are the
+    // order's placement snapshots; StoreLogoUrl/StorePhone/
+    // BranchPhone/BranchAddress/BranchTimezone are the branch's
+    // current display identity through Store's
+    // IBranchResolver.GetBranchReceiptIdentityAsync (staff-scoped,
+    // Guid-free). All nullable: absent prints as absent, never
+    // invented. TableName above completes the set.
+    string? StoreName = null,
+    string? SectionName = null,
+    string? DeliveryInstructions = null,
+    string? StoreLogoUrl = null,
+    string? StorePhone = null,
+    string? BranchPhone = null,
+    string? BranchAddress = null,
+    string? BranchTimezone = null);
 
 /// <summary>One modifier on a public receipt line (D-119 review fix-up):
 /// name and price delta AS SOLD only — deliberately NO ModifierId, so the

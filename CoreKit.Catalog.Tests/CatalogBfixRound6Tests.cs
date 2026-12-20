@@ -52,7 +52,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
     private async Task<CatalogProductDto> CreateProductAsync(CatalogService service, string name,
         decimal? price = 500m, string? prepNotes = null)
     {
-        var result = await service.CreateProductAsync(
+        var result = await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest(name, BasePrice: price, PrepNotes: prepNotes));
         Assert.True(result.IsSuccess, result.Failure?.Message);
         return result.Value!;
@@ -96,7 +96,7 @@ public sealed class CatalogBfixRound6Tests : IDisposable
     {
         SetupTenant();
         var service = Service();
-        var result = await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var result = await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Karahi", PrepNotes: new string('x', 1001)));
         Assert.False(result.IsSuccess);
         Assert.Equal("catalog.validation", result.Failure!.Code);

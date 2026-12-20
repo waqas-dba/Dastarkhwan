@@ -66,9 +66,9 @@ public sealed class CatalogProductDeleteTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var deleteMe = (await service.CreateProductAsync(
+        var deleteMe = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Delete Me", BasePrice: 300m))).Value!;
-        var keepMe = (await service.CreateProductAsync(
+        var keepMe = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Keep Me", BasePrice: 400m))).Value!;
         var deleteItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(deleteMe.Id))).Value!;
@@ -147,7 +147,7 @@ public sealed class CatalogProductDeleteTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Turned Off", BasePrice: 250m))).Value!;
         var item = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(product.Id))).Value!;
@@ -182,9 +182,9 @@ public sealed class CatalogProductDeleteTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Loaded Burger", BasePrice: 600m))).Value!;
-        var other = (await service.CreateProductAsync(
+        var other = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Other Burger", BasePrice: 550m))).Value!;
         await service.CreateVariantAsync(product.Id,
             new CreateCatalogVariantRequest("Large", Price: 800m));
@@ -260,19 +260,19 @@ public sealed class CatalogProductDeleteTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var burger = (await service.CreateProductAsync(
+        var burger = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Deal Burger", BasePrice: 500m))).Value!;
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Deal Drink", BasePrice: 150m))).Value!;
         CatalogDealComponentRequest[] Components() => new[]
         {
             new CatalogDealComponentRequest(burger.Id, 1),
             new CatalogDealComponentRequest(drink.Id, 1)
         };
-        var dealOne = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var dealOne = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Family Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: Components()))).Value!;
-        var dealTwo = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var dealTwo = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Student Deal", BasePrice: 700m, IsDeal: true,
             DealComponents: Components()))).Value!;
 
@@ -299,7 +299,7 @@ public sealed class CatalogProductDeleteTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Mine Only", BasePrice: 100m))).Value!;
 
         // No catalog.manage (fresh check): forbidden, product untouched.

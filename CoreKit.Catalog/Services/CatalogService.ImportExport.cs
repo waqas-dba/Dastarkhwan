@@ -963,12 +963,19 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         // product row may also carry discount legs in its entity payload
         // (the export's discount columns) — they land on the new food.
         var payload = ReadEntityPayload(row);
+        // F-01: the group resolves (created on first use) BEFORE the
+        // product, and rides the create — the food is categorised in the
+        // same save that creates it, never created-then-placed. A row
+        // naming no group (staging already flags it) fails here.
+        var sectionId = await ResolveImportSectionIdAsync(scope, target, row, sectionCache, ct);
+        if (sectionId is null) return false;
         var created = await CreateProductCoreAsync(scope, new CreateCatalogProductRequest(
             row.ProductName, row.Description, row.ImageUrl, row.Price,
             PrepNotes: row.PrepNotes,
             DiscountEnabled: payload?.DiscountEnabled ?? false,
             DiscountType: payload?.DiscountType,
-            DiscountValue: payload?.DiscountValue), ct);
+            DiscountValue: payload?.DiscountValue,
+            SectionId: sectionId), ct);
         if (!created.IsSuccess) return false;
         var product = created.Value!;
         createdByName[NormalizeMatchKey(row.ProductName)] = product.Id;
@@ -1464,13 +1471,17 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         }
         else
         {
+            // F-01: as ApplyAddNewAsync — group first, categorised create.
+            var sectionId = await ResolveImportSectionIdAsync(scope, target, row, sectionCache, ct);
+            if (sectionId is null) return false;
             var created = await CreateProductCoreAsync(scope, new CreateCatalogProductRequest(
                 row.ProductName, row.Description, row.ImageUrl, row.Price,
                 PrepNotes: row.PrepNotes,
                 DiscountEnabled: payload?.DiscountEnabled ?? false,
                 DiscountType: payload?.DiscountType,
                 DiscountValue: payload?.DiscountValue,
-                IsDeal: true, DealComponents: components), ct);
+                IsDeal: true, DealComponents: components,
+                SectionId: sectionId), ct);
             if (!created.IsSuccess)
             {
                 details.Add($"Row {row.RowNumber} '{row.ProductName}': the deal could not be added — {created.Failure!.Message}");
@@ -1872,36 +1883,44 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     /// never duplicated: for a matched update with a staged price, the existing
     /// placement's price is updated to the staged price; otherwise the existing
     /// placement is left exactly as it was.</summary>
+    /// <summary>Resolves the row's group on the target menu — created on
+    /// first use, case-insensitive identity, cached per confirm. Null
+    /// when the row names no group or the group cannot be created: the
+    /// row then fails whole (F-01) — a food is never created or placed
+    /// unsectioned instead.</summary>
+    private async Task<Guid?> ResolveImportSectionIdAsync(
+        Scope scope, CatalogMenu target, CatalogImportRow row,
+        Dictionary<string, Guid?> sectionCache, CancellationToken ct)
+    {
+        var sectionName = CleanText(row.SectionName);
+        if (sectionName is null) return null;
+        if (sectionCache.TryGetValue(sectionName, out var cached)) return cached;
+        // Section identity is case-insensitive for the merchant (the
+        // cache already is); the lookup compares the same way, in
+        // memory — a menu's section set is small.
+        var menuSections = await _db.MenuSections.AsNoTracking()
+            .Where(x => x.MenuId == target.Id).ToListAsync(ct);
+        var existingSection = menuSections.FirstOrDefault(
+            x => string.Equals(x.Name, sectionName, StringComparison.OrdinalIgnoreCase));
+        Guid? sectionId;
+        if (existingSection is not null) sectionId = existingSection.Id;
+        else
+        {
+            var createdSection = await CreateSectionCoreAsync(scope, target.Id,
+                new CreateCatalogMenuSectionRequest(sectionName), ct);
+            if (!createdSection.IsSuccess) return null;
+            sectionId = createdSection.Value!.Id;
+        }
+        sectionCache[sectionName] = sectionId;
+        return sectionId;
+    }
+
     private async Task<bool> PlaceOnMenuAsync(
         Scope scope, CatalogMenu target, Guid productId, CatalogImportRow row,
         Dictionary<string, Guid?> sectionCache, bool updatePlacementPrice, CancellationToken ct)
     {
-        Guid? sectionId = null;
-        var sectionName = CleanText(row.SectionName);
-        if (sectionName is not null)
-        {
-            if (!sectionCache.TryGetValue(sectionName, out sectionId))
-            {
-                // Section identity is case-insensitive for the merchant (the
-                // cache already is); the lookup compares the same way, in
-                // memory — a menu's section set is small.
-                var menuSections = await _db.MenuSections.AsNoTracking()
-                    .Where(x => x.MenuId == target.Id).ToListAsync(ct);
-                var existingSection = menuSections.FirstOrDefault(
-                    x => string.Equals(x.Name, sectionName, StringComparison.OrdinalIgnoreCase));
-                if (existingSection is not null) sectionId = existingSection.Id;
-                else
-                {
-                    var createdSection = await CreateSectionCoreAsync(scope, target.Id,
-                        new CreateCatalogMenuSectionRequest(sectionName), ct);
-                    // A section that cannot be created FAILS the row — the
-                    // product is never silently placed unsectioned instead.
-                    if (!createdSection.IsSuccess) return false;
-                    sectionId = createdSection.Value!.Id;
-                }
-                sectionCache[sectionName] = sectionId;
-            }
-        }
+        var sectionId = await ResolveImportSectionIdAsync(scope, target, row, sectionCache, ct);
+        if (sectionId is null) return false;
 
         var existingItem = await _db.MenuItems.AsNoTracking().FirstOrDefaultAsync(
             x => x.MenuId == target.Id && x.ProductId == productId && x.SectionId == sectionId, ct);

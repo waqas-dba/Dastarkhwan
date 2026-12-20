@@ -51,7 +51,7 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         _stores.AddStore(tenantId);
         var checker = new FakeCatalogPermissionChecker(allowed: new[] { CatalogPermissionNames.View });
 
-        var result = await Service(checker).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        var result = await CatalogSeed.CreateProductAsync(Service(checker), new CreateCatalogProductRequest("Fries"));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("catalog.forbidden", result.Failure!.Code);
@@ -67,7 +67,7 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         _tenant.Id = tenantId;
         _stores.AddStore(tenantId);
 
-        var result = await Service(null).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        var result = await CatalogSeed.CreateProductAsync(Service(null), new CreateCatalogProductRequest("Fries"));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("catalog.forbidden", result.Failure!.Code);
@@ -82,13 +82,13 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         _tenant.Id = tenantId;
         _stores.AddStore(tenantId);
 
-        var denied = await Service(null, withActor: false).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        var denied = await CatalogSeed.CreateProductAsync(Service(null, withActor: false), new CreateCatalogProductRequest("Fries"));
         Assert.False(denied.IsSuccess);
         Assert.Equal("catalog.forbidden", denied.Failure!.Code);
 
         using (CatalogSystemCall.Begin())
         {
-            var result = await Service(null, withActor: false).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+            var result = await CatalogSeed.CreateProductAsync(Service(null, withActor: false), new CreateCatalogProductRequest("Fries"));
             Assert.True(result.IsSuccess);
         }
     }
@@ -101,7 +101,7 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         _stores.AddStore(tenantId);
         _tenantStatus.NonActive.Add(tenantId);
 
-        var result = await Service(AllowAll).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        var result = await CatalogSeed.CreateProductAsync(Service(AllowAll), new CreateCatalogProductRequest("Fries"));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("catalog.tenant_suspended", result.Failure!.Code);
@@ -128,7 +128,7 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
 
-        var result = await Service(AllowAll).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        var result = await CatalogSeed.CreateProductAsync(Service(AllowAll), new CreateCatalogProductRequest("Fries"));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("catalog.store_not_found", result.Failure!.Code);
@@ -140,7 +140,7 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
     {
         _tenant.Id = null;
 
-        var result = await Service(AllowAll).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        var result = await CatalogSeed.CreateProductAsync(Service(AllowAll), new CreateCatalogProductRequest("Fries"));
 
         Assert.False(result.IsSuccess);
         Assert.Equal("tenant.required", result.Failure!.Code);
@@ -156,7 +156,7 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         _stores.AddStore(intruderId);
         _tenant.Id = ownerId;
         var ownerService = Service(AllowAll);
-        var product = (await ownerService.CreateProductAsync(new CreateCatalogProductRequest("Secret Sauce", BasePrice: 100m))).Value!;
+        var product = (await CatalogSeed.CreateProductAsync(ownerService, new CreateCatalogProductRequest("Secret Sauce", BasePrice: 100m))).Value!;
         var menu = (await ownerService.GetDefaultMenuAsync()).Value!;
 
         _tenant.Id = intruderId;
@@ -187,7 +187,7 @@ public sealed class CatalogIsolationAndGuardTests : IDisposable
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
         _stores.AddStore(tenantId);
-        await Service(AllowAll).CreateProductAsync(new CreateCatalogProductRequest("Fries"));
+        await CatalogSeed.CreateProductAsync(Service(AllowAll), new CreateCatalogProductRequest("Fries"));
 
         _tenant.Id = null;
         Assert.Equal(0, await _db.Products.CountAsync());

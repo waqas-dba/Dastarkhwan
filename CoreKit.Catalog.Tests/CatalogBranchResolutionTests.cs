@@ -66,7 +66,7 @@ public sealed class CatalogBranchResolutionTests : IDisposable
 
         async Task<Guid> AddItemAsync(string name, decimal price)
         {
-            var product = (await seed.Service.CreateProductAsync(
+            var product = (await CatalogSeed.CreateProductAsync(seed.Service,
                 new CreateCatalogProductRequest(name, BasePrice: price))).Value!;
             var item = (await CatalogSeed.AddItemAsync(seed.Service, seed.MenuId,
                 new CreateCatalogMenuItemRequest(product.Id))).Value!;

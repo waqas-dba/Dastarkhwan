@@ -75,15 +75,15 @@ public sealed class ProductDeleteOrderHistoryTests : IDisposable
             new AllowAllPermissions(), new ActiveTenant(),
             entitlements: new GrantedEntitlements());
 
-        // The food, placed on the default menu (category-mandatory:
-        // a section first, the merchant path).
-        var product = (await service.CreateProductAsync(
-            new CreateCatalogProductRequest("Chicken Burger", BasePrice: 450m))).Value!;
+        // The food, created in its group on the default menu
+        // (category-mandatory, F-01: the create places it atomically).
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         var section = (await service.CreateSectionAsync(menu.Id,
             new CreateCatalogMenuSectionRequest("Burgers"))).Value!;
-        var item = (await service.AddMenuItemAsync(menu.Id,
-            new CreateCatalogMenuItemRequest(product.Id, section.Id))).Value!;
+        var product = (await service.CreateProductAsync(
+            new CreateCatalogProductRequest("Chicken Burger", BasePrice: 450m,
+                SectionId: section.Id))).Value!;
+        var item = (await service.GetMenuAsync(menu.Id)).Value!.Items.Single();
 
         // Two historical orders naming that placement, snapshots as
         // sold: order 1 a Large + Extra Cheese line, order 2 a deal

@@ -58,7 +58,7 @@ public sealed class CatalogServiceTests : IDisposable
         decimal? basePrice = 450m)
     {
         SetupTenant(tenantId);
-        var result = await Service(AllowAll).CreateProductAsync(
+        var result = await CatalogSeed.CreateProductAsync(Service(AllowAll),
             new CreateCatalogProductRequest(name, "A grilled chicken burger", null, basePrice));
         Assert.True(result.IsSuccess);
         return result.Value!;
@@ -78,8 +78,10 @@ public sealed class CatalogServiceTests : IDisposable
         Assert.Equal(450m, product.BasePrice);
         Assert.Equal("PKR", product.Currency);
         Assert.True(product.IsActive);
-        var audit = await _db.AuditLogs.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
-        Assert.Equal("catalog.product_created", audit.Operation);
+        // F-01: the categorised create also audits the group/placement
+        // it lands; the product_created row is the one under test.
+        var audit = await _db.AuditLogs.IgnoreQueryFilters().SingleAsync(
+            x => x.TenantId == tenantId && x.Operation == "catalog.product_created");
         Assert.Equal(_actor, audit.ActorId);
     }
 
@@ -90,16 +92,16 @@ public sealed class CatalogServiceTests : IDisposable
         SetupTenant(tenantId);
         var service = Service(AllowAll);
 
-        var noName = await service.CreateProductAsync(new CreateCatalogProductRequest("  "));
+        var noName = await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest("  "));
         Assert.False(noName.IsSuccess);
         Assert.Equal("catalog.validation", noName.Failure!.Code);
 
-        var negative = await service.CreateProductAsync(new CreateCatalogProductRequest("Fries", BasePrice: -1m));
+        var negative = await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest("Fries", BasePrice: -1m));
         Assert.False(negative.IsSuccess);
         Assert.Equal("catalog.validation", negative.Failure!.Code);
 
         // Beyond numeric(18,2): must be a validation failure, not a 22003-driven 500.
-        var tooLarge = await service.CreateProductAsync(
+        var tooLarge = await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 10_000_000_000_000_000m));
         Assert.False(tooLarge.IsSuccess);
         Assert.Equal("catalog.validation", tooLarge.Failure!.Code);
@@ -113,11 +115,11 @@ public sealed class CatalogServiceTests : IDisposable
         SetupTenant(tenantId);
         var service = Service(AllowAll);
 
-        var currency = await service.CreateProductAsync(new CreateCatalogProductRequest("Fries", Currency: "USD"));
+        var currency = await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest("Fries", Currency: "USD"));
         Assert.False(currency.IsSuccess);
         Assert.Equal("catalog.validation", currency.Failure!.Code);
 
-        var image = await service.CreateProductAsync(new CreateCatalogProductRequest("Fries", ImageUrl: "not-a-url"));
+        var image = await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest("Fries", ImageUrl: "not-a-url"));
         Assert.False(image.IsSuccess);
         Assert.Equal("catalog.validation", image.Failure!.Code);
     }

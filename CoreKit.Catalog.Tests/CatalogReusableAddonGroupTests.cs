@@ -59,7 +59,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
     private async Task<CatalogProductDto> ProductAsync(
         CatalogService service, string name, decimal? price = 500m)
     {
-        var result = await service.CreateProductAsync(
+        var result = await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest(name, BasePrice: price));
         Assert.True(result.IsSuccess, result.Failure?.Message);
         return result.Value!;
@@ -362,6 +362,11 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         var group = await StoreGroupAsync(service);
         await service.SetModifierGroupProductsAsync(group.Id,
             new SetCatalogModifierGroupProductsRequest(new[] { burger.Id }));
+        // F-01: the source sits in a menu group first, as a merchant's
+        // food does (the add-on group above is a different "group").
+        var menu = (await service.GetDefaultMenuAsync()).Value!;
+        await CatalogSeed.AddItemAsync(service, menu.Id,
+            new CreateCatalogMenuItemRequest(burger.Id));
 
         var copy = await service.CopyProductAsync(burger.Id);
         Assert.True(copy.IsSuccess, copy.Failure?.Message);
@@ -369,7 +374,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         Assert.Equal(group.Id, copiedGroup.Id);
         Assert.Equal(2, copiedGroup.AssignedProducts!.Count);
 
-        // Deleting the (unplaced) source keeps the shared group for the copy.
+        // Deleting the source keeps the shared group for the copy.
         var deleted = await service.DeleteProductAsync(burger.Id);
         Assert.True(deleted.IsSuccess, deleted.Failure?.Message);
         Assert.Single((await service.ListModifierGroupsAsync(null, null)).Value!);
@@ -415,7 +420,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         var service = Service();
         var burger = await ProductAsync(service, "Burger");
         var drink = await ProductAsync(service, "Drink", 150m);
-        var deal = await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var deal = await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Family Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[]
             {
@@ -520,7 +525,7 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         var service = Service();
         var burger = await ProductAsync(service, "Burger");
         var drink = await ProductAsync(service, "Drink", 150m);
-        var deal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var deal = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Family Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[]
             {
@@ -547,6 +552,10 @@ public sealed class CatalogReusableAddonGroupTests : IDisposable
         });
         await _db.SaveChangesAsync();
         _db.ChangeTracker.Clear();
+        // F-01: the deal sits in a menu group first, as a merchant's does.
+        var menu = (await service.GetDefaultMenuAsync()).Value!;
+        await CatalogSeed.AddItemAsync(service, menu.Id,
+            new CreateCatalogMenuItemRequest(deal.Id));
 
         var copy = await service.CopyProductAsync(deal.Id);
         Assert.True(copy.IsSuccess, copy.Failure?.Message);

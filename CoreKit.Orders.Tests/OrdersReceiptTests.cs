@@ -2,6 +2,7 @@ using System.Collections;
 using System.Reflection;
 using CoreKit.Catalog.Contracts;
 using CoreKit.Orders.Contracts;
+using CoreKit.Store.Contracts;
 using Microsoft.EntityFrameworkCore;
 using CoreKit.Orders.Persistence;
 using Microsoft.Data.Sqlite;
@@ -467,6 +468,95 @@ public sealed class OrdersReceiptTests : IDisposable
         // otherwise the recursion above proves nothing.
         Assert.Contains(typeof(PublicOrderReceiptItemDto), visited);
         Assert.Contains(typeof(PublicOrderReceiptModifierDto), visited);
+    }
+
+    // -------------------------------------------------------------------
+    // Printer module MVP (2026-12-19): the additive print projection —
+    // snapshot-first store/branch names, section + delivery
+    // instructions from the order snapshots, and the branch display
+    // identity (logo/phones/address/timezone) through Store's
+    // staff-scoped resolver, so the printed receipt/kitchen ticket
+    // render from this one authorised payload.
+    // -------------------------------------------------------------------
+
+    [Fact]
+    public async Task Receipt_print_fields_are_snapshot_first_with_branch_identity()
+    {
+        var s = Build();
+        var placed = await PlaceDiscountedTaxedDeliveryOrderAsync(s, "rcpt-print");
+
+        // The placement snapshots as sold, plus the kitchen-only facts
+        // that must never ride the new print fields.
+        var order = await _db.Orders.Include(o => o.Items).FirstAsync(o => o.Id == placed.Id);
+        order.StoreNameSnapshot = "Snapshot Store";
+        order.BranchNameSnapshot = "Snapshot Branch";
+        order.SectionNameSnapshot = "Family Hall";
+        order.TableNameSnapshot = "T-7";
+        order.DeliveryInstructions = "Ring the bell twice";
+        order.Items.First().PrepNotes = "SECRET PREP NOTE";
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        // The live store/branch are renamed after placement; the
+        // identity resolver answers the current display facts.
+        _stores.RenameLive(s.TenantId, s.BranchId, "Renamed Store", "Renamed Branch");
+        _stores.ReceiptIdentity = new BranchReceiptIdentity(
+            "https://example.test/logo.png", "02134567890", "03009998888",
+            "Shop 4, Main Road, Karachi", "Asia/Karachi");
+
+        var receipt = await s.Service.GetReceiptAsync(placed.Id);
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        var r = receipt.Value!;
+
+        // Snapshot-first: a reprint after the rename matches the original.
+        Assert.Equal("Snapshot Store", r.StoreName);
+        Assert.Equal("Snapshot Branch", r.BranchName);
+        Assert.Equal("Family Hall", r.SectionName);
+        Assert.Equal("T-7", r.TableName);
+        Assert.Equal("Ring the bell twice", r.DeliveryInstructions);
+        Assert.Equal("https://example.test/logo.png", r.StoreLogoUrl);
+        Assert.Equal("02134567890", r.StorePhone);
+        Assert.Equal("03009998888", r.BranchPhone);
+        Assert.Equal("Shop 4, Main Road, Karachi", r.BranchAddress);
+        Assert.Equal("Asia/Karachi", r.BranchTimezone);
+
+        // No leak onto the print fields: neither the kitchen prep note
+        // nor the discount reason appears in any of them, and the
+        // identity contract itself carries no Guid that could print.
+        foreach (var field in new[]
+                 {
+                     r.StoreName, r.BranchName, r.SectionName, r.TableName,
+                     r.DeliveryInstructions, r.StoreLogoUrl, r.StorePhone,
+                     r.BranchPhone, r.BranchAddress, r.BranchTimezone
+                 })
+        {
+            Assert.NotNull(field);
+            Assert.DoesNotContain("SECRET PREP NOTE", field);
+            Assert.DoesNotContain("Loyal customer", field);
+            Assert.False(Guid.TryParse(field, out _));
+        }
+        Assert.DoesNotContain(typeof(BranchReceiptIdentity).GetProperties(),
+            p => p.PropertyType == typeof(Guid) || p.PropertyType == typeof(Guid?));
+    }
+
+    [Fact]
+    public async Task Receipt_print_fields_are_null_when_identity_is_unwired()
+    {
+        var s = Build();
+        var placed = await PlaceDiscountedTaxedDeliveryOrderAsync(s, "rcpt-print-null");
+
+        // No identity registered on the fake (the unwired-composition
+        // shape): the print fields answer null — absent, never
+        // invented — while the snapshot branch name still prints.
+        var receipt = await s.Service.GetReceiptAsync(placed.Id);
+        Assert.True(receipt.IsSuccess, receipt.Failure?.Code);
+        var r = receipt.Value!;
+        Assert.Equal("Main Branch", r.BranchName);
+        Assert.Null(r.StoreLogoUrl);
+        Assert.Null(r.StorePhone);
+        Assert.Null(r.BranchPhone);
+        Assert.Null(r.BranchAddress);
+        Assert.Null(r.BranchTimezone);
     }
 
     /// <summary>Queues the types reachable from <paramref name="type"/>:

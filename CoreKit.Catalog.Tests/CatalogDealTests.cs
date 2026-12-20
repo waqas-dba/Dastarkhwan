@@ -95,14 +95,14 @@ public sealed class CatalogDealTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var burger = (await service.CreateProductAsync(
+        var burger = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Deal Burger", BasePrice: 500m))).Value!;
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Deal Drink", BasePrice: 150m))).Value!;
 
         async Task<CatalogResult<CatalogProductDto>> CreateDeal(
             IReadOnlyList<CatalogDealComponentRequest>? components, bool isDeal = true)
-            => await service.CreateProductAsync(new CreateCatalogProductRequest(
+            => await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
                 "Family Deal", BasePrice: 900m, IsDeal: isDeal, DealComponents: components));
 
         // Shape rules (validator -> catalog.validation, plain words).
@@ -161,7 +161,7 @@ public sealed class CatalogDealTests : IDisposable
         Assert.Equal("Deal Burger", deal.Value.DealComponents[0].ComponentName);
         Assert.Equal(2, deal.Value.DealComponents[0].Quantity);
 
-        var nested = await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var nested = await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Mega Deal", BasePrice: 1500m, IsDeal: true,
             DealComponents: new[] { Component(deal.Value.Id, 2) }));
         Assert.False(nested.IsSuccess);
@@ -188,7 +188,7 @@ public sealed class CatalogDealTests : IDisposable
         Assert.Equal("catalog.product_is_deal", group.Failure!.Code);
 
         // Converting a sized product into a deal is refused, nothing destroyed.
-        var sized = (await service.CreateProductAsync(
+        var sized = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Sized Karahi", BasePrice: 1000m))).Value!;
         await service.CreateVariantAsync(sized.Id,
             new CreateCatalogVariantRequest("Large", Price: 1500m));
@@ -207,15 +207,18 @@ public sealed class CatalogDealTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var burger = (await service.CreateProductAsync(
+        var burger = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Copy Burger", BasePrice: 500m))).Value!;
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Copy Drink", BasePrice: 150m))).Value!;
-        var deal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var deal = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Copy Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 1), Component(drink.Id, 1) }))).Value!;
 
-        // Copy carries the deal + composition, starts inactive.
+        // Copy carries the deal + composition, starts inactive. F-01:
+        // the deal sits in a group first, as a merchant's deal does.
+        await CatalogSeed.AddItemAsync(service, scenario.MenuId,
+            new CreateCatalogMenuItemRequest(deal.Id));
         var copy = await service.CopyProductAsync(deal.Id);
         Assert.True(copy.IsSuccess, copy.Failure?.Message);
         Assert.True(copy.Value!.Product.IsDeal);
@@ -243,13 +246,13 @@ public sealed class CatalogDealTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var burger = (await service.CreateProductAsync(
+        var burger = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Family Burger", BasePrice: 500m))).Value!;
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Family Drink", BasePrice: 150m))).Value!;
         // 2x500 + 2x150 = 1300 separately; deal 900 with 10% product
         // discount -> charged 810, honest saving 490.
-        var deal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var deal = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Family Deal", BasePrice: 900m,
             DiscountEnabled: true, DiscountType: CatalogDiscountType.Percentage,
             DiscountValue: 10m,
@@ -362,13 +365,13 @@ public sealed class CatalogDealTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var burger = (await service.CreateProductAsync(
+        var burger = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Publish Burger", BasePrice: 500m))).Value!;
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Publish Drink", BasePrice: 150m))).Value!;
         // Save allows an inactive component (draft); publish refuses.
         await service.DeactivateProductAsync(drink.Id);
-        var deal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var deal = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Publish Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 2), Component(drink.Id, 1) }))).Value!;
         await CatalogSeed.AddItemAsync(service, scenario.MenuId,
@@ -384,9 +387,9 @@ public sealed class CatalogDealTests : IDisposable
         // Reactivate, add an unpriced component deal: publishes, but the
         // savings figure is unknown (null), never invented.
         await service.ActivateProductAsync(drink.Id);
-        var unpriced = (await service.CreateProductAsync(
+        var unpriced = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Mystery Side", BasePrice: null))).Value!;
-        var mysteryDeal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var mysteryDeal = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Mystery Deal", BasePrice: 700m, IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 1), Component(unpriced.Id, 1) }))).Value!;
         await CatalogSeed.AddItemAsync(service, scenario.MenuId,
@@ -408,11 +411,11 @@ public sealed class CatalogDealTests : IDisposable
     {
         var scenario = await ScenarioAsync();
         var service = scenario.Service;
-        var burger = (await service.CreateProductAsync(
+        var burger = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Guard Burger", BasePrice: 500m))).Value!;
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Guard Drink", BasePrice: 150m))).Value!;
-        var deal = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var deal = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Guard Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[] { Component(burger.Id, 1), Component(drink.Id, 1) }))).Value!;
 

@@ -53,7 +53,7 @@ public sealed class CatalogMoneyStandardTests : IDisposable
     {
         _tenant.Id = tenantId;
         _stores.AddStore(tenantId);
-        var result = await Service(AllowAll).CreateProductAsync(
+        var result = await CatalogSeed.CreateProductAsync(Service(AllowAll),
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: basePrice));
         Assert.True(result.IsSuccess);
         return result.Value!;
@@ -67,7 +67,7 @@ public sealed class CatalogMoneyStandardTests : IDisposable
         _stores.AddStore(tenantId);
         var service = Service(AllowAll);
 
-        var scaled = await service.CreateProductAsync(
+        var scaled = await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 10.999m));
 
         Assert.False(scaled.IsSuccess);
@@ -77,11 +77,11 @@ public sealed class CatalogMoneyStandardTests : IDisposable
 
         // Two decimal places — and the boundary values around the rule — are
         // untouched: exactly what was valid before the standard stays valid.
-        var twoPlaces = await service.CreateProductAsync(
+        var twoPlaces = await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 10.99m));
         Assert.True(twoPlaces.IsSuccess);
         Assert.Equal(10.99m, twoPlaces.Value!.BasePrice);
-        var maximum = await service.CreateProductAsync(
+        var maximum = await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Feast", BasePrice: 9_999_999_999_999_999.99m));
         Assert.True(maximum.IsSuccess);
     }

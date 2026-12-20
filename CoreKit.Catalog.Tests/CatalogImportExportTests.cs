@@ -67,7 +67,7 @@ public sealed class CatalogImportExportTests : IDisposable
         string? description = null)
     {
         SetupTenant(tenantId);
-        var result = await Service(AllowAll).CreateProductAsync(
+        var result = await CatalogSeed.CreateProductAsync(Service(AllowAll),
             new CreateCatalogProductRequest(name, Description: description, BasePrice: basePrice));
         Assert.True(result.IsSuccess);
         return result.Value!;

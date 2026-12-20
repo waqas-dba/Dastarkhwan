@@ -137,7 +137,14 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     // set = paused until the owner resumes, a future instant = auto-
     // resume then. Lifecycle Status is untouched by a pause.
     DateTime? PausedAtUtc = null, DateTime? PausedUntilUtc = null,
-    Guid? ConcurrencyStamp = null)
+    Guid? ConcurrencyStamp = null,
+    // Printer module MVP (2026-12-19): the branch print policy, appended —
+    // written only through the dedicated print-settings operation, never
+    // the profile replace. Defaults preserve pre-printer behaviour:
+    // printing on, logo on, no footer text (the receipt prints its
+    // built-in thank-you line).
+    bool ReceiptPrintingEnabled = true, bool KitchenPrintingEnabled = true,
+    bool ShowLogoOnReceipt = true, string? ReceiptFooterText = null)
 {
     /// <summary>True while the manual pause is in force right now
     /// (OB-14). Derived from the two instants — never stored — so an
@@ -376,6 +383,27 @@ public sealed record UpdateBranchPaymentMethodsRequest(bool CashAtCounterEnabled
 /// moves a session already open. Range 1–720 hours; the default is 12.
 /// </summary>
 public sealed record UpdateBranchSessionSettingsRequest(int TableSessionLifetimeHours);
+
+/// <summary>
+/// One branch's print policy (printer module MVP, 2026-12-19): whether
+/// the customer receipt and the kitchen ticket may be printed for this
+/// branch, whether the store logo shows on the receipt, and the optional
+/// footer line printed at the bottom of the receipt (≤120 characters;
+/// null = the built-in thank-you line). Branch policy only — paper
+/// width is a per-device fact and never lives here. Carried by its OWN
+/// dedicated operation (STR-SEC-008), never the profile replace; every
+/// existing branch reads the defaults (all on, no footer).
+/// </summary>
+public sealed record BranchPrintSettingsDto(Guid BranchId,
+    bool ReceiptPrintingEnabled, bool KitchenPrintingEnabled,
+    bool ShowLogoOnReceipt, string? ReceiptFooterText);
+
+/// <summary>Full replace of a branch's print policy (see
+/// <see cref="BranchPrintSettingsDto"/>). A null or blank footer CLEARS
+/// the saved footer back to the built-in thank-you line.</summary>
+public sealed record UpdateBranchPrintSettingsRequest(bool ReceiptPrintingEnabled,
+    bool KitchenPrintingEnabled, bool ShowLogoOnReceipt,
+    string? ReceiptFooterText = null);
 
 /// <summary>
 /// One ordering channel a branch can be configured for (ST-07). The four values are
@@ -1588,6 +1616,25 @@ public interface IStoreService
 
     Task<StoreResult<StoreBranchDto>> UpdateBranchSessionSettingsAsync(Guid branchId, UpdateBranchSessionSettingsRequest request, CancellationToken ct = default);
 
+    // Branch print settings (printer module MVP, 2026-12-19): the
+    // dedicated operation for the branch print policy. The READ admits
+    // store.view | orders.view | kitchen.view (branch-guarded) so the
+    // cashier/kitchen print actions can honour the enabled flags
+    // without store.view — the delivery-settings read precedent. The
+    // WRITE is store.manage | branches.manage for the caller's own
+    // branch (the channels precedent), fresh; a Closed branch is
+    // frozen; a no-change request succeeds without a save or an audit
+    // row. Default bodies keep partial compositions compiling and fail
+    // closed (the dine-in-verification precedent).
+
+    Task<StoreResult<BranchPrintSettingsDto>> GetBranchPrintSettingsAsync(Guid branchId, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<BranchPrintSettingsDto>.Fail(
+            "store.not_found", "Branch was not found.", 404));
+    Task<StoreResult<BranchPrintSettingsDto>> UpdateBranchPrintSettingsAsync(
+        Guid branchId, UpdateBranchPrintSettingsRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<BranchPrintSettingsDto>.Fail(
+            "store.not_found", "Branch was not found.", 404));
+
     // Branch channels (ST-07, STR-FR-017): the dedicated capability operation.
     // Every enable (false → true) requires the channel's entitlement through the
     // ST-02 gate, checked after the fresh-permission guard and before the
@@ -1692,6 +1739,24 @@ public sealed record StoreBranchSummary(Guid BranchId, Guid StoreId, Guid Tenant
     StoreBranchStatus Status, bool IsMain);
 
 /// <summary>
+/// The store/branch display identity a STAFF receipt prints (printer
+/// module MVP, 2026-12-19): logo, the store's and branch's own public
+/// phone copies, the branch address as one formatted line, and the
+/// branch timezone the receipt's date/time renders in. The staff-plane
+/// counterpart of <see cref="StoreReceiptIdentity"/> (which serves the
+/// public receipt by slug): resolved by explicit tenant + branch from
+/// a server-side association (the placed order — never request data),
+/// trusted server callers only. Deliberately NO Guids, no WhatsApp/
+/// email, no configuration: exactly what the printed bill shows, so
+/// the projection can never leak an internal identifier onto paper.
+/// Every field is nullable — an unset logo/phone/address prints as
+/// absent, never invented; BranchTimezone is the branch's configured
+/// zone (Asia/Karachi unless changed).
+/// </summary>
+public sealed record BranchReceiptIdentity(string? StoreLogoUrl, string? StorePhone,
+    string? BranchPhone, string? BranchAddress, string? BranchTimezone);
+
+/// <summary>
 /// Server-side branch resolution for other modules, on the same terms as
 /// <see cref="IStoreResolver"/>: explicit tenant, trusted server callers only, a
 /// missing branch answers null. Resolver inputs must come from server-side
@@ -1709,6 +1774,17 @@ public interface IBranchResolver
         => Task.FromResult<StoreBranchSummary?>(null);
     Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default);
     Task<IReadOnlyList<StoreBranchSummary>> ListBranchesAsync(Guid tenantId, CancellationToken ct = default);
+
+    /// <summary>Printer module MVP: the staff-receipt display identity
+    /// of one branch (see <see cref="BranchReceiptIdentity"/>), on the
+    /// same terms as <see cref="GetBranchAsync"/> — explicit tenant,
+    /// trusted server callers, a missing/foreign branch answers null.
+    /// Default null so existing compositions fail closed (the receipt
+    /// then prints without logo/phones/address, never with invented
+    /// values).</summary>
+    Task<BranchReceiptIdentity?> GetBranchReceiptIdentityAsync(
+        Guid tenantId, Guid branchId, CancellationToken ct = default)
+        => Task.FromResult<BranchReceiptIdentity?>(null);
 }
 
 /// <summary>
@@ -1886,6 +1962,15 @@ public static class StorePermissionNames
     /// (chips/pickers) without store.view. The checker resolves the name;
     /// Store takes no dependency on Catalog.</summary>
     public const string CatalogView = "catalog.view";
+    /// <summary>Orders' view permission, named here only for the branch
+    /// print-settings read (printer module MVP): the cashier printing a
+    /// receipt holds orders.view, not necessarily store.view. The
+    /// checker resolves the name; Store takes no dependency on Orders
+    /// (the <see cref="CatalogView"/> precedent).</summary>
+    public const string OrdersView = "orders.view";
+    /// <summary>Kitchen's view permission, named here only for the
+    /// branch print-settings read — see <see cref="OrdersView"/>.</summary>
+    public const string KitchenView = "kitchen.view";
 }
 
 /// <summary>

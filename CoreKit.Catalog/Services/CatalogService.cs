@@ -571,6 +571,28 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<CatalogProductDto>("catalog.validation", error);
         if (!IsAcceptableImageUrl(request.ImageUrl, scope.TenantId))
             return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
+        // Owner rule 2026-12-16 (F-01): without a category/group, a food
+        // is not created. The group is a menu section; the product and
+        // its placement in that section land in ONE save below, so an
+        // uncategorised product can never persist — the same message the
+        // add-to-menu path already answers. Existing unsectioned foods
+        // are untouched: editing them never passes through here.
+        if (request.SectionId is null || request.SectionId == Guid.Empty)
+            return Fail<CatalogProductDto>("catalog.validation",
+                "Pick a group for this food, or make a new group.");
+        // The section must belong to a menu of the caller's own store; a
+        // foreign section answers exactly like a missing one
+        // (catalog.not_found), and an archived menu accepts no placement.
+        var sectionMenuId = await _db.MenuSections.AsNoTracking()
+            .Where(x => x.Id == request.SectionId.Value)
+            .Join(_db.Menus.AsNoTracking().Where(m => m.StoreId == scope.Store.StoreId),
+                x => x.MenuId, m => m.Id, (x, m) => m.Id)
+            .FirstOrDefaultAsync(ct);
+        if (sectionMenuId == Guid.Empty)
+            return Fail<CatalogProductDto>("catalog.not_found", "Section was not found.", 404);
+        var (menuFailure, menu) = await LoadEditableMenuAsync<CatalogProductDto>(
+            scope, sectionMenuId, ct);
+        if (menuFailure is not null) return menuFailure;
         // Deal (2026-12-15): components resolve against this store before
         // anything is written — same-store standard products only.
         var (dealFailure, dealComponents) = await ResolveDealComponentsAsync<CatalogProductDto>(
@@ -590,8 +612,28 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         };
         _db.Products.Add(row);
         StageDealComponents(row.Id, dealComponents);
+        // The categorising placement, appended after the section's
+        // current items (the AddMenuItemCoreAsync QA-02 append order),
+        // with default availability/channels and no placement price —
+        // the product base price is the price leg, as on the former
+        // create-then-add flow's default placement.
+        var groupOrders = await _db.MenuItems.AsNoTracking()
+            .Where(x => x.MenuId == menu!.Id && x.SectionId == request.SectionId)
+            .Select(x => x.DisplayOrder).ToListAsync(ct);
+        var placement = new CatalogMenuItem
+        {
+            Id = Guid.NewGuid(), MenuId = menu!.Id, SectionId = request.SectionId,
+            ProductId = row.Id,
+            DisplayOrder = groupOrders.Count == 0 ? 0 : groupOrders.Max() + 1,
+            Price = null, Description = null, IsAvailable = true,
+            DineIn = true, Takeaway = true, WhatsAppOrdering = true, Delivery = true,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
+        };
+        _db.MenuItems.Add(placement);
+        TouchMenu(menu!);
         StageAudit(scope.Store.StoreId, "catalog.product_created", "product", row.Id,
             row.IsDeal ? $"deal with {dealComponents.Sum(c => c.Quantity)} items" : null);
+        StageAudit(scope.Store.StoreId, "catalog.menu_item_added", "menu_item", placement.Id, null);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Catalog product {ProductId} created in store {StoreId}.", row.Id, scope.Store.StoreId);
         return CatalogResult<CatalogProductDto>.Success(ToDto(row) with

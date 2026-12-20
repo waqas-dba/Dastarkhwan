@@ -51,8 +51,22 @@ internal static class CatalogSeed
 
         var service = Service(db, tenant, time, actor, stores, tenantStatus);
 
-        var burger = (await service.CreateProductAsync(
-            new CreateCatalogProductRequest("Chicken Burger", BasePrice: 450m))).Value!;
+        // Scenario products are seeded directly (legacy rows): since
+        // F-01 a service create categorises atomically, which would add
+        // placements this scenario's shape does not carry. The burger is
+        // placed in Burgers below; the fries keeps its legacy unsectioned
+        // placement, exactly the pre-rule state under test.
+        var burgerRow = new CatalogProduct
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, StoreId = store.StoreId,
+            Name = "Chicken Burger", BasePrice = 450m, Currency = "PKR",
+            IsActive = true, CreatedAtUtc = time.GetUtcNow().UtcDateTime, CreatedBy = actor
+        };
+        db.Products.Add(burgerRow);
+        await db.SaveChangesAsync();
+        var burger = new CatalogProductDto(burgerRow.Id, tenantId, store.StoreId,
+            burgerRow.Name, null, null, burgerRow.BasePrice, "PKR", true,
+            burgerRow.CreatedAtUtc, null, burgerRow.ConcurrencyStamp);
         var large = (await service.CreateVariantAsync(burger.Id,
             new CreateCatalogVariantRequest("Large", Price: 650m))).Value!;
         var extras = (await service.CreateModifierGroupAsync(burger.Id,
@@ -65,8 +79,17 @@ internal static class CatalogSeed
             new CreateCatalogModifierGroupRequest("Choose a drink", true, 1, 1))).Value!;
         var cola = (await service.CreateModifierAsync(burger.Id, drink.Id,
             new CreateCatalogModifierRequest("Cola", PriceDelta: 60m))).Value!;
-        var fries = (await service.CreateProductAsync(
-            new CreateCatalogProductRequest("Fries", BasePrice: null))).Value!;
+        var friesRow0 = new CatalogProduct
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, StoreId = store.StoreId,
+            Name = "Fries", BasePrice = null, Currency = "PKR",
+            IsActive = true, CreatedAtUtc = time.GetUtcNow().UtcDateTime, CreatedBy = actor
+        };
+        db.Products.Add(friesRow0);
+        await db.SaveChangesAsync();
+        var fries = new CatalogProductDto(friesRow0.Id, tenantId, store.StoreId,
+            friesRow0.Name, null, null, null, "PKR", true,
+            friesRow0.CreatedAtUtc, null, friesRow0.ConcurrencyStamp);
 
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         var section = (await service.CreateSectionAsync(menu.Id,
@@ -127,6 +150,48 @@ internal static class CatalogSeed
             large.Id, cheese.Id, friesMod.Id, cola.Id, branchB, branchC, service);
     }
 
+
+    /// <summary>Test fixture create: since F-01 a food cannot be created
+    /// without a group (owner rule 2026-12-16), so fixtures create the
+    /// food in a shared "Foods" group on the default menu, then remove
+    /// that placement (and the group, when this call created it and it is
+    /// empty again) to restore the legacy unplaced arrange state the
+    /// behaviour tests start from. The categorised create itself is
+    /// covered directly in CatalogGroupRequiredTests. A request that
+    /// already names a group passes through unchanged; when the
+    /// menu/group cannot be reached (permission/entitlement fixtures)
+    /// the request also passes through unchanged, so the create answers
+    /// with its own refusal exactly as before.</summary>
+    public static async Task<CatalogResult<CatalogProductDto>> CreateProductAsync(
+        CatalogService service, CreateCatalogProductRequest request)
+    {
+        if (request.SectionId is not null)
+            return await service.CreateProductAsync(request);
+        var menu = await service.GetDefaultMenuAsync();
+        if (!menu.IsSuccess) return await service.CreateProductAsync(request);
+        var detail = await service.GetMenuAsync(menu.Value!.Id);
+        if (!detail.IsSuccess) return await service.CreateProductAsync(request);
+        var existingSection = detail.Value!.Sections.FirstOrDefault(x => x.Name == "Foods");
+        var section = existingSection
+            ?? (await service.CreateSectionAsync(menu.Value.Id,
+                new CreateCatalogMenuSectionRequest("Foods"))).Value;
+        if (section is null) return await service.CreateProductAsync(request);
+        var created = await service.CreateProductAsync(request with { SectionId = section.Id });
+        if (!created.IsSuccess) return created;
+        var after = await service.GetMenuAsync(menu.Value.Id);
+        var placement = after.Value?.Items.FirstOrDefault(
+            x => x.ProductId == created.Value!.Id && x.SectionId == section.Id);
+        if (placement is not null)
+            await service.RemoveMenuItemAsync(menu.Value.Id, placement.Id);
+        if (existingSection is null)
+        {
+            var remaining = await service.GetMenuAsync(menu.Value.Id);
+            if (remaining.Value is not null
+                && remaining.Value.Items.All(x => x.SectionId != section.Id))
+                await service.DeleteSectionAsync(menu.Value.Id, section.Id);
+        }
+        return created;
+    }
 
     /// <summary>Test fixture add: since 2026-12-16 a food cannot be added
     /// to a menu without a group (owner rule), so fixtures that do not

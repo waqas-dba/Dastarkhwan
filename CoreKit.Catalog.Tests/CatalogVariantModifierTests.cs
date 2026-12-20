@@ -47,7 +47,7 @@ public sealed class CatalogVariantModifierTests : IDisposable
     {
         _tenant.Id = tenantId;
         _stores.AddStore(tenantId);
-        var result = await Service(AllowAll).CreateProductAsync(
+        var result = await CatalogSeed.CreateProductAsync(Service(AllowAll),
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: basePrice));
         Assert.True(result.IsSuccess);
         return result.Value!;

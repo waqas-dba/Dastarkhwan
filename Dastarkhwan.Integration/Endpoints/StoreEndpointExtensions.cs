@@ -244,6 +244,18 @@ public static class StoreEndpointExtensions
         group.MapPut("/branches/{branchId:guid}/session-settings", async (Guid branchId, UpdateBranchSessionSettingsRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.UpdateBranchSessionSettingsAsync(branchId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Branch print settings (printer module MVP): the read admits
+        // store.view | orders.view | kitchen.view so the cashier/kitchen
+        // print actions can honour the enabled flags (the
+        // delivery-settings read precedent); the write is
+        // store.manage | branches.manage own-branch (the channels
+        // precedent). The service re-checks both, branch guard included.
+        group.MapGet("/branches/{branchId:guid}/print-settings", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.GetBranchPrintSettingsAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("store.view", "orders.view", "kitchen.view");
+        group.MapPut("/branches/{branchId:guid}/print-settings", async (Guid branchId, UpdateBranchPrintSettingsRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.UpdateBranchPrintSettingsAsync(branchId, request, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         // Branch dine-in verification (table ordering, 2026-12-16): the
         // area + policy a QR guest's phone location is checked against.
         // Same any-of discipline as the table surface (tables.view |

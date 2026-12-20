@@ -87,7 +87,7 @@ public sealed class CatalogPublicMenuSoldOutTests : IDisposable
                      "Takeaway Platter", "Sold Out Special", "Fries"
                  })
         {
-            var product = (await scenario.Service.CreateProductAsync(
+            var product = (await CatalogSeed.CreateProductAsync(scenario.Service,
                 new CreateCatalogProductRequest(name, BasePrice: 100m))).Value!;
             _productIds[name] = product.Id;
         }

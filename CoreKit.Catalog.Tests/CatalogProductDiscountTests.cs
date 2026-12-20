@@ -217,7 +217,7 @@ public sealed class CatalogProductDiscountTests : IDisposable
         _entitlements.GrantBoolean(scenario.TenantId, StoreFeatureKeys.DigitalMenu);
         var service = scenario.Service;
 
-        var karahi = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var karahi = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Discount Karahi", BasePrice: 1000m,
             DiscountEnabled: true, DiscountType: CatalogDiscountType.Percentage,
             DiscountValue: 20m))).Value!;
@@ -239,7 +239,7 @@ public sealed class CatalogProductDiscountTests : IDisposable
             new CreateCatalogMenuItemRequest(karahi.Id))).Value!;
 
         // A fixed discount larger than the price: free, clamped at zero.
-        var free = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var free = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Free Fries", BasePrice: 200m,
             DiscountEnabled: true, DiscountType: CatalogDiscountType.FixedAmount,
             DiscountValue: 250m))).Value!;
@@ -321,12 +321,15 @@ public sealed class CatalogProductDiscountTests : IDisposable
             _db, _tenant, _time, _actor, _stores, _lookup, _tenantStatus, publish: false);
         var service = scenario.Service;
 
-        var product = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var product = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Karahi", BasePrice: 1000m,
             DiscountEnabled: true, DiscountType: CatalogDiscountType.FixedAmount,
             DiscountValue: 150m))).Value!;
 
-        // Copy carries the discount (and still starts inactive).
+        // Copy carries the discount (and still starts inactive). F-01:
+        // the source sits in a group first, as a merchant's food does.
+        await CatalogSeed.AddItemAsync(service, scenario.MenuId,
+            new CreateCatalogMenuItemRequest(product.Id));
         var copy = await service.CopyProductAsync(product.Id);
         Assert.True(copy.IsSuccess, copy.Failure?.Message);
         Assert.False(copy.Value!.Product.IsActive);

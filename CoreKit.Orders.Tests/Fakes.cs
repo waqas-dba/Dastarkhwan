@@ -204,6 +204,25 @@ public sealed class FakeStoreGateway : IStoreResolver, IBranchResolver
     public Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
         => Task.FromResult(_branches.TryGetValue((tenantId, branchId), out var b) ? b : null);
 
+    /// <summary>Printer module MVP: the staff-receipt display identity
+    /// answered for every registered branch; null (the default) models
+    /// an unwired composition — the receipt prints those lines absent.</summary>
+    public BranchReceiptIdentity? ReceiptIdentity { get; set; }
+
+    public Task<BranchReceiptIdentity?> GetBranchReceiptIdentityAsync(
+        Guid tenantId, Guid branchId, CancellationToken ct = default)
+        => Task.FromResult(_branches.ContainsKey((tenantId, branchId)) ? ReceiptIdentity : null);
+
+    /// <summary>Renames the live store/branch after placement, so a
+    /// test can prove the receipt's snapshot-first names never move.</summary>
+    public void RenameLive(Guid tenantId, Guid branchId, string storeName, string branchName)
+    {
+        if (_stores.TryGetValue(tenantId, out var store))
+            _stores[tenantId] = store with { Name = storeName };
+        if (_branches.TryGetValue((tenantId, branchId), out var branch))
+            _branches[(tenantId, branchId)] = branch with { Name = branchName };
+    }
+
     public Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default)
         => Task.FromResult<StoreBranchSummary?>(_branches.Values.FirstOrDefault(b => b.TenantId == tenantId && b.IsMain));
 

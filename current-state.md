@@ -48,6 +48,12 @@ Everything below the historical sections is dated evidence, not current fact. Th
 
 **Binding wording:** delivery zones per branch are a plan entitlement (`delivery.max_zones_per_branch`); a polygon has at most **100 vertices** (D-160) — "100 configurable delivery polygons" is superseded. Scan-and-order is the table default, waiter activation optional per branch (D-161). Public receipt/status/cancel need the unguessable per-order token, never order-number+phone (D-164).
 
+## Update — 2026-12-19/20 (printer MVP, push-ready)
+
+**Heads at recording:** backend master `da015f7` (P1 round, CI green) with the printer-MVP contract implemented locally on top (`1fa1af1` + this docs change, push-ready, not yet pushed at writing); frontend main `0d12c88` at stack base, then owner commits `99b85f9` + `c64e765` (storefront) landed on main — the local FE stack (`1a96f20` CI-fix for the IA/shell redesign, `9911d1f` printer MVP, `d7fc090` review fixes) must reconcile onto `c64e765`, never overwrite the owner commits.
+
+**Printer MVP (D-172):** browser printing of the customer thermal receipt + kitchen ticket (58mm/80mm device widths). Backend: branch print-policy columns + dedicated print-settings operation + receipt identity projection; additive migration `20261219181624_AddBranchPrintSettings` is **owner-applied** (in-repo only, not applied by tooling). Frontend: print actions, templates, branch/device settings, test print. **Physical bench pending:** no real thermal printer has been tested yet — paper feed/cut, driver margins and auto-print behaviour are unverified on hardware. Production remains NOT READY for the owner gates already recorded above.
+
 ## Historical M0 baseline
 
 | Field | Value |

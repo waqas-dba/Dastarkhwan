@@ -58,7 +58,10 @@ public sealed partial class CatalogService
         // is recreated for the copy on the same menu/section with the same
         // price, descriptions, availability and channel legs, and its branch
         // overrides are recreated against the NEW placement. Placements on
-        // archived menus are skipped — an archived menu accepts no edits.
+        // archived menus are skipped — an archived menu accepts no edits —
+        // and so are legacy UNSECTIONED placements (below): the guard only
+        // proves SOME grouped placement exists, so a mixed-placement food
+        // must not recreate its ungrouped placements for the copy.
         var placements = await _db.MenuItems.AsNoTracking()
             .Where(x => x.ProductId == productId)
             .Include(x => x.BranchOverrides).ToListAsync(ct);
@@ -68,6 +71,15 @@ public sealed partial class CatalogService
         var editableMenus = placementMenus
             .Where(x => x.Status != CatalogMenuStatus.Archived)
             .ToDictionary(x => x.Id);
+        // Owner rule 2026-12-16 (F-01): a copy is a new food, so it must
+        // land in a group like any other create. A source with no grouped
+        // placement on an editable menu (legacy unsectioned/unplaced, or
+        // grouped only on an archived menu) is refused until it is put in
+        // a group — the copy never mints a new uncategorised food. The
+        // source itself stays editable exactly as before.
+        if (!placements.Any(x => x.SectionId is not null && editableMenus.ContainsKey(x.MenuId)))
+            return Fail<CatalogProductDetailDto>("catalog.validation",
+                "Put this food in a group first, then copy it.");
 
         var copy = new CatalogProduct
         {
@@ -135,6 +147,10 @@ public sealed partial class CatalogService
         foreach (var placement in placements)
         {
             if (!editableMenus.TryGetValue(placement.MenuId, out var menu)) continue;
+            // Category-mandatory (F-01): never recreate a placement with
+            // no group. The source's legacy unsectioned placement stays
+            // exactly as it is; only the copy is kept grouped-only.
+            if (placement.SectionId is null) continue;
             var itemCopy = new CatalogMenuItem
             {
                 Id = Guid.NewGuid(), MenuId = placement.MenuId, SectionId = placement.SectionId,
@@ -215,11 +231,21 @@ public sealed partial class CatalogService
         }
         foreach (var item in items)
         {
+            // Category-mandatory (F-01), same rule as product copy: a
+            // copied placement is a food ADDED to the new draft menu, so
+            // it must land in a group. Legacy unsectioned items (and any
+            // item whose section is not on this menu, which previously
+            // fell back to SectionId=null) are skipped rather than
+            // recreated ungrouped in the draft, where they could be
+            // published as-is. The source menu is untouched; the
+            // merchant regroups the food there and copies again, or adds
+            // it to the draft with a group.
+            if (item.SectionId is not { } sid
+                || !sectionMap.TryGetValue(sid, out var mapped)) continue;
             var itemCopy = new CatalogMenuItem
             {
                 Id = Guid.NewGuid(), MenuId = copy.Id,
-                SectionId = item.SectionId is { } sid && sectionMap.TryGetValue(sid, out var mapped)
-                    ? mapped : null,
+                SectionId = mapped,
                 ProductId = item.ProductId, DisplayOrder = item.DisplayOrder,
                 Price = item.Price, Description = item.Description, IsAvailable = item.IsAvailable,
                 DineIn = item.DineIn, Takeaway = item.Takeaway,

@@ -58,7 +58,7 @@ public sealed class CatalogPublishingTests : IDisposable
         _lookup.AddStore(tenantId, store.StoreId, "al-noor", "Al Noor");
         _entitlements.GrantBoolean(tenantId, StoreFeatureKeys.DigitalMenu);
         var service = Service();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: basePrice))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
@@ -226,7 +226,7 @@ public sealed class CatalogPublishingTests : IDisposable
         _lookup.AddStore(tenantId, store.StoreId, "al-noor", "Al Noor");
         _entitlements.GrantBoolean(tenantId, StoreFeatureKeys.DigitalMenu);
         var service = Service();
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Mint Margarita", BasePrice: null))).Value!;
         var regular = (await service.CreateVariantAsync(drink.Id,
             new CreateCatalogVariantRequest("Regular", Price: 300m))).Value!;
@@ -267,7 +267,7 @@ public sealed class CatalogPublishingTests : IDisposable
         var (_, menu, product) = await SetupAsync();
         var service = Service();
         var second = (await service.CreateMenuAsync(new CreateCatalogMenuRequest("Breakfast"))).Value!;
-        var fries = (await service.CreateProductAsync(
+        var fries = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
         await CatalogSeed.AddItemAsync(service, second.Id, new CreateCatalogMenuItemRequest(fries.Id));
 
@@ -332,7 +332,7 @@ public sealed class CatalogPublishingTests : IDisposable
         Assert.Equal(422, empty.Failure.HttpStatus);
 
         // An item with no price anywhere (no base, no item price, no variants).
-        var priceless = (await service.CreateProductAsync(
+        var priceless = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Mystery Dish", BasePrice: null))).Value!;
         await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(priceless.Id));
         var unpriceable = await service.PublishMenuAsync(menu.Id);
@@ -366,7 +366,7 @@ public sealed class CatalogPublishingTests : IDisposable
     {
         var (_, menu, _) = await SetupAsync();
         var service = Service();
-        var hidden = (await service.CreateProductAsync(
+        var hidden = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Secret Dish", BasePrice: 300m))).Value!;
         var section = (await service.CreateSectionAsync(menu.Id,
             new CreateCatalogMenuSectionRequest("Hidden Section"))).Value!;

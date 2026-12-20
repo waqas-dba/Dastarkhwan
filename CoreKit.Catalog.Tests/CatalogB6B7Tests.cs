@@ -50,11 +50,11 @@ public sealed class CatalogB6B7Tests : IDisposable
         var store = _stores.AddStore(tenantId);
         var branch = _stores.AddBranch(tenantId, store.StoreId);
         var service = Service(AllowAll);
-        var sized = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var sized = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Pizza", Description: "Wood-fired, hand-tossed", BasePrice: 900m))).Value!;
         await service.CreateVariantAsync(sized.Id, new CreateCatalogVariantRequest("Small", Price: 700m));
         await service.CreateVariantAsync(sized.Id, new CreateCatalogVariantRequest("Large", Price: 1200m));
-        var plain = (await service.CreateProductAsync(new CreateCatalogProductRequest(
+        var plain = (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
             "Fries", Description: "Crispy potato fries", BasePrice: 250m))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         var sizedItem = (await CatalogSeed.AddItemAsync(service, menu.Id,

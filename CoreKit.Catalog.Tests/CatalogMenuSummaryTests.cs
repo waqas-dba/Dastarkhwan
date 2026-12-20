@@ -74,7 +74,7 @@ public sealed class CatalogMenuSummaryTests : IDisposable
     {
         var tenantId = SetupStore();
         var service = Service();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: 450m))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
@@ -112,7 +112,7 @@ public sealed class CatalogMenuSummaryTests : IDisposable
     {
         var tenantId = SetupStore();
         var service = Service();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: 450m))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
@@ -136,7 +136,7 @@ public sealed class CatalogMenuSummaryTests : IDisposable
     {
         var tenantId = SetupStore();
         var service = Service();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         // Legacy unsectioned placement seeded directly (AddMenuItem refuses
@@ -162,12 +162,12 @@ public sealed class CatalogMenuSummaryTests : IDisposable
     {
         var tenantId = SetupStore();
         var service = Service();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: 450m))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
         await service.PublishMenuAsync(menu.Id);
-        var fries = (await service.CreateProductAsync(
+        var fries = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
         await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(fries.Id));
 

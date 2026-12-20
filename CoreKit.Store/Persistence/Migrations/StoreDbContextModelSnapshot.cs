@@ -652,6 +652,9 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<bool>("IsMain")
                         .HasColumnType("boolean");
 
+                    b.Property<bool>("KitchenPrintingEnabled")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("Landmark")
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
@@ -690,6 +693,16 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<string>("Province")
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
+
+                    b.Property<string>("ReceiptFooterText")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
+
+                    b.Property<bool>("ReceiptPrintingEnabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("ShowLogoOnReceipt")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Status")
                         .IsRequired()

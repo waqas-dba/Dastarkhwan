@@ -81,6 +81,59 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
             .FirstOrDefaultAsync(ct);
 
+    // Staff-receipt identity (printer module MVP): the display facts a
+    // printed bill carries, composed from the branch row and its store
+    // in one explicit-tenant read — same discipline as GetBranchAsync
+    // (foreign ≡ missing, null). The branch's phone is its OWN copy
+    // (C-A07, no store fallback); the store phone is the store's own.
+    // No lifecycle leg: a historical order's receipt keeps printing
+    // its branch's identity after the branch closes, exactly like the
+    // table-name read below.
+    public async Task<BranchReceiptIdentity?> GetBranchReceiptIdentityAsync(
+        Guid tenantId, Guid branchId, CancellationToken ct = default)
+    {
+        var row = await (from branch in _db.Branches.AsPlatformAdmin().AsNoTracking()
+                         join store in _db.Stores.AsPlatformAdmin().AsNoTracking()
+                             on new { branch.StoreId, branch.TenantId } equals new { StoreId = store.Id, store.TenantId }
+                         where branch.TenantId == tenantId && branch.Id == branchId
+                         select new
+                         {
+                             store.LogoUrl,
+                             StorePhone = store.Phone,
+                             BranchPhone = branch.Phone,
+                             branch.Building, branch.Street, branch.Locality, branch.Landmark,
+                             branch.City, branch.District, branch.Province, branch.PostalCode,
+                             branch.Country, branch.Timezone
+                         })
+            .FirstOrDefaultAsync(ct);
+        if (row is null) return null;
+        return new BranchReceiptIdentity(row.LogoUrl, row.StorePhone, row.BranchPhone,
+            FormatBranchAddress(row.Building, row.Street, row.Locality, row.Landmark,
+                row.City, row.District, row.Province, row.PostalCode, row.Country),
+            row.Timezone);
+    }
+
+    /// <summary>The branch address as the one line a receipt prints:
+    /// the structured parts in postal order, blanks skipped, joined
+    /// with ", ". The country prints only when it is not PK (the
+    /// launch market — every local receipt would otherwise carry a
+    /// redundant line). All parts blank answers null: no address is
+    /// printed rather than an invented one.</summary>
+    internal static string? FormatBranchAddress(string? building, string? street,
+        string? locality, string? landmark, string? city, string? district,
+        string? province, string? postalCode, string? country)
+    {
+        var parts = new[] { building, street, locality, landmark, city, district, province, postalCode }
+            .Select(part => part?.Trim())
+            .Where(part => !string.IsNullOrEmpty(part))
+            .ToList();
+        var countryCode = country?.Trim();
+        if (!string.IsNullOrEmpty(countryCode)
+            && !string.Equals(countryCode, "PK", StringComparison.OrdinalIgnoreCase))
+            parts.Add(countryCode);
+        return parts.Count == 0 ? null : string.Join(", ", parts);
+    }
+
     public async Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)

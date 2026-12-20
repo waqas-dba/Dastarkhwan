@@ -1957,8 +1957,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return branchGuard;
         var branch = await _branches.GetBranchAsync(order.TenantId, order.BranchId, ct);
         var store = await _stores.GetStoreByTenantAsync(order.TenantId, ct);
+        // Printer module MVP: the branch's current display identity for
+        // the printed bill (logo/phones/address/timezone), through
+        // Store's narrow staff-scoped resolver. Null (unwired/foreign)
+        // prints those lines absent — never invented.
+        var identity = await _branches.GetBranchReceiptIdentityAsync(order.TenantId, order.BranchId, ct);
         return OrdersResult<OrderReceiptDto>.Success(new OrderReceiptDto(
-            order.Id, order.OrderNumber, order.BranchId, branch?.Name ?? string.Empty,
+            // Snapshot-first (printer module MVP): the branch name AS
+            // SOLD, so a reprint after a rename matches the original;
+            // the live name is only the pre-snapshot fallback.
+            order.Id, order.OrderNumber, order.BranchId,
+            order.BranchNameSnapshot ?? branch?.Name ?? string.Empty,
             store?.Slug ?? string.Empty, order.Channel, order.OrderType,
             order.OrderStatus, order.PaymentStatus, await ComposedFulfillmentAsync(order, ct),
             order.CustomerName, order.CustomerPhone, order.DeliveryAddress, order.Notes,
@@ -1974,7 +1983,19 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 .Select(p => new OrderPaymentDto(p.Id, p.OrderId, p.Method, p.Amount, p.Status,
                     p.RecordedByUserId, p.Reference, p.CreatedAtUtc)).ToArray(),
             order.PaymentIntent,
-            await ResolveTableNameAsync(order, ct)));
+            await ResolveTableNameAsync(order, ct),
+            // Printer module MVP, appended: store name snapshot-first
+            // (live name only as the pre-snapshot fallback), section
+            // and delivery instructions from the order snapshots, then
+            // the branch display identity resolved above.
+            order.StoreNameSnapshot ?? store?.Name,
+            order.SectionNameSnapshot,
+            order.DeliveryInstructions,
+            identity?.StoreLogoUrl,
+            identity?.StorePhone,
+            identity?.BranchPhone,
+            identity?.BranchAddress,
+            identity?.BranchTimezone));
     }
 
     /// <summary>The kitchen queue cap (ORD-17 F-8): the oldest 100 live

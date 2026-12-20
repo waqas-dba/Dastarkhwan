@@ -62,7 +62,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         _lookup.AddStore(_tenantId, store.StoreId, "al-noor", "Al Noor");
         _entitlements.GrantBoolean(_tenantId, StoreFeatureKeys.DigitalMenu);
         var service = Service();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Chicken Burger", BasePrice: basePrice))).Value!;
         var menu = (await service.GetDefaultMenuAsync()).Value!;
         return (menu, product);
@@ -86,7 +86,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         Assert.Equal(0, first.DisplayOrder);
         Assert.Equal(1, second.DisplayOrder);
 
-        var other = (await service.CreateProductAsync(
+        var other = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
         var item1 = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, first.Id))).Value!;
@@ -158,9 +158,9 @@ public sealed class CatalogP4P7Tests : IDisposable
             new CreateCatalogMenuSectionRequest("Burgers"))).Value!;
         var drinks = (await service.CreateSectionAsync(menu.Id,
             new CreateCatalogMenuSectionRequest("Drinks"))).Value!;
-        var fries = (await service.CreateProductAsync(
+        var fries = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Fries", BasePrice: 200m))).Value!;
-        var cola = (await service.CreateProductAsync(
+        var cola = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Cola", BasePrice: 100m))).Value!;
         var item1 = (await CatalogSeed.AddItemAsync(service, menu.Id,
             new CreateCatalogMenuItemRequest(product.Id, burgers.Id))).Value!;
@@ -283,7 +283,7 @@ public sealed class CatalogP4P7Tests : IDisposable
         var (menu, product) = await SetupAsync();
         var service = Service();
         await CatalogSeed.AddItemAsync(service, menu.Id, new CreateCatalogMenuItemRequest(product.Id));
-        var mystery = (await service.CreateProductAsync(
+        var mystery = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Mystery Dish", BasePrice: null))).Value!;
         var group = (await service.CreateModifierGroupAsync(mystery.Id,
             new CreateCatalogModifierGroupRequest("Pick two", true, 2, 2))).Value!;

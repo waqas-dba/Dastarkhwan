@@ -52,7 +52,7 @@ public sealed class CatalogBranchVariantPriceTests : IDisposable
         var branchB = _stores.AddBranch(tenantId, store.StoreId);
         var service = Service();
 
-        var pizza = (await service.CreateProductAsync(
+        var pizza = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Pizza", BasePrice: 500m))).Value!;
         var large = (await service.CreateVariantAsync(pizza.Id,
             new CreateCatalogVariantRequest("Large", 900m))).Value!;
@@ -117,7 +117,7 @@ public sealed class CatalogBranchVariantPriceTests : IDisposable
         _tenant.Id = tenantId;
         var store = _stores.AddStore(tenantId);
         var service = Service();
-        var pizza = (await service.CreateProductAsync(
+        var pizza = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Pizza", BasePrice: 500m))).Value!;
         var large = (await service.CreateVariantAsync(pizza.Id,
             new CreateCatalogVariantRequest("Large", 900m))).Value!;

@@ -61,7 +61,7 @@ public sealed class CatalogBulkEditTests : IDisposable
         bool isAvailable = true, Guid? sectionId = null)
     {
         var service = Service();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest(name, BasePrice: basePrice))).Value!;
         var item = (await CatalogSeed.AddItemAsync(service, menuId,
             new CreateCatalogMenuItemRequest(product.Id, sectionId, Price: itemPrice,

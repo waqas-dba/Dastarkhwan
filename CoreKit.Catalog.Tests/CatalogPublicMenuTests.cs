@@ -111,7 +111,7 @@ public sealed class CatalogPublicMenuTests : IDisposable
         // resolved).
         var scenario = await BuildAsync(publish: false);
         var service = scenario.Service;
-        var drink = (await service.CreateProductAsync(
+        var drink = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Mint Margarita", BasePrice: null))).Value!;
         var small = (await service.CreateVariantAsync(drink.Id,
             new CreateCatalogVariantRequest("Small", Price: 250m))).Value!;
@@ -156,9 +156,9 @@ public sealed class CatalogPublicMenuTests : IDisposable
         // variants stays excluded; a base-priced sibling is unaffected.
         var scenario = await BuildAsync(publish: false);
         var service = scenario.Service;
-        var priced = (await service.CreateProductAsync(
+        var priced = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Loaded Fries", BasePrice: 200m))).Value!;
-        var unpriced = (await service.CreateProductAsync(
+        var unpriced = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest("Mystery Dish", BasePrice: null))).Value!;
         var pricedItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
             new CreateCatalogMenuItemRequest(priced.Id))).Value!;

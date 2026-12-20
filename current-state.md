@@ -97,6 +97,16 @@ live retest, physical printer bench).
 
 **Printing module (D-173, superseding D-172's no-new-module leg):** `CoreKit.Printing` (+ Contracts) owns branch print policy (`printing.PRN_BranchPrintSettings`, no row = defaults; audit `printing.PRN_PrintingAuditLogs` preserving `branch.print_settings_updated`) and the receipt/kitchen print documents. Endpoints `GET|PUT /printing/branches/{id}/settings`, `GET /printing/orders/{id}/receipt-document` (orders.view), `GET /printing/orders/{id}/kitchen-document` (kitchen.view|orders.view, own-branch; kitchen DTO structurally has no phone/address/money, customer DTO no prep notes/discount reason). Store print columns/operation/DTO fields removed; staff `GET /orders/{id}/receipt` and public token receipt unchanged. FE print actions render from the Printing documents; templates/58/80mm/device prefs/test print preserved. **Migration sequence (owner-applied, in this order):** Printing `20261220063417_InitialPrintingModule` (guarded backfill of non-default policy) THEN Store `20261220063520_RemoveBranchPrintSettingsColumns` (DROP COLUMN IF EXISTS ×4); `20261219181624_AddBranchPrintSettings` preserved but superseded — do not apply it alone. Policied tables 75 → 77, ten module schemas. **Physical bench pending** (unchanged); production remains NOT READY for the owner gates already recorded.
 
+## Update — 2026-12-20 (Feature Flag registry and admin workflow)
+
+**Code heads:** backend master `52926ff` (Feature Flag registry, service, startup synchronization and paged override endpoint); frontend main `6ecb4ed` (registry-driven platform UI, lifecycle choices, override search and paging). This documentation follow-up is included in the backend push after its code commit. No migration was added.
+
+**Architecture and inventory:** `KnownFeatureFlags` is the code-owned Feature Flag registry; startup synchronizes registered definitions idempotently, creates safe Proposed/off rows, and updates developer-owned metadata without overwriting operational settings. The production registry intentionally has zero definitions because no currently implemented feature was confirmed to require a Feature Flag. `reports.advanced` and `catalog.deals` remain subscription entitlement keys, not registered Feature Flags. Administrators cannot create arbitrary flag keys.
+
+**Enforcement and administration:** unknown/unregistered keys fail closed; lifecycle transitions are stepwise; tenant Allow cannot expose Proposed/InDevelopment functionality; environment restrictions and required subscription entitlements remain independent gates. Feature Flag list summaries use aggregate counts; business overrides are paged and can be filtered by selected tenant. Audit remains append-only. No distributed invalidation dependency was added: the existing process-local cache/time-based refresh remains, so instantaneous cross-instance emergency-stop propagation is not claimed.
+
+**Verification evidence:** `CoreKit.FeatureFlags.Tests` passed `36/36`; `Dastarkhwan.Integration` built with 0 warnings and 0 errors; frontend typecheck passed and focused Feature Flag frontend tests passed `17/17`; both diffs passed `git diff --check`. Full backend solution testing was interrupted before completion. Full frontend `npm run ci` failed with 380 tests across 29 files, including localStorage setup failures and other suite assertions. No authenticated browser journey or live database was available. Independent review found no P0 and confirmed the override count/search fixes. It retained a conditional rollout P1: if production contains manually configured keys absent from the empty registry, those rows remain stored and visible but evaluate off. Production data was not inspected; disposition is needed before rollout.
+
 ## Historical M0 baseline
 
 | Field | Value |
@@ -213,6 +223,7 @@ Only one agent may modify the shared working tree at a time. Routine implementat
 
 | Date | Change | Evidence |
 |---|---|---|
+| 2026-12-20 | Feature Flag registry and administration workflow pushed (backend code `52926ff`, frontend `6ecb4ed`; this docs follow-up records the pushed heads) | Feature Flag tests `36/36`, Integration build 0 warnings/errors, focused FE tests `17/17`, FE typecheck; live DB/browser and full-suite evidence limitations recorded above |
 | 2026-10-23 | M0 baseline inspection findings recorded | User-provided report for commit `9555b8c` |
 | 2026-11-15 | `DK-DOCUMENTATION-SYNC-04` / `FINALIZE-05` / `FINALIZE-06` synchronized core docs around `1c832de`–`c9dbbe12`; removed SharedKernel | Git/source inspection |
 | 2026-11-24 | P0–P9 refactoring baseline verified at `3c562cf` | Build/test run at `3c562cf` |

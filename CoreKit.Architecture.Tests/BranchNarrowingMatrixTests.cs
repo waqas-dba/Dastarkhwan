@@ -133,7 +133,14 @@ public sealed class BranchNarrowingMatrixTests
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|orders.view"] = 2,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|payments.confirm"] = 3,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|catalog.view"] = 1,
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 16,
+        // Printer MVP print-settings read classified 2026-12-20:
+        // store.view/orders.view/kitchen.view holders are narrowed to
+        // their own branch by GuardBranchPrintViewAsync in
+        // StoreService.PrintSettings.cs (branch-only holders denied
+        // other branches; tenant holders pass).
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|kitchen.view"] = 1,
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|orders.view"] = 1,
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 17,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.manage"] = 13,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.view"] = 4,
         ["Dastarkhwan.Integration/Endpoints/TenantEndpointExtensions.cs|tenants.members.read"] = 1,

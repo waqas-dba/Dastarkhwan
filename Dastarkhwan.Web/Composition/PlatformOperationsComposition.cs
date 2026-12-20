@@ -4,7 +4,9 @@ using CoreKit.Identity.Persistence;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Persistence;
+using Dastarkhwan.Web.Media;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace Dastarkhwan.Web.Composition;
 
@@ -27,7 +29,8 @@ public static class PlatformOperationsComposition
     {
         platform.MapGet("/operations/health", async (
             IdentityDbContext identity, TenantDbContext tenant,
-            SubscriptionLifecycleStatus lifecycle, CancellationToken ct) =>
+            SubscriptionLifecycleStatus lifecycle, IFileStorage media,
+            IOptions<MediaOptions> mediaOptions, CancellationToken ct) =>
         {
             // Pending = not yet delivered (includes leased/retrying rows);
             // Failed = dead-lettered (delivery stopped). Both outboxes use
@@ -62,12 +65,37 @@ public static class PlatformOperationsComposition
                 },
                 new LifecycleHealthDto(
                     lifecycle.LastSweepAtUtc, lifecycle.LastProcessedCount,
-                    lifecycle.LastSweepSucceeded, lifecycle.LastFailureKind)));
+                    lifecycle.LastSweepSucceeded, lifecycle.LastFailureKind),
+                // MVP-01: release identity beside health, so the platform
+                // overview can name the running backend build.
+                BuildInfo.Current,
+                // MVP-03 disk-alerting hook: media totals + free disk for
+                // the external monitor to poll/alert on (REL-1 wiring is
+                // the owner's; the numbers live here). Counts/bytes only.
+                await MediaHealthAsync(media, mediaOptions.Value)));
         })
         .WithTags("Platform.Operations")
         .RequirePlatformScopePermission("platform.support.read");
 
         return platform;
+    }
+
+    private static async Task<MediaHealthDto> MediaHealthAsync(IFileStorage media, MediaOptions options)
+    {
+        MediaRootUsage? usage = null;
+        try { usage = await media.GetRootUsageAsync(); }
+        catch (Exception) { /* unknown stays null below */ }
+        long? free = null, total = null;
+        try
+        {
+            var root = (media as LocalFileStorage)?.RootPath ?? options.StoragePath;
+            var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(root))!);
+            free = drive.AvailableFreeSpace;
+            total = drive.TotalSize;
+        }
+        catch (Exception) { /* unknown stays null */ }
+        return new MediaHealthDto(usage?.TotalBytes, usage?.TenantCount,
+            usage?.LargestTenantBytes, options.TenantQuotaBytes, free, total);
     }
 }
 
@@ -82,6 +110,17 @@ public sealed record OutboxHealthDto(string Module, int PendingCount, int Failed
 public sealed record LifecycleHealthDto(DateTime? LastSweepAtUtc, int? LastProcessedCount,
     bool? LastSweepSucceeded, string? LastFailureKind);
 
-/// <summary>The operations health aggregate (D-127, B-20).</summary>
+/// <summary>The operations health aggregate (D-127, B-20). Build is the
+/// MVP-01 release stamp (commit sha + build date, no secrets); null only
+/// on payloads from older builds.</summary>
 public sealed record PlatformOperationsHealthDto(
-    IReadOnlyList<OutboxHealthDto> Outboxes, LifecycleHealthDto SubscriptionLifecycle);
+    IReadOnlyList<OutboxHealthDto> Outboxes, LifecycleHealthDto SubscriptionLifecycle,
+    BuildInfoDto? Build = null, MediaHealthDto? Media = null);
+
+/// <summary>MVP-03 media/disk snapshot: whole-root bytes, tenant count,
+/// largest tenant against the per-tenant quota, and free/total bytes on
+/// the media volume. Null fields mean "could not be read" — unknown is
+/// never reported as healthy zero.</summary>
+public sealed record MediaHealthDto(long? TotalBytes, int? TenantCount,
+    long? LargestTenantBytes, long QuotaBytesPerTenant,
+    long? DiskFreeBytes, long? DiskTotalBytes);

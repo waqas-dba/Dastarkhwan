@@ -33,6 +33,8 @@
     <ProjectReference Include="..\CoreKit.Payments.Contracts\CoreKit.Payments.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Printing\CoreKit.Printing.csproj" />
     <ProjectReference Include="..\CoreKit.Printing.Contracts\CoreKit.Printing.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.FeatureFlags\CoreKit.FeatureFlags.csproj" />
+    <ProjectReference Include="..\CoreKit.FeatureFlags.Contracts\CoreKit.FeatureFlags.Contracts.csproj" />
     <ProjectReference Include="..\Dastarkhwan.Integration\Dastarkhwan.Integration.csproj" />
   </ItemGroup>
 

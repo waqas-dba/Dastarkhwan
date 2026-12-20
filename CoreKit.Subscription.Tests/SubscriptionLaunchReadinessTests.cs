@@ -15,7 +15,7 @@ namespace CoreKit.Subscription.Tests;
 /// name every unset fail-closed key on a plan that would otherwise look
 /// entitled, flag the documented placeholder seed prices until a
 /// platform admin acknowledges them as real, and only call the
-/// catalogue ready when features, a sellable plan with all ten keys
+/// catalogue ready when features, a sellable plan with all twelve keys
 /// explicitly set, confirmed prices and at least one active payment
 /// method are present (further methods are warnings).
 /// </summary>
@@ -88,6 +88,10 @@ public sealed class SubscriptionLaunchReadinessTests : IDisposable
             [KnownEntitlementKeys.StoreCustomDomain] = Bool(KnownEntitlementKeys.StoreCustomDomain, false),
             [KnownEntitlementKeys.StoreMaxEmployeesPerBranch] = Num(KnownEntitlementKeys.StoreMaxEmployeesPerBranch, 5),
             [KnownEntitlementKeys.DeliveryMaxZonesPerBranch] = Num(KnownEntitlementKeys.DeliveryMaxZonesPerBranch, 4),
+            // 2026-12-20 keys: explicit values, as launch readiness
+            // requires (an explicit off is a real plan choice).
+            [KnownEntitlementKeys.ReportsAdvanced] = Bool(KnownEntitlementKeys.ReportsAdvanced, true),
+            [KnownEntitlementKeys.CatalogDeals] = Bool(KnownEntitlementKeys.CatalogDeals, true),
         };
         tweak?.Invoke(entitlements);
         foreach (var row in entitlements.Values) version.Entitlements.Add(row);

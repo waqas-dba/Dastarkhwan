@@ -33,7 +33,14 @@ services:
     # 9 x 50. max_connections=100 (the PostgreSQL default, now explicit)
     # leaves the other half for backup, monitoring and admin access
     # during an incident. Raise both together, never one alone.
-    command: ["postgres", "-c", "max_connections=${PG_MAX_CONNECTIONS:-100}"]
+    # PERF-6 slow-query visibility: statements at/over the threshold are
+    # logged with duration (container logs -> monitoring/log review).
+    # Default 1000 ms; PG_LOG_MIN_DURATION_MS=-1 disables, 0 logs all
+    # (never in production). No query text secrets beyond parameters
+    # PostgreSQL itself logs — keep log access operator-only.
+    command: ["postgres", "-c", "max_connections=${PG_MAX_CONNECTIONS:-100}",
+              "-c", "log_min_duration_statement=${PG_LOG_MIN_DURATION_MS:-1000}",
+              "-c", "log_lock_waits=on"]
     environment:
       POSTGRES_DB: dastarkhwan_db
       POSTGRES_USER: dastarkhwan
@@ -62,6 +69,12 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # MVP-01 build identity (public release facts, never secrets):
+      # deploy-pair.sh builds the tagged image itself; a direct compose
+      # build stamps whatever the operator exports, else "unknown".
+      args:
+        SOURCE_COMMIT: ${DK_BUILD_SHA:-unknown}
+        BUILD_DATE: ${DK_BUILD_DATE:-}
     restart: unless-stopped
     depends_on:
       db:
@@ -146,6 +159,9 @@ services:
       # Max 6 MiB: Caddy caps bodies at 7MB — raise both together or
       # uploads fail silently at the edge (startup validation enforces).
       Media__MaxBytes: ${MEDIA_MAX_BYTES:-5242880}
+      # MVP-03 per-tenant media quota (default 500 MB; no unlimited
+      # value — zero/negative refuses startup). Owner confirms the value.
+      Media__TenantQuotaBytes: ${MEDIA_TENANT_QUOTA_BYTES:-524288000}
       # --- Captcha (optional anti-spam; off unless fully configured) ---
       Identity__Captcha__Mode: ${CAPTCHA_MODE:-Off}
       Identity__Captcha__Provider: ${CAPTCHA_PROVIDER:-turnstile}

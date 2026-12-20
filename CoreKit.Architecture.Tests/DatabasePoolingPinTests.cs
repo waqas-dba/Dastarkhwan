@@ -6,7 +6,7 @@ namespace CoreKit.Architecture.Tests;
 
 /// <summary>
 /// FA-DB-08: Database options (MaxPoolSize et al.) must be honoured by
-/// ALL ten DbContexts with the identical rule (explicit config wins,
+/// ALL eleven DbContexts with the identical rule (explicit config wins,
 /// otherwise cap 50), so Npgsql keeps one shared bounded pool instead
 /// of a capped pool beside an uncapped default-100 pool. This pin fails
 /// if a context's registration drops the shared rule.
@@ -30,6 +30,7 @@ public sealed class DatabasePoolingPinTests
     [InlineData("CoreKit.Orders/Services/OrdersServiceCollectionExtensions.cs")]
     [InlineData("CoreKit.Payments/Services/PaymentsServiceCollectionExtensions.cs")]
     [InlineData("CoreKit.Printing/Services/PrintingServiceCollectionExtensions.cs")]
+    [InlineData("CoreKit.FeatureFlags/Services/FeatureFlagsServiceCollectionExtensions.cs")]
     [InlineData("CoreKit.Store/Services/StoreServiceCollectionExtensions.cs")]
     [InlineData("CoreKit.Subscription/Services/SubscriptionServiceCollectionExtensions.cs")]
     public void Every_context_applies_the_shared_pool_cap(string file)

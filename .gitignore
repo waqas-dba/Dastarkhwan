@@ -2,6 +2,9 @@
 [Dd]ebug/
 [Dd]ebugPublic/
 [Rr]elease/
+# VER-05: release policy docs live in docs/release/ (not build output).
+!docs/release/
+!docs/release/**
 [Rr]eleases/
 bin/
 obj/

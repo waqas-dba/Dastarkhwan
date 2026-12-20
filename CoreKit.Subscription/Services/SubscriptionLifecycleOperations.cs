@@ -281,6 +281,25 @@ public sealed partial class SubscriptionService
                                 row.PendingPlanVersionId = null; row.PendingBillingCycle = null; row.PendingChangeAtUtc = null;
                                 row.PendingChangeRequestedAtUtc = null;
                             }
+                            else if (version.Id != row.PlanVersionId
+                                && await PendingDowngradeBlockAsync(row, version.Id, ct) is { } resnapshotBlock)
+                            {
+                                // ENT same-plan re-snapshot guard: a newer
+                                // version of the SAME plan can still cut
+                                // entitlements below current usage. Hold
+                                // the current version (grandfathered,
+                                // audited) instead of stranding usage —
+                                // the scheduled-change rule, applied to
+                                // re-snapshot. Renewal itself proceeds.
+                                _logger?.LogWarning(
+                                    "Same-plan re-snapshot for tenant {TenantId} held at renewal: {Block}",
+                                    row.TenantId, resnapshotBlock);
+                                await AddAuditAsync(row.TenantId, "subscription.plan_change_blocked",
+                                    "subscription", row.Id, resnapshotBlock, ct);
+                                versionMoveNote = "Plan terms held at the current version: current usage exceeds the newest version.";
+                                version = await _db.PlanVersions.Include(x => x.Plan)
+                                    .FirstOrDefaultAsync(x => x.Id == row.PlanVersionId, ct) ?? version;
+                            }
                             else if (version.Id != row.PlanVersionId)
                             {
                                 var customAgreement = await IsCustomAgreementAsync(row, ct);

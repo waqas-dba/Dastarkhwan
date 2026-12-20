@@ -13,6 +13,8 @@ using CoreKit.Delivery.Persistence;
 using CoreKit.Delivery.Services;
 using CoreKit.Printing.Persistence;
 using CoreKit.Printing.Services;
+using CoreKit.FeatureFlags.Persistence;
+using CoreKit.FeatureFlags.Services;
 using CoreKit.Catalog.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Orders.Services;
@@ -186,6 +188,7 @@ public static class ServiceComposition
             .On<SubscriptionDbContext>()
             .On<DeliveryDbContext>()
             .On<PrintingDbContext>()
+            .On<FeatureFlagsDbContext>()
             .On<StoreDbContext>()
             .On<CatalogDbContext>()
             .On<OrdersDbContext>()
@@ -235,6 +238,9 @@ public static class ServiceComposition
         // Delivery; its order port is the Integration adapter over Orders'
         // payment-facts reader (no DI cycle).
         builder.Services.AddPayments(builder.Configuration);
+        // VER-02: FeatureFlags registers FIRST-CLASS like Printing;
+        // the host environment name is evaluation's environment leg.
+        builder.Services.AddFeatureFlags(builder.Configuration, builder.Environment.EnvironmentName);
         return builder;
     }
 

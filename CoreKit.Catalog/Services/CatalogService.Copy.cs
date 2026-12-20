@@ -40,6 +40,10 @@ public sealed partial class CatalogService
         var source = await ProductRowAsync(scope!, productId, ct);
         if (source is null)
             return Fail<CatalogProductDetailDto>("catalog.not_found", "Product was not found.", 404);
+        // catalog.deals: copying a deal creates a NEW deal.
+        if (source.IsDeal
+            && await EnsureDealsEntitlementAsync<CatalogProductDetailDto>(ct) is { } dealsDenied)
+            return dealsDenied;
 
         var variants = await _db.ProductVariants.AsNoTracking()
             .Where(x => x.ProductId == productId)

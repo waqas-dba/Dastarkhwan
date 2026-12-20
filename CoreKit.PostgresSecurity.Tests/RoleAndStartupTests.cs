@@ -80,6 +80,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             Assert.Equal(8, bySchema["payments"]);
             // Phase 2 Lane B: + activation-token tenant_isolation = 2.
             Assert.Equal(2, bySchema["identity"]);
+            // VER-02: FLG_Features + FLG_TenantOverrides + FLG_AuditLogs.
+            Assert.Equal(3, bySchema["flags"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -87,7 +89,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             SELECT count(*) FROM pg_class cl
             JOIN pg_namespace n ON n.oid = cl.relnamespace
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
-              AND n.nspname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments')
+              AND n.nspname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags')
             """, owner);
         // 58 + R2 assignment history + R2 Payments three tables +
         // identity revoked tokens = 63, + Phase 2 Lane B activation
@@ -107,7 +109,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // (per-account UX state, sub-claim scoped). + Printing
         // PRN_BranchPrintSettings + PRN_PrintingAuditLogs (D-173,
         // tenth schema) = 77 policied.
-        Assert.Equal(77L, (long)(await forced.ExecuteScalarAsync())!);
+        // VER-02: + FLG_Features/FLG_TenantOverrides/FLG_AuditLogs
+        // (eleventh schema, flags) = 80 policied.
+        Assert.Equal(80L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

@@ -35,7 +35,7 @@ namespace CoreKit.Architecture.Tests;
 /// project-reference fence plus this source scan is the proportionate
 /// fence; D-067 records the reasoning.
 ///
-/// ARCH-8: Web references all ten module Contracts directly (the
+/// ARCH-8: Web references all eleven module Contracts directly (the
 /// symmetric set); the pin below fails if any one of them is dropped back
 /// to transitive-only arrival.
 /// </summary>
@@ -55,6 +55,7 @@ public sealed class CrossModuleDbContextSourceScanTests
             ["DeliveryDbContext"] = "CoreKit.Delivery",
             ["PaymentsDbContext"] = "CoreKit.Payments",
             ["PrintingDbContext"] = "CoreKit.Printing",
+            ["FeatureFlagsDbContext"] = "CoreKit.FeatureFlags",
         };
 
     /// <summary>Composition roots allowed to name any module's DbContext.</summary>
@@ -74,6 +75,7 @@ public sealed class CrossModuleDbContextSourceScanTests
         "CoreKit.Delivery", "CoreKit.Delivery.Contracts",
         "CoreKit.Payments", "CoreKit.Payments.Contracts",
         "CoreKit.Printing", "CoreKit.Printing.Contracts",
+        "CoreKit.FeatureFlags", "CoreKit.FeatureFlags.Contracts",
         "Dastarkhwan.Integration", "Dastarkhwan.Web",
     };
 
@@ -131,7 +133,7 @@ public sealed class CrossModuleDbContextSourceScanTests
     }
 
     [Fact]
-    public void Web_references_all_ten_module_contracts_directly()
+    public void Web_references_all_eleven_module_contracts_directly()
     {
         var webProjectPath = Path.Combine(SolutionInventory.SolutionDir, "Dastarkhwan.Web", "Dastarkhwan.Web.csproj");
         Assert.True(File.Exists(webProjectPath), $"Expected Web project file is missing: {webProjectPath}");
@@ -149,6 +151,7 @@ public sealed class CrossModuleDbContextSourceScanTests
             "CoreKit.Delivery.Contracts",
             "CoreKit.Payments.Contracts",
             "CoreKit.Printing.Contracts",
+            "CoreKit.FeatureFlags.Contracts",
         };
 
         // Direct references in the project file (ARCH-8's symmetric set)…
@@ -157,7 +160,7 @@ public sealed class CrossModuleDbContextSourceScanTests
                 $@"ProjectReference Include=""..\{contract}\{contract}.csproj""",
                 webProject, StringComparison.Ordinal);
 
-        // …and the same ten in the boundary matrix's Web row, so the
+        // …and the same eleven in the boundary matrix's Web row, so the
         // evaluated-reference fence and the project file cannot drift apart.
         var allowed = ModuleBoundaryMatrix.ProjectReferenceAllowlist["Dastarkhwan.Web/Dastarkhwan.Web.csproj"];
         foreach (var contract in contracts)

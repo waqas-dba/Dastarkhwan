@@ -2005,6 +2005,20 @@ public static class StoreFeatureKeys
     /// the registry pin covers every known key. Absent = no NEW areas;
     /// saved areas keep working.</summary>
     public const string MaxDeliveryZonesPerBranch = "delivery.max_zones_per_branch";
+
+    /// <summary>Boolean feature (owner 2026-12-20): the tenant's plan
+    /// grants the detailed sales reports. Read at the Integration
+    /// reports endpoints through the entitlement reader, fail closed;
+    /// the basic summary and orders CSV export are never gated by it.
+    /// Mirrored here so the registry pin covers every known key.</summary>
+    public const string ReportsAdvanced = "reports.advanced";
+
+    /// <summary>Boolean feature (owner 2026-12-20): the tenant's plan
+    /// grants creating/publishing NEW deals. Read by Catalog through
+    /// the same fail-closed rule as <see cref="DigitalMenu"/>;
+    /// existing deals are grandfathered (view/edit/deactivate/delete
+    /// and republish of an already-live deal stay open).</summary>
+    public const string CatalogDeals = "catalog.deals";
 }
 
 /// <summary>

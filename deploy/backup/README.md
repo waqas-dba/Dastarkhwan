@@ -56,11 +56,23 @@ RESTORE_CONFIRM=dastarkhwan_db \
 
 It verifies checksums before touching anything, stops the web
 container (compose mode), restores DB (`--clean --if-exists
---no-owner`) and media (replace, so deleted files do not resurrect),
-checks the ten module schemas, restarts web, and prints the
-`dastarkhwan_app` role presence. **Post-RLS-activation restores** must
-additionally re-verify the app role's grants and the RLS policies
-(DEPLOYMENT.md §6) — the script reports, it never changes roles.
+--no-owner --no-privileges`) and media (replace, so deleted files do
+not resurrect), re-grants least-privilege access to `dastarkhwan_app`
+on all ten module schemas — **including `printing`** (D-173;
+`PRN_PrintingAuditLogs` stays append-only) — checks the ten module
+schemas, restarts web, and prints the `dastarkhwan_app` role presence.
+
+**Ownership trap (REL-3):** because the restore runs `--no-owner`,
+every restored object ends up owned by the *restoring* role. The
+target database must therefore be owned by (or the restore run as)
+the role that is meant to own the objects afterwards — in compose
+mode that is `dastarkhwan`; in direct mode set `PGUSER` to the
+intended owner. Restoring as a different role than the app's
+migration/owner role leaves objects the owner cannot alter, which
+surfaces later as migration permission failures. **Post-RLS-
+activation restores** must additionally re-verify the app role's
+grants and the RLS policies (DEPLOYMENT.md §6) — the script
+re-grants table access but never changes role login/password.
 
 Secrets are **not** in the set: keep `.env` in the secrets manager. A
 restore without the matching `TOTP_ENCRYPTION_KEY` loses platform MFA.

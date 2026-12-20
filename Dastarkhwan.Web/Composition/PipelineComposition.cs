@@ -5,6 +5,7 @@ using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Printing.Persistence;
+using CoreKit.FeatureFlags.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
 using CoreKit.Identity.Constants;
@@ -47,7 +48,20 @@ public static class PipelineComposition
         // balancers and orchestrators poll them without credentials. The
         // explicit AllowAnonymous keeps them reachable under the fallback
         // authorization policy.
-        app.MapGet("/health/live", () => Results.Ok(new { status = "live" }))
+        // MVP-01: health carries the build stamp so a probe answer also
+        // names the running release (commit sha only, no secrets).
+        app.MapGet("/health/live", () => Results.Ok(new
+            {
+                status = "live",
+                build = BuildInfo.Current,
+            }))
+            .AllowAnonymous();
+
+        // MVP-01: the running pair identifies itself for support
+        // ("which build is live?"). Public release facts only — service,
+        // version, commit sha, build date; no configuration, host or
+        // secret material ever leaves this endpoint.
+        app.MapGet("/version", () => Results.Ok(BuildInfo.Current))
             .AllowAnonymous();
 
         // FIX (low): unauthenticated and previously made three sequential database round-trips on every call.
@@ -77,6 +91,9 @@ public static class PipelineComposition
             // D-173: ten contexts; readiness probes all ten — a dead
             // Printing database must not report "ready".
             PrintingDbContext printing,
+            // VER-02: eleven contexts; readiness probes all eleven —
+            // a dead FeatureFlags database must not report "ready".
+            FeatureFlagsDbContext featureFlags,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -95,7 +112,8 @@ public static class PipelineComposition
                         orders.Database.CanConnectAsync(timeout.Token),
                         delivery.Database.CanConnectAsync(timeout.Token),
                         payments.Database.CanConnectAsync(timeout.Token),
-                        printing.Database.CanConnectAsync(timeout.Token));
+                        printing.Database.CanConnectAsync(timeout.Token),
+                        featureFlags.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;
@@ -111,7 +129,9 @@ public static class PipelineComposition
                 }
             });
 
-            return reachable ? Results.Ok(new { status = "ready" }) : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            return reachable
+                ? Results.Ok(new { status = "ready", build = BuildInfo.Current })
+                : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
         }).AllowAnonymous();
 
         return app;
@@ -125,6 +145,18 @@ public static class PipelineComposition
         // OPS-02: correlation scope wraps everything, including the
         // exception handler's own log lines.
         app.UseMiddleware<CorrelationIdMiddleware>();
+        // VER-04 follow-up: X-App-Release rides every log scope; the
+        // minimum-release gate blocks only mutating requests from a
+        // too-old client and only when the operator configured a
+        // minimum (unset = never blocks). The ?? string.Empty is
+        // load-bearing: shipped appsettings.json carries the key as
+        // null (gate off), and a null UseMiddleware argument makes
+        // ActivatorUtilities fail to match the (string?) constructor
+        // parameter, crashing startup (final testing D1). Blank is
+        // the middleware's documented gate-off shape.
+        app.UseMiddleware<AppReleaseMiddleware>(
+            app.Configuration[AppReleaseMiddleware.MinimumReleaseConfigKey]
+                ?? string.Empty);
         app.UsePlatformExceptionHandler();
         // PERF-01: compress as early as possible so every downstream
         // response (public menu, staff lists) benefits; registration in
@@ -262,6 +294,12 @@ public static class PipelineComposition
             platform.MapPlatformSupport();
             platform.MapPlatformStoreDomains();
             platform.MapPlatformOperations();
+            // VER-02/VER-03: feature-flag management + module
+            // inventory, inside the same host-restricted platform
+            // group (platform.feature_flags.manage /
+            // platform.support.read respectively).
+            platform.MapPlatformFeatureFlags();
+            platform.MapPlatformModules();
             // FA-DB-01: no pre-check platform scope here - each users
             // endpoint's RequireIdentityAdminOperation filter establishes
             // platform scope only after its operation check passes.
@@ -309,6 +347,7 @@ public static class PipelineComposition
         app.MapCatalog();
         app.MapDelivery();
         app.MapPrinting();
+        app.MapFeatureFlags();
         app.MapPayments();
         app.MapOrders();
         app.MapOrdersPublic();

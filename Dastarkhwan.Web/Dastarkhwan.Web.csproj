@@ -33,6 +33,7 @@
     <ProjectReference Include="..\CoreKit.Orders\CoreKit.Orders.csproj" />
     <ProjectReference Include="..\CoreKit.Delivery\CoreKit.Delivery.csproj" />
     <ProjectReference Include="..\CoreKit.Printing\CoreKit.Printing.csproj" />
+    <ProjectReference Include="..\CoreKit.FeatureFlags\CoreKit.FeatureFlags.csproj" />
     <ProjectReference Include="..\Dastarkhwan.Integration\Dastarkhwan.Integration.csproj" />
     <ProjectReference Include="..\CoreKit.Identity.Contracts\CoreKit.Identity.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Access.Contracts\CoreKit.Access.Contracts.csproj" />
@@ -43,6 +44,7 @@
     <ProjectReference Include="..\CoreKit.Orders.Contracts\CoreKit.Orders.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Delivery.Contracts\CoreKit.Delivery.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Printing.Contracts\CoreKit.Printing.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.FeatureFlags.Contracts\CoreKit.FeatureFlags.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

@@ -57,7 +57,7 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
 /// committed mutation of that tenant's entitlement (and the global generation
 /// when the feature catalogue changes), so the very next read after a plan,
 /// override or suspend change misses the stale entry and re-resolves: freshness
-/// comes from the generations, not from the clock. The 5-minute absolute
+/// comes from the generations, not from the clock. The 60-second absolute
 /// expiration is demoted to a backstop — a memory bound and the freshness floor
 /// for the unwired-tracker composition, where generations never move and the
 /// behaviour is exactly the pre-D-101 TTL-only one. Capturing the pair before
@@ -66,6 +66,17 @@ public readonly record struct StoreBranchLimit(bool IsUnlimited, int Limit)
 /// is never served after the bump. Failures (reader unwired, unavailable, or
 /// throwing) are NOT cached — the next request retries fresh so a transient
 /// Subscription outage does not deny features for the full TTL.
+///
+/// Revocation bound (MVP-04): a cached answer NEVER outlives the
+/// subscription's own time bound — the reader stamps ValidUntilUtc
+/// (period/grace/trial end or scheduled cancellation) and the cache
+/// entry expires at min(TTL, ValidUntilUtc), so time-based expiry
+/// revokes on the first read at/after the bound, not up to a TTL
+/// later. The TTL itself is 60 seconds: it is only the cross-instance
+/// backstop (the generation tracker is in-process; the deployment is
+/// single-instance), bounding a mutation made on another instance to
+/// at most 60 seconds of stale grant. Same-instance mutations revoke
+/// immediately via the generation bump, as before.
 ///
 /// Atomicity note for consumers: the entitlement read CANNOT join Store's
 /// transactions (Subscription answers from its own DbContext), so a limit resolution
@@ -97,7 +108,21 @@ public sealed class StoreEntitlementGate : IStoreEmployeeLimitReader
     // Keyed exactly like the IMemoryCache path — tenant, feature key, and the
     // D-101 generation pair — so both memoisation layers honour the same
     // freshness rule.
-    private readonly Dictionary<(Guid TenantId, string FeatureKey, long TenantGeneration, long GlobalGeneration), EffectiveEntitlementDto?> _localCache = new();
+    private readonly Dictionary<(Guid TenantId, string FeatureKey, long TenantGeneration, long GlobalGeneration), (EffectiveEntitlementDto Dto, DateTime ExpiresAtUtc)> _localCache = new();
+    private readonly TimeProvider _time;
+
+    /// <summary>MVP-04 cross-instance backstop TTL (see class remarks).</summary>
+    internal static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(60);
+
+    /// <summary>MVP-04: how long an answer may be cached — the TTL,
+    /// shortened to the subscription's own ValidUntilUtc bound. Zero or
+    /// negative means do not cache (already at/past the bound).</summary>
+    internal static TimeSpan CacheLifetimeFor(EffectiveEntitlementDto dto, DateTime nowUtc)
+    {
+        if (dto.ValidUntilUtc is not { } validUntil) return CacheTtl;
+        var untilBound = validUntil - nowUtc;
+        return untilBound < CacheTtl ? untilBound : CacheTtl;
+    }
     private readonly ILogger<StoreEntitlementGate>? _logger;
     private readonly EntitlementGenerationTracker? _generations;
 
@@ -116,12 +141,14 @@ public sealed class StoreEntitlementGate : IStoreEmployeeLimitReader
     public StoreEntitlementGate(ISubscriptionEntitlementReader? reader = null,
         IMemoryCache? cache = null,
         ILogger<StoreEntitlementGate>? logger = null,
-        EntitlementGenerationTracker? generations = null)
+        EntitlementGenerationTracker? generations = null,
+        TimeProvider? time = null)
     {
         _reader = reader;
         _cache = cache;
         _logger = logger;
         _generations = generations;
+        _time = time ?? TimeProvider.System;
     }
 
     /// <summary>
@@ -250,8 +277,9 @@ public sealed class StoreEntitlementGate : IStoreEmployeeLimitReader
         // Fallback to the per-instance local cache when IMemoryCache is not supplied
         // (direct test construction). Provides within-scope memoisation so one gate
         // instance performs exactly one reader call per key (STR-NFR-003).
-        if (_cache is null && _localCache.TryGetValue(key, out var localCached))
-            return (localCached, false);
+        if (_cache is null && _localCache.TryGetValue(key, out var localCached)
+            && localCached.ExpiresAtUtc > _time.GetUtcNow().UtcDateTime)
+            return (localCached.Dto, false);
 
         EffectiveEntitlementDto? dto = null;
         if (_reader is not null)
@@ -282,13 +310,15 @@ public sealed class StoreEntitlementGate : IStoreEmployeeLimitReader
         // etc.) is legitimate plan state, not a failure, and is cached as usual.
         if (dto is not null)
         {
-            if (_cache is not null)
+            // MVP-04: never cache past the subscription's time bound.
+            var nowUtc = _time.GetUtcNow().UtcDateTime;
+            var lifetime = CacheLifetimeFor(dto, nowUtc);
+            if (lifetime > TimeSpan.Zero)
             {
-                _cache.Set(key, dto, TimeSpan.FromMinutes(5));
-            }
-            if (_cache is null)
-            {
-                _localCache[key] = dto;
+                if (_cache is not null)
+                    _cache.Set(key, dto, lifetime);
+                else
+                    _localCache[key] = (dto, nowUtc + lifetime);
             }
         }
 

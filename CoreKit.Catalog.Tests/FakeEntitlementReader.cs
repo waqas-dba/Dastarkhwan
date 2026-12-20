@@ -13,16 +13,22 @@ public sealed class FakeEntitlementReader(bool granted = true) : ISubscriptionEn
 {
     public bool Granted { get; set; } = granted;
 
+    /// <summary>Keys denied even while <see cref="Granted"/> (per-key
+    /// gates such as catalog.deals, 2026-12-20).</summary>
+    public HashSet<string> DeniedKeys { get; } = new(StringComparer.Ordinal);
+
+    private bool Grants(string featureKey) => Granted && !DeniedKeys.Contains(featureKey);
+
     public Task<EffectiveEntitlementDto> GetEntitlementAsync(
         Guid tenantId, string featureKey, CancellationToken ct = default)
-        => Task.FromResult(Granted
+        => Task.FromResult(Grants(featureKey)
             ? new EffectiveEntitlementDto(featureKey, EntitlementType.Boolean,
                 Configured: true, Unlimited: false, BooleanValue: true, NumericValue: null)
             : new EffectiveEntitlementDto(featureKey, EntitlementType.Boolean,
                 Configured: false, Unlimited: false, BooleanValue: null, NumericValue: null));
 
     public Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
-        => Task.FromResult(Granted);
+        => Task.FromResult(Grants(featureKey));
 
     public Task<decimal?> GetNumericLimitAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
         => Task.FromResult<decimal?>(null);

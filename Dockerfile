@@ -11,14 +11,25 @@ WORKDIR /src
 # Its project references pull in exactly the module projects it needs, so the test
 # projects in Dastarkhwan.slnx are not built into the image.
 COPY . .
+# MVP-01 build identity: scripts/deploy-pair.sh passes the backend git
+# sha + build date; they stamp the assembly informational version
+# ("1.0.0+<sha>") so /version and health can name the running release.
+# Public release facts only — never pass a secret as a build arg.
+ARG SOURCE_COMMIT=unknown
+ARG BUILD_DATE=
 RUN dotnet publish Dastarkhwan.Web/Dastarkhwan.Web.csproj \
       --configuration Release \
       --output /app/publish \
-      /p:UseAppHost=false
+      /p:UseAppHost=false \
+      /p:InformationalVersion="1.0.0+${SOURCE_COMMIT}"
 
 # ---- Runtime stage ----
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
+ARG SOURCE_COMMIT=unknown
+ARG BUILD_DATE=
+ENV DK_BUILD_SHA=${SOURCE_COMMIT} \
+    DK_BUILD_DATE=${BUILD_DATE}
 
 # curl is installed only so the container healthcheck can probe GET /health/live.
 RUN apt-get update \

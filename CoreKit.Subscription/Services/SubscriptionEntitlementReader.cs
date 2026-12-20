@@ -1,3 +1,4 @@
+using CoreKit.Access.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Persistence;
@@ -5,7 +6,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CoreKit.Subscription.Services;
 
-public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, TimeProvider time) : ISubscriptionEntitlementReader, ISubscriptionStateReader
+public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, TimeProvider time,
+    IRlsSystemScope? rls = null) : ISubscriptionEntitlementReader, ISubscriptionStateReader
 {
     /// <summary>
     /// OB-02: the tenant's subscription state in one explicit-tenant read.
@@ -23,6 +25,12 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
     public async Task<SubscriptionStateSummaryDto> GetStateSummaryAsync(
         Guid tenantId, CancellationToken ct = default)
     {
+        // ENT (WhatsApp RLS-scope 404): explicit-tenant read — enter
+        // THAT tenant's RLS scope, or an anonymous caller (public
+        // WhatsApp handoff) reads zero rows under RLS and every
+        // entitled store answers the generic 404. Narrowing only;
+        // disposed with the read.
+        using var tenantScope = rls?.EnterTenant(tenantId);
         var now = time.GetUtcNow().UtcDateTime;
         // Platform/system operation: cross-tenant by design, explicit
         // TenantId predicate scopes the read (the reader precedent above).
@@ -74,6 +82,12 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
 
     public async Task<EffectiveEntitlementDto> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
     {
+        // ENT (WhatsApp RLS-scope 404): explicit-tenant read — enter
+        // THAT tenant's RLS scope, or an anonymous caller (public
+        // WhatsApp handoff) reads zero rows under RLS and every
+        // entitled store answers the generic 404. Narrowing only;
+        // disposed with the read.
+        using var tenantScope = rls?.EnterTenant(tenantId);
         var key = featureKey.Trim().ToLowerInvariant();
         // Platform/system operation: cross-tenant by design (permission-guarded).
         // This reader is called with an explicit tenant id by server-side consumers whose
@@ -86,6 +100,9 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             .FirstOrDefaultAsync(ct);
         if (subscription is null || !IsEntitled(subscription, time.GetUtcNow().UtcDateTime))
             return WithDisplay(new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null), null, null);
+        // MVP-04: stamp the time bound on every entitled answer so
+        // caching consumers expire with the subscription, not after it.
+        var validUntil = EntitlementValidUntilUtc(subscription);
 
         // Plain single-table lookups only (D-036). D-031 originally projected the feature,
         // plan entitlement and override in ONE combined query via correlated FirstOrDefault()
@@ -105,7 +122,7 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             .Select(x => new { x.Type, x.Name, x.Unit })
             .FirstOrDefaultAsync(ct);
         if (feature is null)
-            return WithDisplay(new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null), null, null);
+            return WithDisplay(new EffectiveEntitlementDto(key, EntitlementType.Boolean, false, false, false, null, ValidUntilUtc: validUntil), null, null);
         var featureType = (EntitlementType?)feature.Type;
         var plan = await db.PlanEntitlements.AsNoTracking()
             .Where(p => p.PlanVersionId == subscription.PlanVersionId && p.FeatureKey == key)
@@ -116,10 +133,10 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             .Select(o => new { o.Unlimited, o.BooleanValue, o.NumericValue })
             .FirstOrDefaultAsync(ct);
         if (over is not null)
-            return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, true, over.Unlimited, over.BooleanValue, over.NumericValue, EntitlementSources.Override), feature.Name, feature.Unit);
+            return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, true, over.Unlimited, over.BooleanValue, over.NumericValue, EntitlementSources.Override, ValidUntilUtc: validUntil), feature.Name, feature.Unit);
         if (plan is not null)
-            return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, true, plan.Unlimited, plan.BooleanValue, plan.NumericValue, EntitlementSources.Plan), feature.Name, feature.Unit);
-        return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, false, false, null, null), feature.Name, feature.Unit);
+            return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, true, plan.Unlimited, plan.BooleanValue, plan.NumericValue, EntitlementSources.Plan, ValidUntilUtc: validUntil), feature.Name, feature.Unit);
+        return WithDisplay(new EffectiveEntitlementDto(key, featureType.Value, false, false, null, null, ValidUntilUtc: validUntil), feature.Name, feature.Unit);
     }
 
     /// <summary>OB-10: plain display name + unit on the effective
@@ -163,6 +180,12 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
 
     public async Task<SubscriptionStatus?> GetStatusAsync(Guid tenantId, CancellationToken ct = default)
     {
+        // ENT (WhatsApp RLS-scope 404): explicit-tenant read — enter
+        // THAT tenant's RLS scope, or an anonymous caller (public
+        // WhatsApp handoff) reads zero rows under RLS and every
+        // entitled store answers the generic 404. Narrowing only;
+        // disposed with the read.
+        using var tenantScope = rls?.EnterTenant(tenantId);
         var now = time.GetUtcNow().UtcDateTime;
         // Platform/system operation: cross-tenant by design (permission-guarded).
         var row = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking().Where(x => x.TenantId == tenantId)
@@ -190,6 +213,30 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             return row.CurrentPeriodEndsAtUtc!.Value.AddDays(row.GracePeriodDays + row.GraceExtensionDays) > now
                 ? SubscriptionStatus.PastDue : SubscriptionStatus.Expired;
         return row.Status;
+    }
+
+    /// <summary>MVP-04: when this row's entitlement ends on time alone —
+    /// the same horizon IsEntitled evaluates (period/trial end plus
+    /// grace + banked extension for unswept Active/Trialing rows; the
+    /// stored grace end for PastDue), capped by a scheduled
+    /// cancellation. Null only when the row carries no end at all.</summary>
+    internal static DateTime? EntitlementValidUntilUtc(TenantSubscription row)
+    {
+        var graceDays = row.GracePeriodDays + row.GraceExtensionDays;
+        DateTime? horizon = row.Status switch
+        {
+            SubscriptionStatus.Active => row.CurrentPeriodEndsAtUtc is { } periodEnd
+                ? (graceDays > 0 ? periodEnd.AddDays(graceDays) : periodEnd)
+                : null,
+            SubscriptionStatus.Trialing => row.TrialEndsAtUtc is { } trialEnd
+                ? (graceDays > 0 ? trialEnd.AddDays(graceDays) : trialEnd)
+                : null,
+            SubscriptionStatus.PastDue => row.GraceEndsAtUtc,
+            _ => null,
+        };
+        if (row.CancelAtUtc is { } cancelAt && (horizon is null || cancelAt < horizon))
+            horizon = cancelAt;
+        return horizon;
     }
 
     private static bool IsEntitled(TenantSubscription row, DateTime now)

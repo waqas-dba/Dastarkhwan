@@ -387,25 +387,37 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// Boolean false, numeric zero — exactly like StoreEntitlementGate.HasFeatureAsync.
     /// Before D-146F this helper had no call sites and checked Configured only, so
     /// a tenant with no subscription at all could build and publish a menu.</summary>
-    private async Task<CatalogResult<T>?> EnsureEntitlementAsync<T>(string featureKey, CancellationToken ct)
+    private async Task<bool> HasEntitlementAsync(string featureKey, CancellationToken ct)
     {
-        if (IsSystemCall) return null;
-        var granted = false;
-        if (_entitlements is not null)
+        if (IsSystemCall) return true;
+        if (_entitlements is null) return false;
+        try
         {
-            try
-            {
-                var entitlement = await _entitlements.GetEntitlementAsync(CurrentTenantId ?? Guid.Empty, featureKey, ct);
-                granted = entitlement.Configured && entitlement.Type == EntitlementType.Boolean
-                    && entitlement.BooleanValue == true;
-            }
-            catch (Exception) when (!ct.IsCancellationRequested) { granted = false; }
+            var entitlement = await _entitlements.GetEntitlementAsync(CurrentTenantId ?? Guid.Empty, featureKey, ct);
+            return entitlement.Configured && entitlement.Type == EntitlementType.Boolean
+                && entitlement.BooleanValue == true;
         }
-        if (!granted)
-            return Fail<T>("catalog.entitlement_not_configured",
-                "Your plan does not include the online menu. Choose a plan under Plan & bills to build and publish your menu.", 403);
-        return null;
+        catch (Exception) when (!ct.IsCancellationRequested) { return false; }
     }
+
+    private async Task<CatalogResult<T>?> EnsureEntitlementAsync<T>(string featureKey, CancellationToken ct)
+        => await HasEntitlementAsync(featureKey, ct)
+            ? null
+            : Fail<T>("catalog.entitlement_not_configured",
+                "Your plan does not include the online menu. Choose a plan under Plan & bills to build and publish your menu.", 403);
+
+    /// <summary>catalog.deals gate (owner 2026-12-20): creating a NEW
+    /// deal — create, convert a food into a deal, copy a deal, or
+    /// publish a deal that is not already live — requires the plan's
+    /// deals entitlement, fail closed like every key. Existing deals
+    /// are grandfathered: view, edit, deactivate, delete and
+    /// republishing an already-live deal never pass through here, so
+    /// a downgrade never strands or deletes a merchant's deals.</summary>
+    private async Task<CatalogResult<T>?> EnsureDealsEntitlementAsync<T>(CancellationToken ct)
+        => await HasEntitlementAsync(StoreFeatureKeys.CatalogDeals, ct)
+            ? null
+            : Fail<T>("catalog.deals_not_entitled",
+                "Your plan does not include deals. Your existing deals keep working; choose a plan under Plan & bills to add new deals.", 403);
 
     // ---------------------------------------------------------------------------
     // Scope resolution: every tenant-plane operation runs the same preamble —
@@ -571,6 +583,10 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<CatalogProductDto>("catalog.validation", error);
         if (!IsAcceptableImageUrl(request.ImageUrl, scope.TenantId))
             return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
+        // catalog.deals: a NEW deal needs the plan's deals entitlement.
+        if (request.IsDeal
+            && await EnsureDealsEntitlementAsync<CatalogProductDto>(ct) is { } dealsDenied)
+            return dealsDenied;
         // Owner rule 2026-12-16 (F-01): without a category/group, a food
         // is not created. The group is a menu section; the product and
         // its placement in that section land in ONE save below, so an
@@ -738,6 +754,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         // refused conversion never reads as a no-op success. Converting a
         // sized/grouped product into a deal is refused (nothing silently
         // destroyed); deal -> standard clears the composition below.
+        // catalog.deals: turning a regular food INTO a deal creates a
+        // new deal and needs the entitlement; editing an existing
+        // deal (row.IsDeal) is grandfathered and never gated here.
+        if (request.IsDeal && !row.IsDeal
+            && await EnsureDealsEntitlementAsync<CatalogProductDto>(ct) is { } dealsDenied)
+            return dealsDenied;
         var (dealFailure, dealComponents) = await ResolveDealComponentsAsync<CatalogProductDto>(
             scope, row.Id, request.IsDeal ? request.DealComponents : null, ct);
         if (dealFailure is not null) return dealFailure;

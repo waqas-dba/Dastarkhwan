@@ -395,6 +395,10 @@ public static class ServiceCollectionExtensions
             ValidateIssuerSigningKey = true,
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.SigningKey)),
             ValidateLifetime = true,
+            // SEC-4 (MVP-08): pin the accepted algorithm to the one
+            // TokenService signs with (HS256). Defence in depth against
+            // alg-confusion if keys/algorithms ever change.
+            ValidAlgorithms = new[] { Microsoft.IdentityModel.Tokens.SecurityAlgorithms.HmacSha256 },
             ClockSkew = TimeSpan.FromSeconds(30),
             NameClaimType = "name",
             RoleClaimType = "role"

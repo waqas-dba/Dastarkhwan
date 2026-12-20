@@ -1,5 +1,6 @@
 using CoreKit.Catalog.Contracts;
 using CoreKit.Catalog.Domain;
+using CoreKit.Store.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -71,6 +72,15 @@ public sealed partial class CatalogService
                 + string.Join("; ", problems.Take(5).Select(problem => problem.Message))
                 + (problems.Length > 5 ? $"; (+{problems.Length - 5} more)" : string.Empty),
                 422, problems);
+
+        // catalog.deals (owner 2026-12-20): publishing a deal that is
+        // not already in the live snapshot is publishing a NEW deal
+        // and needs the entitlement. A menu whose deals are all
+        // already live republishes freely (grandfathered), so a
+        // downgrade never blocks ordinary menu edits.
+        if (await HasUnentitledNewDealAsync(scope!, menu, composed.Content!, ct))
+            return Fail<CatalogMenuDto>("catalog.deals_not_entitled",
+                "Your plan does not include deals, so a new deal cannot be put live. Your existing deals keep working; choose a plan under Plan & bills to add new deals.", 403);
 
         var now = UtcNow;
         var snapshot = new CatalogPublishedMenu
@@ -382,7 +392,14 @@ public sealed partial class CatalogService
         var problems = composed.Problems
             .DistinctBy(problem => (problem.Code, problem.Message, problem.ProductName,
                 problem.ProductId, problem.MenuItemId, problem.GroupId))
-            .ToArray();
+            .ToList();
+        // catalog.deals: warn in the check exactly where publish
+        // would refuse — a not-yet-live deal without the entitlement.
+        if (composed.Content is not null
+            && await HasUnentitledNewDealAsync(scope!, menu, composed.Content, ct))
+            problems.Add(new CatalogPublishProblemDto(
+                "catalog.deals_not_entitled",
+                "Your plan does not include deals, so a new deal on this menu cannot be put live. Your existing deals keep working."));
         var warnings = composed.Warnings.Distinct(StringComparer.Ordinal).ToArray();
         var sectionCount = await _db.MenuSections.CountAsync(x => x.MenuId == menu.Id, ct);
         var itemProductIds = await _db.MenuItems.AsNoTracking()
@@ -396,6 +413,38 @@ public sealed partial class CatalogService
         return CatalogResult<CatalogPublishCheckDto>.Success(new CatalogPublishCheckDto(
             problems, warnings, sectionCount, itemProductIds.Count, dealCount,
             dto.HasUnpublishedChanges, dto.IsPublished));
+    }
+
+    /// <summary>True when the composed menu would put a deal live
+    /// that is not already in the menu's live snapshot AND the plan
+    /// lacks catalog.deals. Deals already live are grandfathered;
+    /// a first publish (no live snapshot) treats every deal as new.
+    /// An unreadable live snapshot proves nothing, so its deals count
+    /// as new (fail closed).</summary>
+    private async Task<bool> HasUnentitledNewDealAsync(
+        Scope scope, CatalogMenu menu, CatalogPublishedContent composed, CancellationToken ct)
+    {
+        var composedDealIds = composed.Sections.SelectMany(x => x.Items)
+            .Concat(composed.UnsectionedItems)
+            .Where(x => x.IsDeal).Select(x => x.ProductId).Distinct().ToArray();
+        if (composedDealIds.Length == 0) return false;
+        var liveDealIds = new HashSet<Guid>();
+        if (menu.PublishedSnapshotId is { } liveSnapshotId)
+        {
+            var live = await _db.PublishedMenus.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == liveSnapshotId
+                    && x.MenuId == menu.Id && x.StoreId == scope.Store.StoreId
+                    && x.TenantId == scope.TenantId, ct);
+            var liveContent = live is null
+                ? null
+                : CatalogPublishedContentSerializer.Deserialize(live.Content);
+            if (liveContent is not null)
+                liveDealIds = liveContent.Sections.SelectMany(x => x.Items)
+                    .Concat(liveContent.UnsectionedItems)
+                    .Where(x => x.IsDeal).Select(x => x.ProductId).ToHashSet();
+        }
+        if (composedDealIds.All(liveDealIds.Contains)) return false;
+        return !await HasEntitlementAsync(StoreFeatureKeys.CatalogDeals, ct);
     }
 
     /// <summary>

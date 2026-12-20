@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "corekit.delivery.contracts": {
+        "type": "Project"
+      },
+      "corekit.shared": {
+        "type": "Project"
+      }
+    }
+  }
+}

@@ -17,7 +17,8 @@ namespace CoreKit.Subscription.Tests;
 /// unknown/custom keys cannot be created at all (T6-01), cannot be put on
 /// plans or overrides even as legacy rows (T6-02), and never reach public
 /// pricing (T6-03); the registry carries plain name/unit/unlimited
-/// suggestions for all ten keys (T6-04); count limits are whole numbers
+/// suggestions for all twelve keys (T6-04; + reports.advanced and
+/// catalog.deals 2026-12-20); count limits are whole numbers
 /// (T6-05); kind mismatches against the registry are hard refusals on
 /// create and update; features delete only while unused and report their
 /// usage; a mandatory Numeric limit of 0 does not satisfy the mandate;
@@ -49,7 +50,7 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         var result = await _service.ListKnownEntitlementKeysAsync();
         Assert.True(result.IsSuccess);
         var byKey = result.Value!.ToDictionary(x => x.Key);
-        Assert.Equal(10, byKey.Count); // + delivery.max_zones_per_branch (2026-12-16)
+        Assert.Equal(12, byKey.Count); // + reports.advanced + catalog.deals (2026-12-20)
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_branches"].Type);
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_employees_per_branch"].Type);
         Assert.Equal(EntitlementType.Numeric, byKey["delivery.max_zones_per_branch"].Type);
@@ -57,7 +58,7 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
                  {
                      "ordering.dine_in", "ordering.takeaway", "ordering.whatsapp",
                      "ordering.delivery", "store.digital_menu", "storefront.customization",
-                     "store.custom_domain"
+                     "store.custom_domain", "reports.advanced", "catalog.deals"
                  })
             Assert.Equal(EntitlementType.Boolean, byKey[key].Type);
         Assert.All(result.Value!, x =>

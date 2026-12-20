@@ -16,7 +16,7 @@
 #      the production dastarkhwan_db) is refused before anything runs.
 #      The scratch DB is dropped afterwards unless
 #      RESTORE_TEST_KEEP_DB=1.
-#   3. Integrity checks on the restored copy: all ten module schemas
+#   3. Integrity checks on the restored copy: all eleven module schemas
 #      present with tables; every module's EF migrations-history table
 #      present with >= 1 applied migration; exact per-schema row
 #      counts recorded; media file count matches the manifest and
@@ -56,7 +56,7 @@ SCRATCH_DB="${RESTORE_TEST_DB:-dastarkhwan_restore_test}"
 COMPOSE_FILE="${COMPOSE_FILE:-$REPO_ROOT/docker-compose.yml}"
 RESULT_LOG="${RESTORE_TEST_RESULT_LOG:-$BACKUP_DIR/restore-test-results.log}"
 TIMEOUT_SECONDS="${RESTORE_TEST_TIMEOUT_SECONDS:-1800}"
-SCHEMAS="identity tenant access subscription delivery printing store catalog orders payments"
+SCHEMAS="identity tenant access subscription delivery printing store catalog orders payments flags"
 
 DRY_RUN=0; ARCHIVE=""
 for arg in "$@"; do
@@ -221,10 +221,10 @@ fi
 log "pg_restore completed without errors."
 
 # --- 3. Integrity checks on the restored copy. ---
-# 3a. Ten module schemas, each with tables.
+# 3a. Eleven module schemas, each with tables.
 SCHEMA_REPORT="$(psql_scratch -Atqc "
   SELECT schemaname || '=' || count(*) FROM pg_tables
-  WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments')
+  WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags')
   GROUP BY schemaname ORDER BY schemaname;")" \
   || fail "post-restore schema query failed"
 log "Tables per schema: $(echo "$SCHEMA_REPORT" | tr '\n' ' ')"
@@ -239,7 +239,8 @@ for pair in "identity __IdentityMigrationsHistory" "tenant __TenantMigrationsHis
             "access __AccessMigrationsHistory" "subscription __SubscriptionMigrationsHistory" \
             "delivery __DeliveryMigrationsHistory" "store __StoreMigrationsHistory" \
             "catalog __CatalogMigrationsHistory" "orders __OrdersMigrationsHistory" \
-            "payments __PaymentsMigrationsHistory" "printing __PrintingMigrationsHistory"; do
+            "payments __PaymentsMigrationsHistory" "printing __PrintingMigrationsHistory" \
+            "flags __FeatureFlagsMigrationsHistory"; do
   set -- $pair
   COUNT="$(psql_scratch -Atqc "SELECT count(*) FROM \"$1\".\"$2\";" 2>/dev/null)" \
     || fail "migrations history $1.$2 missing/unreadable in restored copy"
@@ -255,7 +256,7 @@ COUNT_QUERY="$(psql_scratch -Atqc "
     format('SELECT %L AS schema, count(*) AS rows FROM %I.%I', schemaname, schemaname, tablename),
     ' UNION ALL ')
   FROM pg_tables
-  WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments');")" \
+  WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags');")" \
   || fail "row-count query generation failed"
 ROW_REPORT="$(psql_scratch -Atqc "
   SELECT schema || '=' || sum(rows) FROM ($COUNT_QUERY) c GROUP BY schema ORDER BY schema;")" \

@@ -19,6 +19,16 @@ public sealed class MediaOptions
 
     /// <summary>Per-file size ceiling in bytes (default 5 MB, mirroring the frontend's MAX_UPLOAD_BYTES).</summary>
     public long MaxBytes { get; set; } = 5L * 1024 * 1024;
+
+    /// <summary>MVP-03 per-tenant total media quota in bytes (originals +
+    /// variants, all purposes). DEFAULT 500 MB per tenant — chosen as a
+    /// generous menu/logo/cover/proof allowance (about a hundred maximum
+    /// -size photos plus variants) that still bounds one tenant's share
+    /// of the single VPS disk; the owner confirms or changes it via
+    /// Media__TenantQuotaBytes. There is deliberately NO "unlimited"
+    /// value: zero/negative fails startup validation instead of silently
+    /// failing open unbounded.</summary>
+    public long TenantQuotaBytes { get; set; } = 500L * 1024 * 1024;
 }
 
 /// <summary>
@@ -51,7 +61,23 @@ public interface IFileStorage
     /// deleting a key that does not exist is a no-op success, so cleanup
     /// retries never fail on an already-removed file.</summary>
     Task DeleteAsync(string key, CancellationToken ct = default);
+
+    /// <summary>MVP-03: total stored bytes for one tenant scope
+    /// (originals + variants; purpose sidecars and temp files excluded).
+    /// Null = usage unknown; the upload endpoint refuses rather than
+    /// guessing (fail-safe). Default: unknown (test doubles).</summary>
+    Task<long?> GetTenantUsageBytesAsync(string tenantScope, CancellationToken ct = default)
+        => Task.FromResult<long?>(null);
+
+    /// <summary>MVP-03 disk-alerting hook: whole-root usage for the
+    /// platform operations health surface (total bytes, tenant scopes,
+    /// largest tenant). Null = unknown. Default: unknown.</summary>
+    Task<MediaRootUsage?> GetRootUsageAsync(CancellationToken ct = default)
+        => Task.FromResult<MediaRootUsage?>(null);
 }
+
+/// <summary>MVP-03: media-root usage snapshot for ops health/alerting.</summary>
+public sealed record MediaRootUsage(long TotalBytes, int TenantCount, long LargestTenantBytes);
 
 /// <summary>Local-disk <see cref="IFileStorage"/>: one directory per tenant scope under the configured root.
 ///
@@ -189,6 +215,47 @@ public sealed class LocalFileStorage : IFileStorage
         if (File.Exists(full)) File.Delete(full);
         if (File.Exists(full + ".purpose")) File.Delete(full + ".purpose");
         return Task.CompletedTask;
+    }
+
+    public Task<long?> GetTenantUsageBytesAsync(string tenantScope, CancellationToken ct = default)
+    {
+        // Scope shape is the server-generated 32-hex folder; anything
+        // else is unknown usage, never a path outside the root.
+        if (tenantScope.Length != 32 || !tenantScope.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+            return Task.FromResult<long?>(null);
+        var directory = Path.Combine(_root, tenantScope);
+        return Task.FromResult<long?>(Directory.Exists(directory) ? DirectoryBytes(directory) : 0);
+    }
+
+    public Task<MediaRootUsage?> GetRootUsageAsync(CancellationToken ct = default)
+    {
+        if (!Directory.Exists(_root)) return Task.FromResult<MediaRootUsage?>(new MediaRootUsage(0, 0, 0));
+        long total = 0, largest = 0;
+        var tenants = 0;
+        foreach (var directory in Directory.EnumerateDirectories(_root))
+        {
+            var bytes = DirectoryBytes(directory);
+            total += bytes;
+            largest = Math.Max(largest, bytes);
+            tenants++;
+        }
+        return Task.FromResult<MediaRootUsage?>(new MediaRootUsage(total, tenants, largest));
+    }
+
+    private static long DirectoryBytes(string directory)
+    {
+        long total = 0;
+        foreach (var file in Directory.EnumerateFiles(directory))
+        {
+            var name = Path.GetFileName(file);
+            // Sidecars are bookkeeping, temp files are in-flight writes;
+            // neither is tenant media the quota governs.
+            if (name.EndsWith(".purpose", StringComparison.Ordinal)
+                || name.StartsWith(".tmp-", StringComparison.Ordinal)) continue;
+            try { total += new FileInfo(file).Length; }
+            catch (IOException) { /* vanished mid-scan (delete): counts as gone */ }
+        }
+        return total;
     }
 
     /// <summary>

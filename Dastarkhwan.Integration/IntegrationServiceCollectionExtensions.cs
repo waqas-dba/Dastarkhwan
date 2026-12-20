@@ -13,6 +13,7 @@ using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Payments.Contracts;
 using CoreKit.Printing.Contracts;
+using CoreKit.FeatureFlags.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using Microsoft.Extensions.Configuration;
@@ -91,6 +92,11 @@ public static class IntegrationServiceCollectionExtensions
             // ONLY through the platform-administrator template — the same
             // declaration shape as the other platform.* permissions.
             p.Add("platform.support.read", "Read tenant, store and order details for platform support (read-only)", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
+            // Feature flags (VER-02): platform-only release management
+            // (create/edit/kill switch/tenant overrides). Same
+            // declaration shape as the other platform.* permissions;
+            // tenants hold no flag write path at all.
+            p.Add("platform.feature_flags.manage", "Manage feature flags, kill switches and tenant flag overrides", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
 
             // Store (D-048): declared here like the subscription permissions; the module
             // itself is registered first-class by the Web host (AddStore), NOT from this
@@ -228,9 +234,16 @@ public static class IntegrationServiceCollectionExtensions
                 sp.GetService<IBranchResolver>()));
         services.TryAddScoped<IPrintingOrderPort>(sp =>
             new PrintingOrderBridge(sp.GetRequiredService<IOrderPrintSnapshotReader>()));
+        // VER-02 FeatureFlags permission bridge (platform scope only).
+        services.TryAddScoped<IFeatureFlagPermissionChecker>(sp =>
+            new FeatureFlagPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
         services.TryAddScoped<ISubscriptionUsagePort>(sp =>
             new SubscriptionUsageBridge(sp.GetService<IStoreUsageReader>(),
-                sp.GetService<ICatalogUsageReader>()));
+                sp.GetService<ICatalogUsageReader>(),
+                sp.GetService<IBranchResolver>(),
+                sp.GetService<IAccessService>(),
+                sp.GetService<ITenantMembershipReader>(),
+                sp.GetService<ITenantInfoProvider>()));
         // H-2: Identity's revocation read/write enters RLS system scope
         // through this adapter (Identity cannot reference Access.Contracts).
         services.TryAddSingleton<IIdentitySystemScope>(sp =>
@@ -718,10 +731,56 @@ public static class IntegrationServiceCollectionExtensions
     {
         private readonly IStoreUsageReader? _reader;
         private readonly ICatalogUsageReader? _catalog;
-        public SubscriptionUsageBridge(IStoreUsageReader? reader, ICatalogUsageReader? catalog = null)
+        private readonly IBranchResolver? _branches;
+        private readonly IAccessService? _access;
+        private readonly ITenantMembershipReader? _members;
+        private readonly ITenantInfoProvider? _tenants;
+        public SubscriptionUsageBridge(IStoreUsageReader? reader, ICatalogUsageReader? catalog = null,
+            IBranchResolver? branches = null, IAccessService? access = null,
+            ITenantMembershipReader? members = null, ITenantInfoProvider? tenants = null)
         {
             _reader = reader;
             _catalog = catalog;
+            _branches = branches;
+            _access = access;
+            _members = members;
+            _tenants = tenants;
+        }
+
+        // ENT employee-downgrade wiring: max staff seats on any one
+        // branch, counted exactly as the D-154 employee-usage endpoint
+        // counts (distinct current-generation member holders per branch
+        // scope; pending counts, suspended/removed do not). -1 =
+        // unknown (a leg unwired) and the downgrade guard fails closed
+        // on an employee-limit reduction, as before this wiring.
+        // P2-3: a tenant that is not Active (suspended/pending/archived)
+        // or cannot be resolved also answers -1, never 0 — the fresh
+        // membership read returns nobody for a suspended tenant, so
+        // counting would report "no staff" and let an employee-limit
+        // reduction through against seats that still exist.
+        private async Task<int> MaxEmployeesOnBranchAsync(Guid tenantId, CancellationToken ct)
+        {
+            if (_branches is null || _access is null || _members is null || _tenants is null)
+                return -1;
+            if ((await _tenants.GetByIdAsync(tenantId, ct))?.Status != TenantStatus.Active)
+                return -1;
+            var max = 0;
+            foreach (var branch in (await _branches.ListBranchesAsync(tenantId, ct))
+                .Where(b => b.Status != StoreBranchStatus.Closed))
+            {
+                var rows = await _access.ListScopeAssignmentsAsync(
+                    AccessScope.ForBranch(branch.BranchId), ct);
+                var used = 0;
+                foreach (var userRows in rows.GroupBy(r => r.UserId))
+                {
+                    var member = await _members.FindFreshAsync(tenantId, userRows.Key, ct);
+                    if (member is not null
+                        && userRows.Any(r => r.MembershipGeneration == member.MembershipGeneration))
+                        used++;
+                }
+                max = Math.Max(max, used);
+            }
+            return max;
         }
 
         public async Task<SubscriptionUsageDto?> GetUsageAsync(Guid tenantId, CancellationToken ct = default)
@@ -740,10 +799,19 @@ public static class IntegrationServiceCollectionExtensions
                 u.UsesWhatsApp, u.UsesDelivery, u.UsesCustomDomain,
                 HasPublishedMenu: hasPublishedMenu,
                 HasPublishedTheme: u.HasPublishedTheme,
+                MaxEmployeesOnBranch: await MaxEmployeesOnBranchAsync(tenantId, ct),
                 MaxZonesOnBranch: u.MaxZonesOnBranch,
                 UsesDigitalMenu: u.UsesDigitalMenu,
                 UsesStorefrontCustomization: u.UsesStorefrontCustomization);
         }
+    }
+
+    private sealed class FeatureFlagPermissionCheckerBridge : IFeatureFlagPermissionChecker
+    {
+        private readonly IPermissionChecker _inner;
+        public FeatureFlagPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+        public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPlatformPermissionAsync(permission, ct);
     }
 
     private sealed class PrintingPermissionCheckerBridge : IPrintingPermissionChecker

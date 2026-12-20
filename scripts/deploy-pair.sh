@@ -53,7 +53,10 @@ case "${1:-}" in
 deploy)
   be_sha=$(git rev-parse --short HEAD); fe_sha=$(git -C "$FE_DIR" rev-parse --short HEAD 2>/dev/null || echo prebuilt)
   tag="$(date +%Y%m%d%H%M%S)-be${be_sha}-fe${fe_sha}"
-  echo "Release pair: $tag"
+  # Release id YYYY.MM.DD.N (N = time of day, orderable + unique):
+  # stamped into the FE bundle as X-App-Release build identity.
+  release_id="$(date +%Y.%m.%d.%H%M%S)"
+  echo "Release pair: $tag (release $release_id)"
   # Pre-deploy backup gate: no backup, no deploy (OPS-04). The backup
   # set (DB + media, checksummed) is the rollback floor if the new
   # release's migrations must be undone by restore.
@@ -79,14 +82,14 @@ deploy)
     run docker pull "$DK_IMAGE"
     run docker tag "$DK_IMAGE" "dastarkhwan-web:$tag"
   else
-    run docker build -t "dastarkhwan-web:$tag" .
+    run docker build -t "dastarkhwan-web:$tag" --build-arg SOURCE_COMMIT="$be_sha" --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
   fi
   run mkdir -p "$REL/$tag"
   if [ -n "${FE_DIST_PREBUILT:-}" ]; then
     [ -f "$FE_DIST_PREBUILT/index.html" ] || { echo "FAIL: FE_DIST_PREBUILT=$FE_DIST_PREBUILT has no index.html" >&2; exit 1; }
     run cp -r "$FE_DIST_PREBUILT" "$REL/$tag/fe-dist"
   else
-    run npm --prefix "$FE_DIR" ci; run npm --prefix "$FE_DIR" run build
+    run npm --prefix "$FE_DIR" ci; run env VITE_BUILD_SHA="$fe_sha" VITE_RELEASE_ID="$release_id" npm --prefix "$FE_DIR" run build
     run cp -r "$FE_DIR/dist" "$REL/$tag/fe-dist"
   fi
   if [ "${DRY_RUN:-}" != 1 ]; then
@@ -97,8 +100,8 @@ deploy)
     image_digest=$(docker image inspect -f '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "dastarkhwan-web:$tag" 2>/dev/null || true)
     [ -n "$image_digest" ] || image_digest=unavailable
     clean() { printf '%s' "$1" | tr -d '"\\'; }
-    printf '{"tag":"%s","be":"%s","fe":"%s","at":"%s","backup_set":"%s","image_id":"%s","image_digest":"%s"}\n' \
-      "$tag" "$be_sha" "$fe_sha" "$(date -Is)" "$(clean "$backup_set")" \
+    printf '{"tag":"%s","release":"%s","be":"%s","fe":"%s","at":"%s","backup_set":"%s","image_id":"%s","image_digest":"%s"}\n' \
+      "$tag" "$release_id" "$be_sha" "$fe_sha" "$(date -Is)" "$(clean "$backup_set")" \
       "$(clean "$image_id")" "$(clean "$image_digest")" > "$REL/$tag/manifest.json"
     [ -f "$REL/current" ] && cp "$REL/current" "$REL/previous" || true
     # Record the pending release (and its migration marker, when the

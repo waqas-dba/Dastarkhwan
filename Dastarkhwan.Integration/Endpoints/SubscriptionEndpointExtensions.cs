@@ -211,6 +211,11 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/attention", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.GetPlatformAttentionAsync(ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // MVP-05: business stock counts + invoiced/collected/outstanding
+        // by currency (server-side, no MRR). ?days= trailing window.
+        group.MapGet("/overview", async (int? days, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetPlatformOverviewAsync(days ?? 30, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/payments/pending", async (int? page, int? pageSize, ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
             Results.Ok(await TenantNameEnricher.EnrichAsync(
                 await service.ListPendingPaymentsAsync(page ?? 1, pageSize ?? 50, ct), tenants, ct)))

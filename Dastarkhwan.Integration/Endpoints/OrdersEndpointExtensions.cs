@@ -3,10 +3,12 @@ using CoreKit.Access.Endpoints;
 using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
+using CoreKit.Tenant.Abstractions;
 using Dastarkhwan.Integration.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Dastarkhwan.Integration.Endpoints;
 
@@ -48,31 +50,41 @@ public static class OrdersEndpointExtensions
         // any-of leg; the service re-checks both in-layer. Literal
         // /reports/* routes, mapped with the other literals above
         // /{orderId:guid}.
+        // reports.advanced (owner 2026-12-20): these five detailed
+        // reports additionally require the plan's advanced-reports
+        // entitlement, fail closed. The basic /summary above and the
+        // orders /export.csv below are NEVER gated by it — summary is
+        // basic reporting and export is the owner's own data.
         group.MapGet("/reports/daily", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetDailySalesAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
-            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
         group.MapGet("/reports/branches", async (DateTime fromUtc, DateTime toUtc,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetBranchComparisonAsync(fromUtc, toUtc, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
-            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
         group.MapGet("/reports/payment-methods", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetPaymentMethodTotalsAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
-            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
         group.MapGet("/reports/top-products", async (DateTime fromUtc, DateTime toUtc, Guid? branchId, int? limit,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetTopProductsAsync(fromUtc, toUtc, branchId, limit ?? 10, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
-            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
         group.MapGet("/reports/staff-activity", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetStaffActivityAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
-            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
         // Orders CSV export (D-127, B-19; gate closed by MVP-06): the list
         // query's own filters, exported under the REPORTS gate —
         // orders.view AND (billing.view OR tenants.members.read) — because
@@ -727,4 +739,30 @@ public static class OrdersEndpointExtensions
             ? Results.File(result.Value!.Content, result.Value.ContentType, result.Value.FileName)
             : CanonicalProblem.Create(
                 "orders", result.Failure!.Code, result.Failure.Message, result.Failure.HttpStatus);
+
+    /// <summary>reports.advanced entitlement filter (owner
+    /// 2026-12-20) for the five detailed report routes. Fail closed
+    /// on every non-granting shape: no resolved tenant, reader
+    /// absent/throwing, key unconfigured or Boolean false — the same
+    /// rule every entitlement consumer uses. Orders deliberately
+    /// takes no Subscription.Contracts reference (entitlement arrives
+    /// composed in Store verdicts), so this leg lives at the
+    /// composition layer like the WhatsApp-handoff gate (Q-02); the
+    /// service still re-checks both permission legs in-layer, and
+    /// these endpoints are the reports' only production callers.</summary>
+    private static RouteHandlerBuilder RequireAdvancedReportsEntitlement(
+        this RouteHandlerBuilder builder)
+        => builder.AddEndpointFilter(async (context, next) =>
+        {
+            var services = context.HttpContext.RequestServices;
+            var entitled = await AdvancedReportsEntitlementGate.IsEntitledAsync(
+                services.GetService<ICurrentTenant>(),
+                services.GetService<ISubscriptionEntitlementReader>(),
+                context.HttpContext.RequestAborted);
+            return entitled
+                ? await next(context)
+                : CanonicalProblem.Create("orders", "orders.reports_not_entitled",
+                    "Advanced reports are not included in your plan. Your basic summary and order export keep working; choose a plan under Plan & bills for detailed reports.",
+                    StatusCodes.Status403Forbidden);
+        });
 }

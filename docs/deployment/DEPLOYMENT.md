@@ -433,3 +433,47 @@ failed drill is a P1 against the backup policy.
 - RLS stays off (`RLS_ENABLED=false`) until the D-033 activation act;
   the app refuses Production startup in that state unless staging
   explicitly sets `RLS_REQUIRE_IN_PRODUCTION=false`.
+
+## Appendix — Release identity, media quota/disk alerting, slow queries, PG18 (MVP-01/03/06/07)
+
+- **Which build is live (MVP-01):** `GET /version` and the `build`
+  stamp on `/health/live` + `/health/ready` name the backend commit;
+  the platform overview's System health card shows the pair
+  (`Release: app <fe-sha> · server <be-sha>`). `scripts/deploy-pair.sh`
+  stamps both at build time (Dockerfile `SOURCE_COMMIT`/`BUILD_DATE`
+  build args → assembly informational version + `DK_BUILD_SHA`/
+  `DK_BUILD_DATE`; `VITE_BUILD_SHA` into the frontend bundle). An
+  unstamped build honestly reports `unknown`. Public release facts
+  only — never pass a secret as a build arg.
+- **Media quota (MVP-03):** each tenant's stored media (originals +
+  variants, all purposes) is capped by `Media__TenantQuotaBytes`
+  (compose: `MEDIA_TENANT_QUOTA_BYTES`), **default 500 MB per
+  tenant** — owner to confirm or change. There is no unlimited
+  value: zero/negative refuses startup. Over-quota uploads are
+  refused plainly with used/allowed numbers; existing files keep
+  serving. Tenants see usage after every upload and via
+  `GET /media/usage`.
+- **Disk alerting hook (MVP-03):** `GET /platform/operations/health`
+  (platform.support.read) carries `media` totals — whole-root bytes,
+  tenant count, largest tenant vs quota, and free/total bytes on the
+  media volume (null = could not be read, never a healthy zero).
+  Crossing 90% of a tenant quota also logs a structured
+  `Dastarkhwan.MediaQuota` warning. Wire the external monitor
+  (REL-1, owner) to alert on: disk free below 15%, largest tenant
+  above 90% of quota, or `media` fields null. The host disk-usage
+  alert in §4 stays required — DB, media and logs share one disk.
+- **Slow-query visibility (PERF-6):** the compose `db` service runs
+  with `log_min_duration_statement` (default 1000 ms,
+  `PG_LOG_MIN_DURATION_MS`; `-1` disables) and `log_lock_waits=on`,
+  so slow statements appear in `docker compose logs db` with
+  durations. Review weekly and after any "app feels slow" report;
+  keep DB log access operator-only.
+- **PostgreSQL 18 smoke (REL-2):** compose pins `postgres:18.1`;
+  CI service containers run `postgres:18` for the Postgres-backed
+  suites (`COREKIT_REQUIRE_POSTGRES=1`, fail-loud). The 2026-12-20
+  MVP round could not run a PG18 container in its sandbox (no
+  Docker; local PostgreSQL 16 only), so no local PG18 pass is
+  claimed: the smoke evidence is the CI PG18 service jobs on the
+  pushed heads plus the owner restore drill (§7) on the real stack
+  before go-live. Migrations + RLS probe + restore on PG18 remain
+  part of that drill.

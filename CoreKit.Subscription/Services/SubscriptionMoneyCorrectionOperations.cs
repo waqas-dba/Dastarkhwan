@@ -327,7 +327,13 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
             {
                 var customAgreement = await IsCustomAgreementAsync(subscription, ct);
                 var expectedTotal = customAgreement ? subscription.AgreedPrice : PriceFor(newest, subscription.BillingCycle);
-                if (invoice.Total == expectedTotal)
+                // ENT same-plan re-snapshot guard (lifecycle twin).
+                var resnapshotBlock = invoice.Total == expectedTotal
+                    ? await PendingDowngradeBlockAsync(subscription, newest.Id, ct) : null;
+                if (resnapshotBlock is not null)
+                    await AddAuditAsync(subscription.TenantId, "subscription.plan_change_blocked",
+                        "subscription", subscription.Id, resnapshotBlock, ct);
+                else if (invoice.Total == expectedTotal)
                 {
                     subscription.PlanVersionId = newest.Id; subscription.PlanId = newest.PlanId;
                     subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;

@@ -177,6 +177,11 @@ public sealed class OrdersDbContext : DbContext
             e.HasIndex(x => new { x.TenantId, x.OrderNumber }).IsUnique();
             e.HasIndex(x => new { x.TenantId, x.BranchId, x.CreatedAtUtc });
             e.HasIndex(x => new { x.TenantId, x.OrderStatus, x.CreatedAtUtc });
+            // PERF-5 (MVP-06): tenant-wide order lists/reports filter and
+            // sort by (TenantId, CreatedAtUtc) with no branch/status leg;
+            // neither composite above serves that ordering. Additive
+            // index only, owner-applied migration.
+            e.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
             // Incremental polling feed: changes since cursor, per tenant.
             e.HasIndex(x => new { x.TenantId, x.UpdatedAtUtc, x.Id });
             // Dine-in (D-121): a session's orders are read through the

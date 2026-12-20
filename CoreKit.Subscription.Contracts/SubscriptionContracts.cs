@@ -117,8 +117,9 @@ public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, st
 
 /// <summary>
 /// The single backend source of truth for entitlement keys consumed by
-/// application code (audited 2026-12-11: every GetEntitlementAsync /
-/// HasFeatureAsync call site resolves to one of these ten, through
+/// application code (audited 2026-12-11, extended 2026-12-20: every
+/// GetEntitlementAsync / HasFeatureAsync call site resolves to one of
+/// these twelve, through
 /// Store's StoreFeatureKeys constants — that class stays a literal mirror
 /// because Store.Contracts references no other project by architecture
 /// rule; a Store.Tests pin asserts the two never drift). Feature creation
@@ -139,6 +140,8 @@ public static class KnownEntitlementKeys
     public const string StoreCustomDomain = "store.custom_domain";
     public const string StoreMaxEmployeesPerBranch = "store.max_employees_per_branch";
     public const string DeliveryMaxZonesPerBranch = "delivery.max_zones_per_branch";
+    public const string ReportsAdvanced = "reports.advanced";
+    public const string CatalogDeals = "catalog.deals";
 
     // Plain names are the lane-13 matrix words the frontend already uses
     // for pricing/pickers; the two Numeric keys are counts, so their
@@ -176,6 +179,16 @@ public static class KnownEntitlementKeys
         new KnownEntitlementKeyDto(DeliveryMaxZonesPerBranch, EntitlementType.Numeric,
             "Maximum number of delivery areas each branch may have. Areas already saved keep working if a plan lowers this.", "Ordering",
             "Delivery areas per branch", "delivery areas", UnlimitedAllowed: true),
+        // Owner 2026-12-20: the two added keys. Definition only — no
+        // plan values are invented in code; the platform creates the
+        // features and sets explicit values per plan (launch
+        // readiness prompts until then). Absent/off fails closed.
+        new KnownEntitlementKeyDto(ReportsAdvanced, EntitlementType.Boolean,
+            "Allows the detailed sales reports (daily, branches, payment methods, top products, staff activity). The basic summary and exporting your own orders stay available on every plan.", "Reports",
+            "Advanced reports"),
+        new KnownEntitlementKeyDto(CatalogDeals, EntitlementType.Boolean,
+            "Allows creating and publishing new deals (bundle offers). Deals already created keep working — they can be viewed, edited, turned off and deleted — if a plan lowers this.", "Catalog",
+            "Deals (bundle offers)"),
     };
 
     private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =
@@ -237,6 +250,32 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
 /// 7 days, suspended).</summary>
 public sealed record PlatformAttentionDto(int PendingPayments, int AgeingPendingPayments,
     int OverdueDues, int TrialOrGraceEndingSoon, int ActiveRenewalsDueSoon, int Suspended);
+
+/// <summary>One currency's money total. Totals are NEVER summed across
+/// currencies — each currency is its own line, always.</summary>
+public sealed record CurrencyTotalDto(string Currency, decimal Amount);
+
+/// <summary>MVP readiness MVP-05: platform business stock counts +
+/// period money aggregates, computed server-side. Definitions are part
+/// of the contract so the UI can label them plainly:
+/// Active = effective status Active (paid period running);
+/// Paying = effective Active or PastDue-in-grace with an agreed price
+/// above zero (a paying customer, including one inside grace);
+/// Trial = effective Trialing; PastDue = effective PastDue (grace);
+/// SuspendedSubscriptions = subscription status Suspended — distinct
+/// from a suspended TENANT/business, which the tenants surface counts;
+/// the overview labels both. Invoiced/Collected cover the trailing
+/// PeriodDays window ending at GeneratedAtUtc, grouped by currency;
+/// Outstanding is all open dues (Issued/Overdue, Total-Paid) by
+/// currency. No MRR: plan prices are owner-confirmed data, and a
+/// derived MRR on unconfirmed prices would be fake precision.</summary>
+public sealed record PlatformOverviewDto(
+    int ActiveSubscriptions, int PayingSubscriptions, int TrialSubscriptions,
+    int PastDueSubscriptions, int SuspendedSubscriptions, int PendingSubscriptions,
+    int PeriodDays, DateTime GeneratedAtUtc,
+    IReadOnlyList<CurrencyTotalDto> InvoicedByCurrency,
+    IReadOnlyList<CurrencyTotalDto> CollectedByCurrency,
+    IReadOnlyList<CurrencyTotalDto> OutstandingByCurrency);
 
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = false);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
@@ -360,7 +399,13 @@ public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType 
     bool Unlimited, bool? BooleanValue, decimal? NumericValue, string? Source = null,
     // OB-10: plain display name + unit (catalogue first, registry
     // fallback) so current-entitlement screens need no key mapping.
-    string? DisplayName = null, string? Unit = null);
+    string? DisplayName = null, string? Unit = null,
+    // MVP-04: the instant this answer stops being true on time alone
+    // (period/grace/trial end incl. banked extension, or a scheduled
+    // cancellation — whichever first). Null = no time bound known.
+    // Consumers that cache MUST NOT serve the answer past this instant;
+    // that is what bounds revocation at expiry instead of TTL luck.
+    DateTime? ValidUntilUtc = null);
 /// <summary>Non-billing operations gate (G-08): enough for staff/manager
 /// surfaces to pre-gate plan-dependent work without subscription.view and
 /// without exposing price, invoice or payment facts.</summary>
@@ -507,6 +552,13 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<PlatformAttentionDto>> GetPlatformAttentionAsync(CancellationToken ct = default)
         => Task.FromResult(SubscriptionResult<PlatformAttentionDto>.Success(
             new PlatformAttentionDto(0, 0, 0, 0, 0, 0)));
+    /// <summary>MVP-05 platform overview stock + money aggregates.
+    /// Default body keeps fakes compiling; SubscriptionService
+    /// implements the real aggregate.</summary>
+    Task<SubscriptionResult<PlatformOverviewDto>> GetPlatformOverviewAsync(
+        int periodDays = 30, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<PlatformOverviewDto>.Fail(
+            "subscription.not_found", "Platform overview is not available.", 404));
     Task<SubscriptionPage<DuePaymentDto>> ListDuePaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(UpsertPaymentInstructionRequest request, CancellationToken ct = default);
     /// <summary>Deletes one payment instruction outright (D-146C) — distinct

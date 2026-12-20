@@ -3,6 +3,7 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Payments.Persistence;
 using CoreKit.Printing.Persistence;
+using CoreKit.FeatureFlags.Persistence;
 using CoreKit.Identity.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Store.Persistence;
@@ -136,6 +137,7 @@ public sealed class WebHttpHost : IAsyncDisposable
             await sp.GetRequiredService<DeliveryDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<PaymentsDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<PrintingDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<FeatureFlagsDbContext>().Database.EnsureCreatedAsync();
         }
         app.LogCorsConfigurationWarning(allowedOrigins);
         await app.SeedInitialAdminAsync();
@@ -239,6 +241,8 @@ public sealed class WebHttpHost : IAsyncDisposable
         Replace<PaymentsDbContext>(services, Path.Combine(directory, "payments.db"));
         // D-173: Printing joins the harness (all ten contexts).
         Replace<PrintingDbContext>(services, Path.Combine(directory, "printing.db"));
+        // VER-02: FeatureFlags joins the harness (all eleven contexts).
+        Replace<FeatureFlagsDbContext>(services, Path.Combine(directory, "flags.db"));
     }
 
     /// <summary>The Access.Tests precedent (AccessBackgroundContextTests):

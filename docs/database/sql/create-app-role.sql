@@ -80,18 +80,18 @@ ALTER ROLE dastarkhwan_app WITH
     NOBYPASSRLS
     PASSWORD :'app_password';
 
--- Schema access for the ten module schemas.
-GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing
+-- Schema access for the eleven module schemas.
+GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags
     TO dastarkhwan_app;
 
 -- DML on all current tables in those schemas (no DDL, no ownership, no TRUNCATE).
 GRANT SELECT, INSERT, UPDATE, DELETE
-    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing
+    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags
     TO dastarkhwan_app;
 
 -- Sequences: defensive — keys are client-generated Guids today (plan §4).
 GRANT USAGE, SELECT
-    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing
+    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags
     TO dastarkhwan_app;
 
 -- ---------------------------------------------------------------------------
@@ -119,6 +119,10 @@ REVOKE UPDATE ON delivery."DEL_DeliveryHistory" FROM dastarkhwan_app;
 REVOKE UPDATE ON delivery."DEL_DeliveryAssignmentHistory" FROM dastarkhwan_app;
 REVOKE UPDATE, DELETE ON payments."PAY_PaymentsAuditLogs" FROM dastarkhwan_app;
 REVOKE UPDATE, DELETE ON printing."PRN_PrintingAuditLogs" FROM dastarkhwan_app;
+-- Feature flags (VER-02): audit append-only; definitions never hard-deleted
+-- (Retired is the lifecycle end).
+REVOKE UPDATE, DELETE ON flags."FLG_AuditLogs" FROM dastarkhwan_app;
+REVOKE DELETE ON flags."FLG_Features" FROM dastarkhwan_app;
 REVOKE UPDATE ON payments."PAY_CodPaymentHistory" FROM dastarkhwan_app;
 -- Data-erasure log is append-only evidence (audit F-05).
 REVOKE UPDATE, DELETE ON orders."ORD_DataErasureLogs" FROM dastarkhwan_app;
@@ -135,6 +139,7 @@ REVOKE INSERT, UPDATE, DELETE ON orders."__OrdersMigrationsHistory" FROM dastark
 REVOKE INSERT, UPDATE, DELETE ON delivery."__DeliveryMigrationsHistory" FROM dastarkhwan_app;
 REVOKE INSERT, UPDATE, DELETE ON payments."__PaymentsMigrationsHistory" FROM dastarkhwan_app;
 REVOKE INSERT, UPDATE, DELETE ON printing."__PrintingMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON flags."__FeatureFlagsMigrationsHistory" FROM dastarkhwan_app;
 
 -- Platform reference data with no hard-delete workflow: plans/versions are
 -- status-archived only. SUB_Features / SUB_PaymentInstructions keep DELETE
@@ -168,6 +173,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA payments
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA printing
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA flags
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA identity
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
@@ -188,4 +195,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA delivery
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA payments
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA printing
+    GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA flags
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;

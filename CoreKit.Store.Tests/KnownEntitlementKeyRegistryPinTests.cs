@@ -24,8 +24,19 @@ public sealed class KnownEntitlementKeyRegistryPinTests
             StoreFeatureKeys.WhatsAppOrdering, StoreFeatureKeys.Delivery,
             StoreFeatureKeys.DigitalMenu, StoreFeatureKeys.StorefrontCustomization,
             StoreFeatureKeys.CustomDomain, StoreFeatureKeys.MaxEmployeesPerBranch,
-            StoreFeatureKeys.MaxDeliveryZonesPerBranch
+            StoreFeatureKeys.MaxDeliveryZonesPerBranch,
+            StoreFeatureKeys.ReportsAdvanced, StoreFeatureKeys.CatalogDeals
         };
+        // MVP-08 reconciliation: the implemented registry was exactly
+        // TEN keys; owner 2026-12-20 added reports.advanced +
+        // catalog.deals (definition only, no invented plan values),
+        // making TWELVE. Adding/removing a key is a deliberate
+        // registry change and must update this pin.
+        Assert.Equal(12, KnownEntitlementKeys.All.Count);
+        Assert.Equal(12, storeKeys.Length);
+        Assert.Contains("reports.advanced", storeKeys);
+        Assert.Contains("catalog.deals", storeKeys);
+        Assert.Contains("storefront.customization", storeKeys);
         Assert.Equal(
             storeKeys.OrderBy(x => x, StringComparer.Ordinal).ToArray(),
             KnownEntitlementKeys.All.Select(x => x.Key).OrderBy(x => x, StringComparer.Ordinal).ToArray());
@@ -38,5 +49,11 @@ public sealed class KnownEntitlementKeyRegistryPinTests
         Assert.Equal(KnownEntitlementKeys.DeliveryMaxZonesPerBranch, StoreFeatureKeys.MaxDeliveryZonesPerBranch);
         Assert.Equal(EntitlementType.Numeric,
             KnownEntitlementKeys.All.Single(x => x.Key == StoreFeatureKeys.MaxDeliveryZonesPerBranch).Type);
+        Assert.Equal(KnownEntitlementKeys.ReportsAdvanced, StoreFeatureKeys.ReportsAdvanced);
+        Assert.Equal(EntitlementType.Boolean,
+            KnownEntitlementKeys.All.Single(x => x.Key == StoreFeatureKeys.ReportsAdvanced).Type);
+        Assert.Equal(KnownEntitlementKeys.CatalogDeals, StoreFeatureKeys.CatalogDeals);
+        Assert.Equal(EntitlementType.Boolean,
+            KnownEntitlementKeys.All.Single(x => x.Key == StoreFeatureKeys.CatalogDeals).Type);
     }
 }

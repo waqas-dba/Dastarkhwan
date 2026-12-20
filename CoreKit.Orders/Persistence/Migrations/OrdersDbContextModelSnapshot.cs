@@ -378,6 +378,8 @@ namespace CoreKit.Orders.Persistence.Migrations
                         .IsUnique()
                         .HasFilter("\"PublicAccessTokenHash\" IS NOT NULL");
 
+                    b.HasIndex("TenantId", "CreatedAtUtc");
+
                     b.HasIndex("TenantId", "CustomerId");
 
                     b.HasIndex("TenantId", "IdempotencyKey")

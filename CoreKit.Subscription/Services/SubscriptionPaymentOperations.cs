@@ -516,7 +516,20 @@ public sealed partial class SubscriptionService
                 {
                     var customAgreement = await IsCustomAgreementAsync(subscription, ct);
                     var expectedTotal = customAgreement ? subscription.AgreedPrice : PriceFor(newest, subscription.BillingCycle);
-                    if (invoice.Total == expectedTotal)
+                    // ENT same-plan re-snapshot guard (lifecycle twin):
+                    // never move onto a version that cuts entitlements
+                    // below current usage; settlement still completes.
+                    var resnapshotBlock = invoice.Total == expectedTotal
+                        ? await PendingDowngradeBlockAsync(subscription, newest.Id, ct) : null;
+                    if (resnapshotBlock is not null)
+                    {
+                        _logger?.LogWarning(
+                            "Same-plan re-snapshot for tenant {TenantId} held at settlement: {Block}",
+                            payment.TenantId, resnapshotBlock);
+                        await AddAuditAsync(payment.TenantId, "subscription.plan_change_blocked",
+                            "subscription", subscription.Id, resnapshotBlock, ct);
+                    }
+                    else if (invoice.Total == expectedTotal)
                     {
                         subscription.PlanVersionId = newest.Id; subscription.PlanId = newest.PlanId;
                         subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;

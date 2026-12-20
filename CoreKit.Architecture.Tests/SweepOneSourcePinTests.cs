@@ -84,9 +84,11 @@ public sealed class SweepOneSourcePinTests
         // ambient checker survives only for the platform-reviewer leg.
         Assert.Equal(1, Count(source, "HasTenantPermissionAsync(required, fresh: true"));
         Assert.Equal(4, Count(source, "tenantPermissions.HasTenantPermissionAsync("));
-        // 4 = upload gate (required) + delete's store/catalog/subscription
-        // tenant-only legs; every one is the tenant-only guard (R-01).
-        Assert.Equal(4, Count(source, "permissions.HasTenantPermissionAsync("));
+        // 8 = upload gate (required) + delete's store/catalog/subscription
+        // tenant-only legs + MVP-03 usage read's store.view/store.manage/
+        // catalog.manage/subscription.view legs; every one is the
+        // tenant-only guard (R-01).
+        Assert.Equal(8, Count(source, "permissions.HasTenantPermissionAsync("));
         Assert.DoesNotContain("HasPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.DoesNotContain("HasFreshPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.Contains("HasPlatformPermissionAsync(\"platform.subscriptions.manage\"", source, StringComparison.Ordinal);

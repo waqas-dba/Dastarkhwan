@@ -188,7 +188,7 @@ public sealed partial class SubscriptionService
             .OrderByDescending(v => v.VersionNumber)
             .FirstOrDefault();
 
-    // OB-13: all ten registry features created, active, stored with the
+    // OB-13: all registry features created, active, stored with the
     // kind the code reads — a missing/inactive/wrong-kind feature makes
     // every plan value for that key grant nothing.
     private static LaunchCheckDto FeatureCatalogueCheck(IReadOnlyList<SubscriptionFeature> features)
@@ -206,10 +206,10 @@ public sealed partial class SubscriptionService
         }
         return new LaunchCheckDto(
             "features.catalogue",
-            "All 10 plan features created",
+            $"All {KnownEntitlementKeys.All.Count} plan features created",
             problems.Count == 0,
             problems.Count == 0
-                ? "All 10 features the app reads exist and are switched on."
+                ? $"All {KnownEntitlementKeys.All.Count} features the app reads exist and are switched on."
                 : $"Not ready: {string.Join("; ", problems)}. Create or switch on each feature before selling plans.");
     }
 
@@ -253,7 +253,7 @@ public sealed partial class SubscriptionService
             $"Plan “{plan.Name}” features",
             problems.Count == 0,
             problems.Count == 0
-                ? $"All 10 features are set — {string.Join("; ", values)}."
+                ? $"All {KnownEntitlementKeys.All.Count} features are set — {string.Join("; ", values)}."
                 : $"Not ready: {string.Join("; ", problems)}. Current values — {string.Join("; ", values)}.");
     }
 

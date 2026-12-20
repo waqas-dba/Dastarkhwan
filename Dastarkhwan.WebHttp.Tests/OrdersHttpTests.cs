@@ -4,7 +4,11 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
+using CoreKit.Subscription.Persistence;
 using Dastarkhwan.Web.Email;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -552,9 +556,30 @@ public sealed class OrdersHttpTests
     [Fact]
     public async Task The_report_routes_answer_for_the_owner_and_reject_anonymous_callers()
     {
+        // reports.advanced (owner 2026-12-20): the five detailed
+        // reports require the plan entitlement on top of the owner
+        // permissions, fail closed. The shared fixture tenant carries
+        // NO plan by design (other suites assert its no-plan picker
+        // state), so this fact runs on its own fresh owner: first
+        // unentitled — every route is the gate's 403 — then with an
+        // active plan granting reports.advanced, where every route
+        // answers. The gate itself is not weakened for the OK leg.
+        var (ownerToken, tenantId) = await RegisterReportsOwnerAsync();
+
         foreach (var route in ReportRoutes)
         {
-            var (status, body) = await _fx.SendAsync(HttpMethod.Get, route, _fx.TenantAToken);
+            var (status, body) = await _fx.SendAsync(HttpMethod.Get, route, ownerToken);
+            Assert.Equal(HttpStatusCode.Forbidden, status);
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal("orders.reports_not_entitled",
+                doc.RootElement.GetProperty("errorCode").GetString());
+        }
+
+        await SeedAdvancedReportsEntitlementAsync(tenantId);
+
+        foreach (var route in ReportRoutes)
+        {
+            var (status, body) = await _fx.SendAsync(HttpMethod.Get, route, ownerToken);
             Assert.Equal(HttpStatusCode.OK, status);
             using var doc = JsonDocument.Parse(body);
             Assert.Equal(JsonValueKind.Array, doc.RootElement.ValueKind);
@@ -566,7 +591,7 @@ public sealed class OrdersHttpTests
         // The range guard rides through HTTP: an inverted range is the
         // service's orders.validation, not a framework shape.
         var (badStatus, badBody) = await _fx.SendAsync(HttpMethod.Get,
-            "/orders/reports/daily?fromUtc=2026-12-31T00:00:00Z&toUtc=2026-01-01T00:00:00Z", _fx.TenantAToken);
+            "/orders/reports/daily?fromUtc=2026-12-31T00:00:00Z&toUtc=2026-01-01T00:00:00Z", ownerToken);
         Assert.Equal(HttpStatusCode.BadRequest, badStatus);
         using var badDoc = JsonDocument.Parse(badBody);
         Assert.Equal("orders.validation", badDoc.RootElement.GetProperty("errorCode").GetString());
@@ -747,6 +772,101 @@ public sealed class OrdersHttpTests
         Assert.True(status == HttpStatusCode.NoContent, $"verify-email returned {(int)status}: {body}");
 
         return await _fx.LoginAsync(email, password);
+    }
+
+    /// <summary>A fresh tenant owner for the reports fact (register →
+    /// verify → login → onboarding → login → store create for the
+    /// tenant id), so seeding its plan cannot disturb the shared
+    /// fixture tenant's no-plan state other suites assert.</summary>
+    private async Task<(string Token, Guid TenantId)> RegisterReportsOwnerAsync()
+    {
+        const string email = "webhttp.orders.reports-owner@example.com";
+        const string password = "WebHttp!Reports-2026";
+        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/identity/auth/register", null,
+            new { email, password, displayName = "Reports Owner", mobile = "03001110013" });
+        Assert.True(status == HttpStatusCode.Accepted, $"register returned {(int)status}: {body}");
+
+        var inbox = _fx.Host.Services.GetRequiredService<DevEmailInbox>();
+        string? token = null;
+        for (var attempt = 0; attempt < 300 && token is null; attempt++)
+        {
+            token = inbox.Get(email);
+            if (token is null) await Task.Delay(100);
+        }
+        Assert.NotNull(token);
+
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/identity/auth/verify-email", null,
+            new { token });
+        Assert.True(status == HttpStatusCode.NoContent, $"verify-email returned {(int)status}: {body}");
+
+        var preTenantToken = await _fx.LoginAsync(email, password);
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/onboarding/business", preTenantToken,
+            new { name = "WebHttp Reports House" });
+        Assert.True(status == HttpStatusCode.Created, $"onboarding returned {(int)status}: {body}");
+
+        var ownerToken = await _fx.LoginAsync(email, password);
+        (status, body) = await _fx.SendAsync(HttpMethod.Post, "/store/", ownerToken,
+            new { name = "WebHttp Reports House", slug = "webhttp-reports-house" });
+        Assert.True(status == HttpStatusCode.OK, $"store create returned {(int)status}: {body}");
+        using var doc = JsonDocument.Parse(body);
+        return (ownerToken, doc.RootElement.GetProperty("tenantId").GetGuid());
+    }
+
+    /// <summary>Active subscription whose plan grants the Boolean
+    /// reports.advanced entitlement — the Employee/Journey seed shape
+    /// (private plan, version published after its entitlements land).
+    /// The feature row is reused if another fact already created it.</summary>
+    private async Task SeedAdvancedReportsEntitlementAsync(Guid tenantId)
+    {
+        using var scope = _fx.Host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SubscriptionDbContext>();
+        var now = DateTime.UtcNow;
+        var plan = new SubscriptionPlan
+        {
+            Id = Guid.NewGuid(), Code = "WEBHTTP-RPT", Name = "WebHttp Reports",
+            Visibility = PlanVisibility.Private,
+            Status = PlanStatus.Published, CreatedAtUtc = now
+        };
+        var version = new SubscriptionPlanVersion
+        {
+            Id = Guid.NewGuid(), PlanId = plan.Id, VersionNumber = 1,
+            Name = "WebHttp Reports v1", MonthlyPrice = 0, AnnualPrice = 0,
+            Currency = "PKR", Status = PlanStatus.Draft, CreatedAtUtc = now,
+            EffectiveAtUtc = now, PublishedAtUtc = now
+        };
+        var feature = await db.Features.FirstOrDefaultAsync(
+            f => f.Key == KnownEntitlementKeys.ReportsAdvanced);
+        if (feature is null)
+        {
+            db.Features.Add(new SubscriptionFeature
+            {
+                Key = KnownEntitlementKeys.ReportsAdvanced, Name = "Advanced reports",
+                Type = EntitlementType.Boolean, Active = true, CreatedAtUtc = now
+            });
+        }
+        else
+        {
+            feature.Active = true;
+        }
+        db.Plans.Add(plan);
+        db.PlanVersions.Add(version);
+        db.PlanEntitlements.Add(new PlanEntitlement
+        {
+            PlanVersionId = version.Id, FeatureKey = KnownEntitlementKeys.ReportsAdvanced,
+            BooleanValue = true
+        });
+        await db.SaveChangesAsync();
+        version.Status = PlanStatus.Published;
+        db.Subscriptions.Add(new TenantSubscription
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, PlanId = plan.Id,
+            PlanVersionId = version.Id, Status = SubscriptionStatus.Active,
+            BillingCycle = BillingCycle.Monthly, Currency = "PKR",
+            PlanNameSnapshot = plan.Name, PlanVersionNumber = 1,
+            StartsAtUtc = now.AddDays(-1), CurrentPeriodStartsAtUtc = now.AddDays(-1),
+            CurrentPeriodEndsAtUtc = now.AddDays(30)
+        });
+        await db.SaveChangesAsync();
     }
 
     private static string NormalizeTraceId(string problemJson)

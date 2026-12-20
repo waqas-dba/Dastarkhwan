@@ -54,6 +54,43 @@ Everything below the historical sections is dated evidence, not current fact. Th
 
 **Printer MVP (D-172):** browser printing of the customer thermal receipt + kitchen ticket (58mm/80mm device widths). Backend: branch print-policy columns + dedicated print-settings operation + receipt identity projection; additive migration `20261219181624_AddBranchPrintSettings` is **owner-applied** (in-repo only, not applied by tooling). Frontend: print actions, templates, branch/device settings, test print. **Physical bench pending:** no real thermal printer has been tested yet — paper feed/cut, driver margins and auto-print behaviour are unverified on hardware. Production remains NOT READY for the owner gates already recorded above.
 
+## Update — 2026-12-20 (MVP readiness round MVP-01…08, local at writing)
+
+**Baseline:** backend master `32d6ecb`, frontend main `e67931c`
+(remote-verified 2026-12-20; CI badges passing, job-by-job detail
+rate-limited at check time). This round is implemented locally on top
+of those heads and is **not pushed at writing** — re-verify heads
+before quoting; the push report supersedes this note.
+
+**Landed in this round (code + scoped tests, sandbox evidence):**
+build identity (`/version`, health + ops build stamp, FE build SHA,
+Dockerfile informational version); EXIF/GPS stripping on public media
+originals (private proofs untouched); per-tenant media quota
+(default 500 MB, `Media__TenantQuotaBytes`, no unlimited value) +
+usage visibility + ops-health disk totals; entitlement cache bound
+(answers expire at the subscription's own time bound, 60-second
+cross-instance TTL backstop); platform overview stock counts +
+invoiced/collected/outstanding by currency (no MRR, suspended
+definitions labelled); orders `(TenantId, CreatedAtUtc)` index
+migration `20261220084117_AddOrdersTenantCreatedIndex` (additive,
+owner-applied) + slow-query logging config (`log_min_duration_statement`,
+default 1000 ms); JWT algorithm pin (HS256), NuGet lock files
+(`Directory.Build.props` + per-project `packages.lock.json`), alerts
+badge 99+ cap (frontend), entitlement registry reconciled at exactly
+10 keys, D-172/D-173 decision files. Entitlement P2 folds: employee
+seat usage wired into the downgrade guard (was always unknown/-1),
+same-plan re-snapshot held when the newest version cuts below current
+usage (lifecycle + settlement + credit-settled), entitlement reader
+enters the explicit tenant's RLS scope (public WhatsApp handoff no
+longer 404s under RLS). GAP-1/GAP-2 proof is scoped sandbox test
+evidence only (QR/dine-in, checkout, import, delivery, reports
+suites) — owner live click-through + physical printing remain open.
+PG18: no local PG18 container in the sandbox; smoke evidence is the
+CI `postgres:18` service jobs + the owner restore drill (DEPLOYMENT
+appendix). Production remains **NOT READY** on the recorded
+owner gates (REL-1 monitoring wiring, RLS ceremony, launch data,
+live retest, physical printer bench).
+
 ## Update — 2026-12-20 (Printing module extraction, D-173)
 
 **Heads at recording:** backend master `c6ebb69` (CI 16/16 green) and frontend main `a19d2ec` (green) are the baselines; the extraction is implemented locally on top of each, committed locally, **not pushed** at writing — re-verify heads before quoting.

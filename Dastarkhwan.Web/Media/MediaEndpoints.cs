@@ -52,6 +52,13 @@ namespace Dastarkhwan.Web.Media;
 /// </summary>
 public static class MediaEndpoints
 {
+    // MVP-03: quota check + save must be atomic per tenant within this
+    // process (single-VPS deployment), or parallel uploads could each
+    // pass the check and jointly overshoot. One semaphore per tenant
+    // scope; scopes are bounded by tenant count.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim>
+        UploadLocks = new();
+
     /// <summary>Registers the media options + the local-disk storage implementation.</summary>
     public static IServiceCollection AddMediaStorage(this IServiceCollection services, IConfiguration configuration)
     {
@@ -66,6 +73,12 @@ public static class MediaEndpoints
             .Validate(o => o.MaxBytes is >= 1024 and <= 6L * 1024 * 1024,
                 "Media:MaxBytes must be between 1 KB and 6 MB (env Media__MaxBytes); " +
                 "the Caddy edge body cap is 7MB — raise both together.")
+            // MVP-03: no unlimited setting exists. A zero/negative quota
+            // is a misconfiguration and fails startup plainly instead of
+            // failing open unbounded on the shared VPS disk.
+            .Validate(o => o.TenantQuotaBytes >= o.MaxBytes && o.TenantQuotaBytes <= 100L * 1024 * 1024 * 1024,
+                "Media:TenantQuotaBytes must be at least Media:MaxBytes and at most 100 GB " +
+                "(env Media__TenantQuotaBytes); there is no unlimited value.")
             .ValidateOnStart();
         services.AddSingleton<IFileStorage, LocalFileStorage>();
         // Phase 2 Lane C: prove the media root is writable at startup.
@@ -79,7 +92,7 @@ public static class MediaEndpoints
     {
         app.MapPost("/media/upload", async (HttpContext http, IFileStorage storage,
             ICurrentTenant tenant, IBranchAccessGuard permissions,
-            IOptions<MediaOptions> options, CancellationToken ct) =>
+            IOptions<MediaOptions> options, ILoggerFactory loggerFactory, CancellationToken ct) =>
         {
             var maxBytes = options.Value.MaxBytes;
             // Raise the host's global 1 MB JSON ceiling for this route only
@@ -129,37 +142,110 @@ public static class MediaEndpoints
                 return Problem(validation.ErrorCode!, validation.ErrorMessage!, validation.StatusCode);
 
             var kind = validation.Kind!.Value;
+            // MVP-02: public originals are cleaned of EXIF/GPS and other
+            // camera metadata before anything is stored. Private payment
+            // proofs are NEVER touched — their bytes stay as submitted.
+            // An image that cannot be cleaned with certainty is refused
+            // plainly instead of being published with its metadata.
+            if (MediaFileValidator.IsPublicPurpose(purpose))
+            {
+                var cleaned = MediaMetadataStripper.Strip(content, kind);
+                if (cleaned is null)
+                    return Problem("media.image_unreadable",
+                        "This picture could not be read safely. Please try a different JPG, PNG or WebP picture.",
+                        StatusCodes.Status400BadRequest);
+                content = cleaned;
+            }
             var fileName = $"{Guid.NewGuid():N}{MediaFileValidator.ExtensionOf(kind)}";
             // Tenant scope: the caller's own resolved tenant (RequireTenant
             // below guarantees resolution). The scope is an opaque folder
             // name, never user input, so uploads cannot cross tenants.
             var tenantScope = tenant.RequiredId.ToString("N");
             var key = $"{tenantScope}/{fileName}";
-            await storage.SaveAsync(key, content, purpose, ct);
             // Q-15a (L10-05): responsive WebP variants for PUBLIC images
-            // only (never payment proofs), stored beside the original
-            // under "{stem}-{width}.webp" with the same purpose sidecar.
-            // Best-effort: generation failure leaves the original
-            // serving and the variant route falls back to it.
-            var variants = new List<object>();
-            if (MediaFileValidator.IsPublicPurpose(purpose))
+            // only (never payment proofs), generated from the CLEANED
+            // original and stored beside it under "{stem}-{width}.webp"
+            // with the same purpose sidecar. Best-effort: generation
+            // failure leaves the original serving and the variant route
+            // falls back to it.
+            var generated = MediaFileValidator.IsPublicPurpose(purpose)
+                ? MediaImageVariants.Generate(content)
+                : Array.Empty<(int Width, byte[] Content)>();
+            var newBytes = (long)content.Length + generated.Sum(v => (long)v.Content.Length);
+
+            // MVP-03 per-tenant quota: check + save under the tenant's
+            // upload lock. Unknown usage refuses (fail-safe) — an upload
+            // is never admitted on a guess. Over-quota refuses plainly
+            // with the numbers; existing files keep serving untouched.
+            var quota = options.Value.TenantQuotaBytes;
+            var gate = UploadLocks.GetOrAdd(tenantScope, static _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ct);
+            try
             {
-                foreach (var (width, bytes) in MediaImageVariants.Generate(content))
+                var usage = await storage.GetTenantUsageBytesAsync(tenantScope, ct);
+                if (usage is null)
+                    return Problem("media.usage_unknown",
+                        "Photo space could not be checked just now. Please try again in a moment.",
+                        StatusCodes.Status503ServiceUnavailable);
+                if (usage.Value + newBytes > quota)
+                    return Problem("media.quota_exceeded",
+                        $"Photo space is full: {usage.Value / (1024 * 1024)} MB of {quota / (1024 * 1024)} MB used. " +
+                        "Delete pictures you no longer use, then try again.",
+                        StatusCodes.Status413PayloadTooLarge);
+                await storage.SaveAsync(key, content, purpose, ct);
+                var variants = new List<object>();
+                foreach (var (width, bytes) in generated)
                 {
                     var variantName = MediaImageVariants.VariantFileName(fileName, width);
                     await storage.SaveAsync($"{tenantScope}/{variantName}", bytes, purpose, ct);
                     variants.Add(new { width, url = $"/media/files/{tenantScope}/{variantName}" });
                 }
+                var usedAfter = usage.Value + newBytes;
+                // MVP-03 alerting hook: crossing 90% of quota logs a
+                // structured warning (ids/numbers only) for the
+                // monitoring forwarder / log alerting; the platform ops
+                // health surface carries the same totals for polling.
+                if (usedAfter * 10 >= quota * 9)
+                    loggerFactory.CreateLogger("Dastarkhwan.MediaQuota").LogWarning(
+                        "Media quota alert: tenant {TenantId} at {UsedBytes} of {QuotaBytes} bytes (>=90%).",
+                        tenant.RequiredId, usedAfter, quota);
+                return Results.Ok(new
+                {
+                    url = $"/media/files/{key}",
+                    fileName,
+                    contentType = MediaFileValidator.ContentTypeOf(kind),
+                    sizeBytes = (long)content.Length,
+                    variants,
+                    // MVP-03: usage visible to the uploader after every
+                    // upload, so "photo space" is never a surprise.
+                    usageBytes = usedAfter,
+                    quotaBytes = quota,
+                });
             }
-            return Results.Ok(new
+            finally
             {
-                url = $"/media/files/{key}",
-                fileName,
-                contentType = MediaFileValidator.ContentTypeOf(kind),
-                sizeBytes = (long)content.Length,
-                variants,
-            });
+                gate.Release();
+            }
         }).RequireAuthorization().RequireTenant().RequireRateLimiting("tenant.write").DisableAntiforgery();
+
+        // MVP-03: the tenant's own photo-space usage, visible before an
+        // upload hits the quota. Own tenant only (scope is resolved,
+        // never supplied); any of the media-referencing permissions.
+        app.MapGet("/media/usage", async (IFileStorage storage, ICurrentTenant tenant,
+            IBranchAccessGuard permissions, IOptions<MediaOptions> options, CancellationToken ct) =>
+        {
+            var allowed = await permissions.HasTenantPermissionAsync("store.view", fresh: false, ct)
+                || await permissions.HasTenantPermissionAsync("store.manage", fresh: false, ct)
+                || await permissions.HasTenantPermissionAsync("catalog.manage", fresh: false, ct)
+                || await permissions.HasTenantPermissionAsync("subscription.view", fresh: false, ct);
+            if (!allowed) return Results.Forbid();
+            var usage = await storage.GetTenantUsageBytesAsync(tenant.RequiredId.ToString("N"), ct);
+            if (usage is null)
+                return Problem("media.usage_unknown",
+                    "Photo space could not be checked just now. Please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            return Results.Ok(new { usageBytes = usage.Value, quotaBytes = options.Value.TenantQuotaBytes });
+        }).RequireAuthorization().RequireTenant();
 
         app.MapGet("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
             HttpContext http, IFileStorage storage, ICurrentTenant tenant,

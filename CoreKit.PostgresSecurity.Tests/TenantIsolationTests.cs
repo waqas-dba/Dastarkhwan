@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 77 — not a curated subset.
+        // fact covers every policy the migrations created — all 80 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -98,7 +98,10 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // the 13th unpolicied-by-design table (global identity,
         // StartupComposition); the tutorial tables (2026-12-18) are the
         // 14th/15th (per-account UX state, sub-claim scoped).
-        Assert.Equal(77, tables.Count);
+        // + Printing PRN_BranchPrintSettings/PRN_PrintingAuditLogs
+        // (D-173) = 77, + FeatureFlags FLG_Features/
+        // FLG_TenantOverrides/FLG_AuditLogs (VER-02) = 80.
+        Assert.Equal(80, tables.Count);
 
         foreach (var (schema, table) in tables)
         {
@@ -116,7 +119,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
 
         // FA-DB-03: the zero-row fact above is vacuous for tables the
         // fixture does not seed (~half). This fact makes it non-vacuous
-        // for ALL 77: every PERMISSIVE policy must carry an app.* GUC leg
+        // for ALL 80: every PERMISSIVE policy must carry an app.* GUC leg
         // in qual/with_check (never 'true'), and permissive coverage must
         // span SELECT/INSERT/UPDATE/DELETE (FOR ALL or the split shape).
         // The sole exact exception is payments.PAY_PaymentsAuditLogs:
@@ -161,7 +164,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
                 if (cmd is "ALL" or "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
                 else cmds.Add(cmd);
             }
-            Assert.Equal(77, coverage.Count); // +MVP-04/MVP-05/MVP-15 +CAT_BranchVariantOverrides (Q-09), matching the 77 above
+            Assert.Equal(80, coverage.Count); // +Printing (D-173) +FeatureFlags (VER-02), matching the 80 above
             foreach (var (table, cmds) in coverage)
             {
                 // Exact append-only/retained-audit shape: DELETE must stay
@@ -195,7 +198,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             if ((long)(await cmd.ExecuteScalarAsync())! > 0) seeded++;
         }
         Assert.True(seeded >= 30,
-            $"only {seeded}/77 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
+            $"only {seeded}/80 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
     }
 
     [Fact]

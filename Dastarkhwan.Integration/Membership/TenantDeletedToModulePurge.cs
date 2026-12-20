@@ -6,7 +6,7 @@ namespace Dastarkhwan.Integration.Membership;
 
 /// <summary>
 /// Audit F-04: permanent tenant deletion purges every module's tenant
-/// data (Store/Catalog/Orders/Delivery/Subscription/Payments/Printing), releasing
+/// data (Store/Catalog/Orders/Delivery/Subscription/Payments/Printing/FeatureFlags), releasing
 /// slug/host names and removing customer PII. Each module's purge is
 /// idempotent; audit/financial retention bases live in the modules.
 /// Resolved optionally so partial compositions (tests) still work.
@@ -45,6 +45,7 @@ public sealed class TenantDeletedToModulePurge : ITenantIntegrationEventHandler<
             ("Delivery", Step(_services.GetService<CoreKit.Delivery.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Payments", Step(_services.GetService<CoreKit.Payments.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Printing", Step(_services.GetService<CoreKit.Printing.Contracts.ITenantDataPurge>(), tenantId, ct)),
+            ("FeatureFlags", Step(_services.GetService<CoreKit.FeatureFlags.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Catalog", Step(_services.GetService<CoreKit.Catalog.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Store", Step(_services.GetService<CoreKit.Store.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Subscription", Step(_services.GetService<CoreKit.Subscription.Contracts.ITenantDataPurge>(), tenantId, ct)),
@@ -81,6 +82,8 @@ public sealed class TenantDeletedToModulePurge : ITenantIntegrationEventHandler<
     private static Func<Task>? Step(CoreKit.Payments.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
         => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);
     private static Func<Task>? Step(CoreKit.Printing.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
+        => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);
+    private static Func<Task>? Step(CoreKit.FeatureFlags.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
         => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);
     private static Func<Task>? Step(CoreKit.Catalog.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
         => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);

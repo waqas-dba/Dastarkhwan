@@ -1,0 +1,12 @@
+<Project>
+  <!-- SEC-8 (MVP-08): NuGet lock files for reproducible restores. Every
+       project commits its packages.lock.json; a restore that would change
+       the resolved graph must update the lock file in the same change
+       (dotnet restore regenerates it). CI may add restore -LockedMode
+       once the lock files have proven stable; until then the lock files
+       pin the graph for local/owner restores and make drift visible in
+       review instead of silent. -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+</Project>

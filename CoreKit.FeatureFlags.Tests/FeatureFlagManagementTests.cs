@@ -8,19 +8,53 @@ namespace CoreKit.FeatureFlags.Tests;
 public sealed class FeatureFlagManagementTests
 {
     [Fact]
+    public async Task Registry_sync_is_idempotent_and_keeps_operational_configuration()
+    {
+        using var h = new FeatureFlagHarness();
+        var first = new FeatureFlagRegistrySynchronizer(h.Db(), h.Time, h.Registry);
+        await first.SynchronizeAsync();
+        await first.SynchronizeAsync();
+
+        var row = await h.Db().Features.SingleAsync(x => x.Key == "reports.advanced");
+        Assert.Equal(FeatureFlagLifecycle.Proposed, row.Lifecycle);
+        Assert.False(row.DefaultEnabled);
+        Assert.Equal("Production,Staging", row.Environments);
+        Assert.Equal(2, await h.Db().Features.CountAsync());
+        Assert.Equal(2, await h.Db().AuditLogs.CountAsync(x => x.Operation == "feature_flag.registered"));
+
+        await using (var edit = h.Db())
+        {
+            row = await edit.Features.SingleAsync(x => x.Key == "reports.advanced");
+            row.Lifecycle = FeatureFlagLifecycle.InDevelopment;
+            row.DefaultEnabled = true;
+            row.Environments = "Staging";
+            row.KillSwitch = true;
+            await edit.SaveChangesAsync();
+        }
+        await first.SynchronizeAsync();
+
+        row = await h.Db().Features.SingleAsync(x => x.Key == "reports.advanced");
+        Assert.Equal(FeatureFlagLifecycle.InDevelopment, row.Lifecycle);
+        Assert.True(row.DefaultEnabled);
+        Assert.Equal("Staging", row.Environments);
+        Assert.True(row.KillSwitch);
+    }
+
+    [Fact]
     public async Task Create_then_evaluate_round_trip_with_audit()
     {
         using var h = new FeatureFlagHarness();
-        var created = await h.Service().CreateAsync(FeatureFlagHarness.Create());
+        var created = await FeatureFlagHarness.CreateConfiguredAsync(
+            h.Service(), FeatureFlagHarness.Create());
         Assert.True(created.IsSuccess, created.Failure?.Message);
-        Assert.Equal(1, created.Value!.ConfigRevision);
+        Assert.Equal(4, created.Value!.ConfigRevision);
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
         // Unknown keys fail closed.
         Assert.False(await h.Service().IsEnabledAsync("reports.unknown", h.TenantId));
 
         var audit = await h.Service().ListAuditAsync("reports.advanced", 1, 10);
         Assert.True(audit.IsSuccess);
-        var row = Assert.Single(audit.Value!);
+        var row = Assert.Single(audit.Value!, x => x.Operation == "feature_flag.created");
         Assert.Equal("feature_flag.created", row.Operation);
         Assert.Equal(h.ActorId, row.ActorId);
         Assert.Null(row.BeforeJson);
@@ -90,7 +124,7 @@ public sealed class FeatureFlagManagementTests
     public async Task Kill_switch_requires_reason_and_takes_effect_immediately()
     {
         using var h = new FeatureFlagHarness();
-        await h.Service().CreateAsync(FeatureFlagHarness.Create());
+        await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create());
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
 
         var noReason = await h.Service().UpdateAsync("reports.advanced",
@@ -100,7 +134,7 @@ public sealed class FeatureFlagManagementTests
         var killed = await h.Service().UpdateAsync("reports.advanced",
             FeatureFlagHarness.Update(killSwitch: true, reason: "incident 42"));
         Assert.True(killed.IsSuccess, killed.Failure?.Message);
-        Assert.Equal(2, killed.Value!.ConfigRevision);
+        Assert.Equal(5, killed.Value!.ConfigRevision);
         // Same process, no TTL wait: generation bump reloads.
         Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
 
@@ -120,7 +154,7 @@ public sealed class FeatureFlagManagementTests
     public async Task Tenant_overrides_allow_block_remove_and_purge()
     {
         using var h = new FeatureFlagHarness();
-        await h.Service().CreateAsync(FeatureFlagHarness.Create(
+        await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create(
             lifecycle: FeatureFlagLifecycle.Preview, defaultEnabled: false));
         // Preview: internal tenant on, ordinary tenant off.
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.InternalTenantId));
@@ -174,8 +208,8 @@ public sealed class FeatureFlagManagementTests
     public async Task Evaluated_read_uses_resolved_tenant_only()
     {
         using var h = new FeatureFlagHarness();
-        await h.Service().CreateAsync(FeatureFlagHarness.Create());
-        await h.Service().CreateAsync(FeatureFlagHarness.Create(
+        await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create());
+        await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create(
             key: "catalog.deals_preview", owningModule: "Catalog",
             lifecycle: FeatureFlagLifecycle.Preview, defaultEnabled: false));
 
@@ -193,10 +227,74 @@ public sealed class FeatureFlagManagementTests
     }
 
     [Fact]
+    public async Task Registered_flag_with_entitlement_fails_closed_when_subscription_reader_is_unavailable()
+    {
+        using var h = new FeatureFlagHarness();
+        await h.Service().CreateAsync(FeatureFlagHarness.Create(
+            key: "catalog.deals_preview", owningModule: "Catalog"));
+
+        Assert.False(await h.Service().IsEnabledAsync("catalog.deals_preview", h.TenantId));
+    }
+
+    [Fact]
+    public async Task Required_entitlement_is_an_independent_gate_even_for_business_allow()
+    {
+        using var h = new FeatureFlagHarness();
+        var service = h.Service(subscriptions: new TestEntitlementReader(entitled: false));
+        await FeatureFlagHarness.CreateConfiguredAsync(service, FeatureFlagHarness.Create(
+            key: "catalog.deals_preview", owningModule: "Catalog",
+            lifecycle: FeatureFlagLifecycle.Preview, defaultEnabled: false));
+        await service.SetTenantOverrideAsync("catalog.deals_preview", h.TenantId,
+            new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
+
+        Assert.False(await service.IsEnabledAsync("catalog.deals_preview", h.TenantId));
+
+        var entitledService = h.Service(subscriptions: new TestEntitlementReader(entitled: true));
+        Assert.True(await entitledService.IsEnabledAsync("catalog.deals_preview", h.TenantId));
+    }
+
+    [Fact]
+    public async Task New_registration_is_dark_and_cannot_skip_release_stages_or_pilot_early()
+    {
+        using var h = new FeatureFlagHarness();
+        var created = await h.Service().CreateAsync(FeatureFlagHarness.Create(
+            lifecycle: FeatureFlagLifecycle.Released, defaultEnabled: true));
+        Assert.True(created.IsSuccess, created.Failure?.Message);
+        Assert.Equal(FeatureFlagLifecycle.Proposed, created.Value!.Lifecycle);
+        Assert.False(created.Value.DefaultEnabled);
+
+        var earlyAllow = await h.Service().SetTenantOverrideAsync("reports.advanced", h.TenantId,
+            new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
+        Assert.Equal("feature_flags.lifecycle_not_ready_for_pilot", earlyAllow.Failure!.Code);
+        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+
+        var skipPreview = await h.Service().UpdateAsync("reports.advanced",
+            FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Released, defaultEnabled: true));
+        Assert.Equal("feature_flags.lifecycle_transition_invalid", skipPreview.Failure!.Code);
+        Assert.True((await h.Service().UpdateAsync("reports.advanced",
+            FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.InDevelopment, defaultEnabled: false))).IsSuccess);
+        Assert.True((await h.Service().UpdateAsync("reports.advanced",
+            FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Preview, defaultEnabled: false))).IsSuccess);
+        Assert.True((await h.Service().SetTenantOverrideAsync("reports.advanced", h.TenantId,
+            new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"))).IsSuccess);
+        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+    }
+
+    [Fact]
+    public async Task Unregistered_key_cannot_be_created_or_evaluated()
+    {
+        using var h = new FeatureFlagHarness();
+        var result = await h.Service().CreateAsync(FeatureFlagHarness.Create(key: "reports.unregistered"));
+        Assert.False(result.IsSuccess);
+        Assert.Equal("feature_flags.key_not_registered", result.Failure!.Code);
+        Assert.False(await h.Service().IsEnabledAsync("reports.unregistered", h.TenantId));
+    }
+
+    [Fact]
     public async Task Environment_allowlist_gates_evaluation()
     {
         using var h = new FeatureFlagHarness(environment: "Staging");
-        await h.Service().CreateAsync(FeatureFlagHarness.Create(
+        await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create(
             environments: new[] { "Production" }));
         Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
         await h.Service().UpdateAsync("reports.advanced",
@@ -208,7 +306,7 @@ public sealed class FeatureFlagManagementTests
     public async Task Snapshot_ttl_backstop_bounds_cross_process_latency()
     {
         using var h = new FeatureFlagHarness();
-        await h.Service().CreateAsync(FeatureFlagHarness.Create());
+        await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create());
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
 
         // Simulate another process engaging the kill switch directly

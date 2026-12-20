@@ -1,0 +1,155 @@
+using System.Text.Json;
+using CoreKit.Access.Contracts;
+using CoreKit.FeatureFlags.Contracts;
+using CoreKit.FeatureFlags.Domain;
+using CoreKit.FeatureFlags.Persistence;
+using CoreKit.FeatureFlags.Validation;
+using CoreKit.Subscription.Contracts;
+using Microsoft.EntityFrameworkCore;
+
+namespace CoreKit.FeatureFlags.Services;
+
+/// <summary>Idempotently applies code-owned flag metadata after database
+/// migrations. It inserts missing definitions with safe defaults and only
+/// synchronizes registry-owned descriptive fields on existing rows; operator
+/// settings, overrides, and history are retained.</summary>
+public sealed class FeatureFlagRegistrySynchronizer(
+    FeatureFlagsDbContext db,
+    TimeProvider time,
+    IFeatureFlagRegistry registry,
+    IRlsSystemScope? rls = null)
+{
+    public async Task SynchronizeAsync(CancellationToken ct = default)
+    {
+        using var scope = rls?.EnterSystem();
+        var definitions = registry.All;
+        if (definitions.Count == 0) return;
+
+        foreach (var definition in definitions)
+        {
+            if (!FeatureFlagShapeValid(definition))
+                throw new InvalidOperationException(
+                    $"Registered feature flag '{definition.Key}' has invalid metadata.");
+            if (definition.EntitlementKeyDependency is { } dependency
+                && !KnownEntitlementKeys.IsKnown(dependency))
+                throw new InvalidOperationException(
+                    $"Registered feature flag '{definition.Key}' references unknown entitlement '{dependency}'.");
+        }
+
+        var keys = definitions.Select(x => x.Key).ToArray();
+        var rows = await db.Features.Where(x => keys.Contains(x.Key)).ToListAsync(ct);
+        var byKey = rows.ToDictionary(x => x.Key, StringComparer.Ordinal);
+        var changed = false;
+        var now = time.GetUtcNow().UtcDateTime;
+
+        foreach (var definition in definitions)
+        {
+            if (!byKey.TryGetValue(definition.Key, out var row))
+            {
+                row = new FeatureFlag
+                {
+                    Key = definition.Key,
+                    Name = definition.Name,
+                    Description = definition.Description,
+                    OwningModule = definition.OwningModule,
+                    Lifecycle = FeatureFlagLifecycle.Proposed,
+                    DefaultEnabled = false,
+                    Environments = string.Join(",", definition.SupportedEnvironments),
+                    EntitlementKeyDependency = definition.EntitlementKeyDependency,
+                    IntroducedInRelease = definition.IntroducedInRelease,
+                    ConfigRevision = 1,
+                    CreatedAtUtc = now,
+                    ConcurrencyStamp = Guid.NewGuid(),
+                };
+                db.Features.Add(row);
+                byKey.Add(row.Key, row);
+                changed = true;
+                db.AuditLogs.Add(new FeatureFlagAuditLog
+                {
+                    Id = Guid.NewGuid(),
+                    FeatureKey = row.Key,
+                    Operation = "feature_flag.registered",
+                    Reason = "Added automatically from the application feature registry.",
+                    AfterJson = Snapshot(row),
+                    OccurredAtUtc = now,
+                });
+                continue;
+            }
+
+            var before = Snapshot(row);
+            var metadataChanged = row.Name != definition.Name
+                || row.Description != definition.Description
+                || row.OwningModule != definition.OwningModule
+                || row.EntitlementKeyDependency != definition.EntitlementKeyDependency
+                || row.IntroducedInRelease != definition.IntroducedInRelease;
+            if (!metadataChanged) continue;
+
+            row.Name = definition.Name;
+            row.Description = definition.Description;
+            row.OwningModule = definition.OwningModule;
+            row.EntitlementKeyDependency = definition.EntitlementKeyDependency;
+            row.IntroducedInRelease = definition.IntroducedInRelease;
+            row.ConfigRevision++;
+            row.UpdatedAtUtc = now;
+            row.ConcurrencyStamp = Guid.NewGuid();
+            db.AuditLogs.Add(new FeatureFlagAuditLog
+            {
+                Id = Guid.NewGuid(),
+                FeatureKey = row.Key,
+                Operation = "feature_flag.definition_synchronized",
+                Reason = "Updated automatically from the application feature registry.",
+                BeforeJson = before,
+                AfterJson = Snapshot(row),
+                OccurredAtUtc = now,
+            });
+            changed = true;
+        }
+
+        if (!changed) return;
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            // Two instances can start together. A racing insert is already
+            // synchronized by the winner; accept that case only when every
+            // registry key and registry-owned metadata now match. Other
+            // database failures still stop startup.
+            db.ChangeTracker.Clear();
+            var present = await db.Features.AsNoTracking()
+                .Where(x => keys.Contains(x.Key)).ToDictionaryAsync(x => x.Key, ct);
+            var synchronized = definitions.All(definition => present.TryGetValue(definition.Key, out var row)
+                && row.Name == definition.Name
+                && row.Description == definition.Description
+                && row.OwningModule == definition.OwningModule
+                && row.EntitlementKeyDependency == definition.EntitlementKeyDependency
+                && row.IntroducedInRelease == definition.IntroducedInRelease);
+            if (!synchronized) throw;
+        }
+    }
+
+    private static bool FeatureFlagShapeValid(RegisteredFeatureFlag definition)
+        => FeatureFlagShape.IsValidKey(definition.Key)
+           && !string.IsNullOrWhiteSpace(definition.Name)
+           && FeatureFlagShape.OwningModules.Contains(definition.OwningModule, StringComparer.Ordinal)
+           && !string.IsNullOrWhiteSpace(definition.IntroducedInRelease)
+           && definition.SupportedEnvironments.Count > 0
+           && definition.SupportedEnvironments.All(FeatureFlagShape.IsValidEnvironment);
+
+    private static string Snapshot(FeatureFlag row)
+        => JsonSerializer.Serialize(new
+        {
+            key = row.Key,
+            name = row.Name,
+            description = row.Description,
+            owningModule = row.OwningModule,
+            lifecycle = row.Lifecycle.ToString(),
+            defaultEnabled = row.DefaultEnabled,
+            environments = row.Environments,
+            killSwitch = row.KillSwitch,
+            entitlementKeyDependency = row.EntitlementKeyDependency,
+            introducedInRelease = row.IntroducedInRelease,
+            configRevision = row.ConfigRevision,
+        });
+}

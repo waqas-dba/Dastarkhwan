@@ -47,6 +47,10 @@ public static class FeatureFlagEndpointExtensions
                 SetTenantOverrideRequest request, IFeatureFlagService service, CancellationToken ct) =>
                 ToHttp(await service.SetTenantOverrideAsync(key, tenantId, request, ct)))
             .RequirePlatformScopePermission(FeatureFlagPermissionNames.Manage);
+        group.MapGet("/{key}/tenants", async (string key, Guid? tenantId, int? page, int? pageSize,
+                IFeatureFlagService service, CancellationToken ct) =>
+                ToHttp(await service.ListTenantOverridesAsync(key, tenantId, page ?? 1, pageSize ?? 25, ct)))
+            .RequirePlatformScopePermission(FeatureFlagPermissionNames.Manage);
         group.MapDelete("/{key}/tenants/{tenantId:guid}", async (string key, Guid tenantId,
                 string? reason, IFeatureFlagService service, CancellationToken ct) =>
                 ToHttp(await service.RemoveTenantOverrideAsync(key, tenantId, reason, ct)))

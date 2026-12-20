@@ -39,6 +39,8 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
     private readonly FeatureFlagSnapshotCache _cache;
     private readonly FeatureFlagOptions _options;
     private readonly IFeatureFlagPermissionChecker? _permissions;
+    private readonly ISubscriptionEntitlementReader? _subscriptions;
+    private readonly IFeatureFlagRegistry _registry;
     private readonly IRlsSystemScope? _rls;
     private readonly ILogger<FeatureFlagService>? _logger;
     private readonly IValidator<CreateFeatureFlagRequest> _createValidator;
@@ -53,11 +55,15 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
         ILogger<FeatureFlagService>? logger = null,
         IValidator<CreateFeatureFlagRequest>? createValidator = null,
         IValidator<UpdateFeatureFlagRequest>? updateValidator = null,
-        IValidator<SetTenantOverrideRequest>? overrideValidator = null)
+        IValidator<SetTenantOverrideRequest>? overrideValidator = null,
+        ISubscriptionEntitlementReader? subscriptions = null,
+        IFeatureFlagRegistry? registry = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _cache = cache; _options = options; _permissions = permissions;
         _rls = rls; _logger = logger;
+        _subscriptions = subscriptions;
+        _registry = registry ?? new ApplicationFeatureFlagRegistry();
         _createValidator = createValidator ?? new CreateFeatureFlagRequestValidator();
         _updateValidator = updateValidator ?? new UpdateFeatureFlagRequestValidator();
         _overrideValidator = overrideValidator ?? new SetTenantOverrideRequestValidator();
@@ -108,12 +114,19 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
         if (!await IsPlatformManagerAsync(ct)) return Forbidden<IReadOnlyList<FeatureFlagDto>>();
         using var scope = _rls?.EnterSystem();
         var rows = await _db.Features.AsNoTracking().OrderBy(x => x.Key).ToListAsync(ct);
-        var overrides = await _db.TenantOverrides.AsNoTracking()
-            .OrderBy(x => x.FeatureKey).ThenBy(x => x.TenantId).ToListAsync(ct);
-        var byKey = overrides.GroupBy(x => x.FeatureKey)
-            .ToDictionary(g => g.Key, g => (IReadOnlyList<FeatureFlagTenantOverride>)g.ToArray());
+        var counts = await _db.TenantOverrides.AsNoTracking()
+            .GroupBy(x => new { x.FeatureKey, x.State })
+            .Select(g => new { g.Key.FeatureKey, g.Key.State, Count = g.Count() })
+            .ToListAsync(ct);
         return FeatureFlagResult<IReadOnlyList<FeatureFlagDto>>.Success(
-            rows.Select(r => ToDto(r, byKey.GetValueOrDefault(r.Key))).ToArray());
+            rows.Select(r =>
+            {
+                var stateCounts = counts.Where(c => c.FeatureKey == r.Key).ToArray();
+                return ToDto(r, Array.Empty<FeatureFlagTenantOverride>(),
+                    stateCounts.Sum(c => c.Count),
+                    stateCounts.Where(c => c.State == TenantOverrideState.Allow).Sum(c => c.Count),
+                    stateCounts.Where(c => c.State == TenantOverrideState.Block).Sum(c => c.Count));
+            }).ToArray());
     }
 
     public async Task<FeatureFlagResult<FeatureFlagDto>> GetAsync(
@@ -123,9 +136,28 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
         using var scope = _rls?.EnterSystem();
         var row = await _db.Features.AsNoTracking()
             .FirstOrDefaultAsync(x => x.Key == NormalizeKey(key), ct);
-        if (row is null) return NotFound<FeatureFlagDto>();
+        if (row is null || !_registry.TryGet(row.Key, out _)) return NotFound<FeatureFlagDto>();
         var overrides = await OverridesForAsync(row.Key, ct);
         return FeatureFlagResult<FeatureFlagDto>.Success(ToDto(row, overrides));
+    }
+
+    public async Task<FeatureFlagResult<FeatureFlagTenantOverridePageDto>> ListTenantOverridesAsync(
+        string key, Guid? tenantId, int page, int pageSize, CancellationToken ct = default)
+    {
+        if (!await IsPlatformManagerAsync(ct)) return Forbidden<FeatureFlagTenantOverridePageDto>();
+        using var scope = _rls?.EnterSystem();
+        var normalizedKey = NormalizeKey(key);
+        if (!_registry.TryGet(normalizedKey, out _)) return NotFound<FeatureFlagTenantOverridePageDto>();
+        var normalizedPage = Math.Max(1, page);
+        var normalizedSize = Math.Clamp(pageSize, 1, 100);
+        var query = _db.TenantOverrides.AsNoTracking().Where(x => x.FeatureKey == normalizedKey);
+        if (tenantId.HasValue && tenantId.Value != Guid.Empty)
+            query = query.Where(x => x.TenantId == tenantId.Value);
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderBy(x => x.TenantId)
+            .Skip((normalizedPage - 1) * normalizedSize).Take(normalizedSize).ToListAsync(ct);
+        return FeatureFlagResult<FeatureFlagTenantOverridePageDto>.Success(new(
+            normalizedPage, normalizedSize, total, rows.Select(ToOverrideDto).ToArray()));
     }
 
     public async Task<FeatureFlagResult<IReadOnlyList<FeatureFlagAuditDto>>> ListAuditAsync(
@@ -166,8 +198,9 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
             return Fail<FeatureFlagDto>("feature_flags.validation", "Flag details are required.");
         if (await ValidationFailureAsync(_createValidator, request, ct) is { } invalid)
             return invalid;
-        if (EntitlementDependencyFailure<FeatureFlagDto>(request.EntitlementKeyDependency) is { } dep)
-            return dep;
+        if (!_registry.TryGet(request.Key, out _))
+            return Fail<FeatureFlagDto>("feature_flags.key_not_registered",
+                "This feature is not registered in the application, so it cannot be configured.", 400);
 
         using var scope = _rls?.EnterSystem();
         var key = NormalizeKey(request.Key);
@@ -175,18 +208,28 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
             return Fail<FeatureFlagDto>("feature_flags.key_exists",
                 "A feature flag with this key already exists.", 409);
 
+        // Registered definitions are synchronized at application startup.
+        // This endpoint remains for compatibility, but cannot create or
+        // overwrite developer-owned metadata from administrator input.
+        if (!_registry.TryGet(key, out var definition))
+            return Fail<FeatureFlagDto>("feature_flags.key_not_registered",
+                "This feature is not registered in the application, so it cannot be configured.", 400);
+        if (!string.Equals(Clean(request.EntitlementKeyDependency), definition.EntitlementKeyDependency,
+                StringComparison.OrdinalIgnoreCase))
+            return Fail<FeatureFlagDto>("feature_flags.definition_immutable",
+                "The subscription requirement is set by the application definition.");
         var row = new FeatureFlag
         {
             Key = key,
-            Name = request.Name.Trim(),
-            Description = Clean(request.Description),
-            OwningModule = request.OwningModule,
-            Lifecycle = request.Lifecycle,
-            DefaultEnabled = request.DefaultEnabled,
-            Environments = JoinEnvironments(request.Environments),
+            Name = definition.Name,
+            Description = definition.Description,
+            OwningModule = definition.OwningModule,
+            Lifecycle = FeatureFlagLifecycle.Proposed,
+            DefaultEnabled = false,
+            Environments = JoinEnvironments(definition.SupportedEnvironments),
             KillSwitch = false,
-            EntitlementKeyDependency = Clean(request.EntitlementKeyDependency)?.ToLowerInvariant(),
-            IntroducedInRelease = Clean(request.IntroducedInRelease),
+            EntitlementKeyDependency = definition.EntitlementKeyDependency,
+            IntroducedInRelease = definition.IntroducedInRelease,
             ConfigRevision = 1,
             CreatedAtUtc = UtcNow,
             CreatedBy = ActorId,
@@ -210,24 +253,36 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
             return Fail<FeatureFlagDto>("feature_flags.validation", "Flag details are required.");
         if (await ValidationFailureAsync(_updateValidator, request, ct) is { } invalid)
             return invalid;
-        if (EntitlementDependencyFailure<FeatureFlagDto>(request.EntitlementKeyDependency) is { } dep)
-            return dep;
 
         using var scope = _rls?.EnterSystem();
-        var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == NormalizeKey(key), ct);
+        var normalized = NormalizeKey(key);
+        if (!_registry.TryGet(normalized, out var registered))
+            return Fail<FeatureFlagDto>("feature_flags.key_not_registered",
+                "This feature is not registered in the application, so it cannot be configured.", 404);
+        if (!string.Equals(request.Name.Trim(), registered.Name, StringComparison.Ordinal)
+            || Clean(request.Description) != registered.Description
+            || !string.Equals(Clean(request.EntitlementKeyDependency), registered.EntitlementKeyDependency,
+                StringComparison.OrdinalIgnoreCase)
+            || Clean(request.IntroducedInRelease) != registered.IntroducedInRelease)
+            return Fail<FeatureFlagDto>("feature_flags.definition_immutable",
+                "Feature name, description, module, release and subscription requirement are set by the application definition.");
+        var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == normalized, ct);
         if (row is null) return NotFound<FeatureFlagDto>();
+        if (!CanTransition(row.Lifecycle, request.Lifecycle))
+            return Fail<FeatureFlagDto>("feature_flags.lifecycle_transition_invalid",
+                "Move the feature through each release stage in order. A planned feature must pass Preview before release.");
+        if (request.Environments.Any(env => !registered.SupportedEnvironments.Any(supported =>
+                string.Equals(env, supported, StringComparison.OrdinalIgnoreCase))))
+            return Fail<FeatureFlagDto>("feature_flags.environment_not_supported",
+                "Choose only environments supported by this feature.");
         var overrides = await OverridesForAsync(row.Key, ct);
         var before = SnapshotJson(row, overrides);
         var killSwitchWasEngaged = row.KillSwitch;
 
-        row.Name = request.Name.Trim();
-        row.Description = Clean(request.Description);
         row.Lifecycle = request.Lifecycle;
         row.DefaultEnabled = request.DefaultEnabled;
         row.Environments = JoinEnvironments(request.Environments);
         row.KillSwitch = request.KillSwitch;
-        row.EntitlementKeyDependency = Clean(request.EntitlementKeyDependency)?.ToLowerInvariant();
-        row.IntroducedInRelease = Clean(request.IntroducedInRelease);
         row.ConfigRevision++;
         row.UpdatedAtUtc = UtcNow;
         row.UpdatedBy = ActorId;
@@ -258,7 +313,11 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
 
         using var scope = _rls?.EnterSystem();
         var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == NormalizeKey(key), ct);
-        if (row is null) return NotFound<FeatureFlagDto>();
+        if (row is null || !_registry.TryGet(row.Key, out _)) return NotFound<FeatureFlagDto>();
+        if (request.State == TenantOverrideState.Allow
+            && row.Lifecycle is FeatureFlagLifecycle.Proposed or FeatureFlagLifecycle.InDevelopment)
+            return Fail<FeatureFlagDto>("feature_flags.lifecycle_not_ready_for_pilot",
+                "Move the feature to Preview before turning it on for an individual business.");
         var overrides = (await OverridesForAsync(row.Key, ct)).ToList();
         var before = SnapshotJson(row, overrides);
 
@@ -297,7 +356,7 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
 
         using var scope = _rls?.EnterSystem();
         var row = await _db.Features.FirstOrDefaultAsync(x => x.Key == NormalizeKey(key), ct);
-        if (row is null) return NotFound<FeatureFlagDto>();
+        if (row is null || !_registry.TryGet(row.Key, out _)) return NotFound<FeatureFlagDto>();
         var overrides = (await OverridesForAsync(row.Key, ct)).ToList();
         var existing = await _db.TenantOverrides
             .FirstOrDefaultAsync(x => x.FeatureKey == row.Key && x.TenantId == tenantId, ct);
@@ -323,6 +382,12 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
     {
         var snapshot = await GetSnapshotAsync(ct);
         var normalized = NormalizeKey(key);
+        return await IsEnabledFromSnapshotAsync(normalized, tenantId, snapshot, ct);
+    }
+
+    private async Task<bool> IsEnabledFromSnapshotAsync(string normalized, Guid tenantId,
+        FeatureFlagSnapshot snapshot, CancellationToken ct)
+    {
         if (!snapshot.Definitions.TryGetValue(normalized, out var definition))
         {
             if (_cache.ShouldWarnUnknown(normalized))
@@ -332,23 +397,32 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
             return false;
         }
         snapshot.Overrides.TryGetValue((normalized, tenantId), out var state);
-        return FeatureFlagEvaluator.Evaluate(definition,
+        var enabled = FeatureFlagEvaluator.Evaluate(definition,
             snapshot.Overrides.ContainsKey((normalized, tenantId)) ? state : null,
             _options.EnvironmentName,
             _options.InternalTenantIds.Contains(tenantId));
+        if (!enabled || !_registry.TryGet(normalized, out var registered)
+            || registered.EntitlementKeyDependency is not { } dependency)
+            return enabled;
+        if (_subscriptions is null) return false;
+        try
+        {
+            return await _subscriptions.HasFeatureAsync(tenantId, dependency, ct);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning("Feature flag {Key} was disabled because its subscription entitlement could not be verified.", normalized);
+            return false;
+        }
     }
 
     public async Task<EvaluatedFeatureFlagsDto> EvaluateAllAsync(
         Guid tenantId, CancellationToken ct = default)
     {
         var snapshot = await GetSnapshotAsync(ct);
-        var isInternal = _options.InternalTenantIds.Contains(tenantId);
-        var flags = snapshot.Definitions.Values
-            .OrderBy(d => d.Key, StringComparer.Ordinal)
-            .ToDictionary(d => d.Key, d => FeatureFlagEvaluator.Evaluate(d,
-                snapshot.Overrides.TryGetValue((d.Key, tenantId), out var state) ? state : null,
-                _options.EnvironmentName, isInternal),
-                StringComparer.Ordinal);
+        var flags = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var definition in snapshot.Definitions.Values.OrderBy(d => d.Key, StringComparer.Ordinal))
+            flags[definition.Key] = await IsEnabledFromSnapshotAsync(definition.Key, tenantId, snapshot, ct);
         return new EvaluatedFeatureFlagsDto(tenantId, _options.EnvironmentName,
             snapshot.Generation, flags);
     }
@@ -378,10 +452,16 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
         var definitions = await _db.Features.AsNoTracking().ToListAsync(ct);
         var overrides = await _db.TenantOverrides.AsNoTracking().ToListAsync(ct);
         return _cache.Store(
-            definitions.ToDictionary(r => r.Key, r => new FeatureFlagDefinition(
-                r.Key, r.Lifecycle, r.DefaultEnabled, SplitEnvironments(r.Environments),
-                r.KillSwitch), StringComparer.Ordinal),
-            overrides.ToDictionary(o => (o.FeatureKey, o.TenantId), o => o.State),
+            definitions.Where(r => _registry.TryGet(r.Key, out _))
+                .ToDictionary(r => r.Key, r => new FeatureFlagDefinition(
+                    r.Key, r.Lifecycle, r.DefaultEnabled,
+                    SplitEnvironments(r.Environments).Where(env =>
+                        _registry.TryGet(r.Key, out var registered)
+                        && registered.SupportedEnvironments.Any(supported =>
+                            string.Equals(supported, env, StringComparison.OrdinalIgnoreCase))).ToArray(),
+                    r.KillSwitch), StringComparer.Ordinal),
+            overrides.Where(o => _registry.TryGet(o.FeatureKey, out _))
+                .ToDictionary(o => (o.FeatureKey, o.TenantId), o => o.State),
             _time.GetUtcNow(), generationAtLoadStart);
     }
 
@@ -496,6 +576,22 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
 
     private static string NormalizeKey(string? key) => (key ?? string.Empty).Trim().ToLowerInvariant();
 
+    private static bool CanTransition(FeatureFlagLifecycle current, FeatureFlagLifecycle next)
+    {
+        if (current == next) return true;
+        if (next == FeatureFlagLifecycle.Retired) return current != FeatureFlagLifecycle.Retired;
+        if (next == FeatureFlagLifecycle.Disabled) return current != FeatureFlagLifecycle.Retired;
+        return current switch
+        {
+            FeatureFlagLifecycle.Proposed => next == FeatureFlagLifecycle.InDevelopment,
+            FeatureFlagLifecycle.InDevelopment => next == FeatureFlagLifecycle.Preview,
+            FeatureFlagLifecycle.Preview => next == FeatureFlagLifecycle.Released,
+            FeatureFlagLifecycle.Released => next == FeatureFlagLifecycle.Deprecated,
+            FeatureFlagLifecycle.Disabled => next == FeatureFlagLifecycle.Proposed,
+            _ => false,
+        };
+    }
+
     private static string? Clean(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
@@ -506,16 +602,21 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
     private static IReadOnlyList<string> SplitEnvironments(string joined)
         => joined.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    private static FeatureFlagDto ToDto(FeatureFlag row,
-        IReadOnlyList<FeatureFlagTenantOverride>? overrides)
+    private FeatureFlagDto ToDto(FeatureFlag row,
+        IReadOnlyList<FeatureFlagTenantOverride>? overrides,
+        int overrideCount = 0, int allowOverrideCount = 0, int blockOverrideCount = 0)
         => new(row.Key, row.Name, row.Description, row.OwningModule, row.Lifecycle,
             row.DefaultEnabled, SplitEnvironments(row.Environments), row.KillSwitch,
             row.EntitlementKeyDependency, row.IntroducedInRelease, row.ConfigRevision,
             row.CreatedAtUtc, row.UpdatedAtUtc,
-            (overrides ?? Array.Empty<FeatureFlagTenantOverride>())
-                .Select(o => new FeatureFlagTenantOverrideDto(
-                    o.TenantId, o.State, o.Reason, o.ChangedBy, o.ChangedAtUtc))
-                .ToArray());
+            (overrides ?? Array.Empty<FeatureFlagTenantOverride>()).Select(ToOverrideDto).ToArray(),
+            _registry.TryGet(row.Key, out var registered)
+                ? registered.SupportedEnvironments
+                : Array.Empty<string>(),
+            _registry.TryGet(row.Key, out _), overrideCount, allowOverrideCount, blockOverrideCount);
+
+    private static FeatureFlagTenantOverrideDto ToOverrideDto(FeatureFlagTenantOverride o)
+        => new(o.TenantId, o.State, o.Reason, o.ChangedBy, o.ChangedAtUtc);
 
     private static string SnapshotJson(FeatureFlag row,
         IReadOnlyList<FeatureFlagTenantOverride> overrides)

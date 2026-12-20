@@ -58,13 +58,15 @@ public sealed class FeatureFlagEvaluationTests
         => Assert.False(Eval(Def(), TenantOverrideState.Block));
 
     [Fact]
-    public void Tenant_allow_enables_preview_and_default_off_released()
+    public void Tenant_allow_only_enables_preview_and_later_stages()
     {
         Assert.True(Eval(Def(FeatureFlagLifecycle.Preview, defaultEnabled: false),
             TenantOverrideState.Allow));
         Assert.True(Eval(Def(defaultEnabled: false), TenantOverrideState.Allow));
-        // Allow also enables earlier lifecycle states for a pilot tenant.
-        Assert.True(Eval(Def(FeatureFlagLifecycle.InDevelopment, defaultEnabled: false),
+        // A tenant override must not expose unfinished code.
+        Assert.False(Eval(Def(FeatureFlagLifecycle.Proposed, defaultEnabled: false),
+            TenantOverrideState.Allow));
+        Assert.False(Eval(Def(FeatureFlagLifecycle.InDevelopment, defaultEnabled: false),
             TenantOverrideState.Allow));
     }
 

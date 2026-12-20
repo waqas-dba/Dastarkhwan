@@ -49,9 +49,9 @@ public enum FeatureFlagLifecycle
 }
 
 /// <summary>Per-tenant override. Block wins over everything except the
-/// unknown/kill/environment legs above it; Allow enables even a
-/// Preview (or default-off Released) flag for that one tenant — the
-/// pilot-tenant mechanism. No override = lifecycle default.</summary>
+/// unknown/kill/environment legs above it. Allow is a pilot mechanism
+/// available only from Preview onward; it cannot expose planned or
+/// in-development functionality. No override = lifecycle default.</summary>
 public enum TenantOverrideState
 {
     Allow = 0,
@@ -76,7 +76,18 @@ public sealed record FeatureFlagDto(
     int ConfigRevision,
     DateTime CreatedAtUtc,
     DateTime? UpdatedAtUtc,
-    IReadOnlyList<FeatureFlagTenantOverrideDto> Overrides);
+    IReadOnlyList<FeatureFlagTenantOverrideDto> Overrides,
+    IReadOnlyList<string>? SupportedEnvironments = null,
+    bool IsRegistered = true,
+    int OverrideCount = 0,
+    int AllowOverrideCount = 0,
+    int BlockOverrideCount = 0);
+
+public sealed record FeatureFlagTenantOverridePageDto(
+    int Page,
+    int PageSize,
+    int Total,
+    IReadOnlyList<FeatureFlagTenantOverrideDto> Items);
 
 public sealed record FeatureFlagTenantOverrideDto(
     Guid TenantId,
@@ -175,13 +186,58 @@ public sealed record FeatureFlagDefinition(
     IReadOnlyList<string> Environments,
     bool KillSwitch);
 
+/// <summary>Code-owned metadata for an implemented application feature.
+/// The registry is authoritative; platform administration configures
+/// operational availability but never creates or renames these facts.</summary>
+public sealed record RegisteredFeatureFlag(
+    string Key,
+    string Name,
+    string? Description,
+    string OwningModule,
+    string? EntitlementKeyDependency,
+    IReadOnlyList<string> SupportedEnvironments,
+    string IntroducedInRelease,
+    string? RetiredInRelease = null);
+
+/// <summary>Current supported flag definitions. Add entries only alongside
+/// implemented, server-enforced feature gates. Empty until such a feature
+/// is approved; do not mirror subscription entitlements as flags.</summary>
+public static class KnownFeatureFlags
+{
+    public static IReadOnlyList<RegisteredFeatureFlag> All { get; } = Array.Empty<RegisteredFeatureFlag>();
+
+    private static readonly IReadOnlyDictionary<string, RegisteredFeatureFlag> ByKey =
+        All.ToDictionary(x => x.Key, StringComparer.Ordinal);
+
+    public static bool TryGet(string? key, out RegisteredFeatureFlag definition)
+    {
+        definition = null!;
+        return key is not null && ByKey.TryGetValue(key.Trim().ToLowerInvariant(), out definition!);
+    }
+}
+
+public interface IFeatureFlagRegistry
+{
+    IReadOnlyList<RegisteredFeatureFlag> All { get; }
+    bool TryGet(string? key, out RegisteredFeatureFlag definition);
+}
+
+/// <summary>Production registry adapter. The collection is compiled into
+/// the application and starts empty until an implemented feature is added.</summary>
+public sealed class ApplicationFeatureFlagRegistry : IFeatureFlagRegistry
+{
+    public IReadOnlyList<RegisteredFeatureFlag> All => KnownFeatureFlags.All;
+    public bool TryGet(string? key, out RegisteredFeatureFlag definition)
+        => KnownFeatureFlags.TryGet(key, out definition);
+}
+
 /// <summary>
 /// THE evaluation precedence (VER-02, exact — do not reorder):
 /// 1. Unknown key → disabled (fail closed).
 /// 2. Kill switch, or Lifecycle Disabled/Retired → disabled.
 /// 3. Environment not in the allowlist → disabled.
 /// 4. Tenant override Block → disabled.
-/// 5. Tenant override Allow → enabled.
+/// 5. Tenant override Allow → enabled only at Preview/Released/Deprecated.
 /// 6. Released/Deprecated → DefaultEnabled; Preview → internal/test
 ///    tenants only; Proposed/InDevelopment → disabled.
 /// </summary>
@@ -208,7 +264,10 @@ public static class FeatureFlagEvaluator
         // 4/5. Tenant override: Block before Allow is structural —
         // a tenant holds at most one override row.
         if (tenantOverride == TenantOverrideState.Block) return false;
-        if (tenantOverride == TenantOverrideState.Allow) return true;
+        if (tenantOverride == TenantOverrideState.Allow)
+            return definition.Lifecycle is FeatureFlagLifecycle.Preview
+                or FeatureFlagLifecycle.Released
+                or FeatureFlagLifecycle.Deprecated;
         // 6. Lifecycle default.
         return definition.Lifecycle switch
         {
@@ -236,6 +295,8 @@ public interface IFeatureFlagService
 {
     Task<FeatureFlagResult<IReadOnlyList<FeatureFlagDto>>> ListAsync(CancellationToken ct = default);
     Task<FeatureFlagResult<FeatureFlagDto>> GetAsync(string key, CancellationToken ct = default);
+    Task<FeatureFlagResult<FeatureFlagTenantOverridePageDto>> ListTenantOverridesAsync(
+        string key, Guid? tenantId, int page, int pageSize, CancellationToken ct = default);
     Task<FeatureFlagResult<FeatureFlagDto>> CreateAsync(CreateFeatureFlagRequest request, CancellationToken ct = default);
     Task<FeatureFlagResult<FeatureFlagDto>> UpdateAsync(string key, UpdateFeatureFlagRequest request, CancellationToken ct = default);
     Task<FeatureFlagResult<FeatureFlagDto>> SetTenantOverrideAsync(

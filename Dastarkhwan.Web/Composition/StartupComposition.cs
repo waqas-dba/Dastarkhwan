@@ -6,6 +6,7 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Printing.Persistence;
 using CoreKit.FeatureFlags.Persistence;
+using CoreKit.FeatureFlags.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
 using CoreKit.Identity.Seeding;
@@ -413,6 +414,15 @@ public static class StartupComposition
                             + ". Complete docs/database/RLS-IMPLEMENTATION-PLAN.md §9 as one act; do not run half-activated.");
                 }
             }
+        }
+
+        // Feature definitions are code-owned and synchronized after the
+        // schema gate in every environment. Existing operational settings
+        // remain database-owned and are not reset during application upgrades.
+        using (var scope = app.Services.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<FeatureFlagRegistrySynchronizer>()
+                .SynchronizeAsync();
         }
     }
 

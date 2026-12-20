@@ -33,6 +33,7 @@ public static class FeatureFlagsServiceCollectionExtensions
         }));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
         services.TryAddSingleton<FeatureFlagSnapshotCache>();
+        services.TryAddSingleton<IFeatureFlagRegistry, ApplicationFeatureFlagRegistry>();
         var internalTenantIds = (configuration.GetSection("FeatureFlags:InternalTenantIds")
                 .Get<string[]>() ?? Array.Empty<string>())
             .Select(raw => Guid.TryParse(raw, out var id) ? id : Guid.Empty)
@@ -45,6 +46,7 @@ public static class FeatureFlagsServiceCollectionExtensions
         });
         services.AddValidatorsFromAssemblyContaining<CreateFeatureFlagRequestValidator>();
         services.AddScoped<FeatureFlagService>();
+        services.AddScoped<FeatureFlagRegistrySynchronizer>();
         services.AddScoped<IFeatureFlagService>(sp => sp.GetRequiredService<FeatureFlagService>());
         services.AddScoped<IFeatureFlagEvaluator>(sp => sp.GetRequiredService<FeatureFlagService>());
         services.AddScoped<CoreKit.FeatureFlags.Contracts.ITenantDataPurge>(

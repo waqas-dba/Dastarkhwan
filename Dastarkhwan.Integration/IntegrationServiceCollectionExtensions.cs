@@ -12,6 +12,7 @@ using CoreKit.Catalog.Contracts;
 using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Payments.Contracts;
+using CoreKit.Printing.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using Microsoft.Extensions.Configuration;
@@ -212,6 +213,21 @@ public static class IntegrationServiceCollectionExtensions
             new DeliveryNotificationBridge(sp.GetService<IOrderNotificationRaiser>()));
         services.TryAddScoped<IPaymentsNotificationPort>(sp =>
             new PaymentsNotificationBridge(sp.GetService<IOrderNotificationRaiser>()));
+        // D-173 Printing module ports: permission/tenant-status bridges
+        // in the same shape as Delivery, the branch-facts + receipt-
+        // identity adapter over Store's contracts, and the order
+        // snapshot adapter over Orders' trusted print reader. Printing
+        // references neither module's contracts.
+        services.TryAddScoped<IPrintingPermissionChecker>(sp =>
+            new PrintingPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        services.TryAddScoped<IPrintingTenantStatusChecker>(sp =>
+            new PrintingTenantStatusCheckerBridge(sp.GetService<ITenantInfoProvider>()));
+        services.TryAddScoped<IPrintingBranchPort>(sp =>
+            new PrintingBranchBridge(
+                sp.GetRequiredService<IStoreBranchFactsReader>(),
+                sp.GetService<IBranchResolver>()));
+        services.TryAddScoped<IPrintingOrderPort>(sp =>
+            new PrintingOrderBridge(sp.GetRequiredService<IOrderPrintSnapshotReader>()));
         services.TryAddScoped<ISubscriptionUsagePort>(sp =>
             new SubscriptionUsageBridge(sp.GetService<IStoreUsageReader>(),
                 sp.GetService<ICatalogUsageReader>()));
@@ -727,6 +743,89 @@ public static class IntegrationServiceCollectionExtensions
                 MaxZonesOnBranch: u.MaxZonesOnBranch,
                 UsesDigitalMenu: u.UsesDigitalMenu,
                 UsesStorefrontCustomization: u.UsesStorefrontCustomization);
+        }
+    }
+
+    private sealed class PrintingPermissionCheckerBridge : IPrintingPermissionChecker
+    {
+        private readonly IPermissionChecker _inner;
+        public PrintingPermissionCheckerBridge(IPermissionChecker inner) => _inner = inner;
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasPermissionAsync(permission, ct);
+        public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+            => _inner.HasFreshPermissionAsync(permission, ct);
+    }
+
+    private sealed class PrintingTenantStatusCheckerBridge : IPrintingTenantStatusChecker
+    {
+        private readonly ITenantInfoProvider? _tenants;
+        public PrintingTenantStatusCheckerBridge(ITenantInfoProvider? tenants) => _tenants = tenants;
+        public async Task<bool> IsActiveAsync(Guid tenantId, CancellationToken ct = default)
+            => _tenants is not null
+               && (await _tenants.GetByIdAsync(tenantId, ct))?.Status == TenantStatus.Active;
+    }
+
+    // Branch facts over Store's DbContext-only facts reader (the
+    // DeliveryBranchBridge precedent — never a DI cycle), display
+    // identity over IBranchResolver.GetBranchReceiptIdentityAsync
+    // (the D-172 staff-receipt seam, kept for the Orders bill page
+    // and now also composed into Printing's documents here).
+    private sealed class PrintingBranchBridge : IPrintingBranchPort
+    {
+        private readonly IStoreBranchFactsReader _reader;
+        private readonly IBranchResolver? _resolver;
+        public PrintingBranchBridge(IStoreBranchFactsReader reader, IBranchResolver? resolver = null)
+        {
+            _reader = reader;
+            _resolver = resolver;
+        }
+        public async Task<PrintingBranchFactsDto?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
+        {
+            var facts = await _reader.GetBranchFactsAsync(tenantId, branchId, ct);
+            return facts is null ? null : new PrintingBranchFactsDto(
+                facts.BranchId, facts.Name, facts.IsStoreClosed, facts.IsBranchClosed);
+        }
+        public async Task<PrintingBranchIdentityDto?> GetBranchIdentityAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
+        {
+            if (_resolver is null) return null;
+            var identity = await _resolver.GetBranchReceiptIdentityAsync(tenantId, branchId, ct);
+            return identity is null ? null : new PrintingBranchIdentityDto(
+                identity.StoreLogoUrl, identity.StorePhone, identity.BranchPhone,
+                identity.BranchAddress, identity.BranchTimezone);
+        }
+    }
+
+    // Order snapshot over Orders' trusted print reader. Enums travel
+    // as stored names; line/modifier internal ids are stripped here
+    // so no document can carry them.
+    private sealed class PrintingOrderBridge : IPrintingOrderPort
+    {
+        private readonly IOrderPrintSnapshotReader _reader;
+        public PrintingOrderBridge(IOrderPrintSnapshotReader reader) => _reader = reader;
+        public async Task<PrintingOrderSnapshotDto?> GetOrderSnapshotAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        {
+            var o = await _reader.GetPrintSnapshotAsync(tenantId, orderId, ct);
+            return o is null ? null : new PrintingOrderSnapshotDto(
+                o.OrderId, o.TenantId, o.BranchId, o.OrderNumber,
+                o.StoreName, o.BranchName,
+                o.OrderType.ToString(), o.OrderStatus.ToString(), o.PaymentStatus.ToString(),
+                o.PaymentIntent?.ToString(), o.TableName, o.SectionName,
+                o.CustomerName, o.CustomerPhone, o.DeliveryAddress,
+                o.DeliveryInstructions, o.Notes,
+                o.Items.Select(i => new PrintingOrderItemDto(
+                    i.ProductName, i.VariantName, i.Quantity, i.UnitPrice, i.LineTotal,
+                    i.Notes, i.PrepNotes,
+                    i.Modifiers.Select(m => new ReceiptPrintModifierDto(m.ModifierName, m.PriceDelta)).ToArray(),
+                    i.IsDeal,
+                    (i.DealComponents ?? Array.Empty<OrderItemDealComponentDto>())
+                        .Select(c => new PrintDealComponentDto(c.ComponentName, c.Quantity)).ToArray(),
+                    i.OriginalUnitPrice, i.SavingsAmount)).ToArray(),
+                o.Subtotal, o.DiscountAmount,
+                o.TaxRatePercent, o.TaxAmount,
+                o.ServiceChargeRatePercent, o.ServiceChargeAmount,
+                o.DeliveryCharge, o.Total, o.Currency,
+                o.AmountPaid, o.AmountRefunded, o.OutstandingAmount,
+                o.CreatedAtUtc);
         }
     }
 }

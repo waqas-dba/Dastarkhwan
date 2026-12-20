@@ -42,6 +42,8 @@ internal static class SolutionInventory
         "CoreKit.Delivery/CoreKit.Delivery.csproj",
         "CoreKit.Payments.Contracts/CoreKit.Payments.Contracts.csproj",
         "CoreKit.Payments/CoreKit.Payments.csproj",
+        "CoreKit.Printing.Contracts/CoreKit.Printing.Contracts.csproj",
+        "CoreKit.Printing/CoreKit.Printing.csproj",
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
 
@@ -64,6 +66,7 @@ internal static class SolutionInventory
         "CoreKit.Orders.Tests/CoreKit.Orders.Tests.csproj",
         "CoreKit.Delivery.Tests/CoreKit.Delivery.Tests.csproj",
         "CoreKit.Payments.Tests/CoreKit.Payments.Tests.csproj",
+        "CoreKit.Printing.Tests/CoreKit.Printing.Tests.csproj",
         "CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj",
         "CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj",
         "Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj",
@@ -87,6 +90,7 @@ internal static class SolutionInventory
             ["CoreKit.Orders.Tests/CoreKit.Orders.Tests.csproj"] = "CoreKit.Orders.Tests",
             ["CoreKit.Delivery.Tests/CoreKit.Delivery.Tests.csproj"] = "CoreKit.Delivery.Tests",
             ["CoreKit.Payments.Tests/CoreKit.Payments.Tests.csproj"] = "CoreKit.Payments.Tests",
+            ["CoreKit.Printing.Tests/CoreKit.Printing.Tests.csproj"] = "CoreKit.Printing.Tests",
             ["CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj"] = "CoreKit.PostgresSecurity.Tests",
             ["CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj"] = "CoreKit.Identity.Tests",
             ["Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj"] = "Dastarkhwan.Integration.Tests",
@@ -118,6 +122,8 @@ internal static class SolutionInventory
             ["CoreKit.Delivery/CoreKit.Delivery.csproj"] = "CoreKit.Delivery",
             ["CoreKit.Payments.Contracts/CoreKit.Payments.Contracts.csproj"] = "CoreKit.Payments.Contracts",
             ["CoreKit.Payments/CoreKit.Payments.csproj"] = "CoreKit.Payments",
+            ["CoreKit.Printing.Contracts/CoreKit.Printing.Contracts.csproj"] = "CoreKit.Printing.Contracts",
+            ["CoreKit.Printing/CoreKit.Printing.csproj"] = "CoreKit.Printing",
             // Q-16: shared phone-number kernel used by Identity/Orders/Store.
             ["CoreKit.Shared/CoreKit.Shared.csproj"] = "CoreKit.Shared",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",

@@ -67,7 +67,7 @@ public static class AccessEndpointFilterExtensions
     /// (app.is_system admits every policied table), so for the duration of
     /// one handler a limited staffer's authorized code runs with broader
     /// RLS reach than their one permission names. Narrowing that leg per
-    /// permission would need a new GUC leg in every policy (75 tables)
+    /// permission would need a new GUC leg in every policy (77 tables)
     /// plus per-handler table allowlists — a migration program, not a
     /// filter change — so it is NOT done here. What this guard does
     /// enforce: system scope is reachable only through a SPECIFIC named

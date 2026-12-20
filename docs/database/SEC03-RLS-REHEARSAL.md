@@ -37,7 +37,7 @@ dotnet test CoreKit.PostgresSecurity.Tests \
   --filter ExplicitTenantResolverRlsTests
 ```
 
-The harness creates a scratch database, applies all nine modules'
+The harness creates a scratch database, applies all ten modules'
 real migrations, applies `docs/database/sql/create-app-role.sql`,
 seeds tenants A/B, runs as `dastarkhwan_app`, and drops the scratch
 database. CI already runs this suite with the gate set; a green run

@@ -4,7 +4,7 @@ A modular monolith SaaS platform built with .NET 10, PostgreSQL 18, and EF Core 
 
 ## Architecture
 
-Dastarkhwan follows a **modular monolith** architecture (decision D-001) with nine modules sharing a single PostgreSQL database:
+Dastarkhwan follows a **modular monolith** architecture (decision D-001) with ten modules sharing a single PostgreSQL database:
 
 | Module | Schema | DbContext | Responsibility |
 |--------|--------|-----------|----------------|
@@ -17,6 +17,7 @@ Dastarkhwan follows a **modular monolith** architecture (decision D-001) with ni
 | CoreKit.Orders | `orders` | `OrdersDbContext` | Order lifecycle, lines, price snapshots, customers, notifications, reports |
 | CoreKit.Delivery | `delivery` | `DeliveryDbContext` | Branch delivery settings, quotes, rider assignment, delivery fulfilment (D-148) |
 | CoreKit.Payments | `payments` | `PaymentsDbContext` | Cash-on-delivery lifecycle for delivery orders only; no online payment (D-149) |
+| CoreKit.Printing | `printing` | `PrintingDbContext` | Branch print policy + receipt/kitchen print documents; browser printing only (D-172/D-173) |
 
 **Key architectural decisions:**
 - Identity/Access separation (D-002) — no cross-module foreign keys at the database level
@@ -49,7 +50,7 @@ cd Dastarkhwan
 # Create Dastarkhwan.Web/appsettings.Development.json (gitignored) or use dotnet user-secrets
 
 # Apply migrations (each module has its own DbContext). Order matters:
-# Delivery before Store/Orders (backfill-then-drop), Payments last (COD backfill).
+# Delivery + Printing before Store/Orders (backfill-then-drop), Payments last (COD backfill).
 # Production: use scripts/migrate.sh, which enforces this order (DEPLOYMENT.md §3).
 cd Dastarkhwan.Web
 dotnet ef database update --project ../CoreKit.Identity --context IdentityDbContext
@@ -57,6 +58,7 @@ dotnet ef database update --project ../CoreKit.Tenant --context TenantDbContext
 dotnet ef database update --project ../CoreKit.Access --context AccessDbContext
 dotnet ef database update --project ../CoreKit.Subscription --context SubscriptionDbContext
 dotnet ef database update --project ../CoreKit.Delivery --context DeliveryDbContext
+dotnet ef database update --project ../CoreKit.Printing --context PrintingDbContext
 dotnet ef database update --project ../CoreKit.Store --context StoreDbContext
 dotnet ef database update --project ../CoreKit.Catalog --context CatalogDbContext
 dotnet ef database update --project ../CoreKit.Orders --context OrdersDbContext

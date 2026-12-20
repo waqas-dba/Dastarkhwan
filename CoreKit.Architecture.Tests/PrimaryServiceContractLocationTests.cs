@@ -37,6 +37,7 @@ public sealed class PrimaryServiceContractLocationTests
         new object[] { "CoreKit.Catalog.Contracts.ICatalogService", "CoreKit.Catalog.Contracts" },
         new object[] { "CoreKit.Orders.Contracts.IOrderService", "CoreKit.Orders.Contracts" },
         new object[] { "CoreKit.Orders.Contracts.IOrderPublicService", "CoreKit.Orders.Contracts" },
+        new object[] { "CoreKit.Printing.Contracts.IPrintingService", "CoreKit.Printing.Contracts" },
     };
 
     // Same missing-assembly guard as ModuleBoundaryTests: a bare FileNotFoundException

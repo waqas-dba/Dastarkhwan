@@ -10,8 +10,8 @@ operator procedure.
 (80/443, automatic HTTPS, on-demand certificates for tenant custom
 domains gated by the API). The web container publishes no port and
 trusts forwarded headers only from Caddy's fixed compose-network
-address. All nine modules (Identity, Tenant, Access, Subscription,
-Delivery, Store, Catalog, Orders, Payments) share one database
+address. All ten modules (Identity, Tenant, Access, Subscription,
+Delivery, Printing, Store, Catalog, Orders, Payments) share one database
 (`dastarkhwan_db`), each in its own schema with its own EF Core
 migrations history table. Uploaded media lives in the `web-media`
 volume. The built frontend (`dist/`) is mounted read-only into both
@@ -123,7 +123,7 @@ docker compose up -d db              # wait until healthy
 # apply migrations (§3) — the web app will not start until this is done
 docker compose up -d
 curl -fsS https://$APP_HOST/health/live    # {"status":"live"}
-curl -fsS https://$APP_HOST/health/ready   # {"status":"ready"} = all nine schemas reachable
+curl -fsS https://$APP_HOST/health/ready   # {"status":"ready"} = all ten schemas reachable
 ```
 
 `/health/ready` 503 = a module database is unreachable; check
@@ -217,7 +217,7 @@ platform admin issues a fresh token from the portal).
 Outside Development the host **never migrates on startup**. On boot it
 checks every module database and refuses to start when the database is
 unreachable or any module has pending migrations. (In Development
-only, the host auto-migrates all nine contexts — never rely on that in
+only, the host auto-migrates all ten contexts — never rely on that in
 a deployed environment.)
 
 **Run migrations as the owner role `dastarkhwan`.** The runtime role's
@@ -229,10 +229,12 @@ step 2 query.
 
 The context order is load-bearing (audit F-03): Delivery's Initial
 migration backfills from legacy Store/Orders columns that the later
-Store/Orders migrations drop; running Store/Orders first succeeds
+Store/Orders migrations drop, and Printing's Initial migration
+backfills branch print policy from the Store print columns the later
+Store migration drops (D-173); running Store first succeeds
 silently and **loses that data**:
 
-**Identity → Tenant → Access → Subscription → Delivery → Store → Catalog → Orders → Payments**
+**Identity → Tenant → Access → Subscription → Delivery → Printing → Store → Catalog → Orders → Payments**
 (Payments last: its initial migration backfills COD rows from delivery orders, D-149)
 
 Run the shipped script in a one-off SDK container on the stack network
@@ -250,7 +252,7 @@ docker run --rm --network dastarkhwan-net -v "$PWD":/src -w /src \
     bash scripts/migrate.sh'
 ```
 
-All nine must succeed before the web container passes its gate. On a
+All ten must succeed before the web container passes its gate. On a
 legacy database, take a backup first (§5) and rehearse against a
 restored copy. **Irreversible migrations (F-12):** several drop columns
 (Urdu values, manual-transfer toggle, legacy delivery columns); Down
@@ -388,7 +390,7 @@ RESTORE_CONFIRM=dastarkhwan_db \
 ```
 
 It stops web, restores DB (`--clean --if-exists --no-owner`) and media
-(replace — deleted files do not resurrect), checks the nine module
+(replace — deleted files do not resurrect), checks the ten module
 schemas, restarts web, and reports whether the `dastarkhwan_app` role
 exists. **Post-activation restores** must then re-verify the app
 role's grants and RLS policies (activation checklist §9) before
@@ -405,7 +407,7 @@ the dump; do not re-run §3 unless the dump predates the code).
 `scripts/restore-test.sh` runs the drill automatically on a schedule:
 newest set → checksum/decrypt verification → restore into a scratch
 database (`dastarkhwan_restore_test`, production names refused) →
-nine-schema, migrations-history, row-count and media integrity
+ten-schema, migrations-history, row-count and media integrity
 checks → recorded result + failure alert (runbook:
 `docs/deployment/BACKUP-RESTORE-TEST-RUNBOOK.md`). Before go-live and
 quarterly, additionally do the manual pass the automation cannot:

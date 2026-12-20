@@ -5,7 +5,7 @@
 #   bash scripts/backup-restore-test.test.sh
 #
 # Builds a throwaway PostgreSQL cluster (unix socket in a temp dir,
-# no TCP, no production contact) with the nine module schemas +
+# no TCP, no production contact) with the ten module schemas +
 # migrations-history tables + rows, packages a backup set exactly as
 # deploy/backup/backup.sh does, then exercises: real restore into a
 # scratch DB, dry-run, encrypted set, checksum tampering, scratch-name
@@ -106,7 +106,7 @@ if [ -n "$PG_BIN" ] && command -v pg_dump >/dev/null && command -v psql >/dev/nu
     psql -d postgres -qc "CREATE DATABASE fixture_source" >/dev/null
     for pair in "identity Identity" "tenant Tenant" "access Access" \
                 "subscription Subscription" "delivery Delivery" "store Store" \
-                "catalog Catalog" "orders Orders" "payments Payments"; do
+                "catalog Catalog" "orders Orders" "payments Payments" "printing Printing"; do
       set -- $pair
       psql -d fixture_source -qc "
         CREATE SCHEMA $1;
@@ -218,7 +218,7 @@ if [ "$HAVE_PG" -eq 1 ]; then
   expect_exit 0 "real restore into scratch DB + integrity checks" \
     bash "$SCRIPT_DIR/restore-test.sh" "$SET_PLAIN"
   expect_grep "RESTORE TEST PASSED" "restore-test passed"
-  expect_grep "total=27" "row counts recorded (9 schemas x 3 rows)"
+  expect_grep "total=30" "row counts recorded (10 schemas x 3 rows)"
   SCRATCH_LEFT="$(psql -d postgres -Atqc "SELECT count(*) FROM pg_database WHERE datname='dastarkhwan_restore_test'")"
   [ "$SCRATCH_LEFT" = "0" ] && ok "scratch DB dropped after drill" || bad "scratch DB dropped after drill"
   [ -f "$BACKUP_DIR/last-restore-test-success.txt" ] \

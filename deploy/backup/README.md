@@ -57,7 +57,7 @@ RESTORE_CONFIRM=dastarkhwan_db \
 It verifies checksums before touching anything, stops the web
 container (compose mode), restores DB (`--clean --if-exists
 --no-owner`) and media (replace, so deleted files do not resurrect),
-checks the nine module schemas, restarts web, and prints the
+checks the ten module schemas, restarts web, and prints the
 `dastarkhwan_app` role presence. **Post-RLS-activation restores** must
 additionally re-verify the app role's grants and the RLS policies
 (DEPLOYMENT.md §6) — the script reports, it never changes roles.

@@ -1636,6 +1636,45 @@ public interface IOrderCodLifecyclePort
 }
 
 // ---------------------------------------------------------------------------
+// Trusted print snapshot for the Printing module (Integration adapter, D-173)
+// ---------------------------------------------------------------------------
+
+/// <summary>The order snapshot CoreKit.Printing composes the customer
+/// receipt / kitchen ticket documents from. Trusted server code only;
+/// explicit tenant; missing = null. Names are snapshot-first (as
+/// sold) so a reprint after a rename matches the original. The
+/// discount REASON is deliberately not carried — no print document
+/// may show it. Items reuse OrderItemDto (prep notes included):
+/// Printing splits the two documents from this one shape and the
+/// split is where omission becomes structural. Branch display
+/// identity (logo/phones/address/timezone) is NOT here — Printing
+/// composes it through Store's receipt-identity resolver, exactly as
+/// GetReceiptAsync does for the staff bill page.</summary>
+public sealed record OrderPrintSnapshotDto(Guid OrderId, Guid TenantId, Guid BranchId,
+    string OrderNumber, string? StoreName, string BranchName,
+    OrderType OrderType, OrderStatus OrderStatus, PaymentStatus PaymentStatus,
+    OrderPaymentIntent? PaymentIntent, string? TableName, string? SectionName,
+    string CustomerName, string CustomerPhone, string? DeliveryAddress,
+    string? DeliveryInstructions, string? Notes,
+    IReadOnlyList<OrderItemDto> Items,
+    decimal Subtotal, decimal DiscountAmount,
+    decimal TaxRatePercent, decimal TaxAmount,
+    decimal ServiceChargeRatePercent, decimal ServiceChargeAmount,
+    decimal DeliveryCharge, decimal Total, string Currency,
+    decimal AmountPaid, decimal AmountRefunded, decimal OutstandingAmount,
+    DateTime CreatedAtUtc);
+
+/// <summary>Implemented by a reader separate from OrderService (the
+/// OrderDeliveryFactsReader DI-cycle discipline). NO permission leg:
+/// Printing enforces permission + own-branch before mapping, which
+/// is what lets a kitchen.view-only holder read the kitchen document
+/// (GetReceiptAsync's orders.view guard would deny them).</summary>
+public interface IOrderPrintSnapshotReader
+{
+    Task<OrderPrintSnapshotDto?> GetPrintSnapshotAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+}
+
+// ---------------------------------------------------------------------------
 // Permission names and context ports (the Catalog port pattern)
 // ---------------------------------------------------------------------------
 

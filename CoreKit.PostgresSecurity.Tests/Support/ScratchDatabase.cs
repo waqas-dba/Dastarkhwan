@@ -4,6 +4,7 @@ using CoreKit.Delivery.Persistence;
 using CoreKit.Identity.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
+using CoreKit.Printing.Persistence;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
 using CoreKit.Tenant.Persistence;
@@ -13,7 +14,7 @@ namespace CoreKit.PostgresSecurity.Tests.Support;
 /// <summary>
 /// An isolated PostgreSQL scratch database for the RLS verification suite (RLS plan §7,
 /// D-082): created on the server named by <c>ConnectionStrings__Default</c>, migrated with
-/// the REAL EF migrations of all nine modules (never EnsureCreated — that was the audit's
+/// the REAL EF migrations of all ten modules (never EnsureCreated — that was the audit's
 /// §K complaint about the existing PG suites), then given the runtime role by applying the
 /// repository's own <c>docs/database/sql/create-app-role.sql</c>. Dropped on disposal.
 ///
@@ -134,6 +135,12 @@ public sealed class ScratchDatabase : IAsyncDisposable
         await MigrateAsync<DeliveryDbContext>(
             DeliveryDbContext.MigrationsHistoryTable, DeliveryDbContext.Schema,
             o => new DeliveryDbContext(o));
+        // Printing before Store: its Initial migration backfills
+        // non-default branch print policy from the Store columns the
+        // later Store migration drops (D-173).
+        await MigrateAsync<PrintingDbContext>(
+            PrintingDbContext.MigrationsHistoryTable, PrintingDbContext.Schema,
+            o => new PrintingDbContext(o));
         await MigrateAsync<StoreDbContext>(
             StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema,
             o => new StoreDbContext(o));

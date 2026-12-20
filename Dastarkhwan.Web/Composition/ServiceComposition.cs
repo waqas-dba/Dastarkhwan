@@ -11,6 +11,8 @@ using CoreKit.Identity.Persistence;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Delivery.Services;
+using CoreKit.Printing.Persistence;
+using CoreKit.Printing.Services;
 using CoreKit.Catalog.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Orders.Services;
@@ -183,6 +185,7 @@ public static class ServiceComposition
             .On<AccessDbContext>()
             .On<SubscriptionDbContext>()
             .On<DeliveryDbContext>()
+            .On<PrintingDbContext>()
             .On<StoreDbContext>()
             .On<CatalogDbContext>()
             .On<OrdersDbContext>()
@@ -209,6 +212,11 @@ public static class ServiceComposition
         // its settings/jobs at runtime; its ports are Integration adapters
         // over Store/Orders facts readers (no DI cycle).
         builder.Services.AddDelivery(builder.Configuration);
+        // D-173: Printing registers FIRST-CLASS before Store (its
+        // Initial migration backfills from the Store print columns
+        // the later Store migration drops); its ports are Integration
+        // adapters over Store/Orders contracts (no DI cycle).
+        builder.Services.AddPrinting(builder.Configuration);
         builder.Services.AddStore(builder.Configuration);
 
         // Catalog registers FIRST-CLASS from the composition root (D-076), on the

@@ -630,9 +630,7 @@ public sealed partial class StoreService
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
         row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.TableSessionLifetimeHours,
-        row.PausedAtUtc, row.PausedUntilUtc, row.ConcurrencyStamp,
-        row.ReceiptPrintingEnabled, row.KitchenPrintingEnabled,
-        row.ShowLogoOnReceipt, row.ReceiptFooterText);
+        row.PausedAtUtc, row.PausedUntilUtc, row.ConcurrencyStamp);
 
     // Internal since FluentValidation Stage 4: the branch validators delegate to it verbatim.
     internal static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)

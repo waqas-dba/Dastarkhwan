@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Dastarkhwan — apply EF Core migrations for all nine module contexts in
+# Dastarkhwan — apply EF Core migrations for all ten module contexts in
 # the ONE enforced order (audit F-03; docs/deployment/DEPLOYMENT.md §3).
 #
 # Order is load-bearing: Delivery's Initial migration backfills delivery
 # settings/jobs/history from the legacy Store/Orders columns, and the
 # later Store/Orders migrations DROP those columns. Running Store/Orders
 # first succeeds silently and loses that data (scratch-verified).
+# Printing likewise backfills branch print policy from the Store print
+# columns its later Store migration drops (D-173) — Printing BEFORE Store.
 # This mirrors StartupComposition.ValidateDatabaseAsync (Development).
 #
 # Usage (owner role; ConnectionStrings__Default must be set):
@@ -39,10 +41,12 @@ migrate CoreKit.Access/CoreKit.Access.csproj             AccessDbContext
 migrate CoreKit.Subscription/CoreKit.Subscription.csproj SubscriptionDbContext
 # Delivery BEFORE Store/Orders (backfill-then-drop, above).
 migrate CoreKit.Delivery/CoreKit.Delivery.csproj         DeliveryDbContext
+# Printing BEFORE Store (backfill-then-drop, D-173).
+migrate CoreKit.Printing/CoreKit.Printing.csproj         PrintingDbContext
 migrate CoreKit.Store/CoreKit.Store.csproj               StoreDbContext
 migrate CoreKit.Catalog/CoreKit.Catalog.csproj           CatalogDbContext
 migrate CoreKit.Orders/CoreKit.Orders.csproj             OrdersDbContext
 # Payments LAST: initial migration backfills COD rows from delivery orders.
 migrate CoreKit.Payments/CoreKit.Payments.csproj         PaymentsDbContext
 
-echo "All nine contexts migrated."
+echo "All ten contexts migrated."

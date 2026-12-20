@@ -510,7 +510,7 @@ take when run by a DB-confirmed administrator.
 
 *FA-DB-01 residual, recorded precisely (2026-12-18):* after a specific
 platform permission passes its DB check, the handler runs in the FULL
-system leg (`app.is_system` admits all 75 policied tables), broader than
+system leg (`app.is_system` admits all 77 policied tables), broader than
 the one permission names. Per-permission narrowing would require a new
 GUC leg in every policy plus per-handler table allowlists — a migration
 program, not done. Enforced instead: the unlocking permission must be

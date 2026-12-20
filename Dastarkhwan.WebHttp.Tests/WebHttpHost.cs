@@ -2,6 +2,7 @@ using CoreKit.Access.Persistence;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Payments.Persistence;
+using CoreKit.Printing.Persistence;
 using CoreKit.Identity.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Store.Persistence;
@@ -134,6 +135,7 @@ public sealed class WebHttpHost : IAsyncDisposable
             await sp.GetRequiredService<OrdersDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<DeliveryDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<PaymentsDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<PrintingDbContext>().Database.EnsureCreatedAsync();
         }
         app.LogCorsConfigurationWarning(allowedOrigins);
         await app.SeedInitialAdminAsync();
@@ -231,10 +233,12 @@ public sealed class WebHttpHost : IAsyncDisposable
         // this, the Orders endpoints were mapped against an Npgsql context
         // with no reachable database, so no Orders route could execute here.
         Replace<OrdersDbContext>(services, Path.Combine(directory, "orders.db"));
-        // H-07: Delivery + Payments join the harness (all nine contexts),
+        // H-07: Delivery + Payments join the harness (all ten contexts with Printing),
         // so delivery board and COD routes execute over real HTTP here.
         Replace<DeliveryDbContext>(services, Path.Combine(directory, "delivery.db"));
         Replace<PaymentsDbContext>(services, Path.Combine(directory, "payments.db"));
+        // D-173: Printing joins the harness (all ten contexts).
+        Replace<PrintingDbContext>(services, Path.Combine(directory, "printing.db"));
     }
 
     /// <summary>The Access.Tests precedent (AccessBackgroundContextTests):

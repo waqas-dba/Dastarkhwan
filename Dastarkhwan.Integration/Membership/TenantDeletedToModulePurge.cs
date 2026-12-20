@@ -6,13 +6,13 @@ namespace Dastarkhwan.Integration.Membership;
 
 /// <summary>
 /// Audit F-04: permanent tenant deletion purges every module's tenant
-/// data (Store/Catalog/Orders/Delivery/Subscription/Payments), releasing
+/// data (Store/Catalog/Orders/Delivery/Subscription/Payments/Printing), releasing
 /// slug/host names and removing customer PII. Each module's purge is
 /// idempotent; audit/financial retention bases live in the modules.
 /// Resolved optionally so partial compositions (tests) still work.
 ///
-/// Review R3 (M-5) resumability: the six purges are sequential across
-/// six DbContexts, so no single transaction can span them. Instead
+/// Review R3 (M-5) resumability: the purges are sequential across
+/// module DbContexts, so no single transaction can span them. Instead
 /// every module is ATTEMPTED even if an earlier one fails, failures are
 /// aggregated and rethrown at the end, and the whole handler is safe to
 /// re-fire: each module purge is idempotent (deleting already-deleted
@@ -44,6 +44,7 @@ public sealed class TenantDeletedToModulePurge : ITenantIntegrationEventHandler<
             ("Orders", Step(_services.GetService<CoreKit.Orders.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Delivery", Step(_services.GetService<CoreKit.Delivery.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Payments", Step(_services.GetService<CoreKit.Payments.Contracts.ITenantDataPurge>(), tenantId, ct)),
+            ("Printing", Step(_services.GetService<CoreKit.Printing.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Catalog", Step(_services.GetService<CoreKit.Catalog.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Store", Step(_services.GetService<CoreKit.Store.Contracts.ITenantDataPurge>(), tenantId, ct)),
             ("Subscription", Step(_services.GetService<CoreKit.Subscription.Contracts.ITenantDataPurge>(), tenantId, ct)),
@@ -78,6 +79,8 @@ public sealed class TenantDeletedToModulePurge : ITenantIntegrationEventHandler<
     private static Func<Task>? Step(CoreKit.Delivery.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
         => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);
     private static Func<Task>? Step(CoreKit.Payments.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
+        => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);
+    private static Func<Task>? Step(CoreKit.Printing.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
         => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);
     private static Func<Task>? Step(CoreKit.Catalog.Contracts.ITenantDataPurge? p, Guid t, CancellationToken ct)
         => p is null ? null : () => p.PurgeTenantDataAsync(t, ct);

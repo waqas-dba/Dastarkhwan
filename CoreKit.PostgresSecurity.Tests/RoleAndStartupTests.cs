@@ -87,7 +87,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             SELECT count(*) FROM pg_class cl
             JOIN pg_namespace n ON n.oid = cl.relnamespace
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
-              AND n.nspname IN ('identity','tenant','access','subscription','delivery','store','catalog','orders','payments')
+              AND n.nspname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments')
             """, owner);
         // 58 + R2 assignment history + R2 Payments three tables +
         // identity revoked tokens = 63, + Phase 2 Lane B activation
@@ -96,16 +96,18 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // CAT_ProductModifierGroups and CAT_BranchModifierOverrides
         // = 68, + delivery zones DEL_DeliveryZones, store boundary
         // STO_StoreBoundaries and branch dine-in verification
-        // STO_BranchDineInVerifications (2026-12-16) = 71 (all nine
+        // STO_BranchDineInVerifications (2026-12-16) = 71 (then nine
         // schemas; 88 tables, 13 unpolicied by design —
         // see StartupComposition probe inventory).
         // MVP-04 + MVP-05 + MVP-15 tenant-direct tables + Q-09 branch
-        // size prices CAT_BranchVariantOverrides = 75 policied of 90
-        // tables; Identity_EmailOutboxMessages (2026-12-17) is the 13th
-        // unpolicied-by-design table (global identity) and the tutorial
-        // tables Identity_UserTutorialStates/Progress (2026-12-18) are the
-        // 14th/15th (per-account UX state, sub-claim scoped).
-        Assert.Equal(75L, (long)(await forced.ExecuteScalarAsync())!);
+        // size prices CAT_BranchVariantOverrides = 75 policied;
+        // Identity_EmailOutboxMessages (2026-12-17) is unpolicied-by-design
+        // (global identity) and the tutorial tables
+        // Identity_UserTutorialStates/Progress (2026-12-18) likewise
+        // (per-account UX state, sub-claim scoped). + Printing
+        // PRN_BranchPrintSettings + PRN_PrintingAuditLogs (D-173,
+        // tenth schema) = 77 policied.
+        Assert.Equal(77L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]

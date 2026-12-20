@@ -150,9 +150,6 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.Latitude).HasPrecision(8, 6);
             e.Property(x => x.Longitude).HasPrecision(9, 6);
             e.Property(x => x.Timezone).HasMaxLength(64).IsRequired();
-            // Printer module MVP: the receipt footer line's cap, restated
-            // from the print-settings validator as the column length.
-            e.Property(x => x.ReceiptFooterText).HasMaxLength(120);
             e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // F-06 composite FK: (TenantId, StoreId) -> store (TenantId, Id).

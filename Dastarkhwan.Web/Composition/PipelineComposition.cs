@@ -4,6 +4,7 @@ using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
+using CoreKit.Printing.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
 using CoreKit.Identity.Constants;
@@ -73,6 +74,9 @@ public static class PipelineComposition
             DeliveryDbContext delivery,
             // D-149: nine contexts; readiness probes all nine.
             PaymentsDbContext payments,
+            // D-173: ten contexts; readiness probes all ten — a dead
+            // Printing database must not report "ready".
+            PrintingDbContext printing,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -90,7 +94,8 @@ public static class PipelineComposition
                         catalog.Database.CanConnectAsync(timeout.Token),
                         orders.Database.CanConnectAsync(timeout.Token),
                         delivery.Database.CanConnectAsync(timeout.Token),
-                        payments.Database.CanConnectAsync(timeout.Token));
+                        payments.Database.CanConnectAsync(timeout.Token),
+                        printing.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;
@@ -303,6 +308,7 @@ public static class PipelineComposition
         app.MapStorefront();
         app.MapCatalog();
         app.MapDelivery();
+        app.MapPrinting();
         app.MapPayments();
         app.MapOrders();
         app.MapOrdersPublic();

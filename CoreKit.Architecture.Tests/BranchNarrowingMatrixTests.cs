@@ -49,6 +49,9 @@ public sealed class BranchNarrowingMatrixTests
         ["DeliveryPermissionNames.Update"] = "orders.update",
         ["PaymentsPermissionNames.View"] = "orders.view",
         ["PaymentsPermissionNames.Collect"] = "payments.confirm",
+        ["PrintingPermissionNames.StoreView"] = "store.view",
+        ["PrintingPermissionNames.OrdersView"] = "orders.view",
+        ["PrintingPermissionNames.KitchenView"] = "kitchen.view",
     };
 
     /// <summary>Endpoint file -> files that must contain the narrowing
@@ -105,6 +108,13 @@ public sealed class BranchNarrowingMatrixTests
         {
             "CoreKit.Payments/Services/PaymentsService.cs",
         },
+        ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs"] = new[]
+        {
+            // D-173: settings read + both documents narrowed to the
+            // branch (settings branch / order's branch) by
+            // GuardBranchAnyAsync in PrintingService.
+            "CoreKit.Printing/Services/PrintingService.cs",
+        },
     };
 
     private static readonly Dictionary<string, int> PinnedCounts = new(StringComparer.Ordinal)
@@ -133,17 +143,19 @@ public sealed class BranchNarrowingMatrixTests
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|orders.view"] = 2,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|payments.confirm"] = 3,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|catalog.view"] = 1,
-        // Printer MVP print-settings read classified 2026-12-20:
-        // store.view/orders.view/kitchen.view holders are narrowed to
-        // their own branch by GuardBranchPrintViewAsync in
-        // StoreService.PrintSettings.cs (branch-only holders denied
-        // other branches; tenant holders pass).
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|kitchen.view"] = 1,
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|orders.view"] = 1,
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 17,
+        // D-173: the print-settings read moved to Printing (below);
+        // Store keeps no orders.view/kitchen.view endpoint.
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 16,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.manage"] = 13,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.view"] = 4,
         ["Dastarkhwan.Integration/Endpoints/TenantEndpointExtensions.cs|tenants.members.read"] = 1,
+        // D-173 Printing: settings read (store/orders/kitchen view),
+        // receipt document (orders.view), kitchen document
+        // (kitchen.view|orders.view) — all own-branch narrowed in
+        // PrintingService (GuardBranchAnyAsync).
+        ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs|kitchen.view"] = 2,
+        ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs|orders.view"] = 3,
+        ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs|store.view"] = 1,
     };
 
     private static string Read(string relative)

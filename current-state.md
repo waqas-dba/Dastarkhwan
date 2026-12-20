@@ -54,6 +54,12 @@ Everything below the historical sections is dated evidence, not current fact. Th
 
 **Printer MVP (D-172):** browser printing of the customer thermal receipt + kitchen ticket (58mm/80mm device widths). Backend: branch print-policy columns + dedicated print-settings operation + receipt identity projection; additive migration `20261219181624_AddBranchPrintSettings` is **owner-applied** (in-repo only, not applied by tooling). Frontend: print actions, templates, branch/device settings, test print. **Physical bench pending:** no real thermal printer has been tested yet — paper feed/cut, driver margins and auto-print behaviour are unverified on hardware. Production remains NOT READY for the owner gates already recorded above.
 
+## Update — 2026-12-20 (Printing module extraction, D-173)
+
+**Heads at recording:** backend master `c6ebb69` (CI 16/16 green) and frontend main `a19d2ec` (green) are the baselines; the extraction is implemented locally on top of each, committed locally, **not pushed** at writing — re-verify heads before quoting.
+
+**Printing module (D-173, superseding D-172's no-new-module leg):** `CoreKit.Printing` (+ Contracts) owns branch print policy (`printing.PRN_BranchPrintSettings`, no row = defaults; audit `printing.PRN_PrintingAuditLogs` preserving `branch.print_settings_updated`) and the receipt/kitchen print documents. Endpoints `GET|PUT /printing/branches/{id}/settings`, `GET /printing/orders/{id}/receipt-document` (orders.view), `GET /printing/orders/{id}/kitchen-document` (kitchen.view|orders.view, own-branch; kitchen DTO structurally has no phone/address/money, customer DTO no prep notes/discount reason). Store print columns/operation/DTO fields removed; staff `GET /orders/{id}/receipt` and public token receipt unchanged. FE print actions render from the Printing documents; templates/58/80mm/device prefs/test print preserved. **Migration sequence (owner-applied, in this order):** Printing `20261220063417_InitialPrintingModule` (guarded backfill of non-default policy) THEN Store `20261220063520_RemoveBranchPrintSettingsColumns` (DROP COLUMN IF EXISTS ×4); `20261219181624_AddBranchPrintSettings` preserved but superseded — do not apply it alone. Policied tables 75 → 77, ten module schemas. **Physical bench pending** (unchanged); production remains NOT READY for the owner gates already recorded.
+
 ## Historical M0 baseline
 
 | Field | Value |

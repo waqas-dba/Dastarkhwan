@@ -4,6 +4,7 @@ using CoreKit.Access.Rls;
 using CoreKit.Identity.Persistence;
 using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
+using CoreKit.Printing.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
 using CoreKit.Identity.Seeding;
@@ -87,6 +88,13 @@ public static class StartupComposition
                 // Store/Orders migrations then drop.
                 migrating = "Delivery";
                 await scope.ServiceProvider.GetRequiredService<DeliveryDbContext>().Database.MigrateAsync();
+                // Printing BEFORE Store (D-173): its Initial migration
+                // backfills non-default branch print policy from the
+                // Store columns the later Store migration then drops.
+                // This order is load-bearing — reversing it loses
+                // configured values.
+                migrating = "Printing";
+                await scope.ServiceProvider.GetRequiredService<PrintingDbContext>().Database.MigrateAsync();
                 migrating = "Store";
                 await scope.ServiceProvider.GetRequiredService<StoreDbContext>().Database.MigrateAsync();
                 migrating = "Catalog";
@@ -97,7 +105,7 @@ public static class StartupComposition
                 // existing delivery orders (D-149).
                 migrating = "Payments";
                 await scope.ServiceProvider.GetRequiredService<PaymentsDbContext>().Database.MigrateAsync();
-                postureLogger.LogInformation("Development startup: migrations applied for all nine contexts.");
+                postureLogger.LogInformation("Development startup: migrations applied for all ten contexts.");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -119,6 +127,10 @@ public static class StartupComposition
                 sp.GetRequiredService<AccessDbContext>(),
                 sp.GetRequiredService<SubscriptionDbContext>(),
                 sp.GetRequiredService<DeliveryDbContext>(),
+                // Printing before Store in the pending list too: the
+                // apply order Printing -> Store is load-bearing
+                // (backfill before column drop, D-173).
+                sp.GetRequiredService<PrintingDbContext>(),
                 sp.GetRequiredService<StoreDbContext>(),
                 sp.GetRequiredService<CatalogDbContext>(),
                 sp.GetRequiredService<OrdersDbContext>(),
@@ -200,7 +212,7 @@ public static class StartupComposition
                     await reader.CloseAsync();
                     // F-09 + Phase 2 Lane B (audit MEDIUM-2): enabled-but-
                     // unpolicied is the dangerous middle state. The probe
-                    // inventories EVERY table in the nine module schemas
+                    // inventories EVERY table in the ten module schemas
                     // (not only relrowsecurity ones — a tenant table whose
                     // policy migration was never written is invisible to a
                     // relrowsecurity-only probe, which is how the D-154
@@ -244,7 +256,7 @@ public static class StartupComposition
                     // creating migrations; + reusable add-on groups
                     // (2026-12-16): CAT_ProductModifierGroups +
                     // CAT_BranchModifierOverrides, likewise.
-                    const int expectedPolicedTables = 75; // 71 + ORD_OrderSuspiciousReviews + SUB_MoneyCorrections + SUB_TenantAlertReads + CAT_BranchVariantOverrides (Q-09) (2026-12-17), policied in their creating migrations; Identity_EmailOutboxMessages is unpolicied-by-design above
+                    const int expectedPolicedTables = 77; // 75 + PRN_BranchPrintSettings + PRN_PrintingAuditLogs (D-173 Printing extraction), policied in their creating migration; Identity_EmailOutboxMessages is unpolicied-by-design above
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches
@@ -306,7 +318,7 @@ public static class StartupComposition
                         -- rows and must be classified on their own.
                         WHERE c.relkind IN ('r', 'p', 'v', 'm')
                           AND n.nspname IN ('identity','tenant','access','subscription',
-                                            'delivery','store','catalog','orders','payments')
+                                            'delivery','printing','store','catalog','orders','payments')
                           AND c.relname NOT LIKE '\_\_%MigrationsHistory'
                         ORDER BY n.nspname, c.relname
                         """;

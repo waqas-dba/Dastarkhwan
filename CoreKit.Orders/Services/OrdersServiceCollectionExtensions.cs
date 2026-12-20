@@ -50,6 +50,8 @@ public static class OrdersServiceCollectionExtensions
         services.AddScoped<OrderService>();
         services.AddScoped<IOrderDeliveryFactsReader, OrderDeliveryFactsReader>();
         services.AddScoped<IOrderPaymentFactsReader, OrderPaymentFactsReader>();
+        // D-173: trusted print snapshot for CoreKit.Printing's order port.
+        services.AddScoped<IOrderPrintSnapshotReader, OrderPrintSnapshotReader>();
         services.AddScoped<IOrderService>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<CoreKit.Orders.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<IOrderPublicService>(sp => sp.GetRequiredService<OrderService>());
@@ -84,11 +86,11 @@ public static class OrdersServiceCollectionExtensions
     /// (MaxPoolSize / CommandTimeoutSeconds / EnableRetryOnFailure) like
     /// Identity/Tenant/Access always did — previously this context ignored
     /// them and, with a differently-shaped connection string, opened its
-    /// own uncapped Npgsql pool. The rule is identical in all nine
+    /// own uncapped Npgsql pool. The rule is identical in all ten
     /// contexts (explicit config wins, explicit non-default connection
     /// string pool kept, otherwise cap 50 = half of PostgreSQL's default
     /// max_connections, reserving the rest for backup/monitoring/admin),
-    /// so all nine share ONE bounded pool.</summary>
+    /// so all ten share ONE bounded pool.</summary>
     internal static string ApplyDatabaseOptions(string connection, IConfiguration configuration, out bool retry, out int retryAttempts)
     {
         var section = configuration.GetSection("Database");

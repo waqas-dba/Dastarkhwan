@@ -23,9 +23,9 @@ public static class AccessDbContextConfigurator
         // non-default pool size in the connection string is kept;
         // otherwise cap at 50 (half of PostgreSQL's default
         // max_connections=100, reserving the rest for backup,
-        // monitoring and admin). Every one of the nine contexts applies
+        // monitoring and admin). Every one of the ten contexts applies
         // the SAME rule to the SAME connection string, so Npgsql keeps
-        // ONE shared pool bounded by this cap — not nine pools.
+        // ONE shared pool bounded by this cap — not ten pools.
         if (database?.MaxPoolSize is > 0)
             builder.MaxPoolSize = database.MaxPoolSize.Value;
         else if (builder.MaxPoolSize == 100)

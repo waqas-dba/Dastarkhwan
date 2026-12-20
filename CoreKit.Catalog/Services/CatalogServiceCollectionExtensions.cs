@@ -89,11 +89,11 @@ public static class CatalogServiceCollectionExtensions
     /// (MaxPoolSize / CommandTimeoutSeconds / EnableRetryOnFailure) like
     /// Identity/Tenant/Access always did — previously this context ignored
     /// them and, with a differently-shaped connection string, opened its
-    /// own uncapped Npgsql pool. The rule is identical in all nine
+    /// own uncapped Npgsql pool. The rule is identical in all ten
     /// contexts (explicit config wins, explicit non-default connection
     /// string pool kept, otherwise cap 50 = half of PostgreSQL's default
     /// max_connections, reserving the rest for backup/monitoring/admin),
-    /// so all nine share ONE bounded pool.</summary>
+    /// so all ten share ONE bounded pool.</summary>
     internal static string ApplyDatabaseOptions(string connection, IConfiguration configuration, out bool retry, out int retryAttempts)
     {
         var section = configuration.GetSection("Database");

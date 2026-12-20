@@ -31,6 +31,8 @@
     <ProjectReference Include="..\CoreKit.Delivery.Contracts\CoreKit.Delivery.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Payments\CoreKit.Payments.csproj" />
     <ProjectReference Include="..\CoreKit.Payments.Contracts\CoreKit.Payments.Contracts.csproj" />
+    <ProjectReference Include="..\CoreKit.Printing\CoreKit.Printing.csproj" />
+    <ProjectReference Include="..\CoreKit.Printing.Contracts\CoreKit.Printing.Contracts.csproj" />
     <ProjectReference Include="..\Dastarkhwan.Integration\Dastarkhwan.Integration.csproj" />
   </ItemGroup>
 

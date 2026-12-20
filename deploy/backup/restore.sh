@@ -131,9 +131,9 @@ fi
 # --- 3b. Re-grant least-privilege runtime access (FA-DB-05) ---
 log "Re-granting dastarkhwan_app least-privilege access…"
 psql_target -q <<'SQL' || fail_state "re-granting dastarkhwan_app access failed"
-GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments TO dastarkhwan_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments TO dastarkhwan_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments TO dastarkhwan_app;
+GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing TO dastarkhwan_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing TO dastarkhwan_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing TO dastarkhwan_app;
 DO $$
 DECLARE t text;
 BEGIN
@@ -143,7 +143,8 @@ BEGIN
     'identity."Identity_AuditLogs"','tenant."TENANT_AuditEntries"','access."ACCESS_AuditEntries"',
     'subscription."SUB_AuditLogs"','store."STO_StoreAuditLogs"','catalog."CAT_AuditLogs"',
     'orders."ORD_OrderStatusHistory"','orders."ORD_OrderPayments"','delivery."DEL_DeliveryAuditLogs"',
-    'payments."PAY_PaymentsAuditLogs"','payments."PAY_CodPaymentHistory"','orders."ORD_DataErasureLogs"']
+    'payments."PAY_PaymentsAuditLogs"','payments."PAY_CodPaymentHistory"','orders."ORD_DataErasureLogs"',
+    'printing."PRN_PrintingAuditLogs"']
   LOOP
     IF to_regclass(t) IS NOT NULL THEN
       EXECUTE format('REVOKE UPDATE, DELETE ON %s FROM dastarkhwan_app', t);
@@ -160,7 +161,7 @@ BEGIN
     'access."__AccessMigrationsHistory"','subscription."__SubscriptionMigrationsHistory"',
     'store."__StoreMigrationsHistory"','catalog."__CatalogMigrationsHistory"',
     'orders."__OrdersMigrationsHistory"','delivery."__DeliveryMigrationsHistory"',
-    'payments."__PaymentsMigrationsHistory"']
+    'payments."__PaymentsMigrationsHistory"','printing."__PrintingMigrationsHistory"']
   LOOP
     IF to_regclass(t) IS NOT NULL THEN
       EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON %s FROM dastarkhwan_app', t);
@@ -202,16 +203,16 @@ fi
 
 # --- 5. Verification (asserted, FA-DB-05 — not merely printed) ---
 log "Verifying restore…"
-SCHEMAS="$(psql_target -Atc "SELECT count(DISTINCT schemaname) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','store','catalog','orders','payments')")" \
+SCHEMAS="$(psql_target -Atc "SELECT count(DISTINCT schemaname) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments')")" \
   || fail_state "post-restore schema check could not run"
-POLICIED="$(psql_target -Atc "SELECT count(DISTINCT schemaname || '.' || tablename) FROM pg_policies WHERE schemaname IN ('identity','tenant','access','subscription','delivery','store','catalog','orders','payments')")" \
+POLICIED="$(psql_target -Atc "SELECT count(DISTINCT schemaname || '.' || tablename) FROM pg_policies WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments')")" \
   || fail_state "post-restore policy check could not run"
-TABLES="$(psql_target -Atc "SELECT count(*) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','store','catalog','orders','payments')")" \
+TABLES="$(psql_target -Atc "SELECT count(*) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments')")" \
   || fail_state "post-restore table check could not run"
-log "Restored: schemas=$SCHEMAS/9 tables=$TABLES policied_tables=$POLICIED"
-[ "$SCHEMAS" = "9" ] || fail_state "expected 9 module schemas after restore, found $SCHEMAS"
+log "Restored: schemas=$SCHEMAS/10 tables=$TABLES policied_tables=$POLICIED"
+[ "$SCHEMAS" = "10" ] || fail_state "expected 10 module schemas after restore, found $SCHEMAS"
 [ "$TABLES" -gt 0 ] 2>/dev/null || fail_state "no module tables after restore"
-[ "$POLICIED" -ge 74 ] 2>/dev/null || fail_state "expected at least 74 RLS-policied tables after restore, found $POLICIED (backup predates the policy migrations?)"
+[ "$POLICIED" -ge 77 ] 2>/dev/null || fail_state "expected at least 77 RLS-policied tables after restore, found $POLICIED (backup predates the policy migrations?)"
 if [ "$MODE" = "compose" ]; then
   docker compose -f "$COMPOSE_FILE" up -d web || fail_state "verification passed but web could not be restarted"
   WEB_STOPPED=0

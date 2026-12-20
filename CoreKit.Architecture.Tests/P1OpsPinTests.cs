@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace CoreKit.Architecture.Tests;
@@ -67,6 +69,44 @@ public sealed class P1OpsPinTests
         Assert.Contains("$REL/pending", script);
         Assert.Contains("backup_set", script);
         Assert.Contains("image_digest", script);
+    }
+
+    [Fact]
+    public void Restore_script_regrants_mirror_create_app_role()
+    {
+        // Review F-1 (D-173): restore.sh step 3b is the grant mechanism
+        // after pg_restore --no-privileges and must mirror
+        // create-app-role.sql; it omitted the printing schema, so a
+        // restored DB passed verification with no runtime access to
+        // printing. Pin the mirror generically: every schema the role
+        // script grants must appear on all three restore GRANT lines,
+        // and every table it revokes from must appear in restore's
+        // revoke arrays.
+        var role = Read("docs/database/sql/create-app-role.sql");
+        var restore = Read("deploy/backup/restore.sh");
+
+        var schemaLine = role.Split('\n')
+            .Single(l => l.StartsWith("GRANT USAGE ON SCHEMA ", StringComparison.Ordinal));
+        var schemas = schemaLine["GRANT USAGE ON SCHEMA ".Length..]
+            .Split(',').Select(s => s.Trim()).ToArray();
+        Assert.NotEmpty(schemas);
+
+        var grantLines = restore.Split('\n')
+            .Where(l => l.StartsWith("GRANT ", StringComparison.Ordinal)
+                        && l.Contains("SCHEMA", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(3, grantLines.Length);
+        foreach (var schema in schemas)
+            foreach (var line in grantLines)
+                Assert.True(
+                    Regex.IsMatch(line, $@"\b{Regex.Escape(schema)}\b"),
+                    $"restore.sh GRANT line omits schema '{schema}': {line}");
+
+        var revoked = Regex.Matches(role, @"REVOKE [A-Z, ]+ ON ([a-z]+\.""[^""]+"")")
+            .Select(m => m.Groups[1].Value).Distinct().ToArray();
+        Assert.NotEmpty(revoked);
+        foreach (var table in revoked)
+            Assert.Contains($"'{table}'", restore);
     }
 
     [Fact]

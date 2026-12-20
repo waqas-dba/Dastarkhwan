@@ -101,7 +101,7 @@ the API refuses to start with pending migrations. Apply them in the
 enforced order with `scripts/migrate.sh` before starting the new web
 container (DEPLOYMENT.md §3). Health: container healthchecks probe
 `/health/live` (web), `pg_isready` (db) and Caddy's admin API;
-`/health/ready` (all nine schemas) is the external uptime check —
+`/health/ready` (all ten schemas) is the external uptime check —
 point a free external monitor at `https://<APP_HOST>/health/ready`
 plus a host disk-usage alert (media + logs + DB share one disk; log
 rotation is configured in compose).

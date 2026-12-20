@@ -107,6 +107,11 @@ public static class SeedData
         INSERT INTO delivery."DEL_BranchDeliverySettings" ("Id","TenantId","BranchId","Enabled","FeeAmount","AreaType","CreatedAtUtc","ConcurrencyStamp") VALUES
           (gen_random_uuid(),'{TenantA}','{BranchA}',false,0,'radius',{Now},'{Stamp}'),
           (gen_random_uuid(),'{TenantB}','{BranchB}',false,0,'radius',{Now},'{Stamp}');
+        INSERT INTO printing."PRN_BranchPrintSettings" ("Id","TenantId","BranchId","ReceiptPrintingEnabled","KitchenPrintingEnabled","ShowLogoOnReceipt","ReceiptFooterText","CreatedAtUtc","ConcurrencyStamp") VALUES
+          (gen_random_uuid(),'{TenantA}','{BranchA}',true,false,true,'Shukriya',{Now},'{Stamp}'),
+          (gen_random_uuid(),'{TenantB}','{BranchB}',true,true,true,NULL,{Now},'{Stamp}');
+        INSERT INTO printing."PRN_PrintingAuditLogs" ("Id","TenantId","BranchId","Operation","EntityType","EntityId","ActorId","OccurredAtUtc") VALUES
+          (gen_random_uuid(),'{TenantA}','{BranchA}','branch.print_settings_updated','branch','{BranchA}',NULL,{Now});
         INSERT INTO store."STO_StoreSlugAliases" ("Id","StoreId","OldSlug","CreatedAtUtc") VALUES
           (gen_random_uuid(),'{StoreA}','store-a-old',{Now});
         INSERT INTO store."STO_BranchTables" ("Id","BranchId","Name","NormalizedName","IsActive","CreatedAtUtc","ConcurrencyStamp") VALUES

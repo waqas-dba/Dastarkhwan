@@ -14,8 +14,24 @@ public static partial class FeatureFlagShape
     [GeneratedRegex("^[a-z][a-z0-9_]{0,39}(\\.[a-z][a-z0-9_]{0,39})+$")]
     public static partial Regex KeyPattern();
 
+    /// <summary>Keys that can never be registered: "registry" and
+    /// "audit" are literal route segments under
+    /// /platform/feature-flags (GET .../registry, GET .../audit), so
+    /// a flag with either key would be shadowed by — and shadow —
+    /// those reads at /{key}. Refused explicitly here (validation and
+    /// registry synchronization share this shape), not merely by the
+    /// dotted-key pattern happening to exclude single words today.</summary>
+    public static readonly IReadOnlyList<string> ReservedKeys = new[]
+    {
+        "registry", "audit",
+    };
+
+    public static bool IsReservedKey(string? key)
+        => key is not null && ReservedKeys.Contains(key.Trim(), StringComparer.OrdinalIgnoreCase);
+
     public static bool IsValidKey(string? key)
-        => key is not null && key.Length <= 100 && KeyPattern().IsMatch(key);
+        => key is not null && key.Length <= 100 && !IsReservedKey(key)
+           && KeyPattern().IsMatch(key);
 
     /// <summary>Owning-module allowlist. Identity/Access/Tenant are
     /// deliberately absent: flags must never gate authentication, RLS,
@@ -31,6 +47,44 @@ public static partial class FeatureFlagShape
            && (environment == "*"
                || (environment.Length is >= 1 and <= 40
                    && environment.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.')));
+
+    /// <summary>Release-train id YYYY.MM.DD.N (docs/release/
+    /// deployment-rollback.md): a real calendar date plus the nth
+    /// release that day (N &gt;= 1, no leading-zero padding games
+    /// beyond the fixed-width date). RetiredInRelease must take this
+    /// shape when set; IntroducedInRelease keeps its historical
+    /// free-form bound (registry entries predate the train).</summary>
+    [GeneratedRegex(@"^(\d{4})\.(\d{2})\.(\d{2})\.(\d{1,3})$")]
+    public static partial Regex ReleaseIdPattern();
+
+    public static bool IsValidReleaseId(string? release)
+    {
+        if (release is null || release.Length > 40) return false;
+        var match = ReleaseIdPattern().Match(release);
+        if (!match.Success) return false;
+        return int.TryParse(match.Groups[4].Value, out var sequence) && sequence >= 1
+            && DateOnly.TryParseExact(
+                $"{match.Groups[1].Value}-{match.Groups[2].Value}-{match.Groups[3].Value}",
+                "yyyy-MM-dd", out _);
+    }
+
+    /// <summary>Ordering leg, applied only when BOTH values parse as
+    /// release ids: a flag cannot be retired in an earlier release
+    /// than the one that introduced it.</summary>
+    public static bool ReleaseOrderValid(string? introduced, string? retired)
+    {
+        if (!IsValidReleaseId(introduced) || !IsValidReleaseId(retired)) return true;
+        return CompareReleaseIds(introduced!, retired!) <= 0;
+    }
+
+    private static int CompareReleaseIds(string left, string right)
+    {
+        var l = left.Split('.').Select(int.Parse).ToArray();
+        var r = right.Split('.').Select(int.Parse).ToArray();
+        for (var i = 0; i < l.Length; i++)
+            if (l[i] != r[i]) return l[i].CompareTo(r[i]);
+        return 0;
+    }
 }
 
 public sealed class CreateFeatureFlagRequestValidator : AbstractValidator<CreateFeatureFlagRequest>
@@ -38,7 +92,7 @@ public sealed class CreateFeatureFlagRequestValidator : AbstractValidator<Create
     public CreateFeatureFlagRequestValidator()
     {
         RuleFor(r => r.Key).Must(FeatureFlagShape.IsValidKey)
-            .WithMessage("The flag key must be dotted lowercase, for example reports.advanced.");
+            .WithMessage("The flag key must be dotted lowercase, for example reports.advanced. The keys registry and audit are reserved.");
         RuleFor(r => r.Name).NotEmpty().MaximumLength(160);
         RuleFor(r => r.Description).MaximumLength(1000);
         RuleFor(r => r.OwningModule)
@@ -51,6 +105,9 @@ public sealed class CreateFeatureFlagRequestValidator : AbstractValidator<Create
             .WithMessage("Name at least one environment (or * for every environment).");
         RuleFor(r => r.EntitlementKeyDependency).MaximumLength(100);
         RuleFor(r => r.IntroducedInRelease).MaximumLength(40);
+        RuleFor(r => r.RetiredInRelease).MaximumLength(40)
+            .Must(r => string.IsNullOrWhiteSpace(r) || FeatureFlagShape.IsValidReleaseId(r.Trim()))
+            .WithMessage("The retired-in release must be a release id like 2026.12.20.1.");
         RuleFor(r => r.Reason).MaximumLength(500);
     }
 }
@@ -59,8 +116,14 @@ public sealed class UpdateFeatureFlagRequestValidator : AbstractValidator<Update
 {
     public UpdateFeatureFlagRequestValidator()
     {
-        RuleFor(r => r.Name).NotEmpty().MaximumLength(160);
+        // Registry identity echoes are optional on update (absent =
+        // keep the registry value); shape rules apply only when one
+        // is actually sent. A present-but-mismatching echo is the
+        // service's definition_immutable refusal, not shape.
+        RuleFor(r => r.Name).NotEmpty().MaximumLength(160)
+            .When(r => r.Name is not null);
         RuleFor(r => r.Description).MaximumLength(1000);
+        RuleFor(r => r.OwningModule).MaximumLength(60);
         RuleFor(r => r.Lifecycle).IsInEnum();
         RuleFor(r => r.Environments).NotNull()
             .Must(envs => envs is not null && envs.Count >= 1
@@ -68,12 +131,20 @@ public sealed class UpdateFeatureFlagRequestValidator : AbstractValidator<Update
             .WithMessage("Name at least one environment (or * for every environment).");
         RuleFor(r => r.EntitlementKeyDependency).MaximumLength(100);
         RuleFor(r => r.IntroducedInRelease).MaximumLength(40);
+        RuleFor(r => r.RetiredInRelease).MaximumLength(40)
+            .Must(r => string.IsNullOrWhiteSpace(r) || FeatureFlagShape.IsValidReleaseId(r.Trim()))
+            .WithMessage("The retired-in release must be a release id like 2026.12.20.1.");
         RuleFor(r => r.Reason).MaximumLength(500);
-        // Engaging the emergency stop without saying why is refused:
-        // the audit row is the incident record.
-        RuleFor(r => r.Reason).NotEmpty()
-            .When(r => r.KillSwitch)
-            .WithMessage("Give a reason when engaging the kill switch.");
+        // The stamp is required on update: an unstamped write could
+        // silently overwrite a concurrent operator's change. A stale
+        // (non-empty) stamp is the service's 409, checked against the
+        // loaded row; emptiness is shape and refused here.
+        RuleFor(r => r.ConcurrencyStamp).NotEmpty()
+            .WithMessage("Reload the feature flag and try again (concurrency stamp is required).");
+        // Reason-on-engage / reason-on-turn-on are TRANSITION rules
+        // (they need the stored before-state), so the service owns
+        // them; a validator rule on KillSwitch alone would demand a
+        // reason for every edit made while the switch stays engaged.
     }
 }
 
@@ -83,5 +154,11 @@ public sealed class SetTenantOverrideRequestValidator : AbstractValidator<SetTen
     {
         RuleFor(r => r.State).IsInEnum();
         RuleFor(r => r.Reason).MaximumLength(500);
+        // Turning one business on is never anonymous: Allow needs a
+        // reason for the audit row. Block stays optional (emergency
+        // exclusion must not wait on prose).
+        RuleFor(r => r.Reason).NotEmpty()
+            .When(r => r.State == TenantOverrideState.Allow)
+            .WithMessage("Give a reason when turning this feature on for a business.");
     }
 }

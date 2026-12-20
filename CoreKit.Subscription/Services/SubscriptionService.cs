@@ -240,6 +240,21 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
+    /// <summary>Any-of platform guard for the one read two platform
+    /// surfaces share (known-entitlement-keys). Same fail-closed
+    /// shape as <see cref="GuardPlatformAsync{T}"/>: no actor, no
+    /// checker, or none of the named permissions all refuse.</summary>
+    private async Task<SubscriptionResult<T>?> GuardPlatformAnyAsync<T>(
+        CancellationToken ct, params string[] permissions)
+    {
+        if (IsSystemCall) return null;
+        if (ActorId is null || _permissions is null) return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+        foreach (var permission in permissions)
+            if (await _permissions.HasPlatformPermissionAsync(permission, ct))
+                return null;
+        return Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
+    }
+
     /// <summary>Returns the failure to return to the caller, or null when the call may proceed.</summary>
     private async Task<SubscriptionResult<T>?> GuardTenantAsync<T>(string permission, bool fresh, CancellationToken ct)
     {

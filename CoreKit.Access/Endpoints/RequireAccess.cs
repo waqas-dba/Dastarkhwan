@@ -93,6 +93,36 @@ public static class AccessEndpointFilterExtensions
         });
     }
 
+    /// <summary>
+    /// Any-of variant of <see cref="RequirePlatformScopePermission{TBuilder}"/>:
+    /// the caller must hold at least ONE of the named specific platform
+    /// permissions (each validated exactly like the single-permission
+    /// form). Used where a read serves two platform surfaces — e.g.
+    /// the known-entitlement-key registry feeds both subscription
+    /// plan design and feature-flag administration. System scope is
+    /// entered only after one named permission passes, same as the
+    /// single form; a caller holding none enters nothing.
+    /// </summary>
+    public static TBuilder RequirePlatformScopePermissionAny<TBuilder>(
+        this TBuilder builder, params string[] permissions)
+        where TBuilder : IEndpointConventionBuilder
+    {
+        if (permissions.Length == 0)
+            throw new ArgumentException(
+                "Platform scope requires at least one specific dotted permission name.",
+                nameof(permissions));
+        foreach (var permission in permissions)
+            ValidateSpecificPlatformPermission(permission);
+        return builder.AddEndpointFilterFactory((factoryContext, next) => context =>
+        {
+            // Cast to object so the array arrives as ONE constructor
+            // argument (the RequireAccessAny covariance trap).
+            var filter = ActivatorUtilities.CreateInstance<RequirePlatformScopePermissionFilter>(
+                context.HttpContext.RequestServices, (object)permissions);
+            return filter.InvokeAsync(context, next);
+        });
+    }
+
     /// <summary>FA-DB-01: the permission that unlocks system scope must be
     /// one specific named permission. Rejects empty/whitespace, wildcards
     /// and undotted names at map time (startup), so a future endpoint
@@ -160,17 +190,28 @@ public static class AccessEndpointFilterExtensions
 /// <summary>Checks platform authority explicitly and establishes platform scope for the endpoint call.</summary>
 internal sealed class RequirePlatformScopePermissionFilter : IEndpointFilter
 {
-    private readonly string _permission;
+    private readonly string[] _permissions;
     private readonly AccessGuard _guard;
     private readonly IRlsSystemScope? _rls;
 
     public RequirePlatformScopePermissionFilter(
         string permission, AccessGuard guard, IRlsSystemScope? rls = null)
+        : this(new[] { permission }, guard, rls)
+    {
+    }
+
+    public RequirePlatformScopePermissionFilter(
+        string[] permissions, AccessGuard guard, IRlsSystemScope? rls = null)
     {
         // Defense in depth: same specific-permission rule as the map-time
         // guard, for direct construction.
-        AccessEndpointFilterExtensions.ValidateSpecificPlatformPermission(permission);
-        _permission = permission;
+        if (permissions.Length == 0)
+            throw new ArgumentException(
+                "Platform scope requires at least one specific dotted permission name.",
+                nameof(permissions));
+        foreach (var permission in permissions)
+            AccessEndpointFilterExtensions.ValidateSpecificPlatformPermission(permission);
+        _permissions = permissions;
         _guard = guard;
         _rls = rls;
     }
@@ -183,8 +224,17 @@ internal sealed class RequirePlatformScopePermissionFilter : IEndpointFilter
         // platform branch — privilege asserted before it is proven. The guard itself
         // needs no item: it passes the platform scope explicitly. A failed check
         // therefore never establishes platform scope at all.
-        var result = await _guard.RequirePlatformScopePermissionAsync(_permission, context.HttpContext.RequestAborted);
-        if (result.IsFailure)
+        // Any-of: the first passing named permission authorizes; if
+        // none passes, the last refusal is the answer (403 shape is
+        // identical per permission) and no scope is entered.
+        AccessResult<AccessCall>? result = null;
+        foreach (var permission in _permissions)
+        {
+            result = await _guard.RequirePlatformScopePermissionAsync(
+                permission, context.HttpContext.RequestAborted);
+            if (!result.IsFailure) break;
+        }
+        if (result!.IsFailure)
             return result.Error!.ToHttpResult();
 
         // Specific permission proven: the platform service behind this

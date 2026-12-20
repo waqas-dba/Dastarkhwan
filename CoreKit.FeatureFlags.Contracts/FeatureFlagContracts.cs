@@ -59,9 +59,18 @@ public enum TenantOverrideState
 }
 
 /// <summary>One flag definition as platform administration sees it.
-/// Environments is the environment allowlist (exact host environment
-/// names, case-insensitive; "*" allows every environment). An empty
-/// allowlist allows NO environment — fail closed, never "all".</summary>
+/// Environments is the stored environment allowlist (exact host
+/// environment names, case-insensitive; a legacy "*" entry allows
+/// every supported environment — writes normalize "*" to the explicit
+/// supported list). An empty allowlist allows NO environment — fail
+/// closed, never "all". EffectiveEnvironments is the allowlist after
+/// wildcard expansion and intersection with the registry's supported
+/// environments: the environments evaluation can actually turn on in.
+/// ConcurrencyStamp must be echoed back on update (required) and may
+/// be echoed on tenant-override writes (optional); a mismatch is a
+/// 409, never a silent overwrite. RetiredInRelease is registry-owned
+/// metadata (see <see cref="RegisteredFeatureFlag"/>): exposed here
+/// for display, it never changes lifecycle or evaluation by itself.</summary>
 public sealed record FeatureFlagDto(
     string Key,
     string Name,
@@ -81,7 +90,29 @@ public sealed record FeatureFlagDto(
     bool IsRegistered = true,
     int OverrideCount = 0,
     int AllowOverrideCount = 0,
-    int BlockOverrideCount = 0);
+    int BlockOverrideCount = 0,
+    Guid ConcurrencyStamp = default,
+    string? RetiredInRelease = null,
+    IReadOnlyList<string>? EffectiveEnvironments = null);
+
+/// <summary>One code-registered flag definition (the registry read,
+/// GET /platform/feature-flags/registry). IsConfigured says whether a
+/// stored configuration row exists yet; an unconfigured registered
+/// flag evaluates disabled until synchronization/creation lands its
+/// row. RetiredInRelease is informational release metadata only —
+/// setting it does NOT retire the flag (no auto-force): an operator
+/// still moves the lifecycle to Retired deliberately, so a release
+/// note can never silently turn a feature off.</summary>
+public sealed record RegisteredFeatureFlagDto(
+    string Key,
+    string Name,
+    string? Description,
+    string OwningModule,
+    string? EntitlementKeyDependency,
+    IReadOnlyList<string> SupportedEnvironments,
+    string IntroducedInRelease,
+    string? RetiredInRelease,
+    bool IsConfigured);
 
 public sealed record FeatureFlagTenantOverridePageDto(
     int Page,
@@ -110,27 +141,60 @@ public sealed record CreateFeatureFlagRequest(
     IReadOnlyList<string> Environments,
     string? EntitlementKeyDependency = null,
     string? IntroducedInRelease = null,
-    string? Reason = null);
+    string? Reason = null,
+    string? RetiredInRelease = null);
 
-/// <summary>Full replace of a flag's mutable facts (key and owning
-/// module are identity and absent). KillSwitch is the emergency stop:
-/// evaluated before every targeting leg. Reason is recorded in the
-/// audit row; it is required when the kill switch is engaged.</summary>
+/// <summary>Update of a flag's mutable operational facts: lifecycle,
+/// default, environment allowlist and kill switch. The registry-owned
+/// identity facts (name, description, owning module, entitlement
+/// dependency, introduced/retired release) are OPTIONAL echoes: omit
+/// them (or send null) and the registry values stand untouched — the
+/// slim admin dialog sends only the operational fields. An echo that
+/// IS present must match the registry exactly or the write is refused
+/// feature_flags.definition_immutable, never silently corrected (the
+/// caller is looking at a stale registry). Lifecycle may jump
+/// FORWARD to any later stage in this one update (Proposed →
+/// InDevelopment → Preview → Released → Deprecated; skipping stages
+/// is allowed, and a Disabled flag may restart directly at any of
+/// them); any stage may move to Disabled or Retired; backward moves
+/// are refused (switch off first, then restart), and Retired is
+/// terminal/immutable except an exact no-op. One update writes one
+/// audit row. KillSwitch is the
+/// emergency stop: evaluated before every targeting leg. Reason is
+/// recorded in the audit row; it is required when the kill switch is
+/// ENGAGED (the off→on transition only, not on every edit while it
+/// stays engaged) and on any transition that turns the flag on for
+/// anyone new. ConcurrencyStamp is REQUIRED: echo the stamp from the
+/// DTO you read; empty is a validation failure and a stale stamp is a
+/// 409 feature_flags.concurrency_conflict.</summary>
 public sealed record UpdateFeatureFlagRequest(
-    string Name,
-    string? Description,
     FeatureFlagLifecycle Lifecycle,
     bool DefaultEnabled,
     IReadOnlyList<string> Environments,
     bool KillSwitch,
+    string? Reason = null,
+    Guid ConcurrencyStamp = default,
+    string? Name = null,
+    string? Description = null,
+    string? OwningModule = null,
     string? EntitlementKeyDependency = null,
     string? IntroducedInRelease = null,
-    string? Reason = null);
+    string? RetiredInRelease = null);
 
-/// <summary>Set (create or replace) one tenant's override.</summary>
+/// <summary>Set (create or replace) one tenant's override. Reason is
+/// required for Allow (turning a business on is never anonymous) and
+/// optional for Block. Allow is refused while the flag cannot
+/// evaluate on for anyone — Proposed/InDevelopment, Disabled/Retired,
+/// or kill switch engaged (feature_flags.kill_switch_engaged) — so
+/// an override never silently takes effect later. Removing a Block
+/// likewise requires a reason (it can turn the business on);
+/// removing an Allow does not. ConcurrencyStamp is optional here:
+/// when sent it must match the flag's current stamp or the write is
+/// a 409.</summary>
 public sealed record SetTenantOverrideRequest(
     TenantOverrideState State,
-    string? Reason = null);
+    string? Reason = null,
+    Guid? ConcurrencyStamp = null);
 
 /// <summary>One append-only audit row. Before/After are JSON snapshots
 /// of the flag (or override) around the change; null Before = created,
@@ -188,7 +252,15 @@ public sealed record FeatureFlagDefinition(
 
 /// <summary>Code-owned metadata for an implemented application feature.
 /// The registry is authoritative; platform administration configures
-/// operational availability but never creates or renames these facts.</summary>
+/// operational availability but never creates or renames these facts.
+/// RetiredInRelease, when set, must be a release id
+/// (YYYY.MM.DD.N, the deployment-rollback release train) and is
+/// validated at synchronization. It is deliberately NOT an
+/// auto-retire trigger: synchronization never forces the lifecycle
+/// to Retired from it, because the release that removes the code and
+/// the operator decision to turn the flag off are separate acts —
+/// the value is exposed on the DTO/registry read so administration
+/// can see the planned retirement and act on it.</summary>
 public sealed record RegisteredFeatureFlag(
     string Key,
     string Name,
@@ -294,6 +366,9 @@ public interface IFeatureFlagPermissionChecker
 public interface IFeatureFlagService
 {
     Task<FeatureFlagResult<IReadOnlyList<FeatureFlagDto>>> ListAsync(CancellationToken ct = default);
+    /// <summary>The code registry (every implemented flag definition,
+    /// configured or not) for platform administration.</summary>
+    Task<FeatureFlagResult<IReadOnlyList<RegisteredFeatureFlagDto>>> ListRegistryAsync(CancellationToken ct = default);
     Task<FeatureFlagResult<FeatureFlagDto>> GetAsync(string key, CancellationToken ct = default);
     Task<FeatureFlagResult<FeatureFlagTenantOverridePageDto>> ListTenantOverridesAsync(
         string key, Guid? tenantId, int page, int pageSize, CancellationToken ct = default);

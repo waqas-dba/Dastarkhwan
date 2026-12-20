@@ -205,6 +205,61 @@ public sealed class RequirePlatformScopePermissionFilterTests
         Assert.Equal(0, rls.EnterCount);
     }
 
+    // Any-of form: holding only the SECOND named permission passes
+    // (the known-entitlement-keys read serves subscription and
+    // feature-flag administration); holding neither enters no scope.
+    [Fact]
+    public async Task AnyOf_SecondPermissionPasses_AndNeitherEntersNoScope()
+    {
+        using var env = new TestEnv(catalog: b =>
+        {
+            TestEnv.DefaultCatalog(b);
+            b.Add("platform.subscriptions.manage", "Manage subscriptions",
+                AccessPermissionScope.PlatformOnly);
+            b.Add("platform.feature_flags.manage", "Manage feature flags",
+                AccessPermissionScope.PlatformOnly);
+        });
+        var role = env.AddRole(
+            "Flags only", new[] { "platform.feature_flags.manage" }, Platform);
+        env.SignIn(env.AddMember(roles: new[] { role }, scope: Platform));
+
+        var rls = new RecordingSystemScope();
+        var filter = new RequirePlatformScopePermissionFilter(
+            new[] { "platform.subscriptions.manage", "platform.feature_flags.manage" },
+            env.Guard, rls);
+        var http = new DefaultHttpContext();
+        var continued = false;
+        await filter.InvokeAsync(new TestInvocationContext(http), _ =>
+        {
+            continued = true;
+            return new ValueTask<object?>(Results.Ok("handler"));
+        });
+        Assert.True(continued);
+        Assert.Equal(1, rls.EnterCount);
+
+        env.SignIn(env.AddMember());
+        var deniedRls = new RecordingSystemScope();
+        var denied = new RequirePlatformScopePermissionFilter(
+            new[] { "platform.subscriptions.manage", "platform.feature_flags.manage" },
+            env.Guard, deniedRls);
+        var deniedContinued = false;
+        await denied.InvokeAsync(new TestInvocationContext(new DefaultHttpContext()), _ =>
+        {
+            deniedContinued = true;
+            return new ValueTask<object?>(Results.Ok("handler"));
+        });
+        Assert.False(deniedContinued);
+        Assert.Equal(0, deniedRls.EnterCount);
+
+        // Every named permission must still be specific; an empty
+        // any-of list can never unlock system scope.
+        Assert.Throws<ArgumentException>(() =>
+            new RequirePlatformScopePermissionFilter(
+                new[] { "platform.subscriptions.manage", "*" }, env.Guard));
+        Assert.Throws<ArgumentException>(() =>
+            new RequirePlatformScopePermissionFilter(Array.Empty<string>(), env.Guard));
+    }
+
     [Theory]
     [InlineData("platform.support.read")]
     [InlineData("platform.subscriptions.manage")]

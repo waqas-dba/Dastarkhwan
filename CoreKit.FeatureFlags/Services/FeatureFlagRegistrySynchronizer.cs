@@ -12,7 +12,12 @@ namespace CoreKit.FeatureFlags.Services;
 /// <summary>Idempotently applies code-owned flag metadata after database
 /// migrations. It inserts missing definitions with safe defaults and only
 /// synchronizes registry-owned descriptive fields on existing rows; operator
-/// settings, overrides, and history are retained.</summary>
+/// settings, overrides, and history are retained. RetiredInRelease is
+/// validated here (release-id format + ordering) and exposed through the
+/// DTO/registry read, but deliberately never auto-forces the lifecycle to
+/// Retired: removing code in a release and an operator turning the flag
+/// off are separate acts, and a metadata sync must not silently change
+/// evaluation.</summary>
 public sealed class FeatureFlagRegistrySynchronizer(
     FeatureFlagsDbContext db,
     TimeProvider time,
@@ -27,6 +32,13 @@ public sealed class FeatureFlagRegistrySynchronizer(
 
         foreach (var definition in definitions)
         {
+            // Reserved route-segment keys (registry/audit) are named
+            // separately so a developer adding one learns why startup
+            // refused, instead of a generic invalid-metadata failure.
+            if (FeatureFlagShape.IsReservedKey(definition.Key))
+                throw new InvalidOperationException(
+                    $"Registered feature flag key '{definition.Key}' is reserved: "
+                    + "registry and audit are platform feature-flag routes, not flag keys.");
             if (!FeatureFlagShapeValid(definition))
                 throw new InvalidOperationException(
                     $"Registered feature flag '{definition.Key}' has invalid metadata.");
@@ -70,13 +82,13 @@ public sealed class FeatureFlagRegistrySynchronizer(
                     FeatureKey = row.Key,
                     Operation = "feature_flag.registered",
                     Reason = "Added automatically from the application feature registry.",
-                    AfterJson = Snapshot(row),
+                    AfterJson = Snapshot(row, definition.RetiredInRelease),
                     OccurredAtUtc = now,
                 });
                 continue;
             }
 
-            var before = Snapshot(row);
+            var before = Snapshot(row, definition.RetiredInRelease);
             var metadataChanged = row.Name != definition.Name
                 || row.Description != definition.Description
                 || row.OwningModule != definition.OwningModule
@@ -99,7 +111,7 @@ public sealed class FeatureFlagRegistrySynchronizer(
                 Operation = "feature_flag.definition_synchronized",
                 Reason = "Updated automatically from the application feature registry.",
                 BeforeJson = before,
-                AfterJson = Snapshot(row),
+                AfterJson = Snapshot(row, definition.RetiredInRelease),
                 OccurredAtUtc = now,
             });
             changed = true;
@@ -135,9 +147,16 @@ public sealed class FeatureFlagRegistrySynchronizer(
            && FeatureFlagShape.OwningModules.Contains(definition.OwningModule, StringComparer.Ordinal)
            && !string.IsNullOrWhiteSpace(definition.IntroducedInRelease)
            && definition.SupportedEnvironments.Count > 0
-           && definition.SupportedEnvironments.All(FeatureFlagShape.IsValidEnvironment);
+           && definition.SupportedEnvironments.All(FeatureFlagShape.IsValidEnvironment)
+           // RetiredInRelease is optional metadata; when present it
+           // must be a real release-train id, not free text, and must
+           // not precede the introducing release (when that parses).
+           && (definition.RetiredInRelease is null
+               || FeatureFlagShape.IsValidReleaseId(definition.RetiredInRelease))
+           && FeatureFlagShape.ReleaseOrderValid(
+               definition.IntroducedInRelease, definition.RetiredInRelease);
 
-    private static string Snapshot(FeatureFlag row)
+    private static string Snapshot(FeatureFlag row, string? retiredInRelease)
         => JsonSerializer.Serialize(new
         {
             key = row.Key,
@@ -150,6 +169,7 @@ public sealed class FeatureFlagRegistrySynchronizer(
             killSwitch = row.KillSwitch,
             entitlementKeyDependency = row.EntitlementKeyDependency,
             introducedInRelease = row.IntroducedInRelease,
+            retiredInRelease,
             configRevision = row.ConfigRevision,
         });
 }

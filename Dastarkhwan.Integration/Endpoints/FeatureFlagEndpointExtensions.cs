@@ -29,6 +29,12 @@ public static class FeatureFlagEndpointExtensions
     public static IEndpointRouteBuilder MapPlatformFeatureFlags(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/feature-flags").WithTags("Platform.FeatureFlags");
+        // The code registry (registered definitions, configured or
+        // not). Literal segment wins over /{key} in routing; mapped
+        // first so the intent is obvious.
+        group.MapGet("/registry", async (IFeatureFlagService service, CancellationToken ct) =>
+                ToHttp(await service.ListRegistryAsync(ct)))
+            .RequirePlatformScopePermission(FeatureFlagPermissionNames.Manage);
         group.MapGet("/", async (IFeatureFlagService service, CancellationToken ct) =>
                 ToHttp(await service.ListAsync(ct)))
             .RequirePlatformScopePermission(FeatureFlagPermissionNames.Manage);

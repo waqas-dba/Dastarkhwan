@@ -703,6 +703,18 @@ public static class SubscriptionPermissionNames
     public const string PlatformManage = "platform.subscriptions.manage";
     /// <summary>Platform scope: read the subscription audit history.</summary>
     public const string PlatformAudit = "platform.subscriptions.audit";
+    /// <summary>FeatureFlags-owned platform permission, named here
+    /// only as the alternative reader of the known-entitlement-key
+    /// registry: flag administration must see which entitlement keys
+    /// exist without holding subscription management. It grants
+    /// nothing else in this module.
+    /// This restates FeatureFlagPermissionNames.Manage as a literal
+    /// on purpose: contracts projects reference nothing and the
+    /// module-boundary matrix allows FeatureFlags → Subscription.
+    /// Contracts, never the reverse, so referencing the constant
+    /// would create a module cycle. The two values are pinned equal
+    /// by a FeatureFlags test; change them together.</summary>
+    public const string FeatureFlagsManageAlternative = "platform.feature_flags.manage";
 }
 
 /// <summary>

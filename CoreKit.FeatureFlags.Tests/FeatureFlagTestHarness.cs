@@ -7,6 +7,7 @@ using CoreKit.Tenant.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace CoreKit.FeatureFlags.Tests;
 
@@ -56,12 +57,24 @@ internal sealed class FakePlatformPermissions : IFeatureFlagPermissionChecker
     }
 }
 
+internal sealed class FakeTenantIdLookup : ITenantIdLookup
+{
+    public HashSet<Guid> Known { get; } = new();
+    public bool Throw { get; set; }
+    public Task<IReadOnlyList<Guid>> ListAllTenantIdsAsync(CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<Guid>>(Known.ToArray());
+    public Task<bool> ExistsAsync(Guid tenantId, CancellationToken ct = default)
+        => Throw
+            ? throw new InvalidOperationException("tenant lookup down")
+            : Task.FromResult(Known.Contains(tenantId));
+}
+
 internal sealed class TestFeatureFlagRegistry : IFeatureFlagRegistry
 {
     public IReadOnlyList<RegisteredFeatureFlag> All { get; } = new[]
     {
         new RegisteredFeatureFlag("reports.advanced", "Advanced reports", null, "Orders",
-            null, new[] { "Production", "Staging" }, "test"),
+            null, new[] { "Production", "Staging" }, "2026.12.20.1", "2027.06.01.1"),
         new RegisteredFeatureFlag("catalog.deals_preview", "Deals preview", null, "Catalog",
             "store.digital_menu", new[] { "Production", "Staging" }, "test"),
     };
@@ -115,6 +128,9 @@ internal sealed class FeatureFlagHarness : IDisposable
     public TestTenant Tenant { get; } = new();
     public TestTime Time { get; } = new();
     public FakePlatformPermissions Permissions { get; } = new();
+    public FakeTenantIdLookup TenantLookup { get; } = new();
+    /// <summary>Optional EF interceptor for database-failure tests.</summary>
+    public DbCommandInterceptor? Interceptor { get; set; }
     public TestFeatureFlagRegistry Registry { get; } = new();
     public FeatureFlagSnapshotCache Cache { get; } = new();
     public FeatureFlagOptions Options { get; }
@@ -127,6 +143,7 @@ internal sealed class FeatureFlagHarness : IDisposable
             InternalTenantIds = new[] { InternalTenantId },
         };
         Tenant.Id = TenantId;
+        TenantLookup.Known.UnionWith(new[] { TenantId, OtherTenantId, InternalTenantId });
         _connection = new SqliteConnection("Data Source=:memory:");
         _connection.Open();
         using var db = NewDb();
@@ -135,13 +152,23 @@ internal sealed class FeatureFlagHarness : IDisposable
 
     private FeatureFlagsDbContext NewDb()
     {
-        var options = new DbContextOptionsBuilder<FeatureFlagsDbContext>()
-            .UseSqlite(_connection).Options;
-        return new FeatureFlagsDbContext(options);
+        var builder = new DbContextOptionsBuilder<FeatureFlagsDbContext>()
+            .UseSqlite(_connection);
+        if (Interceptor is not null) builder.AddInterceptors(Interceptor);
+        return new FeatureFlagsDbContext(builder.Options);
+    }
+
+    /// <summary>Current stored stamp, for update calls in tests that
+    /// do not thread DTOs through.</summary>
+    public async Task<Guid> StampAsync(string key = "reports.advanced")
+    {
+        await using var db = NewDb();
+        return await db.Features.AsNoTracking()
+            .Where(x => x.Key == key).Select(x => x.ConcurrencyStamp).SingleAsync();
     }
 
     public FeatureFlagService Service(bool withActor = true, bool withPermissions = true,
-        ISubscriptionEntitlementReader? subscriptions = null)
+        ISubscriptionEntitlementReader? subscriptions = null, bool withTenantLookup = true)
     {
         var http = new HttpContextAccessor
         {
@@ -154,7 +181,8 @@ internal sealed class FeatureFlagHarness : IDisposable
             },
         };
         return new FeatureFlagService(NewDb(), Tenant, http, Time, Cache, Options,
-            withPermissions ? Permissions : null, subscriptions: subscriptions, registry: Registry);
+            withPermissions ? Permissions : null, subscriptions: subscriptions, registry: Registry,
+            tenantLookup: withTenantLookup ? TenantLookup : null);
     }
 
     public FeatureFlagsDbContext Db() => NewDb();
@@ -164,22 +192,40 @@ internal sealed class FeatureFlagHarness : IDisposable
         FeatureFlagLifecycle lifecycle = FeatureFlagLifecycle.Released,
         bool defaultEnabled = true,
         string[]? environments = null,
-        string owningModule = "Orders",
-        string? entitlementDependency = null)
-        => new(key, "Advanced reports", null, owningModule, lifecycle, defaultEnabled,
+        string? owningModule = null,
+        string? entitlementDependency = null,
+        string? name = null,
+        string? introducedInRelease = null,
+        string? retiredInRelease = null)
+    {
+        // Registry-matching metadata by default (create refuses
+        // mismatches); tests override one field to prove refusal.
+        var registered = new TestFeatureFlagRegistry().All
+            .FirstOrDefault(x => x.Key == key);
+        return new CreateFeatureFlagRequest(key,
+            name ?? registered?.Name ?? "Advanced reports",
+            registered?.Description,
+            owningModule ?? registered?.OwningModule ?? "Orders",
+            lifecycle, defaultEnabled,
             environments ?? new[] { "Production" },
-            EntitlementKeyDependency: entitlementDependency ??
-                (key == "catalog.deals_preview" ? "store.digital_menu" : null));
+            EntitlementKeyDependency: entitlementDependency ?? registered?.EntitlementKeyDependency,
+            IntroducedInRelease: introducedInRelease ?? registered?.IntroducedInRelease,
+            RetiredInRelease: retiredInRelease ?? registered?.RetiredInRelease);
+    }
 
     public static UpdateFeatureFlagRequest Update(
         FeatureFlagLifecycle lifecycle = FeatureFlagLifecycle.Released,
         bool defaultEnabled = true,
         bool killSwitch = false,
         string[]? environments = null,
-        string? reason = null)
-        => new("Advanced reports", null, lifecycle, defaultEnabled,
+        string? reason = "test update",
+        Guid concurrencyStamp = default,
+        string? retiredInRelease = "2027.06.01.1")
+        => new(lifecycle, defaultEnabled,
             environments ?? new[] { "Production" }, killSwitch,
-            IntroducedInRelease: "test", Reason: reason);
+            Reason: reason, ConcurrencyStamp: concurrencyStamp,
+            Name: "Advanced reports", OwningModule: "Orders",
+            IntroducedInRelease: "2026.12.20.1", RetiredInRelease: retiredInRelease);
 
     public static async Task<FeatureFlagResult<FeatureFlagDto>> CreateConfiguredAsync(
         FeatureFlagService service,
@@ -205,18 +251,30 @@ internal sealed class FeatureFlagHarness : IDisposable
         foreach (var stage in path)
         {
             result = await service.UpdateAsync(request.Key,
-                new UpdateFeatureFlagRequest(registered.Name, registered.Description, stage,
+                new UpdateFeatureFlagRequest(stage,
                     stage == request.Lifecycle && request.DefaultEnabled,
-                    request.Environments, false, request.EntitlementKeyDependency,
-                    registered.IntroducedInRelease));
+                    request.Environments, false,
+                    Reason: "test configuration",
+                    ConcurrencyStamp: result.Value!.ConcurrencyStamp,
+                    Name: registered.Name, Description: registered.Description,
+                    OwningModule: registered.OwningModule,
+                    EntitlementKeyDependency: request.EntitlementKeyDependency,
+                    IntroducedInRelease: registered.IntroducedInRelease,
+                    RetiredInRelease: registered.RetiredInRelease));
             if (!result.IsSuccess) return result;
         }
         if (path.Length == 0 && (request.DefaultEnabled || request.Environments.Count != 1
                 || request.Environments[0] != "Production"))
             result = await service.UpdateAsync(request.Key,
-                new UpdateFeatureFlagRequest(registered.Name, registered.Description, request.Lifecycle,
+                new UpdateFeatureFlagRequest(request.Lifecycle,
                     request.DefaultEnabled, request.Environments, false,
-                    request.EntitlementKeyDependency, registered.IntroducedInRelease));
+                    Reason: "test configuration",
+                    ConcurrencyStamp: result.Value!.ConcurrencyStamp,
+                    Name: registered.Name, Description: registered.Description,
+                    OwningModule: registered.OwningModule,
+                    EntitlementKeyDependency: request.EntitlementKeyDependency,
+                    IntroducedInRelease: registered.IntroducedInRelease,
+                    RetiredInRelease: registered.RetiredInRelease));
         return result;
     }
 

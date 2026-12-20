@@ -45,6 +45,32 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     [Fact]
+    public async Task Known_keys_registry_allows_feature_flags_manage_as_alternative_reader()
+    {
+        // Flag administration picks entitlement dependencies from this
+        // registry without holding subscription management.
+        var flagsOnly = new SubscriptionService(_db, _tenant,
+            new TestHttpContextAccessor(Guid.NewGuid()), _time,
+            permissions: new FakeSubscriptionPermissionChecker(
+                allowed: SubscriptionPermissionNames.FeatureFlagsManageAlternative));
+        var allowed = await flagsOnly.ListKnownEntitlementKeysAsync();
+        Assert.True(allowed.IsSuccess, allowed.Failure?.Message);
+        Assert.Equal(12, allowed.Value!.Count);
+
+        // The alternative grants nothing else: the feature list stays
+        // subscriptions-only, and a caller with neither is refused.
+        var features = await flagsOnly.GetFeatureAsync("store.digital_menu");
+        Assert.False(features.IsSuccess);
+        Assert.Equal(403, features.Failure!.HttpStatus);
+        var neither = new SubscriptionService(_db, _tenant,
+            new TestHttpContextAccessor(Guid.NewGuid()), _time,
+            permissions: new FakeSubscriptionPermissionChecker());
+        var denied = await neither.ListKnownEntitlementKeysAsync();
+        Assert.False(denied.IsSuccess);
+        Assert.Equal(403, denied.Failure!.HttpStatus);
+    }
+
+    [Fact]
     public async Task Known_keys_registry_lists_exactly_the_consumed_keys_with_kinds()
     {
         var result = await _service.ListKnownEntitlementKeysAsync();

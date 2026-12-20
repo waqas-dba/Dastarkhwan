@@ -84,10 +84,15 @@ public sealed partial class SubscriptionService
 
     /// <summary>The known-entitlement-key registry, for the plan designer:
     /// exactly the keys application code reads, with the kind each must be
-    /// created as. Platform-guarded like the feature list it feeds.</summary>
+    /// created as. Readable by subscription management OR feature-flag
+    /// management (flag administration picks entitlement dependencies
+    /// from this list); every other subscription surface stays
+    /// subscriptions-only.</summary>
     public async Task<SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>> ListKnownEntitlementKeysAsync(CancellationToken ct = default)
     {
-        if (await GuardPlatformAsync<IReadOnlyList<KnownEntitlementKeyDto>>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        if (await GuardPlatformAnyAsync<IReadOnlyList<KnownEntitlementKeyDto>>(ct,
+                SubscriptionPermissionNames.PlatformManage,
+                SubscriptionPermissionNames.FeatureFlagsManageAlternative) is { } denied) return denied;
         return SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>.Success(KnownEntitlementKeys.All);
     }
 

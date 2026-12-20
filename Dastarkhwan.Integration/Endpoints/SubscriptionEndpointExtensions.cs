@@ -1,4 +1,5 @@
 using CoreKit.Access.Endpoints;
+using CoreKit.FeatureFlags.Contracts;
 using CoreKit.Identity.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
@@ -146,9 +147,13 @@ public static class SubscriptionEndpointExtensions
         // The known-entitlement-key registry: exactly the keys application
         // code reads, with required kind + purpose + group, so the plan
         // designer offers real keys instead of free-typed guesses.
+        // Feature-flag administration reads the same registry (to pick
+        // entitlement dependencies), so its manage permission is an
+        // alternative for this read only; the service re-checks any-of.
         group.MapGet("/known-entitlement-keys", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.ListKnownEntitlementKeysAsync(ct)))
-            .RequirePlatformScopePermission("platform.subscriptions.manage");
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", FeatureFlagPermissionNames.Manage);
         // MVP-01 / OB-13 launch-data checker: pass/fail list over the
         // seeded catalogue (features, sellable plans and their
         // entitlement values, placeholder prices, payment instructions).

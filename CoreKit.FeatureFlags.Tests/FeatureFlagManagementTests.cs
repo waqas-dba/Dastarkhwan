@@ -128,11 +128,14 @@ public sealed class FeatureFlagManagementTests
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
 
         var noReason = await h.Service().UpdateAsync("reports.advanced",
-            FeatureFlagHarness.Update(killSwitch: true));
+            FeatureFlagHarness.Update(killSwitch: true, reason: null,
+                concurrencyStamp: await h.StampAsync()));
         Assert.False(noReason.IsSuccess);
+        Assert.Equal("feature_flags.validation", noReason.Failure!.Code);
 
         var killed = await h.Service().UpdateAsync("reports.advanced",
-            FeatureFlagHarness.Update(killSwitch: true, reason: "incident 42"));
+            FeatureFlagHarness.Update(killSwitch: true, reason: "incident 42",
+                concurrencyStamp: await h.StampAsync()));
         Assert.True(killed.IsSuccess, killed.Failure?.Message);
         Assert.Equal(5, killed.Value!.ConfigRevision);
         // Same process, no TTL wait: generation bump reloads.
@@ -144,9 +147,18 @@ public sealed class FeatureFlagManagementTests
         Assert.Contains("\"killSwitch\":false", audit.Value[0].BeforeJson);
         Assert.Contains("\"killSwitch\":true", audit.Value[0].AfterJson);
 
-        // Releasing the switch restores the lifecycle state.
+        // An edit while the switch STAYS engaged needs no reason
+        // (the reason rule is the engagement transition only).
+        var editWhileKilled = await h.Service().UpdateAsync("reports.advanced",
+            FeatureFlagHarness.Update(killSwitch: true, reason: null,
+                concurrencyStamp: await h.StampAsync()));
+        Assert.True(editWhileKilled.IsSuccess, editWhileKilled.Failure?.Message);
+
+        // Releasing the switch restores the lifecycle state (and is
+        // a turn-on, so it carries a reason).
         await h.Service().UpdateAsync("reports.advanced",
-            FeatureFlagHarness.Update(killSwitch: false, reason: "incident over"));
+            FeatureFlagHarness.Update(killSwitch: false, reason: "incident over",
+                concurrencyStamp: await h.StampAsync()));
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
     }
 
@@ -183,9 +195,9 @@ public sealed class FeatureFlagManagementTests
 
         // Tenant-deletion purge removes only that tenant's overrides.
         await h.Service().SetTenantOverrideAsync("reports.advanced",
-            h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow));
+            h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
         await h.Service().SetTenantOverrideAsync("reports.advanced",
-            h.OtherTenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow));
+            h.OtherTenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
         await h.Service().PurgeTenantDataAsync(h.TenantId);
         var remaining = await h.Db().TenantOverrides.ToListAsync();
         Assert.Equal(h.OtherTenantId, Assert.Single(remaining).TenantId);
@@ -254,7 +266,7 @@ public sealed class FeatureFlagManagementTests
     }
 
     [Fact]
-    public async Task New_registration_is_dark_and_cannot_skip_release_stages_or_pilot_early()
+    public async Task New_registration_is_dark_cannot_pilot_early_but_can_jump_forward()
     {
         using var h = new FeatureFlagHarness();
         var created = await h.Service().CreateAsync(FeatureFlagHarness.Create(
@@ -268,13 +280,14 @@ public sealed class FeatureFlagManagementTests
         Assert.Equal("feature_flags.lifecycle_not_ready_for_pilot", earlyAllow.Failure!.Code);
         Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
 
-        var skipPreview = await h.Service().UpdateAsync("reports.advanced",
-            FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Released, defaultEnabled: true));
-        Assert.Equal("feature_flags.lifecycle_transition_invalid", skipPreview.Failure!.Code);
-        Assert.True((await h.Service().UpdateAsync("reports.advanced",
-            FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.InDevelopment, defaultEnabled: false))).IsSuccess);
-        Assert.True((await h.Service().UpdateAsync("reports.advanced",
-            FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Preview, defaultEnabled: false))).IsSuccess);
+        // One PUT may jump straight to Released (no stage-walking);
+        // the turn-on reason rule still applies to the jump.
+        var jumped = await h.Service().UpdateAsync("reports.advanced",
+            FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Released,
+                defaultEnabled: true, reason: "general release",
+                concurrencyStamp: await h.StampAsync()));
+        Assert.True(jumped.IsSuccess, jumped.Failure?.Message);
+        Assert.Equal(FeatureFlagLifecycle.Released, jumped.Value!.Lifecycle);
         Assert.True((await h.Service().SetTenantOverrideAsync("reports.advanced", h.TenantId,
             new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"))).IsSuccess);
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
@@ -298,7 +311,8 @@ public sealed class FeatureFlagManagementTests
             environments: new[] { "Production" }));
         Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
         await h.Service().UpdateAsync("reports.advanced",
-            FeatureFlagHarness.Update(environments: new[] { "Production", "Staging" }));
+            FeatureFlagHarness.Update(environments: new[] { "Production", "Staging" },
+                concurrencyStamp: await h.StampAsync()));
         Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
     }
 

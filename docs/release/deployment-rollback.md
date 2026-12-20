@@ -194,6 +194,22 @@ plugin loading.
   `CoreKit.FeatureFlags.Contracts` (`FeatureFlagEvaluator`) — that
   code is the specification. No percentage rollout until tenant
   count justifies cohorts.
+- `RetiredInRelease` on a registry entry is validated release-train
+  metadata (`YYYY.MM.DD.N`) exposed in flag administration; it does
+  NOT auto-retire the flag at synchronization — an operator still
+  moves the lifecycle to Retired deliberately (after which the flag
+  is immutable except an exact no-op write). Lifecycle may jump
+  forward to any later stage in one update (one audit row; a
+  Disabled flag may restart at any stage; backward moves go through
+  Disabled first). Turning a flag on for
+  anyone new, engaging the kill switch, per-tenant Allow
+  overrides, and removing a per-tenant Block all require an audit
+  reason; Allow is refused while the kill switch is engaged; the
+  keys `registry` and `audit` are reserved route names and cannot be
+  registered. Updates carry the flag's
+  concurrency stamp (stale writes are refused, never overwritten).
+  Evaluation fails closed (all flags off, uncached) if the flag
+  store cannot be read.
 
 Entitlement note (2026-12-20): `reports.advanced` and `catalog.deals`
 were added to the known-entitlement registry as definitions only —

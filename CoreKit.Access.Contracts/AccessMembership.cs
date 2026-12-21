@@ -32,6 +32,27 @@ public readonly record struct AccessScope(string Type, Guid Id)
 public interface IAccessMembership
 {
     Task<AccessMember?> FindAsync(AccessScope scope, Guid userId, CancellationToken ct = default);
+
+    /// <summary>Narrow Notifications leg: membership lookup that
+    /// tolerates a SUSPENDED tenant scope (billing/security phone
+    /// alerts + device management for a suspended business). Every
+    /// other scope type and status keeps the ordinary fail-closed
+    /// answer. Never an operational-authorization input. Default
+    /// falls back to FindAsync; the real aggregator overrides it.</summary>
+    Task<AccessMember?> FindAllowingSuspendedScopeAsync(
+        AccessScope scope, Guid userId, CancellationToken ct = default)
+        => FindAsync(scope, userId, ct);
+}
+
+/// <summary>Optional provider extension for the narrow Notifications
+/// leg above: a scope provider that can answer membership while its
+/// scope (the tenant) is Suspended. Providers that do not implement
+/// it keep the ordinary answer, so branch/platform membership is
+/// unchanged.</summary>
+public interface ISuspendedScopeMembershipProvider
+{
+    Task<AccessMember?> FindAllowingSuspendedScopeAsync(
+        Guid scopeId, Guid userId, CancellationToken ct = default);
 }
 
 /// <summary>

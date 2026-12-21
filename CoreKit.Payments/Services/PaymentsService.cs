@@ -579,7 +579,18 @@ public sealed partial class PaymentsService : IPaymentsService
         // unchanged — the first reason stands, no extra history/audit.
         if (row.Status == CodPaymentStatus.Failed)
         {
+            var episodeStartedAtUtc = row.UpdatedAtUtc ?? row.CreatedAtUtc;
             _db.ChangeTracker.Clear();
+            // CodFailed recovery (2026-12-21): the inbox raise is
+            // post-commit best-effort, so a lost first raise used to
+            // be permanently unrecoverable. Re-raise episode-keyed:
+            // Orders dedupes against the episode, so this creates
+            // the row only when the first raise never landed.
+            if (_notify is not null)
+            {
+                try { await _notify.CodFailedAsync(tenantId, orderId, ct, episodeStartedAtUtc); }
+                catch (Exception) when (!ct.IsCancellationRequested) { /* inbox never fails COD */ }
+            }
             return PaymentsResult<CodPaymentDto>.Success(ToDto(row, order));
         }
         if (!reopened && request.ExpectedConcurrencyStamp is { } expected
@@ -598,10 +609,11 @@ public sealed partial class PaymentsService : IPaymentsService
         StageHistory(row, from, null, row.FailureReason, ActorId);
         StageAudit(tenantId, row.BranchId, "payments.cod_failed", row.Id, row.FailureReason);
         if (await TrySaveAsync<CodPaymentDto>(ct) is { } conflict) return conflict;
-        // MVP-15: COD-failed staff inbox row (best-effort, post-commit).
+        // MVP-15: COD-failed staff inbox row (best-effort, post-commit),
+        // episode-keyed to this fail transition for dedupe/recovery.
         if (_notify is not null)
         {
-            try { await _notify.CodFailedAsync(tenantId, orderId, ct); }
+            try { await _notify.CodFailedAsync(tenantId, orderId, ct, row.UpdatedAtUtc); }
             catch (Exception) when (!ct.IsCancellationRequested) { /* inbox never fails COD */ }
         }
         return PaymentsResult<CodPaymentDto>.Success(ToDto(row));

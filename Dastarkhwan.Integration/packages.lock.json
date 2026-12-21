@@ -187,6 +187,9 @@
       "corekit.identity.contracts": {
         "type": "Project"
       },
+      "corekit.notifications.contracts": {
+        "type": "Project"
+      },
       "corekit.orders.contracts": {
         "type": "Project"
       },

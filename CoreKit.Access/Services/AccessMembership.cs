@@ -27,4 +27,21 @@ internal sealed class AccessMembership : IAccessMembership
             ? await provider.FindAsync(scope.Id, userId, ct)
             : null;
     }
+
+    /// <summary>Notifications-only leg: only a provider that
+    /// explicitly implements the suspended-scope extension (the
+    /// tenant provider) widens; every other scope keeps the
+    /// ordinary answer.</summary>
+    public async Task<AccessMember?> FindAllowingSuspendedScopeAsync(
+        AccessScope scope, Guid userId, CancellationToken ct = default)
+    {
+        if (!scope.IsValid || userId == Guid.Empty)
+            return null;
+
+        if (!_providers.TryGetValue(scope.Type, out var provider))
+            return null;
+        return provider is ISuspendedScopeMembershipProvider suspended
+            ? await suspended.FindAllowingSuspendedScopeAsync(scope.Id, userId, ct)
+            : await provider.FindAsync(scope.Id, userId, ct);
+    }
 }

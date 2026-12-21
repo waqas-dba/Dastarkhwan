@@ -9,7 +9,7 @@
 --
 -- What it creates: the LOGIN role `dastarkhwan_app` used by the web application
 -- at runtime — no superuser, no createdb, no createrole, NO BYPASSRLS, owns
--- nothing — with USAGE on the ten module schemas and least-privilege DML on
+-- nothing — with USAGE on the twelve module schemas and least-privilege DML on
 -- their tables and sequences, plus ALTER DEFAULT PRIVILEGES so tables created
 -- by future owner-run migrations receive the same grants automatically.
 -- Least-privilege tightening (audit F-08): audit tables are append-only for
@@ -32,7 +32,7 @@
 -- writer); RLS + app-layer authorization are the controls there.
 --
 -- PRECONDITIONS AND CONSTRAINTS:
--- * Run against a database in which all ten schemas are fully migrated —
+-- * Run against a database in which all twelve schemas are fully migrated —
 --   the per-table REVOKEs below name tables that must already exist.
 -- * Migrations MUST run as the owner role `dastarkhwan`. The
 --   ALTER DEFAULT PRIVILEGES statements are FOR ROLE dastarkhwan: default
@@ -80,18 +80,18 @@ ALTER ROLE dastarkhwan_app WITH
     NOBYPASSRLS
     PASSWORD :'app_password';
 
--- Schema access for the eleven module schemas.
-GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags
+-- Schema access for the twelve module schemas.
+GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags, notifications
     TO dastarkhwan_app;
 
 -- DML on all current tables in those schemas (no DDL, no ownership, no TRUNCATE).
 GRANT SELECT, INSERT, UPDATE, DELETE
-    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags
+    ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags, notifications
     TO dastarkhwan_app;
 
 -- Sequences: defensive — keys are client-generated Guids today (plan §4).
 GRANT USAGE, SELECT
-    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags
+    ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags, notifications
     TO dastarkhwan_app;
 
 -- ---------------------------------------------------------------------------
@@ -144,6 +144,7 @@ REVOKE INSERT, UPDATE, DELETE ON delivery."__DeliveryMigrationsHistory" FROM das
 REVOKE INSERT, UPDATE, DELETE ON payments."__PaymentsMigrationsHistory" FROM dastarkhwan_app;
 REVOKE INSERT, UPDATE, DELETE ON printing."__PrintingMigrationsHistory" FROM dastarkhwan_app;
 REVOKE INSERT, UPDATE, DELETE ON flags."__FeatureFlagsMigrationsHistory" FROM dastarkhwan_app;
+REVOKE INSERT, UPDATE, DELETE ON notifications."__NotificationsMigrationsHistory" FROM dastarkhwan_app;
 
 -- Platform reference data with no hard-delete workflow: plans/versions are
 -- status-archived only. SUB_Features / SUB_PaymentInstructions keep DELETE
@@ -179,6 +180,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA printing
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA flags
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA notifications
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dastarkhwan_app;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA identity
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
@@ -201,4 +204,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA payments
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA printing
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA flags
+    GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan IN SCHEMA notifications
     GRANT USAGE, SELECT ON SEQUENCES TO dastarkhwan_app;

@@ -15,6 +15,8 @@ using CoreKit.Printing.Persistence;
 using CoreKit.Printing.Services;
 using CoreKit.FeatureFlags.Persistence;
 using CoreKit.FeatureFlags.Services;
+using CoreKit.Notifications.Persistence;
+using CoreKit.Notifications.Services;
 using CoreKit.Catalog.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Orders.Services;
@@ -189,6 +191,7 @@ public static class ServiceComposition
             .On<DeliveryDbContext>()
             .On<PrintingDbContext>()
             .On<FeatureFlagsDbContext>()
+            .On<NotificationsDbContext>()
             .On<StoreDbContext>()
             .On<CatalogDbContext>()
             .On<OrdersDbContext>()
@@ -241,6 +244,11 @@ public static class ServiceComposition
         // VER-02: FeatureFlags registers FIRST-CLASS like Printing;
         // the host environment name is evaluation's environment leg.
         builder.Services.AddFeatureFlags(builder.Configuration, builder.Environment.EnvironmentName);
+        // Notifications registers FIRST-CLASS like Printing/FeatureFlags;
+        // its ports are Integration bridges over Orders/Subscription/
+        // Store contracts (no DI cycle). Provider config-gated off
+        // until owner Firebase custody exists.
+        builder.Services.AddNotifications(builder.Configuration);
         return builder;
     }
 

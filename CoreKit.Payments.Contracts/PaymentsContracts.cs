@@ -6,10 +6,16 @@ namespace CoreKit.Payments.Contracts;
 /// existing Orders payment-recording path. Subscription billing is a
 /// different money flow (platform to tenant) and stays in Subscription.</summary>
 /// <summary>MVP-15: staff-inbox raise seam (COD collection failed).
-/// Optional; absent = no inbox row, the COD act never depends on it.</summary>
+/// Optional; absent = no inbox row, the COD act never depends on it.
+/// Hardening (2026-12-21): episodeStartedAtUtc is the fail
+/// transition's timestamp; the raise is dedupe-keyed to that
+/// episode, and Payments re-raises from the already-Failed path so
+/// a lost first raise is recovered by any repeat-fail call instead
+/// of being permanently unrecoverable.</summary>
 public interface IPaymentsNotificationPort
 {
-    Task CodFailedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default);
+    Task CodFailedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default,
+        DateTime? episodeStartedAtUtc = null);
 }
 
 public enum CodPaymentStatus { Pending = 0, Collected = 1, Failed = 2, Cancelled = 3 }

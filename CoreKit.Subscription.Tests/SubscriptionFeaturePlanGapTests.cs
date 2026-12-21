@@ -55,7 +55,7 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
                 allowed: SubscriptionPermissionNames.FeatureFlagsManageAlternative));
         var allowed = await flagsOnly.ListKnownEntitlementKeysAsync();
         Assert.True(allowed.IsSuccess, allowed.Failure?.Message);
-        Assert.Equal(12, allowed.Value!.Count);
+        Assert.Equal(13, allowed.Value!.Count);
 
         // The alternative grants nothing else: the feature list stays
         // subscriptions-only, and a caller with neither is refused.
@@ -76,7 +76,7 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         var result = await _service.ListKnownEntitlementKeysAsync();
         Assert.True(result.IsSuccess);
         var byKey = result.Value!.ToDictionary(x => x.Key);
-        Assert.Equal(12, byKey.Count); // + reports.advanced + catalog.deals (2026-12-20)
+        Assert.Equal(13, byKey.Count); // + reports.advanced + catalog.deals (2026-12-20), + notifications.push_alerts (2026-12-21)
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_branches"].Type);
         Assert.Equal(EntitlementType.Numeric, byKey["store.max_employees_per_branch"].Type);
         Assert.Equal(EntitlementType.Numeric, byKey["delivery.max_zones_per_branch"].Type);
@@ -84,7 +84,8 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
                  {
                      "ordering.dine_in", "ordering.takeaway", "ordering.whatsapp",
                      "ordering.delivery", "store.digital_menu", "storefront.customization",
-                     "store.custom_domain", "reports.advanced", "catalog.deals"
+                     "store.custom_domain", "reports.advanced", "catalog.deals",
+                     "notifications.push_alerts"
                  })
             Assert.Equal(EntitlementType.Boolean, byKey[key].Type);
         Assert.All(result.Value!, x =>

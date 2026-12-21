@@ -46,6 +46,8 @@ internal static class SolutionInventory
         "CoreKit.Printing/CoreKit.Printing.csproj",
         "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj",
         "CoreKit.FeatureFlags/CoreKit.FeatureFlags.csproj",
+        "CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj",
+        "CoreKit.Notifications/CoreKit.Notifications.csproj",
         "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
     };
 
@@ -70,6 +72,7 @@ internal static class SolutionInventory
         "CoreKit.Payments.Tests/CoreKit.Payments.Tests.csproj",
         "CoreKit.Printing.Tests/CoreKit.Printing.Tests.csproj",
         "CoreKit.FeatureFlags.Tests/CoreKit.FeatureFlags.Tests.csproj",
+        "CoreKit.Notifications.Tests/CoreKit.Notifications.Tests.csproj",
         "CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj",
         "CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj",
         "Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj",
@@ -95,6 +98,7 @@ internal static class SolutionInventory
             ["CoreKit.Payments.Tests/CoreKit.Payments.Tests.csproj"] = "CoreKit.Payments.Tests",
             ["CoreKit.Printing.Tests/CoreKit.Printing.Tests.csproj"] = "CoreKit.Printing.Tests",
             ["CoreKit.FeatureFlags.Tests/CoreKit.FeatureFlags.Tests.csproj"] = "CoreKit.FeatureFlags.Tests",
+            ["CoreKit.Notifications.Tests/CoreKit.Notifications.Tests.csproj"] = "CoreKit.Notifications.Tests",
             ["CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj"] = "CoreKit.PostgresSecurity.Tests",
             ["CoreKit.Identity.Tests/CoreKit.Identity.Tests.csproj"] = "CoreKit.Identity.Tests",
             ["Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj"] = "Dastarkhwan.Integration.Tests",
@@ -130,6 +134,8 @@ internal static class SolutionInventory
             ["CoreKit.Printing/CoreKit.Printing.csproj"] = "CoreKit.Printing",
             ["CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj"] = "CoreKit.FeatureFlags.Contracts",
             ["CoreKit.FeatureFlags/CoreKit.FeatureFlags.csproj"] = "CoreKit.FeatureFlags",
+            ["CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj"] = "CoreKit.Notifications.Contracts",
+            ["CoreKit.Notifications/CoreKit.Notifications.csproj"] = "CoreKit.Notifications",
             // Q-16: shared phone-number kernel used by Identity/Orders/Store.
             ["CoreKit.Shared/CoreKit.Shared.csproj"] = "CoreKit.Shared",
             ["Dastarkhwan.Integration/Dastarkhwan.Integration.csproj"] = "Dastarkhwan.Integration",

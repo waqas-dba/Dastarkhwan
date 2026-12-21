@@ -107,6 +107,20 @@ public interface IAccessService
     /// authorization decisions that must reflect the latest membership and role state.</summary>
     Task<EffectiveAccess> GetFreshAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default);
 
+    /// <summary>Narrow Notifications leg: fresh access whose membership
+    /// lookup tolerates a SUSPENDED tenant, so billing/security phone
+    /// alerts can resolve recipients (subscription.view) and device
+    /// management stays reachable for a suspended business. Role/
+    /// permission resolution, scope-allowlist stripping and the
+    /// manage⇒view expansion are the ordinary ones; only the
+    /// membership leg widens, and only for tenant scope. This must
+    /// NEVER authorize an operational route or write — ordinary
+    /// authorization keeps GetFreshAccessAsync. Default falls back
+    /// to GetFreshAccessAsync for fakes; the real service overrides.</summary>
+    Task<EffectiveAccess> GetFreshAccessAllowingSuspendedScopeAsync(
+        Guid userId, AccessScope scope, CancellationToken ct = default)
+        => GetFreshAccessAsync(userId, scope, ct);
+
     /// <summary>Branch-scope access for every branch the user holds assignments in
     /// (D-153), unfiltered by tenant: trusted server callers intersect with the
     /// branches of the resolved tenant. Default: none, for fakes.</summary>

@@ -31,6 +31,7 @@ public sealed class FakeScopeContext : IAccessScopeContext
 public sealed class FakeMembership : IAccessMembership
 {
     private readonly Dictionary<(AccessScope, Guid), AccessMember> _members = new();
+    private readonly HashSet<AccessScope> _suspendedScopes = new();
 
     public int Lookups { get; private set; }
 
@@ -39,7 +40,21 @@ public sealed class FakeMembership : IAccessMembership
 
     public void Remove(AccessScope scope, Guid userId) => _members.Remove((scope, userId));
 
+    /// <summary>Mark a scope suspended: the ordinary leg answers null
+    /// (Active-only provider), the allowing-suspended leg still
+    /// answers — modelling the real tenant provider distinctly.</summary>
+    public void SuspendScope(AccessScope scope) => _suspendedScopes.Add(scope);
+
     public Task<AccessMember?> FindAsync(AccessScope scope, Guid userId, CancellationToken ct = default)
+    {
+        Lookups++;
+        if (_suspendedScopes.Contains(scope))
+            return Task.FromResult<AccessMember?>(null);
+        return Task.FromResult(_members.TryGetValue((scope, userId), out var member) ? member : null);
+    }
+
+    public Task<AccessMember?> FindAllowingSuspendedScopeAsync(
+        AccessScope scope, Guid userId, CancellationToken ct = default)
     {
         Lookups++;
         return Task.FromResult(_members.TryGetValue((scope, userId), out var member) ? member : null);

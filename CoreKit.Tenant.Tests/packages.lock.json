@@ -339,6 +339,9 @@
       "corekit.identity.contracts": {
         "type": "Project"
       },
+      "corekit.notifications.contracts": {
+        "type": "Project"
+      },
       "corekit.orders.contracts": {
         "type": "Project"
       },
@@ -398,6 +401,7 @@
           "CoreKit.FeatureFlags.Contracts": "[1.0.0, )",
           "CoreKit.Identity": "[1.0.0, )",
           "CoreKit.Identity.Contracts": "[1.0.0, )",
+          "CoreKit.Notifications.Contracts": "[1.0.0, )",
           "CoreKit.Orders.Contracts": "[1.0.0, )",
           "CoreKit.Payments.Contracts": "[1.0.0, )",
           "CoreKit.Printing.Contracts": "[1.0.0, )",

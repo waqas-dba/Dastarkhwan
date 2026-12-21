@@ -103,7 +103,17 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
         // MVP-04: stamp the time bound on every entitled answer so
         // caching consumers expire with the subscription, not after it.
         var validUntil = EntitlementValidUntilUtc(subscription);
+        return await LookupValueAsync(subscription, key, validUntil, ct);
+    }
 
+    /// <summary>The configured VALUE on one episode (feature catalogue
+    /// row, then override-wins-over-plan), with no episode-status or
+    /// time leg of its own — callers decide which episodes may answer.
+    /// Shared verbatim by the general reader and the narrow
+    /// Notifications leg so precedence can never drift between them.</summary>
+    private async Task<EffectiveEntitlementDto> LookupValueAsync(
+        TenantSubscription subscription, string key, DateTime? validUntil, CancellationToken ct)
+    {
         // Plain single-table lookups only (D-036). D-031 originally projected the feature,
         // plan entitlement and override in ONE combined query via correlated FirstOrDefault()
         // subqueries inside a Select; EF Core translates that shape with APPLY/LATERAL,
@@ -157,9 +167,74 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
     public async Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
     {
         var entitlement = await GetEntitlementAsync(tenantId, featureKey, ct);
-        return entitlement.Configured && (entitlement.Type == EntitlementType.Boolean
+        return IsGranted(entitlement);
+    }
+
+    private static bool IsGranted(EffectiveEntitlementDto entitlement)
+        => entitlement.Configured && (entitlement.Type == EntitlementType.Boolean
             ? entitlement.BooleanValue == true
             : entitlement.Unlimited || entitlement.NumericValue > 0m);
+
+    /// <summary>Notifications-only plan-value leg (contract doc on
+    /// ISubscriptionEntitlementReader.HasFeatureForNotificationsAsync):
+    /// restricted INSIDE the reader to notifications.push_alerts —
+    /// any other key answers false here however it is configured, so
+    /// this leg can never become a general lapsed-episode reader.
+    /// Episode selection keeps the general reader's "live episode
+    /// first" order, then PastDue, Suspended, Pending, Expired — a
+    /// future-dated Pending renewal therefore never shadows the live
+    /// episode, and a restart's Pending episode outranks the lapsed
+    /// one it replaces. But cancellation is time-first (P2-1): when
+    /// the NEWEST episode overall is Cancelled, or its CancelAtUtc
+    /// has already passed, the answer is false — an older Expired/
+    /// Suspended episode with the value ON must not shadow the
+    /// cancellation that superseded it. Future-dated non-Pending
+    /// episodes are not current and never answer (nor veto). The
+    /// value lookup itself is LookupValueAsync verbatim:
+    /// unset/off/inactive-feature fail closed exactly like the
+    /// general reader. No operational entitlement is granted here.</summary>
+    public async Task<bool> HasFeatureForNotificationsAsync(
+        Guid tenantId, string featureKey, CancellationToken ct = default)
+    {
+        var key = featureKey.Trim().ToLowerInvariant();
+        if (!string.Equals(key, KnownEntitlementKeys.NotificationsPushAlerts,
+                StringComparison.Ordinal))
+            return false;
+        using var tenantScope = rls?.EnterTenant(tenantId);
+        var now = time.GetUtcNow().UtcDateTime;
+        // Platform/system operation: cross-tenant by design, explicit
+        // TenantId predicate scopes the read (the reader precedent).
+        // P2-1: newest-episode cancellation veto, checked before the
+        // status-ranked selection below (which ranks Cancelled last
+        // and would let an older lapsed ON episode answer instead).
+        var newest = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId
+                && (x.Status == SubscriptionStatus.Pending || x.StartsAtUtc <= now))
+            .OrderByDescending(x => x.StartsAtUtc)
+            .Select(x => new { x.Status, x.CancelAtUtc })
+            .FirstOrDefaultAsync(ct);
+        if (newest is null
+            || newest.Status == SubscriptionStatus.Cancelled
+            || (newest.CancelAtUtc is { } newestCancelAt && newestCancelAt <= now))
+            return false;
+        var subscription = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId
+                && (x.Status == SubscriptionStatus.Pending || x.StartsAtUtc <= now))
+            .OrderByDescending(x => x.Status == SubscriptionStatus.Active
+                || x.Status == SubscriptionStatus.Trialing ? 4
+                : x.Status == SubscriptionStatus.PastDue ? 3
+                : x.Status == SubscriptionStatus.Suspended ? 2
+                : x.Status == SubscriptionStatus.Pending ? 1
+                : x.Status == SubscriptionStatus.Expired ? 0
+                : -1)
+            .ThenByDescending(x => x.StartsAtUtc)
+            .FirstOrDefaultAsync(ct);
+        if (subscription is null
+            || subscription.Status == SubscriptionStatus.Cancelled
+            || (subscription.CancelAtUtc is { } cancelAt && cancelAt <= now))
+            return false;
+        var entitlement = await LookupValueAsync(subscription, key, validUntil: null, ct);
+        return IsGranted(entitlement);
     }
 
     public async Task<decimal?> GetNumericLimitAsync(Guid tenantId, string featureKey, CancellationToken ct = default)

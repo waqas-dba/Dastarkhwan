@@ -28,5 +28,6 @@
     <ProjectReference Include="..\CoreKit.Payments\CoreKit.Payments.csproj" />
     <ProjectReference Include="..\CoreKit.Printing\CoreKit.Printing.csproj" />
     <ProjectReference Include="..\CoreKit.FeatureFlags\CoreKit.FeatureFlags.csproj" />
+    <ProjectReference Include="..\CoreKit.Notifications\CoreKit.Notifications.csproj" />
   </ItemGroup>
 </Project>

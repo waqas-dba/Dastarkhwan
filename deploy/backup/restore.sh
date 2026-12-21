@@ -131,9 +131,9 @@ fi
 # --- 3b. Re-grant least-privilege runtime access (FA-DB-05) ---
 log "Re-granting dastarkhwan_app least-privilege access…"
 psql_target -q <<'SQL' || fail_state "re-granting dastarkhwan_app access failed"
-GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags TO dastarkhwan_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags TO dastarkhwan_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags TO dastarkhwan_app;
+GRANT USAGE ON SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags, notifications TO dastarkhwan_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags, notifications TO dastarkhwan_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA identity, tenant, access, subscription, store, catalog, orders, delivery, payments, printing, flags, notifications TO dastarkhwan_app;
 DO $$
 DECLARE t text;
 BEGIN
@@ -162,7 +162,7 @@ BEGIN
     'access."__AccessMigrationsHistory"','subscription."__SubscriptionMigrationsHistory"',
     'store."__StoreMigrationsHistory"','catalog."__CatalogMigrationsHistory"',
     'orders."__OrdersMigrationsHistory"','delivery."__DeliveryMigrationsHistory"',
-    'payments."__PaymentsMigrationsHistory"','printing."__PrintingMigrationsHistory"','flags."__FeatureFlagsMigrationsHistory"']
+    'payments."__PaymentsMigrationsHistory"','printing."__PrintingMigrationsHistory"','flags."__FeatureFlagsMigrationsHistory"','notifications."__NotificationsMigrationsHistory"']
   LOOP
     IF to_regclass(t) IS NOT NULL THEN
       EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON %s FROM dastarkhwan_app', t);
@@ -204,16 +204,16 @@ fi
 
 # --- 5. Verification (asserted, FA-DB-05 — not merely printed) ---
 log "Verifying restore…"
-SCHEMAS="$(psql_target -Atc "SELECT count(DISTINCT schemaname) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags')")" \
+SCHEMAS="$(psql_target -Atc "SELECT count(DISTINCT schemaname) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags','notifications')")" \
   || fail_state "post-restore schema check could not run"
-POLICIED="$(psql_target -Atc "SELECT count(DISTINCT schemaname || '.' || tablename) FROM pg_policies WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags')")" \
+POLICIED="$(psql_target -Atc "SELECT count(DISTINCT schemaname || '.' || tablename) FROM pg_policies WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags','notifications')")" \
   || fail_state "post-restore policy check could not run"
-TABLES="$(psql_target -Atc "SELECT count(*) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags')")" \
+TABLES="$(psql_target -Atc "SELECT count(*) FROM pg_tables WHERE schemaname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags','notifications')")" \
   || fail_state "post-restore table check could not run"
-log "Restored: schemas=$SCHEMAS/11 tables=$TABLES policied_tables=$POLICIED"
-[ "$SCHEMAS" = "11" ] || fail_state "expected 11 module schemas after restore, found $SCHEMAS"
+log "Restored: schemas=$SCHEMAS/12 tables=$TABLES policied_tables=$POLICIED"
+[ "$SCHEMAS" = "12" ] || fail_state "expected 12 module schemas after restore, found $SCHEMAS"
 [ "$TABLES" -gt 0 ] 2>/dev/null || fail_state "no module tables after restore"
-[ "$POLICIED" -ge 80 ] 2>/dev/null || fail_state "expected at least 80 RLS-policied tables after restore, found $POLICIED (backup predates the policy migrations?)"
+[ "$POLICIED" -ge 88 ] 2>/dev/null || fail_state "expected at least 88 RLS-policied tables after restore, found $POLICIED (backup predates the policy migrations?)"
 if [ "$MODE" = "compose" ]; then
   docker compose -f "$COMPOSE_FILE" up -d web || fail_state "verification passed but web could not be restarted"
   WEB_STOPPED=0

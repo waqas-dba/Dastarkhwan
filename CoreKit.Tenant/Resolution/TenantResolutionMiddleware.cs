@@ -113,6 +113,27 @@ public sealed class TenantResolutionMiddleware
 
         if (tenant.Status != TenantStatus.Active)
         {
+            // Narrow Notifications carve-out: a SUSPENDED tenant's
+            // current member may still reach /notifications/* (device
+            // registration/status/preferences/test) — billing and
+            // account-safety phone alerts are for exactly that owner,
+            // and the service re-checks membership + category rules
+            // in-layer. Every other route, status (Pending/Archived),
+            // anonymous caller and non-member keeps the status error.
+            // Tenant scope is published exactly as for an Active
+            // tenant so RLS/ambient legs behave identically.
+            if (tenant.Status == TenantStatus.Suspended
+                && IsNotificationsPath(path)
+                && context.User.Identity?.IsAuthenticated == true
+                && GetUserId(context.User) is { } notificationsUserId
+                && await FindMembershipAsync(context, membershipReader, tenant.Id,
+                    notificationsUserId, ct, allowSuspendedTenant: true) is not null)
+            {
+                setter.Set(tenant.Id);
+                context.Items[TenantContextItemKeys.TenantId] = tenant.Id;
+                await _next(context);
+                return;
+            }
             _logger.LogWarning("Tenant {TenantId} is not active: {Status}", tenant.Id, tenant.Status);
             await WriteErrorAsync(context, TenantErrors.ForStatus(tenant.Status));
             return;
@@ -164,12 +185,17 @@ public sealed class TenantResolutionMiddleware
         await _next(context);
     }
 
+    private static bool IsNotificationsPath(string path)
+        => path.Equals("/notifications", StringComparison.OrdinalIgnoreCase)
+           || path.StartsWith("/notifications/", StringComparison.OrdinalIgnoreCase);
+
     private async Task<TenantMemberInfo?> FindMembershipAsync(
         HttpContext context,
         ITenantMembershipReader membershipReader,
         Guid tenantId,
         Guid userId,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool allowSuspendedTenant = false)
     {
         // Fail closed: a membership lookup that cannot run — no request
         // services in a partial composition, or the reader itself failing —
@@ -180,7 +206,9 @@ public sealed class TenantResolutionMiddleware
         {
             using var systemScope = context.RequestServices?
                 .GetService<CoreKit.Access.Contracts.IRlsSystemScope>()?.EnterSystem();
-            return await membershipReader.FindFreshAsync(tenantId, userId, ct);
+            return allowSuspendedTenant
+                ? await membershipReader.FindAllowingSuspendedTenantAsync(tenantId, userId, ct)
+                : await membershipReader.FindFreshAsync(tenantId, userId, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

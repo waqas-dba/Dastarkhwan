@@ -6,6 +6,7 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Printing.Persistence;
 using CoreKit.FeatureFlags.Persistence;
+using CoreKit.Notifications.Persistence;
 using CoreKit.FeatureFlags.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
@@ -110,7 +111,11 @@ public static class StartupComposition
                 // VER-02: FeatureFlags is additive and order-free.
                 migrating = "FeatureFlags";
                 await scope.ServiceProvider.GetRequiredService<FeatureFlagsDbContext>().Database.MigrateAsync();
-                postureLogger.LogInformation("Development startup: migrations applied for all eleven contexts.");
+                // Notifications is additive and order-free (own schema,
+                // no backfill from other modules).
+                migrating = "Notifications";
+                await scope.ServiceProvider.GetRequiredService<NotificationsDbContext>().Database.MigrateAsync();
+                postureLogger.LogInformation("Development startup: migrations applied for all twelve contexts.");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -140,7 +145,8 @@ public static class StartupComposition
                 sp.GetRequiredService<CatalogDbContext>(),
                 sp.GetRequiredService<OrdersDbContext>(),
                 sp.GetRequiredService<PaymentsDbContext>(),
-                sp.GetRequiredService<FeatureFlagsDbContext>()
+                sp.GetRequiredService<FeatureFlagsDbContext>(),
+                sp.GetRequiredService<NotificationsDbContext>()
             })
             {
                 if (!await context.Database.CanConnectAsync())
@@ -218,7 +224,7 @@ public static class StartupComposition
                     await reader.CloseAsync();
                     // F-09 + Phase 2 Lane B (audit MEDIUM-2): enabled-but-
                     // unpolicied is the dangerous middle state. The probe
-                    // inventories EVERY table in the eleven module schemas
+                    // inventories EVERY table in the twelve module schemas
                     // (not only relrowsecurity ones — a tenant table whose
                     // policy migration was never written is invisible to a
                     // relrowsecurity-only probe, which is how the D-154
@@ -262,7 +268,7 @@ public static class StartupComposition
                     // creating migrations; + reusable add-on groups
                     // (2026-12-16): CAT_ProductModifierGroups +
                     // CAT_BranchModifierOverrides, likewise.
-                    const int expectedPolicedTables = 82; // 77 base + 3 FeatureFlags + 2 Store customer-policy tables; Identity_EmailOutboxMessages is unpolicied-by-design above
+                    const int expectedPolicedTables = 88; // 77 base + 3 FeatureFlags + 2 Store customer-policy tables + 6 Notifications tables (5 scope tables + scan cursors); Identity_EmailOutboxMessages is unpolicied-by-design above
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches
@@ -324,7 +330,7 @@ public static class StartupComposition
                         -- rows and must be classified on their own.
                         WHERE c.relkind IN ('r', 'p', 'v', 'm')
                           AND n.nspname IN ('identity','tenant','access','subscription',
-                                            'delivery','printing','store','catalog','orders','payments','flags')
+                                            'delivery','printing','store','catalog','orders','payments','flags','notifications')
                           AND c.relname NOT LIKE '\_\_%MigrationsHistory'
                         ORDER BY n.nspname, c.relname
                         """;

@@ -87,6 +87,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             Assert.Equal(3, bySchema["flags"]);
             // D-173: PRN_BranchPrintSettings + PRN_PrintingAuditLogs.
             Assert.Equal(2, bySchema["printing"]);
+            // Notifications: 5 scope tables x (scope_isolation FOR ALL
+            // + platform SELECT leg) + scan-cursor system_only = 11.
+            Assert.Equal(11, bySchema["notifications"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -94,7 +97,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             SELECT count(*) FROM pg_class cl
             JOIN pg_namespace n ON n.oid = cl.relnamespace
             WHERE cl.relkind = 'r' AND cl.relrowsecurity AND cl.relforcerowsecurity
-              AND n.nspname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags')
+              AND n.nspname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags','notifications')
             """, owner);
         // 58 + R2 assignment history + R2 Payments three tables +
         // identity revoked tokens = 63, + Phase 2 Lane B activation
@@ -116,7 +119,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // tenth schema) = 77 policied.
         // VER-02: + FLG_Features/FLG_TenantOverrides/FLG_AuditLogs
         // (eleventh schema, flags) = 80; Store customer policies add two = 82.
-        Assert.Equal(82L, (long)(await forced.ExecuteScalarAsync())!);
+        // Notifications (twelfth schema): 5 scope tables + scan cursors = 88.
+        Assert.Equal(88L, (long)(await forced.ExecuteScalarAsync())!);
     }
 
     [Fact]
@@ -176,6 +180,12 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         Assert.False(await Has("catalog.\"__CatalogMigrationsHistory\"", "UPDATE"));
         Assert.True(await Has("orders.\"__OrdersMigrationsHistory\"", "SELECT"));
         Assert.False(await Has("orders.\"__OrdersMigrationsHistory\"", "UPDATE"));
+        // Notifications (twelfth schema): operational DML on its
+        // tables, history read-only like every other module.
+        Assert.True(await Has("notifications.\"NOT_PushDeliveries\"", "SELECT"));
+        Assert.True(await Has("notifications.\"NOT_DeviceRegistrations\"", "DELETE"));
+        Assert.True(await Has("notifications.\"__NotificationsMigrationsHistory\"", "SELECT"));
+        Assert.False(await Has("notifications.\"__NotificationsMigrationsHistory\"", "INSERT"));
 
         // Reference data with no hard-delete workflow lost DELETE (F-05);
         // features/instructions keep it for the platform safe-delete paths.

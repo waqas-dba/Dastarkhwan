@@ -304,6 +304,22 @@ public static class KnownFeatureFlags
     /// exist.</summary>
     public const string PrintingEnabled = "printing.enabled";
 
+    /// <summary>Phone push delivery (second consumer, owner
+    /// 2026-12-21). The Notifications dispatcher evaluates this key
+    /// server-side at EVERY send attempt for ALL categories
+    /// including security and platform_ops: born dark (Nobody)
+    /// until platform administration moves it to Preview (assigned
+    /// businesses) or Released with the default on (everyone), and
+    /// the kill switch stops queued retries. Device registration,
+    /// preferences and in-app Alerts stay available while it is
+    /// off. There is deliberately NO entitlement dependency: the
+    /// notifications.push_alerts entitlement is a separate leg the
+    /// dispatcher checks itself (all business categories, send
+    /// time), and declaring it here would also gate the platform
+    /// plane — which has no plan — through a tenant subscription
+    /// lookup that can never pass.</summary>
+    public const string NotificationsPushDelivery = "notifications.push_delivery";
+
     public static IReadOnlyList<RegisteredFeatureFlag> All { get; } = new[]
     {
         new RegisteredFeatureFlag(
@@ -314,6 +330,14 @@ public static class KnownFeatureFlags
             EntitlementKeyDependency: null,
             SupportedEnvironments: new[] { "Development", "Staging", "Production" },
             IntroducedInRelease: "2026.12.20.1"),
+        new RegisteredFeatureFlag(
+            NotificationsPushDelivery,
+            "Phone alerts (push delivery)",
+            "Controls sending phone push alerts for orders, billing, account safety and platform work. Registering a phone, alert preferences and in-app Alerts stay available when this is off; queued alerts stop sending while it is off.",
+            "Notifications",
+            EntitlementKeyDependency: null,
+            SupportedEnvironments: new[] { "Development", "Staging", "Production" },
+            IntroducedInRelease: "2026.12.21.1"),
     };
 
     private static readonly IReadOnlyDictionary<string, RegisteredFeatureFlag> ByKey =

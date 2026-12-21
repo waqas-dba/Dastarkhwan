@@ -43,6 +43,8 @@ public static class SubscriptionServiceCollectionExtensions
         // MVP-05 money corrections, same scoped service.
         services.AddScoped<ISubscriptionMoneyCorrectionService>(sp => sp.GetRequiredService<SubscriptionService>());
         services.AddScoped<ISubscriptionEntitlementReader, SubscriptionEntitlementReader>();
+        // Notifications fan-out scan seam (trusted worker caller).
+        services.AddScoped<ITenantAlertScanReader, TenantAlertScanReader>();
         // OB-02: onboarding readiness reads subscription state through its
         // own narrow interface (same stateless reader implementation).
         services.AddScoped<ISubscriptionStateReader, SubscriptionEntitlementReader>();

@@ -788,11 +788,45 @@ public enum OrderNotificationKind
 /// event lives outside Orders (Delivery rider assignment, Payments COD
 /// failure). Integration bridges Delivery/Payments ports onto this;
 /// implementations must verify the order belongs to the named tenant and
-/// never throw into the caller's money/delivery path.</summary>
+/// never throw into the caller's money/delivery path.
+/// CodFailed hardening (2026-12-21): when episodeStartedAtUtc is
+/// supplied (the Payments fail transition's timestamp), the raise is
+/// dedupe-keyed to that episode — a recovery re-raise from the
+/// already-Failed path creates the row only if the first raise was
+/// lost, and never duplicates it; a later reopen→fail episode has a
+/// later start and raises its own row.</summary>
 public interface IOrderNotificationRaiser
 {
     Task RaiseOrderNotificationAsync(Guid tenantId, Guid orderId,
-        OrderNotificationKind kind, CancellationToken ct = default);
+        OrderNotificationKind kind, CancellationToken ct = default,
+        DateTime? episodeStartedAtUtc = null);
+}
+
+/// <summary>One staff-inbox row as the Notifications scan sees it:
+/// identity and snapshot facts only (order number, branch) — never
+/// customer PII, contents or money. Kind travels as the enum; the
+/// Integration bridge maps it to its stored name.</summary>
+public sealed record OrderNotificationScanDto(Guid Id, Guid TenantId,
+    OrderNotificationKind Kind, Guid OrderId, string OrderNumber,
+    Guid BranchId, DateTime CreatedAtUtc);
+
+/// <summary>Trusted scan seam over the staff inbox for push fan-out
+/// (Notifications module, bridged in Integration). Cross-tenant by
+/// design: the caller is the dispatch worker under RLS system
+/// scope, never a tenant request. Rows strictly after the
+/// (CreatedAtUtc, Id) cursor, oldest first, bounded by batch;
+/// GetLatestCursorAsync is the deploy-time seed (newest row), so
+/// first deploy never fans out history. No permission leg: the
+/// worker is a system caller and recipient resolution happens in
+/// Notifications.</summary>
+public interface IOrderNotificationScanReader
+{
+    Task<IReadOnlyList<OrderNotificationScanDto>> ListSinceAsync(
+        DateTime afterCreatedAtUtc, Guid afterId, int batch,
+        CancellationToken ct = default);
+
+    Task<(DateTime CreatedAtUtc, Guid Id)?> GetLatestCursorAsync(
+        CancellationToken ct = default);
 }
 
 /// <summary>One row of the staff order-notification inbox (D-119, F3): the

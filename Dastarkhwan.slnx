@@ -34,6 +34,8 @@
     <Project Path="CoreKit.Printing/CoreKit.Printing.csproj" />
     <Project Path="CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj" />
     <Project Path="CoreKit.FeatureFlags/CoreKit.FeatureFlags.csproj" />
+    <Project Path="CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj" />
+    <Project Path="CoreKit.Notifications/CoreKit.Notifications.csproj" />
   </Folder>
   <Folder Name="/Dastarkhwan/">
     <Project Path="Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj" />
@@ -64,6 +66,7 @@
     <Project Path="CoreKit.Payments.Tests/CoreKit.Payments.Tests.csproj" />
     <Project Path="CoreKit.Printing.Tests/CoreKit.Printing.Tests.csproj" />
     <Project Path="CoreKit.FeatureFlags.Tests/CoreKit.FeatureFlags.Tests.csproj" />
+    <Project Path="CoreKit.Notifications.Tests/CoreKit.Notifications.Tests.csproj" />
     <Project Path="CoreKit.PostgresSecurity.Tests/CoreKit.PostgresSecurity.Tests.csproj" />
     <Project Path="Dastarkhwan.Integration.Tests/Dastarkhwan.Integration.Tests.csproj" />
     <Project Path="Dastarkhwan.WebHttp.Tests/Dastarkhwan.WebHttp.Tests.csproj" />

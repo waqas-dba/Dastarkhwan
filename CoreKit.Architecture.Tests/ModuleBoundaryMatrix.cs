@@ -35,6 +35,7 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Payments.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Printing.Contracts"] = Array.Empty<string>(),
             ["CoreKit.FeatureFlags.Contracts"] = Array.Empty<string>(),
+            ["CoreKit.Notifications.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Catalog.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts", "CoreKit.Shared" },
@@ -52,6 +53,12 @@ internal static class ModuleBoundaryMatrix
             // VER-02: FeatureFlags owns release flags; Subscription.Contracts
             // only to validate the entitlement-dependency key is a known key.
             ["CoreKit.FeatureFlags"] = new[] { "CoreKit.FeatureFlags.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Subscription.Contracts" },
+            // Notifications owns push devices/ledger/deliveries; contracts-only
+            // outward. FeatureFlags.Contracts for the push_delivery flag,
+            // Subscription.Contracts for the push_alerts entitlement reader.
+            // Orders/Subscription/Store facts arrive through Integration
+            // bridges over Notifications.Contracts ports, never directly.
+            ["CoreKit.Notifications"] = new[] { "CoreKit.Notifications.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.FeatureFlags.Contracts", "CoreKit.Subscription.Contracts" },
             ["CoreKit.Catalog"] = new[] { "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             // Orders (design §7): consumes the other modules' CONTRACTS only —
             // Catalog (validator + published-menu reader), Store (availability /
@@ -89,6 +96,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Payments.Contracts",
                 "CoreKit.Printing.Contracts",
                 "CoreKit.FeatureFlags.Contracts",
+                "CoreKit.Notifications.Contracts",
             },
         };
 
@@ -109,6 +117,7 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Payments.Contracts/CoreKit.Payments.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Printing.Contracts/CoreKit.Printing.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj"] = Array.Empty<string>(),
+            ["CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" },
@@ -171,6 +180,16 @@ internal static class ModuleBoundaryMatrix
                 // VER-02: entitlement-dependency key validation only.
                 "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"
             },
+            ["CoreKit.Notifications/CoreKit.Notifications.csproj"] = new[]
+            {
+                "CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj",
+                "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                // push_delivery flag evaluation (second flag consumer).
+                "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj",
+                // push_alerts entitlement reader + registry key.
+                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"
+            },
             ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = new[]
             {
                 "CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj",
@@ -217,6 +236,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Payments.Contracts/CoreKit.Payments.Contracts.csproj",
                 "CoreKit.Printing.Contracts/CoreKit.Printing.Contracts.csproj",
                 "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj",
+                "CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj",
             },
             ["Dastarkhwan.Web/Dastarkhwan.Web.csproj"] = new[]
             {
@@ -231,6 +251,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Payments/CoreKit.Payments.csproj",
                 "CoreKit.Printing/CoreKit.Printing.csproj",
                 "CoreKit.FeatureFlags/CoreKit.FeatureFlags.csproj",
+                "CoreKit.Notifications/CoreKit.Notifications.csproj",
                 "Dastarkhwan.Integration/Dastarkhwan.Integration.csproj",
                 "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
@@ -246,6 +267,7 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Payments.Contracts/CoreKit.Payments.Contracts.csproj",
                 "CoreKit.Printing.Contracts/CoreKit.Printing.Contracts.csproj",
                 "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj",
+                "CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj",
                 "Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj",
             },
             ["Dastarkhwan.EmailTemplates/Dastarkhwan.EmailTemplates.csproj"] = Array.Empty<string>(),
@@ -288,6 +310,8 @@ internal static class ModuleBoundaryMatrix
             "CoreKit.Printing",
             "CoreKit.FeatureFlags.Contracts",
             "CoreKit.FeatureFlags",
+            "CoreKit.Notifications.Contracts",
+            "CoreKit.Notifications",
             "Dastarkhwan.Integration",
         };
 

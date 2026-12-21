@@ -47,7 +47,19 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
         return info;
     }
 
-    public async Task<TenantMemberInfo?> FindFreshAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+    public Task<TenantMemberInfo?> FindFreshAsync(Guid tenantId, Guid userId, CancellationToken ct = default)
+        => FindCoreAsync(tenantId, userId, allowSuspendedTenant: false, ct);
+
+    /// <summary>Notifications-only leg (see the contract): a Suspended
+    /// tenant's current member answers; Pending/Archived tenants and
+    /// deactivated members still answer null. Never an authorization
+    /// input for operational routes.</summary>
+    public Task<TenantMemberInfo?> FindAllowingSuspendedTenantAsync(
+        Guid tenantId, Guid userId, CancellationToken ct = default)
+        => FindCoreAsync(tenantId, userId, allowSuspendedTenant: true, ct);
+
+    private async Task<TenantMemberInfo?> FindCoreAsync(
+        Guid tenantId, Guid userId, bool allowSuspendedTenant, CancellationToken ct)
     {
         if (tenantId == Guid.Empty || userId == Guid.Empty)
             return null;
@@ -61,7 +73,9 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
             return null;
 
         var tenant = await _tenants.FindByIdAsync(tenantId, ct);
-        if (tenant is not { Status: TenantStatus.Active })
+        if (tenant is null
+            || (tenant.Status != TenantStatus.Active
+                && !(allowSuspendedTenant && tenant.Status == TenantStatus.Suspended)))
             return null;
 
         return new TenantMemberInfo(member.IsOwner, member.MembershipGeneration);
@@ -93,13 +107,25 @@ public sealed class TenantMembershipReader : ITenantMembershipReader, ITenantMem
             .ToList();
     }
 
-    public async Task<IReadOnlyList<(Guid UserId, bool IsOwner)>> ListMembersAsync(
+    public Task<IReadOnlyList<(Guid UserId, bool IsOwner)>> ListMembersAsync(
         Guid tenantId, CancellationToken ct = default)
+        => ListMembersCoreAsync(tenantId, allowSuspendedTenant: false, ct);
+
+    /// <summary>Notifications-only list leg, same rules as
+    /// FindAllowingSuspendedTenantAsync.</summary>
+    public Task<IReadOnlyList<(Guid UserId, bool IsOwner)>> ListMembersAllowingSuspendedTenantAsync(
+        Guid tenantId, CancellationToken ct = default)
+        => ListMembersCoreAsync(tenantId, allowSuspendedTenant: true, ct);
+
+    private async Task<IReadOnlyList<(Guid UserId, bool IsOwner)>> ListMembersCoreAsync(
+        Guid tenantId, bool allowSuspendedTenant, CancellationToken ct)
     {
         if (tenantId == Guid.Empty)
             return Array.Empty<(Guid, bool)>();
         var tenant = await _tenants.FindByIdAsync(tenantId, ct);
-        if (tenant is not { Status: TenantStatus.Active })
+        if (tenant is null
+            || (tenant.Status != TenantStatus.Active
+                && !(allowSuspendedTenant && tenant.Status == TenantStatus.Suspended)))
             return Array.Empty<(Guid, bool)>();
         var members = await _members.ListAsync(tenantId, ct);
         return members.Where(m => m.SuspendedAt is null)

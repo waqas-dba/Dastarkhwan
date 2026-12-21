@@ -300,6 +300,23 @@
       "corekit.identity.contracts": {
         "type": "Project"
       },
+      "corekit.notifications": {
+        "type": "Project",
+        "dependencies": {
+          "CoreKit.Access.Contracts": "[1.0.0, )",
+          "CoreKit.FeatureFlags.Contracts": "[1.0.0, )",
+          "CoreKit.Notifications.Contracts": "[1.0.0, )",
+          "CoreKit.Subscription.Contracts": "[1.0.0, )",
+          "CoreKit.Tenant.Contracts": "[1.0.0, )",
+          "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.EntityFrameworkCore": "[10.0.13, )",
+          "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
+          "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
+        }
+      },
+      "corekit.notifications.contracts": {
+        "type": "Project"
+      },
       "corekit.orders": {
         "type": "Project",
         "dependencies": {

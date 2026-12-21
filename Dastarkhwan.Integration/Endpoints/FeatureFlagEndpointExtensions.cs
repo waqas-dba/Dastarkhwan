@@ -109,6 +109,7 @@ public static class FeatureFlagEndpointExtensions
         new("Payments", "payments", "PaymentsDbContext", "CoreKit.Payments.Contracts"),
         new("Printing", "printing", "PrintingDbContext", "CoreKit.Printing.Contracts"),
         new("FeatureFlags", "flags", "FeatureFlagsDbContext", "CoreKit.FeatureFlags.Contracts"),
+        new("Notifications", "notifications", "NotificationsDbContext", "CoreKit.Notifications.Contracts"),
     };
 
     private static IResult ToHttp<T>(FeatureFlagResult<T> result)

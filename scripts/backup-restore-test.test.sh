@@ -5,7 +5,7 @@
 #   bash scripts/backup-restore-test.test.sh
 #
 # Builds a throwaway PostgreSQL cluster (unix socket in a temp dir,
-# no TCP, no production contact) with the eleven module schemas +
+# no TCP, no production contact) with the twelve module schemas +
 # migrations-history tables + rows, packages a backup set exactly as
 # deploy/backup/backup.sh does, then exercises: real restore into a
 # scratch DB, dry-run, encrypted set, checksum tampering, scratch-name
@@ -106,7 +106,7 @@ if [ -n "$PG_BIN" ] && command -v pg_dump >/dev/null && command -v psql >/dev/nu
     psql -d postgres -qc "CREATE DATABASE fixture_source" >/dev/null
     for pair in "identity Identity" "tenant Tenant" "access Access" \
                 "subscription Subscription" "delivery Delivery" "store Store" \
-                "catalog Catalog" "orders Orders" "payments Payments" "printing Printing" "flags FeatureFlags"; do
+                "catalog Catalog" "orders Orders" "payments Payments" "printing Printing" "flags FeatureFlags" "notifications Notifications"; do
       set -- $pair
       psql -d fixture_source -qc "
         CREATE SCHEMA $1;

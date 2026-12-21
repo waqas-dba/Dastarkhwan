@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dastarkhwan — apply EF Core migrations for all eleven module contexts in
+# Dastarkhwan — apply EF Core migrations for all twelve module contexts in
 # the ONE enforced order (audit F-03; docs/deployment/DEPLOYMENT.md §3).
 #
 # Order is load-bearing: Delivery's Initial migration backfills delivery
@@ -50,5 +50,7 @@ migrate CoreKit.Orders/CoreKit.Orders.csproj             OrdersDbContext
 migrate CoreKit.Payments/CoreKit.Payments.csproj         PaymentsDbContext
 # FeatureFlags (VER-02): additive, order-free.
 migrate CoreKit.FeatureFlags/CoreKit.FeatureFlags.csproj FeatureFlagsDbContext
+# Notifications: additive, order-free (own schema, no backfill).
+migrate CoreKit.Notifications/CoreKit.Notifications.csproj NotificationsDbContext
 
-echo "All eleven contexts migrated."
+echo "All twelve contexts migrated."

@@ -80,6 +80,8 @@ public static class OrdersServiceCollectionExtensions
         // OrderService composes Delivery/Payments, so the full service
         // here would close a DI cycle and hang host resolution.
         services.AddScoped<IOrderNotificationRaiser, OrderNotificationRaiser>();
+        // Notifications fan-out scan seam (trusted worker caller).
+        services.AddScoped<IOrderNotificationScanReader, OrderNotificationScanReader>();
         return services;
     }
     /// <summary>FA-DB-08: honours the shared "Database" options

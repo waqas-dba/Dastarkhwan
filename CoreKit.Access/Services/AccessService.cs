@@ -122,9 +122,24 @@ internal sealed class AccessService : IAccessService, IFreshAccessSource
         return Narrow(await ResolveAsync(userId, scope, ct));
     }
 
-    private async Task<EffectiveAccess> ResolveAsync(Guid userId, AccessScope scope, CancellationToken ct)
+    /// <summary>Notifications-only leg (see the contract): identical
+    /// resolution, membership lookup tolerating a Suspended tenant.
+    /// Fresh and uncached, like GetFreshAccessAsync; never used for
+    /// operational authorization.</summary>
+    public async Task<EffectiveAccess> GetFreshAccessAllowingSuspendedScopeAsync(
+        Guid userId, AccessScope scope, CancellationToken ct = default)
     {
-        var member = await _membership.FindAsync(scope, userId, ct);
+        if (userId == Guid.Empty || !scope.IsValid)
+            return EffectiveAccess.None;
+        return Narrow(await ResolveAsync(userId, scope, ct, allowSuspendedScope: true));
+    }
+
+    private async Task<EffectiveAccess> ResolveAsync(
+        Guid userId, AccessScope scope, CancellationToken ct, bool allowSuspendedScope = false)
+    {
+        var member = allowSuspendedScope
+            ? await _membership.FindAllowingSuspendedScopeAsync(scope, userId, ct)
+            : await _membership.FindAsync(scope, userId, ct);
         if (member is null)
             return EffectiveAccess.None;
         var roles = await _assignments.ListRolesForUserAsync(scope, userId, member.MembershipGeneration, ct);

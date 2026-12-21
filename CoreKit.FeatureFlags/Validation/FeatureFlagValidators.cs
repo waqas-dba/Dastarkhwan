@@ -40,6 +40,7 @@ public static partial class FeatureFlagShape
     {
         "Catalog", "Orders", "Delivery", "Payments", "Printing",
         "Store", "Subscription", "FeatureFlags", "Platform",
+        "Notifications",
     };
 
     public static bool IsValidEnvironment(string? environment)

@@ -14,6 +14,7 @@ using CoreKit.Orders.Contracts;
 using CoreKit.Payments.Contracts;
 using CoreKit.Printing.Contracts;
 using CoreKit.FeatureFlags.Contracts;
+using CoreKit.Notifications.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using Microsoft.Extensions.Configuration;
@@ -237,6 +238,21 @@ public static class IntegrationServiceCollectionExtensions
         // VER-02 FeatureFlags permission bridge (platform scope only).
         services.TryAddScoped<IFeatureFlagPermissionChecker>(sp =>
             new FeatureFlagPermissionCheckerBridge(sp.GetRequiredService<IPermissionChecker>()));
+        // Notifications ports: inbox scan seam over Orders/Subscription
+        // trusted readers + Store branch names, tenant-open check, and
+        // lifecycle revocation (member removed / user deleted or
+        // deactivated). Notifications references none of those
+        // modules' contracts.
+        services.TryAddScoped<IPushSourceReader>(sp =>
+            new NotificationsPushSourceBridge(
+                sp.GetService<IOrderNotificationScanReader>(),
+                sp.GetService<ITenantAlertScanReader>(),
+                sp.GetService<IStoreBranchFactsReader>()));
+        services.TryAddScoped<INotificationsTenantStatusChecker>(sp =>
+            new NotificationsTenantStatusBridge(sp.GetService<ITenantInfoProvider>()));
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToNotificationsRevoke>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserGoneToNotificationsRevoke>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeactivated>, IdentityUserGoneToNotificationsRevoke>());
         services.TryAddScoped<ISubscriptionUsagePort>(sp =>
             new SubscriptionUsageBridge(sp.GetService<IStoreUsageReader>(),
                 sp.GetService<ICatalogUsageReader>(),
@@ -548,9 +564,10 @@ public static class IntegrationServiceCollectionExtensions
     {
         private readonly IOrderNotificationRaiser? _raiser;
         public PaymentsNotificationBridge(IOrderNotificationRaiser? raiser) => _raiser = raiser;
-        public Task CodFailedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default)
+        public Task CodFailedAsync(Guid tenantId, Guid orderId, CancellationToken ct = default,
+            DateTime? episodeStartedAtUtc = null)
             => _raiser?.RaiseOrderNotificationAsync(tenantId, orderId,
-                OrderNotificationKind.CodFailed, ct) ?? Task.CompletedTask;
+                OrderNotificationKind.CodFailed, ct, episodeStartedAtUtc) ?? Task.CompletedTask;
     }
 
     private sealed class DeliveryOrderBridge : IDeliveryOrderPort

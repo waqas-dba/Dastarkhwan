@@ -92,6 +92,8 @@ public sealed class SubscriptionLaunchReadinessTests : IDisposable
             // requires (an explicit off is a real plan choice).
             [KnownEntitlementKeys.ReportsAdvanced] = Bool(KnownEntitlementKeys.ReportsAdvanced, true),
             [KnownEntitlementKeys.CatalogDeals] = Bool(KnownEntitlementKeys.CatalogDeals, true),
+            // 2026-12-21 key: explicit value, same launch rule.
+            [KnownEntitlementKeys.NotificationsPushAlerts] = Bool(KnownEntitlementKeys.NotificationsPushAlerts, true),
         };
         tweak?.Invoke(entitlements);
         foreach (var row in entitlements.Values) version.Entitlements.Add(row);

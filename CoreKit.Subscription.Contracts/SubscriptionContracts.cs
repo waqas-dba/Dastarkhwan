@@ -117,12 +117,14 @@ public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, st
 
 /// <summary>
 /// The single backend source of truth for entitlement keys consumed by
-/// application code (audited 2026-12-11, extended 2026-12-20: every
-/// GetEntitlementAsync / HasFeatureAsync call site resolves to one of
-/// these twelve, through
-/// Store's StoreFeatureKeys constants — that class stays a literal mirror
+/// application code (audited 2026-12-11, extended 2026-12-20 and
+/// 2026-12-21: every GetEntitlementAsync / HasFeatureAsync call site
+/// resolves to one of these thirteen — twelve through Store's
+/// StoreFeatureKeys constants (that class stays a literal mirror
 /// because Store.Contracts references no other project by architecture
-/// rule; a Store.Tests pin asserts the two never drift). Feature creation
+/// rule; a Store.Tests pin asserts the two never drift) plus
+/// notifications.push_alerts, read by the Notifications module and
+/// deliberately not Store's. Feature creation
 /// validates against this registry: a known key created with the wrong
 /// kind is refused, and an unknown key is refused unconditionally
 /// (T6-01). Adding a key here without code that reads it, or code
@@ -142,6 +144,7 @@ public static class KnownEntitlementKeys
     public const string DeliveryMaxZonesPerBranch = "delivery.max_zones_per_branch";
     public const string ReportsAdvanced = "reports.advanced";
     public const string CatalogDeals = "catalog.deals";
+    public const string NotificationsPushAlerts = "notifications.push_alerts";
 
     // Plain names are the lane-13 matrix words the frontend already uses
     // for pricing/pickers; the two Numeric keys are counts, so their
@@ -189,6 +192,16 @@ public static class KnownEntitlementKeys
         new KnownEntitlementKeyDto(CatalogDeals, EntitlementType.Boolean,
             "Allows creating and publishing new deals (bundle offers). Deals already created keep working — they can be viewed, edited, turned off and deleted — if a plan lowers this.", "Catalog",
             "Deals (bundle offers)"),
+        // Owner 2026-12-21: phone push alerts. Definition only — no
+        // plan values are invented in code and nothing seeds true;
+        // the platform creates the feature and sets explicit values
+        // per plan. Absent/off fails closed for ALL business push
+        // categories (orders, billing, security) at send time;
+        // in-app Alerts keep working on every plan.
+        new KnownEntitlementKeyDto(NotificationsPushAlerts, EntitlementType.Boolean,
+            "Allows phone alerts for new orders, plan and payment reminders, and account safety alerts. Alerts inside the app keep working without it.",
+            "Notifications",
+            "Phone alerts"),
     };
 
     private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =
@@ -798,11 +811,59 @@ public interface ISubscriptionAlertSender
     Task SendAsync(SubscriptionAlert alert, CancellationToken ct = default);
 }
 
+/// <summary>One tenant-alert inbox row as the Notifications scan
+/// sees it: identity and kind only — amount, invoice and plan facts
+/// deliberately do not travel (push payloads carry none of them).</summary>
+public sealed record TenantAlertScanDto(Guid Id, Guid TenantId,
+    SubscriptionAlertKind Kind, DateTime CreatedAtUtc);
+
+/// <summary>Trusted scan seam over the tenant alert inbox for push
+/// fan-out (Notifications module, bridged in Integration).
+/// Cross-tenant by design: the caller is the dispatch worker under
+/// RLS system scope, never a tenant request. Rows strictly after
+/// the (CreatedAtUtc, Id) cursor, oldest first, bounded by batch;
+/// GetLatestCursorAsync is the deploy-time seed (newest row), so
+/// first deploy never fans out history. This is the one billing
+/// push path; ISubscriptionAlertSender above stays unimplemented
+/// (no second send path).</summary>
+public interface ITenantAlertScanReader
+{
+    Task<IReadOnlyList<TenantAlertScanDto>> ListSinceAsync(
+        DateTime afterCreatedAtUtc, Guid afterId, int batch,
+        CancellationToken ct = default);
+
+    Task<(DateTime CreatedAtUtc, Guid Id)?> GetLatestCursorAsync(
+        CancellationToken ct = default);
+}
+
 /// <summary>Server-side entitlement contract for consuming modules. Missing subscriptions and unknown keys deny access.</summary>
 public interface ISubscriptionEntitlementReader
 {
     Task<EffectiveEntitlementDto> GetEntitlementAsync(Guid tenantId, string featureKey, CancellationToken ct = default);
     Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default);
+
+    /// <summary>Narrow Notifications-only leg (owner ruling
+    /// 2026-12-21): the plan/override VALUE of
+    /// notifications.push_alerts on the tenant's current episode,
+    /// read even when that episode is Expired, Suspended or past
+    /// grace — the SubscriptionExpired/Suspended billing alert and
+    /// account-safety alerts must still send when the plan value is
+    /// ON, or the alert about the lapse could never arrive. Still
+    /// fail-closed: no episode, a Cancelled episode (including an
+    /// unswept CancelAtUtc already passed), an unset value, an OFF
+    /// value, or a missing/inactive feature all answer false. When
+    /// the newest episode overall is Cancelled (or its CancelAtUtc
+    /// has passed) an older lapsed episode never shadows it. The
+    /// real reader restricts this leg to notifications.push_alerts
+    /// itself: any other key answers false here however configured.
+    /// This leg grants NO operational entitlement — every other
+    /// feature keeps reading HasFeatureAsync, whose episode/status
+    /// rules are unchanged. Only the Notifications module may call
+    /// this (architecture source-scan pin).
+    /// Default falls back to HasFeatureAsync for fakes; the real
+    /// reader overrides it.</summary>
+    Task<bool> HasFeatureForNotificationsAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
+        => HasFeatureAsync(tenantId, featureKey, ct);
     Task<decimal?> GetNumericLimitAsync(Guid tenantId, string featureKey, CancellationToken ct = default);
     Task<bool> IsWithinLimitAsync(Guid tenantId, string featureKey, decimal currentUsage, CancellationToken ct = default);
     Task<SubscriptionStatus?> GetStatusAsync(Guid tenantId, CancellationToken ct = default);

@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         if (!Available) return;
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 82 — not a curated subset.
+        // fact covers every policy the migrations created — all 88 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -100,8 +100,9 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // 14th/15th (per-account UX state, sub-claim scoped).
         // + Printing PRN_BranchPrintSettings/PRN_PrintingAuditLogs
         // (D-173) = 77, + FeatureFlags FLG_Features/
-        // FLG_TenantOverrides/FLG_AuditLogs (VER-02) + two customer-policy tables = 82.
-        Assert.Equal(82, tables.Count);
+        // FLG_TenantOverrides/FLG_AuditLogs (VER-02) + two customer-policy tables = 82,
+        // + Notifications 5 scope tables + scan cursors (twelfth schema) = 88.
+        Assert.Equal(88, tables.Count);
 
         foreach (var (schema, table) in tables)
         {
@@ -119,7 +120,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
 
         // FA-DB-03: the zero-row fact above is vacuous for tables the
         // fixture does not seed (~half). This fact makes it non-vacuous
-        // for ALL 82: every PERMISSIVE policy must carry an app.* GUC leg
+        // for ALL 88: every PERMISSIVE policy must carry an app.* GUC leg
         // in qual/with_check (never 'true'), and permissive coverage must
         // span SELECT/INSERT/UPDATE/DELETE (FOR ALL or the split shape).
         // The sole exact exception is payments.PAY_PaymentsAuditLogs:
@@ -164,7 +165,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
                 if (cmd is "ALL" or "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
                 else cmds.Add(cmd);
             }
-            Assert.Equal(82, coverage.Count); // +Printing, FeatureFlags and Store customer policies
+            Assert.Equal(88, coverage.Count); // +Printing, FeatureFlags, Store customer policies, Notifications
             foreach (var (table, cmds) in coverage)
             {
                 // Exact append-only/retained-audit shape: DELETE must stay
@@ -198,7 +199,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             if ((long)(await cmd.ExecuteScalarAsync())! > 0) seeded++;
         }
         Assert.True(seeded >= 30,
-            $"only {seeded}/82 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
+            $"only {seeded}/88 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
     }
 
     [Fact]

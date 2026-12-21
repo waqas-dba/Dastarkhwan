@@ -296,8 +296,12 @@ public sealed class FeatureFlagP1Tests
     [Fact]
     public async Task Printing_flag_is_registered_born_dark_and_walks_nobody_preview_everyone_kill_release()
     {
-        var entry = Assert.Single(KnownFeatureFlags.All);
-        Assert.Equal(KnownFeatureFlags.PrintingEnabled, entry.Key);
+        // Two registered flags since notifications.push_delivery
+        // joined as second consumer (owner 2026-12-21), both born
+        // dark; this journey walks the printing entry.
+        Assert.Equal(2, KnownFeatureFlags.All.Count);
+        var entry = KnownFeatureFlags.All.Single(
+            x => x.Key == KnownFeatureFlags.PrintingEnabled);
         Assert.Equal("printing.enabled", entry.Key);
         Assert.Equal("Receipt and kitchen printing", entry.Name);
         Assert.Equal("Printing", entry.OwningModule);
@@ -311,12 +315,15 @@ public sealed class FeatureFlagP1Tests
         await synchronizer.SynchronizeAsync();
         await synchronizer.SynchronizeAsync();
 
-        // Born dark: Nobody, exactly one row, one registration audit.
-        var row = await h.Db().Features.SingleAsync();
+        // Born dark: Nobody, one row per registered flag, one
+        // registration audit per flag.
+        var row = await h.Db().Features.SingleAsync(
+            x => x.Key == KnownFeatureFlags.PrintingEnabled);
         Assert.Equal(FeatureFlagLifecycle.Proposed, row.Lifecycle);
         Assert.False(row.DefaultEnabled);
         Assert.False(row.KillSwitch);
-        Assert.Equal(1, await h.Db().AuditLogs.CountAsync(
+        Assert.Equal(2, await h.Db().Features.CountAsync());
+        Assert.Equal(2, await h.Db().AuditLogs.CountAsync(
             x => x.Operation == "feature_flag.registered"));
 
         var service = h.Service(registry: registry);
@@ -372,12 +379,13 @@ public sealed class FeatureFlagP1Tests
         // Re-sync (a later deploy) preserves admin settings and
         // overrides, and adds no duplicate row or audit.
         await synchronizer.SynchronizeAsync();
-        row = await h.Db().Features.SingleAsync();
+        row = await h.Db().Features.SingleAsync(
+            x => x.Key == KnownFeatureFlags.PrintingEnabled);
         Assert.Equal(FeatureFlagLifecycle.Released, row.Lifecycle);
         Assert.True(row.DefaultEnabled);
         Assert.False(row.KillSwitch);
         Assert.Equal(2, await h.Db().TenantOverrides.CountAsync());
-        Assert.Equal(1, await h.Db().AuditLogs.CountAsync(
+        Assert.Equal(2, await h.Db().AuditLogs.CountAsync(
             x => x.Operation == "feature_flag.registered"));
     }
 }

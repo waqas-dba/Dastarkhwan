@@ -6,6 +6,7 @@ using CoreKit.Catalog.Persistence;
 using CoreKit.Delivery.Persistence;
 using CoreKit.Printing.Persistence;
 using CoreKit.FeatureFlags.Persistence;
+using CoreKit.Notifications.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
 using CoreKit.Identity.Constants;
@@ -94,6 +95,10 @@ public static class PipelineComposition
             // VER-02: eleven contexts; readiness probes all eleven —
             // a dead FeatureFlags database must not report "ready".
             FeatureFlagsDbContext featureFlags,
+            // Notifications: twelve contexts; readiness probes all
+            // twelve — a dead Notifications database must not report
+            // "ready".
+            NotificationsDbContext notifications,
             HttpContext httpContext) =>
         {
             var reachable = await cache.GetOrCreateAsync("health.ready", async entry =>
@@ -113,7 +118,8 @@ public static class PipelineComposition
                         delivery.Database.CanConnectAsync(timeout.Token),
                         payments.Database.CanConnectAsync(timeout.Token),
                         printing.Database.CanConnectAsync(timeout.Token),
-                        featureFlags.Database.CanConnectAsync(timeout.Token));
+                        featureFlags.Database.CanConnectAsync(timeout.Token),
+                        notifications.Database.CanConnectAsync(timeout.Token));
                     var ok = results.All(static r => r);
                     entry.AbsoluteExpirationRelativeToNow = ok ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
                     return ok;
@@ -299,6 +305,7 @@ public static class PipelineComposition
             // group (platform.feature_flags.manage /
             // platform.support.read respectively).
             platform.MapPlatformFeatureFlags();
+            platform.MapPlatformNotifications();
             platform.MapPlatformModules();
             // FA-DB-01: no pre-check platform scope here - each users
             // endpoint's RequireIdentityAdminOperation filter establishes
@@ -348,6 +355,7 @@ public static class PipelineComposition
         app.MapDelivery();
         app.MapPrinting();
         app.MapFeatureFlags();
+        app.MapNotifications();
         app.MapPayments();
         app.MapOrders();
         app.MapOrdersPublic();

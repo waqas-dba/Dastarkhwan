@@ -104,7 +104,7 @@ public sealed class StoreConcurrencyTests : IDisposable
         await SimulateConcurrentEditAsync(tenantId);
 
         var result = await Service().UpdateBrandingAsync(new UpdateStoreBrandingRequest(
-            "https://cdn.example.com/logo.png", null));
+            $"/media/files/{tenantId:N}/{Guid.NewGuid():N}.png", null));
 
         AssertConcurrencyConflict(result);
     }

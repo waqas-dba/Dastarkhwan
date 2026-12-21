@@ -65,25 +65,30 @@ public sealed class StorePublicArchitectureTests
             // Ordinal order (the CI #171 fix): "Branches" sorts before
             // "BusinessType" ('r' < 'u') under any comparer — the list as
             // originally written had the pair swapped and could never match.
-            "Branches", "BusinessType", "CoverUrl",
+            // Phase 0+1 (2026-12-21): announcement (live only), public
+            // email, social links and cover visibility join.
+            "AnnouncementText", "Branches", "BusinessType", "CoverUrl",
             // Q-16: public currency code (for example PKR); non-sensitive.
             "Currency", "DescriptionFull", "DescriptionShort",
-            "DigitalMenuEnabled", "HasPublishedOrderingTerms", "HasPublishedPrivacyPolicy", "LogoUrl", "Name", "Phone",
+            "DigitalMenuEnabled", "Email", "FacebookUrl", "HasPublishedOrderingTerms", "HasPublishedPrivacyPolicy",
+            "InstagramUrl", "LogoUrl", "Name", "Phone",
             // Integration lane 2026-12-10: service-charge rate (tax precedent).
-            "ServiceChargeRatePercent", "Slug",
+            "ServiceChargeRatePercent", "ShowCover", "Slug",
             // D-125 (B-08): the store-wide tax rate joins the allow-list.
             "TaxRatePercent",
             // Completion program (A5a): the PUBLISHED theme config joins
             // the allow-list (the draft is never projected — it is not a
             // property of this DTO at all).
-            "Theme", "WebsiteUrl", "WhatsAppNumber"
+            "Theme", "TiktokUrl", "WebsiteUrl", "WhatsAppNumber", "YoutubeUrl"
         }, PropertyNames(typeof(StorePublicProfileDto)));
 
         Assert.Equal(new[]
         {
             "Address", "Availability", "Channels", "Code",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
-            "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPolygon", "DeliveryRadiusKm", "DeliveryZones", "IsMain",
+            "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPolygon", "DeliveryRadiusKm", "DeliveryZones",
+            // Phase 0: branch public email joins.
+            "Email", "IsMain",
             "Latitude", "Longitude", "Name",
             // D-146B: accepted payment methods (booleans only) join the allow-list.
             "PaymentMethods", "Phone",
@@ -204,7 +209,9 @@ public sealed class StorePublicArchitectureTests
                     {
                         new StorePublicDeliveryZoneDto("Main Market", "circle", null, 5m)
                     })
-            });
+            },
+            Theme: new StorefrontThemeConfig("modern", "navy", "olive", true, true,
+                new[] { "menu", "about" }, 1));
 
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(profile));
         var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -244,7 +251,10 @@ public sealed class StorePublicArchitectureTests
             // allow-listed fields (never the draft: it is not serialized
             // here at all).
             "theme", "template", "primaryColor", "accentColor",
-            "showCover", "showHours", "showAbout", "showBranches", "sectionOrder",
+            // Phase 0: showCover moved to the profile (branding regime);
+            // showBranches/inert sections removed; v is the config version.
+            "showCover", "showHours", "showAbout", "sectionOrder", "v",
+            "email", "facebookUrl", "instagramUrl", "tiktokUrl", "youtubeUrl", "announcementText",
             // branch
             "code", "isMain", "address", "latitude", "longitude", "availability", "channels",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.

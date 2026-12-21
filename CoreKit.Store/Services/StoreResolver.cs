@@ -249,10 +249,14 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         var store = await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId)
             .Select(x => new { x.Id, x.Status }).FirstOrDefaultAsync(ct);
-        var usesStorefront = store is not null && await _db.StorefrontConfigs
-            .AsPlatformAdmin().AsNoTracking().AnyAsync(x => x.StoreId == store.Id, ct);
+        // Phase 0 downgrade truth: only a PUBLISHED theme is
+        // customization usage that can block reducing the entitlement.
+        // A draft-only row (never published — customers see the
+        // standard look) must not block a plan change, and cover
+        // visibility no longer creates a config row at all.
         var hasPublishedTheme = await _db.StorefrontConfigs.AsPlatformAdmin().AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId && x.PublishedJson != null, ct);
+        var usesStorefront = hasPublishedTheme;
         return new StoreUsageDto(
             branches.Count(x => x.Status == StoreBranchStatus.Active),
             branches.Any(x => x.DineInEnabled), branches.Any(x => x.TakeawayEnabled),
@@ -727,7 +731,16 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             store.ServiceChargeRatePercent,
             store.DefaultCurrency,
             publishedKinds.Contains(CustomerPolicyKind.PrivacyPolicy),
-            publishedKinds.Contains(CustomerPolicyKind.OrderingTerms));
+            publishedKinds.Contains(CustomerPolicyKind.OrderingTerms),
+            // Phase 0+1 allow-list amendment: public email, social
+            // identity links, the announcement ONLY while live at the
+            // caller's instant (server-evaluated expiry), cover
+            // visibility beside the cover picture.
+            store.Email,
+            store.FacebookUrl, store.InstagramUrl, store.TiktokUrl, store.YoutubeUrl,
+            StoreAnnouncementRules.LiveText(store.AnnouncementText,
+                store.AnnouncementEnabled, store.AnnouncementEndsAtUtc, utcInstant),
+            store.ShowCover);
     }
 
     public async Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyAsync(string? slug,
@@ -1130,7 +1143,9 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 // Q-02 (D-171): handoff = entitled + configured, no
                 // open leg (see the DTO comment).
                 WhatsAppHandoffEnabled: entitled[BranchChannel.WhatsAppOrdering]
-                    && branch.WhatsAppOrderingEnabled));
+                    && branch.WhatsAppOrderingEnabled,
+                // Phase 0: the branch's OWN public email copy.
+                Email: branch.Email));
         }
         return result;
     }

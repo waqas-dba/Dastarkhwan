@@ -362,6 +362,16 @@ namespace CoreKit.Store.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<bool>("AnnouncementEnabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("AnnouncementEndsAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("AnnouncementText")
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
                     b.Property<string>("BusinessType")
                         .HasMaxLength(24)
                         .HasColumnType("character varying(24)");
@@ -406,6 +416,14 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
+                    b.Property<string>("FacebookUrl")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<string>("InstagramUrl")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
                     b.Property<bool>("IsPublic")
                         .HasColumnType("boolean");
 
@@ -434,6 +452,11 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasPrecision(5, 2)
                         .HasColumnType("numeric(5,2)");
 
+                    b.Property<bool>("ShowCover")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true);
+
                     b.Property<string>("Slug")
                         .IsRequired()
                         .HasMaxLength(80)
@@ -451,6 +474,10 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("TiktokUrl")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
                     b.Property<DateTime?>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -465,6 +492,10 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
 
+                    b.Property<string>("YoutubeUrl")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
                     b.HasKey("Id");
 
                     b.HasIndex("Slug")
@@ -477,6 +508,8 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.ToTable("STO_Stores", "store", t =>
                         {
+                            t.HasCheckConstraint("CK_STO_Stores_AnnouncementLength", "\"AnnouncementText\" IS NULL OR length(\"AnnouncementText\") <= 80");
+
                             t.HasCheckConstraint("CK_STO_Stores_CoordinatesPaired", "(\"Latitude\" IS NULL AND \"Longitude\" IS NULL) OR (\"Latitude\" IS NOT NULL AND \"Longitude\" IS NOT NULL)");
 
                             t.HasCheckConstraint("CK_STO_Stores_LatitudeRange", "\"Latitude\" IS NULL OR (CAST(\"Latitude\" AS NUMERIC) >= -90 AND CAST(\"Latitude\" AS NUMERIC) <= 90)");
@@ -1048,6 +1081,15 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<string>("DraftJson")
                         .HasColumnType("text");
 
+                    b.Property<DateTime?>("DraftUpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("PreviousPublishedJson")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("PublishedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("PublishedJson")
                         .HasColumnType("text");
 
@@ -1074,7 +1116,7 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.ToTable("STO_StorefrontConfigs", "store", t =>
                         {
-                            t.HasCheckConstraint("CK_STO_StorefrontConfigs_JsonLength", "(\"DraftJson\" IS NULL OR length(\"DraftJson\") <= 65536) AND (\"PublishedJson\" IS NULL OR length(\"PublishedJson\") <= 65536)");
+                            t.HasCheckConstraint("CK_STO_StorefrontConfigs_JsonLength", "(\"DraftJson\" IS NULL OR length(\"DraftJson\") <= 65536) AND (\"PublishedJson\" IS NULL OR length(\"PublishedJson\") <= 65536) AND (\"PreviousPublishedJson\" IS NULL OR length(\"PreviousPublishedJson\") <= 65536)");
                         });
                 });
 

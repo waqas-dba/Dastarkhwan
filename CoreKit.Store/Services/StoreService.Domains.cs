@@ -449,13 +449,16 @@ public sealed partial class StoreService
     /// same truth StoreResolver.ResolveSlugByHostAsync applies, evaluated
     /// once per request. Fail-closed like the resolver: an unwired tenant
     /// checker or entitlement reader means not serving.</summary>
-    private sealed record ServingContext(bool Entitled, bool TenantActive,
+    // Entitled is tri-state (Phase 0): null = plan unreadable, which
+    // must never be reported to the owner as "not in your plan".
+    private sealed record ServingContext(bool? Entitled, bool TenantActive,
         StoreStatus StoreStatus, bool StoreIsPublic);
 
     private async Task<ServingContext> ServingContextAsync(
         Guid tenantId, Domain.Store store, CancellationToken ct)
     {
-        var entitled = await HasCustomDomainEntitlementAsync(tenantId, ct);
+        var entitled = await _entitlements.HasFeatureStateAsync(
+            tenantId, StoreFeatureKeys.CustomDomain, ct);
         var tenantActive = false;
         if (_tenantStatus is not null)
         {
@@ -474,7 +477,8 @@ public sealed partial class StoreService
             : serving.StoreStatus != StoreStatus.Active ? "store_not_active"
             : !serving.StoreIsPublic ? "store_not_public"
             : !serving.TenantActive ? "tenant_not_active"
-            : !serving.Entitled ? "not_entitled"
+            : serving.Entitled is null ? "plan_unreadable"
+            : serving.Entitled == false ? "not_entitled"
             : null;
         return new StoreDomainDto(
             row.Id, row.Host, row.Status, row.IsPrimary, row.CreatedAtUtc, row.VerifiedAtUtc,

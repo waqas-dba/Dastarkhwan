@@ -57,9 +57,8 @@ public sealed class StoreStorefrontConfigTests : IDisposable
     private static readonly DateTime Instant = new(2026, 12, 9, 4, 0, 0, DateTimeKind.Utc);
 
     private static StorefrontThemeConfig ValidConfig() => new(
-        "modern", "teal", "saffron-dark", ShowCover: true, ShowHours: true,
-        ShowAbout: false, ShowBranches: true,
-        new[] { "menu", "about", "hours", "branches", "contact" });
+        "modern", "teal", "saffron-dark", ShowHours: true,
+        ShowAbout: false, SectionOrder: new[] { "menu", "about" });
 
     /// <summary>Creates an Active, public store for a fresh tenant and
     /// scripts the customization entitlement for it. The ambient tenant
@@ -275,7 +274,7 @@ public sealed class StoreStorefrontConfigTests : IDisposable
         Assert.NotNull(afterPublish!.Theme);
         Assert.Equal("modern", afterPublish.Theme!.Template);
         Assert.Equal("saffron-dark", afterPublish.Theme.AccentColor);
-        Assert.Equal(new[] { "menu", "about", "hours", "branches", "contact" }, afterPublish.Theme.SectionOrder);
+        Assert.Equal(new[] { "menu", "about" }, afterPublish.Theme.SectionOrder);
 
         // A new draft edit does NOT move the public theme until published.
         Assert.True((await Service().SaveStorefrontConfigDraftAsync(new SaveStorefrontConfigDraftRequest(

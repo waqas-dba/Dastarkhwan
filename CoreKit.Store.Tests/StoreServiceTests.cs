@@ -259,7 +259,7 @@ public sealed class StoreServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Update_branding_rejects_non_http_urls_and_accepts_https()
+    public async Task Update_branding_rejects_external_and_accepts_own_uploaded_media()
     {
         var tenantId = Guid.NewGuid();
         await CreateStoreAsync(tenantId);
@@ -274,11 +274,18 @@ public sealed class StoreServiceTests : IDisposable
         Assert.False(ftp.IsSuccess);
         Assert.Equal("store.validation", ftp.Failure!.Code);
 
-        var ok = await service.UpdateBrandingAsync(new UpdateStoreBrandingRequest(
+        // Phase 0: a NEW external logo/cover is refused (ownership).
+        var external = await service.UpdateBrandingAsync(new UpdateStoreBrandingRequest(
             "https://cdn.example.com/logo.png", "https://cdn.example.com/cover.jpg"));
-        Assert.True(ok.IsSuccess);
-        Assert.Equal("https://cdn.example.com/logo.png", ok.Value!.LogoUrl);
-        Assert.Equal("https://cdn.example.com/cover.jpg", ok.Value.CoverUrl);
+        Assert.False(external.IsSuccess);
+        Assert.Equal("store.validation", external.Failure!.Code);
+
+        var logo = $"/media/files/{tenantId:N}/{Guid.NewGuid():N}.png";
+        var cover = $"/media/files/{tenantId:N}/{Guid.NewGuid():N}.jpg";
+        var ok = await service.UpdateBrandingAsync(new UpdateStoreBrandingRequest(logo, cover));
+        Assert.True(ok.IsSuccess, ok.Failure?.Message);
+        Assert.Equal(logo, ok.Value!.LogoUrl);
+        Assert.Equal(cover, ok.Value.CoverUrl);
     }
 
     [Fact]

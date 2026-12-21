@@ -39,7 +39,10 @@ public sealed record SharePreviewTags(
     // Store pages only: schema.org Restaurant JSON-LD built from the same
     // public allow-list (never for brand/table previews, which must stay
     // generic so they leak nothing about a hidden store or table).
-    string? JsonLd = null);
+    string? JsonLd = null,
+    // Per-shop favicon (Phase 1): the shop logo, absolute. Null keeps
+    // the shell's platform favicon (brand/table/no-logo previews).
+    string? FaviconUrl = null);
 
 public static class SharePreviewTagBuilder
 {
@@ -84,7 +87,10 @@ public static class SharePreviewTagBuilder
             branch?.Address?.City is { Length: > 0 } city
                 ? $"See the menu and order from {profile.Name} in {city}."
                 : $"See the menu and order from {profile.Name}.");
-        var image = FirstNonBlank(profile.CoverUrl, profile.LogoUrl, DefaultImagePath)!;
+        // A hidden cover (ShowCover false) must not leak into the
+        // share card either — the owner's hide applies everywhere.
+        var image = FirstNonBlank(
+            profile.ShowCover ? profile.CoverUrl : null, profile.LogoUrl, DefaultImagePath)!;
         // Canonical URL always names the store's CURRENT slug (an alias link
         // still works, but search engines consolidate on the canonical page).
         var canonicalPath = branch is null
@@ -97,7 +103,8 @@ public static class SharePreviewTagBuilder
             Truncate(description!, 200),
             imageUrl,
             pageUrl,
-            BuildRestaurantJsonLd(profile, branch, description!, pageUrl, imageUrl));
+            BuildRestaurantJsonLd(profile, branch, description!, pageUrl, imageUrl),
+            FirstNonBlank(profile.LogoUrl) is { } logo ? Absolute(baseUrl, FaviconVariant(logo)) : null);
     }
 
     /// <summary>Renders the meta block injected into the shell's head.</summary>
@@ -120,6 +127,9 @@ public static class SharePreviewTagBuilder
         Meta("name", "twitter:image", tags.ImageUrl);
         sb.Append("    <link rel=\"canonical\" href=\"")
           .Append(WebUtility.HtmlEncode(tags.PageUrl)).AppendLine("\" />");
+        if (!string.IsNullOrWhiteSpace(tags.FaviconUrl))
+            sb.Append("    <link rel=\"icon\" href=\"")
+              .Append(WebUtility.HtmlEncode(tags.FaviconUrl)).AppendLine("\" />");
         if (!string.IsNullOrWhiteSpace(tags.JsonLd))
             sb.Append("    <script type=\"application/ld+json\">")
               .Append(tags.JsonLd).AppendLine("</script>");
@@ -147,6 +157,12 @@ public static class SharePreviewTagBuilder
             "[ \\t]*<meta\\s+(?:name|property)=\"(?:description|og:[^\"]+|twitter:[^\"]+)\"[^>]*>\\r?\\n?",
             string.Empty,
             RegexOptions.IgnoreCase);
+        if (!string.IsNullOrWhiteSpace(tags.FaviconUrl))
+            html = Regex.Replace(
+                html,
+                "[ \t]*<link\\s+[^>]*rel=\"(?:icon|shortcut icon|apple-touch-icon)\"[^>]*>\\r?\\n?",
+                string.Empty,
+                RegexOptions.IgnoreCase);
         var block = RenderMetaBlock(tags);
         var headClose = html.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
         return headClose < 0
@@ -193,6 +209,11 @@ public static class SharePreviewTagBuilder
         };
         var phone = FirstNonBlank(shown?.Phone, profile.Phone);
         if (phone is not null) data["telephone"] = phone;
+        var email = FirstNonBlank(shown?.Email, profile.Email);
+        if (email is not null) data["email"] = email;
+        var sameAs = new[] { profile.FacebookUrl, profile.InstagramUrl, profile.TiktokUrl, profile.YoutubeUrl }
+            .Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v!.Trim()).ToArray();
+        if (sameAs.Length > 0) data["sameAs"] = sameAs;
         if (shown?.Address is { } address)
         {
             var street = string.Join(", ", new[]
@@ -232,8 +253,28 @@ public static class SharePreviewTagBuilder
     private static string? FirstNonBlank(params string?[] values) =>
         values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
 
-    private static string Truncate(string value, int max) =>
-        value.Length <= max ? value : value[..(max - 1)].TrimEnd() + "…";
+    /// <summary>Tab icon = the 320 WebP variant of an uploaded logo
+    /// (/media/files/{scope}/{stem}-320.webp; the serving endpoint
+    /// falls back to the original bytes for a legacy upload with no
+    /// variant). Any other logo URL passes through unchanged.</summary>
+    private static string FaviconVariant(string logo)
+    {
+        var match = Regex.Match(logo.Trim(),
+            @"^/media/files/([0-9a-f]{32})/([0-9a-f]{32})\.(?:jpg|png|webp)$",
+            RegexOptions.IgnoreCase);
+        return match.Success
+            ? $"/media/files/{match.Groups[1].Value}/{match.Groups[2].Value}-320.webp"
+            : logo;
+    }
+
+    private static string Truncate(string value, int max)
+    {
+        if (value.Length <= max) return value;
+        var cut = value[..(max - 1)];
+        // Never split a surrogate pair (emoji) at the cut.
+        if (cut.Length > 0 && char.IsHighSurrogate(cut[^1])) cut = cut[..^1];
+        return cut.TrimEnd() + "…";
+    }
 }
 
 /// <summary>

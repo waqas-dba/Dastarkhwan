@@ -15,7 +15,7 @@ using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Store.Services;
 
-public sealed partial class StoreService : IStoreService
+public sealed partial class StoreService : IStoreService, IStoreBrandingMediaReferences
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
 
@@ -574,6 +574,29 @@ public sealed partial class StoreService : IStoreService
         row.WhatsAppNumber = StoreWhatsAppNumber.Normalize(request.WhatsAppNumber);
         row.Email = CleanText(request.Email);
         row.WebsiteUrl = CleanText(request.WebsiteUrl);
+        // Phase 1 identity/announcement (ungated; validated in
+        // ValidateProfile). A NEWLY-set auto-off instant already past
+        // while the message is switched on would save a message
+        // customers never see — refuse plainly instead of storing
+        // that fiction. But an announcement that simply expired
+        // (same stored instant, already switched on) must not trap
+        // every unrelated profile edit behind that refusal: resending
+        // it unchanged passes, and the public projection already
+        // hides it. Switching a stopped message back on with its old
+        // past date is still refused (that is a new fiction).
+        if (request.AnnouncementEnabled && request.AnnouncementEndsAtUtc is { } endsAt
+            && endsAt.ToUniversalTime() <= UtcNow
+            && (row.AnnouncementEndsAtUtc != endsAt.ToUniversalTime()
+                || !row.AnnouncementEnabled))
+            return Fail<StoreDto>("store.validation",
+                "The message stop date is already past. Choose a future date, or switch the message off.");
+        row.FacebookUrl = CleanText(request.FacebookUrl);
+        row.InstagramUrl = CleanText(request.InstagramUrl);
+        row.TiktokUrl = CleanText(request.TiktokUrl);
+        row.YoutubeUrl = CleanText(request.YoutubeUrl);
+        row.AnnouncementText = CleanText(request.AnnouncementText);
+        row.AnnouncementEnabled = request.AnnouncementEnabled;
+        row.AnnouncementEndsAtUtc = request.AnnouncementEndsAtUtc?.ToUniversalTime();
         row.DefaultCurrency = NormalizeCurrency(request.DefaultCurrency);
         row.DefaultLocale = NormalizeLocale(request.DefaultLocale);
         row.BusinessType = request.BusinessType;
@@ -597,13 +620,69 @@ public sealed partial class StoreService : IStoreService
         if (ClosedStoreFreeze<StoreDto>(row) is { } closed) return closed;
         if (await FirstValidationErrorAsync(_updateBrandingValidator, request, ct) is { } brandingError)
             return Fail<StoreDto>("store.validation", brandingError);
+        // Phase 0 media ownership: a NEW logo/cover must be this
+        // tenant's own uploaded media. External https URLs and another
+        // tenant's (or a menu/proof-shaped) media are refused; the
+        // value already stored, resent unchanged, is grandfathered so
+        // a legacy external logo never traps the owner out of saving
+        // (it can be kept or replaced by an upload, never adopted anew).
+        if (!IsOwnedBrandingValue(request.LogoUrl, row.LogoUrl, tenantId)
+            || !IsOwnedBrandingValue(request.CoverUrl, row.CoverUrl, tenantId))
+            return Fail<StoreDto>("store.validation",
+                "Logo and cover must be pictures uploaded to your own shop. Please upload the picture instead of pasting a link.");
 
         row.LogoUrl = CleanText(request.LogoUrl);
         row.CoverUrl = CleanText(request.CoverUrl);
+        // Cover visibility rides this same immediate, ungated replace
+        // as the picture (Phase 0 split-brain fix); null keeps current.
+        if (request.ShowCover is { } showCover) row.ShowCover = showCover;
         Touch(row);
         StageAudit(row, "store.branding_updated", null);
         if (await TrySaveAsync<StoreDto>(ct) is { } conflict) return conflict;
         return StoreResult<StoreDto>.Success(ToDto(row));
+    }
+
+    /// <summary>True when a branding value may be stored: blank
+    /// (clearing), the tenant's own uploaded media, or the exact value
+    /// already stored (legacy grandfathering — see UpdateBrandingAsync).</summary>
+    private static bool IsOwnedBrandingValue(string? requested, string? current, Guid tenantId)
+    {
+        var clean = CleanText(requested);
+        if (clean is null) return true;
+        if (string.Equals(clean, CleanText(current), StringComparison.Ordinal)) return true;
+        return IsOwnTenantMediaUrl(clean, tenantId);
+    }
+
+    /// <summary>The platform media shape AND this tenant's scope:
+    /// "/media/files/{tenantId:N}/{guid}.{ext}".</summary>
+    internal static bool IsOwnTenantMediaUrl(string value, Guid tenantId)
+        => IsPlatformMediaUrl(value)
+           && value.StartsWith($"/media/files/{tenantId:N}/", StringComparison.Ordinal);
+
+    // IStoreBrandingMediaReferences (Phase 0): the host media delete
+    // path clears a live logo/cover reference in the same act, so a
+    // deleted picture never dangles on the storefront. Explicit
+    // tenant, AsPlatformAdmin like the other trusted seams (the media
+    // endpoint already proved own-tenant scope + permission).
+    public async Task<bool> IsBrandingMediaReferencedAsync(Guid tenantId, string mediaUrl, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        return await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .AnyAsync(x => x.TenantId == tenantId && (x.LogoUrl == mediaUrl || x.CoverUrl == mediaUrl), ct);
+    }
+
+    public async Task<bool> ClearBrandingMediaReferenceAsync(Guid tenantId, string mediaUrl, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var row = await _db.Stores.AsPlatformAdmin()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null || (row.LogoUrl != mediaUrl && row.CoverUrl != mediaUrl)) return false;
+        if (row.LogoUrl == mediaUrl) row.LogoUrl = null;
+        if (row.CoverUrl == mediaUrl) row.CoverUrl = null;
+        Touch(row);
+        StageAudit(row, "store.branding_updated", "Logo/cover picture was deleted; its shop reference was cleared.");
+        await _db.SaveChangesAsync(ct);
+        return true;
     }
 
     public async Task<StoreResult<StoreDto>> ChangeSlugAsync(ChangeStoreSlugRequest request, CancellationToken ct = default)
@@ -781,7 +860,10 @@ public sealed partial class StoreService : IStoreService
         row.Email, row.WebsiteUrl, row.DefaultCurrency, row.DefaultLocale, row.IsPublic, row.Status,
         row.CreatedAtUtc, row.UpdatedAtUtc, row.BusinessType, row.TaxRatePercent,
         row.DiscountApprovalThresholdPercent, row.ServiceChargeRatePercent,
-        row.Latitude, row.Longitude, row.ConcurrencyStamp);
+        row.Latitude, row.Longitude, row.ConcurrencyStamp,
+        row.FacebookUrl, row.InstagramUrl, row.TiktokUrl, row.YoutubeUrl,
+        row.AnnouncementText, row.AnnouncementEnabled, row.AnnouncementEndsAtUtc,
+        row.ShowCover);
 
     /// <summary>
     /// The D-100 money rule (reject, never round) for Store's own money
@@ -823,6 +905,11 @@ public sealed partial class StoreService : IStoreService
         if (request.BusinessType is { } businessType && !Enum.IsDefined(businessType))
             return "The business type is not recognized.";
         if (!IsAbsoluteHttpUrl(request.WebsiteUrl)) return "The website must be an absolute https URL.";
+        if (StoreSocialLinkRules.Validate(request.FacebookUrl, request.InstagramUrl,
+                request.TiktokUrl, request.YoutubeUrl) is { } socialError)
+            return socialError;
+        if (StoreAnnouncementRules.Validate(request.AnnouncementText, request.AnnouncementEnabled) is { } announcementError)
+            return announcementError;
         var currency = NormalizeCurrency(request.DefaultCurrency);
         if (currency.Length != 3 || currency.Any(c => c is < 'A' or > 'Z')) return "The default currency must be a three-letter currency code.";
         // STR-FR-032 (elevated to MVP-mandatory by the standards addendum A3): both
@@ -890,8 +977,9 @@ public sealed partial class StoreService : IStoreService
     }
 
     /// <summary>
-    /// A branding image reference (D-146B): either an absolute https URL
-    /// (externally hosted logo/cover) or one of THIS platform's own uploaded
+    /// A branding image reference SHAPE (D-146B): either an absolute https URL
+    /// (legacy externally hosted logo/cover — ownership/grandfathering is
+    /// enforced in UpdateBrandingAsync, Phase 0) or one of THIS platform's own uploaded
     /// media URLs — the relative "/media/files/{tenantScope}/{guid}.{ext}"
     /// shape POST /media/upload returns (D-137). Before this, the upload
     /// result could never be saved as branding: the validator demanded

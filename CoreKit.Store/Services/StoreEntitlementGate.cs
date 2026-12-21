@@ -200,8 +200,23 @@ public sealed class StoreEntitlementGate : IStoreEmployeeLimitReader
     /// true grants the feature; every other shape denies, fail closed.
     /// </summary>
     public async Task<bool> HasFeatureAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
+        => await HasFeatureStateAsync(tenantId, featureKey, ct) == true;
+
+    /// <summary>Tri-state boolean feature answer (store customization
+    /// Phase 0, 2026-12-21): true = granted, false = read and not
+    /// granted, null = the plan could not be read (reader unwired or
+    /// unavailable). Callers that REPORT a reason to the owner (custom
+    /// domain serving truth) must not claim "not in your plan" when
+    /// the truth is "could not check"; enforcement callers keep using
+    /// <see cref="HasFeatureAsync"/>, which fails closed on null.</summary>
+    public async Task<bool?> HasFeatureStateAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
     {
         var (dto, fresh) = await GetEntitlementAsync(tenantId, featureKey, ct);
+        if (dto is null)
+        {
+            if (fresh) LogFailClosedDenial(tenantId, featureKey, BooleanDenialReason(dto));
+            return null;
+        }
         var granted = dto is { Configured: true, Type: EntitlementType.Boolean, BooleanValue: true };
         if (fresh && !granted)
             LogFailClosedDenial(tenantId, featureKey, BooleanDenialReason(dto));

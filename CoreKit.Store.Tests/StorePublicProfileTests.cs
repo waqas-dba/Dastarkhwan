@@ -153,7 +153,8 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.True(profile.IsSuccess, profile.Failure?.Message);
         // Branding rides its own operation (URL references only).
         var branding = await Service().UpdateBrandingAsync(new UpdateStoreBrandingRequest(
-            "https://karachikitchen.example/logo.png", "https://karachikitchen.example/cover.png"));
+            $"/media/files/{tenantId:N}/{Guid.Empty.ToString("N")}.png",
+            $"/media/files/{tenantId:N}/{Guid.Empty.ToString("N")}.jpg"));
         Assert.True(branding.IsSuccess, branding.Failure?.Message);
         if (activate)
             Assert.True((await Service().ActivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
@@ -198,8 +199,8 @@ public sealed class StorePublicProfileTests : IDisposable
         Assert.Equal(StoreBusinessType.Restaurant, profile.BusinessType);
         Assert.Equal("Short desc", profile.DescriptionShort);
         Assert.Equal("Full desc", profile.DescriptionFull);
-        Assert.Equal("https://karachikitchen.example/logo.png", profile.LogoUrl);
-        Assert.Equal("https://karachikitchen.example/cover.png", profile.CoverUrl);
+        Assert.EndsWith(".png", profile.LogoUrl);
+        Assert.EndsWith(".jpg", profile.CoverUrl);
         Assert.Equal("03001112222", profile.Phone);
         Assert.Equal("+923009998888", profile.WhatsAppNumber); // WhatsApp stored canonical +92… (audit S7)
         Assert.Equal("https://karachikitchen.example", profile.WebsiteUrl);

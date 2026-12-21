@@ -356,6 +356,13 @@ public sealed class StoreDomainTests : IDisposable
         Assert.False(dto.IsServing);
         Assert.Equal("not_entitled", dto.NotServingReason);
         Assert.Null(await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+
+        // Phase 0: when the plan cannot be read, serving truth says
+        // plan_unreadable — never a false "not in your plan" claim.
+        _entitlements.ThrowOnRead = true;
+        var unreadable = Assert.Single((await Service().ListDomainsAsync()).Value!);
+        Assert.False(unreadable.IsServing);
+        Assert.Equal("plan_unreadable", unreadable.NotServingReason);
     }
 
     [Fact]

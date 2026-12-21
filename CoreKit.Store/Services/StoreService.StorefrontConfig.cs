@@ -25,7 +25,10 @@ namespace CoreKit.Store.Services;
 /// a store whose plan drops the key keeps its published theme live on
 /// the public profile; it simply cannot save or publish again until
 /// the key returns. The read is deliberately NOT entitlement-gated —
-/// the owner can always see their own configuration state.
+/// the owner can always see their own configuration state. Cover
+/// visibility is NOT part of this config any more (Phase 0): it rides
+/// the ungated branding replace with the cover picture, so a
+/// downgraded shop can always hide/un-hide its cover.
 ///
 /// Publish copies the draft JSON over the published JSON in the same
 /// save. The public profile (StoreResolver) projects ONLY the
@@ -75,6 +78,20 @@ public sealed partial class StoreService
 
         var draftJson = SerializeThemeConfig(StorefrontThemeRules.Normalize(request.Config));
         var row = await StorefrontConfigRowAsync(store.Id, ct);
+        // Phase 0 concurrency: an editor that loaded the config sends
+        // back the updatedAtUtc/concurrencyStamp it saw; if the row has
+        // moved on, refuse plainly instead of overwriting the other
+        // editor. A first save expecting "nothing yet" (both null is
+        // the legacy shape, so only an explicit expectation is checked
+        // against an existing row).
+        if (row is not null
+            && ((request.ExpectedUpdatedAtUtc is { } expectedAt
+                    && row.UpdatedAtUtc is { } actualAt
+                    && expectedAt.ToUniversalTime() != actualAt)
+                || (request.ExpectedConcurrencyStamp is { } expectedStamp
+                    && expectedStamp != row.ConcurrencyStamp)))
+            return Fail<StorefrontConfigDto>("store.concurrency_conflict",
+                "This shop look was changed somewhere else. Please refresh to see the latest, then make your change again.", 409);
         if (row is not null && row.DraftJson == draftJson)
             return StoreResult<StorefrontConfigDto>.Success(ToStorefrontConfigDto(row)); // no change
 
@@ -87,9 +104,12 @@ public sealed partial class StoreService
             };
             _db.StorefrontConfigs.Add(row);
         }
+        var beforeDraft = ParseThemeConfig(row.DraftJson);
         row.DraftJson = draftJson;
+        row.DraftUpdatedAtUtc = UtcNow;
         Touch(row);
-        StageAudit(store, "store.storefront_draft_saved", null);
+        StageAudit(store, "store.storefront_draft_saved",
+            $"Draft look: {DescribeTheme(beforeDraft)} -> {DescribeTheme(ParseThemeConfig(draftJson))}.");
         if (await TrySaveAsync<StorefrontConfigDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Storefront theme draft saved for store {StoreId} of tenant {TenantId}.", store.Id, tenantId);
         return StoreResult<StorefrontConfigDto>.Success(ToStorefrontConfigDto(row));
@@ -114,9 +134,13 @@ public sealed partial class StoreService
         if (row.PublishedJson == row.DraftJson)
             return StoreResult<StorefrontConfigDto>.Success(ToStorefrontConfigDto(row)); // already live
 
+        var beforePublished = ParseThemeConfig(row.PublishedJson);
+        row.PreviousPublishedJson = row.PublishedJson;
         row.PublishedJson = row.DraftJson;
+        row.PublishedAtUtc = UtcNow;
         Touch(row);
-        StageAudit(store, "store.storefront_published", null);
+        StageAudit(store, "store.storefront_published",
+            $"Published look: {DescribeTheme(beforePublished)} -> {DescribeTheme(ParseThemeConfig(row.PublishedJson))}.");
         if (await TrySaveAsync<StorefrontConfigDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Storefront theme published for store {StoreId} of tenant {TenantId}.", store.Id, tenantId);
         return StoreResult<StorefrontConfigDto>.Success(ToStorefrontConfigDto(row));
@@ -136,21 +160,67 @@ public sealed partial class StoreService
         => row is null
             ? new StorefrontConfigDto(null, null, null)
             : new StorefrontConfigDto(
-                ParseThemeConfig(row.DraftJson), ParseThemeConfig(row.PublishedJson), row.UpdatedAtUtc);
+                ParseThemeConfig(row.DraftJson), ParseThemeConfig(row.PublishedJson), row.UpdatedAtUtc,
+                row.DraftUpdatedAtUtc, row.PublishedAtUtc,
+                ParseThemeConfig(row.PreviousPublishedJson), row.ConcurrencyStamp);
+
+    private static string DescribeTheme(StorefrontThemeConfig? config)
+        => config is null
+            ? "standard look"
+            : $"{config.Template}/{config.PrimaryColor}/{config.AccentColor}";
 
     internal static string SerializeThemeConfig(StorefrontThemeConfig config)
         => JsonSerializer.Serialize(config, ThemeJsonOptions);
 
-    /// <summary>Parses a stored config back; unparseable ⇒ null (the
-    /// public profile then renders the default look — a corrupt row can
-    /// never break the storefront). Internal: StoreResolver uses it for
-    /// the public projection.</summary>
+    /// <summary>Parses a stored config back TOLERANTLY (Phase 0/1):
+    /// unknown future members are ignored, missing optional members
+    /// fall back per-field, legacy inert members (showCover/
+    /// showBranches, hours/branches/contact section positions) are
+    /// dropped, and an off-vocabulary value falls back for that field
+    /// only — a future field or a legacy row must never silently
+    /// reset the whole theme to the default look. Only a document
+    /// that is not a JSON object at all answers null (the public
+    /// profile then renders the default look). Internal: StoreResolver
+    /// uses it for the public projection.</summary>
     internal static StorefrontThemeConfig? ParseThemeConfig(string? json)
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
         try
         {
-            return JsonSerializer.Deserialize<StorefrontThemeConfig>(json, ThemeJsonOptions);
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
+            var root = document.RootElement;
+            string? Text(string name) =>
+                root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()?.Trim().ToLowerInvariant() : null;
+            bool Flag(string name, bool fallback) =>
+                root.TryGetProperty(name, out var value)
+                && value.ValueKind is JsonValueKind.True or JsonValueKind.False
+                    ? value.GetBoolean() : fallback;
+            var template = Text("template");
+            var primary = Text("primaryColor");
+            var accent = Text("accentColor");
+            var sections = new List<string>();
+            if (root.TryGetProperty("sectionOrder", out var order)
+                && order.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in order.EnumerateArray())
+                {
+                    if (entry.ValueKind != JsonValueKind.String) continue;
+                    var section = entry.GetString()?.Trim().ToLowerInvariant();
+                    if (section is not null
+                        && StorefrontThemeRules.Sections.Contains(section)
+                        && !sections.Contains(section))
+                        sections.Add(section);
+                }
+            }
+            return new StorefrontThemeConfig(
+                template is not null && StorefrontThemeRules.Templates.Contains(template) ? template : "modern",
+                primary is not null && StorefrontThemeRules.Colors.Contains(primary) ? primary : "green",
+                accent is not null && StorefrontThemeRules.Colors.Contains(accent) ? accent : "saffron-dark",
+                Flag("showHours", true), Flag("showAbout", true),
+                sections.Count > 0 ? sections : StorefrontThemeConfig.DefaultSectionOrder,
+                StorefrontThemeRules.CurrentVersion);
         }
         catch (JsonException)
         {

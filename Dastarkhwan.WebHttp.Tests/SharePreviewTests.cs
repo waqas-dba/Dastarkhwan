@@ -195,6 +195,43 @@ public sealed class SharePreviewTests
     }
 
     [Fact]
+    public void Builder_favicon_comes_from_logo_hidden_cover_stays_hidden_and_socials_join_json_ld()
+    {
+        var profile = new StorePublicProfileDto(
+            "pizza-hut", "Pizza Hut", null, "Hot and fresh.", null,
+            "/media/files/logo.png", "/media/files/cover.jpg",
+            null, null, null, true, [],
+            Email: "hello@pizza.example",
+            FacebookUrl: "https://www.facebook.com/pizzahut",
+            ShowCover: false);
+        var tags = SharePreviewTagBuilder.ForStore(
+            profile, null, "https://dastarkhwan.example", "/s/pizza-hut");
+        // Favicon is the logo, absolute; the hidden cover is not the
+        // share image either.
+        Assert.Equal("https://dastarkhwan.example/media/files/logo.png", tags.FaviconUrl);
+        Assert.Equal("https://dastarkhwan.example/media/files/logo.png", tags.ImageUrl);
+        Assert.Contains("\"sameAs\":[\"https://www.facebook.com/pizzahut\"]", tags.JsonLd);
+        Assert.Contains("\"email\":\"hello@pizza.example\"", tags.JsonLd);
+        var block = SharePreviewTagBuilder.RenderMetaBlock(tags);
+        Assert.Contains(
+            "<link rel=\"icon\" href=\"https://dastarkhwan.example/media/files/logo.png\" />", block);
+
+        // Shell injection replaces the platform favicon with the shop's.
+        var shell = "<html><head><title>Dastarkhwan</title>" +
+                    "<link rel=\"icon\" href=\"/favicon.ico\" /></head><body></body></html>";
+        var html = SharePreviewTagBuilder.InjectIntoShell(shell, tags);
+        Assert.DoesNotContain("/favicon.ico", html);
+        Assert.Contains("rel=\"icon\" href=\"https://dastarkhwan.example/media/files/logo.png\"", html);
+
+        // No logo: no shop favicon claim; brand/table stay generic.
+        var noLogo = SharePreviewTagBuilder.ForStore(
+            profile with { LogoUrl = null }, null, "https://dastarkhwan.example", "/s/pizza-hut");
+        Assert.Null(noLogo.FaviconUrl);
+        Assert.Null(SharePreviewTagBuilder.Brand("https://x.example", "/").FaviconUrl);
+        Assert.Null(SharePreviewTagBuilder.Table("https://x.example", "/t/abc").FaviconUrl);
+    }
+
+    [Fact]
     public void Shell_injection_replaces_title_and_static_meta_without_duplicates()
     {
         var shell = "<html><head><title>Dastarkhwan</title>" +

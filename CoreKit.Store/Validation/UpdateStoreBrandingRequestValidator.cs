@@ -17,10 +17,10 @@ public sealed class UpdateStoreBrandingRequestValidator : AbstractValidator<Upda
     {
         RuleFor(request => request.LogoUrl)
             .Must(url => StoreService.IsAcceptableBrandingUrl(url))
-            .WithMessage("Logo and cover must be uploaded pictures or absolute https URLs.");
+            .WithMessage("Logo and cover must be pictures uploaded to your own shop.");
 
         RuleFor(request => request.CoverUrl)
             .Must(url => StoreService.IsAcceptableBrandingUrl(url))
-            .WithMessage("Logo and cover must be uploaded pictures or absolute https URLs.");
+            .WithMessage("Logo and cover must be pictures uploaded to your own shop.");
     }
 }

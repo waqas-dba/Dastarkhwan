@@ -117,7 +117,7 @@ public sealed class StoreRequestValidatorTests
     {
         var result = _branding.Validate(new UpdateStoreBrandingRequest("http://example.com/logo.png", null));
         Assert.False(result.IsValid);
-        Assert.Equal("Logo and cover must be uploaded pictures or absolute https URLs.", result.Errors[0].ErrorMessage);
+        Assert.Equal("Logo and cover must be pictures uploaded to your own shop.", result.Errors[0].ErrorMessage);
     }
 
     [Fact]

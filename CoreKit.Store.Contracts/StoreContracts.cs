@@ -60,7 +60,17 @@ public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
     // main store pin. Written only through PUT /store/location.
     decimal? Latitude = null, decimal? Longitude = null,
     // MVP-20 write-safety stamp (appended).
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Store customization Phase 1 (2026-12-21), appended: social identity
+    // links + the customer announcement (ungated identity/communication,
+    // written through the profile replace) and cover visibility, which
+    // now lives with the cover picture itself on the branding replace
+    // (immediate, ungated — the same regime as the image, ending the
+    // split-brain where visibility was entitlement-gated draft/publish).
+    string? FacebookUrl = null, string? InstagramUrl = null,
+    string? TiktokUrl = null, string? YoutubeUrl = null,
+    string? AnnouncementText = null, bool AnnouncementEnabled = false,
+    DateTime? AnnouncementEndsAtUtc = null, bool ShowCover = true);
 
 /// <summary>Creates the tenant's one store (D-048). Slug is optional: when omitted it is
 /// derived from the name; when supplied it is normalized the same way. The store starts
@@ -76,12 +86,29 @@ public sealed record UpdateStoreProfileRequest(string Name, string? DescriptionS
     string? DefaultCurrency, string? DefaultLocale, bool IsPublic, StoreBusinessType? BusinessType = null,
     // MVP-20: when supplied, a stale editor gets 409 instead of wiping
     // fields another tab just saved.
-    Guid? ExpectedConcurrencyStamp = null);
+    Guid? ExpectedConcurrencyStamp = null,
+    // Store customization Phase 1 (2026-12-21), appended: social links
+    // (domain-validated, ungated) and the announcement line (at most 80
+    // characters, on/off, optional auto-off instant; ungated). Full-
+    // replace like every profile field: an omitted/null link clears it,
+    // AnnouncementEnabled omitted reads false.
+    string? FacebookUrl = null, string? InstagramUrl = null,
+    string? TiktokUrl = null, string? YoutubeUrl = null,
+    string? AnnouncementText = null, bool AnnouncementEnabled = false,
+    DateTime? AnnouncementEndsAtUtc = null);
 
-/// <summary>Branding replace: logo/cover are URL references — either an absolute
-/// https URL or one of the platform's own uploaded media URLs
-/// ("/media/files/{scope}/{guid}.{ext}", the POST /media/upload result, D-137/D-146B).</summary>
-public sealed record UpdateStoreBrandingRequest(string? LogoUrl, string? CoverUrl);
+/// <summary>Branding replace: logo/cover must be the tenant's OWN uploaded
+/// media ("/media/files/{ownTenantScope}/{guid}.{ext}", the POST
+/// /media/upload result) — external https URLs and another tenant's media
+/// are refused for any NEW value (store customization Phase 0, 2026-12-21;
+/// a value already stored unchanged is grandfathered so a legacy external
+/// logo never traps the owner out of saving). ShowCover is cover
+/// VISIBILITY, deliberately on this same immediate, ungated replace as
+/// the cover picture itself: null keeps the current visibility (older
+/// clients that only replace pictures), an explicit true/false applies
+/// at once. It is no longer part of the entitlement-gated theme draft.</summary>
+public sealed record UpdateStoreBrandingRequest(string? LogoUrl, string? CoverUrl,
+    bool? ShowCover = null);
 
 /// <summary>Changes the store's public slug. The previous slug is kept as a permanent
 /// alias (STO_StoreSlugAliases) so printed links and QR codes survive the change; an
@@ -947,7 +974,11 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // carries: a customer who ordered before closing still sends
     // the handoff after closing. One composed boolean, legs never
     // travel (the Channels discipline). Default false fail-closed.
-    bool WhatsAppHandoffEnabled = false);
+    bool WhatsAppHandoffEnabled = false,
+    // Store customization Phase 0 (2026-12-21): the branch's OWN public
+    // email copy joins the allow-list (collected for years, never
+    // projected). Null when the branch has none; no store fallback.
+    string? Email = null);
 
 /// <summary>
 /// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by
@@ -958,9 +989,12 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
 /// store answers to now), the digital-menu entitlement projected as one
 /// visibility boolean, and the public branch list (Active branches only,
 /// main first). The allow-list is literal: even fields that are public in
-/// spirit — the store's email, its default locale — are NOT in
+/// spirit — its default locale — are NOT in
 /// §D.10's enumeration and are not projected; adding one means amending the
-/// allow-list and its field-set test together. Q-16 (L10-10) amended the
+/// allow-list and its field-set test together. Store customization
+/// Phase 0+1 (2026-12-21) amended it for the store email, social links,
+/// the live announcement line and cover visibility (appended fields).
+/// Q-16 (L10-10) amended the
 /// allow-list for the store currency alone (display seam: prices must be
 /// statable before a menu exists; still PKR-only). Never present: tenant/store/
 /// branch Guids, lifecycle state, audit or actor data, entitlement legs or
@@ -999,7 +1033,18 @@ public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusine
     // constructions honest.
     string Currency = "PKR",
     bool HasPublishedPrivacyPolicy = false,
-    bool HasPublishedOrderingTerms = false);
+    bool HasPublishedOrderingTerms = false,
+    // Store customization Phase 0+1 (2026-12-21) allow-list amendment:
+    // the store's public email, its social identity links (only the
+    // ones the owner filled), the announcement line ONLY while it is
+    // switched on and not past its auto-off instant (the server
+    // evaluates expiry — a disabled/expired announcement projects
+    // null, and the switch/expiry themselves never travel), and cover
+    // visibility beside the cover picture it governs.
+    string? Email = null,
+    string? FacebookUrl = null, string? InstagramUrl = null,
+    string? TiktokUrl = null, string? YoutubeUrl = null,
+    string? AnnouncementText = null, bool ShowCover = true);
 
 public enum CustomerPolicyKind { PrivacyPolicy = 0, OrderingTerms = 1 }
 
@@ -1171,52 +1216,75 @@ public interface IStorePublicLookup
 }
 
 /// <summary>
-/// One storefront theme configuration (completion program, A5a): a
-/// closed, allow-listed design choice set — NEVER arbitrary CSS, JS,
-/// hex colours, fonts or markup (the planning package §18 rule). The
-/// template names one of the storefront's curated layouts; the colours
-/// name contrast-verified palette entries; the four booleans toggle
-/// whole sections; SectionOrder is the tenant's ordering of the five
-/// known sections (a subset is allowed — an omitted section keeps its
-/// default position after the listed ones, as the storefront renders
-/// it). Every value is validated against
-/// <see cref="StorefrontThemeRules"/> at the service boundary; anything
-/// outside the allow-list is a canonical store.validation error.
+/// One storefront theme configuration (completion program, A5a; store
+/// customization Phase 0+1, 2026-12-21): a closed, allow-listed design
+/// choice set — NEVER arbitrary CSS, JS, hex colours, fonts or markup.
+/// The template names one of the storefront's curated layouts; the
+/// colours name contrast-verified palette entries; ShowHours/ShowAbout
+/// toggle whole sections; SectionOrder orders the two sections whose
+/// order the storefront genuinely renders (menu and about — the former
+/// hours/branches/contact positions and the showBranches switch were
+/// stored fiction with no consumer and are removed from the contract;
+/// old stored JSON carrying them still parses, the extra members are
+/// ignored and the inert positions filtered). Cover visibility is NOT
+/// here any more: it lives with the cover picture on the branding
+/// replace (immediate, ungated, like the image itself).
+/// V is the config schema version (1). Readers tolerate unknown future
+/// members and missing optional members per-field: a future field must
+/// never silently reset a shop's theme to the default look. Every value
+/// is validated against <see cref="StorefrontThemeRules"/> at the
+/// service boundary on WRITE; anything outside the allow-list is a
+/// canonical store.validation error.
 /// </summary>
-public sealed record StorefrontThemeConfig(string Template, string PrimaryColor, string AccentColor,
-    bool ShowCover, bool ShowHours, bool ShowAbout, bool ShowBranches,
-    IReadOnlyList<string> SectionOrder);
+public sealed record StorefrontThemeConfig(string Template = "modern",
+    string PrimaryColor = "green", string AccentColor = "saffron-dark",
+    bool ShowHours = true, bool ShowAbout = true,
+    IReadOnlyList<string>? SectionOrder = null, int V = 1)
+{
+    /// <summary>The order every reader falls back to when a stored or
+    /// supplied config lists no sections.</summary>
+    public static readonly IReadOnlyList<string> DefaultSectionOrder = new[] { "menu", "about" };
+}
 
 /// <summary>
 /// The theme allow-list and its one validation funnel (A5a): the sets
 /// below are the COMPLETE design vocabulary a tenant may choose from.
-/// Validation is total and side-effect-free (the BranchHoursEvaluator /
-/// GeoDistance precedent: pure shared logic in Contracts). Matching is
+/// Validation is total and side-effect-free. Matching is
 /// case-insensitive and the service stores the normalized (lowercase)
-/// form, so "Modern" and "modern" are one value, never two spellings of
-/// a config. SectionOrder entries must be distinct members of
-/// <see cref="Sections"/>; an empty order is invalid (a config that
-/// orders nothing is a data-entry error, not a choice).
+/// form. SectionOrder entries must be distinct members of
+/// <see cref="Sections"/> (menu/about only — the truthful set); an
+/// omitted/empty order defaults to menu/about (optional-member
+/// tolerance, Phase 0) instead of failing or resetting the theme.
 /// </summary>
 public static class StorefrontThemeRules
 {
+    /// <summary>The only config schema version this build writes.</summary>
+    public const int CurrentVersion = 1;
+
     public static readonly IReadOnlySet<string> Templates =
         new HashSet<string>(StringComparer.Ordinal) { "classic", "modern" };
 
+    // Phase 1 (2026-12-21): navy/plum/rust/olive join the curated,
+    // contrast-measured palette (FE tokens carry the AA ratios).
     public static readonly IReadOnlySet<string> Colors =
-        new HashSet<string>(StringComparer.Ordinal) { "green", "teal", "maroon", "charcoal", "saffron-dark" };
+        new HashSet<string>(StringComparer.Ordinal)
+        { "green", "teal", "maroon", "charcoal", "saffron-dark", "navy", "plum", "rust", "olive" };
 
     public static readonly IReadOnlySet<string> Sections =
-        new HashSet<string>(StringComparer.Ordinal) { "menu", "about", "hours", "branches", "contact" };
+        new HashSet<string>(StringComparer.Ordinal) { "menu", "about" };
+
+    private const string ColorList = "green, teal, maroon, charcoal, saffron-dark, navy, plum, rust, olive";
 
     /// <summary>Returns the config with every value normalized to its
-    /// canonical lowercase spelling. Callers validate first; values that
-    /// fail validation normalize to their trimmed lowercase form anyway
-    /// (harmless — the config is rejected, never stored).</summary>
+    /// canonical lowercase spelling and V stamped to the current
+    /// version. Callers validate first.</summary>
     public static StorefrontThemeConfig Normalize(StorefrontThemeConfig config) => new(
         NormalizeValue(config.Template), NormalizeValue(config.PrimaryColor), NormalizeValue(config.AccentColor),
-        config.ShowCover, config.ShowHours, config.ShowAbout, config.ShowBranches,
-        (config.SectionOrder ?? Array.Empty<string>()).Select(NormalizeValue).ToArray());
+        config.ShowHours, config.ShowAbout,
+        config.SectionOrder is { Count: > 0 }
+            ? config.SectionOrder.Select(NormalizeValue).ToArray()
+            : StorefrontThemeConfig.DefaultSectionOrder,
+        CurrentVersion);
 
     private static string NormalizeValue(string? value) => value?.Trim().ToLowerInvariant() ?? string.Empty;
 
@@ -1225,22 +1293,24 @@ public static class StorefrontThemeRules
     public static string? Validate(StorefrontThemeConfig? config)
     {
         if (config is null) return "A theme configuration is required.";
+        if (config.V is not (0 or CurrentVersion))
+            return "This shop look was saved by a newer version. Please refresh and try again.";
         var normalized = Normalize(config);
         if (!Templates.Contains(normalized.Template))
             return "The theme template must be one of: classic, modern.";
         if (!Colors.Contains(normalized.PrimaryColor))
-            return "The primary colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
+            return $"The primary colour must be one of: {ColorList}.";
         if (!Colors.Contains(normalized.AccentColor))
-            return "The accent colour must be one of: green, teal, maroon, charcoal, saffron-dark.";
-        if (config.SectionOrder is null || config.SectionOrder.Count == 0)
-            return "The section order must list at least one section.";
-        if (config.SectionOrder.Count > Sections.Count)
+            return $"The accent colour must be one of: {ColorList}.";
+        // An omitted/empty order is an optional member: Normalize
+        // fills the default menu/about order (Phase 0 tolerance).
+        if (config.SectionOrder is { Count: > 0 } && config.SectionOrder.Count > Sections.Count)
             return "The section order may list each section at most once.";
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var section in normalized.SectionOrder)
+        foreach (var section in normalized.SectionOrder!)
         {
             if (!Sections.Contains(section))
-                return "The section order may only contain: menu, about, hours, branches, contact.";
+                return "The section order may only contain: menu, about.";
             if (!seen.Add(section))
                 return "The section order may list each section at most once.";
         }
@@ -1249,21 +1319,121 @@ public static class StorefrontThemeRules
 }
 
 /// <summary>
+/// Social identity links (store customization Phase 1, 2026-12-21):
+/// optional, ungated, domain-validated. Each link must be an https URL
+/// on its own platform's host (the bare domain or a subdomain such as
+/// www/m) naming a page/profile path — never another site, never a
+/// lookalike host, never credentials or a custom port. Blank clears.
+/// </summary>
+public static class StoreSocialLinkRules
+{
+    public const int MaxLength = 500;
+
+    public static string? Validate(string? facebookUrl, string? instagramUrl,
+        string? tiktokUrl, string? youtubeUrl)
+        => ValidateOne(facebookUrl, "Facebook", "facebook.com")
+           ?? ValidateOne(instagramUrl, "Instagram", "instagram.com")
+           ?? ValidateOne(tiktokUrl, "TikTok", "tiktok.com")
+           // youtu.be is YouTube's own short host (the frontend already
+           // allowed it; parity — a shared video/channel link pasted
+           // from the app must not be refused here).
+           ?? ValidateOne(youtubeUrl, "YouTube", "youtube.com", "youtu.be");
+
+    private static string? ValidateOne(string? value, string label, params string[] domains)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var clean = value.Trim();
+        var message = $"The {label} link must be a link to your {label} page, like https://www.{domains[0]}/yourshop.";
+        if (clean.Length > MaxLength) return message;
+        if (!Uri.TryCreate(clean, UriKind.Absolute, out var uri)) return message;
+        if (uri.Scheme != Uri.UriSchemeHttps) return message;
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !uri.IsDefaultPort) return message;
+        var host = uri.Host.ToLowerInvariant();
+        if (!domains.Any(domain => host == domain
+                || host.EndsWith("." + domain, StringComparison.Ordinal))) return message;
+        // A bare platform homepage names no shop; require a page path
+        // (a query-only profile link such as facebook.com/profile.php
+        // still carries that path).
+        if (uri.AbsolutePath is "/" or "") return message;
+        return null;
+    }
+}
+
+/// <summary>The customer announcement line (Phase 1): one short plain
+/// message, at most 80 characters. The switch and auto-off instant are
+/// evaluated server-side for the public projection.</summary>
+public static class StoreAnnouncementRules
+{
+    public const int MaxLength = 80;
+
+    public static string? Validate(string? text, bool enabled)
+    {
+        var clean = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+        if (clean is { Length: > MaxLength })
+            return $"The message for customers must be at most {MaxLength} characters.";
+        if (enabled && clean is null)
+            return "Write the message for customers first, then switch it on.";
+        return null;
+    }
+
+    /// <summary>The line customers may see at an instant: the trimmed
+    /// text only while switched on and before the auto-off instant
+    /// (at the instant itself it is already off); otherwise null.</summary>
+    public static string? LiveText(string? text, bool enabled, DateTime? endsAtUtc, DateTime utcInstant)
+    {
+        if (!enabled || string.IsNullOrWhiteSpace(text)) return null;
+        if (endsAtUtc is { } ends && utcInstant >= ends) return null;
+        return text.Trim();
+    }
+}
+
+/// <summary>
 /// The tenant-plane read of the store's theme state (A5a): the working
 /// DRAFT and the live PUBLISHED config side by side (either may be null —
-/// no config row exists until the first draft save), plus the last
-/// change instant. This shape is tenant-plane only (store.view); the
-/// public profile projects ONLY <see cref="Published"/> (as
-/// StorePublicProfileDto.Theme) — the draft never leaves this surface.
+/// no config row exists until the first draft save), the last change
+/// instant, and — Phase 0 (2026-12-21) — the draft/publish timestamps,
+/// the previously published config (one step of history, kept so the
+/// owner can see what the look was before the last publish) and the
+/// row's concurrency stamp for stale-save refusal. Tenant-plane only
+/// (store.view); the public profile projects ONLY
+/// <see cref="Published"/> — draft and history never leave this surface.
 /// </summary>
 public sealed record StorefrontConfigDto(StorefrontThemeConfig? Draft, StorefrontThemeConfig? Published,
-    DateTime? UpdatedAtUtc);
+    DateTime? UpdatedAtUtc,
+    DateTime? DraftUpdatedAtUtc = null, DateTime? PublishedAtUtc = null,
+    StorefrontThemeConfig? PreviousPublished = null, Guid? ConcurrencyStamp = null);
 
 /// <summary>The draft-save body (A5a): PUT /store/storefront-config/draft
 /// carries { config } — one full theme config, validated against the
-/// allow-list as a whole (full-replace semantics, like every dedicated
-/// Store operation).</summary>
-public sealed record SaveStorefrontConfigDraftRequest(StorefrontThemeConfig Config);
+/// allow-list as a whole (full-replace semantics). Phase 0 concurrency:
+/// the editor sends back the updatedAtUtc and/or concurrencyStamp it
+/// loaded (ExpectedUpdatedAtUtc / ExpectedConcurrencyStamp); when the
+/// stored row has moved on since, the save is refused as a plain 409
+/// conflict instead of silently overwriting the other editor's work.
+/// Omitting both keeps the pre-Phase-0 last-write-wins behaviour for
+/// older clients.</summary>
+public sealed record SaveStorefrontConfigDraftRequest(StorefrontThemeConfig Config,
+    DateTime? ExpectedUpdatedAtUtc = null, Guid? ExpectedConcurrencyStamp = null);
+
+/// <summary>
+/// Branding media reference seam for the host media surface (Phase 0,
+/// 2026-12-21): deleting an uploaded file that is the shop's live logo
+/// or cover must not dangle the reference. The media endpoint asks
+/// whether a media URL is referenced, and — for a caller holding
+/// store.manage — clears the reference in the same act as the delete.
+/// Trusted server callers only; tenant id comes from the resolved
+/// tenant context, never request data.
+/// </summary>
+public interface IStoreBrandingMediaReferences
+{
+    /// <summary>True when the tenant's store logo or cover currently
+    /// references this exact media URL.</summary>
+    Task<bool> IsBrandingMediaReferencedAsync(Guid tenantId, string mediaUrl, CancellationToken ct = default);
+
+    /// <summary>Clears logo/cover references to this exact media URL
+    /// (audited); true when something was cleared. Idempotent.</summary>
+    Task<bool> ClearBrandingMediaReferenceAsync(Guid tenantId, string mediaUrl, CancellationToken ct = default);
+}
 
 /// <summary>The lifecycle of one custom domain (A5b): Pending (registered,
 /// waiting for the DNS TXT proof) → Verified (the proof was seen) →
@@ -1289,6 +1459,8 @@ public sealed record StoreDomainDto(Guid Id, string Host, StoreDomainStatus Stat
     // signal; NotServingReason is a stable code when it is false:
     // pending_verification | not_primary | store_not_active |
     // store_not_public | tenant_not_active | not_entitled |
+    // plan_unreadable (Phase 0: the plan could not be checked — never
+    // reported as not_entitled) |
     // ownership_lapsed (Q-08: proof absent past the grace window).
     bool IsServing = false, string? NotServingReason = null,
     // Q-08 (L4-07) ownership revalidation truth, additive:

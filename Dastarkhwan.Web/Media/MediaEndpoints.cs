@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using CoreKit.Access.Contracts;
+using CoreKit.Store.Contracts;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Endpoints;
 using Dastarkhwan.Web.ErrorHandling;
@@ -48,7 +49,11 @@ namespace Dastarkhwan.Web.Media;
 /// images: the platform keeps no reference count, and one uploaded file
 /// may legitimately be referenced from several places (logo and cover,
 /// several products) — deleting on replace could break a live reference.
-/// Explicit delete is the safe cleanup path.
+/// Explicit delete is the safe cleanup path. Phase 0 (2026-12-21):
+/// deleting the file that is the shop's live logo/cover clears that
+/// reference in the same act (store.manage required for that leg), so
+/// the storefront never dangles a deleted picture; if the reference
+/// cannot be cleared the file is kept and the refusal is plain.
 /// </summary>
 public static class MediaEndpoints
 {
@@ -313,17 +318,40 @@ public static class MediaEndpoints
         }).AllowAnonymous();
 
         app.MapDelete("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
-            IFileStorage storage, ICurrentTenant tenant, IBranchAccessGuard permissions, CancellationToken ct) =>
+            IFileStorage storage, ICurrentTenant tenant, IBranchAccessGuard permissions,
+            IStoreBrandingMediaReferences branding, CancellationToken ct) =>
         {
             // Own-tenant scope only, strict file shape — every other answer
             // is the identical 404 (foreign scope ≡ missing file).
             if (!IsHexScope(tenantScope) || !IsGuidFileName(fileName)
                 || !string.Equals(tenantScope, tenant.RequiredId.ToString("N"), StringComparison.Ordinal))
                 return Results.NotFound();
-            var allowed = await permissions.HasTenantPermissionAsync("store.manage", fresh: true, ct)
+            var canManageStore = await permissions.HasTenantPermissionAsync("store.manage", fresh: true, ct);
+            var allowed = canManageStore
                 || await permissions.HasTenantPermissionAsync("catalog.manage", fresh: true, ct)
                 || await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: true, ct);
             if (!allowed) return Results.Forbid();
+            // Phase 0 dangling-reference guard: a live logo/cover file
+            // is cleared from the shop in the same act (store.manage
+            // leg); without it, or if clearing fails, the file stays.
+            var mediaUrl = $"/media/files/{tenantScope}/{fileName}";
+            try
+            {
+                if (await branding.IsBrandingMediaReferencedAsync(tenant.RequiredId, mediaUrl, ct))
+                {
+                    if (!canManageStore)
+                        return Problem("media.in_use",
+                            "This picture is your shop logo or cover. Ask someone who can manage the shop to remove it there first.",
+                            StatusCodes.Status409Conflict);
+                    await branding.ClearBrandingMediaReferenceAsync(tenant.RequiredId, mediaUrl, ct);
+                }
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                return Problem("media.in_use",
+                    "This picture is used by your shop and could not be removed just now. Please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            }
             await storage.DeleteAsync($"{tenantScope}/{fileName}", ct);
             // Q-15a: variants die with their original.
             foreach (var width in MediaImageVariants.Widths)

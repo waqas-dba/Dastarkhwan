@@ -39,6 +39,7 @@ public static class StoreServiceCollectionExtensions
         services.AddValidatorsFromAssemblyContaining<CreateStoreRequestValidator>();
         services.AddScoped<StoreService>();
         services.AddScoped<IStoreService>(sp => sp.GetRequiredService<StoreService>());
+        services.AddScoped<IStoreBrandingMediaReferences>(sp => sp.GetRequiredService<StoreService>());
         services.AddScoped<CoreKit.Store.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<StoreService>());
         services.AddScoped<StoreResolver>();
         services.AddScoped<StoreBranchFactsReader>();

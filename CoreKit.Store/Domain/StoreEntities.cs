@@ -34,6 +34,26 @@ public sealed class Store
     public string? WhatsAppNumber { get; set; }
     public string? Email { get; set; }
     public string? WebsiteUrl { get; set; }
+    /// <summary>Social identity links (store customization Phase 1,
+    /// 2026-12-21): optional, ungated, domain-validated per platform
+    /// (StoreSocialLinkRules), projected publicly when filled.</summary>
+    public string? FacebookUrl { get; set; }
+    public string? InstagramUrl { get; set; }
+    public string? TiktokUrl { get; set; }
+    public string? YoutubeUrl { get; set; }
+    /// <summary>The customer announcement line (Phase 1): plain text,
+    /// at most 80 characters, shown publicly only while
+    /// <see cref="AnnouncementEnabled"/> and before
+    /// <see cref="AnnouncementEndsAtUtc"/> (server-evaluated expiry).
+    /// Ungated operational communication, like the contacts.</summary>
+    public string? AnnouncementText { get; set; }
+    public bool AnnouncementEnabled { get; set; }
+    public DateTime? AnnouncementEndsAtUtc { get; set; }
+    /// <summary>Cover visibility (Phase 0): lives with the cover
+    /// picture on the branding replace — immediate and ungated, the
+    /// same regime as the image. Default true; the migration carries
+    /// a previously published theme's showCover=false across.</summary>
+    public bool ShowCover { get; set; } = true;
     /// <summary>The store's ONE primary location marker (map editor,
     /// 2026-12-16): both coordinates null (not placed yet) or both set,
     /// range-validated in the service and by check constraints, exactly
@@ -429,6 +449,11 @@ public sealed class StorefrontConfig
     /// has been published. This is the ONLY theme state the public
     /// profile ever projects.</summary>
     public string? PublishedJson { get; set; }
+    /// <summary>One step of history (Phase 0): the config that was
+    /// live before the most recent publish, tenant-plane only.</summary>
+    public string? PreviousPublishedJson { get; set; }
+    public DateTime? DraftUpdatedAtUtc { get; set; }
+    public DateTime? PublishedAtUtc { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }

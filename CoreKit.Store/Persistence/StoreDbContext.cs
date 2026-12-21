@@ -66,6 +66,9 @@ public sealed class StoreDbContext : DbContext
                     "\"Latitude\" IS NULL OR (CAST(\"Latitude\" AS NUMERIC) >= -90 AND CAST(\"Latitude\" AS NUMERIC) <= 90)");
                 t.HasCheckConstraint("CK_STO_Stores_LongitudeRange",
                     "\"Longitude\" IS NULL OR (CAST(\"Longitude\" AS NUMERIC) >= -180 AND CAST(\"Longitude\" AS NUMERIC) <= 180)");
+                // Announcement line cap (Phase 1), restated as a backstop.
+                t.HasCheckConstraint("CK_STO_Stores_AnnouncementLength",
+                    "\"AnnouncementText\" IS NULL OR length(\"AnnouncementText\") <= 80");
             });
             e.HasKey(x => x.Id);
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
@@ -79,6 +82,12 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.WhatsAppNumber).HasMaxLength(32);
             e.Property(x => x.Email).HasMaxLength(256);
             e.Property(x => x.WebsiteUrl).HasMaxLength(500);
+            e.Property(x => x.FacebookUrl).HasMaxLength(500);
+            e.Property(x => x.InstagramUrl).HasMaxLength(500);
+            e.Property(x => x.TiktokUrl).HasMaxLength(500);
+            e.Property(x => x.YoutubeUrl).HasMaxLength(500);
+            e.Property(x => x.AnnouncementText).HasMaxLength(80);
+            e.Property(x => x.ShowCover).HasDefaultValue(true);
             e.Property(x => x.Latitude).HasPrecision(8, 6);
             e.Property(x => x.Longitude).HasPrecision(9, 6);
             e.Property(x => x.DefaultCurrency).HasMaxLength(3).IsRequired();
@@ -375,7 +384,7 @@ public sealed class StoreDbContext : DbContext
             {
                 // F-20: bounded theme JSON (generous cap).
                 t.HasCheckConstraint("CK_STO_StorefrontConfigs_JsonLength",
-                    "(\"DraftJson\" IS NULL OR length(\"DraftJson\") <= 65536) AND (\"PublishedJson\" IS NULL OR length(\"PublishedJson\") <= 65536)");
+                    "(\"DraftJson\" IS NULL OR length(\"DraftJson\") <= 65536) AND (\"PublishedJson\" IS NULL OR length(\"PublishedJson\") <= 65536) AND (\"PreviousPublishedJson\" IS NULL OR length(\"PreviousPublishedJson\") <= 65536)");
             });
             e.HasKey(x => x.Id);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();

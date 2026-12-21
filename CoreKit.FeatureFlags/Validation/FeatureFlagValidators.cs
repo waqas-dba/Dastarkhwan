@@ -33,14 +33,19 @@ public static partial class FeatureFlagShape
         => key is not null && key.Length <= 100 && !IsReservedKey(key)
            && KeyPattern().IsMatch(key);
 
-    /// <summary>Owning-module allowlist. Identity/Access/Tenant are
-    /// deliberately absent: flags must never gate authentication, RLS,
-    /// permission checks or tenant lifecycle (VER-02 governance).</summary>
+    /// <summary>Owning-module allowlist. Access/Tenant are
+    /// deliberately absent: flags must never gate RLS, permission
+    /// checks or tenant lifecycle (VER-02 governance). Identity
+    /// joins for exactly one owner-approved exception
+    /// (2026-12-21): identity.google_sign_in gates the OPTIONAL
+    /// Google sign-in method only — password authentication itself
+    /// is never flag-gated, and unlink/status stay available while
+    /// the flag is off.</summary>
     public static readonly IReadOnlyList<string> OwningModules = new[]
     {
         "Catalog", "Orders", "Delivery", "Payments", "Printing",
         "Store", "Subscription", "FeatureFlags", "Platform",
-        "Notifications",
+        "Notifications", "Identity",
     };
 
     public static bool IsValidEnvironment(string? environment)

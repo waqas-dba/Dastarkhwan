@@ -227,6 +227,20 @@ public static class CentralizedConfiguration
             throw new InvalidOperationException(
                 "Monitoring is partially configured: Monitoring:IngestUrl and Monitoring:IngestKey "
                 + "must both be set (sender on) or both blank (sender off).");
+        // Google sign-in: enabled requires the complete triple.
+        // (Options validation in Identity is the second leg; this
+        // guard fires before service registration, naming keys only.)
+        if (configuration.GetValue<bool>("Identity:Google:Enabled"))
+        {
+            var missing = new[] { "Identity:Google:ClientId", "Identity:Google:ClientSecret",
+                    "Identity:Google:RedirectUri" }
+                .Where(key => string.IsNullOrWhiteSpace(configuration[key]))
+                .ToArray();
+            if (missing.Length > 0)
+                throw new InvalidOperationException(
+                    "Google sign-in is partially configured: Identity:Google:Enabled is true but "
+                    + string.Join(", ", missing) + " is missing.");
+        }
     }
 
     /// <summary>One startup log line naming configured/disabled
@@ -242,6 +256,8 @@ public static class CentralizedConfiguration
             || string.IsNullOrWhiteSpace(configuration["Identity:Captcha:Mode"])
             ? "captcha=off" : "captcha=configured";
         var email = $"email={configuration["Email:Provider"] ?? "Console"}";
-        return $"Integrations: {email}, {push}, {monitoring}, {captcha}.";
+        var google = configuration.GetValue<bool>("Identity:Google:Enabled")
+            ? "google-sign-in=enabled" : "google-sign-in=disabled";
+        return $"Integrations: {email}, {push}, {monitoring}, {captcha}, {google}.";
     }
 }

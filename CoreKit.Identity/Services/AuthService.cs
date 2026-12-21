@@ -168,7 +168,9 @@ public sealed class AuthService : IAuthService
         // password is not counted — it is not a failed attempt.
         if (user.LockoutEnd is { } lockoutEnd && lockoutEnd > now)
         {
-            var lockedCheck = _hasher.Verify(user.PasswordHash, password);
+            // Google-only account (null hash): dummy-hash work keeps
+            // timing identical; the check always fails.
+            var lockedCheck = _hasher.Verify(user.PasswordHash ?? DummyPasswordHash.Value, password);
             if (lockedCheck == PasswordCheckResult.Failed)
                 await _userRepository.RegisterFailedLoginAttemptAsync(
                     user.Id, now, lockoutEnd: now.AddMinutes(_lockoutOptions.DurationMinutes), threshold: _lockoutOptions.Threshold, ct);
@@ -177,7 +179,9 @@ public sealed class AuthService : IAuthService
             return IdentityErrors.InvalidCredentials;
         }
 
-        var check = _hasher.Verify(user.PasswordHash, password);
+        var check = user.PasswordHash is null
+            ? (_hasher.Verify(DummyPasswordHash.Value, password), PasswordCheckResult.Failed).Item2
+            : _hasher.Verify(user.PasswordHash, password);
 
         if (check != PasswordCheckResult.Failed && user.IsActive)
         {
@@ -202,7 +206,7 @@ public sealed class AuthService : IAuthService
             {
                 // Conditional rehash: requires the expected hash and version, so it can never
                 // overwrite a password that changed concurrently, and it never bumps the version.
-                if (check == PasswordCheckResult.SuccessRehashNeeded)
+                if (check == PasswordCheckResult.SuccessRehashNeeded && user.PasswordHash is not null)
                     await _userRepository.TryRehashPasswordAsync(
                         user.Id, user.PasswordHash, user.SecurityVersion, _hasher.Hash(password), now, ct);
 
@@ -449,6 +453,20 @@ public sealed class AuthService : IAuthService
 
         if (user is null || !user.IsActive)
             return IdentityErrors.NotAuthenticated;
+
+        // Google-only account (no password yet): change-password
+        // refuses outright (security review P1-2). A session alone
+        // is NOT proof enough to mint the first password — a
+        // stolen session could then unlink Google and lock the
+        // owner out. The only first-password path is the
+        // verified-email reset flow ('Forgot password'), which is
+        // what the settings UI already presents.
+        if (user.PasswordHash is null)
+        {
+            await _audit.RecordAsync(
+                IdentityAuditEventTypes.CredentialChangeRejected, userId, null, ct);
+            return IdentityErrors.FirstPasswordViaEmailReset;
+        }
 
         // Shape validation after the authentication gate above: current-password
         // failures map to WrongCurrentPassword (the answer the length check here

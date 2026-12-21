@@ -29,7 +29,7 @@ public sealed class PasswordHasher : Interfaces.IPasswordHasher
         return _inner.HashPassword(Subject, password);
     }
 
-    public PasswordCheckResult Verify(string passwordHash, string password)
+    public PasswordCheckResult Verify(string? passwordHash, string password)
     {
         if (string.IsNullOrEmpty(passwordHash) || string.IsNullOrEmpty(password))
             return PasswordCheckResult.Failed;

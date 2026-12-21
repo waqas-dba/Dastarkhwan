@@ -82,4 +82,16 @@ public static class IdentityAuditEventTypes
     /// <summary>B9 (UX-033): the account holder edited their own display
     /// name (tenant or platform profile). UserId is the account itself.</summary>
     public const string ProfileUpdated = "identity.profile_updated";
+
+    // Google sign-in (owner-approved 2026-12-21). AttemptedIdentifier
+    // is always null for these: the provider subject, codes, tokens
+    // and full emails never enter the audit trail or logs.
+    public const string GoogleLoginSucceeded = "identity.google_login_succeeded";
+    public const string GoogleLoginFailed = "identity.google_login_failed";
+    public const string GoogleRegistrationCompleted = "identity.google_registration_completed";
+    public const string GoogleAccountLinked = "identity.google_account_linked";
+    public const string GoogleAccountUnlinked = "identity.google_account_unlinked";
+    /// <summary>Google identity collided with an existing account/link
+    /// and was refused without merging (no-auto-link rule).</summary>
+    public const string GoogleLinkConflict = "identity.google_link_conflict";
 }

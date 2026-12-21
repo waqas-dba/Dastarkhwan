@@ -38,7 +38,9 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Notifications.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Catalog.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts"] = Array.Empty<string>(),
-            ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts", "CoreKit.Shared" },
+            // FeatureFlags.Contracts joins as the third flag consumer
+            // (identity.google_sign_in, owner 2026-12-21): evaluator + key only.
+            ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts", "CoreKit.FeatureFlags.Contracts", "CoreKit.Shared" },
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts", "CoreKit.Shared" }, // shared Database options/policy kernel
             ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
@@ -121,7 +123,7 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj", "CoreKit.Shared/CoreKit.Shared.csproj" },
-            ["CoreKit.Identity/CoreKit.Identity.csproj"] = new[] { "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj", "CoreKit.Shared/CoreKit.Shared.csproj" },
+            ["CoreKit.Identity/CoreKit.Identity.csproj"] = new[] { "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj", "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj", "CoreKit.Shared/CoreKit.Shared.csproj" },
             ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = new[]
             {
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",

@@ -83,7 +83,7 @@ public interface IUserRepository
     /// </summary>
     Task<CredentialUpdateResult> TryChangePasswordAsync(
         Guid userId,
-        string expectedCurrentHash,
+        string? expectedCurrentHash,
         int expectedSecurityVersion,
         string newHash,
         DateTime now,
@@ -115,7 +115,7 @@ public interface IUserRepository
     /// </summary>
     Task<bool> TryRehashPasswordAsync(
         Guid userId,
-        string expectedCurrentHash,
+        string? expectedCurrentHash,
         int expectedSecurityVersion,
         string newHash,
         DateTime now,
@@ -129,7 +129,7 @@ public interface IUserRepository
     Task<CredentialUpdateResult> TryDeactivateAndChangePasswordAsync(
         Guid userId,
         int expectedSecurityVersion,
-        string expectedCurrentHash,
+        string? expectedCurrentHash,
         string newHash,
         DateTime now,
         CancellationToken ct = default);

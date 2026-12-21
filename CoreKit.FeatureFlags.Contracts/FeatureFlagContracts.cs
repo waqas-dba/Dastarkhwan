@@ -320,6 +320,19 @@ public static class KnownFeatureFlags
     /// lookup that can never pass.</summary>
     public const string NotificationsPushDelivery = "notifications.push_delivery";
 
+    /// <summary>Google sign-in for business accounts (third
+    /// consumer, owner-approved 2026-12-21). Identity evaluates
+    /// this key server-side at start/callback/complete/link,
+    /// after the Identity:Google config leg; born dark (Nobody)
+    /// until platform administration releases it with the default
+    /// on (everyone) — Preview assigned businesses cannot include
+    /// a not-yet-authenticated user, so rollout is Nobody ->
+    /// Everyone, and the kill switch stops new Google sign-ins
+    /// without touching password login. Unlink/status stay
+    /// available while it is off. No entitlement dependency:
+    /// sign-in is not a plan feature.</summary>
+    public const string IdentityGoogleSignIn = "identity.google_sign_in";
+
     public static IReadOnlyList<RegisteredFeatureFlag> All { get; } = new[]
     {
         new RegisteredFeatureFlag(
@@ -335,6 +348,14 @@ public static class KnownFeatureFlags
             "Phone alerts (push delivery)",
             "Controls sending phone push alerts for orders, billing, account safety and platform work. Registering a phone, alert preferences and in-app Alerts stay available when this is off; queued alerts stop sending while it is off.",
             "Notifications",
+            EntitlementKeyDependency: null,
+            SupportedEnvironments: new[] { "Development", "Staging", "Production" },
+            IntroducedInRelease: "2026.12.21.1"),
+        new RegisteredFeatureFlag(
+            IdentityGoogleSignIn,
+            "Google sign-in",
+            "Controls Continue with Google for business accounts on the central domain. Password sign-in, disconnecting Google and account settings stay available when this is off.",
+            "Identity",
             EntitlementKeyDependency: null,
             SupportedEnvironments: new[] { "Development", "Staging", "Production" },
             IntroducedInRelease: "2026.12.21.1"),

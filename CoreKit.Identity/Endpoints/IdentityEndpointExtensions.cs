@@ -423,6 +423,11 @@ public static class IdentityEndpointExtensions
         auth.MapGet("/account-deletion-request", async (IAccountDeletionService s, CancellationToken ct) =>
                 (await s.GetOwnAsync(ct)).ToHttpResult())
             .RequireAuthorization();
+
+        // Google sign-in (business accounts, central domain only):
+        // start/callback redirects, mobile completion, link/unlink,
+        // status — all on the identity-auth rate limit.
+        GoogleSignInEndpointExtensions.Map(auth);
     }
 
     private static void MapUsers(RouteGroupBuilder users, string basePath)

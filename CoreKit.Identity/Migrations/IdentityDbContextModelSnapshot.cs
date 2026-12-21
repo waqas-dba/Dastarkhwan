@@ -141,6 +141,51 @@ namespace CoreKit.Identity.Migrations
                     b.ToTable("Identity_EmailVerificationTokens", "identity");
                 });
 
+            modelBuilder.Entity("CoreKit.Identity.Entities.ExternalLogin", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("DisplayNameAtLink")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<string>("EmailAtLink")
+                        .HasMaxLength(320)
+                        .HasColumnType("character varying(320)");
+
+                    b.Property<DateTime?>("LastLoginAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("LinkedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderSubject")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Provider", "ProviderSubject")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_ExternalLogins_Provider_Subject");
+
+                    b.HasIndex("UserId", "Provider")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_ExternalLogins_User_Provider");
+
+                    b.ToTable("Identity_ExternalLogins", "identity");
+                });
+
             modelBuilder.Entity("CoreKit.Identity.Entities.IdentityAuditLog", b =>
                 {
                     b.Property<Guid>("Id")
@@ -306,6 +351,109 @@ namespace CoreKit.Identity.Migrations
                     b.ToTable("Identity_OutboxMessages", "identity");
                 });
 
+            modelBuilder.Entity("CoreKit.Identity.Entities.PendingExternalRegistration", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("BrowserBindingHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int>("CompletionAttempts")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("ConsumedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DisplayName")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<string>("Email")
+                        .HasMaxLength(320)
+                        .HasColumnType("character varying(320)");
+
+                    b.Property<bool>("EmailVerified")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("HostedDomain")
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)");
+
+                    b.Property<string>("Intent")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid?>("LinkUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("NonceHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("NormalizedEmail")
+                        .HasMaxLength(320)
+                        .HasColumnType("character varying(320)");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderSubject")
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)");
+
+                    b.Property<bool>("RememberMe")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("ReturnTo")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("StateHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("TokenHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BrowserBindingHash")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_PendingExternalRegistrations_BrowserBindingHash")
+                        .HasFilter("\"BrowserBindingHash\" IS NOT NULL");
+
+                    b.HasIndex("ExpiresAtUtc");
+
+                    b.HasIndex("StateHash")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_PendingExternalRegistrations_StateHash")
+                        .HasFilter("\"StateHash\" IS NOT NULL");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Identity_PendingExternalRegistrations_TokenHash")
+                        .HasFilter("\"TokenHash\" IS NOT NULL");
+
+                    b.ToTable("Identity_PendingExternalRegistrations", "identity");
+                });
+
             modelBuilder.Entity("CoreKit.Identity.Entities.PlatformRevokedToken", b =>
                 {
                     b.Property<Guid>("Id")
@@ -447,7 +595,6 @@ namespace CoreKit.Identity.Migrations
                         .HasColumnType("character varying(50)");
 
                     b.Property<string>("PasswordHash")
-                        .IsRequired()
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
 
@@ -577,6 +724,17 @@ namespace CoreKit.Identity.Migrations
                 });
 
             modelBuilder.Entity("CoreKit.Identity.Entities.EmailVerificationToken", b =>
+                {
+                    b.HasOne("CoreKit.Identity.Entities.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("CoreKit.Identity.Entities.ExternalLogin", b =>
                 {
                     b.HasOne("CoreKit.Identity.Entities.User", "User")
                         .WithMany()

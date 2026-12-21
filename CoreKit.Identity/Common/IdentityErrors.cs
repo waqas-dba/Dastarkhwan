@@ -123,4 +123,57 @@ public static class IdentityErrors
     /// </summary>
     public static readonly IdentityError AccountLocked = new(
         IdentityErrorKind.Forbidden, "auth.account_locked", "The account is temporarily locked due to too many failed attempts. Please try again later.");
+
+    // ---- Google sign-in (owner-approved 2026-12-21) ----
+
+    /// <summary>Google sign-in is disabled/unconfigured or the
+    /// born-dark flag is off: the surface answers 404, exactly as
+    /// if the routes did not exist (no fake/disabled UI leg).</summary>
+    public static readonly IdentityError GoogleNotAvailable = new(
+        IdentityErrorKind.NotFound, "auth.google_not_available",
+        "Google sign-in is not available.");
+
+    public static readonly IdentityError GoogleAlreadyLinked = new(
+        IdentityErrorKind.Conflict, "auth.google_already_linked",
+        "Google is already connected to this account.");
+
+    public static readonly IdentityError GoogleNotLinked = new(
+        IdentityErrorKind.NotFound, "auth.google_not_linked",
+        "Google is not connected to this account.");
+
+    /// <summary>Unlink refused: Google is the account's only
+    /// credential. Set a password first, then disconnect.</summary>
+    public static readonly IdentityError GoogleLastCredential = new(
+        IdentityErrorKind.Conflict, "auth.google_last_credential",
+        "Set a password first, then disconnect Google. Otherwise you would be locked out.");
+
+    /// <summary>The account has no password (Google-only). Used
+    /// where a password step-up is required (account deletion).</summary>
+    public static readonly IdentityError PasswordNotSet = new(
+        IdentityErrorKind.Conflict, "auth.password_not_set",
+        "This account has no password yet. Set a password first.");
+
+    /// <summary>First-password set refused on the session-only
+    /// change-password leg (security review P1-2): a stolen
+    /// session must not mint a password and then unlink Google.
+    /// The verified-email reset flow is the only first-password
+    /// path for a Google-only account.</summary>
+    public static readonly IdentityError FirstPasswordViaEmailReset = new(
+        IdentityErrorKind.Conflict, "auth.first_password_via_email",
+        "This account signs in with Google and has no password yet. "
+        + "To set a password, use 'Forgot password' on the sign-in page — "
+        + "we will email you a link to your verified email address.");
+
+    /// <summary>Completion refused without saying which fact
+    /// collided (email, mobile or subject): the caller proved a
+    /// Google identity, not ownership of the colliding account.</summary>
+    public static readonly IdentityError GoogleCompletionConflict = new(
+        IdentityErrorKind.Conflict, "auth.google_completion_conflict",
+        "We could not finish creating your account. Check the mobile number, or sign in if you already have an account.");
+
+    /// <summary>The pending completion record is missing, expired
+    /// or already used: start Google sign-in again.</summary>
+    public static readonly IdentityError GooglePendingExpired = new(
+        IdentityErrorKind.Validation, "auth.google_pending_expired",
+        "This Google sign-in has expired. Please start again.");
 }

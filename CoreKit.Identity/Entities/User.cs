@@ -13,7 +13,15 @@ public sealed class User
     /// <summary>Upper-case, trimmed copy of Email. The database enforces that it is unique.</summary>
     public string NormalizedEmail { get; set; } = null!;
 
-    public string PasswordHash { get; set; } = null!;
+    /// <summary>
+    /// Null for a Google-only account (owner-approved 2026-12-21):
+    /// no password is forced at Google signup; one can be set later
+    /// in account settings (min 10, existing hasher) or through the
+    /// verified-email reset flow. Until then password login —
+    /// including mobile-number login — refuses cleanly, and Google
+    /// cannot be unlinked (it is the only credential).
+    /// </summary>
+    public string? PasswordHash { get; set; }
 
     public string? DisplayName { get; set; }
 

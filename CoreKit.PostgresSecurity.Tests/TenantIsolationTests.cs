@@ -101,8 +101,9 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // + Printing PRN_BranchPrintSettings/PRN_PrintingAuditLogs
         // (D-173) = 77, + FeatureFlags FLG_Features/
         // FLG_TenantOverrides/FLG_AuditLogs (VER-02) + two customer-policy tables = 82,
-        // + Notifications 5 scope tables + scan cursors (twelfth schema) = 88.
-        Assert.Equal(88, tables.Count);
+        // + Notifications 5 scope tables + scan cursors (twelfth schema) = 88,
+        // + Google sign-in external logins + pending registrations = 90.
+        Assert.Equal(90, tables.Count); // +2 Google sign-in identity tables
 
         foreach (var (schema, table) in tables)
         {
@@ -165,7 +166,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
                 if (cmd is "ALL" or "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
                 else cmds.Add(cmd);
             }
-            Assert.Equal(88, coverage.Count); // +Printing, FeatureFlags, Store customer policies, Notifications
+            Assert.Equal(90, coverage.Count); // +Printing, FeatureFlags, Store customer policies, Notifications, Google sign-in
             foreach (var (table, cmds) in coverage)
             {
                 // Exact append-only/retained-audit shape: DELETE must stay
@@ -199,7 +200,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             if ((long)(await cmd.ExecuteScalarAsync())! > 0) seeded++;
         }
         Assert.True(seeded >= 30,
-            $"only {seeded}/88 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
+            $"only {seeded}/90 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
     }
 
     [Fact]

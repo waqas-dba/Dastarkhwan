@@ -77,6 +77,12 @@ public sealed class AccountDeletionService : IAccountDeletionService
         if (user is null)
             return IdentityErrors.NotFound("User");
 
+        // Google-only account: no password step-up exists to present.
+        // Refuse plainly (set a password first) rather than weakening
+        // the A-08 step-up to session-only for deletion.
+        if (user.PasswordHash is null)
+            return IdentityErrors.PasswordNotSet;
+
         // Audit A-08: password step-up — a stolen access token alone must
         // not deactivate/file deletion for the account.
         if (input is null || string.IsNullOrEmpty(input.Password)

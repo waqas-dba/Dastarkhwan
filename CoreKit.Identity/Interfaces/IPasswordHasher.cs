@@ -18,5 +18,8 @@ public interface IPasswordHasher
 {
     string Hash(string password);
 
-    PasswordCheckResult Verify(string passwordHash, string password);
+    /// <summary>Verifies against a stored hash. A null hash (a
+    /// Google-only account with no password set) always fails —
+    /// password login refuses cleanly instead of throwing.</summary>
+    PasswordCheckResult Verify(string? passwordHash, string password);
 }

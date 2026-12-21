@@ -223,6 +223,19 @@ public static class ServiceCollectionExtensions
                 + "Do not enable captcha until the client renders a captcha widget and sends captchaToken on login; "
                 + "then set Identity:Captcha:ClientWidgetConfigured=true.")
             .ValidateOnStart();
+        // Google sign-in (business accounts only, owner 2026-12-21):
+        // disabled by default; enabled-but-partial refuses startup
+        // naming keys only. The born-dark identity.google_sign_in
+        // flag is the second server-side gate.
+        services.AddOptions<GoogleSignInOptions>()
+            .Bind(configuration.GetSection(GoogleSignInOptions.SectionName))
+            .ValidateOnStart();
+        services.AddSingleton<IValidateOptions<GoogleSignInOptions>, GoogleSignInOptionsValidator>();
+        services.AddHttpClient(nameof(GoogleOidcClient), client =>
+            client.Timeout = TimeSpan.FromSeconds(10));
+        services.TryAddSingleton<IGoogleOidcClient, GoogleOidcClient>();
+        services.AddScoped<IGoogleSignInService, GoogleSignInService>();
+
         services.AddHttpClient();
         services.TryAddSingleton<ICaptchaVerifier, HttpCaptchaVerifier>();
         services.TryAddScoped<ILoginRiskGate, LoginRiskGate>();

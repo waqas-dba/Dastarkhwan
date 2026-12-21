@@ -42,7 +42,7 @@ internal sealed class GatedUserRepository : IUserRepository
     }
 
     public async Task<bool> TryRehashPasswordAsync(
-        Guid userId, string expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now,
+        Guid userId, string? expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now,
         CancellationToken ct = default)
     {
         if (_beforePasswordRehash is not null)
@@ -57,7 +57,7 @@ internal sealed class GatedUserRepository : IUserRepository
 
     public async Task<CredentialUpdateResult> TryChangePasswordAsync(
         Guid userId,
-        string expectedCurrentHash,
+        string? expectedCurrentHash,
         int expectedSecurityVersion,
         string newHash,
         DateTime now,
@@ -127,7 +127,7 @@ internal sealed class GatedUserRepository : IUserRepository
     public Task<CredentialUpdateResult> TryDeactivateAndChangePasswordAsync(
         Guid userId,
         int expectedSecurityVersion,
-        string expectedCurrentHash,
+        string? expectedCurrentHash,
         string newHash,
         DateTime now,
         CancellationToken ct = default)

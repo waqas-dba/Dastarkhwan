@@ -15,6 +15,7 @@ public static class IdentityMapper
         EmailConfirmed = user.EmailConfirmed,
         MfaEnrolled = user.PlatformTotpEnabled,
         MustChangePassword = user.MustChangePassword,
+        HasPassword = user.PasswordHash is not null,
         CreatedAt = user.CreatedAt,
         UpdatedAt = user.UpdatedAt
     };

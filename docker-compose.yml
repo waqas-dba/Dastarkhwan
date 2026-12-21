@@ -210,6 +210,16 @@ services:
       Identity__Captcha__SecretKey: ${CAPTCHA_SECRET_KEY:-}
       Identity__Captcha__SecretKeyFile: ${CAPTCHA_SECRET_KEY_FILE:-}
       Identity__Captcha__ClientWidgetConfigured: ${CAPTCHA_CLIENT_WIDGET_CONFIGURED:-false}
+      # --- Google sign-in (business accounts, central domain; OFF
+      # by default, born-dark flag identity.google_sign_in is the
+      # second gate). Enabled=true with anything missing refuses
+      # startup naming the keys. Client id is public; the secret
+      # is env or the mounted secret file, never committed. ---
+      Identity__Google__Enabled: ${GOOGLE_SIGN_IN_ENABLED:-false}
+      Identity__Google__ClientId: ${GOOGLE_CLIENT_ID:-}
+      Identity__Google__ClientSecret: ${GOOGLE_CLIENT_SECRET:-}
+      Identity__Google__ClientSecretFile: ${GOOGLE_CLIENT_SECRET_FILE:-}
+      Identity__Google__RedirectUri: ${GOOGLE_REDIRECT_URI:-}
       # --- RLS gate (owner activation act; see DEPLOYMENT.md) ---
       # RequireInProduction defaults TRUE in code: with RLS_ENABLED=false
       # the app refuses to start outside Development. A pre-activation

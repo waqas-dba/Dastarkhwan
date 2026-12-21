@@ -1,3 +1,5 @@
+using CoreKit.FeatureFlags.Contracts;
+using CoreKit.Identity.Settings;
 using Microsoft.Extensions.Options;
 
 namespace Dastarkhwan.Web.Configuration;
@@ -58,8 +60,9 @@ public static class PublicRuntimeConfig
 
     public static IEndpointRouteBuilder MapPublicRuntimeConfig(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/runtime-config", (
-            HttpContext http, IConfiguration configuration, IOptions<MapOptions> map) =>
+        app.MapGet("/runtime-config", async (
+            HttpContext http, IConfiguration configuration, IOptions<MapOptions> map,
+            IOptions<GoogleSignInOptions> google) =>
         {
             // Public, slowly-changing config: short shared cache so a
             // host/map change propagates within a minute without a
@@ -83,6 +86,40 @@ public static class PublicRuntimeConfig
                 }
             }
             var m = map.Value;
+            // Google sign-in public leg: enabled only when config
+            // AND the born-dark identity.google_sign_in flag both
+            // pass (same server truth the endpoints enforce), and
+            // only the public client id is served - never the
+            // secret. Flag evaluation uses the fixed platform
+            // scope id (pre-tenant surface; literal parity with
+            // AccessScope.PlatformId). Any failure = disabled.
+            var googleEnabled = false;
+            // Host-gated (security review P2-6): the Google leg is
+            // advertised only on the central domain named by the
+            // allowlisted RedirectUri — shop custom domains never
+            // learn a client id or see an enabled Google surface.
+            var onCentralHost = google.Value.IsConfigured
+                && Uri.TryCreate(google.Value.RedirectUri.Trim(),
+                       UriKind.Absolute, out var redirectUri)
+                && string.Equals(http.Request.Host.Host, redirectUri.Host,
+                       StringComparison.OrdinalIgnoreCase)
+                && (http.Request.Host.Port is not { } requestPort
+                    || requestPort == redirectUri.Port);
+            if (onCentralHost
+                && http.RequestServices.GetService<IFeatureFlagEvaluator>() is { } flags)
+            {
+                try
+                {
+                    googleEnabled = await flags.IsEnabledAsync(
+                        KnownFeatureFlags.IdentityGoogleSignIn,
+                        Guid.Parse("00000000-0000-0000-0000-000000000001"),
+                        http.RequestAborted);
+                }
+                catch (Exception) when (!http.RequestAborted.IsCancellationRequested)
+                {
+                    googleEnabled = false;
+                }
+            }
             return Results.Json(new
             {
                 platformHosts = hosts,
@@ -94,6 +131,12 @@ public static class PublicRuntimeConfig
                         ? MapOptions.DefaultTileAttribution : m.TileAttribution,
                     geocodingUrl = string.IsNullOrWhiteSpace(m.GeocodingUrl)
                         ? MapOptions.DefaultGeocodingUrl : m.GeocodingUrl,
+                },
+                google = new
+                {
+                    enabled = googleEnabled,
+                    clientId = googleEnabled
+                        ? google.Value.ClientId.Trim() : null,
                 },
             });
         }).AllowAnonymous();

@@ -65,7 +65,7 @@ public sealed class StubHasher : IPasswordHasher
         return "hash:" + password;
     }
 
-    public PasswordCheckResult Verify(string passwordHash, string password) => _verifyResult;
+    public PasswordCheckResult Verify(string? passwordHash, string password) => _verifyResult;
 }
 
 /// <summary>

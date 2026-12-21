@@ -27,6 +27,13 @@ public sealed class UserDto
     /// next sign-in; the client routes to change-password.</summary>
     public bool MustChangePassword { get; set; }
 
+    /// <summary>True when the account has a password credential.
+    /// False for a Google-only account (nullable PasswordHash,
+    /// owner-approved 2026-12-21): the client offers "set a
+    /// password" instead of "change password", and mobile-number
+    /// login does not apply until one is set.</summary>
+    public bool HasPassword { get; set; } = true;
+
     /// <summary>True when the user is an active platform member (D-146A).
     /// Populated on platform user administration reads; false elsewhere
     /// unless the composition supplied the membership check.</summary>

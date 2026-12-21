@@ -83,6 +83,13 @@ public static class ConfigRegistry
         S("Identity:Captcha:SecretKey", "when captcha enabled", "CAPTCHA_SECRET_KEY", "Identity__Captcha__SecretKey"),
         S("Identity:Captcha:SecretKeyFile", "alternative to env secret", "CAPTCHA_SECRET_KEY_FILE", "Identity__Captcha__SecretKeyFile"),
         P("Identity:Captcha:ClientWidgetConfigured", "when captcha enabled", "CAPTCHA_CLIENT_WIDGET_CONFIGURED", "Identity__Captcha__ClientWidgetConfigured"),
+        // Google sign-in (business accounts, central domain only):
+        // client id public via runtime-config, secret crown-jewel.
+        P("Identity:Google:Enabled", "optional, default off", "GOOGLE_SIGN_IN_ENABLED", "Identity__Google__Enabled"),
+        P("Identity:Google:ClientId", "when Google sign-in enabled (public)", "GOOGLE_CLIENT_ID", "Identity__Google__ClientId"),
+        S("Identity:Google:ClientSecret", "when Google sign-in enabled", "GOOGLE_CLIENT_SECRET", "Identity__Google__ClientSecret"),
+        S("Identity:Google:ClientSecretFile", "alternative to env secret", "GOOGLE_CLIENT_SECRET_FILE", "Identity__Google__ClientSecretFile"),
+        P("Identity:Google:RedirectUri", "when Google sign-in enabled", "GOOGLE_REDIRECT_URI", "Identity__Google__RedirectUri"),
 
         // Platform / host / proxy / CORS (public, security-critical).
         P("Platform:Host", "required outside Development", "PLATFORM_HOST", "Platform__Host"),
@@ -158,6 +165,7 @@ public static class ConfigRegistry
         "Email:SendGrid:ApiKey",
         "Email:Mailgun:ApiKey",
         "Identity:Captcha:SecretKey",
+        "Identity:Google:ClientSecret",
         "Monitoring:IngestKey",
         "Identity:Seed:AdminPassword",
         "Identity:Seed:MfaEnrollmentToken",

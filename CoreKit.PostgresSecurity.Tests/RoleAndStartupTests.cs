@@ -81,8 +81,10 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // R2 Payments: COD 1 + history split 4 + audit split 3 = 8.
             // Identity: revoked-token system-only policy (R2/R3 H-2).
             Assert.Equal(8, bySchema["payments"]);
-            // Phase 2 Lane B: + activation-token tenant_isolation = 2.
-            Assert.Equal(2, bySchema["identity"]);
+            // Phase 2 Lane B: + activation-token tenant_isolation = 2;
+            // Google sign-in external logins + pending registrations
+            // (system/platform-only) = 4.
+            Assert.Equal(4, bySchema["identity"]);
             // VER-02: FLG_Features + FLG_TenantOverrides + FLG_AuditLogs.
             Assert.Equal(3, bySchema["flags"]);
             // D-173: PRN_BranchPrintSettings + PRN_PrintingAuditLogs.
@@ -119,8 +121,9 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // tenth schema) = 77 policied.
         // VER-02: + FLG_Features/FLG_TenantOverrides/FLG_AuditLogs
         // (eleventh schema, flags) = 80; Store customer policies add two = 82.
-        // Notifications (twelfth schema): 5 scope tables + scan cursors = 88.
-        Assert.Equal(88L, (long)(await forced.ExecuteScalarAsync())!);
+        // Notifications (twelfth schema): 5 scope tables + scan cursors = 88;
+        // Google sign-in external logins + pending registrations = 90.
+        Assert.Equal(90L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in identity tables
     }
 
     [Fact]
@@ -203,6 +206,12 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         Assert.True(await Has("store.\"STO_CustomerPolicyVersions\"", "INSERT"));
         Assert.False(await Has("store.\"STO_CustomerPolicyVersions\"", "UPDATE"));
         Assert.True(await Has("store.\"STO_CustomerPolicyVersions\"", "DELETE"));
+        // Google sign-in identity tables: operational DML for the
+        // auth flow (system-scope policy still binds row visibility).
+        Assert.True(await Has("identity.\"Identity_ExternalLogins\"", "SELECT"));
+        Assert.True(await Has("identity.\"Identity_ExternalLogins\"", "DELETE"));
+        Assert.True(await Has("identity.\"Identity_PendingExternalRegistrations\"", "INSERT"));
+        Assert.True(await Has("identity.\"Identity_PendingExternalRegistrations\"", "DELETE"));
     }
 
     [Fact]

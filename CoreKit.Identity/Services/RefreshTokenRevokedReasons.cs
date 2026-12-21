@@ -12,6 +12,8 @@ public static class RefreshTokenRevokedReasons
     public const string EmailNotConfirmed = "email_not_confirmed";
     public const string MfaReset = "mfa_reset";
     public const string MfaEnrolled = "mfa_enrolled";
+    /// <summary>Google link/unlink credential change: every family revoked.</summary>
+    public const string GoogleLinkChanged = "google_link_changed";
 
     /// <summary>Operator incident response: every live refresh family
     /// revoked alongside a JWT signing-key rotation (DEPLOYMENT.md §9).

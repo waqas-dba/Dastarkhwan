@@ -86,6 +86,12 @@ public sealed class IdentityTokenRetentionService : BackgroundService
                 .Where(t => (t.UsedAt != null || t.RevokedAt != null)
                     && t.ExpiresAt < cutoff)
                 .ExecuteDeleteAsync(ct);
+            // Google sign-in pending state: minutes-lived, single-use;
+            // expired/consumed rows past the grace are purged so no
+            // provider subject/email snapshot lingers.
+            await db.PendingExternalRegistrations
+                .Where(t => t.ExpiresAtUtc < cutoff)
+                .ExecuteDeleteAsync(ct);
         }
 
         // Audit A-13: unconfirmed registrations expire after 30 days,

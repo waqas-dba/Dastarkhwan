@@ -19,7 +19,8 @@ public sealed class UserConfiguration : IEntityTypeConfiguration<User>
 
         builder.Property(x => x.Email).IsRequired().HasMaxLength(320);
         builder.Property(x => x.NormalizedEmail).IsRequired().HasMaxLength(320);
-        builder.Property(x => x.PasswordHash).IsRequired().HasMaxLength(500);
+        // Nullable: Google-only accounts have no password hash.
+        builder.Property(x => x.PasswordHash).HasMaxLength(500);
         builder.Property(x => x.DisplayName).HasMaxLength(200);
         builder.Property(x => x.Mobile).HasMaxLength(50);
         builder.Property(x => x.NormalizedMobile).HasMaxLength(50);

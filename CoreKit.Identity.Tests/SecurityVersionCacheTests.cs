@@ -121,11 +121,11 @@ public sealed class SecurityVersionCacheTests
         public Task<bool> UpdateAsync(User user, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> RegisterFailedLoginAttemptAsync(Guid userId, DateTime now, DateTime lockoutEnd, int threshold, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<LoginCompletion> TryCompleteSuccessfulLoginAsync(Guid userId, int expectedSecurityVersion, DateTime now, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task<CredentialUpdateResult> TryChangePasswordAsync(Guid userId, string expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now, bool bumpSecurityVersion, bool revokeSessions, CancellationToken ct = default, bool mustChangePassword = false) => throw new NotSupportedException();
+        public Task<CredentialUpdateResult> TryChangePasswordAsync(Guid userId, string? expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now, bool bumpSecurityVersion, bool revokeSessions, CancellationToken ct = default, bool mustChangePassword = false) => throw new NotSupportedException();
         public Task<int?> TryBeginPasswordResetAsync(Guid userId, DateTime now, int cooldownSeconds, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<CredentialUpdateResult> TryDeactivateAsync(Guid userId, int expectedSecurityVersion, DateTime now, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task<bool> TryRehashPasswordAsync(Guid userId, string expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task<CredentialUpdateResult> TryDeactivateAndChangePasswordAsync(Guid userId, int expectedSecurityVersion, string expectedCurrentHash, string newHash, DateTime now, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> TryRehashPasswordAsync(Guid userId, string? expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<CredentialUpdateResult> TryDeactivateAndChangePasswordAsync(Guid userId, int expectedSecurityVersion, string? expectedCurrentHash, string newHash, DateTime now, CancellationToken ct = default) => throw new NotSupportedException();
         public Task DeleteAsync(User user, CancellationToken ct = default) => throw new NotSupportedException();
         public void StageDelete(User user) => throw new NotSupportedException();
     }

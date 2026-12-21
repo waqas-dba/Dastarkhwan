@@ -171,7 +171,7 @@ public sealed class UserRepository : IUserRepository
 
     public Task<CredentialUpdateResult> TryChangePasswordAsync(
         Guid userId,
-        string expectedCurrentHash,
+        string? expectedCurrentHash,
         int expectedSecurityVersion,
         string newHash,
         DateTime now,
@@ -259,7 +259,7 @@ public sealed class UserRepository : IUserRepository
     public Task<CredentialUpdateResult> TryDeactivateAndChangePasswordAsync(
         Guid userId,
         int expectedSecurityVersion,
-        string expectedCurrentHash,
+        string? expectedCurrentHash,
         string newHash,
         DateTime now,
         CancellationToken ct = default)
@@ -310,7 +310,7 @@ public sealed class UserRepository : IUserRepository
         }, ct);
 
     public async Task<bool> TryRehashPasswordAsync(
-        Guid userId, string expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now,
+        Guid userId, string? expectedCurrentHash, int expectedSecurityVersion, string newHash, DateTime now,
         CancellationToken ct = default)
     {
         // Conditional rehash: requires the expected existing hash and version, and never bumps

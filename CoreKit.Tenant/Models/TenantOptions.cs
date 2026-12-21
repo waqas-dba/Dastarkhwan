@@ -56,6 +56,8 @@ public sealed class TenantResolutionOptions
         "/s",
         "/qr",
         "/domains",
-        "/subscription/plans"
+        "/subscription/plans",
+        "/version",
+        "/runtime-config"
     };
 }

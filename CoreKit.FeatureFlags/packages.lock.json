@@ -238,6 +238,9 @@
       "corekit.featureflags.contracts": {
         "type": "Project"
       },
+      "corekit.shared": {
+        "type": "Project"
+      },
       "corekit.subscription.contracts": {
         "type": "Project"
       },

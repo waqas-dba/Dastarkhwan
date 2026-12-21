@@ -334,6 +334,7 @@
         "type": "Project",
         "dependencies": {
           "CoreKit.Access.Contracts": "[1.0.0, )",
+          "CoreKit.Shared": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -365,6 +366,7 @@
         "dependencies": {
           "CoreKit.Access.Contracts": "[1.0.0, )",
           "CoreKit.Delivery.Contracts": "[1.0.0, )",
+          "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
@@ -380,6 +382,7 @@
         "dependencies": {
           "CoreKit.Access.Contracts": "[1.0.0, )",
           "CoreKit.FeatureFlags.Contracts": "[1.0.0, )",
+          "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Subscription.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
@@ -414,6 +417,7 @@
           "CoreKit.Access.Contracts": "[1.0.0, )",
           "CoreKit.FeatureFlags.Contracts": "[1.0.0, )",
           "CoreKit.Notifications.Contracts": "[1.0.0, )",
+          "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Subscription.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
@@ -467,6 +471,7 @@
           "CoreKit.Access.Contracts": "[1.0.0, )",
           "CoreKit.FeatureFlags.Contracts": "[1.0.0, )",
           "CoreKit.Printing.Contracts": "[1.0.0, )",
+          "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
@@ -523,6 +528,7 @@
         "type": "Project",
         "dependencies": {
           "CoreKit.Access.Contracts": "[1.0.0, )",
+          "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",

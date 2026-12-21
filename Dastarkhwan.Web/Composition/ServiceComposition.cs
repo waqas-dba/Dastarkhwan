@@ -331,8 +331,9 @@ public static class ServiceComposition
     /// <summary>Host-level infrastructure: proxy startup check and email delivery.</summary>
     public static WebApplicationBuilder AddHostInfrastructure(this WebApplicationBuilder builder)
     {
+        builder.Services.AddPublicRuntimeConfig(builder.Configuration);
         builder.Services.AddHostedService<ForwardedHeadersStartupCheck>();
-        builder.Services.AddEmailSender();
+        builder.Services.AddEmailSender(builder.Environment.IsDevelopment());
         // Media (D-1xx, completion A1): local-disk file storage behind IFileStorage.
         builder.Services.AddMediaStorage(builder.Configuration);
 

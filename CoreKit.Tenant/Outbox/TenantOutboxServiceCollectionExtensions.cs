@@ -27,7 +27,8 @@ public static class TenantOutboxServiceCollectionExtensions
             .Validate(o => (long)o.BatchSize * o.DeliveryTimeout.Ticks < o.LeaseDuration.Ticks,
                 "Tenant outbox BatchSize × DeliveryTimeout must be shorter than LeaseDuration (the whole batch must fit inside one lease).")
             .Validate(o => o.BaseBackoff > TimeSpan.Zero && o.MaxBackoff >= o.BaseBackoff,
-                "Tenant outbox backoff values are invalid.");
+                "Tenant outbox backoff values are invalid.")
+            .ValidateOnStart();
 
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<TenantOutboxDispatcher>();

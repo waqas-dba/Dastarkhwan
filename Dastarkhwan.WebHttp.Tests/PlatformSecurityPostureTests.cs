@@ -86,8 +86,8 @@ public sealed class PlatformSecurityPostureTests
     {
         // REV-E-03 / REV-A-01: the shipped values — 14d sliding refresh
         // (AUTH-BE-06), strict credential limit 10, higher refresh limit
-        // 60 (AUTH-BE-04) — in appsettings.json AND both .env.example
-        // templates, with the code default agreeing so a deployment
+        // 60 (AUTH-BE-04) — in appsettings.json, with the code default
+        // agreeing so a deployment
         // missing the config section is not silently looser.
         var webDir = FindWebProjectDirectory();
         using var doc = JsonDocument.Parse(
@@ -100,18 +100,9 @@ public sealed class PlatformSecurityPostureTests
         Assert.Equal(10, new IdentityRateLimitOptions().PermitLimit);
         Assert.Equal(60, new IdentityRateLimitOptions().RefreshPermitLimit);
 
-        var repoRoot = Directory.GetParent(webDir)!.FullName;
-        foreach (var template in new[]
-                 {
-                     Path.Combine(repoRoot, ".env.example"),
-                     Path.Combine(repoRoot, "docs", "development", ".env.example"),
-                 })
-        {
-            var text = File.ReadAllText(template);
-            Assert.Contains("Identity:Jwt:RefreshTokenDays=14", text, StringComparison.Ordinal);
-            Assert.Contains("Identity:RateLimit:PermitLimit=10", text, StringComparison.Ordinal);
-            Assert.Contains("Identity:RateLimit:RefreshPermitLimit=60", text, StringComparison.Ordinal);
-        }
+        // The colon-form .env.example duplicates were removed in the
+        // centralized configuration program; appsettings.json (asserted
+        // above) is the one shipped source for these values.
     }
 
     private static string FindWebProjectDirectory()

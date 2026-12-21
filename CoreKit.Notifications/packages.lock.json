@@ -241,6 +241,9 @@
       "corekit.notifications.contracts": {
         "type": "Project"
       },
+      "corekit.shared": {
+        "type": "Project"
+      },
       "corekit.subscription.contracts": {
         "type": "Project"
       },

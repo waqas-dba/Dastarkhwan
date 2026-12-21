@@ -30,13 +30,15 @@ public static class AccessServiceCollectionExtensions
             .Validate(o => o.MaxRolesPerUser >= 1, "Access:MaxRolesPerUser must be at least 1.")
             .Validate(o => o.CacheSeconds >= 0, "Access:CacheSeconds cannot be negative.")
             .Validate(o => o.CrossInstanceInvalidationCheckSeconds >= 0, "Access:CrossInstanceInvalidationCheckSeconds cannot be negative.")
-            .Validate(o => !string.IsNullOrWhiteSpace(o.UserIdClaimType), "Access:UserIdClaimType must be set.");
+            .Validate(o => !string.IsNullOrWhiteSpace(o.UserIdClaimType), "Access:UserIdClaimType must be set.")
+            .ValidateOnStart();
 
-        services.AddOptions<AccessDatabaseOptions>()
+        services.AddOptions<CoreKit.Shared.DatabaseOptions>()
             .Bind(configuration.GetSection("Database"))
             .Validate(o => o.MaxPoolSize is null or > 0, "Database:MaxPoolSize must be positive when set.")
             .Validate(o => o.CommandTimeoutSeconds is null or > 0, "Database:CommandTimeoutSeconds must be positive when set.")
-            .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.");
+            .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.")
+            .ValidateOnStart();
 
         services.AddDbContextPool<AccessDbContext>((sp, options) =>
         {
@@ -51,7 +53,7 @@ public static class AccessServiceCollectionExtensions
                     $"Connection string '{ConnectionStringName}' is missing. " +
                     "Set ConnectionStrings:Default (user-secrets or the ConnectionStrings__Default environment variable).");
 
-            var database = sp.GetRequiredService<IOptions<AccessDatabaseOptions>>().Value;
+            var database = sp.GetRequiredService<IOptions<CoreKit.Shared.DatabaseOptions>>().Value;
             AccessDbContextConfigurator.Configure(options, connectionString, database);
         });
 

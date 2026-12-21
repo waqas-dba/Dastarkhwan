@@ -359,19 +359,31 @@ public sealed class FcmPushSender : IPushSender
 
     private (string ClientEmail, string PrivateKeyPem, string TokenUri) ReadServiceAccount()
     {
+        // File-only credential (inline JSON removed); startup
+        // validation already proved the file, this re-read is what
+        // lets a rotated file take effect without a restart.
         var json = !string.IsNullOrWhiteSpace(_options.ServiceAccountPath)
             ? File.ReadAllText(_options.ServiceAccountPath)
-            : _options.ServiceAccountJson
-              ?? throw new InvalidOperationException("No FCM service-account credential is configured.");
+            : throw new InvalidOperationException("No FCM service-account credential is configured.");
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         var email = root.GetProperty("client_email").GetString()
             ?? throw new InvalidOperationException("Service-account JSON has no client_email.");
         var key = root.GetProperty("private_key").GetString()
             ?? throw new InvalidOperationException("Service-account JSON has no private_key.");
+        // token_uri is PINNED: a swapped endpoint would receive the
+        // signed service-account JWT. Anything but Google's OAuth
+        // endpoint is a credential error, never followed.
         var tokenUri = root.TryGetProperty("token_uri", out var t)
-            ? t.GetString() ?? "https://oauth2.googleapis.com/token"
-            : "https://oauth2.googleapis.com/token";
+            ? t.GetString() ?? PushOptionsValidator.PinnedTokenUri
+            : PushOptionsValidator.PinnedTokenUri;
+        if (!string.Equals(tokenUri.Trim(), PushOptionsValidator.PinnedTokenUri,
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Service-account token_uri is not the pinned Google OAuth endpoint.");
+        var projectId = root.TryGetProperty("project_id", out var p) ? p.GetString() : null;
+        if (!string.IsNullOrWhiteSpace(projectId)
+            && !string.Equals(projectId, _options.ProjectId?.Trim(), StringComparison.Ordinal))
+            throw new InvalidOperationException("Service-account project_id does not match Notifications:Push:ProjectId.");
         return (email, key, tokenUri);
     }
 

@@ -49,4 +49,47 @@
     <ProjectReference Include="..\CoreKit.Notifications.Contracts\CoreKit.Notifications.Contracts.csproj" />
   </ItemGroup>
 
+  <!-- Publish hygiene (centralized configuration program): local/dev
+       config and secret-shaped files never ship in publish output,
+       whatever sits in the working tree on the build host. ANY
+       environment-specific appsettings (Development, Staging, SaaS,
+       arbitrary — review P2-2) is excluded by glob; only
+       appsettings.json (not matched by the glob) and the committed
+       appsettings.Production.json (re-included below) may ship. The
+       Development EXAMPLE template is documentation, not runtime
+       config, and is excluded by the same glob.
+       scripts/check-config-parity.sh asserts the same set against a
+       publish directory. -->
+  <ItemGroup>
+    <Content Remove="**/appsettings.*.json" />
+    <Content Remove="secrets.json" />
+    <Content Remove="secrets.*.json" />
+    <Content Remove="**/*service-account*.json" />
+    <Content Remove="**/firebase-adminsdk*.json" />
+    <Content Remove="**/google-credentials*.json" />
+    <Content Remove="**/.env" />
+    <Content Remove="**/.env.*" />
+    <Content Remove="**/*.pem" />
+    <Content Remove="**/*.key" />
+    <Content Remove="**/*.p12" />
+    <Content Remove="**/*.pfx" />
+    <None Remove="**/appsettings.*.json" />
+    <None Remove="secrets.json" />
+    <None Remove="secrets.*.json" />
+    <None Remove="**/*service-account*.json" />
+    <None Remove="**/firebase-adminsdk*.json" />
+    <None Remove="**/google-credentials*.json" />
+    <None Remove="**/.env" />
+    <None Remove="**/.env.*" />
+    <None Remove="**/*.pem" />
+    <None Remove="**/*.key" />
+    <None Remove="**/*.p12" />
+    <None Remove="**/*.pfx" />
+    <!-- The one environment file that ships: committed non-secret
+         Production posture, re-included after the glob removal. -->
+    <Content Include="appsettings.Production.json"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

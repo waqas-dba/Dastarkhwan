@@ -60,7 +60,8 @@ public static class AccessBackgroundContextExtensions
             o => o.DefaultGrantLifetime > TimeSpan.Zero
                  && o.MaxGrantLifetime >= o.DefaultGrantLifetime
                  && o.MaxGrantLifetime <= TimeSpan.FromMinutes(30),
-            "Access background grant lifetimes are invalid (default > 0, default <= max <= 30m).");
+            "Access background grant lifetimes are invalid (default > 0, default <= max <= 30m).")
+            .ValidateOnStart();
 
         services.AddDataProtection();
         services.TryAddSingleton(TimeProvider.System);

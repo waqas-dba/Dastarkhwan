@@ -116,7 +116,8 @@ public static class TenantOutboxRetentionExtensions
             .Validate(o => o.DeliveredRetention > TimeSpan.Zero, "DeliveredRetention must be positive.")
             .Validate(o => o.DeadLetteredRetention >= o.DeliveredRetention,
                 "DeadLetteredRetention >= DeliveredRetention.")
-            .Validate(o => o.BatchSize >= 1, "BatchSize must be at least 1.");
+            .Validate(o => o.BatchSize >= 1, "BatchSize must be at least 1.")
+            .ValidateOnStart();
         services.AddHostedService<TenantOutboxRetentionService>();
         return services;
     }

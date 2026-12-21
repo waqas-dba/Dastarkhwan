@@ -27,11 +27,12 @@ public static class ServiceCollectionExtensions
         IConfiguration configuration,
         Action<DbContextOptionsBuilder>? configureDatabase = null)
     {
-        services.AddOptions<DatabaseOptions>()
-            .Bind(configuration.GetSection(DatabaseOptions.SectionName))
+        services.AddOptions<CoreKit.Shared.DatabaseOptions>()
+            .Bind(configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName))
             .Validate(o => o.MaxPoolSize is null or > 0, "Database:MaxPoolSize must be positive when set.")
             .Validate(o => o.CommandTimeoutSeconds is null or > 0, "Database:CommandTimeoutSeconds must be positive when set.")
-            .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.");
+            .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.")
+            .ValidateOnStart();
 
         services.AddDbContextPool<IdentityDbContext>((sp, options) =>
         {
@@ -46,7 +47,7 @@ public static class ServiceCollectionExtensions
                     $"Connection string '{ConnectionStringName}' is missing. " +
                     "Set ConnectionStrings:Default (user-secrets or the ConnectionStrings__Default environment variable).");
 
-            var database = sp.GetRequiredService<IOptions<DatabaseOptions>>().Value;
+            var database = sp.GetRequiredService<IOptions<CoreKit.Shared.DatabaseOptions>>().Value;
             IdentityDbContextConfigurator.Configure(options, connectionString, database);
 
             // RLS interceptors removed per P1A plan (defective PostgreSQL command construction).
@@ -155,12 +156,14 @@ public static class ServiceCollectionExtensions
 
         services.AddOptions<IdentityRateLimitOptions>()
             .Bind(configuration.GetSection(IdentityRateLimitOptions.SectionName))
-            .Validate(o => o.PermitLimit >= 1 && o.RefreshPermitLimit >= 1 && o.WindowSeconds >= 1, "Identity:RateLimit values must be positive.");
+            .Validate(o => o.PermitLimit >= 1 && o.RefreshPermitLimit >= 1 && o.WindowSeconds >= 1, "Identity:RateLimit values must be positive.")
+            .ValidateOnStart();
 
         services.AddOptions<IdentityEmailVerificationOptions>()
             .Bind(configuration.GetSection(IdentityEmailVerificationOptions.SectionName))
             .Validate(o => o.TokenHours is >= 1 and <= 168 && o.ResendCooldownSeconds >= 0,
-                "Identity:EmailVerification values are out of range.");
+                "Identity:EmailVerification values are out of range.")
+            .ValidateOnStart();
 
         services.AddOptions<PlatformTotpOptions>()
             .Bind(configuration.GetSection(PlatformTotpOptions.SectionName))
@@ -177,7 +180,13 @@ public static class ServiceCollectionExtensions
         }
 
         services.AddOptions<IdentityCookieSessionOptions>()
-            .Bind(configuration.GetSection(IdentityCookieSessionOptions.SectionName));
+            .Bind(configuration.GetSection(IdentityCookieSessionOptions.SectionName))
+            // CrossSite cookies are SameSite=None, which browsers only
+            // accept with Secure; the combination without it would
+            // silently never persist.
+            .Validate(o => !o.CrossSite || o.RequireSecure,
+                "Identity:CookieSession:CrossSite requires Identity:CookieSession:RequireSecure=true.")
+            .ValidateOnStart();
 
         services.AddOptions<IdentityLockoutOptions>()
             .Bind(configuration.GetSection(IdentityLockoutOptions.SectionName))

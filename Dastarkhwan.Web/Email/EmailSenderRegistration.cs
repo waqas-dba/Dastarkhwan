@@ -13,10 +13,12 @@ public static class EmailSenderRegistration
     /// <summary>
     /// Registers the email sender based on the configured provider and environment.
     /// Development: Console (logs tokens to output)
-    /// Production: Requires explicit configuration (Smtp, SendGrid, Mailgun)
-    /// SaaS: SendGrid or Mailgun with API keys
+    /// Outside Development: explicit provider (Smtp, SendGrid, Mailgun)
+    /// with its credentials present — provider-conditional fail-fast at
+    /// startup (ValidateOnStart), never silent-until-first-send. Console
+    /// is invalid outside Development.
     /// </summary>
-    public static IServiceCollection AddEmailSender(this IServiceCollection services)
+    public static IServiceCollection AddEmailSender(this IServiceCollection services, bool isDevelopment)
     {
         services.AddEmailTemplates();
         services.AddOptions<EmailOptions>()
@@ -26,6 +28,14 @@ public static class EmailSenderRegistration
             .Validate(o => EmailOptions.ValidProviders.Contains(o.Provider, StringComparer.OrdinalIgnoreCase),
                 $"Email:Provider must be one of: {string.Join(", ", EmailOptions.ValidProviders)}")
             .Validate(o => !IsPlaceholder(o), "Email configuration contains placeholder/example values.")
+            .Validate(o => isDevelopment
+                    || !string.Equals(o.Provider, "Console", StringComparison.OrdinalIgnoreCase),
+                "Email:Provider=Console is Development-only; outside Development set Email:Provider to Smtp, SendGrid or Mailgun (operator EMAIL_PROVIDER).")
+            .Validate(o => isDevelopment || ProviderCredentialsPresent(o),
+                "Email provider credentials are incomplete for the selected Email:Provider: "
+                + "Smtp needs Email:Smtp:Host/Username/Password/FromEmail, SendGrid needs "
+                + "Email:SendGrid:ApiKey/FromEmail, Mailgun needs Email:Mailgun:Domain/ApiKey/FromEmail. "
+                + "Supply them via the operator .env (SMTP_*/SENDGRID_*/MAILGUN_*) or secret files.")
             .ValidateOnStart();
 
         services.AddScoped<IIdentityEmailSender>(sp =>
@@ -47,11 +57,11 @@ public static class EmailSenderRegistration
                 (false, "sendgrid") => CreateSendGridSender(sp),
                 (false, "mailgun") => CreateMailgunSender(sp),
 
-                // Production with no/invalid provider: fail fast with clear message
+                // Outside Development with Console/invalid provider:
+                // ValidateOnStart already refused; this is defence in depth.
                 (false, _) => throw new InvalidOperationException(
-                    $"Production environment requires a valid Email:Provider. " +
-                    $"Configure 'Smtp', 'SendGrid', or 'Mailgun' in appsettings.Production.json. " +
-                    $"Current value: '{options.Provider}'")
+                    $"Outside Development Email:Provider must be 'Smtp', 'SendGrid', or 'Mailgun' " +
+                    $"(Console is Development-only). Current value: '{options.Provider}'")
             };
         });
 
@@ -109,6 +119,25 @@ public static class EmailSenderRegistration
             httpClient,
             sp.GetRequiredService<IEmailTemplateRenderer>());
     }
+
+    /// <summary>Provider-conditional requiredness: the selected
+    /// provider's credentials must be present and non-placeholder.
+    /// Unselected providers may stay empty (compose no longer forces
+    /// SMTP values for API providers).</summary>
+    internal static bool ProviderCredentialsPresent(EmailOptions o) =>
+        (o.Provider?.Trim().ToLowerInvariant()) switch
+        {
+            "smtp" => Present(o.Smtp.Host) && Present(o.Smtp.Username)
+                      && Present(o.Smtp.Password) && Present(o.Smtp.FromEmail)
+                      && o.Smtp.Port is > 0 and <= 65535,
+            "sendgrid" => Present(o.SendGrid.ApiKey) && Present(o.SendGrid.FromEmail),
+            "mailgun" => Present(o.Mailgun.Domain) && Present(o.Mailgun.ApiKey)
+                         && Present(o.Mailgun.FromEmail),
+            _ => false,
+        };
+
+    private static bool Present(string? v) =>
+        !string.IsNullOrWhiteSpace(v) && !IsPlaceholderValue(v);
 
     private static bool IsPlaceholder(EmailOptions o)
     {

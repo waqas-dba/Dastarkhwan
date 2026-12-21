@@ -11,8 +11,13 @@
 #
 # Secrets are NEVER written in this file. Provide them through an
 # uncommitted .env next to this file (chmod 600; template:
-# docker-compose.env.example). ${VAR:?…} fails fast when a required value
-# is missing. Every configuration value the application binds or
+# docker-compose.env.example) and/or mounted secret FILES under
+# ${SECRETS_DIR:-./secrets} (dir 0700, files 0600, mounted read-only
+# at /run/secrets; crown jewels: FCM service account, TOTP key, DB
+# connection string, JWT key — see docs/deployment/DEPLOYMENT.md).
+# ${VAR:?…} fails fast when a required value is missing; values with a
+# secret-file alternative default empty here and the app refuses
+# startup naming the exact key when neither channel supplies it. Every configuration value the application binds or
 # validates at startup is forwarded explicitly below — an unforwarded
 # variable is indistinguishable from an unset one inside the container
 # (the Phase 2 Lane C fix for the stack that could not start).
@@ -92,17 +97,22 @@ services:
       # (same value as POSTGRES_PASSWORD). At activation both switch
       # together to dastarkhwan_app / POSTGRES_APP_PASSWORD and
       # RLS_ENABLED=true — the owner's §9 act, never a flag flip alone.
-      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=${DB_RUNTIME_USER:-dastarkhwan};Password=${DB_RUNTIME_PASSWORD:?Set DB_RUNTIME_PASSWORD - see docker-compose.env.example}"
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=dastarkhwan_db;Username=${DB_RUNTIME_USER:-dastarkhwan};Password=${DB_RUNTIME_PASSWORD:-}"
       # Shared-pool cap for all ten contexts (see db service note).
       # Forwarded explicitly: unforwarded, the appsettings default (50)
       # silently wins and the operator cannot tune the budget.
       Database__MaxPoolSize: ${DATABASE_MAX_POOL_SIZE:-50}
       Database__CommandTimeoutSeconds: ${DATABASE_COMMAND_TIMEOUT_SECONDS:-30}
+      # Crown-jewel alternative: whole connection string from a mounted
+      # secret file (overrides ConnectionStrings__Default above).
+      ConnectionStrings__DefaultFile: ${CONNECTION_STRING_FILE:-}
       # --- Identity: JWT + cookies + platform MFA ---
-      Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:?Set JWT_SIGNING_KEY - see docker-compose.env.example}
+      Identity__Jwt__SigningKey: ${JWT_SIGNING_KEY:-}
+      Identity__Jwt__SigningKeyFile: ${JWT_SIGNING_KEY_FILE:-}
       # Required outside Development (startup refuses without it, IDN-01):
       # platform MFA secrets must not fall back to a JWT-derived key.
-      Identity__PlatformTotp__EncryptionKey: ${TOTP_ENCRYPTION_KEY:?Set TOTP_ENCRYPTION_KEY - see docker-compose.env.example}
+      Identity__PlatformTotp__EncryptionKey: ${TOTP_ENCRYPTION_KEY:-}
+      Identity__PlatformTotp__EncryptionKeyFile: ${TOTP_ENCRYPTION_KEY_FILE:-}
       # D-145 production posture. Leave true; the first admin enrolls via
       # the one-time seed token below — no MFA-off window is needed.
       Identity__PlatformTotp__RequireMfa: ${PLATFORM_REQUIRE_MFA:-true}
@@ -117,10 +127,18 @@ services:
       Identity__Seed__AdminEmail: ${SEED_ADMIN_EMAIL:-}
       Identity__Seed__AdminMobile: ${SEED_ADMIN_MOBILE:-}
       Identity__Seed__AdminPassword: ${SEED_ADMIN_PASSWORD:-}
+      Identity__Seed__AdminPasswordFile: ${SEED_ADMIN_PASSWORD_FILE:-}
       Identity__Seed__MfaEnrollmentToken: ${SEED_MFA_ENROLLMENT_TOKEN:-}
+      Identity__Seed__MfaEnrollmentTokenFile: ${SEED_MFA_ENROLLMENT_TOKEN_FILE:-}
+      Identity__Seed__AdminDisplayName: ${SEED_ADMIN_DISPLAY_NAME:-}
+      Identity__Seed__MustChangePassword: ${SEED_MUST_CHANGE_PASSWORD:-true}
+      FeatureFlags__InternalTenantIds__0: ${FEATURE_FLAGS_INTERNAL_TENANT_IDS:-}
       # --- Platform host + trusted proxy ---
       # Platform administration answers only on this host (fail-closed, D-024).
       Platform__Host: ${PLATFORM_HOST:?Set PLATFORM_HOST - see docker-compose.env.example}
+      # Extra platform hosts (comma-separated), served to the SPA via
+      # GET /runtime-config together with Platform__Host.
+      Platform__Hosts__0: ${PLATFORM_HOSTS:-}
       # Caddy's fixed address on the compose network (see networks below).
       # Startup outside Development refuses to run without a trusted
       # proxy; only this peer may supply X-Forwarded-*.
@@ -134,26 +152,49 @@ services:
       PublicStorefront__BaseUrl: ${PUBLIC_STOREFRONT_BASE_URL:?Set PUBLIC_STOREFRONT_BASE_URL - see docker-compose.env.example}
       # --- Email (verification / password-reset links) ---
       # Production provider is Smtp unless EMAIL_PROVIDER says otherwise.
-      # Placeholder values are rejected at startup, so every value here
-      # must be real. For SendGrid/Mailgun set EMAIL_PROVIDER and the
-      # matching key/from/domain; the SMTP values may then be left as
-      # the provider's unused placeholders ONLY if EMAIL_PROVIDER is not
-      # Smtp — the compose guards below still require them, so prefer
-      # SMTP unless there is a reason not to.
+      # Provider-conditional fail-fast at app startup: the SELECTED
+      # provider's credentials must be real and complete (Console is
+      # Development-only); unselected providers may stay blank, so
+      # SendGrid/Mailgun deployments no longer need SMTP values.
       Email__Provider: ${EMAIL_PROVIDER:-Smtp}
       Email__BaseUrl: ${EMAIL_BASE_URL:?Set EMAIL_BASE_URL - see docker-compose.env.example}
-      Email__Smtp__Host: ${SMTP_HOST:?Set SMTP_HOST - see docker-compose.env.example}
+      Email__Smtp__Host: ${SMTP_HOST:-}
       Email__Smtp__Port: ${SMTP_PORT:-587}
-      Email__Smtp__Username: ${SMTP_USERNAME:?Set SMTP_USERNAME - see docker-compose.env.example}
-      Email__Smtp__Password: ${SMTP_PASSWORD:?Set SMTP_PASSWORD - see docker-compose.env.example}
+      Email__Smtp__Username: ${SMTP_USERNAME:-}
+      Email__Smtp__Password: ${SMTP_PASSWORD:-}
       Email__Smtp__EnableSsl: ${SMTP_ENABLE_SSL:-true}
-      Email__Smtp__FromEmail: ${SMTP_FROM_EMAIL:?Set SMTP_FROM_EMAIL - see docker-compose.env.example}
+      Email__Smtp__FromEmail: ${SMTP_FROM_EMAIL:-}
       Email__Smtp__FromName: ${SMTP_FROM_NAME:-Dastarkhwan}
       Email__SendGrid__ApiKey: ${SENDGRID_API_KEY:-}
+      Email__SendGrid__ApiKeyFile: ${SENDGRID_API_KEY_FILE:-}
       Email__SendGrid__FromEmail: ${SENDGRID_FROM_EMAIL:-}
+      Email__SendGrid__FromName: ${SENDGRID_FROM_NAME:-Dastarkhwan}
       Email__Mailgun__Domain: ${MAILGUN_DOMAIN:-}
       Email__Mailgun__ApiKey: ${MAILGUN_API_KEY:-}
+      Email__Mailgun__ApiKeyFile: ${MAILGUN_API_KEY_FILE:-}
       Email__Mailgun__FromEmail: ${MAILGUN_FROM_EMAIL:-}
+      Email__Mailgun__FromName: ${MAILGUN_FROM_NAME:-Dastarkhwan}
+      Email__Smtp__PasswordFile: ${SMTP_PASSWORD_FILE:-}
+      # --- Notifications / FCM push (config-gated OFF by default) ---
+      # Public Firebase web config (served to clients via push status)
+      # plus the service-account FILE path. Enabled=true with anything
+      # missing/invalid refuses startup naming the keys; the credential
+      # itself is the mounted file, never an env value or inline JSON.
+      Notifications__Push__Enabled: ${FCM_PUSH_ENABLED:-false}
+      Notifications__Push__ApiKey: ${FIREBASE_API_KEY:-}
+      Notifications__Push__AuthDomain: ${FIREBASE_AUTH_DOMAIN:-}
+      Notifications__Push__ProjectId: ${FIREBASE_PROJECT_ID:-}
+      Notifications__Push__MessagingSenderId: ${FIREBASE_MESSAGING_SENDER_ID:-}
+      Notifications__Push__AppId: ${FIREBASE_APP_ID:-}
+      Notifications__Push__VapidKey: ${FIREBASE_VAPID_KEY:-}
+      Notifications__Push__ServiceAccountPath: ${FIREBASE_SERVICE_ACCOUNT_PATH:-}
+      Notifications__Push__AppBaseUrl: ${FCM_APP_BASE_URL:-}
+      # --- Public runtime config (GET /runtime-config) ---
+      # Map providers are public; empty keeps the OSM/Nominatim
+      # defaults from appsettings. Platform hosts above ride along.
+      Map__TileUrl: ${MAP_TILE_URL:-}
+      Map__TileAttribution: ${MAP_TILE_ATTRIBUTION:-}
+      Map__GeocodingUrl: ${MAP_GEOCODING_URL:-}
       # --- Media (persistent volume; URLs unchanged) ---
       Media__StoragePath: /app/media
       # Max 6 MiB: Caddy caps bodies at 7MB — raise both together or
@@ -167,6 +208,7 @@ services:
       Identity__Captcha__Provider: ${CAPTCHA_PROVIDER:-turnstile}
       Identity__Captcha__SiteKey: ${CAPTCHA_SITE_KEY:-}
       Identity__Captcha__SecretKey: ${CAPTCHA_SECRET_KEY:-}
+      Identity__Captcha__SecretKeyFile: ${CAPTCHA_SECRET_KEY_FILE:-}
       Identity__Captcha__ClientWidgetConfigured: ${CAPTCHA_CLIENT_WIDGET_CONFIGURED:-false}
       # --- RLS gate (owner activation act; see DEPLOYMENT.md) ---
       # RequireInProduction defaults TRUE in code: with RLS_ENABLED=false
@@ -184,6 +226,7 @@ services:
       # off. See docs/deployment/DEPLOYMENT.md.
       Monitoring__IngestUrl: ${MONITORING_INGEST_URL:-}
       Monitoring__IngestKey: ${MONITORING_INGEST_KEY:-}
+      Monitoring__IngestKeyFile: ${MONITORING_INGEST_KEY_FILE:-}
       Monitoring__Environment: ${MONITORING_ENVIRONMENT:-Production}
       Monitoring__Service: ${MONITORING_SERVICE:-api}
       # --- Logging: keep security/audit Information in Production ---
@@ -194,6 +237,9 @@ services:
       # Uploaded media (logos, menu photos, payment proofs) must survive
       # container recreation — a named volume, included in backups.
       - web-media:/app/media
+      # Crown-jewel secret files, read-only. Host dir 0700, files 0600
+      # owned by the container app uid (or 0640 group-readable).
+      - ${SECRETS_DIR:-./secrets}:/run/secrets:ro
       # The built SPA, read-only, beside the API: Caddy serves it as
       # static files and the API reads wwwroot/index.html as the
       # share-preview shell (D-144). Point FE_DIST_PATH at the frontend

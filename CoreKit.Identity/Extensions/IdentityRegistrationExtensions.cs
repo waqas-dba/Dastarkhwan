@@ -14,7 +14,8 @@ public static class IdentityRegistrationExtensions
         // (D-135 one registration line per module); registering again here
         // duplicated every Identity IValidator<T>.
         services.AddOptions<IdentityRegistrationOptions>()
-            .Bind(configuration.GetSection(IdentityRegistrationOptions.SectionName));
+            .Bind(configuration.GetSection(IdentityRegistrationOptions.SectionName))
+            .ValidateOnStart();
 
         services.TryAddScoped<IRegistrationService, RegistrationService>();
         return services;

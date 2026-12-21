@@ -8,7 +8,7 @@ namespace Dastarkhwan.Web.Email;
         public const string SectionName = "Email";
 
         /// <summary>
-        /// Email provider: "Console" (development), "Smtp" (production), "SendGrid" (SaaS), "Mailgun" (SaaS), etc.
+        /// Email provider: "Console" (Development only), "Smtp", "SendGrid", "Mailgun".
         /// </summary>
         public string Provider { get; set; } = "Console";
 
@@ -48,7 +48,7 @@ public sealed class SmtpOptions
     public string FromName { get; set; } = "Dastarkhwan";
 }
 
-/// <summary>SendGrid configuration for SaaS email sending.</summary>
+/// <summary>SendGrid configuration for API email sending.</summary>
 public sealed class SendGridOptions
 {
     public string ApiKey { get; set; } = string.Empty;
@@ -56,7 +56,7 @@ public sealed class SendGridOptions
     public string FromName { get; set; } = "Dastarkhwan";
 }
 
-/// <summary>Mailgun configuration for SaaS email sending.</summary>
+/// <summary>Mailgun configuration for API email sending.</summary>
 public sealed class MailgunOptions
 {
     public string Domain { get; set; } = string.Empty;

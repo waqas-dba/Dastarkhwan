@@ -34,7 +34,8 @@ public static class IdentityEmailQueueServiceCollectionExtensions
             .Validate(o => o.PollInterval > TimeSpan.Zero,
                 "Identity email queue PollInterval must be positive.")
             .Validate(o => o.RetentionDays >= 1,
-                "Identity email queue RetentionDays must be at least 1.");
+                "Identity email queue RetentionDays must be at least 1.")
+            .ValidateOnStart();
 
         // Payload key derives from the validated JWT signing key (purpose-
         // labelled HKDF inside the protector), so no new secret to operate.

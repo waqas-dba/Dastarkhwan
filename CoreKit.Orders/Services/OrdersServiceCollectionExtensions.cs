@@ -34,12 +34,27 @@ public static class OrdersServiceCollectionExtensions
                 npgsql.EnableRetryOnFailure(maxRetryCount: maxRetryAttempts, maxRetryDelay: TimeSpan.FromSeconds(5), errorCodesToAdd: null);
         }));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
+        services.AddOptions<OrdersOptions>()
+            .Bind(configuration.GetSection(OrdersOptions.SectionName))
+            .Validate(o => !string.IsNullOrWhiteSpace(o.ReportingTimeZoneId)
+                    && IsValidTimeZone(o.ReportingTimeZoneId),
+                "Orders:ReportingTimeZoneId must be a valid timezone id (e.g. Asia/Karachi).")
+            .ValidateOnStart();
         services.AddSingleton(configuration.GetSection(OrdersOptions.SectionName).Get<OrdersOptions>()
             ?? new OrdersOptions());
         // S-02: anonymous anti-spam counters are process-wide state, so the
         // guard is a SINGLETON (a scoped instance would reset per request
         // and count nothing). In-memory = single-instance MVP limit; see
         // AnonymousOrderAntiSpamGuard. Tunables: "Orders:AntiSpam" section.
+        services.AddOptions<AnonymousOrderAntiSpamOptions>()
+            .Bind(configuration.GetSection(AnonymousOrderAntiSpamOptions.SectionName))
+            .Validate(o => o.IpLimit >= 1 && o.PhoneLimit >= 1 && o.BranchLimit >= 1
+                    && o.TableSessionLimit >= 1 && o.TableAutoOpenLimit >= 1
+                    && o.IpWindowMinutes >= 1 && o.PhoneWindowMinutes >= 1
+                    && o.BranchWindowMinutes >= 1 && o.TableSessionWindowMinutes >= 1
+                    && o.TableSessionTotalWindowMinutes >= 1 && o.TableAutoOpenWindowMinutes >= 1,
+                "Orders:AntiSpam limits and windows must all be at least 1.")
+            .ValidateOnStart();
         services.AddSingleton(configuration
             .GetSection(AnonymousOrderAntiSpamOptions.SectionName)
             .Get<AnonymousOrderAntiSpamOptions>() ?? new AnonymousOrderAntiSpamOptions());
@@ -84,6 +99,13 @@ public static class OrdersServiceCollectionExtensions
         services.AddScoped<IOrderNotificationScanReader, OrderNotificationScanReader>();
         return services;
     }
+    private static bool IsValidTimeZone(string id)
+    {
+        try { _ = TimeZoneInfo.FindSystemTimeZoneById(id); return true; }
+        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)
+        { return false; }
+    }
+
     /// <summary>FA-DB-08: honours the shared "Database" options
     /// (MaxPoolSize / CommandTimeoutSeconds / EnableRetryOnFailure) like
     /// Identity/Tenant/Access always did — previously this context ignored
@@ -95,17 +117,20 @@ public static class OrdersServiceCollectionExtensions
     /// so all ten share ONE bounded pool.</summary>
     internal static string ApplyDatabaseOptions(string connection, IConfiguration configuration, out bool retry, out int retryAttempts)
     {
-        var section = configuration.GetSection("Database");
-        var maxPool = section.GetValue<int?>("MaxPoolSize");
-        var commandTimeout = section.GetValue<int?>("CommandTimeoutSeconds");
-        if (maxPool is <= 0) throw new InvalidOperationException("Database:MaxPoolSize must be positive when set.");
-        if (commandTimeout is <= 0) throw new InvalidOperationException("Database:CommandTimeoutSeconds must be positive when set.");
-        retry = section.GetValue<bool>("EnableRetryOnFailure");
-        retryAttempts = section.GetValue<int?>("MaxRetryAttempts") ?? 6;
+        // Single-owner decision: CoreKit.Shared.DatabasePoolPolicy.
+        var section = configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName);
         var builder = new Npgsql.NpgsqlConnectionStringBuilder(connection);
-        if (maxPool is > 0) builder.MaxPoolSize = maxPool.Value;
-        else if (builder.MaxPoolSize == 100) builder.MaxPoolSize = 50;
-        if (commandTimeout is > 0) builder.CommandTimeout = commandTimeout.Value;
+        var (pool, timeout, retryOnFailure, attempts) = CoreKit.Shared.DatabasePoolPolicy.Resolve(
+            CoreKit.Shared.DatabasePoolPolicy.FromValues(
+                section.GetValue<int?>("MaxPoolSize"),
+                section.GetValue<int?>("CommandTimeoutSeconds"),
+                section.GetValue<bool>("EnableRetryOnFailure"),
+                section.GetValue<int?>("MaxRetryAttempts")),
+            builder.MaxPoolSize);
+        builder.MaxPoolSize = pool;
+        if (timeout is > 0) builder.CommandTimeout = timeout.Value;
+        retry = retryOnFailure;
+        retryAttempts = attempts;
         return builder.ConnectionString;
     }
 

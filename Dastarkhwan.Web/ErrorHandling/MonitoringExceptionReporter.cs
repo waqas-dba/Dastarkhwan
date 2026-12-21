@@ -328,7 +328,16 @@ public static class MonitoringExceptionReporterExtensions
         this IServiceCollection services, IConfiguration configuration)
     {
         services.AddOptions<MonitoringOptions>()
-            .BindConfiguration(MonitoringOptions.SectionName);
+            .BindConfiguration(MonitoringOptions.SectionName)
+            .Validate(o => string.IsNullOrWhiteSpace(o.IngestUrl)
+                    == string.IsNullOrWhiteSpace(o.IngestKey),
+                "Monitoring:IngestUrl and Monitoring:IngestKey must both be set or both blank.")
+            .Validate(o => string.IsNullOrWhiteSpace(o.IngestUrl)
+                    || (Uri.TryCreate(o.IngestUrl.Trim(), UriKind.Absolute, out var uri)
+                        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+                        && string.IsNullOrEmpty(uri.UserInfo)),
+                "Monitoring:IngestUrl must be an absolute http(s) URL without embedded credentials.")
+            .ValidateOnStart();
         services.AddSingleton<IMonitoringExceptionReporter, MonitoringExceptionReporter>();
         return services;
     }

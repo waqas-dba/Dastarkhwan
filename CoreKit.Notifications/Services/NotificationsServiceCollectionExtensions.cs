@@ -36,8 +36,23 @@ public static class NotificationsServiceCollectionExtensions
         }));
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
 
+        // ValidateOnStart: Enabled=true with partial/invalid FCM
+        // config refuses startup naming the keys; Enabled=false is
+        // cleanly off. The plain singleton stays for existing
+        // consumers, sourced from the validated options.
+        services.AddOptions<PushOptions>()
+            .Bind(configuration.GetSection(PushOptions.SectionName))
+            .Validate(o => PushOptionsValidator.Validate(o) is null,
+                "Notifications:Push is enabled but not fully/validly configured "
+                + "(see PushOptionsValidator: public config complete, service-account "
+                + "file readable, project match, token_uri pinned).")
+            .ValidateOnStart();
         var pushOptions = new PushOptions();
         configuration.GetSection(PushOptions.SectionName).Bind(pushOptions);
+        // Fail at composition too, with the detailed key-naming
+        // message ValidateOnStart's generic text cannot carry.
+        if (PushOptionsValidator.Validate(pushOptions) is { } pushError)
+            throw new InvalidOperationException(pushError);
         services.TryAddSingleton(pushOptions);
 
         services.AddValidatorsFromAssemblyContaining<RegisterDeviceRequestValidator>();
@@ -75,17 +90,20 @@ public static class NotificationsServiceCollectionExtensions
     /// otherwise cap 50), so all contexts share ONE bounded pool.</summary>
     internal static string ApplyDatabaseOptions(string connection, IConfiguration configuration, out bool retry, out int retryAttempts)
     {
-        var section = configuration.GetSection("Database");
-        var maxPool = section.GetValue<int?>("MaxPoolSize");
-        var commandTimeout = section.GetValue<int?>("CommandTimeoutSeconds");
-        if (maxPool is <= 0) throw new InvalidOperationException("Database:MaxPoolSize must be positive when set.");
-        if (commandTimeout is <= 0) throw new InvalidOperationException("Database:CommandTimeoutSeconds must be positive when set.");
-        retry = section.GetValue<bool>("EnableRetryOnFailure");
-        retryAttempts = section.GetValue<int?>("MaxRetryAttempts") ?? 6;
+        // Single-owner decision: CoreKit.Shared.DatabasePoolPolicy.
+        var section = configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName);
         var builder = new Npgsql.NpgsqlConnectionStringBuilder(connection);
-        if (maxPool is > 0) builder.MaxPoolSize = maxPool.Value;
-        else if (builder.MaxPoolSize == 100) builder.MaxPoolSize = 50;
-        if (commandTimeout is > 0) builder.CommandTimeout = commandTimeout.Value;
+        var (pool, timeout, retryOnFailure, attempts) = CoreKit.Shared.DatabasePoolPolicy.Resolve(
+            CoreKit.Shared.DatabasePoolPolicy.FromValues(
+                section.GetValue<int?>("MaxPoolSize"),
+                section.GetValue<int?>("CommandTimeoutSeconds"),
+                section.GetValue<bool>("EnableRetryOnFailure"),
+                section.GetValue<int?>("MaxRetryAttempts")),
+            builder.MaxPoolSize);
+        builder.MaxPoolSize = pool;
+        if (timeout is > 0) builder.CommandTimeout = timeout.Value;
+        retry = retryOnFailure;
+        retryAttempts = attempts;
         return builder.ConnectionString;
     }
 }

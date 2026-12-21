@@ -62,7 +62,11 @@ public static class RlsServiceCollectionExtensions
     public static IServiceCollection AddAccessRls(
         this IServiceCollection services, IConfiguration configuration, Action<RlsBuilder>? configure = null)
     {
-        services.Configure<RlsOptions>(configuration.GetSection(RlsOptions.SectionName));
+        services.AddOptions<RlsOptions>()
+            .Bind(configuration.GetSection(RlsOptions.SectionName))
+            .Validate(o => !string.IsNullOrWhiteSpace(o.PlatformAdminPermission),
+                "Access:Rls:PlatformAdminPermission must be set.")
+            .ValidateOnStart();
         var options = configuration.GetSection(RlsOptions.SectionName).Get<RlsOptions>() ?? new RlsOptions();
         var context = new RlsContext();
         if (options.Enabled)

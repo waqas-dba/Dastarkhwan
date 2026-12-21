@@ -11,7 +11,7 @@ This directory contains supporting technical and operational guides. The authori
 
 ### Development
 - [DEVELOPMENT_SETUP.md](../DEVELOPMENT_SETUP.md) — Local development setup guide
-- [.env.example](development/.env.example) — Development environment variables template
+- Development configuration: see `DEVELOPMENT_SETUP.md` at the repository root (User Secrets catalogue)
 
 ### Deployment
 - [DEPLOYMENT.md](deployment/DEPLOYMENT.md) — Production deployment runbook

@@ -19,6 +19,13 @@ public static class SubscriptionServiceCollectionExtensions
         // Bound once and registered as a singleton: SubscriptionService takes the plain
         // options object (optional constructor parameter), so tests and other direct
         // compositions keep the defaults without any configuration plumbing.
+        services.AddOptions<SubscriptionOptions>()
+            .Bind(configuration.GetSection(SubscriptionOptions.SectionName))
+            .Validate(o => o.PendingPaymentExpiryDays >= 1 && o.PendingPaymentSlaWarningDays >= 0
+                    && o.GraceReminderLeadDays >= 0
+                    && o.MaxSubscriptionPrice > 0 && o.MaxEntitlementValue > 0,
+                "Subscription options are out of range (expiry >= 1 day, warning/lead days >= 0, price caps > 0).")
+            .ValidateOnStart();
         services.AddSingleton(configuration.GetSection(SubscriptionOptions.SectionName).Get<SubscriptionOptions>()
             ?? new SubscriptionOptions());
         var pooledConnection = ApplyDatabaseOptions(connection, configuration, out var retryOnFailure, out var maxRetryAttempts);
@@ -66,17 +73,20 @@ public static class SubscriptionServiceCollectionExtensions
     /// so all ten share ONE bounded pool.</summary>
     internal static string ApplyDatabaseOptions(string connection, IConfiguration configuration, out bool retry, out int retryAttempts)
     {
-        var section = configuration.GetSection("Database");
-        var maxPool = section.GetValue<int?>("MaxPoolSize");
-        var commandTimeout = section.GetValue<int?>("CommandTimeoutSeconds");
-        if (maxPool is <= 0) throw new InvalidOperationException("Database:MaxPoolSize must be positive when set.");
-        if (commandTimeout is <= 0) throw new InvalidOperationException("Database:CommandTimeoutSeconds must be positive when set.");
-        retry = section.GetValue<bool>("EnableRetryOnFailure");
-        retryAttempts = section.GetValue<int?>("MaxRetryAttempts") ?? 6;
+        // Single-owner decision: CoreKit.Shared.DatabasePoolPolicy.
+        var section = configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName);
         var builder = new Npgsql.NpgsqlConnectionStringBuilder(connection);
-        if (maxPool is > 0) builder.MaxPoolSize = maxPool.Value;
-        else if (builder.MaxPoolSize == 100) builder.MaxPoolSize = 50;
-        if (commandTimeout is > 0) builder.CommandTimeout = commandTimeout.Value;
+        var (pool, timeout, retryOnFailure, attempts) = CoreKit.Shared.DatabasePoolPolicy.Resolve(
+            CoreKit.Shared.DatabasePoolPolicy.FromValues(
+                section.GetValue<int?>("MaxPoolSize"),
+                section.GetValue<int?>("CommandTimeoutSeconds"),
+                section.GetValue<bool>("EnableRetryOnFailure"),
+                section.GetValue<int?>("MaxRetryAttempts")),
+            builder.MaxPoolSize);
+        builder.MaxPoolSize = pool;
+        if (timeout is > 0) builder.CommandTimeout = timeout.Value;
+        retry = retryOnFailure;
+        retryAttempts = attempts;
         return builder.ConnectionString;
     }
 

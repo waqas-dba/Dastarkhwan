@@ -103,8 +103,12 @@ are rejected at startup, so every value must be real.
 
 Losing `TOTP_ENCRYPTION_KEY` or `JWT_SIGNING_KEY` after go-live is
 destructive: platform TOTP seeds become undecryptable (every platform
-admin re-enrols) and all tokens are invalidated. Store both, the
-database passwords and the backup passphrase in the secrets manager.
+admin re-enrols) and all access tokens plus JWT-derived reset/email
+keys are invalidated. Refresh sessions are opaque DB-stored hashes
+and SURVIVE a JWT key change (they silently mint fresh access
+tokens) — see the JWT row in §9 before treating rotation as session
+eviction. Store both keys, the database passwords and the backup
+passphrase in the secrets manager.
 
 ---
 
@@ -477,3 +481,98 @@ failed drill is a P1 against the backup policy.
   pushed heads plus the owner restore drill (§7) on the real stack
   before go-live. Migrations + RLS probe + restore on PG18 remain
   part of that drill.
+
+## 9. Centralized configuration & secrets (2026-12-21)
+
+Registry: `Dastarkhwan.Web/Configuration/ConfigRegistry.cs` is the
+single list of OPERATOR-FACING settings (public vs secret,
+requiredness, operator name, container name). Bound sections with no
+operator knob (AntiSpam, Orders, Subscription, Delivery, tenant
+resolution, JWT lifetimes, rate limits, …) keep code/appsettings
+defaults and deliberately have no registry row; parity therefore
+proves registry ↔ compose ↔ env example, not registry ↔ every bound
+key. `scripts/check-config-parity.sh` asserts
+registry ↔ compose forwarding ↔ `docker-compose.env.example` ↔
+Caddy API prefixes ↔ ignore files, and with a publish directory
+argument asserts no dev/local/secret/key file shipped.
+`scripts/deploy-pair.sh` runs the parity check, refuses
+group/world-readable `.env`/secret files, and asserts the built
+image contains no forbidden config/key files before deploying.
+
+### VPS layout
+
+- `/srv/dastarkhwan/.env` — operator variables, deploy-user owned,
+  mode `0600`. Template: `docker-compose.env.example`.
+- `/srv/dastarkhwan/secrets/` — mode `0700`, mounted read-only into
+  the web container at `/run/secrets` (`SECRETS_DIR` overrides the
+  host path). Files `0600` owned by the container `app` uid, or
+  `0640` group-readable. Crown jewels live here as files:
+  `firebase-service-account.json` (FIREBASE_SERVICE_ACCOUNT_PATH=
+  /run/secrets/firebase-service-account.json), and optionally the
+  TOTP key (`TOTP_ENCRYPTION_KEY_FILE=/run/secrets/totp-key`), JWT
+  key (`JWT_SIGNING_KEY_FILE=...`), whole DB connection string
+  (`CONNECTION_STRING_FILE=...`) and SMTP password
+  (`SMTP_PASSWORD_FILE=...`). Every `SecretFileKeys` entry has such a
+  forwarded companion — also `SENDGRID_API_KEY_FILE`,
+  `MAILGUN_API_KEY_FILE`, `CAPTCHA_SECRET_KEY_FILE`,
+  `MONITORING_INGEST_KEY_FILE`, `SEED_ADMIN_PASSWORD_FILE` and
+  `SEED_MFA_ENROLLMENT_TOKEN_FILE` (parity-asserted). A
+  named-but-unreadable/empty secret file refuses startup; when a file
+  is set it wins over the env value AND over command-line values
+  (secret-file overrides apply last), which may then stay blank.
+- Any secret not supplied from a file is env-only in the protected
+  `.env`. Honest
+  exposure: host root / docker access can read container environ —
+  host access is secret access on a single VPS. File-mounted crown
+  jewels at least stay out of `docker inspect` environ dumps.
+- Secrets are **not** in the backup set and not in git/GitHub.
+  Escrow the `.env` + `secrets/` contents in the owner's secrets
+  manager and prove recovery in the restore drill (§7): a restored
+  database without the TOTP key cannot decrypt platform MFA seeds.
+
+### Fail-fast contract
+
+Unknown environment names (including `Testing`, refused in the
+deployed binary — it would skip Production-only posture legs; a test
+host may opt in with `DASTARKHWAN_ALLOW_TESTING_ENVIRONMENT=true`,
+never set that on a deployed host), `${VAR}` placeholders,
+half-configured
+optional integrations (monitoring pair, captcha, FCM
+`Enabled=true` incomplete, email selected-provider credentials
+missing, `Email:Provider=Console` outside Development), seed
+secrets left configured while seeding is disabled, and Development
+against non-local DB/email all refuse startup naming the exact key.
+Fix configuration; never weaken validation to get a boot.
+
+### Rotation runbook
+
+General: rotate one secret at a time, restart `web` (except FCM
+file replacement, below), verify `/health/ready` + one real login,
+then remove the old value everywhere. Suspected leak = rotate
+immediately, then investigate: revoke refresh-token families (JWT
+row below — rotation alone does not evict sessions), review the
+identity/platform audit logs for the exposure window, and treat any
+value that ever entered git history as permanently exposed (history
+rewriting is an owner act and does not un-leak clones/forks; rotation
+is the remediation). Historical committed-secret rotation remains an
+owner gate that this runbook does not clear.
+
+| Secret | Procedure | Overlap / effect |
+|---|---|---|
+| FCM service account | Create new key in Firebase console, replace the host file behind `/run/secrets/firebase-service-account.json` (same project) ATOMICALLY (write temp file in the same directory, `chmod 600`, `mv` over the target — never truncate in place, and preserve 0600/0640 permissions; a world-readable replacement is only caught at the next deploy-pair run), delete old key in console. | No restart: sender re-reads the file per token mint; cached OAuth token lives ≤1h. |
+| SMTP / SendGrid / Mailgun | Issue new credential at provider, update `.env` (or the `SMTP_PASSWORD_FILE` / `SENDGRID_API_KEY_FILE` / `MAILGUN_API_KEY_FILE` secret file), restart, send test verification mail, revoke old. | Brief mail-queue retry window; queued mail is durable. |
+| Captcha secret | Rotate at provider with site key pair, update `.env` (or `CAPTCHA_SECRET_KEY_FILE`), restart. | In-flight challenges may fail once. |
+| Monitoring ingest key | Rotate in monitoring service + `MONITORING_INGEST_KEY` (or `MONITORING_INGEST_KEY_FILE`), restart. | Sender drops events while mismatched (fire-and-forget). |
+| DB runtime password | Sequence matters: (1) prepare the new value in `.env` (`DB_RUNTIME_PASSWORD`, and `POSTGRES_PASSWORD`/`POSTGRES_APP_PASSWORD` as applicable) or the connection-string file WITHOUT restarting yet; (2) `ALTER ROLE ... PASSWORD` to that value; (3) restart `web` immediately. Between (2) and (3) the running app still presents the OLD password, so new pool connections fail until restart — keep that window seconds, ideally in a maintenance pause. Note: editing `POSTGRES_PASSWORD` in `.env` alone does NOT change an existing role's password (the postgres image only applies it at first init); the `ALTER ROLE` is the change, `.env` is bookkeeping for rebuilds. | All contexts share one credential/pool; expect a short reconnect blip. Avoid `;` in generated passwords (connection-string splicing). |
+| JWT signing key | Generate new 32+ byte key, update env/file, restart. | **No dual-key overlap yet**: access tokens and JWT-derived reset/email keys invalidate immediately, BUT refresh tokens are opaque DB-stored hashes, not JWT-derived — live refresh families SURVIVE rotation and silently mint fresh access tokens, so nobody is signed out. Routine rotation therefore needs no user notice. **Incident rotation (suspected leak) must additionally revoke every refresh family** or the attacker keeps their session: `UPDATE identity."Identity_RefreshTokens" SET "RevokedAt" = now(), "RevokedReason" = 'incident_rotation' WHERE "RevokedAt" IS NULL;` (owner-approved DB act; then every user signs in again). `kid`-based dual-key remains the recorded follow-up. |
+| TOTP encryption key | Do **not** rotate casually: existing platform MFA seeds are encrypted under the current key and there is no re-encryption path yet. Rotation procedure: (1) escrow the current key; (2) schedule a window — platform sign-in breaks for enrolled admins the moment the new key lands; (3) set the new `TOTP_ENCRYPTION_KEY` (or file) and restart; (4) each platform admin re-enrolls MFA (fresh authenticator enrollment; the first admin via the seed ceremony values, blanked again after — startup enforces blanking); (5) verify platform sign-in with password + new TOTP code for every admin before closing the window; (6) destroy the old key only after all admins re-enrolled. | Plan with owner; there is no overlap/dual-key path, so a botched rotation locks platform admins out until re-enrollment. |
+| Seed password/token | Single-use ceremony values: blank `SEED_*` after enrollment (startup enforces blanking outside Development). | n/a |
+| Backup passphrase | Re-encrypt/rotate per backup tooling; old backups need the old passphrase until they age out. | Keep escrow until last old backup expires. |
+
+Cadence: provider/API keys yearly or on staff change; DB/JWT on
+incident or yearly (JWT routine rotation signs nobody out — refresh
+families survive; only incident rotation + family revocation does);
+FCM key
+yearly. Go-live must use fresh values for every secret (including
+FCM, monitoring, captcha) — never values that touched a dev
+machine, chat, or git history.

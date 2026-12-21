@@ -40,6 +40,91 @@ cd "$(dirname "$0")/.."
 FE_DIR="${FE_DIR:-../Dastarkhwan-Web}"
 REL=.releases; mkdir -p "$REL"
 run() { if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY: $*"; else "$@"; fi; }
+# Centralized configuration gates (proposal §4.3/§4.9): refuse a
+# deploy whose operator .env or secret files are world-readable, and
+# run the config parity script before building anything.
+# Compose resolves ${SECRETS_DIR:-./secrets} from the shell
+# environment first, then the operator .env (docker-compose.env.example
+# documents it there). The permission gate must resolve it the same
+# way or the documented configuration bypasses the check entirely
+# (review P2-1). Values containing $ interpolation cannot be resolved
+# here exactly as compose would, so they fail closed.
+resolve_secrets_dir() {
+  if [ -n "${SECRETS_DIR:-}" ]; then
+    printf '%s' "$SECRETS_DIR"; return 0
+  fi
+  local line value=""
+  if [ -f .env ]; then
+    # Last assignment wins, matching compose .env parsing; tolerate
+    # leading whitespace, an export prefix, and single/double quotes.
+    while IFS= read -r line || [ -n "$line" ]; do
+      if printf '%s' "$line" \
+          | grep -qE '^[[:space:]]*(export[[:space:]]+)?SECRETS_DIR[[:space:]]*='; then
+        value=$(printf '%s' "$line" \
+          | sed -nE 's/^[[:space:]]*(export[[:space:]]+)?SECRETS_DIR[[:space:]]*=[[:space:]]*//p')
+      fi
+    done < .env
+    value=$(printf '%s' "$value" | sed -E 's/[[:space:]]+$//')
+    case "$value" in
+      \"*) value=${value#\"}; value=${value%%\"*} ;;  # quoted, maybe + comment
+      \'*) value=${value#\'}; value=${value%%\'*} ;;
+      *' #'*) value=${value%%' #'*} ;;  # unquoted inline comment
+    esac
+  fi
+  printf '%s' "${value:-./secrets}"
+}
+check_secret_permissions() {
+  local bad=0 f mode
+  for f in .env; do
+    [ -e "$f" ] || continue
+    mode=$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")
+    case "$mode" in 600|400) ;; *) echo "FAIL: $f mode $mode is group/world-accessible; chmod 600 $f" >&2; bad=1;; esac
+  done
+  local secrets_dir
+  secrets_dir=$(resolve_secrets_dir)
+  case "$secrets_dir" in
+    *'$'*)
+      echo "FAIL: SECRETS_DIR contains \$ interpolation the permission gate cannot resolve; set it to a plain path in the shell or .env" >&2
+      return 1 ;;
+  esac
+  if [ -d "$secrets_dir" ]; then
+    mode=$(stat -c '%a' "$secrets_dir" 2>/dev/null || stat -f '%Lp' "$secrets_dir")
+    case "$mode" in 700|750) ;; *) echo "FAIL: $secrets_dir mode $mode; chmod 700 $secrets_dir" >&2; bad=1;; esac
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      mode=$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")
+      case "$mode" in 600|400|640|440) ;; *) echo "FAIL: secret file $f mode $mode; chmod 600 (or 640 group) $f" >&2; bad=1;; esac
+    done <<EOF
+$(find "$secrets_dir" -type f 2>/dev/null)
+EOF
+  fi
+  return $bad
+}
+# Publish-output assertion: the built image must not contain local/dev
+# config or key material (csproj exclusions + .dockerignore are the
+# mechanism; this is the proof on the actual artifact).
+assert_image_clean() { # $1=image tag
+  [ "${DRY_RUN:-}" = 1 ] && { echo "DRY: assert publish output clean in dastarkhwan-web:$1"; return 0; }
+  local listing
+  # Fail closed (review P2-3): if the inspection itself cannot run
+  # (missing image/sh, daemon error, unreadable tree) the deploy
+  # stops — an empty listing from a failed command is not proof.
+  # No depth cap: publish output is flat today, but a nested
+  # wwwroot/media copy must not hide a planted file either.
+  # Forbidden set mirrors check-config-parity.sh publish assertion:
+  # any appsettings.*.json except Production, google-credentials,
+  # .env files, dev/local/secrets/key/service-account material.
+  if ! listing=$(docker run --rm --entrypoint sh "dastarkhwan-web:$1" -c \
+      'find /app \( \( -iname "appsettings.*.json" ! -iname "appsettings.Production.json" \) -o -iname "*Development*" -o -iname "*Local*" -o -iname "secrets*.json" -o -iname "google-credentials*.json" -o -iname ".env" -o -iname ".env.*" -o -iname "*.pem" -o -iname "*.key" -o -iname "*.p12" -o -iname "*.pfx" -o -iname "*service-account*.json" -o -iname "firebase-adminsdk*.json" \) -print' 2>&1); then
+    echo "FAIL: could not inspect image dastarkhwan-web:$1 for forbidden config/key files:" >&2
+    echo "$listing" >&2; return 1
+  fi
+  if [ -n "$listing" ]; then
+    echo "FAIL: image dastarkhwan-web:$1 contains forbidden config/key files:" >&2
+    echo "$listing" >&2; return 1
+  fi
+  echo "Publish assertion OK: no dev/local/secret/key files in dastarkhwan-web:$1"
+}
 health() { # gate on the API container itself, not the public edge
   for i in $(seq 1 30); do
     docker compose exec -T web curl -fsS http://localhost:8080/health/ready >/dev/null 2>&1 && return 0
@@ -57,6 +142,8 @@ deploy)
   # stamped into the FE bundle as X-App-Release build identity.
   release_id="$(date +%Y.%m.%d.%H%M%S)"
   echo "Release pair: $tag (release $release_id)"
+  check_secret_permissions || { echo "FAIL: secret-file permissions; deploy aborted." >&2; exit 1; }
+  bash scripts/check-config-parity.sh || { echo "FAIL: config parity; deploy aborted." >&2; exit 1; }
   # Pre-deploy backup gate: no backup, no deploy (OPS-04). The backup
   # set (DB + media, checksummed) is the rollback floor if the new
   # release's migrations must be undone by restore.
@@ -84,6 +171,7 @@ deploy)
   else
     run docker build -t "dastarkhwan-web:$tag" --build-arg SOURCE_COMMIT="$be_sha" --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
   fi
+  assert_image_clean "$tag" || { echo "FAIL: publish assertion; deploy aborted." >&2; exit 1; }
   run mkdir -p "$REL/$tag"
   if [ -n "${FE_DIST_PREBUILT:-}" ]; then
     [ -f "$FE_DIST_PREBUILT/index.html" ] || { echo "FAIL: FE_DIST_PREBUILT=$FE_DIST_PREBUILT has no index.html" >&2; exit 1; }

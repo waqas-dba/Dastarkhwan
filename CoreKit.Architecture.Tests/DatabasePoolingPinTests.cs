@@ -37,8 +37,18 @@ public sealed class DatabasePoolingPinTests
     public void Every_context_applies_the_shared_pool_cap(string file)
     {
         var text = Read(file);
-        Assert.Contains("MaxPoolSize", text, StringComparison.Ordinal);
-        Assert.Contains("builder.MaxPoolSize = 50", text, StringComparison.Ordinal);
+        // Single-owner rule (centralized configuration program): every
+        // context delegates the decision to CoreKit.Shared's
+        // DatabasePoolPolicy, which owns the cap-50 rule itself.
+        Assert.Contains("DatabasePoolPolicy.Resolve", text, StringComparison.Ordinal);
+        Assert.Contains("builder.MaxPoolSize = pool", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Shared_policy_owns_the_cap_50_rule()
+    {
+        var text = Read("CoreKit.Shared/DatabaseOptions.cs");
+        Assert.Contains("existingPoolSize == 100 ? 50", text, StringComparison.Ordinal);
         Assert.Contains("FA-DB-08", text, StringComparison.Ordinal);
     }
 

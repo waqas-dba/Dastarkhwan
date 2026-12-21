@@ -107,7 +107,8 @@ public static class IdentityOutboxRetentionExtensions
             .Validate(o => o.DeliveredRetention > TimeSpan.Zero, "DeliveredRetention must be positive.")
             .Validate(o => o.DeadLetteredRetention >= o.DeliveredRetention,
                 "DeadLetteredRetention should be >= DeliveredRetention.")
-            .Validate(o => o.BatchSize >= 1, "Retention BatchSize must be at least 1.");
+            .Validate(o => o.BatchSize >= 1, "Retention BatchSize must be at least 1.")
+            .ValidateOnStart();
         services.AddHostedService<IdentityOutboxRetentionService>();
         return services;
     }

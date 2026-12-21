@@ -30,13 +30,12 @@ public sealed class PushOptions
     public string? AppId { get; set; }
     public string? VapidKey { get; set; }
 
-    /// <summary>Path to the service-account JSON on the VPS secret
-    /// store. Preferred over inline JSON.</summary>
+    /// <summary>Path to the service-account JSON in the VPS secret
+    /// store (mounted read-only). The ONLY credential channel: inline
+    /// ServiceAccountJson was removed (centralized configuration
+    /// program) so the crown jewel cannot be committed or dumped
+    /// through container environ.</summary>
     public string? ServiceAccountPath { get; set; }
-
-    /// <summary>Inline service-account JSON (environment secret).
-    /// Used only when no path is set.</summary>
-    public string? ServiceAccountJson { get; set; }
 
     /// <summary>Public app origin (https://…) used to compose the
     /// absolute FCM webpush link. When unset the link is omitted and
@@ -53,8 +52,7 @@ public sealed class PushOptions
 
     public bool HasSenderCredential =>
         !string.IsNullOrWhiteSpace(ProjectId)
-        && (!string.IsNullOrWhiteSpace(ServiceAccountPath)
-            || !string.IsNullOrWhiteSpace(ServiceAccountJson));
+        && !string.IsNullOrWhiteSpace(ServiceAccountPath);
 
     /// <summary>The one "configured" verdict status and eligibility
     /// share: bootstrap on AND public config AND sender credential.

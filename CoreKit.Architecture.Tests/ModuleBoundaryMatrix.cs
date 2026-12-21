@@ -39,26 +39,26 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Catalog.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts"] = Array.Empty<string>(),
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts", "CoreKit.Shared" },
-            ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts" },
-            ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts", "CoreKit.Shared" }, // shared Database options/policy kernel
+            ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
             ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Delivery.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
-            ["CoreKit.Delivery"] = new[] { "CoreKit.Delivery.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            ["CoreKit.Delivery"] = new[] { "CoreKit.Delivery.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             // D-149: Payments owns COD lifecycle; contracts-only outward.
             ["CoreKit.Payments"] = new[] { "CoreKit.Payments.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
             // D-173: Printing owns branch print policy + print documents; contracts-only outward.
             // FeatureFlags.Contracts joins as the first flag consumer
             // (printing.enabled, owner 2026-12-20): evaluator + key only.
-            ["CoreKit.Printing"] = new[] { "CoreKit.Printing.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.FeatureFlags.Contracts" },
+            ["CoreKit.Printing"] = new[] { "CoreKit.Printing.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.FeatureFlags.Contracts", "CoreKit.Shared" },
             // VER-02: FeatureFlags owns release flags; Subscription.Contracts
             // only to validate the entitlement-dependency key is a known key.
-            ["CoreKit.FeatureFlags"] = new[] { "CoreKit.FeatureFlags.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Subscription.Contracts" },
+            ["CoreKit.FeatureFlags"] = new[] { "CoreKit.FeatureFlags.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Shared" },
             // Notifications owns push devices/ledger/deliveries; contracts-only
             // outward. FeatureFlags.Contracts for the push_delivery flag,
             // Subscription.Contracts for the push_alerts entitlement reader.
             // Orders/Subscription/Store facts arrive through Integration
             // bridges over Notifications.Contracts ports, never directly.
-            ["CoreKit.Notifications"] = new[] { "CoreKit.Notifications.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.FeatureFlags.Contracts", "CoreKit.Subscription.Contracts" },
+            ["CoreKit.Notifications"] = new[] { "CoreKit.Notifications.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.FeatureFlags.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Shared" },
             ["CoreKit.Catalog"] = new[] { "CoreKit.Catalog.Contracts", "CoreKit.Store.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             // Orders (design §7): consumes the other modules' CONTRACTS only —
             // Catalog (validator + published-menu reader), Store (availability /
@@ -120,13 +120,14 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Notifications.Contracts/CoreKit.Notifications.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Catalog.Contracts/CoreKit.Catalog.Contracts.csproj"] = Array.Empty<string>(),
             ["CoreKit.Orders.Contracts/CoreKit.Orders.Contracts.csproj"] = Array.Empty<string>(),
-            ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj" },
+            ["CoreKit.Access/CoreKit.Access.csproj"] = new[] { "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj", "CoreKit.Shared/CoreKit.Shared.csproj" },
             ["CoreKit.Identity/CoreKit.Identity.csproj"] = new[] { "CoreKit.Identity.Contracts/CoreKit.Identity.Contracts.csproj", "CoreKit.Shared/CoreKit.Shared.csproj" },
             ["CoreKit.Tenant/CoreKit.Tenant.csproj"] = new[]
             {
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
                 // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope.
-                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                "CoreKit.Shared/CoreKit.Shared.csproj",
             },
             ["CoreKit.Subscription/CoreKit.Subscription.csproj"] = new[]
             {
@@ -153,7 +154,8 @@ internal static class ModuleBoundaryMatrix
             {
                 "CoreKit.Delivery.Contracts/CoreKit.Delivery.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
-                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                "CoreKit.Shared/CoreKit.Shared.csproj",
             },
             ["CoreKit.Payments/CoreKit.Payments.csproj"] = new[]
             {
@@ -170,7 +172,8 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
                 // First feature-flag consumer (printing.enabled):
                 // contracts only, evaluator + registry key.
-                "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj"
+                "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj",
+                "CoreKit.Shared/CoreKit.Shared.csproj",
             },
             ["CoreKit.FeatureFlags/CoreKit.FeatureFlags.csproj"] = new[]
             {
@@ -178,7 +181,8 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
                 // VER-02: entitlement-dependency key validation only.
-                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"
+                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
+                "CoreKit.Shared/CoreKit.Shared.csproj",
             },
             ["CoreKit.Notifications/CoreKit.Notifications.csproj"] = new[]
             {
@@ -188,7 +192,8 @@ internal static class ModuleBoundaryMatrix
                 // push_delivery flag evaluation (second flag consumer).
                 "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj",
                 // push_alerts entitlement reader + registry key.
-                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj"
+                "CoreKit.Subscription.Contracts/CoreKit.Subscription.Contracts.csproj",
+                "CoreKit.Shared/CoreKit.Shared.csproj",
             },
             ["CoreKit.Catalog/CoreKit.Catalog.csproj"] = new[]
             {

@@ -34,10 +34,15 @@ public sealed class PushSenderTests
         var pem = rsa.ExportPkcs8PrivateKeyPem();
         var json = JsonSerializer.Serialize(new Dictionary<string, string>
         {
+            ["type"] = "service_account",
+            ["project_id"] = "test-project",
             ["client_email"] = "fcm@test.iam.gserviceaccount.com",
             ["private_key"] = pem,
             ["token_uri"] = "https://oauth2.googleapis.com/token",
         });
+        var path = Path.Combine(Path.GetTempPath(),
+            "dk-test-service-account-" + Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(path, json);
         return new PushOptions
         {
             Enabled = true,
@@ -47,7 +52,7 @@ public sealed class PushSenderTests
             MessagingSenderId = "1234567890",
             AppId = "1:123:web:abc",
             VapidKey = "test-vapid",
-            ServiceAccountJson = json,
+            ServiceAccountPath = path,
         };
     }
 
@@ -248,7 +253,6 @@ public sealed class PushSenderTests
     public async Task Unreadable_credential_is_config_permanent()
     {
         var options = Options();
-        options.ServiceAccountJson = null;
         options.ServiceAccountPath = "/nonexistent/service-account.json";
         var sender = new FcmPushSender(
             new HttpClient(Handler(_ => Json(HttpStatusCode.OK, "{}"))), options);

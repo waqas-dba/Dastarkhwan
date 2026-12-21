@@ -235,6 +235,9 @@
       "corekit.access.contracts": {
         "type": "Project"
       },
+      "corekit.shared": {
+        "type": "Project"
+      },
       "corekit.tenant.contracts": {
         "type": "Project"
       }

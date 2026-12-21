@@ -492,6 +492,13 @@ public static class StoreEndpointExtensions
     public static IServiceCollection AddPublicStorefrontOptions(this IServiceCollection services, IConfiguration configuration)
     {
         var baseUrl = configuration.GetSection("PublicStorefront")["BaseUrl"];
+        if (!string.IsNullOrWhiteSpace(baseUrl)
+            && (!Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+                || !string.IsNullOrEmpty(uri.UserInfo)))
+            throw new InvalidOperationException(
+                "PublicStorefront:BaseUrl must be an absolute http(s) URL without embedded credentials "
+                + "(operator PUBLIC_STOREFRONT_BASE_URL), or empty outside production.");
         services.AddSingleton(new PublicStorefrontOptions(
             string.IsNullOrWhiteSpace(baseUrl) ? null : baseUrl.Trim().TrimEnd('/')));
         return services;

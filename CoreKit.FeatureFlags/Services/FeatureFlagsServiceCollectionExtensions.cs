@@ -34,10 +34,18 @@ public static class FeatureFlagsServiceCollectionExtensions
         services.TryAddSingleton<TimeProvider>(TimeProvider.System);
         services.TryAddSingleton<FeatureFlagSnapshotCache>();
         services.TryAddSingleton<IFeatureFlagRegistry, ApplicationFeatureFlagRegistry>();
+        // Malformed internal-tenant ids fail startup naming the key
+        // instead of being silently dropped (a dropped id quietly
+        // changes who receives Preview flags).
         var internalTenantIds = (configuration.GetSection("FeatureFlags:InternalTenantIds")
                 .Get<string[]>() ?? Array.Empty<string>())
-            .Select(raw => Guid.TryParse(raw, out var id) ? id : Guid.Empty)
-            .Where(id => id != Guid.Empty)
+            // Compose forwards one comma-separated operator value.
+            .SelectMany(raw => (raw ?? string.Empty).Split(',',
+                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            .Select(raw => Guid.TryParse(raw, out var id) && id != Guid.Empty
+                ? id
+                : throw new InvalidOperationException(
+                    "FeatureFlags:InternalTenantIds contains a value that is not a valid tenant GUID."))
             .ToArray();
         services.TryAddSingleton(new FeatureFlagOptions
         {
@@ -61,17 +69,20 @@ public static class FeatureFlagsServiceCollectionExtensions
     /// cap 50), so all contexts share ONE bounded pool.</summary>
     internal static string ApplyDatabaseOptions(string connection, IConfiguration configuration, out bool retry, out int retryAttempts)
     {
-        var section = configuration.GetSection("Database");
-        var maxPool = section.GetValue<int?>("MaxPoolSize");
-        var commandTimeout = section.GetValue<int?>("CommandTimeoutSeconds");
-        if (maxPool is <= 0) throw new InvalidOperationException("Database:MaxPoolSize must be positive when set.");
-        if (commandTimeout is <= 0) throw new InvalidOperationException("Database:CommandTimeoutSeconds must be positive when set.");
-        retry = section.GetValue<bool>("EnableRetryOnFailure");
-        retryAttempts = section.GetValue<int?>("MaxRetryAttempts") ?? 6;
+        // Single-owner decision: CoreKit.Shared.DatabasePoolPolicy.
+        var section = configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName);
         var builder = new Npgsql.NpgsqlConnectionStringBuilder(connection);
-        if (maxPool is > 0) builder.MaxPoolSize = maxPool.Value;
-        else if (builder.MaxPoolSize == 100) builder.MaxPoolSize = 50;
-        if (commandTimeout is > 0) builder.CommandTimeout = commandTimeout.Value;
+        var (pool, timeout, retryOnFailure, attempts) = CoreKit.Shared.DatabasePoolPolicy.Resolve(
+            CoreKit.Shared.DatabasePoolPolicy.FromValues(
+                section.GetValue<int?>("MaxPoolSize"),
+                section.GetValue<int?>("CommandTimeoutSeconds"),
+                section.GetValue<bool>("EnableRetryOnFailure"),
+                section.GetValue<int?>("MaxRetryAttempts")),
+            builder.MaxPoolSize);
+        builder.MaxPoolSize = pool;
+        if (timeout is > 0) builder.CommandTimeout = timeout.Value;
+        retry = retryOnFailure;
+        retryAttempts = attempts;
         return builder.ConnectionString;
     }
 }

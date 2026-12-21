@@ -19,6 +19,7 @@ using CoreKit.Tenant.Endpoints;
 using CoreKit.Tenant.Extensions;
 using CoreKit.Tenant.Persistence;
 using Dastarkhwan.Integration.Endpoints;
+using Dastarkhwan.Web.Configuration;
 using Dastarkhwan.Web.Email;
 using Dastarkhwan.Web.ErrorHandling;
 using Dastarkhwan.Web.Media;

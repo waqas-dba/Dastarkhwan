@@ -233,6 +233,9 @@
       },
       "corekit.access.contracts": {
         "type": "Project"
+      },
+      "corekit.shared": {
+        "type": "Project"
       }
     }
   }

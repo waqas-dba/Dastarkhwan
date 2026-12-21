@@ -71,3 +71,22 @@ PublishProfiles/
 ## root. Neither may ever be committed.
 backups/
 media/
+
+## Centralized configuration & secrets parity (keep in step with
+## .dockerignore; scripts/check-config-parity.sh asserts both)
+# Any environment-specific appsettings is local-only except the two
+# committed files (Production posture + Development template).
+appsettings.*.json
+!appsettings.Production.json
+!appsettings.Development.example.json
+# Crown-jewel / key material: Firebase service account and friends
+# must never be committable, wherever the owner downloads them.
+*service-account*.json
+firebase-adminsdk*.json
+google-credentials*.json
+*.pem
+*.key
+*.p12
+secrets/
+# Deploy-pair release state (manifests + FE dist copies).
+.releases/

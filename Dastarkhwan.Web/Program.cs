@@ -25,7 +25,10 @@ builder.Host.UseDefaultServiceProvider((context, options) =>
 // with a 5 MB workbook cap) raise the per-request limit before reading the form.
 // The QR validation route keeps its own tighter 4 KB bound.
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 1_048_576);
-builder.Configuration.AddEnvironmentVariableExpansion();
+// Centralized configuration: environment allowlist, crown-jewel
+// secret files, placeholder rejection, Development/seed/partial-
+// integration guards. Standard precedence; no ${VAR} expansion.
+builder.AddCentralizedConfiguration();
 
 var allowedOrigins = builder.AddWebPlatformServices();
 builder.AddCoreKitModules();
@@ -41,6 +44,7 @@ await app.SeedInitialAdminAsync();
 await app.Services.ReconcileTenantRolesAsync();
 
 app.MapHealthEndpoints();
+app.MapPublicRuntimeConfig();
 app.UseCoreKitPipeline();
 app.MapPlatformRoutes();
 app.MapApplicationEndpoints();

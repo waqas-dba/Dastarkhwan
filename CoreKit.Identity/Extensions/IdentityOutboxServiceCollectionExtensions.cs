@@ -30,7 +30,8 @@ public static class IdentityOutboxServiceCollectionExtensions
             .Validate(o => (long)o.BatchSize * o.DeliveryTimeout.Ticks < o.LeaseDuration.Ticks,
                 "Identity outbox BatchSize × DeliveryTimeout must be shorter than LeaseDuration (the whole batch must fit inside one lease).")
             .Validate(o => o.BaseBackoff > TimeSpan.Zero && o.MaxBackoff >= o.BaseBackoff,
-                "Identity outbox backoff values are invalid.");
+                "Identity outbox backoff values are invalid.")
+            .ValidateOnStart();
 
         services.TryAddScoped<IIdentityEventPublisher, IdentityOutboxPublisher>();
         services.TryAddScoped<IdentityOutboxDispatcher>();

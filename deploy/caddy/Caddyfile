@@ -110,7 +110,7 @@
 		file_server
 	}
 
-	@api path /identity/* /tenants/* /subscription/* /store/* /catalog/* /delivery/* /payments/* /orders/* /onboarding/* /access/* /media/* /platform/* /health/* /domains/* /qr/* /s/* /t/* /og-default.png
+	@api path /identity/* /tenants/* /subscription/* /store/* /catalog/* /delivery/* /payments/* /orders/* /onboarding/* /access/* /media/* /platform/* /health/* /domains/* /qr/* /s/* /t/* /notifications/* /printing/* /feature-flags/* /version /runtime-config /og-default.png
 	handle @api {
 		reverse_proxy web:8080 {
 			# Replace, never append: the API's rate-limit partitions,

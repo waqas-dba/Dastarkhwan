@@ -23,3 +23,26 @@ deploy
 # Development-only configuration (local URLs, relaxed cookie/RLS flags)
 # has no place in a production image.
 **/appsettings.Development.json
+# Centralized configuration & secrets parity with .gitignore:
+# local config / key material never enters the build context, so it
+# cannot be published into the image by default globbing.
+**/appsettings.Local.json
+**/appsettings.*.local.json
+**/appsettings.Development.example.json
+# Arbitrary-environment appsettings (Staging/SaaS/anything) stay out;
+# only the committed Production posture may enter the context.
+**/appsettings.*.json
+!**/appsettings.Production.json
+**/secrets.json
+**/secrets.*.json
+**/*service-account*.json
+**/firebase-adminsdk*.json
+**/google-credentials*.json
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+secrets
+.releases

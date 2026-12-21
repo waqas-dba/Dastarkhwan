@@ -18,24 +18,16 @@ public static class IdentityDbContextConfigurator
     public static DbContextOptionsBuilder Configure(
         DbContextOptionsBuilder options,
         string connectionString,
-        DatabaseOptions? database = null)
+        CoreKit.Shared.DatabaseOptions? database = null)
     {
         var builder = new NpgsqlConnectionStringBuilder(connectionString);
 
-        // FA-DB-08: explicit Database:MaxPoolSize wins; an explicit
-        // non-default pool size in the connection string is kept;
-        // otherwise cap at 50 (half of PostgreSQL's default
-        // max_connections=100, reserving the rest for backup,
-        // monitoring and admin). Every one of the ten contexts applies
-        // the SAME rule to the SAME connection string, so Npgsql keeps
-        // ONE shared pool bounded by this cap — not ten pools.
-        if (database?.MaxPoolSize is > 0)
-            builder.MaxPoolSize = database.MaxPoolSize.Value;
-        else if (builder.MaxPoolSize == 100)
-            builder.MaxPoolSize = 50;
-
-        if (database?.CommandTimeoutSeconds is > 0)
-            builder.CommandTimeout = database.CommandTimeoutSeconds.Value;
+        // FA-DB-08 single-owner decision (CoreKit.Shared).
+        var (pool, timeout, _, _) = CoreKit.Shared.DatabasePoolPolicy.Resolve(
+            database ?? new CoreKit.Shared.DatabaseOptions(), builder.MaxPoolSize);
+        builder.MaxPoolSize = pool;
+        if (timeout is > 0)
+            builder.CommandTimeout = timeout.Value;
 
         options.UseNpgsql(
             builder.ConnectionString,

@@ -12,4 +12,12 @@ public static class RefreshTokenRevokedReasons
     public const string EmailNotConfirmed = "email_not_confirmed";
     public const string MfaReset = "mfa_reset";
     public const string MfaEnrolled = "mfa_enrolled";
+
+    /// <summary>Operator incident response: every live refresh family
+    /// revoked alongside a JWT signing-key rotation (DEPLOYMENT.md §9).
+    /// Refresh tokens are opaque DB-stored hashes, so key rotation
+    /// alone does not evict sessions — this revocation is the eviction.
+    /// Written by the runbook SQL today; kept in the vocabulary so the
+    /// value is a named constant, not an ad-hoc string.</summary>
+    public const string IncidentRotation = "incident_rotation";
 }

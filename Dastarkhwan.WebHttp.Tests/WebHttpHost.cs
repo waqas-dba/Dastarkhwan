@@ -96,12 +96,14 @@ public sealed class WebHttpHost : IAsyncDisposable
             options.ValidateScopes = true;
             options.ValidateOnBuild = true;
         });
-        builder.Configuration.AddEnvironmentVariableExpansion();
         var configuration = TestConfiguration(directory);
         if (configurationOverrides is not null)
             foreach (var (key, value) in configurationOverrides)
                 configuration[key] = value;
         builder.Configuration.AddInMemoryCollection(configuration);
+        // Program.cs centralized-configuration guard, after test
+        // overrides so the guard sees the effective configuration.
+        builder.AddCentralizedConfiguration();
         // Kestrel cannot bind a dynamic port to "localhost"; reserve one free
         // loopback port and bind it on both loopback families. The client then
         // addresses the host as "localhost" — the name the Development platform
@@ -145,6 +147,7 @@ public sealed class WebHttpHost : IAsyncDisposable
 
         // Program.cs's pipeline/mapping sequence, verbatim.
         app.MapHealthEndpoints();
+        app.MapPublicRuntimeConfig();
         app.UseCoreKitPipeline();
         app.MapPlatformRoutes();
         app.MapApplicationEndpoints();

@@ -44,6 +44,10 @@ public static class StartupComposition
         // fails in seconds, before any database work, with the exact
         // option named. The host re-runs them at Run(); validation is
         // pure configuration checking, so running it twice is harmless.
+        app.Services.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("Dastarkhwan.Startup")
+            .LogInformation("{Summary}",
+                Dastarkhwan.Web.Configuration.CentralizedConfiguration.IntegrationSummary(app.Configuration));
         foreach (var validator in app.Services.GetServices<IStartupValidator>())
             validator.Validate();
 

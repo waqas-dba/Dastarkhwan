@@ -28,13 +28,15 @@ public static class TenantServiceCollectionExtensions
             .Validate(o => o.InfoCacheSeconds >= 0, "Tenant:InfoCacheSeconds cannot be negative.")
             .Validate(
                 o => !string.IsNullOrWhiteSpace(o.Resolution.HeaderName) && !string.IsNullOrWhiteSpace(o.Resolution.ClaimType),
-                "Tenant:Resolution:HeaderName and Tenant:Resolution:ClaimType must be set.");
+                "Tenant:Resolution:HeaderName and Tenant:Resolution:ClaimType must be set.")
+            .ValidateOnStart();
 
-        services.AddOptions<DatabaseOptions>()
-            .Bind(configuration.GetSection(DatabaseOptions.SectionName))
+        services.AddOptions<CoreKit.Shared.DatabaseOptions>()
+            .Bind(configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName))
             .Validate(o => o.MaxPoolSize is null or > 0, "Database:MaxPoolSize must be positive when set.")
             .Validate(o => o.CommandTimeoutSeconds is null or > 0, "Database:CommandTimeoutSeconds must be positive when set.")
-            .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.");
+            .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.")
+            .ValidateOnStart();
 
         // NOT pooled (D-081): TenantDbContext captures the scoped ICurrentTenant for its
         // fail-closed query filters, and a pooled context would keep the first scope's
@@ -53,7 +55,7 @@ public static class TenantServiceCollectionExtensions
                     $"Connection string '{ConnectionStringName}' is missing. " +
                     "Set ConnectionStrings:Default (user-secrets or the ConnectionStrings__Default environment variable).");
 
-            var database = sp.GetRequiredService<IOptions<DatabaseOptions>>().Value;
+            var database = sp.GetRequiredService<IOptions<CoreKit.Shared.DatabaseOptions>>().Value;
             TenantDbContextConfigurator.Configure(options, connectionString, database);
 
             // RLS interceptors removed per P1A plan (defective PostgreSQL command construction).

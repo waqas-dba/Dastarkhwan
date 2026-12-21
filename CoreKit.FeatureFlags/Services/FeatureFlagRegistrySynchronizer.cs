@@ -73,6 +73,62 @@ public sealed class FeatureFlagRegistrySynchronizer(
             }
         }
 
+        // The flags tables carry FORCE RLS with a system/platform-only
+        // policy, and this synchronizer is system work in every
+        // environment. The ambient scope above only reaches the
+        // database when Access:Rls:Enabled registered the interceptors;
+        // with the flag off (the shipped base default, and Development
+        // without a local override) rls is null, no GUC is ever set,
+        // existing rows are invisible to the read below and the audit
+        // insert is rejected 42501 at startup (owner live failure
+        // 2026-12-21). Set the system GUC explicitly on this context's
+        // own connection so synchronization does not depend on the
+        // optional registration; when the interceptors ARE active they
+        // sync the same system state and this is a no-op in effect.
+        if (!db.Database.IsNpgsql())
+        {
+            await SynchronizeCoreAsync(definitions, ct);
+            return;
+        }
+
+        await db.Database.OpenConnectionAsync(ct);
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(SystemGucSql, ct);
+            await SynchronizeCoreAsync(definitions, ct);
+        }
+        finally
+        {
+            try
+            {
+                await db.Database.ExecuteSqlRawAsync(ResetGucSql, CancellationToken.None);
+            }
+            catch
+            {
+                // Connection may be broken; the pool resets it anyway.
+                // Never mask the synchronization outcome with cleanup.
+            }
+            await db.Database.CloseConnectionAsync();
+        }
+    }
+
+    private const string SystemGucSql =
+        "SELECT set_config('app.current_user_id', '', false), "
+        + "set_config('app.current_tenant_id', '', false), "
+        + "set_config('app.is_platform_admin', 'false', false), "
+        + "set_config('app.is_system', 'true', false), "
+        + "set_config('app.platform_scope', 'false', false)";
+
+    private const string ResetGucSql =
+        "SELECT set_config('app.current_user_id', '', false), "
+        + "set_config('app.current_tenant_id', '', false), "
+        + "set_config('app.is_platform_admin', 'false', false), "
+        + "set_config('app.is_system', 'false', false), "
+        + "set_config('app.platform_scope', 'false', false)";
+
+    private async Task SynchronizeCoreAsync(
+        IReadOnlyList<RegisteredFeatureFlag> definitions, CancellationToken ct)
+    {
         var keys = definitions.Select(x => x.Key).ToArray();
         var rows = await db.Features.Where(x => keys.Contains(x.Key)).ToListAsync(ct);
         var byKey = rows.ToDictionary(x => x.Key, StringComparer.Ordinal);

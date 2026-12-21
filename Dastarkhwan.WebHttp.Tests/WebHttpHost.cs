@@ -5,6 +5,7 @@ using CoreKit.Payments.Persistence;
 using CoreKit.Printing.Persistence;
 using CoreKit.FeatureFlags.Persistence;
 using CoreKit.Identity.Persistence;
+using CoreKit.Notifications.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.Store.Persistence;
 using CoreKit.Subscription.Persistence;
@@ -140,6 +141,7 @@ public sealed class WebHttpHost : IAsyncDisposable
             await sp.GetRequiredService<PaymentsDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<PrintingDbContext>().Database.EnsureCreatedAsync();
             await sp.GetRequiredService<FeatureFlagsDbContext>().Database.EnsureCreatedAsync();
+            await sp.GetRequiredService<NotificationsDbContext>().Database.EnsureCreatedAsync();
         }
         app.LogCorsConfigurationWarning(allowedOrigins);
         await app.SeedInitialAdminAsync();
@@ -192,6 +194,17 @@ public sealed class WebHttpHost : IAsyncDisposable
     ///    harness asserts the production contract over plain-http loopback;
     ///    CrossSite mode itself is pinned by CrossSiteCookieSessionHttpTests
     ///    on its own host with explicit overrides.
+    ///  • ConnectionStrings:Default is pinned to a throwaway local
+    ///    value that is never connected to (every module context is
+    ///    swapped to SQLite below). Several modules refuse registration
+    ///    on an empty connection string; the harness previously
+    ///    inherited a local one from the shipped
+    ///    appsettings.Development.json, deleted in the centralized
+    ///    configuration program (2026-12-21) in favour of User Secrets
+    ///    — which CI does not have, so every host-booting test failed
+    ///    there while sandbox runs stayed green on developer
+    ///    user-secrets. The pin makes the suite self-contained again
+    ///    (same precedent as Integration's SubscriptionCompositionTests).
     ///  • The tenant.write permit limit is raised (never disabled): the
     ///    shared-fixture tenant legitimately makes more than the production
     ///    20 writes/minute across the collection's classes, so whichever
@@ -202,6 +215,7 @@ public sealed class WebHttpHost : IAsyncDisposable
     /// </summary>
     private static Dictionary<string, string?> TestConfiguration(string directory) => new()
     {
+        ["ConnectionStrings:Default"] = "Host=localhost;Database=dastarkhwan_webhttp",
         ["Identity:Jwt:SigningKey"] = "webhttp-harness-jwt-key-9f2c7a41e5b83d06a1f4c7e902b5d8a3f6c1e4",
         ["Identity:PlatformTotp:EncryptionKey"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         ["Identity:Seed:Enabled"] = "true",
@@ -246,6 +260,13 @@ public sealed class WebHttpHost : IAsyncDisposable
         Replace<PrintingDbContext>(services, Path.Combine(directory, "printing.db"));
         // VER-02: FeatureFlags joins the harness (all eleven contexts).
         Replace<FeatureFlagsDbContext>(services, Path.Combine(directory, "flags.db"));
+        // Notifications joins too (all twelve contexts): its push
+        // dispatch worker polls this context from a hosted service, so
+        // leaving it on Npgsql made every host boot attempt real
+        // PostgreSQL connections to the pinned throwaway string
+        // (connection-refused retry noise in CI, and a silent
+        // dependency on a developer database locally).
+        Replace<NotificationsDbContext>(services, Path.Combine(directory, "notifications.db"));
     }
 
     /// <summary>The Access.Tests precedent (AccessBackgroundContextTests):

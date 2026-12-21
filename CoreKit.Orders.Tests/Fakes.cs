@@ -320,8 +320,13 @@ public sealed class FakeStorePublishedOrderingTermsReader : IStorePublishedOrder
 {
     public PublishedCustomerPolicyDto? Current { get; set; }
     public PublishedCustomerPolicyDto? CurrentPrivacy { get; set; }
+    /// <summary>Optional per-call script for the ordering-terms read
+    /// (consent TOCTOU tests: early read vs in-transaction re-read).
+    /// When non-empty, each call dequeues; afterwards Current answers.</summary>
+    public Queue<PublishedCustomerPolicyDto?> OrderingTermsScript { get; } = new();
     public Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId, Guid storeId,
-        CancellationToken ct = default) => Task.FromResult(Current);
+        CancellationToken ct = default) => Task.FromResult(
+            OrderingTermsScript.Count > 0 ? OrderingTermsScript.Dequeue() : Current);
     public Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyByStoreAsync(Guid tenantId, Guid storeId,
         CustomerPolicyKind kind, CancellationToken ct = default)
         => Task.FromResult(kind switch

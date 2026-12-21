@@ -462,7 +462,11 @@ public sealed class StorefrontConfig
 }
 
 /// <summary>Mutable customer-policy draft state, one row per store and kind.
-/// Published versions live separately and are immutable.</summary>
+/// Published versions live separately and are immutable.
+/// <see cref="CurrentVersionId"/> is the publication pointer: the version
+/// customers currently see, or null when unpublished/withdrawn. Public,
+/// profile, table and consent reads resolve the pointer — never merely
+/// the latest version row — so unpublish and restore-to-older work.</summary>
 public sealed class StoreCustomerPolicy
 {
     public Guid Id { get; set; }
@@ -473,12 +477,15 @@ public sealed class StoreCustomerPolicy
     public string? DraftContent { get; set; }
     public DateTime? DraftUpdatedAtUtc { get; set; }
     public Guid? DraftUpdatedBy { get; set; }
+    public Guid? CurrentVersionId { get; set; }
+    public StoreCustomerPolicyVersion? CurrentVersion { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<StoreCustomerPolicyVersion> Versions { get; set; } = new List<StoreCustomerPolicyVersion>();
 }
 
-/// <summary>Immutable published customer-policy content. A higher version
-/// number supersedes it publicly; older versions remain for order evidence.</summary>
+/// <summary>Immutable published customer-policy content. The policy row's
+/// CurrentVersionId pointer decides which version is public; older (and
+/// withdrawn) versions remain for history/restore and order evidence.</summary>
 public sealed class StoreCustomerPolicyVersion
 {
     public Guid Id { get; set; }

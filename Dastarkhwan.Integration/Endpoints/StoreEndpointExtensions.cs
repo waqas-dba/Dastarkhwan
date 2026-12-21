@@ -118,11 +118,33 @@ public static class StoreEndpointExtensions
                 ? ToHttp(await service.SaveCustomerPolicyDraftAsync(parsed, request, ct))
                 : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
-        group.MapPost("/customer-policies/{kind}/publish", async (string kind, IStoreService service, CancellationToken ct) =>
+        group.MapPost("/customer-policies/{kind}/publish", async (string kind, PublishCustomerPolicyRequest? request,
+            IStoreService service, CancellationToken ct) =>
             Enum.TryParse<CustomerPolicyKind>(kind, true, out var parsed) && Enum.IsDefined(parsed)
-                ? ToHttp(await service.PublishCustomerPolicyAsync(parsed, ct))
+                ? ToHttp(await service.PublishCustomerPolicyAsync(parsed, request, ct))
                 : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Unpublish/restore move only the publication pointer (history is
+        // retained); the historical-version read is management-only
+        // (store.view + tenant-only guard in the service, like the
+        // management GET). Writes stay store.manage + tenant.write.
+        group.MapPost("/customer-policies/{kind}/unpublish", async (string kind, IStoreService service, CancellationToken ct) =>
+            Enum.TryParse<CustomerPolicyKind>(kind, true, out var parsed) && Enum.IsDefined(parsed)
+                ? ToHttp(await service.UnpublishCustomerPolicyAsync(parsed, ct))
+                : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/customer-policies/{kind}/restore", async (string kind, RestoreCustomerPolicyRequest request,
+            IStoreService service, CancellationToken ct) =>
+            Enum.TryParse<CustomerPolicyKind>(kind, true, out var parsed) && Enum.IsDefined(parsed)
+                ? ToHttp(await service.RestoreCustomerPolicyAsync(parsed, request, ct))
+                : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapGet("/customer-policies/{kind}/versions/{version:int}", async (string kind, int version,
+            IStoreService service, CancellationToken ct) =>
+            Enum.TryParse<CustomerPolicyKind>(kind, true, out var parsed) && Enum.IsDefined(parsed)
+                ? ToHttp(await service.GetCustomerPolicyVersionAsync(parsed, version, ct))
+                : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
+            .RequireAuthorization().RequireAccessPermission("store.view");
         // Custom domains (completion program, A5b): the store's own
         // public hostnames. Same discipline — reads store.view, writes
         // store.manage fresh + tenant.write; the registration response

@@ -1048,16 +1048,73 @@ public sealed record StorePublicProfileDto(string Slug, string Name, StoreBusine
 
 public enum CustomerPolicyKind { PrivacyPolicy = 0, OrderingTerms = 1 }
 
+/// <summary>Trusted internal read of the CURRENT published policy (the
+/// StoreCustomerPolicy.CurrentVersionId pointer target — never merely the
+/// latest version row, so unpublish/restore are honoured). Carries the
+/// internal VersionId for the order consent snapshot; this DTO must never
+/// be returned on a public/customer surface (use
+/// <see cref="PublicCustomerPolicyDto"/> there).</summary>
 public sealed record PublishedCustomerPolicyDto(Guid VersionId, CustomerPolicyKind Kind,
     int Version, string Content, string ContentSha256, DateTime PublishedAtUtc);
 
+/// <summary>The public slug policy read: published content only, no
+/// internal ids (consent reset keys on ContentSha256).</summary>
+public sealed record PublicCustomerPolicyDto(CustomerPolicyKind Kind,
+    int Version, string Content, string ContentSha256, DateTime PublishedAtUtc);
+
+/// <summary>Management view of the currently published version (pointer
+/// target), or null when nothing is published / it was unpublished.</summary>
+public sealed record CustomerPolicyPublishedDto(int Version, string Content,
+    string ContentSha256, DateTime PublishedAtUtc);
+
+/// <summary>One immutable published version in the management history,
+/// newest first. IsCurrent marks the pointer target (at most one).</summary>
+public sealed record CustomerPolicyHistoryEntryDto(int Version, string ContentSha256,
+    DateTime PublishedAtUtc, bool IsCurrent);
+
+/// <summary>Management document for one kind. DraftConcurrencyStamp is
+/// always a string: the draft row's stamp, or the all-zero Guid string
+/// when no draft row exists yet — send it back as ExpectedConcurrencyStamp
+/// on draft-save/publish to get a 409 store.policy_conflict instead of
+/// silently overwriting another manager's save. HasDraftChanges is true
+/// when the (trimmed) draft differs from the current published content,
+/// including a non-empty draft with nothing published.</summary>
 public sealed record CustomerPolicyDocumentDto(CustomerPolicyKind Kind, string? DraftContent,
-    DateTime? DraftUpdatedAtUtc, PublishedCustomerPolicyDto? Published);
+    DateTime? DraftUpdatedAtUtc, CustomerPolicyPublishedDto? Published,
+    string DraftConcurrencyStamp, bool HasDraftChanges,
+    IReadOnlyList<CustomerPolicyHistoryEntryDto> History);
 
 public sealed record CustomerPoliciesManagementDto(CustomerPolicyDocumentDto PrivacyPolicy,
     CustomerPolicyDocumentDto OrderingTerms);
 
-public sealed record SaveCustomerPolicyDraftRequest(string Content);
+public sealed record SaveCustomerPolicyDraftRequest(string Content,
+    string? ExpectedConcurrencyStamp = null);
+
+public sealed record PublishCustomerPolicyRequest(string? ExpectedConcurrencyStamp = null);
+
+/// <summary>Publish outcome. Unchanged=true is the identical-content
+/// no-op: the draft already equals the current published text, so no new
+/// version was minted and DraftConcurrencyStamp is unchanged. Otherwise
+/// Version is the new immutable version and the stamp has rotated.</summary>
+public sealed record PublishCustomerPolicyResultDto(CustomerPolicyKind Kind, int Version,
+    string Content, string ContentSha256, DateTime PublishedAtUtc, bool Unchanged,
+    string DraftConcurrencyStamp);
+
+public sealed record RestoreCustomerPolicyRequest(int Version);
+
+/// <summary>Management read of one historical version's full content.</summary>
+public sealed record CustomerPolicyVersionDto(CustomerPolicyKind Kind, int Version,
+    string Content, string ContentSha256, DateTime PublishedAtUtc, bool IsCurrent);
+
+/// <summary>PostgreSQL advisory-lock key serializing customer-policy
+/// publication changes (publish/unpublish/restore in Store) against
+/// order placement's consent re-read (Orders), per store and kind.
+/// Both sides must take it inside their transaction.</summary>
+public static class CustomerPolicyLockKeys
+{
+    public static string ForStore(Guid storeId, CustomerPolicyKind kind)
+        => $"store:customer-policy:{storeId:N}:{kind}";
+}
 
 /// <summary>
 /// The public profile surface (ST-09, STR-INT-006): the ONE Store contract an
@@ -1100,7 +1157,7 @@ public interface IStorePublicProfile
     /// malformed code, or a branch that is not Active — indistinguishably.</summary>
     Task<StorePublicBranchDto?> GetPublicBranchAsync(string? slug, string? branchCode, DateTime utcInstant, CancellationToken ct = default);
 
-    Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyAsync(string? slug,
+    Task<PublicCustomerPolicyDto?> GetPublishedCustomerPolicyAsync(string? slug,
         CustomerPolicyKind kind, DateTime utcInstant, CancellationToken ct = default);
 }
 
@@ -1117,7 +1174,8 @@ public interface IStorePublishedOrderingTermsReader
 
     /// <summary>The current published policy of one kind for exactly this
     /// tenant's store, or null when none is published (an undefined kind
-    /// also answers null). Latest published version wins; drafts never read.</summary>
+    /// also answers null). The CurrentVersionId pointer decides what is
+    /// current (unpublished/restored states honoured); drafts never read.</summary>
     Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyByStoreAsync(Guid tenantId, Guid storeId,
         CustomerPolicyKind kind, CancellationToken ct = default);
 }
@@ -1862,8 +1920,20 @@ public interface IStoreService
     Task<StoreResult<CustomerPoliciesManagementDto>> GetCustomerPoliciesAsync(CancellationToken ct = default);
     Task<StoreResult<CustomerPolicyDocumentDto>> SaveCustomerPolicyDraftAsync(CustomerPolicyKind kind,
         SaveCustomerPolicyDraftRequest request, CancellationToken ct = default);
-    Task<StoreResult<PublishedCustomerPolicyDto>> PublishCustomerPolicyAsync(CustomerPolicyKind kind,
+    Task<StoreResult<PublishCustomerPolicyResultDto>> PublishCustomerPolicyAsync(CustomerPolicyKind kind,
+        PublishCustomerPolicyRequest? request = null, CancellationToken ct = default);
+    /// <summary>Withdraw the current publication (pointer cleared, history
+    /// retained). Already unpublished answers 409 store.policy_not_published.</summary>
+    Task<StoreResult<CustomerPolicyDocumentDto>> UnpublishCustomerPolicyAsync(CustomerPolicyKind kind,
         CancellationToken ct = default);
+    /// <summary>Point current publication at an existing version (no new
+    /// version minted). Unknown version 404; already current is a 200 no-op.</summary>
+    Task<StoreResult<CustomerPolicyDocumentDto>> RestoreCustomerPolicyAsync(CustomerPolicyKind kind,
+        RestoreCustomerPolicyRequest request, CancellationToken ct = default);
+    /// <summary>Management read of one historical version (tenant-only,
+    /// store.view). Unknown version 404.</summary>
+    Task<StoreResult<CustomerPolicyVersionDto>> GetCustomerPolicyVersionAsync(CustomerPolicyKind kind,
+        int version, CancellationToken ct = default);
 
     // Custom domains (completion program, A5b): the store's own public
     // hostnames. Every id resolves strictly inside the caller's own

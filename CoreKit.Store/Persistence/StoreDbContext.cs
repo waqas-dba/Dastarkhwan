@@ -411,13 +411,32 @@ public sealed class StoreDbContext : DbContext
             e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.HasOne(x => x.Store).WithMany().HasForeignKey(x => new { x.TenantId, x.StoreId })
                 .HasPrincipalKey(x => new { x.TenantId, x.Id }).OnDelete(DeleteBehavior.Cascade);
+            // Publication pointer: composite tenant FK to the version row.
+            // Restrict — a pointed-at version cannot be deleted under the
+            // pointer (tenant purge clears pointers first).
+            e.HasOne(x => x.CurrentVersion).WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.CurrentVersionId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<StoreCustomerPolicyVersion>(e =>
         {
             e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
-            e.ToTable("STO_CustomerPolicyVersions", t => t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_ContentLength",
-                "length(\"Content\") BETWEEN 1 AND 40000"));
+            e.ToTable("STO_CustomerPolicyVersions", t =>
+            {
+                t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_ContentLength",
+                    "length(\"Content\") BETWEEN 1 AND 40000");
+                // Hash shape backstop, portable PostgreSQL/SQLite:
+                // exactly 64 chars and trim(..., hex-alphabet) empties it
+                // iff every character is lowercase hex (any non-hex
+                // character anywhere survives the trim).
+                t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_ContentSha256Hex",
+                    "length(\"ContentSha256\") = 64 AND trim(\"ContentSha256\", '0123456789abcdef') = ''");
+                t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_VersionPositive",
+                    "\"Version\" > 0");
+            });
             e.HasKey(x => x.Id);
+            e.HasAlternateKey(x => new { x.TenantId, x.Id });
             e.Property(x => x.Kind).HasConversion<string>().HasMaxLength(24).IsRequired();
             e.Property(x => x.Content).HasMaxLength(40000).IsRequired();
             e.Property(x => x.ContentSha256).HasMaxLength(64).IsRequired();

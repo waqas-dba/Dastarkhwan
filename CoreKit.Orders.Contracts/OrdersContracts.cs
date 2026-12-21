@@ -354,7 +354,18 @@ public sealed record OrderDetailDto(Guid Id, Guid TenantId, Guid StoreId, Guid B
     IReadOnlyList<SuspiciousReviewDto>? SuspiciousReviews = null,
     // MVP-16 actor visibility (names only, appended).
     string? BranchName = null, string? AcceptedByName = null,
-    string? RiderName = null, string? WaiterName = null);
+    string? RiderName = null, string? WaiterName = null,
+    // Accepted Ordering Terms evidence (staff detail only — never on
+    // public/customer DTOs): the placement-time snapshot, or null when
+    // no terms were published / staff placed the order.
+    AcceptedOrderingTermsDto? AcceptedOrderingTerms = null);
+
+/// <summary>Staff-only evidence of the Ordering Terms the customer
+/// agreed to. AcceptedAtUtc is the order-placement acceptance time
+/// (when the order was placed with consent), not the moment the
+/// checkbox was ticked.</summary>
+public sealed record AcceptedOrderingTermsDto(int Version, string ContentSha256,
+    DateTime AcceptedAtUtc, string Content);
 
 /// <summary>Live order counts by status (PERF-04): one grouped query,
 /// explicit fields so the wire shape never depends on enum-key

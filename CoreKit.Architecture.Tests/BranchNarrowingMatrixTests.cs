@@ -97,7 +97,11 @@ public sealed class BranchNarrowingMatrixTests
             // GuardTenantOnlyAsync (StoreService.CustomerPolicies.cs,
             // guard defined in StoreService.cs), so a branch-only
             // store.view holder is denied, never narrowed to a branch
-            // slice of store-wide data.
+            // slice of store-wide data. The historical-version read
+            // (GET /customer-policies/{kind}/versions/{version}) and
+            // every policy write (draft/publish/unpublish/restore,
+            // store.manage) carry the same tenant-only re-check — pinned
+            // by Customer_policy_surface_is_tenant_only below.
             "CoreKit.Store/Services/StoreService.cs",
             "CoreKit.Store/Services/StoreService.Branches.cs",
         },
@@ -153,7 +157,9 @@ public sealed class BranchNarrowingMatrixTests
         // D-173: the print-settings read moved to Printing (below);
         // Store keeps no orders.view/kitchen.view endpoint.
         // 17th store.view: GET /customer-policies (tenant-only, above).
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 17,
+        // 18th: GET /customer-policies/{kind}/versions/{version}
+        // (tenant-only historical-version read, same guard).
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 18,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.manage"] = 13,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.view"] = 4,
         ["Dastarkhwan.Integration/Endpoints/TenantEndpointExtensions.cs|tenants.members.read"] = 1,
@@ -231,6 +237,27 @@ public sealed class BranchNarrowingMatrixTests
                     $"{evidenceFile} no longer contains a branch-narrowing guard call backing {file} (FA-SEC-07)");
             }
         }
+    }
+
+    [Fact]
+    public void Customer_policy_surface_is_tenant_only()
+    {
+        // Every customer-policy operation (management read, historical
+        // version read, draft save, publish, unpublish, restore) must
+        // re-check tenant-only scope in the service: store.view is
+        // branch-allowable and store.manage must never become
+        // branch-reachable for store-wide legal text by an allowlist
+        // edit alone. One GuardTenantOnlyAsync call per operation.
+        var service = Read("CoreKit.Store/Services/StoreService.CustomerPolicies.cs");
+        var guardCalls = Regex.Matches(service, @"GuardTenantOnlyAsync<").Count;
+        Assert.Equal(6, guardCalls);
+        foreach (var operation in new[]
+        {
+            "GetCustomerPoliciesAsync", "SaveCustomerPolicyDraftAsync",
+            "PublishCustomerPolicyAsync", "UnpublishCustomerPolicyAsync",
+            "RestoreCustomerPolicyAsync", "GetCustomerPolicyVersionAsync",
+        })
+            Assert.Contains(operation, service, StringComparison.Ordinal);
     }
 
     [Fact]

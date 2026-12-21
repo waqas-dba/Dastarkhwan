@@ -124,6 +124,24 @@ public sealed class SharePreviewTests
     }
 
     [Fact]
+    public async Task Policy_page_preview_is_generic_when_unpublished()
+    {
+        // The seeded store has published no customer policies: policy
+        // share links get the generic brand preview, never shop policy
+        // titles or draft content.
+        foreach (var page in new[] { "privacy", "ordering-terms" })
+        {
+            var (status, contentType, body) = await GetAsync(
+                $"/s/{WebHttpSeed.PublicSlug}/{page}", userAgent: "WhatsApp/2.23.20.0 A");
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Equal("text/html", contentType);
+            Assert.Contains("Dastarkhwan — online ordering for restaurants", body);
+            Assert.DoesNotContain("Privacy Policy —", body);
+            Assert.DoesNotContain("Ordering Terms —", body);
+        }
+    }
+
+    [Fact]
     public void Builder_prefers_cover_then_logo_and_absolutizes_relative_media()
     {
         var profile = new StorePublicProfileDto(
@@ -247,5 +265,30 @@ public sealed class SharePreviewTests
         Assert.Equal(1, html.Split("og:title").Length - 1);
         Assert.Contains("Desc &amp; more", html);
         Assert.Contains("<div id=\"root\"></div>", html);
+    }
+}
+
+/// <summary>Policy share-preview builder: fixture-free (no host), so it
+/// runs even where the WebHttp host fixture cannot start.</summary>
+public sealed class SharePreviewPolicyBuilderTests
+{
+    [Fact]
+    public void Builder_policy_preview_names_shop_and_policy_only()
+    {
+        var profile = new StorePublicProfileDto(
+            "pizza-hut", "Pizza Hut", null, "Hot and fresh.", null, null, null,
+            null, null, null, true, [],
+            HasPublishedPrivacyPolicy: true, HasPublishedOrderingTerms: true);
+        var privacy = SharePreviewTagBuilder.ForPolicy(
+            profile, CustomerPolicyKind.PrivacyPolicy, "https://dastarkhwan.example");
+        Assert.Equal("Privacy Policy — Pizza Hut", privacy.Title);
+        Assert.Equal("Read the Privacy Policy for Pizza Hut.", privacy.Description);
+        Assert.Equal("https://dastarkhwan.example/s/pizza-hut/privacy", privacy.PageUrl);
+        Assert.Null(privacy.JsonLd);
+
+        var terms = SharePreviewTagBuilder.ForPolicy(
+            profile, CustomerPolicyKind.OrderingTerms, "https://dastarkhwan.example");
+        Assert.Equal("Ordering Terms — Pizza Hut", terms.Title);
+        Assert.Equal("https://dastarkhwan.example/s/pizza-hut/ordering-terms", terms.PageUrl);
     }
 }

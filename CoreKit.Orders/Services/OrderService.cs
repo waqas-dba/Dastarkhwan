@@ -524,7 +524,16 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // that cannot name them (receipt then falls back live).
         string? BranchNameSnapshot = null,
         string? StoreNameSnapshot = null,
-        PublishedCustomerPolicyDto? AcceptedOrderingTerms = null);
+        // Customer-plane Ordering Terms consent as stated by the client
+        // (ticked + hash of the text shown). The funnel re-reads the
+        // CURRENT published terms inside the creation transaction and
+        // re-compares before insert (consent TOCTOU): a publish/
+        // unpublish mid-funnel refuses orders.terms_changed and never
+        // snapshots superseded or withdrawn terms. Null on staff planes
+        // (no customer consent is stated or snapshotted there).
+        OrderingTermsConsent? TermsConsent = null);
+
+    private sealed record OrderingTermsConsent(bool Accepted, string? AcceptedContentSha256);
 
     /// <summary>What the creation funnel returns: the order id, plus —
     /// public placements only — the access-token PLAINTEXT for the
@@ -648,13 +657,24 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             return Fail<PublicOrderPlacementDto>(NotFoundCode, "The store or branch could not be found.", 404);
         using var tenantScope = EnterPublicTenantScope(store.TenantId);
         var publishedTerms = await _orderingTerms.GetPublishedOrderingTermsAsync(store.TenantId, store.StoreId, ct);
-        if (publishedTerms is not null && !string.Equals(request.AcceptedTermsContentSha256,
-                publishedTerms.ContentSha256, StringComparison.OrdinalIgnoreCase))
-            return Fail<PublicOrderPlacementDto>("orders.terms_changed",
-                "The Ordering Terms changed. Review the current terms and agree again.", 409);
-        if (publishedTerms is not null && !request.AcceptOrderingTerms)
-            return Fail<PublicOrderPlacementDto>("orders.terms_acceptance_required",
-                "Please agree to the store's current Ordering Terms before placing your order.", 400);
+        // Early consent refusal (fast path; the funnel re-reads inside
+        // the creation transaction and is authoritative). An exact
+        // idempotent replay must NOT be refused here because terms were
+        // republished since the original placement — if the key already
+        // names an order, let the funnel's fingerprint check decide
+        // replay vs conflict.
+        var termsRefusal = publishedTerms is not null
+            && !string.Equals(request.AcceptedTermsContentSha256,
+                publishedTerms.ContentSha256, StringComparison.OrdinalIgnoreCase)
+            ? ("orders.terms_changed",
+                "The Ordering Terms changed. Review the current terms and agree again.", 409)
+            : publishedTerms is not null && !request.AcceptOrderingTerms
+                ? ("orders.terms_acceptance_required",
+                    "Please agree to the store's current Ordering Terms before placing your order.", 400)
+                : ((string, string, int)?)null;
+        if (termsRefusal is { } refusal
+            && await FindByIdempotencyKeyAsync(store.TenantId, request.IdempotencyKey, ct) is null)
+            return Fail<PublicOrderPlacementDto>(refusal.Item1, refusal.Item2, refusal.Item3);
 
         // D-123 (B-01): order-code lines are resolved to Guids BEFORE the
         // one creation funnel — everything downstream (eligibility, the
@@ -699,7 +719,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 PaymentIntent: request.PaymentIntent,
                 IssuePublicAccessToken: true,
                 BranchNameSnapshot: branch.Name, StoreNameSnapshot: store.Name,
-                AcceptedOrderingTerms: publishedTerms), ct);
+                TermsConsent: new OrderingTermsConsent(
+                    request.AcceptOrderingTerms, request.AcceptedTermsContentSha256)), ct);
         }
         catch
         {
@@ -1268,11 +1289,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             PublicAccessTokenHash = publicAccessToken is null
                 ? null
                 : PublicOrderAccessToken.Hash(publicAccessToken),
-            AcceptedOrderingTermsVersionId = input.AcceptedOrderingTerms?.VersionId,
-            AcceptedOrderingTermsVersion = input.AcceptedOrderingTerms?.Version,
-            AcceptedOrderingTermsContentSha256 = input.AcceptedOrderingTerms?.ContentSha256,
-            AcceptedOrderingTermsContent = input.AcceptedOrderingTerms?.Content,
-            AcceptedOrderingTermsAtUtc = input.AcceptedOrderingTerms is null ? null : now,
+            // Consent snapshot is stamped inside the creation transaction
+            // from the re-read current terms (see TermsConsent above);
+            // it stays null here so a stale early read can never leak in.
+            AcceptedOrderingTermsVersionId = null,
+            AcceptedOrderingTermsVersion = null,
+            AcceptedOrderingTermsContentSha256 = null,
+            AcceptedOrderingTermsContent = null,
+            AcceptedOrderingTermsAtUtc = null,
             IdempotencyKey = input.IdempotencyKey,
             IdempotencyFingerprint = fingerprint,
             ConcurrencyStamp = Guid.NewGuid(),
@@ -1460,6 +1484,50 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 session.ConcurrencyStamp = Guid.NewGuid();
                 session.UpdatedAtUtc = now;
             }
+            // Consent TOCTOU re-check, inside the creation transaction
+            // immediately before insert: re-read the CURRENT published
+            // Ordering Terms (pointer target) and re-compare the client's
+            // stated acceptance/hash. The per-store/kind advisory lock —
+            // the same key Store's publish/unpublish/restore take — means
+            // no publication change can commit between this re-read and
+            // the order insert on PostgreSQL. A publish/unpublish that
+            // landed mid-funnel (including first terms appearing, or
+            // ticked terms being withdrawn) refuses terms_changed; the
+            // snapshot below is stamped from THIS read, never the stale
+            // early one. Idempotent replays returned earlier and never
+            // reach here, so replay semantics are unchanged.
+            if (input.TermsConsent is { } consent)
+            {
+                await TakeCustomerPolicyLockAsync(input.StoreId, ct);
+                var currentTerms = await _orderingTerms.GetPublishedOrderingTermsAsync(
+                    input.TenantId, input.StoreId, ct);
+                var refusal = currentTerms switch
+                {
+                    null when !string.IsNullOrWhiteSpace(consent.AcceptedContentSha256)
+                        => ("orders.terms_changed",
+                            "The Ordering Terms changed. Review the current terms and agree again.", 409),
+                    not null when !string.Equals(consent.AcceptedContentSha256,
+                            currentTerms.ContentSha256, StringComparison.OrdinalIgnoreCase)
+                        => ("orders.terms_changed",
+                            "The Ordering Terms changed. Review the current terms and agree again.", 409),
+                    not null when !consent.Accepted
+                        => ("orders.terms_acceptance_required",
+                            "Please agree to the store's current Ordering Terms before placing your order.", 400),
+                    _ => ((string, string, int)?)null,
+                };
+                if (refusal is { } termsRefusal)
+                {
+                    await tx.RollbackAsync(ct);
+                    _db.ChangeTracker.Clear();
+                    return Fail<CreatedOrder?>(termsRefusal.Item1, termsRefusal.Item2, termsRefusal.Item3);
+                }
+                order.AcceptedOrderingTermsVersionId = currentTerms?.VersionId;
+                order.AcceptedOrderingTermsVersion = currentTerms?.Version;
+                order.AcceptedOrderingTermsContentSha256 = currentTerms?.ContentSha256;
+                order.AcceptedOrderingTermsContent = currentTerms?.Content;
+                // Placement-time acceptance stamp (not tick time).
+                order.AcceptedOrderingTermsAtUtc = currentTerms is null ? null : now;
+            }
             order.OrderNumber = await AllocateOrderNumberAsync(input, now, ct);
             _db.Orders.Add(order);
             // D-119 (F3): the staff NewOrder notification is staged in the
@@ -1544,6 +1612,21 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             throw;
         }
         }
+    }
+
+    /// <summary>Per-store OrderingTerms advisory lock (PostgreSQL only),
+    /// shared with Store's publish/unpublish/restore via
+    /// <see cref="CustomerPolicyLockKeys"/>: placement's consent re-read
+    /// and the order insert are serialized against publication changes.
+    /// Lock order is session-then-policy here; no path takes them in the
+    /// inverse order. Callers must already hold a transaction.</summary>
+    private async Task TakeCustomerPolicyLockAsync(Guid storeId, CancellationToken ct)
+    {
+        if (!string.Equals(_db.Database.ProviderName, NpgsqlProviderName, StringComparison.Ordinal))
+            return;
+        var lockKey = CustomerPolicyLockKeys.ForStore(storeId, CustomerPolicyKind.OrderingTerms);
+        await _db.Database.ExecuteSqlRawAsync(
+            "SELECT pg_advisory_xact_lock(hashtextextended({0}, 0))", new object[] { lockKey }, ct);
     }
 
     /// <summary>
@@ -3264,7 +3347,15 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             o.SuspiciousMatchedOrderId, o.SuspiciousMatchedOrderNumber,
             suspicious.NeedsCheck, suspicious.Reviews,
             branchName, ActorName(acceptedById),
-            ActorName(job?.AssignedRiderUserId), ActorName(waiterId));
+            ActorName(job?.AssignedRiderUserId), ActorName(waiterId),
+            // Staff-only consent evidence from the placement snapshot;
+            // AcceptedAtUtc is the order-placement acceptance time.
+            o.AcceptedOrderingTermsVersion is { } termsVersion
+                && o.AcceptedOrderingTermsContentSha256 is { } termsHash
+                && o.AcceptedOrderingTermsAtUtc is { } termsAt
+                && o.AcceptedOrderingTermsContent is { } termsContent
+                ? new AcceptedOrderingTermsDto(termsVersion, termsHash, termsAt, termsContent)
+                : null);
     }
 
     /// <summary>The staff one-tap WhatsApp contact for an order's customer

@@ -107,6 +107,29 @@ public static class SharePreviewTagBuilder
             FirstNonBlank(profile.LogoUrl) is { } logo ? Absolute(baseUrl, FaviconVariant(logo)) : null);
     }
 
+    /// <summary>Per-shop policy page preview (/s/{slug}/privacy |
+    /// /ordering-terms): shop name + policy title ONLY, and only while
+    /// that policy is currently published (profile flag = publication
+    /// pointer). Policy/draft content is never read here; an unpublished
+    /// policy answers the generic brand preview via the caller.</summary>
+    public static SharePreviewTags ForPolicy(
+        StorePublicProfileDto profile,
+        CustomerPolicyKind kind,
+        string baseUrl)
+    {
+        var policyTitle = kind == CustomerPolicyKind.PrivacyPolicy
+            ? "Privacy Policy" : "Ordering Terms";
+        var pagePath = kind == CustomerPolicyKind.PrivacyPolicy
+            ? $"/s/{Uri.EscapeDataString(profile.Slug)}/privacy"
+            : $"/s/{Uri.EscapeDataString(profile.Slug)}/ordering-terms";
+        var image = FirstNonBlank(profile.CoverUrl, profile.LogoUrl, DefaultImagePath)!;
+        return new SharePreviewTags(
+            Truncate($"{policyTitle} — {profile.Name}", 90),
+            Truncate($"Read the {policyTitle} for {profile.Name}.", 200),
+            Absolute(baseUrl, image),
+            Absolute(baseUrl, pagePath));
+    }
+
     /// <summary>Renders the meta block injected into the shell's head.</summary>
     public static string RenderMetaBlock(SharePreviewTags tags)
     {
@@ -343,7 +366,7 @@ public sealed class SharePreviewMiddleware
             return;
         }
 
-        if (!TryMatchShareablePath(http, out var kind, out var slug, out var branchCode))
+        if (!TryMatchShareablePath(http, out var kind, out var slug, out var branchCode, out var policyKind))
         {
             await _next(http);
             return;
@@ -355,6 +378,10 @@ public sealed class SharePreviewMiddleware
         if (kind == ShareableKind.Table)
         {
             tags = SharePreviewTagBuilder.Table(baseUrl, pagePath);
+        }
+        else if (kind == ShareableKind.Policy)
+        {
+            tags = await ResolvePolicyTagsAsync(http, slug!, policyKind!.Value, baseUrl, pagePath);
         }
         else
         {
@@ -378,7 +405,7 @@ public sealed class SharePreviewMiddleware
             await http.Response.WriteAsync(html, http.RequestAborted);
     }
 
-    private enum ShareableKind { Store, Branch, Table }
+    private enum ShareableKind { Store, Branch, Table, Policy }
 
     /// <summary>True for a GET/HEAD navigation (HTML Accept or a known
     /// link-preview crawler, never the SPA's X-Requested-With fetch) aimed
@@ -413,11 +440,13 @@ public sealed class SharePreviewMiddleware
     }
 
     private static bool TryMatchShareablePath(
-        HttpContext http, out ShareableKind kind, out string? slug, out string? branchCode)
+        HttpContext http, out ShareableKind kind, out string? slug, out string? branchCode,
+        out CustomerPolicyKind? policyKind)
     {
         kind = ShareableKind.Store;
         slug = null;
         branchCode = null;
+        policyKind = null;
         if (!HttpMethods.IsGet(http.Request.Method) && !HttpMethods.IsHead(http.Request.Method))
             return false;
         // The SPA's own fetch always carries this header (CSRF guard); an API
@@ -451,6 +480,16 @@ public sealed class SharePreviewMiddleware
             kind = ShareableKind.Branch;
             slug = Uri.UnescapeDataString(segments[1]);
             branchCode = Uri.UnescapeDataString(segments[3]);
+            return true;
+        }
+        if (segments.Length == 3 && segments[0] == "s" && IsPathToken(segments[1]) &&
+            segments[2] is "privacy" or "ordering-terms")
+        {
+            kind = ShareableKind.Policy;
+            slug = Uri.UnescapeDataString(segments[1]);
+            policyKind = segments[2] == "privacy"
+                ? CustomerPolicyKind.PrivacyPolicy
+                : CustomerPolicyKind.OrderingTerms;
             return true;
         }
         return false;
@@ -491,6 +530,34 @@ public sealed class SharePreviewMiddleware
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // A preview must never 500 a shared link: brand fallback, logged.
+            _logger.LogWarning(ex, "Share preview resolution failed for slug {Slug}; serving brand tags.", slug);
+            return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+        }
+    }
+
+    /// <summary>Policy-page tags: shop name + policy title only while the
+    /// policy is currently published (profile flag); unpublished, hidden
+    /// or unknown shops get the generic brand preview — draft content is
+    /// never reachable from here.</summary>
+    private async Task<SharePreviewTags> ResolvePolicyTagsAsync(
+        HttpContext http, string slug, CustomerPolicyKind policyKind, string baseUrl, string pagePath)
+    {
+        try
+        {
+            if (!WithinThrottle(http))
+                return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+            var profileService = http.RequestServices.GetRequiredService<IStorePublicProfile>();
+            var profile = await profileService.GetPublicProfileAsync(
+                slug, DateTime.UtcNow, http.RequestAborted);
+            var published = profile is not null && (policyKind == CustomerPolicyKind.PrivacyPolicy
+                ? profile.HasPublishedPrivacyPolicy
+                : profile.HasPublishedOrderingTerms);
+            return published
+                ? SharePreviewTagBuilder.ForPolicy(profile!, policyKind, baseUrl)
+                : SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
             _logger.LogWarning(ex, "Share preview resolution failed for slug {Slug}; serving brand tags.", slug);
             return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
         }

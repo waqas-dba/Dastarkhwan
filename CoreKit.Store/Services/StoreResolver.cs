@@ -718,8 +718,24 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .Where(x => x.StoreId == store.Id)
             .Select(x => x.PublishedJson)
             .FirstOrDefaultAsync(ct);
-        var publishedKinds = await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
-            .Where(x => x.StoreId == store.Id).Select(x => x.Kind).Distinct().ToArrayAsync(ct);
+        // Footer/profile flags follow the publication pointer: a kind is
+        // "published" only while CurrentVersionId points at a version OF
+        // THIS tenant/store/kind/policy (unpublish flips the flag even
+        // though history rows remain). The pointer FK binds tenant only,
+        // so a corrupt/direct write could point at another kind's (or
+        // store's) version: the join predicates fail closed — flag false,
+        // matching the public policy read's 404 — never claim published
+        // for a policy customers cannot open (review F-4; SharePreview
+        // consumes these flags, so it inherits the same fail-closed rule).
+        var publishedKinds = await (from policy in _db.CustomerPolicies.AsPlatformAdmin().AsNoTracking()
+                                    join version in _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
+                                        on policy.CurrentVersionId equals (Guid?)version.Id
+                                    where policy.TenantId == store.TenantId && policy.StoreId == store.Id
+                                        && version.TenantId == policy.TenantId
+                                        && version.StoreId == policy.StoreId
+                                        && version.Kind == policy.Kind
+                                        && version.PolicyId == policy.Id
+                                    select policy.Kind).Distinct().ToArrayAsync(ct);
         return new StorePublicProfileDto(store.Slug, store.Name, store.BusinessType,
             store.DescriptionShort, store.DescriptionFull, store.LogoUrl, store.CoverUrl,
             store.Phone, store.WhatsAppNumber, store.WebsiteUrl,
@@ -743,18 +759,17 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             store.ShowCover);
     }
 
-    public async Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyAsync(string? slug,
+    public async Task<PublicCustomerPolicyDto?> GetPublishedCustomerPolicyAsync(string? slug,
         CustomerPolicyKind kind, DateTime utcInstant, CancellationToken ct = default)
     {
         if (!Enum.IsDefined(kind)) return null;
         using var scope = _rls?.EnterSystem();
         var store = await ResolvePublicStoreAsync(slug, ct);
         if (store is null) return null;
-        var row = await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
-            .Where(x => x.StoreId == store.Id && x.Kind == kind)
-            .OrderByDescending(x => x.Version).FirstOrDefaultAsync(ct);
-        return row is null ? null : new PublishedCustomerPolicyDto(
-            row.Id, row.Kind, row.Version, row.Content, row.ContentSha256, row.PublishedAtUtc);
+        var row = await CurrentVersionRowAsync(store.TenantId, store.Id, kind, ct);
+        // Public projection: no VersionId or any other internal Guid.
+        return row is null ? null : new PublicCustomerPolicyDto(
+            row.Kind, row.Version, row.Content, row.ContentSha256, row.PublishedAtUtc);
     }
 
     public Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId,
@@ -766,13 +781,28 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         if (!Enum.IsDefined(kind)) return null;
         using var scope = _rls?.EnterSystem();
-        // Tenant AND store predicates both named: a store id from another
-        // tenant can never answer here, whatever the caller resolved.
-        var row = await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.StoreId == storeId && x.Kind == kind)
-            .OrderByDescending(x => x.Version).FirstOrDefaultAsync(ct);
+        var row = await CurrentVersionRowAsync(tenantId, storeId, kind, ct);
         return row is null ? null : new PublishedCustomerPolicyDto(
             row.Id, row.Kind, row.Version, row.Content, row.ContentSha256, row.PublishedAtUtc);
+    }
+
+    /// <summary>The pointer-target version row for exactly this tenant's
+    /// store/kind, or null when unpublished/withdrawn. Tenant AND store
+    /// predicates both named on both rows: a store id from another tenant
+    /// can never answer here, whatever the caller resolved. Drafts and
+    /// non-current history rows are never read.</summary>
+    private async Task<Domain.StoreCustomerPolicyVersion?> CurrentVersionRowAsync(
+        Guid tenantId, Guid storeId, CustomerPolicyKind kind, CancellationToken ct)
+    {
+        var pointer = await _db.CustomerPolicies.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.StoreId == storeId && x.Kind == kind)
+            .Select(x => new { x.Id, x.CurrentVersionId }).FirstOrDefaultAsync(ct);
+        if (pointer?.CurrentVersionId is not { } versionId) return null;
+        // PolicyId too: the pointed row must belong to THIS policy, not
+        // merely share store/kind (corrupt-pointer fail-closed, F-4).
+        return await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.StoreId == storeId
+                && x.Kind == kind && x.PolicyId == pointer.Id && x.Id == versionId, ct);
     }
 
     public async Task<IReadOnlyList<StorePublicBranchDto>?> GetPublicBranchesAsync(string? slug, DateTime utcInstant, CancellationToken ct = default)

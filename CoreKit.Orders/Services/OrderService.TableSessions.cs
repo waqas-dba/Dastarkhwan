@@ -908,7 +908,8 @@ public sealed partial class OrderService
                 GuestIdentityOptional: true,
                 BranchNameSnapshot: context.BranchName,
                 StoreNameSnapshot: context.StoreName,
-                AcceptedOrderingTerms: publishedTerms), ct);
+                TermsConsent: new OrderingTermsConsent(
+                    request.AcceptOrderingTerms, request.AcceptedTermsContentSha256)), ct);
         }
         catch
         {
@@ -930,8 +931,12 @@ public sealed partial class OrderService
             // close/request-bill race inside the transaction) maps
             // to the plain orders.table_not_open — the guest keeps
             // their cart and asks staff; no order was created.
+            // Consent refusals from the funnel's in-transaction re-read
+            // pass through too (terms published/withdrawn mid-placement):
+            // the guest must re-review, never a generic not-found.
             if (created.Failure!.Code is "orders.price_changed" or "orders.idempotency_conflict"
-                or "orders.branch_closed" or "orders.channel_not_eligible")
+                or "orders.branch_closed" or "orders.channel_not_eligible"
+                or "orders.terms_changed" or "orders.terms_acceptance_required")
                 return Fail<PublicOrderPlacementDto>(created.Failure.Code, created.Failure.Message, created.Failure.HttpStatus);
             if (created.Failure.Code == "orders.session_not_open")
                 return Fail<PublicOrderPlacementDto>(TableNotOpenCode, TableNotOpenMessage, 409);

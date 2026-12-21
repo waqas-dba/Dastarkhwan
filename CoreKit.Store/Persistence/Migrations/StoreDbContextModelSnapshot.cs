@@ -800,6 +800,9 @@ namespace CoreKit.Store.Persistence.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("CurrentVersionId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("DraftContent")
                         .HasMaxLength(40000)
                         .HasColumnType("character varying(40000)");
@@ -827,6 +830,8 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.HasIndex("StoreId", "Kind")
                         .IsUnique();
+
+                    b.HasIndex("TenantId", "CurrentVersionId");
 
                     b.HasIndex("TenantId", "StoreId");
 
@@ -889,6 +894,10 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.ToTable("STO_CustomerPolicyVersions", "store", t =>
                         {
                             t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_ContentLength", "length(\"Content\") BETWEEN 1 AND 40000");
+
+                            t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_ContentSha256Hex", "length(\"ContentSha256\") = 64 AND trim(\"ContentSha256\", '0123456789abcdef') = ''");
+
+                            t.HasCheckConstraint("CK_STO_CustomerPolicyVersions_VersionPositive", "\"Version\" > 0");
                         });
                 });
 
@@ -1197,12 +1206,20 @@ namespace CoreKit.Store.Persistence.Migrations
 
             modelBuilder.Entity("CoreKit.Store.Domain.StoreCustomerPolicy", b =>
                 {
+                    b.HasOne("CoreKit.Store.Domain.StoreCustomerPolicyVersion", "CurrentVersion")
+                        .WithMany()
+                        .HasForeignKey("TenantId", "CurrentVersionId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("CoreKit.Store.Domain.Store", "Store")
                         .WithMany()
                         .HasForeignKey("TenantId", "StoreId")
                         .HasPrincipalKey("TenantId", "Id")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+
+                    b.Navigation("CurrentVersion");
 
                     b.Navigation("Store");
                 });
